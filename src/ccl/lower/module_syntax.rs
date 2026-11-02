@@ -159,9 +159,10 @@ impl Refusals {
             }
             ChlStmt::Discard(_) => self.refuse(stmt.span, "`@Discard` is not supported yet"),
             ChlStmt::Pub { keyword, stmt } => {
-                // The parser accepts `pub` only on a statement that introduces a member
-                // (`Stmt::Pub` in `chl-parser/src/ast.rs`); of those, a place declaration
-                // (an annotation with no value, a `:=`, or a `@LoadFrom`) cannot be public.
+                // The parser accepts `pub` only on the statements `pub_refusal` admits and
+                // on a loaded declaration (`load_from_tail`), both in
+                // `chl-parser/src/parser.rs`; of those, a place declaration (an annotation
+                // with no value, a `:=`, or a `@LoadFrom`) cannot be public.
                 if matches!(
                     stmt.node,
                     ChlStmt::Declare { .. } | ChlStmt::MutAssign { .. } | ChlStmt::LoadFrom { .. }
