@@ -4234,15 +4234,12 @@ fn share_with_its_origin(solver: &Solver, ctx: &mut CoalesceCtx, r: &mut crate::
 /// Whether `ty` holds no inference variable and no type parameter: a type an instance head
 /// can be matched against.
 fn names_no_variable(ty: &Type) -> bool {
-    if matches!(
-        ty,
-        Type::Infer(_) | Type::Param(_) | Type::BarrierVar(_) | Type::Hole
-    ) {
-        return false;
-    }
-    let mut closed = true;
-    ty.walk_children(|child| closed &= names_no_variable(child));
-    closed
+    !ty.holds_type(&|t| {
+        matches!(
+            t,
+            Type::Infer(_) | Type::Param(_) | Type::BarrierVar(_) | Type::Hole
+        )
+    })
 }
 
 /// The names the arguments reaching a use read: each parameter's domain as the values flowing
