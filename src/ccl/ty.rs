@@ -5641,10 +5641,11 @@ pub struct Refinement {
     normal: NormalFormCache,
 }
 
-/// A [`Refinement`]'s normal form, computed the first time the refinement is compared or
-/// hashed. It holds the predicate `Rc` it was computed for, and a refinement whose predicate
-/// was re-pointed since computes it again; and whether the normal form is the same in every
-/// run ([`crate::ccl::ccl_utils::normal_form_detached`]).
+/// The normal form of the term a type quotes (a [`Refinement`]'s predicate or a
+/// [`WitnessProjection`]'s sum), computed the first time the type is compared or hashed. It holds
+/// the term `Rc` it was computed for, and a term re-pointed since computes it again. It also holds
+/// whether the normal form is the same in every run
+/// ([`crate::ccl::ccl_utils::normal_form_detached`]).
 #[derive(Clone, Default)]
 struct NormalFormCache(RefCell<Option<CachedNormal>>);
 
