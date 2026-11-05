@@ -411,7 +411,7 @@ fn a_group_by() {
         out = test_sink()
         xs = [1, 2, 3, 4]
         g = groupby(xs, \\x -> x > 2)
-        out << sum([sum(v) for v in g])
+        out << sum([sum(v) for _ -> v in g])
     "};
     answers(source, "10", &["Memo"]);
     let (_, planned) = dispatched(source, 1);
@@ -2814,7 +2814,7 @@ fn a_group_by_over_a_live_source(#[values(1, usize::MAX)] rows: usize) {
     let (value, _) = dispatched_live(
         indoc! {"
             out = test_sink()
-            out << sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])
+            out << sum([sum(g) for _ -> g in groupby(source1(), \\x -> x > 2)])
         "},
         rows,
         two_batches(),
@@ -3617,7 +3617,7 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
     "[x for x in source1() if x != 2]",
     "[u0 -> 1, u2 -> 3, u3 -> 4, u4 -> 5]"
 )]
-#[case::a_group_by("sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])", "15")]
+#[case::a_group_by("sum([sum(g) for _ -> g in groupby(source1(), \\x -> x > 2)])", "15")]
 #[case::a_sum("sum(source1())", "15")]
 #[case::a_live_product("sum([x * y for x in source1() for y in source1()])", "225")]
 #[case::a_live_static_product("sum([x * y for x in source1() for y in [10, 20]])", "450")]
@@ -5187,16 +5187,16 @@ fn a_feed_out_of_a_loop_over_a_let_bound_filter_of_a_live_source(
 #[case::materialized_map(indoc! {r#"
     out = test_sink()
     mm = map([("a", [1, 2]), ("b", [3, 4])])
-    out << sum([sum([v for v in vs]) for vs in mm])
+    out << sum([sum([v for v in vs]) for _ -> vs in mm])
 "#}, 10)]
 #[case::jagged_map(indoc! {r#"
     out = test_sink()
     m = map([("a", box([1])), ("b", box([2, 3]))])
-    out << sum([max(r) for r in m])
+    out << sum([max(r) for _ -> r in m])
 "#}, 4)]
 #[case::filtered_group(indoc! {r#"
     out = test_sink()
-    out << sum([sum([sum(s.xs) for s in g if s.q > 1]) for g in groupby([(k=a > 1, q=a, xs=[a * j for j in [1, 2]]) for a in [1, 2, 3]], \x -> x.k)])
+    out << sum([sum([sum(s.xs) for s in g if s.q > 1]) for _ -> g in groupby([(k=a > 1, q=a, xs=[a * j for j in [1, 2]]) for a in [1, 2, 3]], \x -> x.k)])
 "#}, 15)]
 #[case::nominal_group_key(indoc! {r#"
     type Money = Int
@@ -5205,7 +5205,7 @@ fn a_feed_out_of_a_loop_over_a_let_bound_filter_of_a_live_source(
 
     g = groupby([1, 2, 3, 4], \x -> Money::new(x + (x if x > 1 else 0)))
     out = test_sink()
-    out << sum([max(grp) for grp in g])
+    out << sum([max(grp) for _ -> grp in g])
 "#}, 10)]
 fn small_morsels_preserve_nested_collection_values(
     #[case] source: &str,
@@ -5536,7 +5536,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let source = indoc! {r#"
         out = test_sink()
         for i in [1, 2]:
-            for q in map(["a" -> 1, "b" -> 2]):
+            for _ -> q in map(["a" -> 1, "b" -> 2]):
                 out << q
     "#};
     let written = |workers: usize| {

@@ -62,9 +62,10 @@ lines = [
     if c.id == o.customer
 ]
 
-# `groupby(c, key)` maps each key to its group. A comprehension over it keeps the keys, so this is a
-# map from name to that customer's revenue, not a list. cy's only line is unpriced, so cy maps to 0.
-by_customer = [sum([l.total for l in g]) for g in groupby(lines, \l -> l.name)]
+# `groupby(c, key)` maps each key to its group, and a loop over it reads `key -> group` pairs. A
+# comprehension over it keeps the keys, so this is a map from name to that customer's revenue, not a
+# list. cy's only line is unpriced, so cy maps to 0.
+by_customer = [sum([l.total for l in g]) for _ -> g in groupby(lines, \l -> l.name)]
 
 # A `def` containing `yield` is a generator: its result is the bag of what it yields. Today the body
 # must be one top-level `for`.

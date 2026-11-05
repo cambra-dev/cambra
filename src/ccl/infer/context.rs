@@ -1621,6 +1621,7 @@ impl InferCtx {
             };
             let detail = match kind {
                 Some(TypeKind::SubtypesOf(key)) => {
+                    let key = crate::ccl::ccl_utils::strip_refinements(&key);
                     if self
                         .require_trait(
                             self.std_trait(StdTrait::Orderable),
@@ -3904,6 +3905,12 @@ impl Typing for InferCtx {
     fn solver(&mut self) -> &mut Solver {
         &mut self.solver
     }
+
+    fn associated_at(&mut self, trait_: &Trait, args: &[Type], name: &Assoc) -> Option<Type> {
+        self.instances
+            .associated_at(&mut self.solver, trait_, args, name)
+    }
+
     fn defer_method(
         &mut self,
         function: &mut Expr,
@@ -5495,6 +5502,13 @@ impl Typing for InferCtx {
         _stamped: &Type,
     ) -> Type {
         match key_binder {
+            // A family's body read at a `FullMap`'s key is a variable until the family resolves
+            // (`keyed_access_types`), and a variable names no binder yet, so the discharge is
+            // suspended on it rather than judged vacuous.
+            Some(binder) if matches!(codomain, Type::Infer(_)) => {
+                Subst::discharge(binder.clone(), key.clone_preserving_ids())
+                    .apply_type_in(&mut self.solver, codomain)
+            }
             Some(binder) => {
                 crate::ccl::subst::discharge_codomain_in(&mut self.solver, binder, key, codomain)
             }
