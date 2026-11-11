@@ -1330,20 +1330,6 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             }
         }
 
-        // ANF defer-returning Compose source: when the first element of a Compose
-        // (i.e. the for-loop iteration source) is itself a defer-returning
-        // expression, wrap it in a fresh `let __for_src_N = source` binding so
-        // that `lift_defer` can physically rename the feed place its inner `Defer` declares,
-        // preventing two same-named `__result` defers from coexisting in
-        // `channelize`. Re-running `inline_impl` on the wrapping `Let`
-        // triggers the defer lift on the new binding.
-        TypedExprNode::Compose(terms) => TypedExprNode::Compose(
-            terms
-                .into_iter()
-                .map(|term| inline_impl(term, scope))
-                .collect(),
-        ),
-
         TypedExprNode::Lambda { params, body } => {
             let body = scope.under_params(&params, |scope| inline_impl(*body, scope));
             TypedExprNode::Lambda {
@@ -2372,6 +2358,19 @@ mod tests {
         })
         .with_ty(int.clone());
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn a_let_inside_a_compose_element_is_inlined() {
+        // (let f = id in f) ≫ g  becomes  id ≫ g
+        let fun_ty = Type::fun(Type::Base(BaseType::Int), Type::Base(BaseType::Int));
+        let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
+        let g = TypedExpr::var("g").with_ty(fun_ty.clone());
+        let f = TypedExpr::var("f").with_ty(fun_ty.clone());
+        let source = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), f);
+        let expr = TypedExpr::compose(vec![source, g.duplicate()]).with_ty(fun_ty.clone());
+        let result = inline_compute_lambdas(expr);
+        assert_eq!(result, TypedExpr::compose(vec![id_expr, g]).with_ty(fun_ty));
     }
 
     #[test]
