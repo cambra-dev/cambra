@@ -720,7 +720,7 @@ fn coalesce_compact_go(
         let c = coalesce_compact_go(solver, &cf.codomain, polarity, scope)?;
         // The domain, materialized contravariantly. At a `Data` position the atoms are
         // *alternatives* — one candidate each (see `denoted_domains`) — and a
-        // `DomainConflict` reads them the same way, since naming both is the whole content
+        // `DomainJoinConflict` reads them the same way, since naming both is the whole content
         // of its diagnostic. Everywhere else they are a collision, which
         // `coalesce_compact_go` reports.
         let candidates: Vec<Type> = if (cf.kind.is_data() || cf.domains_disagree)
@@ -1641,8 +1641,8 @@ mod tests {
         let solver = &mut Solver::new();
         // A fresh var equated to a refined type (both bounds) must coalesce
         // *carrying* the refinement, not drop it to the bare base. Solver-level
-        // property: equality bounds may still arise (e.g. `bind_annotation`,
-        // `require_eq` on list elements), so refinements must survive them.
+        // property: a refinement survives an equality bound, whichever caller
+        // constrains a variable from both sides.
         let p = 1;
         let v = fresh_var(solver, 0);
         let refined_int = refined(prim(BaseType::Int), p);
