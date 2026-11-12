@@ -9,8 +9,8 @@
 //! to the commit engine rather than the induction store. A standalone
 //! transaction is one commit over a synthesized singleton source. Writes and
 //! reads inside the block run with `in_tx_body = true`, so a bare mutable variable read is
-//! a snapshot (a bare mutable variable read *outside* a block is the rejected out-of-block
-//! read) and an assignment is a write; a nested `with begin():` is rejected. A
+//! a snapshot and an assignment is a write; a bare mutable variable read outside a
+//! transaction is rejected, and so is a nested `with begin():`. A
 //! block that only reads is a transaction too; trailing sibling `<<` feeds are
 //! request-indexed replies (see `lower_transaction_loop`).
 

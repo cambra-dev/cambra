@@ -246,9 +246,9 @@ subset of `0..4`.
 ## Surface language
 
 The surface syntax and the behaviour a programmer observes — `:=` mutation, `with begin():`
-transactions, the read rules (read-your-writes, the trailing induction read, the `Txn`
-block-read rule), feeds as the append-law sibling of mutation, `await_final`, and the
-ordering-and-concurrency contract — are specified in the
+transactions, the read rules (read-your-writes, the trailing induction read, reading a `Txn` mutable
+variable only inside a transaction), feeds as the append-law sibling of mutation, `await_final`, and
+the ordering-and-concurrency contract — are specified in the
 [CHL spec, "Mutability, transactions, and feeds"](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds).
 This document specifies the **realization**: how lowering, `mut_elim`, `channelize`, planning, and the
 runtime engines eliminate all of it into pure dataflow. The spec is the observable contract;
@@ -268,15 +268,14 @@ Two surface facts are load-bearing for the realization and worth restating here:
   their transaction](#replies-ride-their-transaction)). The one read that waits for the whole
   history instead is [`await_final`](#await_final).
 
-> **Design commitment — transactional mutability is unordered.** There is no
-> ordering guarantee between transactions on the same `Txn` variable beyond the existence of *a*
-> commit order the runtime picks; a program may not assume one transaction serializes before
-> another, and nothing in the compiler or engine should impose such an order. The read of a block
-> that only reads is the direct consequence, **not a defect**: a trailing `with begin(): out <<
-> balance` after a loop may take its tick before the loop's first commit and read the seed. The
-> only ways a `Txn` value interacts with
-> the world are: read/written **inside** a `with begin():` (rejected outside one — as a feed RHS or
-> anywhere else), or observed as a definite committed value through
+> **Design commitment — transactional mutability is unordered.** There is no ordering guarantee
+> between transactions on the same `Txn` variable beyond the existence of *a* commit order the
+> runtime picks; a program may not assume one transaction serializes before another, and nothing in
+> the compiler or engine should impose such an order. The read of a transaction that only reads is
+> the direct consequence, **not a defect**: a trailing `with begin(): out << balance` after a loop
+> may take its tick before the loop's first commit and read the seed. The only ways a `Txn` value
+> interacts with the world are: read/written **inside** a `with begin():` (rejected outside one — as
+> a feed RHS or anywhere else), or observed as a definite committed value through
 > [**`await_final`**](#await_final) — the single sanctioned terminal read. Do not add
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
@@ -607,7 +606,7 @@ ordering dependencies, an arrival's on every commit whose output was sent before
 by allocating a commit time to each transaction it validates ([Every transaction takes a
 tick](#every-transaction-takes-a-tick)).
 
-Multi-variable atomic blocks produce one shared record `{time, writes: {𝑘₁: 𝑉₁, …}}` per commit,
+Multi-variable transactions produce one shared record `{time, writes: {𝑘₁: 𝑉₁, …}}` per commit,
 and each variable's history reads it through a per-key view — atomicity by construction, since one
 record either exists or does not. Each key's write in that record is `` `fired(𝑣) `` where the
 transaction writes it and `` `idle `` where it does not, so the per-key view's
@@ -768,25 +767,25 @@ such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for
 
 ### How many commit stores a program has
 
-**One per set of mutable variables a `with begin():` block relates** — not one per program, and
+**One per set of mutable variables a transaction relates** — not one per program, and
 not one per mutable variable. `transact_phase::partition_keys` computes the partition; each part
 becomes its own `LetRec`, its own `Transact{domain: Txn}`, and its own `CommitOperator`. The
 induction path partitions the same way: `mut_elim::transform_loop` emits one letrec per loop.
 
-A block is what forces mutable variables together, for two reasons that coincide on the block's
-footprint, which its body's type states
+A transaction is what forces mutable variables together, for two reasons that coincide on its
+footprint, which its block's body's type states
 ([type-inference.md, "Block footprints"](type-inference.md#block-footprints)). The store is not a
 user-facing concept: the
 [CHL spec's ordering model](../../../docs/chl-spec.md#85-ordering-and-concurrency) says only that
-two blocks are ordered when they mention a mutable variable in common, and that blocks sharing no
-variable are unordered. The partition is how that is realized — a program never has to reason
-about it.
+two transactions are ordered when they mention a mutable variable in common, and that transactions
+sharing no variable are unordered. The partition is how that is realized — a program never has to
+reason about it.
 
-- **Atomicity.** A block produces one commit record, whether or not it writes, so every key it
+- **Atomicity.** A transaction produces one commit record, whether or not it writes, so every key it
   *writes* advances at one tick, and every key it *reads* is read at that tick's snapshot.
   `{reads ∪ writes}` is therefore one store — which is why the `limit` a guard consults is
   in the same store as the `total` it guards, though nothing writes `limit`, and why two
-  variables a block only reads share a store.
+  variables a transaction only reads share a store.
 
 Nothing else forces sharing. Two consequences are observable:
 
@@ -797,10 +796,10 @@ Nothing else forces sharing. Two consequences are observable:
 - **Commit clocks.** Unrelated mutable variables share no commit order, so nothing imposes an
   interleaving between transactions that never interact.
 
-A mutable variable **no block mentions** is not a key of any store. Nothing can advance it or
+A mutable variable **no transaction mentions** is not a key of any store. Nothing can advance it or
 read it at a snapshot, so its `await_final` resolves to its seed (`resolve_writer_free_awaits`). A
-variable some block only reads is a key of that block's store: nothing writes it, so its history
-holds its seed at every tick.
+variable some transaction only reads is a key of that transaction's store: nothing writes it, so its
+history holds its seed at every tick.
 
 **Placement.** `plan_store` plans each store (its keys' history bindings, its writers'
 commit records, its taps) and `splice_stores` places them in one spine walk. A store's
@@ -809,17 +808,17 @@ and above everything that reads its keys. Each spine statement gets a **level**:
 reads no store, else one past the last store it reads, transitively through statements
 already carried. Level 0 keeps its place above every letrec; the rest ride inside the
 store they read. A statement cannot read two stores at once, which is what makes the
-level well-defined — reading two mutable variables together is a block, and the partition put
+level well-defined — reading two mutable variables together is a transaction, and the partition put
 those keys in one store so the read has one snapshot to come from.
 
 "Reads a store" means *names anything that store's body binds*: a key, a history binding, or a
-**defer fed inside the store**, an in-block feed whose tap the store's body binds. The defer has no
-fallback: a key left above the letrec would still find its seed introduction, whereas a defer fed
-only inside the store exists nowhere else. That is also why an effect statement counts for the
-transitive step — it binds no name, but it contributes to one. A carried statement also provides the
-mutable variables it writes: a loop that reads a block's value is carried into the block's store,
-and a statement after it reading the loop's accumulator stays after it, inside the store, rather
-than reading the accumulator's seed above the letrec.
+**defer fed inside the store**, a feed inside a transaction whose tap the store's body binds. The
+defer has no fallback: a key left above the letrec would still find its seed introduction, whereas a
+defer fed only inside the store exists nowhere else. That is also why an effect statement counts for
+the transitive step — it binds no name, but it contributes to one. A carried statement also provides
+the mutable variables it writes: a loop that reads a block's value is carried into the block's
+store, and a statement after it reading the loop's accumulator stays after it, inside the store,
+rather than reading the accumulator's seed above the letrec.
 
 The folded cross-domain induction loops (`CrossDomain`) get a level of their own, by the
 same rule. Outermost is the usual answer and what the invariant demands — an accumulator a
@@ -1067,30 +1066,32 @@ incr::respond(incr_replies)
 get::respond(get_replies)
 ```
 
-Note the mix: `balance` is transactional; `cnt` is a plain induction accumulator whose write here sits
-*inside* the transaction block. **In the model** this is legal — `cnt`'s writes sequence on the incr
-loop's induction domain, independent of the commit order, so `cnt` does not join `balance` in the
-atomic commit (it is absent from `incr_commits` below). Writing an induction accumulator inside a
-`with begin():` block **is implemented for a bare, top-level write**: the transaction phase partitions
-the block by mutable variable domain, lifting each top-level-spine induction `MutWrite` onto the enclosing loop
-as its own recurrence while the mutable variable writes form the commit decision. Because the write is lifted
-out entirely, block placement is *inert* for it — a bare in-block induction write is **exactly the
-out-of-block form** (it fires once per iteration unconditionally, independent of whether the co-located
-transaction commits). A **guarded** in-block induction write (`if q: cnt += 1`) is a different matter:
+Note the mix: `balance` is transactional; `cnt` is a plain induction accumulator whose write here
+sits *inside* the transaction block. **In the model** this is legal — `cnt`'s writes sequence on the
+incr loop's induction domain, independent of the commit order, so `cnt` does not join `balance` in
+the atomic commit (it is absent from `incr_commits` below). Writing an induction accumulator inside
+a `with begin():` block **is implemented for a bare, top-level write**: the transaction phase
+partitions the transaction by mutable variable domain, lifting each top-level-spine induction
+`MutWrite` onto the enclosing loop as its own recurrence while the mutable variable writes form the
+commit decision. Because the write is lifted out entirely, its placement inside a transaction is
+*inert* — a bare induction write inside a transaction is **exactly the form outside one** (it fires
+once per iteration unconditionally, independent of whether the co-located transaction commits). A
+**guarded** induction write inside a transaction (`if q: cnt += 1`) is a different matter:
 committing it only when the transaction commits needs commit-gated carry-forward (the value-`Case`
-machinery upstack), so today it is **rejected** (`check_no_guarded_induction_write_in_block`) rather than
-silently lifted with the wrong (unconditional) semantics. The lift also constrains where the written
-value is bound: it leaves the block carrying the block `let` definientia it names, so a definiens
-bound before a write the lift crosses would report that write's value rather than the one it took,
-and that block is rejected too (`check_no_induction_write_reading_past_a_write`). A value bound
-after the write it reads travels unchanged, since the lift preserves the relative order of the
-writes it moves. A binding the lift takes the last consumer of leaves with it: what stays behind
-is the block's footprint and the set of accumulators its decision reads, so a read-binding left
-standing would claim a read the block no longer makes. A commit *decision* that reads an induction
-accumulator (`balance += cnt`) **is also implemented** — the accumulator is threaded through the
-writer source and the commit engine co-iterates it (see [Reading an induction accumulator in a
-commit decision](#reading-an-induction-accumulator-in-a-commit-decision)). (A write to `balance`
-*outside* a `with begin():` block is rejected in both the model and the implementation.)
+machinery upstack), so today it is **rejected** (`check_no_guarded_induction_write_in_txn`) rather
+than silently lifted with the wrong (unconditional) semantics. The lift also constrains where the
+written value is bound: it leaves the block carrying the block `let` definientia it names, so a
+definiens bound before a write the lift crosses would report that write's value rather than the one
+it took, and that block is rejected too (`check_no_induction_write_reading_past_a_write`). A value
+bound after the write it reads travels unchanged, since the lift preserves the relative order of the
+writes it moves. A binding the lift takes the last consumer of leaves with it: what stays behind is
+the transaction's footprint and the set of accumulators its decision reads, so a read-binding left
+standing would claim a read the transaction no longer makes. A commit *decision* that reads an
+induction accumulator (`balance += cnt`) **is also implemented** — the accumulator is threaded
+through the writer source and the commit engine co-iterates it (see [Reading an induction
+accumulator in a commit decision](#reading-an-induction-accumulator-in-a-commit-decision)). (A write
+to `balance` *outside* a `with begin():` block is rejected in both the model and the
+implementation.)
 
 After mut_elim (with `IncrIdx`/`GetIdx` the two request-source domains):
 
@@ -1131,7 +1132,7 @@ Reading it off:
   all the same: `begin_get(𝑟)` places request `𝑟`'s read in the commit order, and `balance(𝑡)` reads
   the snapshot there. Its record writes nothing, so `balance`'s history skips it.
 - **`get_resps`** — the reply for `𝑟` is `get_commits(𝑟)`'s, keyed by the GET request, as every
-  in-block reply is ([Replies ride their transaction](#replies-ride-their-transaction)).
+  reply inside a transaction is ([Replies ride their transaction](#replies-ride-their-transaction)).
   **External consistency** follows from the commit order and the arrival edge of
   [8.5 Ordering and concurrency](../../../docs/chl-spec.md#85-ordering-and-concurrency): a GET
   issued once a POST's `ok`-reply
@@ -1149,9 +1150,9 @@ this section states how the letrec model *delivers* them.
   total order, and each transaction reads exactly the prefix strictly before its own time.
   Optimistic concurrency — snapshots, backward validation, retry — is engine implementation,
   correct iff observationally equivalent to the serial denotation.
-- **Atomicity is representational**: one commit record per block. There is no partially visible
-  commit because no term denotes one.
-- **Read-your-writes** within a block is `let` shadowing inside the record body.
+- **Atomicity is representational**: one commit record per transaction. There is no partially
+  visible commit because no term denotes one.
+- **Read-your-writes** within a transaction is `let` shadowing inside the record body.
 - **Deny** (`if` around a write, no path taken) leaves every write of the decision `` `idle ``;
   `get_prev_txn` skips it. A denied transaction takes a tick and contributes no visible write and
   no reply. A write is `` `fired(𝑣) `` exactly where the transaction writes `𝑣`, so a write the
@@ -1199,12 +1200,12 @@ is why dispatch on the sequencing domain is load-bearing (not an optimization):
   observationally equivalent to that denotation. Disjoint footprints commit concurrently.
 
 **How the program-start-anchored case is realized.** A standalone `with begin():` or a literal-list
-loop depends only on program start, which — being a single event — imposes no order among the blocks it
-triggers (the spec's ordering model), so their commit order is unconstrained. The engine realizes that
-freedom through its serialization choice (`drain_start`); any serialization the model admits is a
-correct outcome. This is why the batch programs in `tests/it/compilation_pipeline/transactions.rs`
-pass only because their bodies are commutative — they add no edge that distinguishes their commit
-order, so they are effectively engine tests.
+loop depends only on program start, which — being a single event — imposes no order among the
+transactions it triggers (the spec's ordering model), so their commit order is unconstrained. The
+engine realizes that freedom through its serialization choice (`drain_start`); any serialization the
+model admits is a correct outcome. This is why the batch programs in
+`tests/it/compilation_pipeline/transactions.rs` pass only because their bodies are commutative —
+they add no edge that distinguishes their commit order, so they are effectively engine tests.
 
 **Open / under-specified.** Two genuine model questions remain: the merge order of a feed `++`-union
 across multiple feeders (or several feeds in one body), and the multi-writer commit-stream merge order
@@ -1268,11 +1269,11 @@ recognition.
   prefix.
 - **`StoreValueStream`** — projects one key's commit-value stream, commit time ⇀ `V`, by folding the
   store changelog, on the axis the key's registration fixes: a mutable variable's **carry** stream
-  gains a position at every commit tick; an **in-block reply tap**
-  (`out << e` inside a block) appears only at the ticks that wrote it, each value paired with the
-  item it answers, which `RekeySorted` re-keys it by. The terminal read
-  [`await_final`](#await_final) does not come through here: it is `final_read`, compiling to
-  `StoreFinalRead`, which samples the key once its own writers have drained.
+  gains a position at every commit tick; a **reply tap inside a transaction** (`out << e` inside a
+  `with begin():` block) appears only at the ticks that wrote it, each value paired with the item it
+  answers, which `RekeySorted` re-keys it by. The terminal read [`await_final`](#await_final) does
+  not come through here: it is `final_read`, compiling to `StoreFinalRead`, which samples the key
+  once its own writers have drained.
 
 The two loop engines are **not interchangeable**: the commit operator is built for an open commit
 clock and mis-drives an incremental/live source, while the induction accumulator is the ordered loop recurrence.
@@ -1391,13 +1392,12 @@ an explicit [`await_final`](#await_final).)
 
 ### Replies ride their transaction
 
-A `<<` inside a block rides the writer decision as a `__to_<defer>` tap, committed
-atomically with the block's writes. It is **sequenced after the commit** and **gated**: a denied
-transaction (`if 𝑝:` false) writes nothing and emits no tap, replying nothing. A block that only
-reads replies the same way: `with begin(): resp << balance` is a transaction whose decision
-writes nothing and fires the tap. The tap may read
-an induction accumulator (`resp << cnt`), which composes with the commit-decision co-iteration
-above.
+A `<<` inside a block rides the writer decision as a `__to_<defer>` tap, committed atomically with
+the transaction's writes. It is **sequenced after the commit** and **gated**: a denied transaction
+(`if 𝑝:` false) writes nothing and emits no tap, replying nothing. A block that only reads replies
+the same way: `with begin(): resp << balance` is a transaction whose decision writes nothing and
+fires the tap. The tap may read an induction accumulator (`resp << cnt`), which composes with the
+commit-decision co-iteration above.
 
 A reply is keyed by the item its transaction ran for, the key the site's commit records carry:
 `plan_store` binds ``tap = commits_j ≫ .decision ≫ .field : 𝐼 ⤇
@@ -1417,9 +1417,9 @@ item's reply, and the key of an item that replied nothing once the site finishes
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
 `RekeySorted`).
 
-A sibling reply outside the block (`resp << cnt`) rides the induction domain and fires every
+A sibling reply outside the transaction (`resp << cnt`) rides the induction domain and fires every
 iteration regardless of commit: request-indexed and value-correct, but not commit-ordered. To gate
-or commit-order a reply, put it in the block.
+or commit-order a reply, put it inside the transaction.
 
 ### A block in value position
 
@@ -1510,7 +1510,8 @@ loop reads the values its store commits while the store reads the loop's accumul
 
 A condition cannot read a transactional variable: a `Txn` variable is read only inside a `with
 begin():` block (the CHL spec, [reads](../../../docs/chl-spec.md#83-reads)). A check against a
-variable is written inside the block, where the snapshot it reads is the one the block commits on.
+variable is written inside the block, where the snapshot it reads is the one the transaction commits
+on.
 
 `refuse_conditional_sites` refuses, before the phase and at the block:
 
@@ -1527,14 +1528,14 @@ variable is written inside the block, where the snapshot it reads is the one the
 ### A block reading another block's value
 
 A site whose block or condition reads the value of an earlier site in its loop's body runs at a
-position once that block has committed its value there. The value at an item is
+position once the earlier site's transaction has committed its value there. The value at an item is
 final at that commit, so the later site's source carries it: `restrict_to_path` makes the source
 `λ ξ → (source(ξ), __values(ξ), …)` and the item binder a tuple, from which the block and its
 condition bind the loop's item and each value they read. Outside a loop a block's value is bound
 once on the top-level spine and read where it stands.
 
 The condition gates the source, as every branch's does ([A block in a
-branch](#a-block-in-a-branch)). Where the two blocks share a store, that store's `letrec`
+branch](#a-block-in-a-branch)). Where the two sites share a store, that store's `letrec`
 computes the value the condition reads, so no type of the site could name it. A feed's channel
 gates its values on similar grounds ([A condition the channel's type cannot
 state](#a-condition-the-channels-type-cannot-state)).
@@ -1561,11 +1562,12 @@ position](#a-block-in-value-position) describes, with the decision gated on the 
 
 - `committed = __v ▷ variant_is(`__ok)`, over the value the block feeds to its `__block_value`
   defer.
-- Each write fires on `committed` and its own path, so an aborted block writes nothing.
-- Each tap other than the value's fires on `committed` and its own path, so an aborted block sends
-  no output. The value's tap fires on every path, so the code after the block reads every outcome.
+- Each write fires on `committed` and its own path, so an aborted transaction writes nothing.
+- Each tap other than the value's fires on `committed` and its own path, so an aborted transaction
+  sends no output. The value's tap fires on every path, so the code after the block reads every
+  outcome.
 
-An aborted block takes a tick like any other transaction, at which it writes nothing.
+An aborted transaction takes a tick like any other, at which it writes nothing.
 
 In a loop, the block's outcome is a value the loop iterates, so a clause that feeds is a feed under
 a condition reading a block's value, whose channel gates its values as [A block in value
@@ -1607,10 +1609,10 @@ write footprint contains it has drained — `Tile::Store`'s `closed_keys`, compu
 own keys from the per-writer write sets `CommitOperator` is built with. That is never later than the
 store's own `terminal`, which waits for every writer, and earlier whenever a writer that cannot
 write the key is still running. `StoreFinalRead`'s gate is that fact or the store's closure, so
-`await_final(𝑥)` settles while a variable `𝑥` shares a block with is still committing, which is
-what the contract asks for. The static footprint is the right input: a conditional write
-(`if 𝑝: 𝑥 := …`) keeps `𝑥` in its block's footprint, so a block that *might* write it keeps it
-open.
+`await_final(𝑥)` settles while a variable `𝑥` shares a transaction with is still committing, which
+is what the contract asks for. The static footprint is the right input: a conditional write
+(`if 𝑝: 𝑥 := …`) keeps `𝑥` in its transaction's footprint, so a transaction that *might* write it
+keeps it open.
 
 No projection reduces on that fact. Every projection of a key's history gains a position at a tick
 the store allocates, so nothing narrower than `terminal` says its positions are done. Per-key
@@ -1618,9 +1620,9 @@ closure is a statement about the key, which the terminal read consults directly 
 some stream's `domain_predicate`.
 
 A key **no writer site writes** never reaches the operator. `resolve_writer_free_awaits` replaces
-its await with its seed, its write history being statically empty. That covers a variable no block
-mentions and a variable some block only reads — a footprint key under `{reads ∪ writes}`, whose
-runtime completion would otherwise wait on writers that cannot write it
+its await with its seed, its write history being statically empty. That covers a variable no
+transaction mentions and a variable some transaction only reads — a footprint key under
+`{reads ∪ writes}`, whose runtime completion would otherwise wait on writers that cannot write it
 (`a_read_only_mentioned_key_completes_while_a_live_writer_runs`).
 
 `resolve_await_finals` mints the read at the await's own site, and placement then needs no
@@ -1649,17 +1651,17 @@ right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only
   from its final value — compile.
 
 **That check is per store and the rule is per variable.** `await_final(𝑥)` completes on 𝑥's own
-writers, so a block writing only a store-mate of 𝑥 is well-founded and refused anyway: one store is
-one recurrence, and `final_read` is not a causal accessor into it. Reaching the stated rule through
-𝑥 itself is what `check_await_final_linearity` forbids first, so every program this check rejects is
-one the stated rule permits. Narrowing it means splitting a store at a key's closure point; until
-then the refusal is a compile error rather than a wrong answer
-(`a_block_writing_only_a_read_only_store_mate_of_an_await_rejected`).
+writers, so a transaction writing only a store-mate of 𝑥 is well-founded and refused anyway: one
+store is one recurrence, and `final_read` is not a causal accessor into it. Reaching the stated rule
+through 𝑥 itself is what `check_await_final_linearity` forbids first, so every program this check
+rejects is one the stated rule permits. Narrowing it means splitting a store at a key's closure
+point; until then the refusal is a compile error rather than a wrong answer
+(`a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected`).
 
-**A mutable variable no `with begin():` block mentions** is a key of no store, so it has no history
-binding to read and its await resolves to the seed directly (`resolve_writer_free_awaits`) — the
-empty-history case, known empty statically. An all-deny history is the other case: it does build a
-store, and its `final_read` reports the seed, since nothing was written over it.
+**A mutable variable no transaction mentions** is a key of no store, so it has no history binding to
+read and its await resolves to the seed directly (`resolve_writer_free_awaits`) — the empty-history
+case, known empty statically. An all-deny history is the other case: it does build a store, and its
+`final_read` reports the seed, since nothing was written over it.
 
 ## Not yet implemented
 
@@ -1815,8 +1817,8 @@ conditionals multiply, so a block with two independent `if`s has four paths. Eac
 carries a **path condition** — the conjunction of the guards it took, each `elif` guard first-match
 adjusted (`π̂ᵢ = 𝑔ᵢ ∧ ¬𝑔₀ ∧ … ∧ ¬𝑔ᵢ₋₁`). A path condition is a `Bool` expression over the
 transaction's *snapshot* alone — resolved through whatever the path has already written
-(read-your-writes), but never reading a later commit tick, which is what keeps the whole block one
-serialization point. The block's **spine** — the statements outside every
+(read-your-writes), but never reading a later commit tick, which is what keeps the whole transaction
+one serialization point. The block's **spine** — the statements outside every
 `if` — is the path condition `true`; descending into an arm narrows it to `path ∧ π̂`. The walk
 builds the conjunction from the inside out: a path `𝑝` within the arm leaves it as
 `Case[π̂ → 𝑝; true → false]`, so `𝑝` is evaluated only where `π̂` holds. Paths are
@@ -1847,10 +1849,10 @@ arm recording its paths relative to itself, and the block denotes
 The per-key merges are value-selecting `Case`s over the snapshot inside the writer lambda, compiled
 to the **value-preserving `filter_values` union-of-restricts** (`⧺ᵢ filter_values(π̂ᵢ) ≫ eᵢ`; the
 retired eager `FunctionDef::Select` is gone) — so a **partial op** (`//`, `%`) in a merge value is
-evaluated only where its guard holds, never at a rejected position. The block stays **one decision
-variant per transaction** — per-path writer sites are unsound (a path
-predicate reads the snapshot, which exists only at the commit tick; one `begin()` is one
-serialization point; multi-key read-your-writes needs one snapshot and one write-set).
+evaluated only where its guard holds, never at a rejected position. The walk emits **one decision
+variant per transaction** — per-path writer sites are unsound (a path predicate reads the snapshot,
+which exists only at the commit tick; one `begin()` is one serialization point; multi-key
+read-your-writes needs one snapshot and one write-set).
 
 A conditional feed under genuine cross-key *routing* fires only on its own route. A feed under one
 arm would otherwise ride the transaction's (broader) commit and over-fire on a sibling route's
@@ -1867,18 +1869,18 @@ value reading the payload answers on its own arm's positions only. Under the tag
 `` `fired `` positions and the value is asked for nowhere else, so `` out << v `` inside
 `` case `data(v): `` compiles beside an accumulator the other arms write.
 
-A write key joins the *read* set only where the block reads it (`transact_phase::block_keys`): a
-read-modify-write reads it through its type, a read after the block's own write reads it where a
-path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared
-`m := insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot,
-though its type writes `m` and reads none of it. A key written conditionally and never read (an
-absolute `k := 𝑒` inside a `Case` arm), or written on no path at all (a write a clause declares),
-stays write-only: a path that leaves it alone writes nothing to it, so a commit to it by another
-transaction does not make this one stale.
+A write key joins the *read* set only where the transaction reads it (`transact_phase::block_keys`):
+a read-modify-write reads it through its type, a read after the transaction's own write reads it
+where a path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared `m :=
+insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot, though its
+type writes `m` and reads none of it. A key written conditionally and never read (an absolute `k :=
+𝑒` inside a `Case` arm), or written on no path at all (a write a clause declares), stays write-only:
+a path that leaves it alone writes nothing to it, so a commit to it by another transaction does not
+make this one stale.
 
-**A leading deny is ordinary.** A block that denies (matches no writing/feeding guard) at the first
-transaction leaves the store's first write to a later tick, which no read has to accommodate: a
-block that reads may take its tick before any write and see the seed, and `await_final`
+**A leading deny is ordinary.** When a site's first transaction denies (matches no writing/feeding
+guard), the store's first write falls to a later tick, which no read has to accommodate: a
+transaction that reads may take its tick before any write and see the seed, and `await_final`
 reduces the whole history whatever order the commits land in
 (`tx_if_elif_leading_deny`).
 

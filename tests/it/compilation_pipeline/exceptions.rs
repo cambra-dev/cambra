@@ -1147,7 +1147,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int:
             pass
     await_final(pool) + n
-"}, "undoing such a write when the exception aborts the block is not compiled yet")]
+"}, "undoing such a write when the exception aborts the transaction is not compiled yet")]
 #[case::a_block_mentioning_no_variable_that_feeds(indoc! {"
     out: Feed(_)
     for r in [10, 20, 5]:
@@ -1171,7 +1171,7 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
 }
 
 /// An exception escaping a block that only reads sends none of its outputs, as a writing
-/// block's abort does: the block is a transaction of `pool`'s store.
+/// transaction's abort does: the block is a transaction of `pool`'s store.
 #[test]
 fn escaping_a_reading_block_sends_no_output() {
     check_sink(
@@ -1199,7 +1199,7 @@ fn escaping_a_reading_block_sends_no_output() {
 
 /// An exception escaping a block sends none of the outputs inside it, and the code after the
 /// block reads the outcome: the clause that catches it runs, or the value where none escaped.
-/// The aborted block, at item 1, sends nothing.
+/// The aborted transaction, at item 1, sends nothing.
 #[test]
 fn escaping_a_block_sends_no_output() {
     check_sink(

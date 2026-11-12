@@ -730,12 +730,12 @@ variable `x` bound outside the loop, an accumulator update made directly or by a
 either, `Effect`, `Write(*)` or `Raise(*)`, is ordered. A comprehension whose element, generator or
 guard may raise is ordered the same way. Appends, reads, commits and `WriteTxn(x)` order
 nothing: appends commute, and a read of an accumulator is sequenced by the writes it reads. A
-`with begin():` block in the body commits by the event that triggers it, and its writes to
+transaction in the body commits by the event that triggers it, and its writes to
 transactional variables take effect in commit order, which the transaction engine decides at run
 time, not in the source's position order
 ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)). A read of a transactional variable
 sees whichever commits come before its own transaction in that order ([8.3 Reads](#83-reads)).
-So a loop whose iterations only run blocks over transactional variables is unordered, and its
+So a loop whose iterations only run transactions over transactional variables is unordered, and its
 source's positions need no order:
 
 ```python
@@ -3912,12 +3912,13 @@ footprints and `await_final` dependencies even when the body makes no assignment
   grows as transactions commit after the top level has run, so no scope ends it: a read of `x`
   requires `Transaction` and `ReadTxn(x)`, a write requires `Transaction` and causes `WriteTxn(x)`,
   and no construct discharges `ReadTxn(x)` or `WriteTxn(x)`.
-- **A block's transactional capabilities are its footprint.** The `ReadTxn(x)` and `WriteTxn(x)`
-  of a `with begin():` block's body name the variables the block reads and writes, which decide
-  the blocks it commits in an order with ([8.5 Ordering and
-  concurrency](#85-ordering-and-concurrency)) and the blocks an `await_final` waits for
+- **A block's transactional capabilities are its transaction's footprint.** The `ReadTxn(x)` and
+  `WriteTxn(x)` of a `with begin():` block's body name the variables its transaction reads and
+  writes, which decide the transactions it commits in an order with ([8.5 Ordering and
+  concurrency](#85-ordering-and-concurrency)) and the transactions an `await_final` waits for
   ([8.6 `await_final`](#86-await_final)). A body holds no `RunTransaction`, so its capabilities are
-  one block's, while a function's clause holds those of every block it runs. A written clause
+  one transaction's, while a function's clause holds those of every transaction it runs. A written
+  clause
   counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x` for
   these rules whether or not its body does, and one whose clause holds a top writes every variable
   the top holds.
@@ -4018,8 +4019,8 @@ Sources](#73-sources)), or calling a sink function, which takes a collection and
 causes `AffectWorld`. A call that sends a request out and returns the reply causes `AffectWorld` and
 requires `ObserveWorld`.
 
-No construct discharges `AffectWorld`. An output inside a `with begin():` block is sent only if the
-block commits ([8.4 Deferred collections](#84-deferred-collections)).
+No construct discharges `AffectWorld`. An output inside a `with begin():` block is sent only if its
+transaction commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 #### Exceptions
 
@@ -4103,9 +4104,9 @@ def checked_or_zero(qty):
   part, so an `except` clause whose `try` block causes such a top is an error. A function whose
   exceptions a caller catches states them, as `causes Raise(NotFound), Effect except Raise(*)`
   does.
-- **An exception escaping a `with begin():` block aborts the transaction.** None of the block's
-  writes commits and no output inside it is sent, and the exception continues outward. An exception
-  caught inside the block does not abort it.
+- **An exception escaping a `with begin():` block aborts the transaction.** None of the
+  transaction's writes commits and no output inside the block is sent, and the exception continues
+  outward. An exception caught inside the block does not abort the transaction.
 - **An exception escaping an iteration orders the iterations.** A `for` loop, or a comprehension
   whose element or condition may raise, raises the exception of its first raising iteration in
   position order, and nothing after that iteration takes effect. This is a dependency from one
@@ -5306,22 +5307,22 @@ for req in incr_reqs:
         balance += 1
 ```
 
-- `begin()` is the transaction marker. **All writes in one block commit
-  atomically** — the whole block's writes become visible together or not
+- `begin()` is the transaction marker. **All writes in one transaction commit
+  atomically** — the whole transaction's writes become visible together or not
   at all. There is no partially-visible commit.
 - Writes to a `Txn`-domain mutable variable are legal **only** inside a `with
   begin():` block, or in a function the block calls, which requires
   `Transaction` for them and gets it from the block (§8.7); a write that no
   block encloses is rejected (§8.3). A call inside a block of a function
-  that runs a block of its own is a disguised nested transaction.
-- **Nested transactions are rejected** — a block commits as one unit, so a
+  that runs a transaction of its own is a disguised nested transaction.
+- **Nested transactions are rejected** — a transaction commits as one unit, so a
   `with` inside it has no coherent meaning.
 - A block causes `RunTransaction`, and its body supplies `Transaction` to what it calls. A body that
-  causes `RunTransaction`, directly or through a call, is the nested transaction above
-  ([Discharging requirements and effects](#discharging-requirements-and-effects)). An exception that
-  escapes the block aborts it: none of its writes commits and no output inside it is sent
-  ([Exceptions](#exceptions)). An aborted block still takes a commit position, at which it commits
-  nothing, so the commits after it are ordered as if it had committed.
+  causes `RunTransaction`, directly or through a call, is the nested transaction above ([Discharging
+  requirements and effects](#discharging-requirements-and-effects)). An exception that escapes the
+  block aborts the transaction: none of its writes commits and no output inside the block is sent
+  ([Exceptions](#exceptions)). An aborted transaction still takes a commit position, at which it
+  commits nothing, so the commits after it are ordered as if it had committed.
 - **Branch guards and tag dispatch.** A block may carry `if`/`elif`/`else`
   guards, more than one of them, and `match` dispatch. Each branch's
   writes are scoped to its own path: a write commits on the paths that reach it, so a write on
@@ -5370,14 +5371,14 @@ for req in withdraw_reqs:
     withdraw_resps << result
 ```
 
-- **The value is read in the block's snapshot,** after the writes its path made before it
+- **The value is read in the transaction's snapshot,** after the writes its path made before it
   (read-your-writes, [8.3 Reads](#83-reads)).
 - **Every path of a block in value position commits.** A path that writes nothing takes its place
   in the commit order as a deny does, which places its value there: where the bare `if p:` above
   fails, the transaction writes nothing and the code after the block still runs, with the value
   that path computed.
-- **The value is available once the block commits.** Inside a loop, each iteration binds its own
-  block's value, so a reply after the block is indexed by the iteration, as any reply outside a
+- **The value is available once the transaction commits.** Inside a loop, each iteration binds its
+  own block's value, so a reply after the block is indexed by the iteration, as any reply outside a
   block is ([8.4 Deferred collections](#84-deferred-collections)).
 - **A block that only reads transactional variables is a snapshot read.** It is a transaction like
   any other: it takes its place in the commit order and reads the snapshot there
@@ -5386,9 +5387,9 @@ for req in withdraw_reqs:
 
 ### 8.3 Reads
 
-- **In-context** (inside the mutating loop or block) — a bare reference is
+- **In-context** (inside the mutating loop or transaction) — a bare reference is
   the value at the current position: the previous iteration's value, or,
-  after a write earlier in the same iteration/block, the just-written
+  after a write earlier in the same iteration or transaction, the just-written
   value (**read-your-writes**).
 - **Trailing induction read** — after a `for` loop, a bare reference to an
   induction accumulator is its final value (or the pre-loop value if the
@@ -5402,14 +5403,14 @@ for req in withdraw_reqs:
 - **A `Txn` mutable variable is read only inside a `with begin():` block,** or in a function
   the block calls, which requires `Transaction` for it
   ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)).
-  A bare read that no block encloses is an error, and stays one: the block is what pins a
+  A bare read that no block encloses is an error, and stays one: the transaction is what pins a
   **snapshot-consistent** view, so that several mutable variable reads in one
-  block see one commit snapshot. A read that wants no snapshot is `await_final`, below.
-- **A block reads at its own place in the commit order.** Every transaction takes a place in
+  transaction see one commit snapshot. A read that wants no snapshot is `await_final`, below.
+- **A transaction reads at its own place in the commit order.** Every transaction takes a place in
   the commit order of the variables it mentions, whether or not it writes, and reads the
   commits before that place. A block that only reads is a transaction too:
-  `with begin(): resp << balance` reads `balance` as of its own place and replies as any block
-  does ([8.4 Deferred collections](#84-deferred-collections)).
+  `with begin(): resp << balance` reads `balance` as of its own place and replies as any
+  transaction does ([8.4 Deferred collections](#84-deferred-collections)).
   This is uniform whether the reader is a live request stream, a finite loop, or a standalone
   block.
 - **Terminal read — `await_final(x)`.** `await_final(x)` waits for `x`'s whole
@@ -5491,15 +5492,15 @@ explicit argument.
 Two feed shapes interact with transactions, and the difference is
 observable:
 
-- **Reply *inside* a block** (`out << e` within `with begin():`) rides the
+- **Reply *inside* a transaction** (`out << e` within `with begin():`) rides the
   commit: it is **sequenced after the commit** and **gated** — a denied
   transaction replies nothing — and is keyed by the iteration whose
   transaction fed it, so a request's reply answers that request.
-- **Reply *outside* the block** rides its own loop's domain and fires every iteration regardless of
-  commit — request-indexed, value-correct, but not commit-ordered. A reply of a block's value waits
-  for that block to commit, which every path of it does
+- **Reply *outside* the transaction** rides its own loop's domain and fires every iteration
+  regardless of commit — request-indexed, value-correct, but not commit-ordered. A reply of a
+  block's value waits for that block's transaction to commit, which every path of the block does
   ([A block is also the value it computes](#a-block-is-also-the-value-it-computes)). **To gate or
-  commit-order a reply, put it inside the block.**
+  commit-order a reply, put it inside the transaction.**
 
 ### 8.5 Ordering and concurrency
 
@@ -5525,7 +5526,7 @@ interleaved (or parallel) otherwise. The events:
   stay unordered.
 - **A data dependency forced by logic.** When logic reads a value another
   piece produces, the read depends on the write — read-your-writes in a
-  block, a commit decision reading a snapshot, a reply consuming its own
+  transaction, a commit decision reading a snapshot, a reply consuming its own
   commit record.
 
   Within one evaluation — the top level's, a block's, an iteration's or a call's — written order
@@ -5544,19 +5545,19 @@ interleaved (or parallel) otherwise. The events:
 
 Consequences a program may rely on:
 
-- **Commit order is not global.** Two `with begin():` blocks are ordered
+- **Commit order is not global.** Two transactions are ordered
   relative to each other only if they mention a mutable variable in common —
-  a shared variable is what makes one block's commit visible to the other. A
-  block mentions what its body's `ReadTxn(x)` and `WriteTxn(x)` name, its
+  a shared variable is what makes one transaction's commit visible to the other. A
+  transaction mentions what its block's body's `ReadTxn(x)` and `WriteTxn(x)` name, its
   footprint ([Discharging requirements and
   effects](#discharging-requirements-and-effects)).
-  Blocks with no variable in common are **unordered**: nothing in the
-  language imposes an order between them, and their transactions interleave
+  Transactions with no variable in common are **unordered**: nothing in the
+  language imposes an order between them, and they interleave
   freely. Two independent `for` loops relate their accumulators the same way.
-- **Commit order is not lexical order.** A block's trigger makes it eligible to run. Two blocks
-  do not commit in their written order unless a dependency orders them.
+- **Commit order is not lexical order.** A transaction's trigger makes it eligible to run. Two
+  `with begin():` blocks do not commit in their written order unless a dependency orders them.
 - **Commit order is not position order.** The iterations of a loop whose body
-  runs a block commit in the order the transaction engine decides, which
+  runs a transaction commit in the order the transaction engine decides, which
   need not be the loop source's position order; the loop is ordered only by
   what [Ordered loops](#ordered-loops) names. A loop that a
   non-transactional accumulator orders runs its iterations, and so their
@@ -5564,15 +5565,15 @@ Consequences a program may rely on:
 - **A clock reading orders nothing** (**[Decided]**). A `time::now()` reading is not an event,
   and commit order never consults one. A row an alarm source releases is a source arrival
   ([7.5 Time [Decided]](#75-time-decided)).
-- **Read-your-writes** within a block or iteration.
-- **Reply-after-commit / cross-endpoint monotonicity.** A reply fed inside a block depends on its
-  commit, and a request that arrives after the reply was sent depends on that commit in turn (the
-  arrival edge above). These edges, rather than the relative arrival order of independent
+- **Read-your-writes** within a transaction or iteration.
+- **Reply-after-commit / cross-endpoint monotonicity.** A reply fed inside a transaction depends on
+  its commit, and a request that arrives after the reply was sent depends on that commit in turn
+  (the arrival edge above). These edges, rather than the relative arrival order of independent
   requests, give the cross-endpoint guarantee: a client that sees `ok 2` then reads the counter
   observes `≥ 2`.
 - **Terminal vs. temporal reads.** `await_final` (and the trailing
-  induction read) wait for a history's *completeness*; a read in a block waits
-  only for the commits before its own transaction's place.
+  induction read) wait for a history's *completeness*; a read in a transaction waits
+  only for the commits before that transaction's place.
 - **A trigger alone imposes no order between iterations.** Program start makes a batch of
   transactions eligible without ordering them. Distinct source arrivals likewise order no loop
   whose body requires no order. The engine may choose any serialization consistent with the
@@ -5584,7 +5585,7 @@ Consequences a program may rely on:
 
 `await_final(x)` is a builtin call on a transactional mutable variable
 `x: Mut(V, Txn)`, an expression of type `V`: the mutable variable's **final
-committed value**, once every block that writes `x` has finished, or the
+committed value**, once every transaction that writes `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
 the trailing induction read (§8.3) and the completion event of the ordering
 model (§8.5) — the one read that waits for a `Txn` mutable variable's
@@ -5604,11 +5605,11 @@ error. That is what makes the completion event well-defined: the await closes
 `x`'s writer set at that point, so "final" names a fixed value. (A `for` loop's
 accumulator gets a terminal read for free because the loop has a lexical end; a
 mutable variable has none, so the barrier is drawn by consuming it.) The rule is
-about `x` alone — a later block that does not mention `x` is an ordinary
-transaction.
+about `x` alone — a later transaction that does not mention `x` is an
+ordinary one.
 
 **Nothing a writer of `x` needs may depend on `await_final(x)`**: the await
-completes only once every block writing `x` has finished, so such a dependency
+completes only once every transaction writing `x` has finished, so such a dependency
 is a cycle. Three positions are rejected — a writer's iteration source, a
 writer's decision body, and a transactional mutable variable's seed. Awaiting a
 mutable variable written *elsewhere* is an ordinary dependency between two
@@ -5637,21 +5638,21 @@ A writer that depends on `await_final(x)` through another module's public value 
 above, and an error at the write.
 
 One restriction unrelated to cycles: `await_final` may not appear inside a `with
-begin():` block, which reads its mutable variables bare as a snapshot; awaiting
-there would wait on the history that block extends.
+begin():` block. The transaction reads its mutable variables bare as a snapshot, and
+an await there would wait on the history that transaction extends.
 
-**Completeness is per variable.** `await_final(x)` waits for every block that
-may write `x` and for nothing else, so a mutable variable whose writing blocks
-are all finite settles while other variables — including ones `x` shares a block
-with — are still being written by a live source. If no block writes `x` at all,
-or every transaction denies, the await is `x`'s initializer.
+**Completeness is per variable.** `await_final(x)` waits for every transaction
+that may write `x` and for nothing else, so a mutable variable written by finitely
+many transactions settles while other variables — including ones `x` shares a
+transaction with — are still being written by a live source. If no transaction
+writes `x` at all, or every transaction denies, the await is `x`'s initializer.
 
 > **Current limitation.** The *rejection* rule is enforced slightly wider than
-> it is stated: a block's dependency on an `await_final` is refused when the
-> awaited variable merely shares a block with one the dependent block writes,
-> not only when that block writes the awaited variable itself. Reaching a
-> wrongly-refused program takes a dependency that comes back into a related
-> variable, and the refusal is a compile error, never a wrong answer.
+> it is stated: a transaction's dependency on an `await_final` is refused when
+> the awaited variable merely shares a transaction with one the dependent
+> transaction writes, not only when that transaction writes the awaited variable
+> itself. Reaching a wrongly-refused program takes a dependency that comes back
+> into a related variable, and the refusal is a compile error, never a wrong answer.
 
 ### 8.7 Transactions as contextual parameters
 

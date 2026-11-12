@@ -1,7 +1,7 @@
 //! Transactional stores (`Mut(V, Txn)` + `with begin():`) — the commit-operator
 //! path. Batch (finite-loop and standalone) single-variable transactions run
 //! end-to-end: `x: Mut(V, Txn)` folds into a commit store shared with the mutable variables
-//! some block relates it to, and each `with begin():` block is a writer.
+//! some transaction relates it to, and each `with begin():` block is a writer.
 //!
 //! **Reading a mutable variable: two constructs, and the difference is what these tests assert.** A
 //! mutable variable read inside a `with begin():` block, a block that only reads included, is a
@@ -55,9 +55,9 @@ fn check_compile_error(code: &str, needle: &str) {
 // leaves the order to the engine's serialization
 // (`drain_start`). The only context that pins commit order is a loop over a live
 // external stream (a `DataSource`), where real arrival order is a denotational
-// anchor. These blocks depend only on program start (no source arrival, no
+// anchor. These transactions depend only on program start (no source arrival, no
 // cross-transaction data dependence), and program start is a single event that
-// imposes no order *among* the blocks it triggers — so the event model *defines*
+// imposes no order *among* the transactions it triggers — so the event model *defines*
 // their commit order as mutually unordered, and the engine may serialize them any
 // way, correct under all of them. That is the contract, not a defect; see
 // `src/ccl/design/mutability.md` "Ordering and concurrency".
@@ -526,7 +526,7 @@ fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// Per-commit progress feeds (`out << e` *inside* the block)
+// Per-commit progress feeds (`out << e` *inside* the transaction)
 // ---------------------------------------------------------------------------
 
 /// A reply stream: `values` keyed by the positions of the items that replied. A feed inside
@@ -749,7 +749,7 @@ fn test_compound_txn_mut_var_field() {
     );
 }
 
-/// `out << pool` *inside* the block reports each transaction's committed
+/// `out << pool` *inside* the transaction reports each transaction's committed
 /// (read-your-writes) value: `pool - r` after the write — 90, 70, 40 for items 0, 1, 2. The
 /// feed rides the writer decision as a `to_out` tap, committed atomically with the mutable
 /// variable write and keyed by the item. Contrast `await_final(pool)` (one scalar, the
@@ -880,7 +880,7 @@ fn string_valued_store() {
 // Multiple reply feeds from one transaction
 // ---------------------------------------------------------------------------
 
-/// One writer feeds *two* distinct reply streams inside the same block; the
+/// One writer feeds *two* distinct reply streams inside the same transaction; the
 /// program returns both as a tuple. Each rides the writer decision as its own
 /// `__to_<defer>` tap and is read back keyed by item: `a` = 1,3,6 and `b` (sum
 /// of squares) = 1,5,14 over items 0,1,2.
@@ -955,13 +955,13 @@ fn reply_feed_under_one_route_does_not_overfire() {
     );
 }
 
-/// **Both arms feed** in a *committing* block: each arm writes the mutable variable `a`
+/// **Both arms feed** in a *committing* transaction: each arm writes the mutable variable `a`
 /// and replies on `out`. Both taps ride the same commit but must fire only on
 /// their own route — each carries its own `__fire` gate. x=1 → else (a += 100,
 /// out << 0); x=2 → if (a += 2, out << 2); x=3 → if (a += 3, out << 3). Every
 /// position commits (both arms write), so `out` is [0, 2, 3] keyed by item.
 #[test]
-fn both_arms_feed_in_committing_block() {
+fn both_arms_feed_in_committing_transaction() {
     check_tile(
         indoc! {r#"
             a: Mut(Int, Txn) := 0
@@ -979,7 +979,7 @@ fn both_arms_feed_in_committing_block() {
         // Both taps fan out into a tagged-union channel (each fires on its own
         // route): arm `out<<` is the `if` arm (x=2,3 → 2,3), arm `out<<#1` the
         // `else` (x=1 → 0). Same union shape as the read-only both-arms reply, over the
-        // committing-block feed indexing (cf. `reply_feed_under_one_route`).
+        // feed indexing of a committing transaction (cf. `reply_feed_under_one_route`).
         Tile::data_function(
             channel_union(
                 &["out<<", "out<<#1"],
@@ -1021,12 +1021,12 @@ fn ryw_of_conditionally_written_key_after_case() {
 }
 
 /// A **conditional feed in a `with begin():` block that only reads** — a conditional
-/// reply that reads a mutable variable (`if r > 1: resp << pool`). The block writes no
+/// reply that reads a mutable variable (`if r > 1: resp << pool`). The transaction writes no
 /// mutable variable, and its reply tap fires on the guard's path. `pool` is never written, so
 /// every snapshot holds its init (100), replied at the guard-passing positions (r = 2, 3 →
 /// domain 1, 2).
 #[test]
-fn conditional_reply_in_readonly_block() {
+fn conditional_reply_in_readonly_transaction() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
@@ -1046,12 +1046,12 @@ fn conditional_reply_in_readonly_block() {
     );
 }
 
-/// An `if/else` conditional reply in a read-only `with begin():` block: both arms
+/// An `if/else` conditional reply in a read-only transaction: both arms
 /// feed, so the fan-out refines the source on each arm (the `else` with predicate
-/// `¬(r > 1)`) — the read-only-block counterpart of the pure-feed `if/else`
+/// `¬(r > 1)`) — the read-only-transaction counterpart of the pure-feed `if/else`
 /// fan-out. As a function: r=1 → 0 (else), r=2 → 2, r=3 → 3 (both variants).
 #[test]
-fn conditional_if_else_reply_in_readonly_block() {
+fn conditional_if_else_reply_in_readonly_transaction() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
@@ -1315,7 +1315,7 @@ fn keyed_writes_from_two_sites_at_distinct_keys_both_land() {
 //
 // The cases above use it as their result, so its ordinary path is covered
 // throughout. What is pinned here is what makes it a different read from a
-// block's snapshot read, and the rules that make "final" well-defined.
+// transaction's snapshot read, and the rules that make "final" well-defined.
 // ---------------------------------------------------------------------------
 
 /// **The point of the primitive.** The same mutable variable, read both ways in one program:
@@ -1479,12 +1479,12 @@ fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
     );
 }
 
-/// A later block that **writes the awaited mutable variable** extends a history the await
-/// already reduced. This is the linearity rule reaching a `MutWrite` target, not a
-/// blanket ban on blocks after an await — see
-/// `await_final_permits_a_later_block_on_another_mut_var` for the shape that is fine.
+/// A later transaction that **writes the awaited mutable variable** extends a history the
+/// await already reduced. This is the linearity rule reaching a `MutWrite` target, not a
+/// blanket ban on transactions after an await — see
+/// `await_final_permits_a_later_transaction_on_another_mut_var` for the shape that is fine.
 #[test]
-fn write_to_awaited_mut_var_in_a_later_block_rejected() {
+fn write_to_awaited_mut_var_in_a_later_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             pool: Mut(Int, Txn) := 100
@@ -1501,10 +1501,10 @@ fn write_to_awaited_mut_var_in_a_later_block_rejected() {
     );
 }
 
-/// A later block that **reads** the awaited mutable variable is the same violation reaching a
+/// A later transaction that **reads** the awaited mutable variable is the same violation reaching a
 /// `Var` in the writer body.
 #[test]
-fn read_of_awaited_mut_var_in_a_later_block_rejected() {
+fn read_of_awaited_mut_var_in_a_later_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -1522,11 +1522,11 @@ fn read_of_awaited_mut_var_in_a_later_block_rejected() {
     );
 }
 
-/// **A block after an await is otherwise fine.** It commits another mutable variable, so
+/// **A transaction after an await is otherwise fine.** It commits another mutable variable, so
 /// it touches nothing the await consumed; it joins the same store, which the
 /// await was always going to wait for. `a` = 100 - 10 = 90, `b` = 5 -> 9005.
 #[test]
-fn await_final_permits_a_later_block_on_another_mut_var() {
+fn await_final_permits_a_later_transaction_on_another_mut_var() {
     check_tile(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -1624,8 +1624,9 @@ fn borrow_after_await_final_rejected() {
     );
 }
 
-/// Inside a block, the await would wait on the very history that block extends. A
-/// block's mutable variable read is the bare snapshot, and that is its only read.
+/// Inside a `with begin():` block, the await would wait on the very history that transaction
+/// extends. A transaction's mutable variable read is the bare snapshot, and that is its only
+/// read.
 #[test]
 fn await_final_inside_a_block_rejected() {
     check_compile_error(
@@ -1639,7 +1640,7 @@ fn await_final_inside_a_block_rejected() {
                 out << await_final(pool)
             out
         "#},
-        "would wait on the commit history that block extends",
+        "would wait on the commit history that transaction extends",
     );
 }
 
@@ -1803,7 +1804,7 @@ fn load_from_without_a_predecessor_rejected() {
 /// **Phase separation** — drain one transaction, seed the next from its final value.
 /// The shape a single program-wide store made impossible: `b`'s seed names `a`'s
 /// completion, so with one store `b`'s tick-0 value would await the store `b` itself
-/// writes. No block mentions `a` and `b` together, so they partition into two stores
+/// writes. No transaction mentions `a` and `b` together, so they partition into two stores
 /// and the dependency is an ordinary one-way edge between two letrecs — `hist_a` bound
 /// outside, `hist_b`'s seed reading it. `a` reaches 1 + 1 = 2, seeding `b`, which
 /// reaches 3.
@@ -1848,16 +1849,16 @@ fn a_writer_source_computed_from_another_store_s_final_value() {
 }
 
 /// A refusal, and what reaching one takes: the await must reach a writer of its **own**
-/// store. The first block relates `a` and `b` (it writes both), so they share a store, and
-/// the second block commits into that same store while its decision depends on `a`'s
+/// store. The first transaction relates `a` and `b` (it writes both), so they share a store,
+/// and the second transaction commits into that same store while its decision depends on `a`'s
 /// completion. One store is one recurrence, so the value cannot re-enter it.
 ///
 /// Note the shape the sibling key is doing work for: `b := b + fa` cannot name `a`
 /// directly, because `await_final` consumes its mutable variable (`check_await_final_linearity`)
 /// and would reject the mention first. A store-mate is the only way to reach back in, which
 /// is why the check is wider than the rule it enforces —
-/// `a_block_writing_only_a_read_only_store_mate_of_an_await_rejected` is that width at its
-/// widest, with no block writing both variables at all.
+/// `a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected` is that width at its
+/// widest, with no transaction writing both variables at all.
 #[test]
 fn writer_body_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
@@ -1878,7 +1879,7 @@ fn writer_body_depending_on_its_own_store_s_await_rejected() {
     );
 }
 
-/// The same cycle through a writer's **iteration source** — the block's extent, rather
+/// The same cycle through a writer's **iteration source** — the transaction's extent, rather
 /// than its decision, would await the store it commits into.
 #[test]
 fn writer_source_depending_on_its_own_store_s_await_rejected() {
@@ -1901,7 +1902,7 @@ fn writer_source_depending_on_its_own_store_s_await_rejected() {
     );
 }
 
-/// And through a **seed**: `c` joins `a`'s store (its block reads store-mate `b`) while
+/// And through a **seed**: `c` joins `a`'s store (its transaction reads store-mate `b`) while
 /// its tick-0 value awaits that store's completion.
 #[test]
 fn a_seed_depending_on_its_own_store_s_await_rejected() {
@@ -1950,19 +1951,19 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
     );
 }
 
-/// **The refusal is checked per store; the rule it enforces is stated per variable.**
-/// Nothing a writer of `a` needs may depend on `await_final(a)`; what is checked is that
-/// nothing a writer of `a`'s store needs does. No block here writes both variables. The
-/// one thing relating them is a block that reads `a` while writing `b`, the partition
-/// being over `reads ∪ writes`, and `a`'s only writer drains before the await, so per-key
-/// closure settles `await_final(a)` and the last block writes `b` alone. The per-variable
-/// rule permits this program; the check refuses it, because one store is one recurrence
-/// and a value read out of it cannot feed a writer back into it.
+/// **The refusal is checked per store; the rule it enforces is stated per variable.** Nothing a
+/// writer of `a` needs may depend on `await_final(a)`; what is checked is that nothing a writer of
+/// `a`'s store needs does. No transaction here writes both variables. The one thing relating them
+/// is a transaction that reads `a` while writing `b`, the partition being over `reads ∪ writes`,
+/// and `a`'s only writer drains before the await, so per-key closure settles `await_final(a)` and
+/// the last transaction writes `b` alone. The per-variable rule permits this program; the check
+/// refuses it, because one store is one recurrence and a value read out of it cannot feed a writer
+/// back into it.
 ///
 /// Splitting a store at a key's closure point would lift the refusal, so this test fails
 /// when it narrows. The mechanism is in `src/ccl/design/mutability.md`, "`await_final`".
 #[test]
-fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
+fn a_transaction_writing_only_a_read_only_store_mate_of_an_await_rejected() {
     check_compile_error(
         indoc! {r#"
             a: Mut(Int, Txn) := 100
@@ -1986,8 +1987,8 @@ fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
 // ---------------------------------------------------------------------------
 // Commit-store partitioning
 //
-// A program gets one commit store per set of mutable variables some `with begin():`
-// block relates — not one store for the whole program. These assert the
+// A program gets one commit store per set of mutable variables some transaction
+// relates — not one store for the whole program. These assert the
 // partition end to end, on the planned graph rather than only on values: two
 // programs can agree on every number and differ in how many stores they built.
 // ---------------------------------------------------------------------------
@@ -2046,7 +2047,7 @@ fn writer_footprints(code: &str) -> Vec<String> {
     out
 }
 
-/// A key a block writes on some paths and never reads is not in its read set: a path that
+/// A key a transaction writes on some paths and never reads is not in its read set: a path that
 /// leaves it alone writes nothing to it, so no snapshot stands in for it there, and a commit
 /// to it elsewhere does not make the transaction stale. Each case is the footprint and the
 /// final value.
@@ -2106,11 +2107,11 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
     check_scalar(&code, Value::Int(expected));
 }
 
-/// Two mutable variables written by separate blocks, with no block mentioning them
-/// together, have no operation relating them — so they get their own stores, and their
+/// Two mutable variables written by separate transactions, with no transaction mentioning
+/// them together, have no operation relating them — so they get their own stores, and their
 /// own commit clocks, and their own completion.
 /// `mut_vars_read_together_share_a_store` is this program plus the one thing that does
-/// relate them: a block reading both.
+/// relate them: a transaction reading both.
 #[test]
 fn unrelated_mut_vars_get_separate_stores() {
     let code = indoc! {r#"
@@ -2194,11 +2195,11 @@ fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     );
 }
 
-/// **Atomicity holds the store together.** One block writing both keys means they
+/// **Atomicity holds the store together.** One transaction writing both keys means they
 /// advance at one commit tick, so they stay one store however the program is
 /// otherwise shaped.
 #[test]
-fn registers_written_in_one_block_share_a_store() {
+fn registers_written_in_one_transaction_share_a_store() {
     let code = indoc! {r#"
         a: Mut(Int, Txn) := 0
         b: Mut(Int, Txn) := 0
@@ -2216,7 +2217,7 @@ fn registers_written_in_one_block_share_a_store() {
 /// while another loop's transactions write them: each writing transaction keeps `a + b` at
 /// zero, so every read sees zero, wherever the engine places it among the writes.
 #[test]
-fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() {
+fn a_reading_transaction_sees_one_snapshot_of_two_variables_a_writer_moves_together() {
     check_sink(
         indoc! {r#"
             a: Mut(Int, Txn) := 0
@@ -2235,8 +2236,8 @@ fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() 
 }
 
 /// **Snapshot consistency** holds a store together too, and writes alone do not show it:
-/// nothing writes both mutable variables, but one block reads both at one snapshot, so they
-/// must come from one history record. The writers are
+/// nothing writes both mutable variables, but one transaction reads both at one snapshot, so
+/// they must come from one history record. The writers are
 /// exactly those of `unrelated_mut_vars_get_separate_stores` — only this read is added.
 ///
 /// The read stays a `with begin():` block because it *is* the subject; what is dropped is
@@ -2262,12 +2263,12 @@ fn mut_vars_read_together_share_a_store() {
     assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
 }
 
-/// A mutable variable a *writing* block reads to decide its commit is read at that commit's
+/// A mutable variable a *writing* transaction reads to decide its commit is read at that commit's
 /// snapshot, so the read alone pulls it into the store — no write to `limit` is
 /// needed. (`limit` is never written, so it is a read-only key of the store. Keys are in
 /// declaration order.)
 #[test]
-fn a_mut_var_read_by_a_writing_block_joins_its_store() {
+fn a_mut_var_read_by_a_writing_transaction_joins_its_store() {
     let code = indoc! {r#"
         limit: Mut(Int, Txn) := 25
         total: Mut(Int, Txn) := 0
@@ -2281,11 +2282,11 @@ fn a_mut_var_read_by_a_writing_block_joins_its_store() {
     check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![10])));
 }
 
-/// A mutable variable a block that only reads it reads at that block's snapshot, as a writing
-/// block's does: the block is a transaction of the store, so the read pulls `lim` into `tot`'s
-/// store though nothing writes it.
+/// A mutable variable a block that only reads it reads at its transaction's snapshot, as a
+/// writing transaction's does: the block is a transaction of the store, so the read pulls `lim`
+/// into `tot`'s store though nothing writes it.
 #[test]
-fn a_mut_var_read_by_a_reading_block_joins_its_store() {
+fn a_mut_var_read_by_a_reading_transaction_joins_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
         lim: Mut(Int, Txn) := 5
@@ -2325,9 +2326,9 @@ fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
 /// is carried into the store.
 ///
 /// Compiling and evaluating is the assertion; the fed value is read at the place the engine
-/// gives the block in the commit order and is not pinned.
+/// gives the transaction in the commit order and is not pinned.
 #[test]
-fn a_defer_fed_by_a_read_only_block_is_consumed_inside_its_store() {
+fn a_defer_fed_by_a_read_only_transaction_is_consumed_inside_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
         a: Mut(Int, Txn) := 0
@@ -2397,7 +2398,7 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
     check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
 }
 
-/// **Phase separation through a writer's iteration source.** The extent of `b`'s block
+/// **Phase separation through a writer's iteration source.** The extent of `b`'s transaction
 /// is computed from `a`'s final value, so the source binding is carried into `a`'s store
 /// and `b`'s letrec — nested inside it — reads it there. Legal, and the shape the
 /// nesting order exists for: `a`'s writers all precede the await, so `a`'s store is
@@ -2456,7 +2457,7 @@ fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
 /// `b` is driven by a live source that never ends, so `await_final(b)` cannot resolve —
 /// correctly, since there is no final value to report. `a`'s writers are a finite loop,
 /// so its completion read resolves, unlike `b`'s. The companion
-/// `a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with` is the
+/// `a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with` is the
 /// same claim where the two are keys of one store, which is the harder half.
 ///
 /// The two halves of the reply are the assertion: one settles, the other stays
@@ -2510,7 +2511,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     );
 }
 
-/// The same claim where the two variables are **keys of one store**: a block writes both,
+/// The same claim where the two variables are **keys of one store**: a transaction writes both,
 /// so they share a commit clock, and `b` then gets a second writer off a live source.
 /// Nothing can write `a` after the finite loop drains, so `await_final(a)` settles —
 /// completion is a property of `a`'s own writers, not of every writer that commits
@@ -2521,7 +2522,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
 /// store-count assertion is what pins the two variables together — without it the
 /// program could pass by being partitioned rather than by closing per key.
 #[test]
-fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
+fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with() {
     let code = indoc! {r#"
         a: Mut(Int, Txn) := 0
         b: Mut(Int, Txn) := 0
@@ -2548,7 +2549,7 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[a,b]"],
-        "the shared block must put both keys in one store, or this tests nothing"
+        "the shared transaction must put both keys in one store, or this tests nothing"
     );
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
@@ -2633,7 +2634,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     );
 }
 
-/// A key a block only **reads** has a statically empty write history, so its terminal read
+/// A key a transaction only **reads** has a statically empty write history, so its terminal read
 /// is its seed — settled even while a live writer keeps that store open.
 ///
 /// `{reads ∪ writes}` is one store (`src/ccl/design/mutability.md`, "How many commit stores
@@ -2709,10 +2710,10 @@ fn bare_txn_read_outside_tx_rejected() {
 /// The rule follows a `Mut(_, Txn)` **parameter** into the callee: a borrow hands
 /// the callee a mutable variable in its own right, so a read of it outside the callee's
 /// block requires `Transaction`, and so does a call of the callee, which no block encloses
-/// here. Reading only inside a block is permanent (the CHL spec, "8.3 Reads"), so it holds
+/// here. Reading only inside a transaction is permanent (the CHL spec, "8.3 Reads"), so it holds
 /// through a function boundary as well as at the top level.
 #[test]
-fn bare_read_of_a_mut_param_outside_a_block_rejected() {
+fn bare_read_of_a_mut_param_outside_a_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             def draw(p: Mut(Int, Txn), amt):
@@ -2902,7 +2903,7 @@ fn tx_if_else_routes_across_keys() {
 
 /// **Absolute** (non-RMW) conditional writes routing across keys: each arm sets
 /// its key outright (`a := 5`, not `a := a + x`), so neither key is read in the
-/// block. The key an arm does *not* write must still **carry** its prior
+/// transaction. The key an arm does *not* write must still **carry** its prior
 /// committed value — which is only expressible as that key's read snapshot, so
 /// `collect_footprint` finalizes each conditionally-written key into the read set
 /// (a plain write-only key would have no snapshot to carry). Over `[1, 2, 3]`:
@@ -3005,7 +3006,7 @@ fn txn_domain_never_inferred() {
                 x := x + 1
             x
         "#},
-        "`x` is written inside a `with begin():` block that commits no transactional mutable variable",
+        "`x` is written inside a `with begin():` block whose transaction commits no transactional mutable variable",
     );
 }
 
@@ -3022,15 +3023,15 @@ fn induction_write_inside_begin_block_rejected() {
                 cnt := cnt + 1
             cnt
         "#},
-        "`cnt` is written inside a `with begin():` block that commits no transactional mutable variable",
+        "`cnt` is written inside a `with begin():` block whose transaction commits no transactional mutable variable",
     );
 }
 
-/// A *guarded* induction write in a **mixed** block — one that *does* commit a
+/// A *guarded* induction write in a **mixed** block — one whose transaction *does* commit a
 /// transactional mutable variable — is rejected. `check_no_induction_only_transactions`
-/// passes (the block commits `total`), but the guarded `cnt += 1` is not liftable
+/// passes (the transaction commits `total`), but the guarded `cnt += 1` is not liftable
 /// by `partition_spine` and would be silently dropped from the decision record.
-/// A dedicated pre-check (`check_no_guarded_induction_write_in_block`) catches it.
+/// A dedicated pre-check (`check_no_guarded_induction_write_in_txn`) catches it.
 #[test]
 fn guarded_induction_write_in_mixed_block_rejected() {
     check_compile_error(
@@ -3044,7 +3045,7 @@ fn guarded_induction_write_in_mixed_block_rejected() {
                         cnt := cnt + 1
             cnt
         "#},
-        "guarded induction write in a transaction block is not supported",
+        "guarded induction write inside a transaction is not supported",
     );
 }
 
@@ -3098,7 +3099,7 @@ fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
 /// C3: a write to a transactional mutable variable *outside* any `with begin():` block
 /// is rejected, as a read is: it requires `Transaction`, which nothing there supplies.
 #[test]
-fn out_of_block_txn_write_rejected() {
+fn txn_write_outside_a_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             store: Mut(Int, Txn) := 100
@@ -3131,7 +3132,7 @@ fn borrowed_txn_write_without_block_rejected() {
 /// Inference refuses it at the call (the textual nested-`with` check cannot see a
 /// transaction reached via a call).
 #[test]
-fn txn_writer_called_inside_block_rejected() {
+fn txn_writer_called_inside_a_transaction_rejected() {
     check_compile_error(
         indoc! {r#"
             out: Feed(_)
@@ -3183,8 +3184,8 @@ fn transaction_handle_binding_rejected() {
 
 /// A function that reads or writes a transactional mutable variable outside a block of its
 /// own requires `Transaction`, and the block it is called in supplies it: its writes join
-/// that block's commit, and its reads see the block's writes before it (`docs/chl-spec.md`,
-/// "8.7 Transactions as contextual parameters"). The call may stand as a
+/// that block's transaction, and its reads see the transaction's writes before it
+/// (`docs/chl-spec.md`, "8.7 Transactions as contextual parameters"). The call may stand as a
 /// statement, as a binding's definition, as an operand, in the order it is written, as a
 /// guard's condition, or under `and`, which calls it only where its left operand holds; it may
 /// be passed to another function that calls it; the variable may be one the function
@@ -3336,18 +3337,18 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 95)]
 #[timeout(Duration::from_secs(10))]
-fn a_function_requiring_a_transaction_runs_in_its_callers_block(
+fn a_function_requiring_a_transaction_runs_in_its_callers_transaction(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
     check_scalar(code, Value::Int(expected));
 }
 
-/// A run's public function requiring `Transaction` runs in the block of the module calling it,
-/// writing the run's variable in that block's commit (`docs/chl-spec.md`, "9.7 Importing
+/// A run's public function requiring `Transaction` runs in the transaction of the module calling
+/// it, writing the run's variable in that transaction's commit (`docs/chl-spec.md`, "9.7 Importing
 /// asserts a shareable module", whose `inventory` declares `reserve` so).
 #[test]
-fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
+fn a_runs_function_requiring_a_transaction_runs_in_its_callers_transaction() {
     let inventory = indoc! {r#"
         stock: Mut(Int, Txn) := 100
         pub def reserve(qty: Int) => Int requires Transaction:
@@ -3506,8 +3507,8 @@ fn like_named_comprehension_var_does_not_panic() {
 }
 
 /// A2 regression (no false rejection): a loop target *spelled* like a mutable variable
-/// (`for store in [1, 2, 3]`) is a genuine local, not an out-of-block store
-/// read. Before the fix, the base-name read gate rejected `store` inside the
+/// (`for store in [1, 2, 3]`) is a genuine local, not a read of the store outside a
+/// transaction. Before the fix, the base-name read gate rejected `store` inside the
 /// loop even though no transaction is present. The loop feeds `store + 1` per
 /// iteration → `[2, 3, 4]` at loop positions `[0, 1, 2]`; the mutable variable itself is
 /// never written, so `transact_phase` is a no-op on it.
@@ -3571,7 +3572,7 @@ fn mixed_txn_and_induction_store_accumulates() {
 
 /// Stage-2 interop: the induction write sits *physically inside* the `with
 /// begin():` block (`store := store + r; cnt := cnt + 1`), the literal
-/// worked-example form. `transact_phase` partitions the block by mutable variable domain —
+/// worked-example form. `transact_phase` partitions the transaction by mutable variable domain —
 /// the mutable variable write forms the commit decision; the induction `cnt` write is
 /// lifted onto the enclosing loop as its own recurrence — so the result matches
 /// the sibling form: `resps << cnt` yields the request-indexed running total.
@@ -3612,14 +3613,13 @@ fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
     );
 }
 
-/// The block that lifts `cnt := cnt + 1` keeps no read of `cnt`. A-normalization
-/// binds the read (`let __anf ^= cnt in cnt := __anf + 1`) and the lift carries
-/// that value out with the write, so leaving the binding behind would make the
-/// transactional remainder claim a read it no longer makes, and
-/// `fold_cross_domain_loops` would fold every loop writing `cnt` into a
-/// cross-domain letrec for an accumulator no commit decision reads.
-/// `partition_spine` drops the binding instead. `cnt` counts 2 in-block
-/// increments and 2 from the sibling loop.
+/// Lifting `cnt := cnt + 1` out of a transaction leaves the transaction no read of `cnt`.
+/// A-normalization binds the read (`let __anf ^= cnt in cnt := __anf + 1`) and the lift carries
+/// that value out with the write, so leaving the binding behind would make the transactional
+/// remainder claim a read it no longer makes, and `fold_cross_domain_loops` would fold every loop
+/// writing `cnt` into a cross-domain letrec for an accumulator no commit decision reads.
+/// `partition_spine` drops the binding instead. `cnt` counts 2 increments written inside the
+/// `with begin():` block and 2 from the sibling loop.
 #[test]
 fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
     check_tile(
@@ -3639,7 +3639,7 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
 }
 
 /// The same drop with the sibling loop's own `with begin():` block: each loop
-/// lifts a write to the shared `cnt`, and neither block reads it. Both folds
+/// lifts a write to the shared `cnt`, and neither transaction reads it. Both folds
 /// name the one accumulator, so a stale read-binding leaves `cnt` free at the
 /// top and `splice_stores`' escape check reports it. `store` accumulates
 /// 1 + 2 + 3 + 4 = 10.
@@ -3715,13 +3715,13 @@ fn commit_decision_reads_induction_accumulator() {
 /// `[1,2,3]` → 3; the txn loop over `[10,20]` reads it). Unlike the co-indexed
 /// case above (same loop → request-indexed `zip`), a different loop's accumulator
 /// has no per-request correspondence, so its final value is broadcast into every
-/// transaction. Observed via an **in-block** (commit-ordered) reply — not a trailing
+/// transaction. Observed via a reply **inside the transaction** (commit-ordered) — not a trailing
 /// block's read, which reads at whatever place the engine gives it — so the committed
 /// values are deterministic: `pool` draws down `100 → 97 → 94` over items 0, 1.
 /// Exercises the writer's deferred-wakeup convergence: the broadcast `cnt`'s
 /// `ExtractFinal` is empty until its loop's own cycle drains, so the writer
 /// re-arms itself on the wakeup queue each not-ready pull rather than deadlocking
-/// on the stalled commit frontier; the in-block reply demands each commit and
+/// on the stalled commit frontier; the reply inside the transaction demands each commit and
 /// drives that convergence.
 #[test]
 fn commit_decision_reads_cross_loop_accumulator_broadcast() {
@@ -3749,7 +3749,7 @@ fn commit_decision_reads_cross_loop_accumulator_broadcast() {
 /// body-input row was pushed at the pre-commit frontier, so on the advanced
 /// frontier the writer re-pushes at the new snapshot and the stale row is orphaned
 /// (compacted on commit) — the value read is the *current* snapshot, not the stale
-/// one. Observed via in-block replies (which serialization commits first is
+/// one. Observed via replies inside the transactions (which serialization commits first is
 /// arbitrary), so asserted as a valid drawdown: both draws — `cnt`(3) and 5 —
 /// commit exactly once, conserving the pool (final 92).
 #[test]
@@ -3776,8 +3776,8 @@ fn broadcast_read_races_a_second_writer() {
 /// Broadcast off a finite **async** (data-source) sibling loop. `cnt` counts a
 /// `TestDataSource`'s three elements — a loop that converges only as
 /// the source's data arrives (via scheduler notifications), not synchronously.
-/// The txn decision reads `cnt`'s value (broadcast, 3), observed via an in-block
-/// reply — one commit, `pool = 100 − 3 = 97` at item 0. This is the case
+/// The txn decision reads `cnt`'s value (broadcast, 3), observed via a reply inside the
+/// transaction — one commit, `pool = 100 − 3 = 97` at item 0. This is the case
 /// the old in-`get` pump could not handle (it spun without yielding to the
 /// scheduler); the deferred-wakeup path drives it — each not-ready pull re-arms
 /// the writer, and the dispatcher polls both the source's data and
@@ -3837,7 +3837,7 @@ fn broadcast_off_async_source_sibling_loop() {
 }
 
 /// Stage-3 cross-domain read, reply side: the same loop reads `cnt` in the commit
-/// decision *and* replies with it outside the block. The reply rides the induction
+/// decision *and* replies with it outside the transaction. The reply rides the induction
 /// domain (request-indexed → `[1,2,3]`) while the mutable variable accumulates to 6.
 #[test]
 fn commit_decision_reads_induction_accumulator_with_reply() {
@@ -3857,8 +3857,8 @@ fn commit_decision_reads_induction_accumulator_with_reply() {
     );
 }
 
-/// Stage-3 commit-ordered/gated reply (in-block feed): a reply *inside* the block
-/// rides the commit record as a tap (keyed by item, like `progress_feed_inside_tx`),
+/// Stage-3 commit-ordered/gated reply (a feed inside the transaction): a reply *inside* the
+/// transaction rides the commit record as a tap (keyed by item, like `progress_feed_inside_tx`),
 /// so it is sequenced after the commit and — the gating half — a *denied*
 /// transaction replies nothing. Here `pool` starts at 100 and `r = 70, 50, 20`
 /// draws down; `r = 50` fails `pool >= r` (pool is 30) so its transaction denies.
@@ -3884,7 +3884,7 @@ fn commit_gated_reply_reading_induction_counter() {
     );
 }
 
-/// Stage-3 commit-ordered reply that commits every iteration: the in-block reply
+/// Stage-3 commit-ordered reply that commits every iteration: the reply inside the transaction
 /// reads the induction counter `cnt` (cross-domain, via the writer co-iteration)
 /// and — since no transaction denies — every request replies, values `[1, 2, 3]`
 /// at items 0, 1, 2. The mutable variable accumulates alongside; this is the worked
@@ -3908,14 +3908,14 @@ fn commit_ordered_reply_reading_induction_counter() {
     );
 }
 
-/// In-block reply with an interspersed deny: the reply tap `resp << q` rides the
+/// A reply inside a transaction with an interspersed deny: the reply tap `resp << q` rides the
 /// writer *decision*, so a denied transaction (`r == 0`, guard false) contributes
 /// no reply, while each committing position emits its read-your-writes value. This is
 /// the exact reply-path contract (a read-your-writes stream, not a read at an engine-chosen
 /// place) and must be preserved exactly under the consumer-driven store: r=0 denies,
 /// r=1 commits q:=2, r=2 commits q:=3 → `resp` = [2, 3] over items [1, 2].
 #[test]
-fn in_block_reply_with_deny_replies_at_committing_items() {
+fn reply_inside_a_transaction_with_deny_replies_at_committing_items() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
@@ -4057,7 +4057,7 @@ fn cross_function_transfer_conserves_total() {
 }
 
 // A heterogeneous multi-key mutable variable: a `Mut(String, Txn)` and a
-// `Mut(Int, Txn)` committed together in one block. Regression for the
+// `Mut(Int, Txn)` committed together in one transaction. Regression for the
 // variable-wide value extent (`build_commit_store`), which is the union of the
 // distinct per-key extents rather than whichever key was iterated last —
 // reading either key returns its own type. `label` is declared first, so a
@@ -4599,7 +4599,7 @@ fn a_keyed_write_commits_a_computed_value_at_a_computed_key() {
 /// `m` has no writer, so every transaction reads its seed and the replies are independent of
 /// commit order.
 #[test]
-fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
+fn a_checked_lookup_of_an_absent_key_in_a_read_only_transaction_answers_none() {
     check_scalar(
         indoc! {r#"
             m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
@@ -4615,13 +4615,14 @@ fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
     );
 }
 
-/// A checked lookup of an absent key inside a block that writes answers `Option::none`: the
-/// block's snapshot of `m` is complete for its row, so the key it lacks is decided absent.
+/// A checked lookup of an absent key inside a writing transaction answers `Option::none`: the
+/// transaction's snapshot of `m` is complete for its row, so the key it lacks is decided absent.
 ///
-/// The block writes `n`, not `m`, and a lookup of a present key in a writing block commits too
+/// The transaction writes `n`, not `m`, and a lookup of a present key in a writing transaction
+/// commits too
 /// (`a_keyed_read_at_the_loop_item_reads_the_snapshot`).
 #[test]
-fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
+fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
     check_scalar(
         indoc! {r#"
             def or_zero(o: Option(Int)) => Int:
@@ -4641,12 +4642,12 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
     );
 }
 
-/// A checked lookup in a writing block at keys a data source delivers, the storefront's
+/// A checked lookup in a writing transaction at keys a data source delivers, the storefront's
 /// `inventory[req.body.sku]` shape: the absent key `2` answers `none` against its own
 /// transaction's snapshot rather than waiting for every transaction's, and the replies at the
 /// present key `1` around it go out too.
 #[test]
-fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
+fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
     let code = indoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
@@ -4973,8 +4974,8 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
 }
 
 /// A `with begin():` block on an assignment's right-hand side is the value of its last
-/// statement, read in the block's snapshot after its own writes (`docs/chl-spec.md`, "A block
-/// is also the value it computes"). Outside a loop the block commits once, and the
+/// statement, read in the transaction's snapshot after its own writes (`docs/chl-spec.md`, "A
+/// block is also the value it computes"). Outside a loop the transaction commits once, and the
 /// code after it reads that commit's value.
 #[rstest]
 #[case::after_its_write(indoc! {"
@@ -5024,7 +5025,7 @@ fn a_list_reads_a_binding_that_commits() {
 }
 
 /// A list literal's elements are constants once the program is compiled, and a block's value is
-/// known only when the block commits, so a list of one is refused.
+/// known only when its transaction commits, so a list of one is refused.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn a_block_value_in_a_list_is_refused() {
@@ -5115,7 +5116,7 @@ fn a_block_value_in_a_list_is_refused() {
             x * 2
         out << doubled
 "}, "[`0(0) -> 2, `0(1) -> 4, `1(0) -> 6]")]
-// A block that writes nothing commits nothing: its value is one snapshot of the variables it
+// A transaction that writes nothing commits nothing: its value is one snapshot of the variables it
 // reads.
 #[case::a_snapshot(indoc! {"
     a: Mut(Int, Txn) := 1
@@ -5513,9 +5514,9 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
 }
 
 /// A block reading the value of an earlier block, in itself or in the condition it runs under,
-/// runs at a position once that block has committed its value there: its site's source carries
-/// the earlier block's values. The earlier block writes the variable the later one writes, or
-/// another one.
+/// runs at a position once the earlier block's transaction has committed its value there: its
+/// site's source carries the earlier block's values. The earlier block writes the variable the
+/// later one writes, or another one.
 #[rstest]
 #[case::another_variable(indoc! {"
     for r in [10, 20, 30]:
