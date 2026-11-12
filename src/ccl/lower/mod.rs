@@ -716,7 +716,7 @@ pub struct LoweringContext {
     /// binders — loop targets, comprehension generators, lambda/`def` params —
     /// currently bind each name. The `transactional_vars` set is keyed by base
     /// name, so a local variable merely *spelled* like a mutable variable would wrongly
-    /// trip the out-of-block read gate (`for x in xs: … x …`); a name
+    /// trip the gate on reads outside a transaction (`for x in xs: … x …`); a name
     /// with a positive shadow depth is a genuine local, not the mutable variable, so the
     /// gate skips it. Mirrors `uniquify`'s env stack — push a binder's spelling
     /// on entering its body scope, pop on exit (see [`LoweringContext::with_shadowed`]).

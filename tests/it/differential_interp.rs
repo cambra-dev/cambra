@@ -965,12 +965,12 @@ fn a_filter_keeps_its_survivors_positions() {
 }
 
 // ---------------------------------------------------------------------------
-// Transactions. A block is one commit record, and a reply fed inside it rides that commit and
+// Transactions. A transaction is one commit record, and a reply fed inside it rides that commit and
 // is keyed by the iteration that fed it.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_in_block_reply_per_commit() {
+fn a_reply_inside_a_transaction_per_commit() {
     agree(indoc! {r#"
         out = test_sink()
         pool: Mut(Int, Txn) := 100
@@ -983,7 +983,7 @@ fn an_in_block_reply_per_commit() {
 
 /// A guard no path takes is a denial: no write and no reply.
 #[test]
-fn a_denied_block_replies_nothing() {
+fn a_denied_transaction_replies_nothing() {
     let source = indoc! {r#"
         out = test_sink()
         pool: Mut(Int, Txn) := 100
@@ -1126,7 +1126,7 @@ fn a_constant_overwrite_over_a_filtered_source_runs_once_per_survivor() {
 }
 
 /// The transactional half: a `with begin():` block whose write reads nothing, over a source
-/// filtered to nothing. No block runs, so no commit lands and the terminal read is the seed.
+/// filtered to nothing. No transaction runs, so no commit lands and the terminal read is the seed.
 #[test]
 fn a_constant_transactional_write_over_an_empty_filtered_source() {
     agree(indoc! {r#"
@@ -1139,7 +1139,7 @@ fn a_constant_transactional_write_over_an_empty_filtered_source() {
     "#});
 }
 
-/// The same write over a source filtered to two survivors of three: a block runs once per
+/// The same write over a source filtered to two survivors of three: a transaction runs once per
 /// survivor, keyed by its own commit, and none runs at the filtered position.
 #[test]
 fn a_constant_transactional_write_runs_once_per_survivor() {
@@ -1183,9 +1183,9 @@ fn a_terminal_read_in_a_conditional_test_not_taken() {
     "#});
 }
 
-/// Read-your-writes: a read after a write in the same block sees it.
+/// Read-your-writes: a read after a write in the same transaction sees it.
 #[test]
-fn read_your_writes_within_a_block() {
+fn read_your_writes_within_a_transaction() {
     agree(indoc! {r#"
         out = test_sink()
         n: Mut(Int, Txn) := 1
@@ -1197,7 +1197,7 @@ fn read_your_writes_within_a_block() {
 }
 
 #[test]
-fn two_stores_written_in_one_block() {
+fn two_stores_written_in_one_transaction() {
     agree(indoc! {r#"
         out = test_sink()
         a: Mut(Int, Txn) := 0

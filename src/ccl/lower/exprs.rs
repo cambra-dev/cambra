@@ -228,8 +228,8 @@ pub(super) fn lower_call(
         // The argument is resolved **by name**, like a write's target and unlike an
         // ordinary call argument: `await_final` reduces the mutable variable's history rather
         // than consuming a value, so the operand is a place position and never goes
-        // through the value-reading `lower_expr` (whose out-of-block read gate would
-        // reject the very read this is).
+        // through the value-reading `lower_expr` (whose gate on reads outside a
+        // transaction would reject the very read this is).
         Some(SurfaceBuiltin::AwaitFinal) => {
             // The slice pattern below states await_final's arity.
             const _: () = assert!(matches!(
@@ -252,7 +252,8 @@ pub(super) fn lower_call(
                     return Err(LoweringError::unsupported(
                         func.span,
                         "await_final inside a `with begin():` block would wait on the commit \
-                         history that block extends; a block reads a variable bare, as a snapshot",
+                         history that transaction extends; a transaction reads a variable bare, \
+                         as a snapshot",
                     ));
                 }
                 let Some(member) = ctx.member(q, arg.span)? else {
@@ -282,16 +283,17 @@ pub(super) fn lower_call(
                     ),
                 ));
             }
-            // Inside a block the await would be a read of the very history that
-            // block extends — a transaction waiting on its own completion. The
-            // snapshot read (a bare `x`) is the only mutable variable read a block has.
+            // Inside a `with begin():` block the await would be a read of the very
+            // history that transaction extends — a transaction waiting on its own
+            // completion. The snapshot read (a bare `x`) is the only mutable variable read a
+            // transaction has.
             if ctx.in_tx_body {
                 return Err(LoweringError::unsupported(
                     func.span,
                     format!(
                         "await_final(`{name}`) inside a `with begin():` block would wait on the \
-                         commit history that block extends; a block reads `{name}` bare, as a \
-                         snapshot"
+                         commit history that transaction extends; a transaction reads `{name}` \
+                         bare, as a snapshot"
                     ),
                 ));
             }
@@ -301,9 +303,9 @@ pub(super) fn lower_call(
             // chain right-to-left, so lowering visits the tail before the statements
             // it follows. It is `transact_phase::check_await_final_linearity`, on the
             // typed tree whose continuation spine runs in source order and where
-            // mutable variable identity is exact. A later `with begin():` block is
-            // only rejected by it if that block names the awaited mutable variable;
-            // blocks over other mutable variables are ordinary.
+            // mutable variable identity is exact. A later transaction is
+            // only rejected by it if it names the awaited mutable variable;
+            // transactions over other mutable variables are ordinary.
             let mut_var = ctx.tag_image(Expr::var(name.to_string()), arg.span);
             let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
             Ok(Expr::apply(mut_var, await_fn))
@@ -459,8 +461,8 @@ fn lower_expression_call(
 ///
 /// The list pairs with a lambda's parameter list ([`lower_lambda`]), and a tuple passed as one
 /// argument, `f((a, b))`, is not one. An argument lowers through [`lower_call_arg`]: a value
-/// through `lower_expr`, where the out-of-block transactional read gate applies, and an explicit
-/// `&` operand as the place it lends, which bypasses the gate.
+/// through `lower_expr`, where the gate on transactional reads outside a transaction applies, and
+/// an explicit `&` operand as the place it lends, which bypasses the gate.
 pub(super) fn apply_to_args(
     args: &[Spanned<ChlExpr>],
     call_span: Span,

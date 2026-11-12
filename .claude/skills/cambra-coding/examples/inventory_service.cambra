@@ -41,8 +41,8 @@ def take(sku: String):
             raise OutOfStock::new(sku=sku)
 
 # `raise` ends its path: the line after `take(sku)` runs only where `take` returned. An exception
-# that escaped a block would abort it, committing none of its writes; this one is caught inside, so
-# the contract inferred for `reserve` has no `Raise`.
+# that escaped a block would abort its transaction, committing none of its writes; this one is
+# caught inside, so the contract inferred for `reserve` has no `Raise`.
 def reserve(sku: String) => String:
     try:
         take(sku)
@@ -52,8 +52,8 @@ def reserve(sku: String) => String:
 
 # A route's replies are a feed, declared before the loop that feeds it and handed to `respond`
 # after. A reply answers the request its iteration is bound to. Iterations run in any order and may
-# run concurrently: the blocks of one loop commit in an order the runtime picks, and every read
-# inside a block sees one snapshot plus that block's own writes.
+# run concurrently: the transactions of one loop commit in an order the runtime picks, and every
+# read inside a transaction sees one snapshot plus that transaction's own writes.
 #
 # A block on the right of `=` is the value of its last statement. Every path through it commits,
 # and the binding outlives the block, so the reply is computed inside and fed once, after. A name
@@ -81,7 +81,7 @@ restock_route::respond(restock_replies)
 
 # A `Txn` variable is read only inside a block; a bare `last_sold` here would be refused. A block
 # that only reads is still a transaction and reads at its own place in the commit order. A `<<`
-# inside a block is sent only if the block commits. Under a guard with no `else`
+# inside a block is sent only if its transaction commits. Under a guard with no `else`
 # (`if n > 0: …`), a path that fails the guard writes nothing and sends nothing.
 last_replies: Feed(http::Response)
 for req in last_route::requests:

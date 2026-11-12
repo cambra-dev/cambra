@@ -161,10 +161,10 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
     check_compile_error(code, &format!("but this source has {positions}"));
 }
 
-/// A transactional write orders no loop: a block's writes commit in commit order, not in the
-/// source's position order, so a loop whose iterations only run blocks over transactional
-/// variables needs no order of its positions, whether the block writes directly or through a
-/// call (`docs/chl-spec.md`, "Ordered loops").
+/// A transactional write orders no loop: a transaction's writes commit in commit order, not in
+/// the source's position order, so a loop whose iterations only run transactions over
+/// transactional variables needs no order of its positions, whether the block writes directly or
+/// through a call (`docs/chl-spec.md`, "Ordered loops").
 #[rstest]
 #[case::over_a_concatenation(indoc! {"
     hits: Mut(Int, Txn) := 0

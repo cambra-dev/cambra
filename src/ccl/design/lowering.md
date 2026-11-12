@@ -29,7 +29,7 @@ A parameter the body writes, feeds or passes on with `&` borrows a place, which 
 `Mut(…, Txn)` parameter fixes its domain to `Txn`. A mutable write and a feed keep the parameter
 name as their target, and inlining substitutes the place the caller lent for it from the call's
 argument list. A call lowers each argument as a value, except one written `&x`, which lowers to a
-`Borrow` of the place and bypasses the out-of-block read gate a value read takes
+`Borrow` of the place and bypasses the gate on reads outside a transaction that a value read takes
 (`lower_call_arg`).
 
 Parameters with ordinary annotations retain those annotations on their binders. A `def` output
