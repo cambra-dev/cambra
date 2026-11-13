@@ -200,17 +200,6 @@ pub fn symbolic_in(ctx: &RenderCtx<'_>, expr: &Expr) -> String {
     fmt(expr, Precedence::Lowest, &SymbolicOpts::new(ctx))
 }
 
-/// [`symbolic`], with a statement (`let`, `letrec`, `x := …`, …) rendered without its
-/// continuation: the node a diagnostic blames, not the rest of the program after it.
-pub fn symbolic_head(expr: &Expr) -> String {
-    let ctx = RenderCtx::detached();
-    let opts = SymbolicOpts::new(&ctx);
-    match statement_head(expr, &opts) {
-        Some((head, _)) => head,
-        None => fmt(expr, Precedence::Lowest, &opts),
-    }
-}
-
 /// Render a CCL expression as a symbolic string, with each node's type.
 pub fn symbolic_typed(expr: &Expr) -> String {
     symbolic_typed_in(&RenderCtx::detached(), expr)
