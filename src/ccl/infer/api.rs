@@ -2653,7 +2653,7 @@ pub fn check_module(
             {
                 continue;
             }
-            if binding.ty.holds_type(&Type::is_unresolved) {
+            if binding.ty.holds_an_inference_slot() {
                 if require_complete_interface && public.contains(&binding.name) {
                     // An omitted public contract must have a diagnostic.
                     fn unresolved(ty: &Type, at: &str, errors: &mut NodeErrors<'_>) {
