@@ -560,6 +560,42 @@ fn a_conditionally_fed_output_is_rejected_as_incomplete() {
     );
 }
 
+/// BUG: a response feed written from one `<<` in each arm of an `if`/`else` is refused as not
+/// answering exactly its requests. The arms are exhaustive and disjoint, so each request gets one
+/// reply: `big` for `5` and `small` for any other body. The same choice written as one `<<` of a
+/// conditional expression compiles and answers. The `two_write_sites` case of
+/// `typed_http_rejects_invalid_response_contracts` is a correct refusal, because both of its sites
+/// answer every request. This test pins the refusal and goes red when it changes. Once the program
+/// compiles, serve it and assert the two replies.
+#[test_log::test]
+fn bug_a_reply_written_from_both_arms_of_an_if_is_refused() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/pick") as server
+        replies: Feed(http::Response)
+        for req in server::requests:
+            if req.body() == "5":
+                replies << http::ok_text("big")
+            else:
+                replies << http::ok_text("small")
+        server::respond(replies)
+    "#};
+    let loaded = LoadedProgram::test(&code);
+    let result = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}));
+    let errors = match result {
+        Ok(_) => {
+            panic!("the program compiled, so the bug is fixed: serve it and assert the replies")
+        }
+        Err(e) => e,
+    };
+    let text = cambra::ccl::context::render_errors(&errors, loaded.sources());
+    assert!(
+        text.contains("do not answer exactly its requests"),
+        "{text}"
+    );
+}
+
 /// A retired route answers a request it had already accepted.
 ///
 /// `answer_in_flight` is what retirement calls, and this is the stage a request
