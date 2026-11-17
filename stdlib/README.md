@@ -124,5 +124,7 @@ program, and every std module it reaches, must parse and resolve its module path
 program loads fails the test.
 
 The programs for implemented libraries also compile against the compiler's embedded std root.
-Runtime tests exercise the implemented functions and HTTP serving. Proposed modules are loaded
-but not checked. Their `[proposed]` lines name the constructs they require.
+Runtime tests exercise the implemented functions and HTTP serving; `std::random` is compiled in
+`tests/it/compilation_pipeline/readings.rs` and `std::time` in
+`tests/it/compilation_pipeline/std_time.rs`. Proposed modules are loaded but not checked. Their
+`[proposed]` lines name the constructs they require.
