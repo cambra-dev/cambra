@@ -5139,8 +5139,7 @@ filtered box is not a `List(T)`, because a filtered range of positions has gaps:
 
 ### 7.5 Time [Decided]
 
-**[Decided]** — the rules of this section. **[Planned]** — `std::time` as a module of the std
-root ([9.16 The std root](#916-the-std-root)).
+**[Decided]** — the rules of this section.
 
 `std::time` provides a reading of the wall clock, `time::now()`. Alarms require a separate
 module interface, which remains open. The other time members are library functions over two types:
@@ -6551,6 +6550,8 @@ modules are CHL source the compiler embeds (`stdlib/src/`). A diagnostic in one 
 | Module | Holds |
 | -- | -- |
 | `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types |
+| `std::random` | `next()`, a random `Int` read once per position and call path ([Inputs from outside the program](#inputs-from-outside-the-program)) |
+| `std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time ([7.5 Time [Decided]](#75-time-decided)) |
 
 **The prelude** is a list of `import` statements of std modules (`stdlib/prelude.cambra`). Every
 module outside the std root reaches each of their `use` items by its name, without an import, and
@@ -6602,8 +6603,9 @@ in every module, a module that declares its own `Option` included.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
 own address.
 
-**[Planned]** — `std::time`: `import std::time` binds `time`, then `time::now()`
-([7.5 Time [Decided]](#75-time-decided)).
+`std::time` and `std::random` are embedded and importable: `import std::time` binds `time`, then
+`time::now()` ([7.5 Time [Decided]](#75-time-decided)), and `import std::random` binds `random`,
+then `random::next()` ([Inputs from outside the program](#inputs-from-outside-the-program)).
 
 **[Planned]** — the builtins in the prelude: `sum`, `max`, `groupby`, `stdin`, `box`, `begin`, and
 the rest stay unqualified in every module as prelude names of std modules.

@@ -1,8 +1,9 @@
 //! The std root's CHL sources (`stdlib/README.md`), loaded through the programs under
 //! `stdlib/tests/` that import or run them.
 //!
-//! Programs load against `stdlib/src/` through `LoadedProgram::load_with_std`.
-//! HTTP runtime tests separately exercise the embedded module; proposed modules only load here.
+//! Programs load against `stdlib/src/` through `LoadedProgram::load_with_std`, and are loaded and
+//! not compiled (`stdlib/README.md`, "Tests"): each program, and every std module it reaches, must
+//! parse and resolve its module paths. HTTP runtime tests separately exercise the embedded modules.
 
 use std::path::{Path, PathBuf};
 
@@ -36,17 +37,6 @@ fn cambra_files(dir: &Path) -> Vec<PathBuf> {
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
-}
-
-/// `root`, loaded against the std modules under `stdlib/src/`, which the compiler does not embed
-/// yet, with every other module's file read from `files`.
-pub(crate) fn load_against_std(root: RootFile, files: &mut InMemory) -> LoadedProgram {
-    let std = std_modules();
-    let std: Vec<(&str, &str)> = std
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    LoadedProgram::load_with_std(root, files, &std)
 }
 
 /// Every std module, by module path and source text: `stdlib/src/std/time.cambra` is
