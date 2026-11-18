@@ -1281,12 +1281,8 @@ impl FilterProducer {
 
     /// The input's rows the predicate keeps, for the keys `projection` names.
     fn filtered(&self, projection: &Projection) -> Tile {
-        let guard_for = |tiling: &Tiling| match tiling.is_data_function() {
-            true => projection.guard(tiling),
-            false => tiling.universal_guard(),
-        };
-        let pred_guard = guard_for(self.predicate.tiling());
-        let i_guard = guard_for(self.input.tiling());
+        let pred_guard = projection.input_guard(self.predicate.tiling());
+        let i_guard = projection.input_guard(self.input.tiling());
         let predicate_result = self.predicate.get(pred_guard);
         let input_result = self.input.get(i_guard);
 
@@ -2318,8 +2314,36 @@ mod correlation_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
-    use crate::interpreter::{BaseType, ColumnValue, Extent, domain_prefix};
+    use crate::interpreter::tile_operators::test_helpers::{
+        GuardLog, ProjectionSpyOp, TestTileProducer,
+    };
+    use crate::interpreter::{
+        BaseType, ColumnValue, Extent, FunctionDef, UnaryOpKind, domain_prefix,
+    };
+
+    /// A function-valued predicate has no keys to project, so it is read whole.
+    #[test]
+    fn a_function_predicate_is_read_whole_under_a_projection_of_keys() {
+        let bool_ = || Extent::Base(BaseType::Bool);
+        let flags = Tiling::data_function(bool_(), Tiling::cells(bool_()));
+        let (input, input_pulled, _) = ProjectionSpyOp::new(flags.empty_tile(), flags.clone());
+        let not = Value::ComputableFunction(FunctionDef::UnaryOp(UnaryOpKind::Not));
+        let not_tiling = Tiling::cells(Extent::function(bool_(), bool_()));
+        let (predicate, predicate_pulled, _) =
+            ProjectionSpyOp::new(Tile::single(not), not_tiling.clone());
+        let keys =
+            || TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::Bool(false))));
+        let filter = Arc::new(Filter::new_at(
+            Arc::new(input),
+            Arc::new(predicate),
+            CurryLevel::OUTERMOST,
+        ));
+        let producer = filter.subscribe(keys(), Box::new(|| {}), &mut SubscribeContext::new());
+        producer.get(keys());
+        let pulled = |log: &GuardLog| log.read().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(pulled(&input_pulled), [keys()]);
+        assert_eq!(pulled(&predicate_pulled), [not_tiling.universal_guard()]);
+    }
 
     /// Keys standing over values that are no longer a collection follow nothing: `MapDomain`
     /// states that the keys of the level whose groups it replaces with their keys do not follow,
@@ -2676,9 +2700,7 @@ mod tests {
         );
         assert!(input.is_terminal(), "both keys held whole: {input:?}");
         let keep_false = Arc::new(Constant::new(
-            Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
-                crate::interpreter::unary_op::UnaryOpKind::Not,
-            )),
+            Value::ComputableFunction(FunctionDef::UnaryOp(UnaryOpKind::Not)),
             bool_to_bool(),
         ));
         let mut filter = FilterProducer {

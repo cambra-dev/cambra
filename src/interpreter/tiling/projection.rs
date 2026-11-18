@@ -321,6 +321,17 @@ impl Projection {
         }
     }
 
+    /// The guard an operator answering this projection pulls an input with `tiling` at.
+    ///
+    /// A collection input is pulled at this projection's guard. An input with no keys to project
+    /// is read whole, and the operator cuts its answer after.
+    pub fn input_guard(&self, tiling: &Tiling) -> TileGuard {
+        match tiling.is_data_function() {
+            true => self.guard(tiling),
+            false => tiling.universal_guard(),
+        }
+    }
+
     /// The guard this projection names for a collection, whose universal guard is the domain
     /// guard admitting every key ([`guard`](Self::guard) where no tiling is at hand).
     pub(crate) fn collection_guard(&self) -> TileGuard {
