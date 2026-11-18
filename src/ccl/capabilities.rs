@@ -1031,18 +1031,15 @@ pub fn assert_discharged(vars: &mut dyn Vars, expr: &crate::ccl::Expr) {
 /// a name a term substitution renames even where no term mentions it, as in a call of a
 /// closure that writes it.
 pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
-    fn in_type(name: &Name, ty: &crate::ccl::Type) -> bool {
-        let here =
-            matches!(ty, crate::ccl::Type::Fun { capabilities, .. } if capabilities.names(name));
-        let mut below = false;
-        ty.walk_children(|child| below |= in_type(name, child));
-        here || below
-    }
     if expr.capabilities.names(name) || expr.own_capabilities.names(name) {
         return true;
     }
     let mut found = false;
-    expr.walk_type_slots(|ty| found |= in_type(name, ty));
+    expr.walk_type_slots(|ty| {
+        found |= ty.holds_type(&|t| {
+            matches!(t, crate::ccl::Type::Fun { capabilities, .. } if capabilities.names(name))
+        });
+    });
     found || expr.any_child(|child| names_in_tree(name, child))
 }
 
