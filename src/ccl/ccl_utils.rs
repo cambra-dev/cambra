@@ -3432,9 +3432,10 @@ impl<C> PredMemo<C> {
     /// Rebuild keeping the ids of the predicates it copies ([`Ids::Kept`]).
     ///
     /// The traversal must replace every occurrence of each rebuilt predicate.
-    /// Otherwise old and new terms can coexist with the same IDs. `uniquify`
-    /// uses this mode and separately checks ID preservation. Other callers use
-    /// the default deriving mode; see `src/ccl/design/provenance.md`, "Walking the ids".
+    /// Otherwise old and new terms can coexist with the same IDs, which debug builds report at
+    /// the next pipeline boundary (`assert_unique_node_ids`). `uniquify` also checks ID
+    /// preservation itself. The default mode derives each copy from its origin instead; see
+    /// `src/ccl/design/provenance.md`, "Walking the ids".
     pub fn replacing() -> Self {
         let m = Self::default();
         m.0.borrow_mut().replacing = true;
@@ -3777,6 +3778,49 @@ where
     }
     ty.walk_children_mut(|child| changed |= walk_held_terms_mut(child, memo, context, f));
     changed
+}
+
+/// Apply `f` to `e`, to every node below it and to every node of a term held there, each node
+/// after everything below it. A held term is one a type slot holds ([`walk_held_terms_mut`]) or a
+/// `Realized` node's staged form, the terms [`crate::ccl::TypedExpr::walk_held_terms`] reaches.
+/// Each is rebuilt through `memo`, so a term several slots share is rebuilt once. A node
+/// `enters` refuses is left as it is, and nothing below it is visited. Whether `f` changed
+/// anything.
+pub(crate) fn walk_nodes_mut(
+    e: &mut Expr,
+    memo: &PredMemo,
+    enters: &impl Fn(&Expr) -> bool,
+    f: &mut impl FnMut(&mut Expr) -> bool,
+) -> bool {
+    if !enters(e) {
+        return false;
+    }
+    let mut changed = false;
+    e.walk_children_mut(|child| changed |= walk_nodes_mut(child, memo, enters, &mut *f));
+    e.walk_type_slots_mut(|ty| {
+        changed |= walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
+            walk_nodes_mut(term, memo, enters, &mut *f)
+        });
+    });
+    if let TypedExprNode::Realized { staged, .. } = &mut e.node {
+        changed |= memo.rebuild(&mut Staged(staged), &(), |term| {
+            walk_nodes_mut(term, memo, enters, &mut *f)
+        });
+    }
+    let here = f(e);
+    changed || here
+}
+
+/// A `Realized` node's staged form, as a held term [`PredMemo`] rebuilds.
+struct Staged<'a>(&'a mut Rc<Expr>);
+
+impl HeldTerm for Staged<'_> {
+    fn held(&self) -> &Rc<Expr> {
+        self.0
+    }
+    fn replace_held(&mut self, to: Rc<Expr>) {
+        *self.0 = to;
+    }
 }
 
 /// `e` as the element it projects, when it projects one out of a tuple of values written

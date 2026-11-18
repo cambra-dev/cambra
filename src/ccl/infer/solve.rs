@@ -1734,7 +1734,56 @@ pub(super) fn coalesce_pass(
 /// Give each node of `expr` whose capabilities are still a variable what the variable resolves
 /// to, and each exception a node raises the type it resolves to: one a node met earlier in the
 /// walk held may have waited on an obligation below it.
-fn settle_capabilities(expr: &mut Expr) {
+///
+/// The terms a type holds are nodes too, each with capabilities of its own: a refinement's
+/// predicate, a projection's sum, a family's arguments. A held term whose slots change is
+/// copied at the same ids, and every slot holding it is re-pointed at the copy: the copy is
+/// the same nodes with their slots filled ([`crate::ccl::ccl_utils::PredMemo::replacing`]).
+///
+/// A run that fails before coalesce settles here too ([`super::run_once`]): the passes after a
+/// failed inference still read the tree.
+pub(super) fn settle_capabilities(expr: &mut Expr) {
+    // The walk covers the whole tree, so it reaches every occurrence of each held term, which
+    // replacing requires.
+    settle_capabilities_in(expr, &PredMemo::replacing());
+}
+
+/// Panic on a node whose capabilities are still a variable once inference has settled them, a
+/// node of a term a type holds included ([`settle_capabilities`]): a pass after inference
+/// would resolve that variable when it reads it. [`super::run_once`] checks it as every run
+/// ends, failed or not.
+#[cfg(debug_assertions)]
+pub(super) fn assert_capabilities_settled(expr: &Expr) {
+    fn go(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) {
+        let unsettled = [&e.capabilities, &e.own_capabilities]
+            .iter()
+            .any(|c| matches!(c.repr(), crate::ccl::capabilities::Repr::Var(_)));
+        assert!(
+            !unsettled,
+            "a node's capabilities are still a variable once inference has settled them: `{}`",
+            symbolic(e)
+        );
+        e.walk_type_slots(|ty| {
+            ty.walk_held_terms(&mut |term| {
+                if seen.insert(Rc::as_ptr(term)) {
+                    go(term, seen);
+                }
+            })
+        });
+        e.walk_children(|child| go(child, seen));
+    }
+    go(expr, &mut std::collections::HashSet::new());
+}
+
+/// [`settle_capabilities`] sharing `memo` across the held terms it rewrites. Whether any slot
+/// changed.
+fn settle_capabilities_in(expr: &mut Expr, memo: &PredMemo) -> bool {
+    crate::ccl::ccl_utils::walk_nodes_mut(expr, memo, &|_| true, &mut settle_slots)
+}
+
+/// Give `expr`'s own slots what their variables resolve to. Whether either changed.
+fn settle_slots(expr: &mut Expr) -> bool {
+    let mut changed = false;
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         let set = match slot.repr() {
             crate::ccl::capabilities::Repr::Var(v) => {
@@ -1742,9 +1791,11 @@ fn settle_capabilities(expr: &mut Expr) {
             }
             _ => slot.set(),
         };
-        *slot = crate::ccl::capabilities::Capabilities::known(set.with_raises_resolved());
+        let settled = crate::ccl::capabilities::Capabilities::known(set.with_raises_resolved());
+        changed |= *slot != settled;
+        *slot = settled;
     }
-    expr.walk_children_mut(settle_capabilities);
+    changed
 }
 
 /// Check term and witness references in each node's type against its enclosing scope.

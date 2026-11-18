@@ -27,21 +27,57 @@ use cambra::chl_parser::FileId;
 use indoc::indoc;
 use std::rc::Rc;
 
-/// Parse → lower → uniquify → comprehension → opaque output → infer `code` (the
-/// pipeline prefix through type inference; comprehensions over literals need no
-/// source registration).
-fn infer_source(code: &str) -> Expr {
+/// Parse → lower → uniquify → comprehension → opaque output `code` (the pipeline prefix up to
+/// type inference; comprehensions over literals need no source registration).
+fn lower_source(code: &str) -> Expr {
     let module = chl_parser::parse_module(FileId::ROOT, code)
         .value
         .expect("parse should succeed");
     let mut lctx = LoweringContext::default();
-    let mut expr = lower_stmts(&module, &mut lctx)
+    let expr = lower_stmts(&module, &mut lctx)
         .value
         .expect("lowering should succeed");
-    expr = opaque_output::run(comprehension::run(uniquify::run(expr), lctx.shared_holes()));
+    opaque_output::run(comprehension::run(uniquify::run(expr), lctx.shared_holes()))
+}
+
+/// [`lower_source`], then infer the result.
+fn infer_source(code: &str) -> Expr {
+    let mut expr = lower_source(code);
     let mut ictx = TypeInferenceContext::new();
     infer(&mut expr, &mut ictx).expect("inference should succeed");
     expr
+}
+
+/// A run that fails leaves no node's capabilities a variable, a predicate's nodes included: the
+/// passes after a failed inference still read the tree (`src/ccl/design/type-inference.md`,
+/// "Capabilities on every expression").
+#[test]
+fn a_failed_run_leaves_no_capability_variable() {
+    use cambra::ccl::capabilities::Repr;
+    fn unsettled(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) -> usize {
+        let here = [&e.capabilities, &e.own_capabilities]
+            .iter()
+            .filter(|c| matches!(c.repr(), Repr::Var(_)))
+            .count();
+        let mut below = 0;
+        e.walk_held_terms(&mut |term| {
+            if seen.insert(Rc::as_ptr(term)) {
+                below += unsettled(term, seen);
+            }
+        });
+        e.walk_children(|c| below += unsettled(c, seen));
+        here + below
+    }
+    let mut expr = lower_source(indoc! {r#"
+        ys = [a for a in [1, 2, 3, 4] if a < 3]
+        z = 1 + "a"
+        ys
+    "#});
+    assert!(
+        infer(&mut expr, &mut TypeInferenceContext::new()).is_err(),
+        "`1 + \"a\"` is refused"
+    );
+    assert_eq!(unsettled(&expr, &mut std::collections::HashSet::new()), 0);
 }
 
 /// Group `expr`'s `Rc`-distinct refinements by `Refinement`'s own (structural,

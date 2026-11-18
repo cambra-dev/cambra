@@ -4004,29 +4004,20 @@ fn compile_version(
 /// One memo for the whole pass, so a predicate shared across type slots is rebuilt once and
 /// stays shared ([`crate::ccl::ccl_utils::PredMemo`]).
 fn drop_plain_unboxes(expr: &mut Expr) {
-    drop_plain_unboxes_in(expr, &crate::ccl::ccl_utils::PredMemo::new());
-}
-
-/// [`drop_plain_unboxes`] at or below `expr`; whether it dropped any.
-fn drop_plain_unboxes_in(expr: &mut Expr, memo: &crate::ccl::ccl_utils::PredMemo) -> bool {
-    let mut dropped = false;
-    expr.walk_type_slots_mut(|ty| {
-        dropped |= crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
-            drop_plain_unboxes_in(term, memo)
-        });
+    let memo = crate::ccl::ccl_utils::PredMemo::new();
+    crate::ccl::ccl_utils::walk_nodes_mut(expr, &memo, &|_| true, &mut |e| {
+        if let TypedExprNode::Apply { function, argument } = &mut e.node
+            && matches!(
+                function.node,
+                TypedExprNode::Builtin(crate::ccl::Builtin::Unbox)
+            )
+            && argument.ty.peel_refinements().sum().is_none()
+        {
+            *e = std::mem::take(&mut **argument);
+            return true;
+        }
+        false
     });
-    expr.walk_children_mut(|child| dropped |= drop_plain_unboxes_in(child, memo));
-    if let TypedExprNode::Apply { function, argument } = &mut expr.node
-        && matches!(
-            function.node,
-            TypedExprNode::Builtin(crate::ccl::Builtin::Unbox)
-        )
-        && argument.ty.peel_refinements().sum().is_none()
-    {
-        *expr = std::mem::take(&mut **argument);
-        dropped = true;
-    }
-    dropped
 }
 
 #[cfg(test)]
