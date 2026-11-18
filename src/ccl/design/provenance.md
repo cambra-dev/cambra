@@ -97,9 +97,10 @@ is reached again. Inference records singleton-predicate construction against a l
 `PredMemo::rebuild` normally derives a fresh predicate under `predicate.rebuild`, naming the
 original predicate as its parent. Replacing one `Refinement`'s `Rc` does not prove that the
 original term is dead: another type slot may still hold it. `PredMemo::replacing` permits
-id-preserving rebuilds only when the traversal replaces every occurrence. `uniquify` uses this
-mode and separately checks ID-multiset preservation with `uniquify::collect_node_ids`; that walk
-does not deduplicate by `PredicateId`.
+id-preserving rebuilds only when the traversal replaces every occurrence. A missed occurrence leaves
+two terms at one ID, which debug builds report at the next pipeline boundary
+(`assert_unique_node_ids`). `uniquify` also checks ID-multiset preservation with
+`uniquify::collect_node_ids`; that walk does not deduplicate by `PredicateId`.
 
 Planning raises predicates through `fn_of_bare_predicate`, group-by key extraction and hash-join
 key morphisms. A copied predicate keeps its own parentage through the copy hook, rather than
