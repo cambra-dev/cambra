@@ -5,6 +5,7 @@ use super::*;
 use std::collections::HashMap;
 
 use super::eval::BLOCK_ROWS;
+use crate::ccl::Duplicate;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind};
@@ -333,7 +334,7 @@ fn records_compare_with_records_read_or_constant() {
         vec![false; n]
     );
     assert_eq!(
-        compare(CompareKind::Equals, vec![a.clone(), b.clone()]),
+        compare(CompareKind::Equals, vec![a.duplicate(), b.duplicate()]),
         vec![false; n]
     );
     assert_eq!(compare(CompareKind::NotEquals, vec![a, b]), vec![true; n]);
@@ -377,7 +378,7 @@ fn a_tuple_built_in_the_chain_compares_with_one_read() {
     let built = zip(vec![second_minus_one, Expr::proj_index(1)]);
     let compare = |op| {
         let chain = vec![
-            zip(vec![built.clone(), id()]),
+            zip(vec![built.duplicate(), id()]),
             binop(BinOpKind::Compare(op)),
         ];
         let fused = fuse(&chain, &tuple_of_ints(2)).expect("the tuple is taken apart");
@@ -520,7 +521,7 @@ fn the_prefix_ends_before_a_trailing_constant() {
 #[test]
 fn operand_order_survives_the_zip() {
     let sub = binop(BinOpKind::Arithmetic(ArithmeticKind::Sub));
-    let left = vec![zip(vec![constant(7), id()]), sub.clone()];
+    let left = vec![zip(vec![constant(7), id()]), sub.duplicate()];
     let right = vec![zip(vec![id(), constant(7)]), sub];
     let input = || ColumnValue::Ints(vec![1, 10]);
     let eval = |chain: &[Expr]| fuse(chain, &int()).unwrap().program.eval(&input());
@@ -1148,7 +1149,7 @@ fn variants_of_one_tag_compare_their_payloads() {
         (CompareKind::NotEquals, vec![true, false, true]),
     ] {
         let chain = vec![
-            zip(vec![some_plus_one.clone(), some(3)]),
+            zip(vec![some_plus_one.duplicate(), some(3)]),
             binop(BinOpKind::Compare(kind)),
         ];
         let fused = fuse_options(&chain, &int()).expect("the payloads are compared");
@@ -1178,7 +1179,7 @@ fn variants_of_different_tags_decide_the_comparison() {
     ]);
     for product in [bare, in_records] {
         for kind in [CompareKind::Equals, CompareKind::NotEquals] {
-            let chain = vec![product.clone(), binop(BinOpKind::Compare(kind))];
+            let chain = vec![product.duplicate(), binop(BinOpKind::Compare(kind))];
             let fused = fuse_options(&chain, &int()).expect("the zip builds the product");
             assert_eq!(fused.consumed, 1, "{kind:?}");
         }
@@ -1238,7 +1239,7 @@ fn a_comparison_recurses_through_variant_payloads() {
     };
     let eq = || binop(BinOpKind::Compare(CompareKind::Equals));
     let three = outer_of("inner", Expr::lit(Lit::Int(3)));
-    let computed = vec![zip(vec![nested.clone(), three]), eq()];
+    let computed = vec![zip(vec![nested.duplicate(), three]), eq()];
     let fused = fuse_typed(&computed, &int(), &types).expect("the payloads are compared");
     assert_eq!(fused.consumed, 2);
     assert_eq!(
@@ -1321,7 +1322,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
         let chain = vec![
             zip(vec![
                 wrap_into("r", a_ty.clone(), r_ty.clone()),
-                three.clone(),
+                three.duplicate(),
             ]),
             binop(op),
         ];
@@ -1607,12 +1608,12 @@ fn a_column_of_collections_is_not_read() {
 #[test]
 fn an_abandoned_attempt_leaves_the_same_program() {
     let add = binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
-    let plain = vec![zip(vec![id(), constant(1)]), add.clone()];
+    let plain = vec![zip(vec![id(), constant(1)]), add.duplicate()];
     let plain = fuse(&plain, &int()).unwrap().program;
     // A good prefix, then a `zip` whose second arm is not element-wise.
     let abandoned = vec![
         zip(vec![id(), constant(1)]),
-        add.clone(),
+        add.duplicate(),
         zip(vec![
             Expr::compose(vec![zip(vec![id(), constant(9)]), add]),
             Expr::builtin(Builtin::Sum),
@@ -1662,12 +1663,14 @@ fn equal_chains_of_projections_give_equal_programs() {
             binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)),
         ]
     };
-    let separate = [vec![field("a"), field("b"), field("c")], times_two()].concat();
-    let composed = [
-        vec![Expr::compose(vec![field("a"), field("b"), field("c")])],
-        times_two(),
-    ]
-    .concat();
+    let separate: Vec<Expr> = vec![field("a"), field("b"), field("c")]
+        .into_iter()
+        .chain(times_two())
+        .collect();
+    let composed: Vec<Expr> =
+        std::iter::once(Expr::compose(vec![field("a"), field("b"), field("c")]))
+            .chain(times_two())
+            .collect();
     let separate = fuse(&separate, &abc).expect("an operation follows the projections");
     let composed = fuse(&composed, &abc).expect("an operation follows the projections");
     assert_eq!(separate.program, composed.program);
