@@ -6300,7 +6300,6 @@ fn apply_aggregate(
     Ok(Arc::new(ExtractAggregate::new(
         Arc::new(Aggregate::new(input, op)),
         op,
-        true,
     )))
 }
 
