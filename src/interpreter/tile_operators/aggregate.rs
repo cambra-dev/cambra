@@ -377,11 +377,9 @@ pub struct ExtractAggregate {
 }
 
 impl ExtractAggregate {
-    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind, only_terminal: bool) -> Self {
-        assert!(only_terminal, "partial aggregate extraction is unsupported");
-        let tiling = Tiling::cells(input.extent());
+    pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind) -> Self {
         Self {
-            base: OperatorBase::new(tiling),
+            base: OperatorBase::new(Tiling::cells(input.extent())),
             input,
             kind,
         }

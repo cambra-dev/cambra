@@ -774,7 +774,7 @@ fn an_aggregate_sends_everything_for_a_later_region() {
 
 fn extract_aggregate() -> Built {
     let (input, consumer) = feed(ints());
-    let op = ExtractAggregate::new(input, crate::ccl::AggregateKind::Sum, true);
+    let op = ExtractAggregate::new(input, crate::ccl::AggregateKind::Sum);
     (Arc::new(op), vec![consumer])
 }
 
