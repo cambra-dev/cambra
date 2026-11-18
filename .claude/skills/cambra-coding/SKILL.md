@@ -54,10 +54,10 @@ implemented, or syntax copied from a program that does not compile.
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
-- **An HTTP route is one run of `std::http`.**
-  `run std::http(port="8080", method="POST", path="/echo") as route` takes string constants.
-  `route::requests` holds the request bodies. Feed each reply to a feed in the loop over them, and
-  pass that feed to `route::respond(…)` ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
+- **An HTTP route is one run of `std::http::serve`.**
+  `run std::http::serve(port="8080", method="POST", path="/echo") as route` takes string constants.
+  With `import std::http`, `route::respond([http::ok_text(r.body()) for r in route::requests])`
+  returns each request's body as a text response ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
