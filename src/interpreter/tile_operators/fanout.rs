@@ -1398,6 +1398,24 @@ impl TileProducer for FanOutProducer {
         }
     }
 
+    /// A report to a slot reaches the producer its fan-out reads, which every slot reads.
+    fn reader_released(&self, released: &TileGuard) {
+        let FanHold::Reader { shared, .. } = &self.hold else {
+            return;
+        };
+        let input = shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        if let Some(Inner::Owned(input)) = input {
+            input
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_released(released);
+        }
+    }
+
     fn inherited_release(&self) -> Option<&TileGuard> {
         self.inherited.as_ref()
     }
@@ -1664,7 +1682,14 @@ impl TileProducer for FanOutProducer {
             .max(finished);
         shared.positions[index] = shared.positions[index].clone().max(position);
         shared.release_guards[index] = accumulated;
+        let input = shared.producer.clone();
         drop(shared);
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reader_released(&obsolete_guard);
+        }
         release_shared(&shared_rc);
     }
 }
@@ -2100,6 +2125,26 @@ impl Breaker for MemoProducer {
 }
 
 impl BreakingProducer for MemoProducer {
+    /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
+    /// holds.
+    fn checkpoint(&self) -> Vec<u8> {
+        checkpoint::encode(
+            &self.name(),
+            &*self
+                .cached_tile
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn restore(&mut self, state: &[u8]) {
+        let cached = checkpoint::decode::<Tile>(&self.name(), state);
+        *self
+            .cached_tile
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = cached;
+    }
+
     /// The region the cached tile states, and what its readers released whole, which they release
     /// only once it is decided. A release of a collection's rows leaves its statement as it was,
     /// but a release of a scalar empties it, so the cache alone no longer states it. A release of

@@ -49,6 +49,7 @@ use crate::{
 
 mod aggregate;
 mod breaker_reader;
+pub(crate) mod checkpoint;
 pub(crate) use breaker_reader::share_breaker;
 mod combinators;
 mod cycle_slot;
@@ -1951,6 +1952,38 @@ pub trait BreakingProducer: TileProducer + Breaker {
     fn entry_placements(&self, input: InputId) -> Vec<crate::interpreter::dispatcher::Placement> {
         self.entry_placement(input).into_iter().collect()
     }
+
+    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
+    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
+    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
+    /// an operator or a data source, so it carries nothing of the graph it came from into another
+    /// (`crate::interpreter::durability`).
+    ///
+    /// # Panics
+    ///
+    /// The default panics, so a breaker with no checkpoint fails a recovery loudly.
+    fn checkpoint(&self) -> Vec<u8> {
+        panic!("{} has no checkpoint", self.name())
+    }
+
+    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
+    /// same position of a graph compiled from the same text, into this breaker, which has run
+    /// nothing. It releases none of its inputs: recovery releases them once every breaker holds
+    /// its state. A store publishes its rendering through its cyclic fan-out, as a step does,
+    /// and the release that publication sends the store waits until the store is no longer
+    /// borrowed.
+    ///
+    /// # Panics
+    ///
+    /// The default panics, as [`checkpoint`](Self::checkpoint) does.
+    fn restore(&mut self, _state: &[u8]) {
+        panic!("{} has no checkpoint to restore", self.name())
+    }
+
+    /// Called on each breaker once recovery has installed every breaker's state and replayed
+    /// every recorded release. A transaction writer reports to its drive the attempts it has
+    /// decided, which no replayed release names.
+    fn recovered(&self) {}
 }
 
 /// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
@@ -2431,6 +2464,32 @@ pub trait TileProducer: Send + Sync {
     fn next_position(&self) -> Option<Option<Vec<Value>>> {
         None
     }
+
+    /// Where this producer is the drive of a loop run in rounds and was restored from a
+    /// checkpoint with no emit since, the path of the position it has emitted past `decided`, the
+    /// path the loop's store has decided through. `None` where there is none, for a drive that
+    /// has emitted since, and for any other producer.
+    ///
+    /// A loop recovered from checkpoints finds one where the run stopped between the drive's emit
+    /// and the store's step, and its next round runs that position again. A running loop's drive
+    /// can emit past the decided path while its rounds are planned ahead, so only a restored
+    /// drive answers one.
+    fn emitted_undecided(&self, _decided: Option<&crate::interpreter::Path>) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// What one reader behind this producer's fan-out has just released, where
+    /// [`release`](Self::release) receives only what every reader released. A producer whose
+    /// rendering of a position depends on when it renders uses it to render no released position
+    /// again. The transaction drive is the one producer that does: it emits its next attempt past
+    /// the highest attempt released.
+    ///
+    /// The fan-out calls it from a slot's `release_impl` on every slot release, including one
+    /// that leaves the intersection unchanged, with the fan-out's shared state write-locked, so an
+    /// implementation must not release or pull through that fan-out. Only an ordinary fan-out
+    /// calls it, not a store's cyclic one, and a producer read without a fan-out never receives
+    /// it.
+    fn reader_released(&self, _released: &TileGuard) {}
 
     /// Where this producer is a loop's drive, the target the entry in front of its source records
     /// a decided push at while the drive reads the source by pull, and `None` for any other

@@ -130,6 +130,7 @@ pub enum CommitOutcome {
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
@@ -1083,6 +1084,58 @@ impl InductionStoreProducer {
 }
 
 impl BreakingProducer for InductionStoreProducer {
+    /// The engines, what the body stated complete, the position a predecessor reached, and whether
+    /// a step has rendered the store. The rendered store is not copied: restore renders it again
+    /// from the engines. The loop's run is run-local.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::interpreter::tile_operators::checkpoint::encode(
+            &self.name(),
+            &InductionStoreCheckpoint {
+                resumed_after: self.resumed_after.clone(),
+                complete_rows: state.complete_rows.clone(),
+                engines: state.engines.clone(),
+                opened: state.breaker.snapshot.is_some(),
+                #[cfg(debug_assertions)]
+                stepped_through: state.stepped_through.clone(),
+            },
+        )
+    }
+
+    /// Installs the engines and, for a store a step had opened, renders it and publishes the
+    /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
+    /// what the store held.
+    fn restore(&mut self, state: &[u8]) {
+        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
+            InductionStoreCheckpoint,
+        >(&self.name(), state);
+        self.resumed_after = saved.resumed_after;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *guard;
+        state.complete_rows = saved.complete_rows;
+        state.engines = saved.engines;
+        #[cfg(debug_assertions)]
+        {
+            state.stepped_through = saved.stepped_through;
+        }
+        if saved.opened {
+            let tile = self.render_store(state);
+            state
+                .breaker
+                .cycle
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} is its cyclic fan-out's input", self.name()))
+                .publish(&tile);
+            state.breaker.snapshot = Some(tile);
+        }
+    }
+
     /// Everything once the store is terminal. Before it is terminal, the positions the store has
     /// run and decided, which its pushes name as its rounds decide them, so a feed read from the
     /// store streams: a store that resumed its predecessor's run holds none of the positions
@@ -1480,6 +1533,69 @@ impl CommitProducer {
 }
 
 impl BreakingProducer for CommitProducer {
+    /// The engine, the seed it has not taken, and per writer whether its last decision went
+    /// stale, how far its stream was consumed and whether it is terminal.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::interpreter::tile_operators::checkpoint::encode(
+            &self.name(),
+            &CommitCheckpoint {
+                stale: state
+                    .stale
+                    .iter()
+                    .map(|item| item.as_ref().map(|item| item.value().clone()))
+                    .collect(),
+                consumed: state.consumed.clone(),
+                writer_terminal: state.writer_terminal.clone(),
+                seed: state.seed.clone(),
+                engine: state.engine.clone(),
+                opened: state.breaker.snapshot.is_some(),
+                #[cfg(debug_assertions)]
+                reported_closed: state.reported_closed.clone(),
+            },
+        )
+    }
+
+    /// Installs the store and, for a store a step had opened, renders it and publishes the
+    /// rendering through its cyclic fan-out, as a step does.
+    fn restore(&mut self, state: &[u8]) {
+        let saved = crate::interpreter::tile_operators::checkpoint::decode::<CommitCheckpoint>(
+            &self.name(),
+            state,
+        );
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *guard;
+        state.stale = saved
+            .stale
+            .into_iter()
+            .map(|item| item.map(Position::new))
+            .collect();
+        state.consumed = saved.consumed;
+        state.writer_terminal = saved.writer_terminal;
+        state.seed = saved.seed;
+        state.engine = saved.engine;
+        #[cfg(debug_assertions)]
+        {
+            state.reported_closed = saved.reported_closed;
+        }
+        if saved.opened {
+            let tile = self.render_store(state);
+            state
+                .breaker
+                .cycle
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} is its cyclic fan-out's input", self.name()))
+                .publish(&tile);
+            state.breaker.snapshot = Some(tile);
+        }
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1634,6 +1750,7 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
@@ -2589,6 +2706,21 @@ impl TileOperator for CommitOperator {
     }
 }
 
+/// A [`CommitProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CommitCheckpoint {
+    /// Each writer's stale item ([`CommitState::stale`]), by its position's value.
+    stale: Vec<Option<Value>>,
+    consumed: Vec<u64>,
+    writer_terminal: Vec<bool>,
+    seed: HashMap<Value, Value>,
+    engine: Option<CommitEngine>,
+    /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
+    opened: bool,
+    #[cfg(debug_assertions)]
+    reported_closed: std::collections::HashSet<Value>,
+}
+
 #[doc(hidden)]
 pub struct CommitProducer {
     base: ProducerBase,
@@ -3494,6 +3626,18 @@ impl TileOperator for InductionStore {
     }
 }
 
+/// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InductionStoreCheckpoint {
+    resumed_after: Option<Position>,
+    complete_rows: Vec<Predicate>,
+    engines: Engines,
+    /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
+    opened: bool,
+    #[cfg(debug_assertions)]
+    stepped_through: Option<Path>,
+}
+
 /// An induction store with accumulator state and dispatcher-run control.
 pub struct InductionStoreProducer {
     base: ProducerBase,
@@ -3586,6 +3730,21 @@ impl InductionStoreProducer {
             let levels = path_levels(producer.tiling());
             producer.release(domain_prefix_over(row.to_vec(), &levels));
         }
+    }
+
+    /// The path the loop's rounds have decided through: [`decided_path`](Self::decided_path), or,
+    /// before the store has decided a position, the position a predecessor's run reached
+    /// (`resumed_after`), through which the store opens decided. `None` before anything is.
+    pub(crate) fn decided_through(&self) -> Option<Path> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.decided_path(&state).or_else(|| {
+            self.resumed_after
+                .as_ref()
+                .map(|resumed| Path::from(vec![resumed.value().clone()]))
+        })
     }
 
     /// The path this induction store has decided through: the last row it opened at each level,
@@ -5124,6 +5283,7 @@ impl TileProducer for StoreDenseReadProducer {
 /// side (it says *which* item a reclaimed row belongs to). It is distinct from
 /// `position` there — a retried item occupies several attempt positions — and equal
 /// to it on the induction side, where a row's position *is* its source position.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DriverRow {
     /// The store frontier a transaction attempt's decision reads at ([`F_ATTEMPT_SNAPSHOT`]);
     /// `None` for an induction row, which reads its slots alone.
@@ -5163,6 +5323,7 @@ impl DriverRow {
 
 /// The inner rows of a driver window that sit under one outer row: the rows of positions,
 /// and the enclosing row they are under.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DriverGroup {
     /// The outer row's path, one component per level above the positions; `None` for a
     /// window whose positions have no rows above them.
@@ -5222,7 +5383,34 @@ struct DriverWindow {
     groups: Vec<DriverGroup>,
 }
 
+/// What a [`DriverWindow`] has done, for a checkpoint: the fields a drive's steps change. The
+/// compiled fields stay the new graph's, since an [`Extent`] among them can hold a data source's
+/// handle. The release cursor is left out too: only a release advances it
+/// ([`acknowledge`](DriverWindow::acknowledge)), and recovery replays the releases.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DriverWindowProgress {
+    attempts: u64,
+    highest_pushed: Option<(Option<Path>, Position)>,
+    groups: Vec<DriverGroup>,
+}
+
 impl DriverWindow {
+    /// What the window has done ([`DriverWindowProgress`]).
+    fn progress(&self) -> DriverWindowProgress {
+        DriverWindowProgress {
+            attempts: self.attempts,
+            highest_pushed: self.highest_pushed.clone(),
+            groups: self.groups.clone(),
+        }
+    }
+
+    /// Continue from `progress`, which [`progress`](Self::progress) copied out of the window at
+    /// the same node of a graph compiled from the same text.
+    fn resume(&mut self, progress: DriverWindowProgress) {
+        self.attempts = progress.attempts;
+        self.highest_pushed = progress.highest_pushed;
+        self.groups = progress.groups;
+    }
     /// The values the window holds: each live row's snapshot, item and enclosing
     /// parameter.
     fn held_values(&self) -> usize {
@@ -5275,6 +5463,11 @@ impl DriverWindow {
     /// count — the transaction driver's.
     fn next_attempt(&self) -> Position {
         Position::new(Value::UInt(self.attempts))
+    }
+
+    /// Advance the next attempt past `highest`, where it is not already past it.
+    fn skip_attempts_through(&mut self, highest: u64) {
+        self.attempts = self.attempts.max(highest + 1);
     }
 
     /// Append an inner row at absolute position `position`, under `outer_row`.
@@ -6001,6 +6194,7 @@ impl TileOperator for InductionDriver {
                 // and what the store's frontier is checked against. `None` for a driver
                 // starting with its source, which has emitted nothing.
                 emitted_through: self.resumed_after.clone().map(one_component),
+                replaying: false,
                 decided_through: None,
                 // And inherits the release cursor with it. A resuming driver has no
                 // interest in the prefix below the position it starts at, which is
@@ -6079,6 +6273,19 @@ impl DecodedSource {
     }
 }
 
+/// An [`InductionDriverProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InductionDriverCheckpoint {
+    window: DriverWindowProgress,
+    emitted_through: Option<Path>,
+    source_released_through: Option<Path>,
+    source_fully_released: bool,
+    source_complete: Vec<Predicate>,
+    source_absent: Predicate,
+    reseeded: Option<(Path, Vec<Value>)>,
+    rendered: Tile,
+}
+
 struct InductionDriverProducer {
     base: ProducerBase,
     /// Where the entry in front of the source records a decided push while unplaced.
@@ -6103,6 +6310,10 @@ struct InductionDriverState {
     /// item cursor, and it is not recoverable from the window, which a release compacts
     /// emitted rows away from.
     emitted_through: Option<Path>,
+    /// Whether the driver was restored from a checkpoint and has emitted nothing since. Only
+    /// then can `emitted_through` lie past the store's decided path at a round's start
+    /// ([`TileProducer::emitted_undecided`]).
+    replaying: bool,
     /// The furthest frontier the store has shown. A row the store has decided whole and every
     /// reader has released leaves the store ([`Engines::remove_covered`]), and its frontier
     /// with it, so a store whose next row has not opened shows none. The store decides in
@@ -6330,6 +6541,26 @@ impl TileProducer for InductionDriverProducer {
         Some(next)
     }
 
+    /// The highest position emitted, where it lies past `decided` and the driver has emitted
+    /// nothing since a restore. No earlier position is undecided: a round decides the position
+    /// it emits before the next round emits. A running driver answers `None`, since rounds
+    /// planned ahead let its emits pass the decided path. The window may no longer hold the
+    /// row: a reader in the body that consumed it released it.
+    fn emitted_undecided(&self, decided: Option<&Path>) -> Option<Vec<Value>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.replaying {
+            return None;
+        }
+        state
+            .emitted_through
+            .as_ref()
+            .filter(|emitted| decided.is_none_or(|decided| *emitted > decided))
+            .map(|path| path.to_vec())
+    }
+
     fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
         Some(self.decides.clone())
     }
@@ -6406,6 +6637,49 @@ impl Breaker for InductionDriverProducer {
 }
 
 impl BreakingProducer for InductionDriverProducer {
+    /// The window of emitted rows, the cursors over the source, what the source called complete
+    /// and absent, and the last rendering. The decoded source is a cache of input the drive has
+    /// not released. A drive compiled again reads its source whole at its first step, since
+    /// `subscribe_driver_inputs` records news of everything, so the cache is not copied.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::interpreter::tile_operators::checkpoint::encode(
+            &self.name(),
+            &InductionDriverCheckpoint {
+                window: state.window.progress(),
+                emitted_through: state.emitted_through.clone(),
+                source_released_through: state.source_released_through.clone(),
+                source_fully_released: state.source_fully_released,
+                source_complete: state.source_complete.clone(),
+                source_absent: state.source_absent.clone(),
+                reseeded: state.reseeded.clone(),
+                rendered: state.rendered.clone(),
+            },
+        )
+    }
+
+    fn restore(&mut self, state: &[u8]) {
+        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
+            InductionDriverCheckpoint,
+        >(&self.name(), state);
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.window.resume(saved.window);
+        state.emitted_through = saved.emitted_through;
+        state.replaying = true;
+        state.source_released_through = saved.source_released_through;
+        state.source_fully_released = saved.source_fully_released;
+        state.source_complete = saved.source_complete;
+        state.source_absent = saved.source_absent;
+        state.reseeded = saved.reseeded;
+        state.rendered = saved.rendered;
+    }
+
     /// The region the last step's rendering states.
     fn complete(&self) -> TileGuard {
         let mut state_guard = self
@@ -6688,6 +6962,7 @@ impl InductionDriverProducer {
                 );
                 state.source.items.remove(&pos);
                 state.emitted_through = Some(pos);
+                state.replaying = false;
             }
         }
 
@@ -6969,10 +7244,22 @@ impl TileOperator for TransactDriver {
                     Some(self.item_positions.clone()),
                 ),
                 latest_emit: None,
+                replaying: true,
                 source_released: self.resumed_from.clone().unwrap_or(Predicate::False),
             }),
         })
     }
+}
+
+/// A [`TransactDriverProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TransactDriverCheckpoint {
+    /// Whether the source said it adds nothing more ([`DecodedSource::terminal`]).
+    source_terminal: bool,
+    rendered: Tile,
+    window: DriverWindowProgress,
+    latest_emit: Option<(Position, Position)>,
+    source_released: Predicate,
 }
 
 struct TransactDriverProducer {
@@ -7004,6 +7291,11 @@ struct TransactionDriverState {
     /// is a pure function of that pair, so re-emitting at an unchanged pair would
     /// duplicate a domain position against a `Memo` in the body.
     latest_emit: Option<(Position, Position)>,
+    /// Whether the drive has not stepped since it was built or restored. Only then can a
+    /// reader's release name an attempt it has not emitted ([`reader_released`]).
+    ///
+    /// [`reader_released`]: TileProducer::reader_released
+    replaying: bool,
     /// The exact source region released by acknowledgements or decided-absent rows.
     source_released: Predicate,
 }
@@ -7072,6 +7364,7 @@ impl TransactDriverProducer {
 
 impl TransactDriverProducer {
     fn advance(&self, state: &mut TransactionDriverState) -> Tile {
+        state.replaying = false;
         // Read the source after a notification or consuming delivery. Between those arrivals
         // and the drive's own releases its tile does not grow, so the last decode still answers.
         // A release removes what the driver has finished with. The drive
@@ -7285,6 +7578,44 @@ impl Breaker for TransactDriverProducer {
 }
 
 impl BreakingProducer for TransactDriverProducer {
+    /// The window of attempts, the last emit, the source region released, the last rendering,
+    /// and whether the source has said it adds nothing more. The rest of the decoded source is a
+    /// cache of input the drive has not released, which a drive compiled again reads whole at its
+    /// first step, as an induction drive does. A drive that released its source whole pulls it no
+    /// more ([`advance`](Self::advance)), so only the copy keeps that the source ended.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::interpreter::tile_operators::checkpoint::encode(
+            &self.name(),
+            &TransactDriverCheckpoint {
+                source_terminal: state.source.terminal,
+                rendered: state.rendered.clone(),
+                window: state.window.progress(),
+                latest_emit: state.latest_emit.clone(),
+                source_released: state.source_released.clone(),
+            },
+        )
+    }
+
+    fn restore(&mut self, state: &[u8]) {
+        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
+            TransactDriverCheckpoint,
+        >(&self.name(), state);
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.source.terminal = saved.source_terminal;
+        state.rendered = saved.rendered;
+        state.window.resume(saved.window);
+        state.latest_emit = saved.latest_emit;
+        state.source_released = saved.source_released;
+        state.replaying = true;
+    }
+
     fn complete(&self) -> TileGuard {
         let mut state_guard = self
             .state
@@ -7361,6 +7692,45 @@ impl TileProducer for TransactDriverProducer {
 
         if input == "source" {
             state.source_news.record(&Projection::Everything);
+        }
+    }
+
+    /// The next attempt lies past every attempt a reader has released. A row carries the
+    /// store's frontier at its emit. An attempt emitted twice carries two frontiers, and the
+    /// body reads one through its `Memo` while the writer reads the other from the drive, so one
+    /// attempt would be decided from two rows.
+    ///
+    /// A release names an attempt the drive has not emitted only where recovery replays the
+    /// releases its readers made after the drive's latest copy, before the drive's first step.
+    /// The drive then holds no rows: a copy that held rows the readers later superseded would
+    /// read the writer's replayed supersession release as its item's finish
+    /// (`release_impl`), and the assertion below rules that case out rather than handling it.
+    fn reader_released(&self, released: &TileGuard) {
+        let TileGuard::Function(FunctionGuard::Domain(released)) = released else {
+            return;
+        };
+        let Some(Value::UInt(highest)) = released.max_released_position().map(Position::into_value)
+        else {
+            return;
+        };
+        let mut state_guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
+        if highest >= state.window.attempts {
+            assert!(
+                state.replaying,
+                "a reader releases attempt {highest} of a drive that has emitted {} attempts \
+                 after the drive's first step",
+                state.window.attempts
+            );
+            assert_eq!(
+                state.window.inner_row_count(),
+                0,
+                "a drive skips attempts only from an empty window"
+            );
+            state.window.skip_attempts_through(highest);
         }
     }
 
@@ -7991,6 +8361,7 @@ impl TileOperator for TransactWriter {
 /// takes by it. The driver owns the transaction source and acknowledges its items. The writer
 /// names an attempt by the driver position it came from, which is the identity the driver
 /// itself uses.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct InFlightProposal {
     /// The store frontier this proposal was built against — the read set is
     /// current iff no read key was overwritten after it.
@@ -8006,6 +8377,15 @@ struct InFlightProposal {
     attempt: Position,
     /// The source position of the attempt's item, as the driver's row states it.
     item: Position,
+}
+
+/// A [`TransactWriterProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TransactWriterCheckpoint {
+    last_decided_pos: Option<Position>,
+    driver_terminal: bool,
+    committed_base: u64,
+    emitted: Vec<InFlightProposal>,
 }
 
 struct TransactWriterProducer {
@@ -8460,6 +8840,58 @@ impl Breaker for TransactWriterProducer {
 }
 
 impl BreakingProducer for TransactWriterProducer {
+    /// The proposals the store has not released, where the stream's live window starts, the last
+    /// decision acted on, and whether the drive has closed.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::interpreter::tile_operators::checkpoint::encode(
+            &self.name(),
+            &TransactWriterCheckpoint {
+                last_decided_pos: state.last_decided_pos.clone(),
+                driver_terminal: state.driver_terminal,
+                committed_base: state.committed_base,
+                emitted: state.emitted.clone(),
+            },
+        )
+    }
+
+    fn restore(&mut self, state: &[u8]) {
+        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
+            TransactWriterCheckpoint,
+        >(&self.name(), state);
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_decided_pos = saved.last_decided_pos;
+        state.driver_terminal = saved.driver_terminal;
+        state.committed_base = saved.committed_base;
+        state.emitted = saved.emitted;
+    }
+
+    /// The drive learns from the replayed releases which attempts its readers released, and
+    /// resumes past them ([`TileProducer::reader_released`]). An attempt this writer decided and
+    /// the store has not committed is released by no reader, yet its proposal is restored. A
+    /// drive that emitted it again would carry it at a later frontier, and the writer would
+    /// propose the restored decision for the new row. So the writer reports its last decided
+    /// attempt, and the drive resumes past that too.
+    fn recovered(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = &state.last_decided_pos {
+            state
+                .driver_producer
+                .reader_released(&TileGuard::Function(FunctionGuard::Domain(
+                    Predicate::at_or_below(last.value().clone()),
+                )));
+        }
+    }
+
     fn complete(&self) -> TileGuard {
         let mut state_guard = self
             .state
