@@ -3749,6 +3749,7 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 
 /// A run recovers from its durable checkpoints alone and answers as one run, whether it stops at
 /// the first delivery's pause or crashes at any crash point of its two deliveries ([`recovers`]).
+/// The recovered run also releases every source position.
 ///
 /// After the stop, the test drops the run's context, compiled program, producers and source. A
 /// second compilation of the same text starts from the store the crash leaves
@@ -3760,6 +3761,18 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 /// the first run had not released, so a recovered breaker that reads a released position again
 /// finds nothing. With `retains`, it holds everything, as a topic does, so such a breaker counts
 /// the position twice.
+///
+/// Each crash point is tried over a store that makes each step's batch durable after the step, and
+/// over one that makes the batches durable after every [`LAG`]-th step, so a crash loses the
+/// batches of up to `LAG - 1` steps and the release gates keep every source position those batches
+/// cover. Each crash point is also tried with only each proper prefix of the batches not yet
+/// durable kept, as a store that stops partway through making them durable leaves. A step's records
+/// form one batch (`Durability::step`), so no crash keeps part of a step.
+///
+/// Every case runs at one worker and at four. With four the coordinator's steps, and so the crash
+/// points, differ from run to run: a rerun that cuts at a crash point may end before reaching it,
+/// and two writers may commit in another order, so their replies hold for some order of their
+/// commits ([`Answer::SomeSerialOrder`]).
 #[rstest_log::rstest]
 #[case::a_map(
     "[x * 10 for x in source1()]",
@@ -3856,6 +3869,22 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
                 pool := pool + y
     await_final(pool)
 "}, "85")]
+#[case::two_writers_replying_on_one_store(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    for y in source1():
+        with begin():
+            pool := pool + 10 * y
+            out << pool
+    out
+"}, Answer::SomeSerialOrder {
+    start: 100,
+    writers: &[("`out<<", &[-1, -2, -3, -4, -5]), ("`out<<#1", &[10, 20, 30, 40, 50])],
+})]
 #[case::a_memo_read_twice(indoc! {"
     xs = source1()
     [x + sum(xs) for x in xs]
@@ -3881,29 +3910,215 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             total += x * y
     total
 "}, "225")]
+// A `Zip` releases upstream only the rows it held on a pull, which recovery does not rebuild, so its
+// inputs' holders recover from their records: here at the root over a `Memo`, and in the sum
+// between two `Memo`s. `a_group_by` puts a `Converse` between two holders the same way.
+#[case::a_record_with_a_collection_field(
+    "[(a=x + 1, b=[y + 1 for y in [1, 2]]) for x in source1()]",
+    "[u0 -> {a: 2, b: Function [ 2, 3 ]}, u1 -> {a: 3, b: Function [ 2, 3 ]}, \
+      u2 -> {a: 4, b: Function [ 2, 3 ]}, u3 -> {a: 5, b: Function [ 2, 3 ]}, \
+      u4 -> {a: 6, b: Function [ 2, 3 ]}]"
+)]
+#[case::a_sum_over_records_with_a_collection_field(
+    "sum([p.a * sum(p.b) for p in [(a=x, b=[y * x for y in [1, 2]]) for x in source1()]])",
+    "165"
+)]
 fn a_run_recovered_from_a_checkpoint_answers_as_one_run(
     #[case] source: &str,
-    #[case] expected: &str,
+    #[case] expected: Answer,
     #[values(1, usize::MAX)] rows: usize,
     #[values(false, true)] retains: bool,
+    #[values(1, 4)] workers: usize,
 ) {
+    let run = Run {
+        source,
+        expected: &expected,
+        rows,
+        retains,
+        workers,
+    };
     assert!(
-        recovers(source, expected, rows, retains, None),
+        recovers(&run, LAG, None).is_some(),
         "a run checkpointed at its first pause recovers: {source}"
     );
-    let mut step = 1;
-    while recovers(source, expected, rows, retains, Some(step)) {
-        step += 1;
+    for lag in [1, LAG] {
+        let mut step = 1;
+        while let Some(pending) = recovers(&run, lag, Some(Crash::after(step))) {
+            for kept in 1..pending {
+                let crash = Crash {
+                    after: step,
+                    kept: Some(kept),
+                };
+                let reached = recovers(&run, lag, Some(crash)).is_some();
+                assert!(
+                    reached || workers > 1,
+                    "a run that reached a crash point reaches it again"
+                );
+            }
+            step += 1;
+        }
+        assert!(step > 1, "a run takes a step: {source}");
     }
-    assert!(step > 1, "a run takes a step: {source}");
+}
+
+/// Two writers' replies hold for the orders their commits can take, the one a run at one worker
+/// gives and one a run at four gave, and not for replies no order gives.
+#[rstest_log::rstest]
+#[case::one_worker(
+    "[`b(u0) -> 104, `b(u1) -> 124, `b(u2) -> 154, `b(u3) -> 185, `b(u4) -> 235, `a(u0) -> 99, \
+     `a(u1) -> 97, `a(u2) -> 94, `a(u3) -> 150, `a(u4) -> 145]",
+    true
+)]
+#[case::four_workers(
+    "[`b(u0) -> 104, `b(u1) -> 115, `b(u2) -> 145, `b(u3) -> 185, `b(u4) -> 235, `a(u0) -> 99, \
+     `a(u1) -> 97, `a(u2) -> 94, `a(u3) -> 100, `a(u4) -> 95]",
+    true
+)]
+#[case::a_commit_counted_twice(
+    "[`b(u0) -> 104, `b(u1) -> 124, `b(u2) -> 154, `b(u3) -> 185, `b(u4) -> 235, `a(u0) -> 99, \
+     `a(u1) -> 97, `a(u2) -> 94, `a(u3) -> 150, `a(u4) -> 144]",
+    false
+)]
+#[case::a_missing_reply("[`a(u0) -> 99]", false)]
+fn replies_hold_for_some_serial_order(#[case] rendered: &str, #[case] holds: bool) {
+    let answer = Answer::SomeSerialOrder {
+        start: 100,
+        writers: &[("`a", &[-1, -2, -3, -4, -5]), ("`b", &[10, 20, 30, 40, 50])],
+    };
+    assert_eq!(answer.holds(rendered), holds);
+}
+
+/// One configuration of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`].
+struct Run<'a> {
+    source: &'a str,
+    expected: &'a Answer,
+    /// The most rows a package of a source holds.
+    rows: usize,
+    /// Whether the recovered source holds what the first process released ([`recovers`]).
+    retains: bool,
+    workers: usize,
+}
+
+/// What a run of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`] answers.
+enum Answer {
+    /// The `main` output rendered in key order, which every run gives.
+    Exactly(String),
+    /// Replies to transactions on one integer, each the integer after its transaction, from
+    /// writers that commit in no fixed order. A writer is its reply's tag and the change each of
+    /// its items makes, in item order. The replies must be those of some order of the commits
+    /// that keeps each writer's items in order, starting from `start`.
+    SomeSerialOrder {
+        start: i64,
+        writers: &'static [(&'static str, &'static [i64])],
+    },
+}
+
+impl std::str::FromStr for Answer {
+    type Err = std::convert::Infallible;
+
+    fn from_str(rendered: &str) -> Result<Self, Self::Err> {
+        Ok(Answer::Exactly(rendered.to_owned()))
+    }
+}
+
+impl Answer {
+    /// Whether `rendered`, the `main` output in key order, is this answer.
+    fn holds(&self, rendered: &str) -> bool {
+        match self {
+            Answer::Exactly(expected) => rendered == expected,
+            Answer::SomeSerialOrder { start, writers } => serial_replies(rendered, *start, writers),
+        }
+    }
+}
+
+/// Whether `rendered`, entries `` `tag(u𝑛) -> 𝑣 `` in key order, holds the replies of some order of
+/// the `writers`' commits ([`Answer::SomeSerialOrder`]).
+fn serial_replies(rendered: &str, start: i64, writers: &[(&str, &[i64])]) -> bool {
+    let mut replies: Vec<Vec<i64>> = writers.iter().map(|_| Vec::new()).collect();
+    for entry in rendered
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(", ")
+    {
+        let Some((key, reply)) = entry.split_once(" -> ") else {
+            return false;
+        };
+        let tag = key.split('(').next().unwrap_or(key);
+        let Some(writer) = writers.iter().position(|(name, _)| *name == tag) else {
+            return false;
+        };
+        let Ok(reply) = reply.parse() else {
+            return false;
+        };
+        replies[writer].push(reply);
+    }
+    if replies
+        .iter()
+        .zip(writers)
+        .any(|(replies, (_, changes))| replies.len() != changes.len())
+    {
+        return false;
+    }
+    // A search over how many items of each writer have committed: the integer after them is
+    // their changes' sum, so a writer's next item commits next where its reply is that sum plus
+    // its change.
+    let mut seen = std::collections::HashSet::new();
+    let mut frontier = vec![vec![0; writers.len()]];
+    while let Some(taken) = frontier.pop() {
+        if taken
+            .iter()
+            .zip(writers)
+            .all(|(taken, (_, changes))| *taken == changes.len())
+        {
+            return true;
+        }
+        let value = start
+            + taken
+                .iter()
+                .zip(writers)
+                .map(|(taken, (_, changes))| changes[..*taken].iter().sum::<i64>())
+                .sum::<i64>();
+        for (writer, (_, changes)) in writers.iter().enumerate() {
+            let next = taken[writer];
+            if next < changes.len() && replies[writer][next] == value + changes[next] {
+                let mut after = taken.clone();
+                after[writer] += 1;
+                if seen.insert(after.clone()) {
+                    frontier.push(after);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How many steps the store of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`] lets pass
+/// before it makes their batches durable, in the runs over a lagging store.
+const LAG: usize = 3;
+
+/// Where a process crashes: after the crash point `after`, with the batches made durable at
+/// earlier crash points kept. Where `kept` is set, the store keeps only the first `kept` batches
+/// that are not durable yet at the crash; otherwise it makes them durable at the crash as `lag`
+/// says ([`Persisting`]).
+#[derive(Clone, Copy, Debug)]
+struct Crash {
+    after: usize,
+    kept: Option<usize>,
+}
+
+impl Crash {
+    fn after(after: usize) -> Self {
+        Self { after, kept: None }
+    }
 }
 
 /// A crash the test stops a process at, as an unwind out of [`Persisting::stepped`].
 struct Crashed;
 
 /// A durable run's observer: it steps the durability after each step and at each drained
-/// boundary (`Durability::step`), makes the store's writes durable after every step, pauses at
-/// every drained boundary, and crashes after the crash point `crash_after` names.
+/// boundary (`Durability::step`), makes the store's batches durable after every `lag`-th step and
+/// when the run can wait only on releases the gates hold, pauses at every drained boundary, and
+/// crashes as `crash` says.
 ///
 /// Every top-level step is a crash point, those inside a loop's or a transaction's open request
 /// included: the recovered run rebuilds the request from the breakers (`durability`).
@@ -3911,9 +4126,15 @@ struct Persisting {
     roots: Vec<crate::interpreter::sinks::ProducerSlot>,
     store: std::sync::Arc<crate::interpreter::durability::MemoryStore>,
     durability: crate::interpreter::durability::Durability,
+    /// Each data holder's gate as of the run's start
+    /// ([`Durability::gates`](crate::interpreter::durability::Durability::gates)).
+    gates: Vec<std::sync::Arc<crate::interpreter::durability::ReleaseGate>>,
+    lag: usize,
     /// The crash points passed so far.
     steps: usize,
-    crash_after: Option<usize>,
+    crash: Option<Crash>,
+    /// How many batches were not durable yet at the crash, before the crash made any durable.
+    pending_at_crash: Option<usize>,
 }
 
 impl Persisting {
@@ -3924,7 +4145,8 @@ impl Persisting {
         roots: Vec<crate::interpreter::sinks::ProducerSlot>,
         store: std::sync::Arc<crate::interpreter::durability::MemoryStore>,
         handed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        crash_after: Option<usize>,
+        lag: usize,
+        crash: Option<Crash>,
     ) -> Self {
         use std::hash::{Hash, Hasher};
         let mut program = std::hash::DefaultHasher::new();
@@ -3936,29 +4158,138 @@ impl Persisting {
             vec![Some(handed)],
         )
         .unwrap_or_else(|refused| panic!("the store opens: {refused:?}"));
+        let gates = durability.gates();
         Self {
             roots,
             store,
             durability,
+            gates,
+            lag,
             steps: 0,
-            crash_after,
+            crash,
+            pending_at_crash: None,
+        }
+    }
+
+    /// Make every batch durable and pass on what it covers, as a store that lags does once the
+    /// run that ended gives it time, until no gate holds a release.
+    ///
+    /// A release moves one gated holder further per round. A gate that passes a release on lets
+    /// its holder release its own input, and the gate beneath tags that release with the next
+    /// step, so the next round's batch covers it. A run whose last steps left releases at several
+    /// gated holders in a chain needs a round per holder. A gated holder releases its input only
+    /// once its own gate passes a release on, so the rounds stop after at most one per gate.
+    fn settle(&mut self) {
+        let rounds = self.gates.len() + 2;
+        for _ in 0..rounds {
+            self.durability.step(&self.roots);
+            self.store.flush();
+            self.durability.step(&self.roots);
+            if self.durability.holding() == 0 {
+                return;
+            }
         }
     }
 }
 
 impl crate::interpreter::dispatcher::RunObserver for Persisting {
+    /// A drained boundary is a crash point as a step is. With workers claiming, the coordinator
+    /// runs few packages itself, and a run can reach no other crash point.
     fn drained(&mut self, _changed: bool) -> std::ops::ControlFlow<()> {
-        self.durability.step(&self.roots);
+        self.stepped();
         std::ops::ControlFlow::Break(())
     }
 
     fn stepped(&mut self) {
         self.durability.step(&self.roots);
-        self.store.flush();
         self.steps += 1;
-        if self.crash_after == Some(self.steps) {
+        let crash = self.crash.filter(|crash| crash.after == self.steps);
+        if crash.is_some() {
+            self.pending_at_crash = Some(self.store.pending());
+        }
+        match crash.and_then(|crash| crash.kept) {
+            Some(kept) => self.store.flush_first(kept),
+            None if self.steps.is_multiple_of(self.lag) => self.store.flush(),
+            None => {}
+        }
+        if crash.is_some() {
             std::panic::resume_unwind(Box::new(Crashed));
         }
+    }
+}
+
+/// A `main` output's recipient that stands outside the processes of a run and its recoveries:
+/// it hands `answers` each outermost key once, and a value with no keys until it has handed a
+/// terminal one. A recovered run sends again every output its sink had sent and not yet persisted
+/// as released (`docs/durability.md`, "Sinks persist their release"), and the recipient checks
+/// that each output it is sent again holds the value it was handed first.
+#[derive(Default)]
+struct KeepsFirst {
+    answers: std::sync::Arc<MainAnswers>,
+    /// Each key handed, with its value.
+    keys: std::sync::Mutex<std::collections::HashMap<Value, Value>>,
+    /// The terminal value with no keys handed, once there is one.
+    terminal: std::sync::Mutex<Option<crate::interpreter::Tile>>,
+}
+
+impl crate::interpreter::DataSink for KeepsFirst {
+    fn process(&self, tile: &crate::interpreter::Tile) {
+        let mut tile = tile.clone();
+        // A deleted key carries nothing to a recipient, and one beside a live copy of the key
+        // handed earlier would merge as a second copy.
+        tile.compact();
+        if let crate::interpreter::Tile::DataFunction {
+            domain, deleted, ..
+        } = &tile
+        {
+            let values: std::collections::HashMap<Value, Value> =
+                crate::interpreter::test_sink::tile_rows(&tile, 1)
+                    .expect("an answer is a valid tile")
+                    .remove(0)
+                    .as_function()
+                    .iter()
+                    .map(|binding| (binding.input.clone(), binding.output.clone()))
+                    .collect();
+            let mut keys = self.keys.lock().expect("no answer panics");
+            debug_assert!(deleted.is_empty(), "a compacted answer has no deleted key");
+            let fresh: Vec<bool> = (0..domain.len())
+                .map(|at| {
+                    let key = domain.index_at(at);
+                    let value = &values[&key];
+                    match keys.get(&key) {
+                        Some(first) => {
+                            assert_eq!(
+                                first, value,
+                                "a key sent again holds the value handed first"
+                            );
+                            false
+                        }
+                        None => {
+                            keys.insert(key, value.clone());
+                            true
+                        }
+                    }
+                })
+                .collect();
+            tile.retain_keys(&fresh);
+        } else {
+            // An empty answer that is not terminal holds nothing, and the driver prints none.
+            if !is_printed(&tile) {
+                return;
+            }
+            let mut terminal = self.terminal.lock().expect("no answer panics");
+            if let Some(first) = &*terminal {
+                assert_eq!(
+                    *first, tile,
+                    "a terminal answer sent again is the one handed first"
+                );
+                return;
+            }
+            if tile.is_terminal() {
+                *terminal = Some(tile.clone());
+            }
+        }
+        self.answers.process(&tile);
     }
 }
 
@@ -3968,7 +4299,7 @@ fn compiled_over_source1(
     source: &str,
     entries: &[(Value, Value)],
     yielded: crate::interpreter::Predicate,
-    main: &std::sync::Arc<MainAnswers>,
+    main: &std::sync::Arc<dyn crate::interpreter::DataSink>,
 ) -> (
     GlobalContext,
     crate::ccl::SourceDefinition<TestDataSource>,
@@ -4000,39 +4331,47 @@ fn compiled_over_source1(
     (ctx, feed, slot, targets)
 }
 
-/// Run `source` over `two_batches` in a process that stops, recover in another from the store it
-/// leaves, run what is left, and check the answer. Answers `false`, checking nothing, where the
-/// run ends before the crash point `crash_after` names.
+/// Run `run`'s source over `two_batches` in a process that stops, recover in another from the
+/// store it leaves, run what is left, and check the answer. Answers how many batches were not
+/// durable yet at the crash, before the crash made any durable (0 without a crash). Where the run
+/// ends before the crash point `crash` names, it checks that run's answer and answers `None`.
 ///
-/// With `crash_after` `None`, the process stops at the first delivery's pause and every write is
-/// durable there. Otherwise it crashes at that crash point ([`Persisting`]), and the writes not yet
-/// durable are lost. Both runs use one worker, so no worker steps while the durability does. The
-/// crash points are every top-level step, so the test is quadratic in a program's steps.
-fn recovers(
-    source: &str,
-    expected: &str,
-    rows: usize,
-    retains: bool,
-    crash_after: Option<usize>,
-) -> bool {
+/// With `crash` `None`, the process stops at the first delivery's pause and every write is
+/// durable there. Otherwise it crashes as `crash` says ([`Persisting`]), and the writes not yet
+/// durable are lost. Both runs use `workers` workers. The crash points are the coordinator's
+/// top-level steps, so the test is quadratic in a program's steps.
+fn recovers(run: &Run<'_>, lag: usize, crash: Option<Crash>) -> Option<usize> {
+    let Run {
+        source,
+        expected,
+        rows,
+        retains,
+        workers,
+    } = *run;
     use crate::interpreter::dispatcher::Ended;
     use crate::interpreter::durability::MemoryStore;
     let main = std::sync::Arc::new(MainAnswers::default());
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst {
+            answers: main.clone(),
+            ..KeepsFirst::default()
+        });
     let batches = two_batches();
     let delivered = std::cell::Cell::new(1);
-    let (store, released, old_source) = {
+    let (store, released, old_source, pending, passed_on) = {
         let (_ctx, feed, slot, targets) =
-            compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &main);
+            compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &recipient);
         let store = std::sync::Arc::new(MemoryStore::default());
         let mut observer = Persisting::start(
             source,
             vec![slot],
             store.clone(),
             targets.main_handed_terminal(),
-            crash_after,
+            lag,
+            crash,
         );
         let run = |observer: &mut Persisting| match targets
-            .run_with_workers(rows, 1, observer)
+            .run_with_workers(rows, workers, observer)
             .unwrap_or_else(|refused| panic!("{refused}"))
         {
             Ended::Paused(_) => true,
@@ -4043,7 +4382,7 @@ fn recovers(
                 run(&mut observer),
                 "the first delivery's run pauses: {source}"
             );
-            if crash_after.is_none() {
+            if crash.is_none() {
                 return;
             }
             let mut written = feed.write().unwrap_or_else(PoisonError::into_inner);
@@ -4056,18 +4395,37 @@ fn recovers(
                 "the last delivery's run ends: {source}"
             );
         }));
-        match (crashed, crash_after) {
+        match (crashed, crash) {
             (Ok(()), None) => store.flush(),
-            (Ok(()), Some(_)) => return false,
+            (Ok(()), Some(_)) => {
+                // The run ended before the crash point, so it ran whole in one process, and its
+                // answer is checked as one run's.
+                let value = main.kept.value().expect("the `main` output's value");
+                let rendered = rendered_in_key_order(&value);
+                assert!(
+                    expected.holds(&rendered),
+                    "{source}, ending before {crash:?}, at {workers} workers: {rendered}"
+                );
+                return None;
+            }
             (Err(payload), Some(_)) if payload.is::<Crashed>() => {}
             (Err(payload), _) => std::panic::resume_unwind(payload),
         }
+        let pending = observer.pending_at_crash;
+        let passed_on: Vec<crate::interpreter::TileGuard> =
+            observer.gates.iter().map(|gate| gate.forwarded()).collect();
         drop(observer);
         let released = feed
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_released_predicate();
-        (store.crashed(), released, feed.downgrade())
+        (
+            store.crashed(),
+            released,
+            feed.downgrade(),
+            pending,
+            passed_on,
+        )
     };
     assert!(
         old_source.upgrade().is_none(),
@@ -4080,17 +4438,36 @@ fn recovers(
         .filter(|(key, _)| retains || !released.contains(key))
         .collect();
     let (_ctx, feed, slot, targets) =
-        compiled_over_source1(source, &kept, batches[delivered - 1].1.clone(), &main);
+        compiled_over_source1(source, &kept, batches[delivered - 1].1.clone(), &recipient);
     let mut observer = Persisting::start(
         source,
         vec![slot],
         std::sync::Arc::new(store),
         targets.main_handed_terminal(),
+        1,
         None,
     );
+    // A gate passes a release on only once a durable batch covers it, so each holder the stopped
+    // run gated at its start has released, once recovered, at least what its gate had passed on.
+    // Recovery releases a holder only through the replayed releases of breakers and roots, which
+    // reach it through non-breakers that have read nothing. A gate starts at what its holder has
+    // released, so the recovered gates' `issued` is what the recovery released.
+    assert_eq!(
+        observer.gates.len(),
+        passed_on.len(),
+        "two compilations of one text have as many holders: {source}"
+    );
+    for (at, (passed_on, recovered)) in passed_on.iter().zip(&observer.gates).enumerate() {
+        let recovered = recovered.issued();
+        assert!(
+            recovered.subsumes(passed_on),
+            "holder {at} recovers what its gate had passed on, {passed_on:?}, released only \
+             {recovered:?}: {source}, crash after {crash:?}"
+        );
+    }
     let mut run = || {
         targets
-            .run_with_workers(rows, 1, &mut observer)
+            .run_with_workers(rows, workers, &mut observer)
             .unwrap_or_else(|refused| panic!("{refused}"))
     };
     if delivered == 1 {
@@ -4105,13 +4482,33 @@ fn recovers(
     }
     assert!(
         matches!(run(), Ended::Done(_)),
-        "the recovered run ends after the last delivery: {source}, crash after {crash_after:?}"
+        "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
+    );
+    observer.settle();
+    let holding = observer.durability.holding();
+    assert_eq!(
+        holding, 0,
+        "a settled run's gates hold nothing: {source}, crash after {crash:?}"
     );
     let value = main.kept.value().expect("the `main` output's value");
-    assert_eq!(
-        rendered_in_key_order(&value),
-        expected,
-        "{source}, crash after {crash_after:?}"
+    let rendered = rendered_in_key_order(&value);
+    assert!(
+        expected.holds(&rendered),
+        "{source}, crash after {crash:?}, at {workers} workers: {rendered}"
+    );
+    let released = feed
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_released_predicate();
+    let unreleased: Vec<Value> = batches
+        .iter()
+        .flat_map(|(entries, _)| entries.iter().map(|(key, _)| key.clone()))
+        .filter(|key| !released.contains(key))
+        .collect();
+    assert!(
+        unreleased.is_empty(),
+        "the recovered run releases every source position, not {unreleased:?}: {source}, crash \
+         after {crash:?}"
     );
     assert!(
         main.printed
@@ -4120,17 +4517,17 @@ fn recovers(
             .iter()
             .any(crate::interpreter::Tile::is_terminal),
         "the recipient is handed an answer that states the output complete: {source}, crash after \
-         {crash_after:?}"
+         {crash:?}"
     );
     if let Value::Function(_) = &value {
         assert_eq!(
             main.keys.load(std::sync::atomic::Ordering::SeqCst),
             value.as_function().iter().count(),
             "the recipient is handed each key once, across the crash: {source}, crash after \
-             {crash_after:?}"
+             {crash:?}"
         );
     }
-    true
+    Some(pending.unwrap_or_default())
 }
 
 /// [`one_key_batches`] with a last delivery that adds no key and calls the source complete.

@@ -1640,6 +1640,21 @@ impl TileProducer for FanOutProducer {
         result
     }
 
+    fn acknowledge(&self, acknowledged: &TileGuard) {
+        let input = self
+            .shared()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .acknowledge(acknowledged);
+        }
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
@@ -1998,9 +2013,9 @@ impl MemoProducer {
         // A field reader must trim under the same lock as reclamation. A whole-value
         // reader holds reading_input and can trim before taking the cache write lock.
         let locked = partial.then(write_cache);
-        let obsolete = self.obsolete_guard();
-        if !obsolete.is_empty() {
-            input.remove_guarded(obsolete);
+        let reclaimed = self.reclaimed_guard();
+        if !reclaimed.is_empty() {
+            input.remove_guarded(reclaimed);
             input.compact();
             if partial {
                 input.restrict_to(&projection, self.tiling());
@@ -2157,7 +2172,7 @@ impl BreakingProducer for MemoProducer {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .to_guard();
-        let released = self.obsolete_guard();
+        let released = self.reclaimed_guard();
         if released.is_empty() {
             return stated;
         }
@@ -2236,7 +2251,7 @@ impl TileProducer for MemoProducer {
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             cache.remove_guarded(guard.clone());
         } else {
-            cache.remove_guarded(self.obsolete_guard());
+            cache.remove_guarded(self.reclaimed_guard());
         }
         cache.compact();
         drop(cache);
