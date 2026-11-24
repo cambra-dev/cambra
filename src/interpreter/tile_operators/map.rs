@@ -1717,7 +1717,20 @@ impl TileProducer for MapResultWithSourceProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        let input_tile = self.input.get(projection.guard(self.input.tiling()));
+        let mut input_tile = self.input.get(projection.guard(self.input.tiling()));
+        // Another claim can release a source row while the input is being pulled. Read the
+        // accumulated release with the source pinned, then look up only the surviving rows.
+        let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
+        let obsolete = self.obsolete_guard();
+        if !obsolete.is_empty() {
+            let input = self.input.tiling();
+            input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
+                obsolete,
+                input.levels(),
+                input,
+            ));
+        }
+        input_tile.compact();
         let depth = self.result_correlation.as_deref().map_or(0, |correlation| {
             correlation
                 .iter()
@@ -1739,7 +1752,6 @@ impl TileProducer for MapResultWithSourceProducer {
                 .unwrap()
                 .reclaim(&self.obsolete_guard(), &Predicate::False);
         }
-        let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
         let fields = &self.fields;
 
         process_tile_result(self.tiling(), input_tile, move |codomain| {
@@ -2756,15 +2768,16 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(key_extent, Tiling::Scalar(Extent::Base(BaseType::String))),
         );
-        // Outer rows 0 and 1 are complete; each holds source key 10.
+        // Both rows hold source key 10. Row 0 also carries a tombstone for key 11, whose
+        // source value has already been reclaimed. Only live keys may reach the source.
         let input = Tile::data_function(
             ColumnValue::UInts(vec![0, 1]),
             Box::new(Tile::grouped(
-                vec![0, 1],
-                ColumnValue::UInts(vec![10, 10]),
-                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 10]))),
+                vec![0, 2],
+                ColumnValue::UInts(vec![10, 11, 10]),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 11, 10]))),
                 inner_stated,
-                BitSet::new(),
+                [1].into_iter().collect(),
             )),
             Predicate::True,
             BitSet::new(),
