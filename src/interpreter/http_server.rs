@@ -28,6 +28,7 @@ use crate::ccl::Type;
 use crate::interpreter::{
     BaseType, ColumnValue, DataSink, DataSourceDomainExtentImpl, Extent, FuncBinding, Value,
     stream_buffer::UIntStreamBuffer,
+    tile_operators::materialize_collections,
     tiling::{Predicate, Tile},
     tuple_field,
 };
@@ -105,6 +106,9 @@ fn response_header(name: &str, value: &str) -> Result<Header, String> {
         "Content-Length",
         "Transfer-Encoding",
         "Connection",
+        "Keep-Alive",
+        "TE",
+        "Proxy-Connection",
         "Trailer",
         "Upgrade",
     ]
@@ -145,11 +149,50 @@ fn decode_response(value: &Value) -> Result<(u16, Vec<Header>, String), String> 
     {
         return Err("a response has at most one Content-Type header".into());
     }
-    Ok((
-        status,
-        headers,
-        tuple_part(payload, 2).as_string().to_string(),
-    ))
+    let body = tuple_part(payload, 2).as_string().to_string();
+    if matches!(status, 204 | 304) && !body.is_empty() {
+        return Err("a 204 or 304 response has no body".into());
+    }
+    Ok((status, headers, body))
+}
+
+/// Send a validated response. tiny_http adds Content-Length even for 204, so bodyless
+/// statuses use its raw writer; RFC 9110 section 8.6 forbids that field for 204 and permits
+/// it for 304 only when the corresponding representation's length is known.
+fn send_response(
+    request: tiny_http::Request,
+    status: u16,
+    headers: Vec<Header>,
+    body: String,
+) -> std::io::Result<()> {
+    if matches!(status, 204 | 304) {
+        use std::io::Write;
+        let version = request.http_version().clone();
+        let mut writer = request.into_writer();
+        write!(
+            writer,
+            "HTTP/{version} {status} {}\r\n",
+            tiny_http::StatusCode(status).default_reason_phrase()
+        )?;
+        if !headers.iter().any(|h| h.field.equiv("Date")) {
+            write!(
+                writer,
+                "Date: {}\r\n",
+                httpdate::fmt_http_date(std::time::SystemTime::now())
+            )?;
+        }
+        for header in headers {
+            write!(writer, "{}: {}\r\n", header.field, header.value)?;
+        }
+        writer.write_all(b"\r\n")?;
+        writer.flush()
+    } else {
+        let mut response = Response::from_data(body.into_bytes()).with_status_code(status);
+        for header in headers {
+            response.add_header(header);
+        }
+        request.respond(response)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +726,7 @@ pub fn route_path(path: &str) -> Result<String, String> {
         if b == b'%' {
             let hex = bytes
                 .get(at + 1..at + 3)
+                .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|h| std::str::from_utf8(h).ok())
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
                 .ok_or_else(|| format!("`%` in an HTTP path begins two hex digits, in {path:?}"))?;
@@ -783,42 +827,37 @@ impl DataSink for HttpServerSharedState {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
             return;
         };
-        let Tile::Scalar(responses) = codomain.as_ref() else {
-            panic!("a nominal HTTP response is a complete value column, got {codomain:?}");
-        };
-
-        debug_assert!(
-            deleted.is_empty(),
-            "a sink is handed only live rows (`sinks::live_rows`), so no response it is handed \
-             is marked deleted: {tile:?}"
-        );
-
+        let complete = tile.complete_keys();
+        let ready: Vec<usize> = indices
+            .iter()
+            .enumerate()
+            .filter_map(|(row, key)| {
+                (!deleted.contains(row) && complete.contains_path(&[Value::UInt(*key)]))
+                    .then_some(row)
+            })
+            .collect();
+        let responses = materialize_collections(codomain.select_rows(&ready));
         assert_eq!(
-            indices.len(),
+            ready.len(),
             responses.len(),
             "one response value per request key"
         );
         let to_send: Vec<_> = {
             let mut pending = self.pending.lock().unwrap();
-            indices
+            ready
                 .iter()
                 .enumerate()
-                .filter_map(|(row, idx)| {
+                .filter_map(|(response_row, row)| {
                     pending
-                        .remove(idx)
-                        .map(|req| (req, decode_response(&responses.index_at(row))))
+                        .remove(&indices[*row])
+                        .map(|req| (req, decode_response(&responses.index_at(response_row))))
                 })
                 .collect()
         };
         for (request, response) in to_send {
             match response {
                 Ok((status, headers, body)) => {
-                    let mut response =
-                        Response::from_data(body.into_bytes()).with_status_code(status);
-                    for header in headers {
-                        response.add_header(header);
-                    }
-                    if let Err(e) = request.respond(response) {
+                    if let Err(e) = send_response(request, status, headers, body) {
                         debug!("HTTP respond error: {e}");
                     }
                 }
@@ -1020,8 +1059,147 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_complete_response_is_sent_while_another_requests_headers_are_open() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::tile_operators::{
+            Breaker, InputId, SinkBreaker, column_value_to_tile,
+            test_helpers::{ConsumeInPipeline, ScriptedProducer},
+        };
+        use crate::interpreter::{FunctionGuard, TileGuard, Tiling};
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let sink = Arc::new(HttpServerSharedState::new());
+        let request = |key| {
+            let mut client = TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sink.insert(
+                key,
+                server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap(),
+            );
+            client
+        };
+        let mut slow = request(0);
+        let mut fast = request(1);
+
+        let tag = FieldKey::Name("new".into());
+        let nominal = |payload| Extent::Union(TagMap::from_arms(vec![(tag.clone(), payload)]));
+        let string = || Extent::Base(BaseType::String);
+        let uint = || Extent::Base(BaseType::UInt);
+        let header = nominal(Extent::Record(HashMap::from([
+            (tuple_field(0), string()),
+            (tuple_field(1), string()),
+        ])));
+        let response = nominal(Extent::Record(HashMap::from([
+            (tuple_field(0), Extent::Base(BaseType::Int)),
+            (
+                tuple_field(1),
+                Extent::Function {
+                    domain: Box::new(uint()),
+                    codomain: Box::new(header),
+                },
+            ),
+            (tuple_field(2), string()),
+        ])));
+        let construct = |inner| Value::Union {
+            tag: tag.clone(),
+            inner: Box::new(inner),
+        };
+        let headers = vec![FuncBinding {
+            input: Value::UInt(0),
+            output: construct(http_tuple([
+                Value::String("X-Answer".into()),
+                Value::String("later".into()),
+            ])),
+        }];
+        let value = |body: &str, headers| {
+            construct(http_tuple([
+                Value::Int(200),
+                Value::Function(headers),
+                Value::String(body.into()),
+            ]))
+        };
+        let tiling = Tiling::from_extent(&response);
+        let replies = ColumnValue::from_values(
+            vec![value("slow", headers), value("fast", vec![])],
+            &response,
+        );
+        let payload = column_value_to_tile(replies, &tiling);
+        let rows = |mut payload: Tile, closed: Predicate| {
+            payload.map_level_predicates(&mut |_, _| {
+                Predicate::qualified(closed.clone(), Predicate::True)
+            });
+            Tile::data_function(
+                ColumnValue::UInts(vec![0, 1]),
+                Box::new(payload),
+                Predicate::False,
+                Default::default(),
+            )
+        };
+        let key = |n| Predicate::point(Value::UInt(n));
+        use crate::interpreter::dispatcher::{Landing, PipelineId};
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::{Consumer, CurryLevel, Projection};
+        let tiling = Tiling::data_function(uint(), tiling);
+        let (source, held) = ScriptedProducer::new(rows(payload.clone(), key(1)), tiling.clone());
+        let (mut done, _finished) = DoneNotifier::create(1);
+        let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
+        *slot.write().unwrap() = Some(Box::new(source));
+        entry.place(PipelineId(1), tiling);
+        let mut breaker = SinkBreaker::new(slot, sink.clone());
+        let package = |keys: Predicate| {
+            let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
+            let region = Projection::within(
+                CurryLevel::OUTERMOST,
+                keys.clone(),
+                Projection::Arms(TagMap::from_arms(vec![(tag.clone(), headers)])),
+            );
+            let mut landing = Landing::probe(PipelineId(0));
+            entry.notify(&region, &mut landing);
+            let [arrival]: [_; 1] = landing.arrivals().try_into().ok().unwrap();
+            assert_eq!(
+                arrival.guard,
+                TileGuard::Function(FunctionGuard::Domain(keys))
+            );
+            arrival.guard
+        };
+        breaker.consume_in_pipeline(InputId::ONLY, package(key(0).union(&key(1))));
+        let mut wire = String::new();
+        fast.read_to_string(&mut wire).unwrap();
+        assert!(wire.ends_with("fast"), "{wire}");
+        assert!(sink.pending.lock().unwrap().contains_key(&0));
+        assert_eq!(breaker.input_released(InputId::ONLY).whole_keys(), key(1));
+
+        *held.write().unwrap() = rows(payload, key(0).union(&key(1)));
+        breaker.consume_in_pipeline(InputId::ONLY, package(key(0)));
+        wire.clear();
+        slow.read_to_string(&mut wire).unwrap();
+        assert!(
+            wire.ends_with("slow") && wire.contains("X-Answer: later"),
+            "{wire}"
+        );
+        assert!(sink.pending.lock().unwrap().is_empty());
+    }
+
     /// Equivalent spellings of a path share one normal form, and distinct paths keep distinct
     /// ones (RFC 3986, "6.2.2. Syntax-Based Normalization").
+    #[test]
+    fn percent_encodings_require_two_hexadecimal_digits() {
+        for path in ["/%+1", "/%+e", "/%-1", "/%0g", "/%a"] {
+            assert!(route_path(path).is_err(), "{path}");
+        }
+        assert_eq!(route_path("/%2f").unwrap(), "/%2F");
+        assert_eq!(route_path("/%61").unwrap(), "/a");
+    }
+
     #[test]
     fn a_path_takes_its_normal_form() {
         for (path, normal) in [

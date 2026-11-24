@@ -63,7 +63,7 @@ impl LoweringContext {
         program: &Expr,
     ) -> Result<(), crate::ccl::provenance::Located<String>> {
         use crate::ccl::{infer::solver, provenance::Located};
-        let sink_domains = std::mem::take(&mut self.sink_domains);
+        let mut sink_domains = std::mem::take(&mut self.sink_domains);
         if sink_domains.is_empty() {
             return Ok(());
         }
@@ -81,7 +81,7 @@ impl LoweringContext {
             )
         };
         for field in fields {
-            let Some((required, route)) = sink_domains.get(&field.label) else {
+            let Some((required, route)) = sink_domains.remove(&field.label) else {
                 continue;
             };
             let actual = field
@@ -95,14 +95,14 @@ impl LoweringContext {
             let agrees = solver::constrain_subtype_in(
                 &mut solver,
                 &actual,
-                required,
+                &required,
                 &mut cache,
                 &solver::smt::NoScope,
             )
             .and_then(|()| {
                 solver::constrain_subtype_in(
                     &mut solver,
-                    required,
+                    &required,
                     &actual,
                     &mut cache,
                     &solver::smt::NoScope,
@@ -119,6 +119,10 @@ impl LoweringContext {
                 ));
             }
         }
+        debug_assert!(
+            sink_domains.is_empty(),
+            "every registered sink contract matches an output field"
+        );
         Ok(())
     }
 }
