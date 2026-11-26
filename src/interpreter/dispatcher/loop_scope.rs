@@ -247,6 +247,12 @@ struct Retry {
 }
 
 impl Offered {
+    pub(super) fn has_work(&self) -> bool {
+        matches!(self.intake, ScopeInput::Ordinary(Some(_)))
+            || self.ready_retry().is_some()
+            || self.close == IntakeClose::Requested
+    }
+
     pub(super) fn offer(&mut self, guard: TileGuard) {
         let region = match &mut self.intake {
             ScopeInput::Ordinary(pending) => pending,
@@ -300,7 +306,7 @@ pub(super) struct Body {
     pub(super) driver: PipelineId,
     /// What the scope's input offered and the scope has not queued yet: the pushes of the drive's
     /// source, its live arrivals and its start ([`queue_offered`](Self::queue_offered)).
-    offers: Offers,
+    pub(super) offers: Offers,
 }
 
 enum BodyLayout {
@@ -389,6 +395,7 @@ impl Body {
             _ => None,
         }
     }
+
     pub(super) fn is_active(&self) -> bool {
         self.attachment().is_some_and(|attached| attached.active)
     }
@@ -645,10 +652,7 @@ impl Body {
 
     /// Whether anything offered is not queued yet.
     pub(super) fn has_offers(&self, dispatcher: &Dispatcher) -> bool {
-        let offered = self.intake(dispatcher);
-        matches!(offered.intake, ScopeInput::Ordinary(Some(_)))
-            || offered.ready_retry().is_some()
-            || offered.close == IntakeClose::Requested
+        self.intake(dispatcher).has_work()
     }
 
     /// Clear every inner pipeline's entries.
@@ -1373,6 +1377,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_parent_between_requests_releases_its_hold_for_a_woken_child() {
+        let compiled = Compiled::of(indoc! {"
+            out = test_sink()
+            total := 0
+            for x in [1, 2, 3]:
+                for y in [1, 2]:
+                    total += x * y
+            out << total
+        "});
+        compiled.consume(keys_between(0, 0));
+        let dispatcher = &compiled.dispatcher;
+        let (hold, child) = {
+            let mut parent = induction(&compiled.scope);
+            let body = parent.body_mut();
+            let child = body
+                .members
+                .iter()
+                .find_map(|member| match member {
+                    Member::Scope(child) => Some(child.clone()),
+                    Member::Chain(_) => None,
+                })
+                .unwrap();
+            (body.attached().hold, child)
+        };
+        let child_request = {
+            let mut child = induction(&child);
+            let body = child.body_mut();
+            body.set_waiting(Some(keys_between(0, 0)), None);
+            body.offers.lock().unwrap().wake();
+            body.attached().pipeline
+        };
+        dispatcher.hold_followers(hold);
+        for _ in 0..dispatcher.infos.len() {
+            compiled.steps.poll(dispatcher);
+            if let Some(package) = dispatcher.claim_of(child_request) {
+                assert_eq!(dispatcher.outstanding(PipelineId(0)), 0);
+                dispatcher.acknowledge(package);
+                return;
+            }
+        }
+        panic!("a ready child retry runs before the parent's next request");
+    }
+
     #[rstest_log::rstest]
     #[case::ordinary(false)]
     #[case::parent_row(true)]
@@ -1922,6 +1970,25 @@ mod tests {
                 index: 1,
             },
         );
+    }
+
+    #[test]
+    fn a_settled_loop_queues_one_step_until_the_coordinator_runs_it() {
+        let compiled = Compiled::of(SUM);
+        let whole = induction(&compiled.scope)
+            .input_tiling(InputId::ONLY)
+            .universal_guard();
+        compiled.dispatcher.notify(PipelineId(0), &whole);
+        let step = induction(&compiled.scope).body_mut().attached().step;
+        for _ in 0..32 {
+            if compiled.dispatcher.outstanding(step) != 0 {
+                break;
+            }
+            compiled.tick();
+        }
+        assert_eq!(compiled.dispatcher.outstanding(step), 1);
+        assert!(!compiled.steps.poll(&compiled.dispatcher));
+        assert_eq!(compiled.dispatcher.outstanding(step), 1);
     }
 
     /// A guarded loop's `Memo`s are inner pipelines, which each round queues the position for and
