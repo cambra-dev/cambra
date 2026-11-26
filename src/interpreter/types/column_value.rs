@@ -197,15 +197,39 @@ impl UnionArm {
     /// left column's length (not this arm's), because rows are numbered across the
     /// partition, not within an arm.
     fn extend_shifted(&mut self, other: UnionArm, offset: usize) {
-        debug_assert!(
+        assert!(
             other
                 .rows
                 .first()
                 .is_none_or(|&r| { self.rows.last().is_none_or(|&last| r + offset > last) }),
             "UnionArm::extend_shifted: shifted rows must stay ascending"
         );
+        let want = self.rows.len() + other.rows.len();
         self.rows.extend(other.rows.iter().map(|r| r + offset));
         self.values.append(other.values);
+        assert_eq!(
+            self.values.len(),
+            want,
+            "UnionArm::extend_shifted: one payload per row"
+        );
+    }
+
+    /// Append the rows `rows`, each past every row this arm carries, with the payloads that
+    /// `extend` appends to this arm's payload column, one per row. The caller keeps the enclosing
+    /// union a partition: no other arm of it carries a row in `rows`.
+    pub fn extend_rows(&mut self, rows: Range<usize>, extend: impl FnOnce(&mut ColumnValue)) {
+        assert!(
+            self.rows.last().is_none_or(|&last| rows.start > last),
+            "UnionArm::extend_rows: appended rows must stay ascending"
+        );
+        let want = self.values.len() + rows.len();
+        self.rows.extend(rows);
+        extend(&mut self.values);
+        assert_eq!(
+            self.values.len(),
+            want,
+            "UnionArm::extend_rows: one payload per appended row"
+        );
     }
 
     /// Number of rows this arm carries.
@@ -220,6 +244,35 @@ impl UnionArm {
 }
 
 impl ColumnValue {
+    /// Drop surplus record fields at a typed boundary, including inside union payloads.
+    /// The rows and their order stay the same.
+    pub(crate) fn retain_declared_fields(&mut self, extent: &Extent) {
+        match (&mut *self, extent) {
+            (ColumnValue::Records(values), Extent::Record(fields)) => {
+                values.retain(|name, value| {
+                    if let Some(field) = fields.get(name) {
+                        value.retain_declared_fields(field);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            (ColumnValue::Union(arms), Extent::Union(fields)) => {
+                for (tag, arm) in arms.iter_mut() {
+                    if let Some(payload) = fields.get(tag) {
+                        arm.values.retain_declared_fields(payload);
+                    }
+                }
+            }
+            (ColumnValue::Variants(values), Extent::Record(_) | Extent::Union(_)) => {
+                *self = Self::from_values(take(values), extent);
+            }
+            (column, Extent::Restricted { base, .. }) => column.retain_declared_fields(base),
+            _ => {}
+        }
+    }
+
     /// Construct a `FunctionBindings` variant from inputs and outputs.
     pub fn function_bindings(inputs: ColumnValue, outputs: ColumnValue) -> ColumnValue {
         Self::FunctionBindings {
@@ -819,10 +872,10 @@ impl ColumnValue {
 
     /// Assert the [`ColumnValue::Union`] partition invariants in debug builds.
     ///
-    /// The arms' `rows` must be disjoint and together cover `0..len` exactly. The
-    /// invariant is real but not type-enforced, and every rebuild
-    /// (`select_indices`, `retain`, `append`) has to re-establish it, so it is
-    /// checked at those boundaries rather than trusted.
+    /// The arms' `rows` must be disjoint and together cover `0..len` exactly.
+    /// Rebuilds such as `select_indices` and `retain`, and completed scalar
+    /// program results, check the exact partition. `append` shifts an existing
+    /// partition past the destination and checks only row count at column level.
     pub fn debug_assert_union_invariants(&self) {
         #[cfg(debug_assertions)]
         if let ColumnValue::Union(arms) = self {
@@ -839,6 +892,25 @@ impl ColumnValue {
                     "union arm `{tag}` rows must be parallel to values"
                 );
             }
+        }
+    }
+
+    /// Validate every union in a completed scalar result, including fields and payloads.
+    pub(crate) fn debug_assert_nested_union_invariants(&self) {
+        #[cfg(debug_assertions)]
+        match self {
+            ColumnValue::Union(arms) => {
+                self.debug_assert_union_invariants();
+                for arm in arms.values() {
+                    arm.values().debug_assert_nested_union_invariants();
+                }
+            }
+            ColumnValue::Records(fields) => {
+                for column in fields.values() {
+                    column.debug_assert_nested_union_invariants();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -875,7 +947,8 @@ impl ColumnValue {
                 // carries the *union* of the two tag sets: appending a column that
                 // uses a tag this one lacks grows the arm set rather than failing,
                 // which is what makes concatenation total over width-subtypes.
-                let offset = ColumnValue::Union(sa.clone()).len();
+                let offset: usize = sa.values().map(UnionArm::len).sum();
+                let appended: usize = oa.values().map(UnionArm::len).sum();
                 for (tag, other_arm) in oa {
                     // A tag `self` lacks starts as an empty arm shaped like the
                     // incoming one, so the payload append stays a like-for-like
@@ -884,14 +957,14 @@ impl ColumnValue {
                     sa.get_or_insert_with(tag, || empty)
                         .extend_shifted(other_arm, offset);
                 }
-                debug_assert!(
-                    {
-                        let mut all: Vec<usize> =
-                            sa.values().flat_map(|a| a.rows().to_vec()).collect();
-                        all.sort_unstable();
-                        all.iter().enumerate().all(|(i, &r)| i == r)
-                    },
-                    "Union append: the arms must still partition 0..len"
+                // Each side partitions its own rows, and `other`'s are shifted past every row of
+                // `self`, so the count is what a partition of `0..offset + appended` holds.
+                // Sorting every row here instead would make a column built by repeated appends
+                // quadratic in debug builds.
+                debug_assert_eq!(
+                    sa.values().map(UnionArm::len).sum::<usize>(),
+                    offset + appended,
+                    "Union append: preserve the combined row count"
                 );
             }
             (s, o) => panic!("Mismatched ColumnValue variants in append: {s:?} and {o:?}"),
