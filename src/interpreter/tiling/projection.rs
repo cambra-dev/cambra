@@ -139,8 +139,10 @@ impl Projection {
         // is a whole value a replacement can acknowledge without reading any version.
         if matches!(tiling, Tiling::Store { .. }) {
             return if depth > 0 {
-                within_released_keys(guard, CurryLevel::new(depth - 1), tiling)
-                    .expect("store versions lie beneath their enclosing rows")
+                within_of_cells(guard, CurryLevel::new(depth - 1), |part| {
+                    Some(Self::released_keys_at(part, tiling, 0))
+                })
+                .expect("store versions lie beneath their enclosing rows")
             } else if guard.is_universal() {
                 Self::Everything
             } else {
@@ -175,8 +177,10 @@ impl Projection {
                     Self::Nothing,
                 )
             }
-            TileGuard::Record(_) => within_released_keys(guard, CurryLevel::new(depth - 1), tiling)
-                .expect("released record keys lie within their enclosing rows"),
+            TileGuard::Record(_) => within_of_cells(guard, CurryLevel::new(depth - 1), |part| {
+                Some(Self::released_keys_at(part, tiling, 0))
+            })
+            .expect("released record keys lie within their enclosing rows"),
             TileGuard::Scalar(_) | TileGuard::Aggregation(_) | TileGuard::Union(_) => Self::Nothing,
         }
     }
@@ -212,7 +216,7 @@ impl Projection {
         // Cells beneath keys, as a record whose collection field is complete through some rows:
         // the keys of the level above, each within the part of its values the cells name.
         if level > 0 && matches!(node, TileGuard::Record(_) | TileGuard::Scalar(_)) {
-            return within_of_cells(node, CurryLevel::new(level - 1))
+            return within_of_cells(node, CurryLevel::new(level - 1), |part| Self::of(part).ok())
                 .ok_or_else(|| format!("{guard:?} names cells this projection has no part for"));
         }
         match node {
@@ -913,10 +917,10 @@ fn split_beneath_keys(paths: &Predicate, relative: usize) -> Vec<(Predicate, Pre
 
 /// Invert `guard_beneath_keys`: partition the enclosing keys wherever a field's
 /// selection changes, then decode the value guard relative to each partition.
-fn within_released_keys(
+fn within_of_cells(
     node: &TileGuard,
     level: CurryLevel,
-    tiling: &Tiling,
+    decode: impl Fn(&TileGuard) -> Option<Projection>,
 ) -> Option<Projection> {
     fn partition(guard: &TileGuard, depth: usize, regions: &mut Vec<Predicate>) {
         match guard {
@@ -976,96 +980,10 @@ fn within_released_keys(
                     .collect(),
             )
         });
-        let part = Projection::released_keys_at(&values, tiling, 0);
+        let part = decode(&values)?;
         arms.push(Projection::within(level, rows, part));
     }
     Some(Projection::any_of(arms))
-}
-
-/// The projection a guard of cells beneath keys of `level` names, `node` being the record or
-/// scalar guard of the values at those keys: per region of the keys whose cells the guard names
-/// alike, those keys within the part of their values it names. `None` where a field holds more
-/// than a scalar or one collection level, which this reading has no part for.
-fn within_of_cells(node: &TileGuard, level: CurryLevel) -> Option<Projection> {
-    // Per leaf of the values, its field path from the values (empty for the values themselves),
-    // whether it is a collection's keys, and the pairs of keys and the part beneath them it names.
-    type Leaf = (Vec<SmolStr>, bool, Vec<(Predicate, Predicate)>);
-    fn read(path: Vec<SmolStr>, guard: &TileGuard, leaves: &mut Vec<Leaf>) -> Option<()> {
-        match guard {
-            TileGuard::Scalar(paths) => leaves.push((path, false, split_beneath_keys(paths, 0))),
-            TileGuard::Function(FunctionGuard::Domain(paths)) => {
-                leaves.push((path, true, split_beneath_keys(paths, 0)))
-            }
-            TileGuard::Record(fields) => {
-                for (name, field) in fields {
-                    let mut deeper = path.clone();
-                    deeper.push(name.clone());
-                    read(deeper, field, leaves)?;
-                }
-            }
-            _ => return None,
-        }
-        Some(())
-    }
-    let mut leaves: Vec<Leaf> = Vec::new();
-    read(Vec::new(), node, &mut leaves)?;
-    // The regions of keys every leaf names alike: refine by each leaf's keys in turn.
-    let mut regions: Vec<(Predicate, Vec<Projection>)> =
-        vec![(Predicate::True, vec![Projection::Nothing; leaves.len()])];
-    for (at, (_, collection, pairs)) in leaves.iter().enumerate() {
-        for (keys, part) in pairs {
-            let part = match collection {
-                true => Projection::admitting(part.clone()),
-                false => match part.is_true() {
-                    true => Projection::Everything,
-                    false => return None,
-                },
-            };
-            regions = regions
-                .into_iter()
-                .flat_map(|(region, parts)| {
-                    let inside = region.intersect(keys);
-                    let outside = region.minus(keys);
-                    let mut with = parts.clone();
-                    with[at] = with[at].union(&part);
-                    [(inside, with), (outside, parts)]
-                })
-                .filter(|(region, _)| !region.is_false())
-                .collect();
-        }
-    }
-    /// The projection of the values the leaves under `prefix` name, field by field.
-    fn values(leaves: &[Leaf], parts: &[Projection], prefix: &[SmolStr]) -> Projection {
-        let under: Vec<usize> = (0..leaves.len())
-            .filter(|&at| leaves[at].0.starts_with(prefix))
-            .collect();
-        if let [at] = under.as_slice()
-            && leaves[*at].0.len() == prefix.len()
-        {
-            return parts[*at].clone();
-        }
-        let mut names: Vec<SmolStr> = under
-            .iter()
-            .filter_map(|&at| leaves[at].0.get(prefix.len()).cloned())
-            .collect();
-        names.sort();
-        names.dedup();
-        Projection::fields(
-            names
-                .into_iter()
-                .map(|name| {
-                    let mut deeper = prefix.to_vec();
-                    deeper.push(name.clone());
-                    let part = values(leaves, parts, &deeper);
-                    (name, part)
-                })
-                .collect(),
-            Projection::Nothing,
-        )
-    }
-    Some(Projection::any_of(regions.into_iter().map(
-        |(keys, parts)| Projection::within(level, keys, values(&leaves, &parts, &[])),
-    )))
 }
 
 /// `paths`, a predicate over paths `relative` levels beneath keys of some level, read beneath the
@@ -2022,6 +1940,50 @@ mod tests {
         };
         assert!(fields["b"].is_empty(), "{guard:?}");
         assert_eq!(Projection::of(&guard), Ok(projection));
+    }
+
+    #[test]
+    fn nested_history_keys_round_trip_through_the_customer_record_guard() {
+        let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
+        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let customers = collection(Tiling::Record(
+            [
+                ("id".into(), int.clone()),
+                ("history".into(), collection(collection(int))),
+            ]
+            .into(),
+        ));
+        let history = |customer, day, item| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                key(customer),
+                Projection::of_field(
+                    "history",
+                    Projection::of_path(&[Value::UInt(day), Value::UInt(item)]),
+                ),
+            )
+        };
+        let first = history(7, 3, 2);
+        for selection in [first.clone(), first.union(&history(8, 3, 4))] {
+            let guard = selection.guard(&customers);
+            assert!(guard.check_from(&customers));
+            let decoded = Projection::of(&guard).unwrap();
+            assert_eq!(decoded, selection);
+            assert_eq!(decoded.guard(&customers), guard);
+            // Releasing an ordinary cell alongside the history items does not complete
+            // that field or its customer row across a reload.
+            let id = Projection::within(
+                CurryLevel::OUTERMOST,
+                key(4),
+                Projection::of_field("id", Projection::Everything),
+            );
+            let mixed = guard.union(&id.guard(&customers));
+            assert_eq!(Projection::keys_named_whole(&mixed, &customers), selection);
+            assert_eq!(
+                Projection::keys_named_whole(&id.guard(&customers), &customers),
+                Projection::Nothing
+            );
+        }
     }
 
     /// A record of two collection fields `a` and `b`, and the field `c` of plain values.
