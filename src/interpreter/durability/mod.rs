@@ -16,11 +16,18 @@
 //! through the writer, so a check of what lies beneath a gated holder does not tell that path
 //! apart.
 //!
-//! A step advances the step epoch and writes, as one batch, a checkpoint of each breaker whose issued
-//! releases changed and of each root whose release changed. The store makes the batch durable
-//! whole. Then the step passes on to each holder what it was issued in the epochs a durable batch
-//! covers. So no holder reclaims a region that a breaker's or a root's release reached before a
-//! durable batch holds that breaker's or root's record.
+//! A step advances the step epoch and writes, as one batch, a checkpoint of each breaker whose
+//! issued releases or state changed and of each root whose release changed. The store makes the
+//! batch durable whole. Then the step passes on to each holder what it was issued in the epochs a
+//! durable batch covers. So no holder reclaims a region that a breaker's or a root's release
+//! reached before a durable batch holds that breaker's or root's record.
+//!
+//! A step compares each breaker's encoded state with its latest record, so it encodes every
+//! breaker at every step. A breaker's state can change with no release: a transaction writer
+//! numbers its proposals as it decides them, and a stale proposal releases nothing. The commit
+//! store's state counts the proposals of each writer it has attempted. A writer record older than
+//! the store's would number a recovered proposal below that count, and the store would skip the
+//! proposal as attempted.
 //!
 //! A gate tags each release with the epoch it was issued in. A release issued during the walk
 //! belongs to the next epoch: it comes from a breaker the walk may already have copied, and the
@@ -95,9 +102,11 @@
 //! the copies in a batch are taken at different times. The walk copies a breaker's gates and
 //! state under the breaker's lock, so no consume of that breaker runs between them. It copies the
 //! breakers a store reads under the store's lock ([`walk`]), so no commit runs between the copies
-//! of a transaction's store, writer and drive. The recovery test runs at one and at four workers.
+//! of a transaction's store, writer and drive. That holds where the walk first reaches the writer
+//! and the drive through the store, which nothing checks. The recovery test runs at one and at
+//! four workers.
 //!
-//! Five gaps remain:
+//! Gaps:
 //!
 //! - A breaker's key is its position in [`walk`], checked by its kind, tiling and input roles.
 //!   That holds only between two compilations of one text in one version.
@@ -109,6 +118,13 @@
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
 //!   release does.
+//! - A run with no live source takes no step: `drive` calls no `RunObserver::stepped`, so it writes
+//!   no batch and its gates pass nothing on until the run ends.
+//! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
+//!   outside the program. No observation log records such a reading, and nothing holds the output
+//!   until one does.
+//! - A constructor's tag encodes its declaration as this process's `DeclId`, so a record decodes
+//!   only in the process that wrote it.
 
 // Only tests start a durable run: the one store is `MemoryStore`, and no store on disk exists yet.
 #![cfg_attr(
@@ -170,6 +186,14 @@ struct BreakerRecord {
     taken: Vec<TileGuard>,
 }
 
+/// What a breaker's latest record holds, which a step compares the breaker with.
+struct Written {
+    /// [`BreakerRecord::taken`].
+    taken: Vec<TileGuard>,
+    /// [`BreakerRecord::state`].
+    state: Vec<u8>,
+}
+
 /// A root's checkpoint record.
 #[derive(Serialize, Deserialize, PartialEq)]
 struct RootRecord {
@@ -185,8 +209,9 @@ pub(crate) struct Durability {
     store: Arc<dyn CheckpointStore>,
     fence: Fence,
     identities: Vec<Identity>,
-    /// Per breaker, the `taken` of its latest written record, `None` before one.
-    written: Vec<Option<Vec<TileGuard>>>,
+    /// Per breaker, what its latest record holds: the record the run started from, or, for a
+    /// breaker with no record, what it had issued and its state at the start.
+    written: Vec<Written>,
     /// Per root, its latest written record.
     roots_written: Vec<Option<RootRecord>>,
     /// Per root, whether the run handed its output the terminal answer, where the root is a
@@ -305,6 +330,19 @@ impl Durability {
                 });
             }
         }
+        let mut written = Vec::new();
+        walk_roots(roots, &mut |breaker| {
+            written.push(match breakers[written.len()].as_ref() {
+                Some(record) => Written {
+                    taken: record.taken.clone(),
+                    state: record.state.clone(),
+                },
+                None => Written {
+                    taken: inputs_of(breaker),
+                    state: breaker.checkpoint(),
+                },
+            });
+        });
         let epoch = Arc::new(AtomicU64::new(0));
         let mut installed = Vec::new();
         assert!(
@@ -315,10 +353,7 @@ impl Durability {
             store,
             fence,
             identities,
-            written: breakers
-                .into_iter()
-                .map(|record| record.map(|record| record.taken))
-                .collect(),
+            written,
             roots_written,
             handed,
             epoch,
@@ -351,10 +386,10 @@ impl Durability {
             .collect()
     }
 
-    /// Write a checkpoint of each breaker whose issued releases differ from its latest record,
-    /// and of each root whose record would, all of them as one batch. Then gate each data holder
-    /// the run created since its start, and pass on to each data holder what the durable batches
-    /// cover ([`ReleaseGate::durable`]).
+    /// Write a checkpoint of each breaker whose issued releases or state differ from its latest
+    /// record, and of each root whose record would, all of them as one batch. Then gate each data
+    /// holder the run created since its start, and pass on to each data holder what the durable
+    /// batches cover ([`ReleaseGate::durable`]).
     ///
     /// A release issued before the step advances the epoch is covered by the step's batch: a
     /// breaker or a root that issued it changed its issued releases, so the step copies it after
@@ -375,10 +410,10 @@ impl Durability {
             // The releases before the state: a breaker releases a region only once its state
             // holds what it needs of it, so a state copied after the releases covers them.
             let taken = inputs_of(breaker);
-            if self.written[at].as_ref() != Some(&taken)
-                && (self.written[at].is_some() || taken.iter().any(|guard| !guard.is_empty()))
-            {
-                copies.push((at, taken, breaker.checkpoint()));
+            let state = breaker.checkpoint();
+            let written = &self.written[at];
+            if written.taken != taken || written.state != state {
+                copies.push((at, taken, state));
             }
             at += 1;
         });
@@ -403,7 +438,10 @@ impl Durability {
                     CheckpointKey::Breaker(at),
                     encode("a breaker record", &record),
                 ));
-                self.written[at] = Some(record.taken);
+                self.written[at] = Written {
+                    taken: record.taken,
+                    state: record.state,
+                };
             }
             for (at, root) in roots.iter().enumerate() {
                 let mut released = None;

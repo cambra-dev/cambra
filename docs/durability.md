@@ -967,43 +967,6 @@ producers. Persisting needs each producer state as data that can be written to s
 read back. `BreakingProducer::checkpoint` encodes a breaker's state as bytes and
 `BreakingProducer::restore` installs it into a graph compiled again from the same text.
 
-`src/interpreter/durability/` implements these rules for one process, with the store behind a trait
-(`CheckpointStore`). The store takes records in batches, makes each batch durable whole, hands out a
-ticket per batch and reports the ticket through which batches are durable. A durable run installs a
-release gate (`ReleaseGate`) on each data holder: each breaker, each producer with no inputs, and
-each producer that releases a data source itself. A release passes every other producer at once. A
-release to a gated holder stops at the gate, and the holder's `obsolete_guard` answers it, so its
-consumer and the dispatcher read the region as released. So only a holder's reclaim waits for a
-gate, and the one producer whose progress waits on a reclaim, a transaction drive, has no gate. The
-gate tags each release with the step it was issued in. After each top-level step the run writes, as
-one batch, a checkpoint of each breaker whose issued releases changed and a record of each root
-whose release changed. Then it passes on to each
-holder what it was issued in the steps a durable batch covers, which is when the holder reclaims.
-Recovery releases each holder through the replayed releases of breakers and roots alone. A
-non-breaker's release from state it built on a pull, such as a row its input deleted, has no record;
-in the recovery test a later release of a breaker or a root covers it. A holder that only the
-commit operator's and a transaction writer's releases reach has no gate, because those releases
-acknowledge a commit and finish a position within one step. The drive finishes an item on the
-writer's acknowledgement (`TileProducer::acknowledge`), within the step of the commit, rather than
-once the body has also released the attempt's row. So the step's batch holds the commit operator's
-record with the writer's and the drive's, and a crash keeps a commit exactly when it keeps their
-records of it. The drive holds no gate: reclaiming a row releases nothing upstream, and a recovered
-drive emits an attempt again for every item it has not finished, so a reader whose durable record
-needs a reclaimed row reads it again. The prototype has no observation
-log. The step's batch takes the place of the decision's entry: it holds the commit operator's record
-of the commit, because a commit changes that operator's issued releases. A test over an in-memory
-store whose batches become durable every third step recovers after a crash at any step. A loop's
-store's release of its body stops at the drive's gate, so the drive reclaims an emitted row only
-once a durable checkpoint of the store holds the decision the row fed. The test also crashes with
-each prefix of the batches not yet durable kept
-(`a_run_recovered_from_a_checkpoint_answers_as_one_run`). A transaction drive recovered from an
-older checkpoint emits its next attempt past every attempt its readers released
-(`TileProducer::reader_released`), since a row it emitted again would carry another frontier. A
-loop's or a transaction's open request is not written: the recovered run rebuilds it from the stores
-and drives. A constructor's tag encodes its declaration as the process's id, so a checkpoint decodes
-in the process that wrote it, and a breaker's only identity across compilations is its position in a
-walk of the graph.
-
 A producer chooses when to checkpoint. Checkpointing once the input it has taken since its last
 checkpoint passes a bound keeps what recovery recomputes for that producer below the bound, which
 checkpointing on a timer alone does not. Until a producer checkpoints, its inputs keep every region
@@ -1045,6 +1008,50 @@ latest in-memory state pulls again the regions it had not released, and its inpu
 because the release never went out. A recovered producer pulls only outside the guards its
 checkpoint holds, so recovery never merges into a producer a region its checkpoint already
 covers.
+
+#### The prototype
+
+`src/interpreter/durability/` implements these rules for one process, with the store behind a trait
+(`CheckpointStore`). The store takes records in batches, makes each batch durable whole, hands out a
+ticket per batch and reports the ticket through which batches are durable. A durable run installs a
+release gate (`ReleaseGate`) on each data holder: each breaker, each producer with no inputs, and
+each producer that releases a data source itself. A release passes every other producer at once. A
+release to a gated holder stops at the gate, and the holder's `obsolete_guard` answers it, so its
+consumer and the dispatcher read the region as released. So only a holder's reclaim waits for a
+gate, and the one producer whose progress waits on a reclaim, a transaction drive, has no gate.
+
+The gate tags each release with the step it was issued in. After each top-level step the run writes,
+as one batch, a checkpoint of each breaker whose issued releases or state changed and a record of
+each root whose release changed. A breaker's state can change with no release: a transaction writer
+numbers its proposals as it decides them, and the commit operator's state counts the proposals of
+each writer it has attempted. Then the run passes on to each holder what it was issued in the steps
+a durable batch covers, which is when the holder reclaims. Recovery releases each holder through the
+replayed releases of breakers and roots alone. A non-breaker's release from state it built on a
+pull, such as a row its input deleted, has no record; in the recovery test a later release of a
+breaker or a root covers it.
+
+A holder that only the commit operator's and a transaction writer's releases reach has no gate,
+because those releases acknowledge a commit and finish a position within one step. The drive
+finishes an item on the writer's acknowledgement (`TileProducer::acknowledge`), within the step of
+the commit, rather than once the body has also released the attempt's row. So the step's batch holds
+the commit operator's record with the writer's and the drive's, and a crash keeps a commit exactly
+when it keeps their records of it. The drive holds no gate: reclaiming a row releases nothing
+upstream, and a recovered drive emits an attempt again for every item it has not finished, so a
+reader whose durable record needs a reclaimed row reads it again. The prototype has no observation
+log. The step's batch takes the place of the decision's entry: it holds the commit operator's record
+of the commit, because a commit changes that operator's issued releases.
+
+A test over an in-memory store whose batches become durable every third step recovers after a crash
+at any step. A loop's store's release of its body stops at the drive's gate, so the drive reclaims
+an emitted row only once a durable checkpoint of the store holds the decision the row fed. The test
+also crashes with each prefix of the batches not yet durable kept
+(`a_run_recovered_from_a_checkpoint_answers_as_one_run`). A transaction drive recovered from an
+older checkpoint emits its next attempt past every attempt its readers released
+(`TileProducer::reader_released`), since a row it emitted again would carry another frontier. A
+loop's or a transaction's open request is not written: the recovered run rebuilds it from the stores
+and drives. A constructor's tag encodes its declaration as the process's id, so a checkpoint decodes
+in the process that wrote it, and a breaker's only identity across compilations is its position in a
+walk of the graph.
 
 ### Sinks persist their release
 

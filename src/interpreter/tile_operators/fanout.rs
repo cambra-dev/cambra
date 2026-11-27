@@ -1597,7 +1597,9 @@ impl TileProducer for FanOutProducer {
             .expect("a pulled slot is subscribed");
         // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
         // busy cell may belong to this thread re-entering through the recurrence, the store's
-        // own step, or another slot. In all three cases the reader uses the last snapshot.
+        // own step, another slot, or a durable run's step, which walks the graph to copy its
+        // breakers (`crate::interpreter::durability`). In each case the reader uses the last
+        // snapshot.
         let mut result = match input {
             Inner::Store(cell) => match cell.try_write() {
                 Ok(producer) => {
