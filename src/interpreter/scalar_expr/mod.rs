@@ -223,8 +223,16 @@ impl ScalarProgram {
                                     .view()?;
                             }
                             CaseGate::Rest => {}
-                            CaseGate::Tag { shape, .. } => {
-                                inputs.insert(PAYLOAD.into(), shape.0.clone());
+                            CaseGate::Tag { scrutinee, tag } => {
+                                let ColumnValue::Union(arms) = inputs.get(scrutinee)? else {
+                                    return None;
+                                };
+                                // The input extent can be narrower than the matched union.
+                                // An absent tag cannot reach this arm.
+                                let Some(arm) = arms.get(tag) else {
+                                    continue;
+                                };
+                                inputs.insert(PAYLOAD.into(), arm.values().clone());
                             }
                         }
                         arm.body.checked_output(&ColumnValue::Records(inputs))?;
