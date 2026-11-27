@@ -60,6 +60,12 @@ impl TileProducer for BreakerReader {
             .unwrap_or_else(PoisonError::into_inner)
             .acknowledge(acknowledged);
     }
+    fn commit_pending(&self, item: &crate::interpreter::Position) {
+        self.handle
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .commit_pending(item);
+    }
     fn restates(&self) -> Restates {
         self.handle
             .read()

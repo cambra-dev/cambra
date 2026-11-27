@@ -142,6 +142,42 @@ impl Scope {
         }
     }
 
+    /// Queue a writer's final attempt again where it waited for its store to publish and waits
+    /// for nothing now (`CommitProducer::resume_published`), and answer whether it did. A loop
+    /// waits for no publication. The run's poll calls this on every writer, so it takes neither
+    /// the phase nor the store where another thread holds them, and the next poll looks again.
+    pub(super) fn resume_published(&self, dispatcher: &Dispatcher) -> bool {
+        let Scope::Writer {
+            store,
+            writer,
+            phase,
+        } = self
+        else {
+            return false;
+        };
+        let Ok(mut phase) = phase.try_lock() else {
+            return false;
+        };
+        if !matches!(*phase, WriterPhase::AwaitingPublication { .. }) {
+            return false;
+        }
+        let Ok(mut borrow) = store.try_write() else {
+            return false;
+        };
+        let work = borrow
+            .as_transaction_store_mut()
+            .expect("a writer's store is a transaction store")
+            .resume_published(&mut phase, dispatcher, *writer);
+        drop(borrow);
+        match work {
+            Some(work) => {
+                work.queue(dispatcher);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Finish the step `step` and then the scope's own pipeline, whose finish began first. The step
     /// reads every inner pipeline, so the body has finished. Answers the scope's pipeline, or
     /// `None` where the run has failed: a failed run records no finish ([`Dispatcher::finish`]),

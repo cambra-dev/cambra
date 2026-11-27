@@ -1975,10 +1975,11 @@ pub trait BreakingProducer: TileProducer + Breaker {
         panic!("{} has no checkpoint", self.name())
     }
 
-    /// Whether this breaker's releases to its inputs are acknowledgements that its inputs need in
-    /// order to go on within one step: the commit operator's release to a writer acknowledges its
-    /// commit, and a writer's release to its driver finishes a position (`docs/durability.md`,
-    /// "Checkpoints"). A durable run gates no input of such a breaker.
+    /// Whether this breaker's releases to its inputs are acknowledgements that its inputs wait for
+    /// to go on: the commit operator's release to a writer acknowledges its commit, and a writer's
+    /// release to its driver finishes a position (`docs/durability.md`, "Checkpoints"). A durable
+    /// run gates no input of such a breaker, since a gate would hold the release for a further
+    /// step.
     fn releases_acknowledge(&self) -> bool {
         false
     }
@@ -2001,6 +2002,16 @@ pub trait BreakingProducer: TileProducer + Breaker {
     /// every recorded release. A transaction writer reports to its drive the attempts it has
     /// decided, which no replayed release names.
     fn recovered(&self) {}
+
+    /// Gate this breaker's publication, where it publishes commits: from now on it publishes a
+    /// commit only once a durable batch covers the step that made it. Answers the gate, which the
+    /// durable run advances, or `None` for a breaker that publishes no commits.
+    fn gate_publication(
+        &mut self,
+        _epoch: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<Arc<crate::interpreter::durability::PublicationGate>> {
+        None
+    }
 }
 
 /// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, and hand it to the
@@ -2553,12 +2564,20 @@ pub trait TileProducer: Send + Sync {
     /// the positions `acknowledged` names, whatever the other readers have released. The
     /// transaction writer acknowledges the drive's attempt whose decision committed
     /// (`TransactWriterProducer::ack_through`), and the drive finishes the attempt's item there,
-    /// within the step of the commit, while its row stays until every reader releases it.
+    /// while its row stays until every reader releases it. The store acknowledges a commit as it
+    /// makes it, or, where a durable run gates it, as it publishes it
+    /// (`CommitProducer::publish_durable`).
     ///
     /// The fan-out forwards it from a slot as it does [`reader_released`](Self::reader_released),
     /// with the fan-out's shared state read-locked, and a producer that no reader acknowledges
     /// ignores it.
     fn acknowledge(&self, _acknowledged: &TileGuard) {}
+
+    /// A gated transaction store has committed this writer's decision for the source position
+    /// `item`, and acknowledges it once a durable batch covers the commit
+    /// (`CommitProducer::commit_ready`). Forwarded as [`acknowledge`](Self::acknowledge) is; a
+    /// producer that decides nothing ignores it.
+    fn commit_pending(&self, _item: &crate::interpreter::Position) {}
 
     /// Whether this producer, a data holder (a breaker, a producer with no inputs, or a producer
     /// that releases a data source itself), keeps a region its readers release until the

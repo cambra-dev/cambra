@@ -4092,6 +4092,11 @@ fn serial_replies(rendered: &str, start: i64, writers: &[(&str, &[i64])]) -> boo
     false
 }
 
+/// How many times [`recovers`] runs a process again after the last delivery before it calls the
+/// run stuck. Each run pauses at its first drained boundary, and a store whose commits wait for a
+/// durable batch leaves the run drained until the next step makes one durable.
+const RUNS_TO_END: usize = 64;
+
 /// How many steps the store of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`] lets pass
 /// before it makes their batches durable, in the runs over a lagging store.
 const LAG: usize = 3;
@@ -4390,10 +4395,16 @@ fn recovers(run: &Run<'_>, lag: usize, crash: Option<Crash>) -> Option<usize> {
             written.set_yield_predicate(batches[1].1.clone());
             drop(written);
             delivered.set(2);
-            assert!(
-                !run(&mut observer),
-                "the last delivery's run ends: {source}"
-            );
+            // A run can pause on a drained boundary while a store waits for a durable batch to
+            // cover its commits, so it runs again until it ends.
+            let mut pauses = 0;
+            while run(&mut observer) {
+                pauses += 1;
+                assert!(
+                    pauses < RUNS_TO_END,
+                    "the last delivery's run ends: {source}"
+                );
+            }
         }));
         match (crashed, crash) {
             (Ok(()), None) => store.flush(),
@@ -4480,10 +4491,14 @@ fn recovers(run: &Run<'_>, lag: usize, crash: Option<Crash>) -> Option<usize> {
         written.set_yield_predicate(batches[1].1.clone());
         drop(written);
     }
-    assert!(
-        matches!(run(), Ended::Done(_)),
-        "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
-    );
+    let mut pauses = 0;
+    while !matches!(run(), Ended::Done(_)) {
+        pauses += 1;
+        assert!(
+            pauses < RUNS_TO_END,
+            "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
+        );
+    }
     observer.settle();
     let holding = observer.durability.holding();
     assert_eq!(
