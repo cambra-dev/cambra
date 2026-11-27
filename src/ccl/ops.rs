@@ -152,12 +152,16 @@ pub enum CompareKind {
 pub enum LogicKind {
     /// Logical AND.
     And,
+    /// Strict logical AND (`&`).
+    StrictAnd,
     /// Logical AND whose result type records the operation (`^and`).
     AndRefined,
     /// Logical NAND.
     Nand,
     /// Logical OR.
     Or,
+    /// Strict logical OR (`|`).
+    StrictOr,
     /// Logical OR whose result type records the operation (`^or`).
     OrRefined,
     /// Logical NOR.
@@ -222,8 +226,10 @@ impl From<BinOpKind> for crate::scalar_ops::BinOpKind {
             }),
             BinOpKind::BoolLogic(l) => rt::BinOpKind::BoolLogic(match l {
                 LogicKind::And => rt::LogicKind::And,
+                LogicKind::StrictAnd => rt::LogicKind::StrictAnd,
                 LogicKind::Nand => rt::LogicKind::Nand,
                 LogicKind::Or => rt::LogicKind::Or,
+                LogicKind::StrictOr => rt::LogicKind::StrictOr,
                 LogicKind::Nor => rt::LogicKind::Nor,
                 LogicKind::Xor => rt::LogicKind::Xor,
                 LogicKind::Xnor => rt::LogicKind::Xnor,
@@ -316,9 +322,11 @@ impl BinOpKind {
             Self::Compare(CompareKind::EqualsRefined) => "^==",
             Self::Compare(CompareKind::NotEquals) => "!=",
             Self::BoolLogic(LogicKind::And) => "and",
+            Self::BoolLogic(LogicKind::StrictAnd) => "&",
             Self::BoolLogic(LogicKind::AndRefined) => "^and",
             Self::BoolLogic(LogicKind::Nand) => "nand",
             Self::BoolLogic(LogicKind::Or) => "or",
+            Self::BoolLogic(LogicKind::StrictOr) => "|",
             Self::BoolLogic(LogicKind::OrRefined) => "^or",
             Self::BoolLogic(LogicKind::Nor) => "nor",
             Self::BoolLogic(LogicKind::Xor) => "xor",
@@ -366,9 +374,11 @@ impl BinOpKind {
             Self::Compare(CompareKind::GreaterOrEq) => "ge",
             Self::Compare(CompareKind::GreaterOrEqRefined) => "ge_refined",
             Self::BoolLogic(LogicKind::And) => "and",
+            Self::BoolLogic(LogicKind::StrictAnd) => "strict_and",
             Self::BoolLogic(LogicKind::AndRefined) => "and_refined",
             Self::BoolLogic(LogicKind::Nand) => "nand",
             Self::BoolLogic(LogicKind::Or) => "or",
+            Self::BoolLogic(LogicKind::StrictOr) => "strict_or",
             Self::BoolLogic(LogicKind::OrRefined) => "or_refined",
             Self::BoolLogic(LogicKind::Nor) => "nor",
             Self::BoolLogic(LogicKind::Xor) => "xor",

@@ -224,7 +224,9 @@ enum Prec {
     And,
     Not,
     Cmp,
+    StrictOr,
     Xor,
+    StrictAnd,
     Add,
     Mul,
     Pow,
@@ -1235,8 +1237,8 @@ fn at_least((prec, text): (Prec, String), min: Prec) -> String {
 fn infix(op: &BinOpKind, l: (Prec, String), r: (Prec, String)) -> (Prec, String) {
     use crate::ccl::LogicKind as L;
     let complemented = match op.unrefined() {
-        BinOpKind::BoolLogic(L::Nand) => Some(L::And),
-        BinOpKind::BoolLogic(L::Nor) => Some(L::Or),
+        BinOpKind::BoolLogic(L::Nand) => Some(L::StrictAnd),
+        BinOpKind::BoolLogic(L::Nor) => Some(L::StrictOr),
         BinOpKind::BoolLogic(L::Xnor) => Some(L::Xor),
         _ => None,
     };
@@ -1256,8 +1258,10 @@ impl Prec {
             Prec::Or => Prec::And,
             Prec::And => Prec::Not,
             Prec::Not => Prec::Cmp,
-            Prec::Cmp => Prec::Xor,
-            Prec::Xor => Prec::Add,
+            Prec::Cmp => Prec::StrictOr,
+            Prec::StrictOr => Prec::Xor,
+            Prec::Xor => Prec::StrictAnd,
+            Prec::StrictAnd => Prec::Add,
             Prec::Add => Prec::Mul,
             Prec::Mul => Prec::Pow,
             Prec::Pow => Prec::Unary,
@@ -1276,7 +1280,9 @@ fn binop_prec(op: &BinOpKind) -> (Prec, Prec, Prec) {
     let leftward = |own: Prec| (own, own, own.next());
     match op.unrefined() {
         BinOpKind::BoolLogic(L::Or) => leftward(Prec::Or),
+        BinOpKind::BoolLogic(L::StrictOr) => leftward(Prec::StrictOr),
         BinOpKind::BoolLogic(L::And) => leftward(Prec::And),
+        BinOpKind::BoolLogic(L::StrictAnd) => leftward(Prec::StrictAnd),
         BinOpKind::BoolLogic(L::Xor) => leftward(Prec::Xor),
         BinOpKind::BoolLogic(L::Nand | L::Nor | L::Xnor) => {
             unreachable!("`infix` writes {op:?} as the negation of the operator it complements")
@@ -1575,7 +1581,7 @@ mod tests {
         let truth = TypedExpr::lit(Lit::Bool(true)).with_ty(base.clone());
         let predicate = TypedExpr::binop(b, BinOpKind::BoolLogic(LogicKind::Nand), truth);
         let ty = Type::refined_one(base, Refinement::born(Rc::new(predicate)));
-        assert_eq!(chl_type(&ty), "{Bool where not (_ and True)}");
+        assert_eq!(chl_type(&ty), "{Bool where not (_ & True)}");
     }
 
     /// A reference to the binder of a function around the written type is that
