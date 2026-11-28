@@ -794,12 +794,12 @@ fn lower_parameter_type(
         if ctx.constants.param(&base).is_some() {
             continue;
         }
-        let term = match base.split_once("::") {
+        let term = ctx.required_const(ty.span, |ctx| match base.split_once("::") {
             // Another module's constant, as this module writes it.
             Some((qualifier, member)) => ctx.qualified_const(qualifier, member, ty.span),
             // A binding of the module, or another module's constant through a `use` name.
             None => ctx.declared_const(&base, ty.span),
-        };
+        });
         let term = match term {
             Ok(term) => term,
             Err(Refused(Some(error))) => return Err(error),

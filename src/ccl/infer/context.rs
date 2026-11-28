@@ -156,6 +156,12 @@ pub(super) struct InferCtx {
     /// use mints takes and is keyed by.
     /// The capability variable of the tree's root, once it has been emitted.
     root_capabilities: Option<Rc<CapabilityVar>>,
+    /// How many refinement predicates of written types are under emission
+    /// ([`Typing::in_written_type`]).
+    written_type_predicates: u32,
+    /// Whether the next node to enter emission is the root of a written type's refinement
+    /// predicate.
+    predicate_root_next: bool,
     /// Each mutable variable and feed emission has bound, keyed by its binder: what a read, a
     /// write or a written clause naming it records. Read only while the binder's own code is
     /// emitted; which capability variables a capability reaches is decided by their telescopes
@@ -514,14 +520,18 @@ impl Inflow {
     }
 }
 
-/// A node under emission: the variable collecting what evaluating it requires and causes, how
-/// its children's capabilities reach it, and, for a lambda, its body's variable.
+/// A node under emission: its capability variables, how its children's capabilities reach it,
+/// and, for a lambda, its body's variable.
 struct NodeCapabilities {
-    var: Rc<CapabilityVar>,
-    /// What the node does of its own, which `var` holds besides what its children do.
-    own: Rc<CapabilityVar>,
+    vars: NodeCapabilityVars,
     inflow: Inflow,
     body: Option<Rc<CapabilityVar>>,
+    /// For a lambda, the variables of its parameters' refinement predicates, which reach the
+    /// function's type beside its body's ([`Typing::function_body`]).
+    predicates: Vec<Rc<CapabilityVar>>,
+    /// The node, when it is the root of a written type's refinement predicate: what the
+    /// predicate requires is required wherever the type stands, and it causes nothing.
+    predicate: Option<NodeId>,
     /// The node a capability crossing into the parent's variable entered at, where it is not
     /// this one's own: a statement's, or a `with begin():` block's.
     at: Option<NodeId>,
@@ -529,6 +539,49 @@ struct NodeCapabilities {
     transaction: bool,
     /// The exceptions a `try` catches, for a `try`'s body: they do not reach the `try`.
     catches: Option<Rc<crate::ccl::capabilities::Catch>>,
+}
+
+/// A node's capability variables: `Pending` until the first time anything flows into the node,
+/// then `Minted` together ([`NodeCapabilityVars::mint`]). A node that leaves emission pending
+/// holds the empty set, which is what its variables would resolve to.
+enum NodeCapabilityVars {
+    /// Nothing has flowed into the node: the level and telescope its variables take.
+    Pending { level: Level, telescope: Telescope },
+    /// `var` collects what evaluating the node requires and causes, and `own` what the node does
+    /// of its own, which `var` holds besides what its children do.
+    Minted {
+        var: Rc<CapabilityVar>,
+        own: Rc<CapabilityVar>,
+    },
+}
+
+impl NodeCapabilityVars {
+    /// The node's variable, once something has flowed into the node.
+    fn var(&self) -> Option<&Rc<CapabilityVar>> {
+        match self {
+            NodeCapabilityVars::Pending { .. } => None,
+            NodeCapabilityVars::Minted { var, .. } => Some(var),
+        }
+    }
+
+    /// The node's variable and its own, minted at the node's level and telescope the first time
+    /// anything flows into the node: a capability it records, an edge a call or a collection
+    /// draws into it, or a child holding a variable. Its own variable flows into its variable.
+    fn mint(&mut self) -> (Rc<CapabilityVar>, Rc<CapabilityVar>) {
+        match self {
+            NodeCapabilityVars::Minted { var, own } => (Rc::clone(var), Rc::clone(own)),
+            NodeCapabilityVars::Pending { level, telescope } => {
+                let var = CapabilityVar::fresh(*level, telescope);
+                let own = CapabilityVar::fresh(*level, telescope);
+                var.flows_from(&own, Filter::default());
+                *self = NodeCapabilityVars::Minted {
+                    var: Rc::clone(&var),
+                    own: Rc::clone(&own),
+                };
+                (var, own)
+            }
+        }
+    }
 }
 
 /// A `for` loop emitted ([`InferCtx::effect_loops`]).
@@ -922,6 +975,8 @@ impl InferCtx {
             node_capabilities: Vec::new(),
             use_capabilities: Default::default(),
             root_capabilities: None,
+            written_type_predicates: 0,
+            predicate_root_next: false,
             places: HashMap::new(),
             capability_statements: Vec::new(),
             effect_loops: Vec::new(),
@@ -940,10 +995,10 @@ impl InferCtx {
     /// What the module's top level requires and causes, less what its scopes discharge
     /// (`docs/chl-spec.md`, "Shareable modules").
     pub(super) fn top_level_capabilities(&self) -> Vec<LocatedCapability> {
-        let root = self
-            .root_capabilities
-            .as_ref()
-            .expect("the tree's root is emitted before its top level's effects are read");
+        // A root nothing reached holds no variable, and the top level does nothing.
+        let Some(root) = self.root_capabilities.as_ref() else {
+            return Vec::new();
+        };
         // What names a variable the top level binds stops at the root, which stands outside
         // every top-level binder: what crossed an edge into it already has, and what it records
         // itself is kept to the variables it binds.
@@ -1122,70 +1177,105 @@ impl InferCtx {
         self.capability_frames.len() == 1
     }
 
-    /// Begin emitting a node: a fresh variable collects what evaluating it requires and causes,
-    /// which its `capabilities` slot holds (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
-    pub(super) fn enter_node_capabilities(
-        &mut self,
-        node: &TypedExprNode,
-    ) -> (Capabilities, Capabilities) {
-        let var = CapabilityVar::fresh(self.level, &self.telescope);
-        let own = CapabilityVar::fresh(self.level, &self.telescope);
-        var.flows_from(&own, Filter::default());
+    /// Begin emitting a node (`src/ccl/design/type-inference.md`, "4.9 Capabilities"). Its
+    /// variables are minted the first time anything flows into it ([`NodeCapabilityVars::mint`]).
+    pub(super) fn enter_node_capabilities(&mut self, node: &TypedExprNode) {
         self.node_capabilities.push(NodeCapabilities {
-            var: Rc::clone(&var),
-            own: Rc::clone(&own),
+            vars: NodeCapabilityVars::Pending {
+                level: self.level,
+                telescope: self.telescope.clone(),
+            },
             inflow: Inflow::of(node),
             body: None,
+            predicates: Vec::new(),
+            predicate: std::mem::take(&mut self.predicate_root_next)
+                .then_some(self.current_node_id),
             at: None,
             transaction: false,
             catches: None,
         });
-        (Capabilities::var(var), Capabilities::var(own))
     }
 
     /// Finish emitting the innermost node: its capabilities reach its parent's as the parent lets
-    /// them in.
-    pub(super) fn leave_node_capabilities(&mut self) {
+    /// them in. Returns what its `capabilities` and `own_capabilities` slots hold, which coalesce
+    /// resolves as it resolves `ty`.
+    pub(super) fn leave_node_capabilities(&mut self) -> (Capabilities, Capabilities) {
         let node = self
             .node_capabilities
             .pop()
             .expect("a node under emission entered its effects");
-        let Some(parent) = self.node_capabilities.last_mut() else {
-            self.root_capabilities = Some(node.var);
-            return;
-        };
-        {
-            match parent.inflow {
-                Inflow::All => parent.var.flows_from(
-                    &node.var,
-                    Filter {
-                        at: node.at,
-                        catches: node.catches,
-                        ..Filter::default()
-                    },
-                ),
-                Inflow::DischargesTransaction => parent.var.flows_from(
-                    &node.var,
-                    Filter {
-                        discharges: [Requirement::transaction()].into_iter().collect(),
-                        at: node.at,
-                        catches: node.catches,
-                        ..Filter::default()
-                    },
-                ),
-                Inflow::Closed => parent.body = Some(node.var),
+        let (var, slots) = match node.vars {
+            NodeCapabilityVars::Minted { var, own } => {
+                let slots = (Capabilities::var(Rc::clone(&var)), Capabilities::var(own));
+                (Some(var), slots)
             }
+            NodeCapabilityVars::Pending { .. } => {
+                (None, (Capabilities::none(), Capabilities::none()))
+            }
+        };
+        // A type causes nothing, so a refinement predicate in one is refused at what it causes
+        // (`src/ccl/design/type-inference.md`, "Capabilities on every expression").
+        if let (Some(predicate), Some(var)) = (node.predicate, &var) {
+            var.bound_above(Upper {
+                set: CapabilitySet::default(),
+                of_requires: false,
+                of_causes: true,
+                forbidden: std::collections::BTreeSet::new(),
+                blame: Blame::Predicate(predicate),
+            });
         }
+        let Some(parent) = self.node_capabilities.last_mut() else {
+            self.root_capabilities = var;
+            return slots;
+        };
+        let filter = match parent.inflow {
+            Inflow::All => Filter {
+                at: node.at,
+                catches: node.catches,
+                ..Filter::default()
+            },
+            Inflow::DischargesTransaction => Filter {
+                discharges: [Requirement::transaction()].into_iter().collect(),
+                at: node.at,
+                catches: node.catches,
+                ..Filter::default()
+            },
+            // A lambda's children are its parameters' refinement predicates and its body, and
+            // each reaches the function's type ([`Typing::function_body`]).
+            Inflow::Closed => {
+                match node.predicate {
+                    Some(_) => parent.predicates.extend(var),
+                    None => parent.body = var,
+                }
+                return slots;
+            }
+        };
+        if let Some(var) = var {
+            self.node_capability_var().flows_from(&var, filter);
+        }
+        slots
     }
 
-    /// The capability variable of the node under emission.
-    /// The variable collecting what the node under emission does of its own.
-    fn node_capability_var(&self) -> &Rc<CapabilityVar> {
-        &self
-            .node_capabilities
-            .last()
+    /// The variable collecting what the node under emission does
+    /// ([`NodeCapabilityVars::mint`]).
+    fn node_capability_var(&mut self) -> Rc<CapabilityVar> {
+        self.node_capabilities
+            .last_mut()
+            .expect("a node is under emission")
+            .vars
+            .mint()
+            .0
+    }
+
+    /// The variable collecting what the node under emission does of its own
+    /// ([`NodeCapabilityVars::mint`]).
+    fn node_own_capability_var(&mut self) -> Rc<CapabilityVar> {
+        self.node_capabilities
+            .last_mut()
             .expect("a capability is recorded while a node is under emission")
-            .own
+            .vars
+            .mint()
+            .1
     }
 
     /// Record where `name` is bound, at the innermost function body, when `ty` is a
@@ -1250,16 +1340,15 @@ impl InferCtx {
         // Each capability crossing into the node entered at it: the lambda, or the composition
         // or cast, the function is.
         let at = Some(self.current_node_id);
-        let node = self.node_capability_var();
         match kind {
-            Some(crate::ccl::ty::FunKind::Data(_)) => node.flows_from(
+            Some(crate::ccl::ty::FunKind::Data(_)) => self.node_own_capability_var().flows_from(
                 var,
                 Filter {
                     at,
                     ..Filter::default()
                 },
             ),
-            Some(crate::ccl::ty::FunKind::Var(kind)) => node.flows_from(
+            Some(crate::ccl::ty::FunKind::Var(kind)) => self.node_own_capability_var().flows_from(
                 var,
                 Filter {
                     when_data: Some(Rc::clone(kind)),
@@ -2114,7 +2203,7 @@ impl InferCtx {
         let call = CapabilityVar::fresh(self.level, &self.telescope);
         self.capability_calls.insert(call.uid);
         let at = Some(self.current_node_id);
-        self.node_capability_var().flows_from(
+        self.node_own_capability_var().flows_from(
             &call,
             Filter {
                 at,
@@ -3808,6 +3897,14 @@ impl Typing for InferCtx {
         emit_node(child, self)
     }
 
+    fn subexpr_reading(
+        &mut self,
+        child: &mut Expr,
+        reads: bool,
+    ) -> Result<Type, LocatedInferError> {
+        super::emit::emit_node_reading(child, reads, self)
+    }
+
     fn fresh(&mut self) -> Type {
         Type::Infer(InferVar::fresh_in(self.level, &self.telescope))
     }
@@ -3865,6 +3962,15 @@ impl Typing for InferCtx {
 
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError> {
         crate::ccl::infer::emit::emit_annotation_predicates(ty, self)
+    }
+
+    fn in_written_type<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.written_type_predicates += 1;
+        self.predicate_root_next = true;
+        let r = f(self);
+        self.predicate_root_next = false;
+        self.written_type_predicates -= 1;
+        r
     }
 
     fn refinement_domain(&self, base: &Type) -> Type {
@@ -4222,13 +4328,18 @@ impl Typing for InferCtx {
         self.last_body_declares = frame.declares;
         // What the body does reaches the function's type, minted outside the function: nothing
         // naming a variable the body binds, its parameters' included, enters it
-        // ([`CapabilityVar::in_scope`]).
-        let body = self
+        // ([`CapabilityVar::in_scope`]). So does what its parameters' refinement predicates
+        // require, since each call supplies what the parameter types read: a version for a
+        // transactional variable, a position for an induction variable. A body or a predicate
+        // nothing reaches holds no variable, and adds nothing to the function's.
+        let frame = self
             .node_capabilities
             .last_mut()
-            .and_then(|lambda| lambda.body.take())
             .expect("a lambda's body is emitted inside its frame");
-        var.flows_from(&body, Filter::default());
+        let (body, predicates) = (frame.body.take(), std::mem::take(&mut frame.predicates));
+        for reached in body.into_iter().chain(predicates) {
+            var.flows_from(&reached, Filter::default());
+        }
         // A `_` in a parameter's type whose capabilities reach a bounded clause of the `def`
         // takes the bound, so a use passing more is refused at the call.
         var.bound_holes_reaching();
@@ -4386,7 +4497,7 @@ impl Typing for InferCtx {
         // evaluating it does. What names a variable stops at the first capability variable
         // minted outside its binder ([`CapabilityVar::in_scope`]).
         let capability = self.capability(self.of_family(item));
-        self.node_capability_var().record(capability);
+        self.node_own_capability_var().record(capability);
     }
 
     fn record_transactional_access(&mut self, name: &Name) {
@@ -4401,29 +4512,20 @@ impl Typing for InferCtx {
         }
     }
 
-    fn record_read(&mut self, name: &Name, mention: &Expr) {
+    fn record_read(&mut self, name: &Name) {
         // The mention reads the variable, whatever node reads through it: its own capabilities
         // state the read, so it stays where the mention does.
-        let Repr::Var(var) = mention.own_capabilities.repr() else {
-            unreachable!("a node under inference holds its capability variable")
+        let Some(place) = self.places.get(name) else {
+            return;
         };
-        let var = Rc::clone(var);
-        let prev = self.enter_node(mention.node_id());
-        if let Some(transactional) = self.places.get(name).map(|b| b.transactional) {
-            if transactional {
-                var.record(
-                    self.capability(
-                        self.of_family(Capability::Requires(Requirement::transaction())),
-                    ),
-                );
-            }
-            var.record(
-                self.capability(
-                    self.of_family(Capability::Requires(Requirement::read(name.clone()))),
-                ),
-            );
+        // A written type's predicate reading a transactional variable makes the type one per
+        // version, which needs a transaction to supply it and grants no access to the variable
+        // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
+        let version_only = place.transactional && self.written_type_predicates > 0;
+        self.record_transactional_access(name);
+        if !version_only {
+            self.record_capability(Capability::Requires(Requirement::read(name.clone())));
         }
-        self.leave_node(prev);
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -4434,11 +4536,15 @@ impl Typing for InferCtx {
         // function's own variables included: a statement that writes one does something.
         let var = CapabilityVar::fresh(self.level, &self.telescope);
         self.node_capabilities.push(NodeCapabilities {
-            var: Rc::clone(&var),
             // Not a node of its own: what it records is the statement's.
-            own: Rc::clone(&var),
+            vars: NodeCapabilityVars::Minted {
+                var: Rc::clone(&var),
+                own: Rc::clone(&var),
+            },
             inflow: Inflow::All,
             body: None,
+            predicates: Vec::new(),
+            predicate: None,
             at: Some(node),
             transaction: false,
             catches: None,
@@ -4453,7 +4559,12 @@ impl Typing for InferCtx {
             .rev()
             .find_map(|e| match e.inflow {
                 Inflow::Closed => Some(None),
-                _ if e.transaction => Some(Some(e.var.uid)),
+                _ if e.transaction => Some(Some(
+                    e.vars
+                        .var()
+                        .expect("a block's body holds its variable from the start")
+                        .uid,
+                )),
                 _ => None,
             });
         self.capability_statements.push((node, var, body.flatten()));
@@ -4470,10 +4581,14 @@ impl Typing for InferCtx {
         // enclosing function's own variables: an accumulator may be one.
         let var = CapabilityVar::fresh(self.level, &self.telescope);
         self.node_capabilities.push(NodeCapabilities {
-            var: Rc::clone(&var),
-            own: Rc::clone(&var),
+            vars: NodeCapabilityVars::Minted {
+                var: Rc::clone(&var),
+                own: Rc::clone(&var),
+            },
             inflow: Inflow::All,
             body: None,
+            predicates: Vec::new(),
+            predicate: None,
             at: Some(node),
             transaction: false,
             catches: None,
@@ -4581,10 +4696,14 @@ impl Typing for InferCtx {
         let var = CapabilityVar::fresh(self.level, &self.telescope);
         let catch = Rc::new(crate::ccl::capabilities::Catch::new(node, catches.to_vec()));
         self.node_capabilities.push(NodeCapabilities {
-            var: Rc::clone(&var),
-            own: Rc::clone(&var),
+            vars: NodeCapabilityVars::Minted {
+                var: Rc::clone(&var),
+                own: Rc::clone(&var),
+            },
             inflow: Inflow::All,
             body: None,
+            predicates: Vec::new(),
+            predicate: None,
             at: None,
             transaction: false,
             catches: Some(catch),
@@ -4629,10 +4748,14 @@ impl Typing for InferCtx {
             },
         });
         self.node_capabilities.push(NodeCapabilities {
-            own: Rc::clone(&var),
-            var,
+            vars: NodeCapabilityVars::Minted {
+                own: Rc::clone(&var),
+                var,
+            },
             inflow: Inflow::All,
             body: None,
+            predicates: Vec::new(),
+            predicate: None,
             at: Some(node),
             transaction: true,
             catches: None,
@@ -4642,8 +4765,10 @@ impl Typing for InferCtx {
             .node_capabilities
             .last()
             .expect("the body's entry")
-            .var
-            .clone();
+            .vars
+            .var()
+            .map(Rc::clone)
+            .expect("a block's body holds its variable from the start");
         self.leave_node_capabilities();
         if !valued {
             self.capability_transactions.push((node, var));

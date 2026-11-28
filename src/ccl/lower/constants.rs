@@ -44,6 +44,32 @@ pub(in crate::ccl) struct ModuleConstants {
     /// The parameters and local bindings of the function whose body is being read, each with
     /// its term, innermost last ([`LoweringContext::const_function`]).
     locals: Vec<(SmolStr, ConstTerm)>,
+    /// The functions the term of each `=` binding and each `def` read so far calls, at any
+    /// depth, by name and the start of its statement.
+    calls: HashMap<(SmolStr, usize), Vec<ConstCall>>,
+    /// The functions the terms being read call, innermost term last.
+    calling: Vec<Vec<ConstCall>>,
+    /// Each read where the language requires a constant, in the order lowering met them
+    /// ([`LoweringContext::required_const`]).
+    required: Vec<RequiredConstant>,
+}
+
+/// A function a constant's term calls: one of the module's own `def`s, or another module's
+/// public member. Whether a constant may call it depends on what it requires and causes, which
+/// only inference knows (`docs/chl-spec.md`, "9.19 Constants").
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::ccl) enum ConstCall {
+    Own(SmolStr),
+    Member(chl_parser::ModulePath, SmolStr),
+}
+
+/// A read where the language requires a constant, at `at`, whose term calls `calls`. Each of
+/// them requires and causes nothing, which the module's check confirms once inference has
+/// inferred them.
+#[derive(Debug, Clone)]
+pub(in crate::ccl) struct RequiredConstant {
+    pub(in crate::ccl) at: Span,
+    pub(in crate::ccl) calls: Vec<ConstCall>,
 }
 
 /// One top-level binding of a name.
@@ -167,6 +193,44 @@ impl ModuleConstants {
         self.terms.get(&(SmolStr::from(name), last.start)).cloned()
     }
 
+    /// Note that the term being read calls what the binding or `def` `key` calls.
+    fn note_calls_of(&mut self, key: &(SmolStr, usize)) {
+        let calls = self.calls.get(key).cloned().unwrap_or_default();
+        self.note_calls(calls);
+    }
+
+    /// Note that the term being read calls `calls`.
+    fn note_calls(&mut self, calls: impl IntoIterator<Item = ConstCall>) {
+        if let Some(frame) = self.calling.last_mut() {
+            for call in calls {
+                if !frame.contains(&call) {
+                    frame.push(call);
+                }
+            }
+        }
+    }
+
+    /// The functions the last top-level binding of `name` calls, when it is an `=` binding whose
+    /// term has been read.
+    pub(super) fn settled_calls(&self, name: &str) -> Vec<ConstCall> {
+        let Some(last) = self
+            .bindings
+            .get(name)
+            .and_then(|b| b.iter().max_by_key(|b| b.start))
+        else {
+            return Vec::new();
+        };
+        self.calls
+            .get(&(SmolStr::from(name), last.start))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Each read where the language requires a constant.
+    pub(super) fn required(&self) -> &[RequiredConstant] {
+        &self.required
+    }
+
     /// What the last top-level binding of `name` is as a function a constant may call, when
     /// it is a `def`: its term, or why it may not be called in a constant.
     /// [`LoweringContext::settle_constants`] has read every `def`.
@@ -281,13 +345,15 @@ impl LoweringContext {
     /// Constants").
     ///
     /// Its body is its local `=` bindings and its last expression, each a constant over its
-    /// parameters, and it states no clause and takes no mutable variable. Reading only
-    /// parameters, constants and functions that may be called in a constant, it requires and
-    /// causes nothing.
+    /// parameters, and it takes no mutable variable. Whether it requires and causes nothing is
+    /// what inference infers, which the module's check confirms at each read that requires a
+    /// constant ([`RequiredConstant`]).
     fn const_function(&mut self, name: &SmolStr, start: usize) -> Result<ConstFunction, Refused> {
         let key = (name.clone(), start);
         if let Some(function) = self.constants.functions.get(&key) {
-            return function.clone();
+            let function = function.clone();
+            self.constants.note_calls_of(&key);
+            return function;
         }
         let binding = self.constants.bindings[name]
             .iter()
@@ -304,11 +370,42 @@ impl LoweringContext {
             "the body of `{name}` reaches its own `def`, which a call reads only above it"
         );
         let outer = std::mem::take(&mut self.constants.locals);
-        let function = self.read_const_function(&def, start);
+        let (function, calls) = self.calling(|this| this.read_const_function(&def, start));
         self.constants.locals = outer;
         self.constants.reading.remove(&key);
-        self.constants.functions.insert(key, function.clone());
+        self.constants
+            .functions
+            .insert(key.clone(), function.clone());
+        self.constants.calls.insert(key.clone(), calls);
+        self.constants.note_calls_of(&key);
         function
+    }
+
+    /// `f`, which reads a term, with the functions that term calls.
+    fn calling<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, Vec<ConstCall>) {
+        self.constants.calling.push(Vec::new());
+        let read = f(self);
+        let calls = self
+            .constants
+            .calling
+            .pop()
+            .expect("the frame pushed above");
+        (read, calls)
+    }
+
+    /// `f`, which reads a constant where the language requires one, at `at`: recorded with the
+    /// functions its term calls, each of which the module's check confirms requires and causes
+    /// nothing once inference has inferred it.
+    pub(super) fn required_const<T>(
+        &mut self,
+        at: Span,
+        f: impl FnOnce(&mut Self) -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        let (read, calls) = self.calling(f);
+        if read.is_ok() {
+            self.constants.required.push(RequiredConstant { at, calls });
+        }
+        read
     }
 
     /// [`Self::const_function`] of `def`, a `def` statement starting at `start`, with no
@@ -320,8 +417,6 @@ impl LoweringContext {
     ) -> Result<ConstFunction, Refused> {
         let ChlStmt::FunctionDef {
             params,
-            requires,
-            causes,
             body,
             builtin,
             ..
@@ -337,23 +432,6 @@ impl LoweringContext {
                  has a body of constants",
             )
             .into());
-        }
-        for (clause, stated, what) in [
-            (requires.span, !requires.items.is_empty(), "requires"),
-            (causes.span, !causes.items.is_empty(), "causes"),
-        ] {
-            if let Some(span) = clause
-                && stated
-            {
-                return Err(refused(
-                    span,
-                    format!(
-                        "this function {what} what its clause states, and a function called \
-                         in a constant requires and causes nothing"
-                    ),
-                )
-                .into());
-            }
         }
         let mut terms = Vec::new();
         for param in params {
@@ -423,7 +501,9 @@ impl LoweringContext {
     fn const_binding_term(&mut self, name: &SmolStr, start: usize) -> Result<ConstTerm, Refused> {
         let key = (name.clone(), start);
         if let Some(term) = self.constants.terms.get(&key) {
-            return term.clone();
+            let term = term.clone();
+            self.constants.note_calls_of(&key);
+            return term;
         }
         let binding = self.constants.bindings[name]
             .iter()
@@ -436,14 +516,18 @@ impl LoweringContext {
         // A definition reads only bindings above it, so a binding is never read while its own
         // term is computed; the entry keeps such a read from recurring if one were.
         self.constants.terms.insert(key.clone(), Err(Refused(None)));
-        let term = self.const_term(&definition, start).and_then(|term| {
-            path.iter().try_fold(term, |term, &i| {
-                ConstTerm::Field(Box::new(term), ProjKey::Index(i))
-                    .normalized()
-                    .map_err(|e| Refused::from(refused(definition.span, e.0)))
+        let (term, calls) = self.calling(|this| {
+            this.const_term(&definition, start).and_then(|term| {
+                path.iter().try_fold(term, |term, &i| {
+                    ConstTerm::Field(Box::new(term), ProjKey::Index(i))
+                        .normalized()
+                        .map_err(|e| Refused::from(refused(definition.span, e.0)))
+                })
             })
         });
-        self.constants.terms.insert(key, term.clone());
+        self.constants.terms.insert(key.clone(), term.clone());
+        self.constants.calls.insert(key.clone(), calls);
+        self.constants.note_calls_of(&key);
         term
     }
 
@@ -686,9 +770,11 @@ impl LoweringContext {
                     Some(TopBinding {
                         kind: BindingKind::Function(_),
                         start,
-                    }) => self
-                        .const_function(name, start)
-                        .map_err(|why| why.of_function(name, span)),
+                    }) => {
+                        self.constants.note_calls([ConstCall::Own(name.clone())]);
+                        self.const_function(name, start)
+                            .map_err(|why| why.of_function(name, span))
+                    }
                     Some(_) => Err(refused(
                         span,
                         format!("`{name}` is not a function, so a constant does not call it"),
@@ -755,6 +841,8 @@ impl LoweringContext {
         let Some(interface) = at.reachable() else {
             return Err(Refused(None));
         };
+        let call = ConstCall::Member(interface.module.clone(), SmolStr::from(member));
+        self.constants.note_calls([call]);
         match interface.const_functions.get(member) {
             Some(Ok(function)) => function
                 .substituted(&at.types.consts)
@@ -884,6 +972,8 @@ impl LoweringContext {
             // The module's own errors account for the reference.
             return Err(Refused(None));
         };
+        let read = ConstCall::Member(interface.module.clone(), SmolStr::from(member));
+        self.constants.note_calls([read]);
         match interface.constants.get(member) {
             Some(Ok(term)) => term
                 .substituted(&at.types.consts)

@@ -102,8 +102,8 @@ fn a_binding_no_constant_requires_is_any_value() {
 /// A binding read where a constant is required is refused at the read when its definition
 /// is not a constant, with what the definition reads beside it: a value parameter without
 /// `const`, a mutable variable, a call of a function whose body reads a value the run
-/// computes, states a requirement or takes a mutable variable, a builtin's call, a
-/// comprehension, or an operation with no value.
+/// computes or takes a mutable variable, a builtin's call, a comprehension, or an operation with
+/// no value.
 #[rstest]
 #[case::parameter(
     indoc! {"
@@ -129,15 +129,6 @@ fn a_binding_no_constant_requires_is_any_value() {
     "`f` may not be called in a constant"
 )]
 #[case::call_of_a_builtin("limit = sum([1, 2])\n", "builtins are not supported yet")]
-#[case::call_of_a_function_stating_a_requirement(
-    indoc! {"
-        def f(x: Int) => Int requires Transaction:
-            x
-        limit = f(1)
-    "},
-    "this function requires what its clause states, and a function called in a constant \
-     requires and causes nothing"
-)]
 #[case::call_of_a_function_taking_a_mutable_variable(
     indoc! {"
         def f(p: Mut(Int)) => Int:
@@ -162,6 +153,72 @@ fn a_constant_reads_only_constants(#[case] binding: &str, #[case] why: &str) {
         "{errors}"
     );
     assert!(errors.contains(why), "{errors}");
+}
+
+/// A function a constant calls requires and causes nothing, which inference states: a read that
+/// requires a constant is refused when its term calls a function whose clause or parameter type
+/// requires or causes something.
+#[rstest]
+#[case::an_effect_its_clause_states(
+    indoc! {"
+        out: Feed(Int)
+        def f(x: Int) => Int causes Append(out):
+            x
+        limit = f(1)
+        type T = {Int where _ <= limit}
+        T::new(0).extract()
+    "},
+    "this must be a constant, and `f`, which it calls, causes Append(out)"
+)]
+#[case::a_read_its_parameter_type_makes(
+    indoc! {"
+        t := 0
+        def f(n: {Int where _ <= t or True}) => Int:
+            n
+        limit = f(1)
+        type T = {Int where _ <= limit}
+        T::new(0).extract()
+    "},
+    "this must be a constant, and `f`, which it calls, requires Read(t)"
+)]
+#[case::a_run_argument(
+    indoc! {"
+        out: Feed(Int)
+        def f(x: Int) => Int causes Append(out):
+            x
+        run shop(max_rate=f(5)) as eu
+        1
+    "},
+    "this must be a constant, and `f`, which it calls, causes Append(out)"
+)]
+#[timeout(Duration::from_secs(10))]
+fn a_function_a_constant_calls_requires_and_causes_nothing(#[case] root: &str, #[case] why: &str) {
+    let errors = compile_errors(&program(root, &[("shop", SHOP)]));
+    assert!(errors.contains(why), "{errors}");
+}
+
+/// A function another module exports, which a constant calls through that module's interface,
+/// requires and causes nothing as the exporting module's check infers.
+#[test]
+fn another_modules_function_a_constant_calls_requires_and_causes_nothing() {
+    let cfg = indoc! {"
+        pub def g(x: Int) => Int requires Transaction:
+            x
+    "};
+    let root = indoc! {"
+        import cfg
+        run shop(max_rate=cfg::g(5)) as eu
+        1
+    "};
+    let checked = check_program(
+        &mut GlobalContext::default(),
+        &program(root, &[("shop", SHOP), ("cfg", cfg)]),
+    );
+    let errors = format!("{:?}", checked.expect_err("the run's argument is refused"));
+    assert!(
+        errors.contains("this must be a constant, and `g`, which it calls, requires Transaction"),
+        "{errors}"
+    );
 }
 
 /// `const` marks only a value parameter: not a binding, which is a constant when its

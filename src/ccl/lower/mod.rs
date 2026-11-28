@@ -109,7 +109,7 @@ use smol_str::SmolStr;
 
 mod clauses;
 mod comprehension;
-mod constants;
+pub(in crate::ccl) mod constants;
 mod exprs;
 mod functions;
 mod http;

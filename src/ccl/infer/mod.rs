@@ -772,27 +772,32 @@ pub(crate) fn case_result_ty<'a>(
 /// Two-pass: emit constraints, then coalesce. Source types come from
 /// the public [`crate::ccl::infer::TypeInferenceContext`] and are
 /// normalized (holes → fresh vars) up front.
+/// [`run_with_params`] over the linked program: its type, the expression statements that cause
+/// nothing, and the scheme each generalized binding in `reported` is bound at.
 pub(crate) fn run(
     arena: &mut InferArena,
     expr: &mut Expr,
     sources: &HashMap<String, Type>,
     instances: &Rc<solver::traits::InstanceTable>,
+    reported: &HashSet<Name>,
     public: &HashSet<Name>,
     marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
-) -> Result<(Type, Vec<LocatedInferError>), Vec<LocatedInferError>> {
+) -> Result<(Type, Vec<LocatedInferError>, NotedSchemes), Vec<LocatedInferError>> {
     let outcome = run_with_params(
         arena,
         expr,
         sources,
         instances,
         &[],
-        &HashSet::new(),
+        reported,
         public,
         marks,
         false,
     );
     match outcome.typed {
-        Some(inferred) if outcome.errors.is_empty() => Ok((inferred.ty, inferred.inert)),
+        Some(inferred) if outcome.errors.is_empty() => {
+            Ok((inferred.ty, inferred.inert, inferred.schemes))
+        }
         _ => Err(outcome.errors),
     }
 }
@@ -863,6 +868,13 @@ fn push_capability_failures(
             }
             Blame::Written(at) => (InferError::CapabilityNotStated { item }, Some(at)),
             Blame::Bound(at) => (InferError::CapabilityBeyondBound { item }, Some(at)),
+            Blame::Predicate(predicate) => {
+                errors.push(LocatedInferError::new(
+                    InferError::PredicateCauses { item },
+                    failure.capability.at.unwrap_or(predicate),
+                ));
+                continue;
+            }
         };
         errors.push(
             LocatedInferError {

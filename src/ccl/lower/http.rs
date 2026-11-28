@@ -79,7 +79,7 @@ pub(super) fn lower_http_serve(
     let HttpServeDecl { port, method, path } = decl;
     let mut terms = Vec::new();
     for arg in [&port, &method, &path] {
-        match ctx.const_term(arg, span.start) {
+        match ctx.required_const(arg.span, |ctx| ctx.const_term(arg, span.start)) {
             Ok(term) => terms.push(term),
             Err(Refused(Some(error))) => return Err(error),
             // A member of a module with errors of its own: the route has no address, so the
