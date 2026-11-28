@@ -2919,6 +2919,14 @@ subject. A refinement inside a `type` declaration names only `_` and constants
 they live ([Nominal type identity](#nominal-type-identity)). **[Planned]** — it may also call a
 function that may be called in a constant.
 
+A predicate is part of its type, so it causes nothing, and what it requires is required wherever
+the type is written ([6.9 Capabilities](#69-capabilities)). A predicate that reads a transactional
+variable makes its type one per version of the variable's content: a function whose parameter,
+result or local binding is annotated with such a type requires `Transaction`, and does not read
+the variable. A `with begin():` block supplies the version to each call inside it. A predicate
+that reads a mutable variable reads the variable where the type is written, as the function's body
+would.
+
 ### 6.5 Variants
 
 This section is the **type** side; construction is §3.15 and `match` is §4.10.
@@ -6448,8 +6456,7 @@ its module wrote: a member annotated `base: Count` is printed `base: Count`, not
 - **Parameters are typed binders.** A value parameter has its annotated type, with each `_` in it
   the type its uses infer. A type parameter is opaque apart from its bound. One with no bound is
   **coupled** to its arguments: the module's uses of it are checked at each argument. The interface
-  states which value parameters are `const` and which public bindings are constants
-  ([9.19 Constants](#919-constants)), and which public functions may be called in a constant.
+  states which value parameters are `const` ([9.19 Constants](#919-constants)).
 - **Imports are read through contracts.** A module sees each member another module exports through
   its contract, and whether the module is shareable
   ([9.7 Importing asserts a shareable module](#97-importing-asserts-a-shareable-module)).

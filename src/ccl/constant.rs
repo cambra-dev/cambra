@@ -10,9 +10,16 @@
 //! A term is kept in normal form: an operation whose operands are all values is replaced by
 //! the value it computes. What is left is an operation over a parameter, which a module
 //! checked alone compares as written, so `r` and `r + 0` are two arguments.
+//!
+//! A call whose arguments are all values is the value its function computes on them. Any other
+//! call stays a call ([`ConstTerm::Call`]) that shares its function's body. Inlining that body
+//! with each parameter replaced by its argument's term would copy the argument once per read,
+//! so `f(f(x))` over `f(x) = x + x` would hold `x` four times and each level of such
+//! definitions would square the term.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 
 use smol_str::SmolStr;
 
@@ -59,11 +66,18 @@ pub enum ConstTerm {
     Field(Box<ConstTerm>, ProjKey),
     /// A list's element, `xs[i]!`.
     Element(Box<ConstTerm>, Box<ConstTerm>),
+    /// A call of `function`, which the program writes as `name`, at arguments not all values.
+    Call {
+        name: SmolStr,
+        function: Rc<ConstFunction>,
+        args: Vec<ConstTerm>,
+    },
 }
 
 /// A function that may be called in a constant (`docs/chl-spec.md`, "9.19 Constants"): its
-/// body, as a term over its parameters and the `const` parameters of its module. A call is the
-/// body with each parameter replaced by its argument's term.
+/// body, as a term over its parameters and the `const` parameters of its module. A call at
+/// values is the body with each parameter replaced by its argument; any other call stays a
+/// [`ConstTerm::Call`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstFunction {
     pub params: Vec<ConstParam>,
@@ -110,35 +124,111 @@ impl ConstTerm {
         }
     }
 
-    /// The parameters the term reads, each once, in the order it reads them.
+    /// The parameters the term reads, each once, in the order it reads them. A call reads its
+    /// arguments' parameters and the `const` parameters its function's body reads.
     pub fn params(&self) -> Vec<&ConstParam> {
-        fn go<'a>(term: &'a ConstTerm, out: &mut Vec<&'a ConstParam>) {
+        /// `term`'s parameters other than `own`, the parameters of the function whose body
+        /// `term` is. A function's body is walked once, however many calls reach it.
+        fn go<'a>(
+            term: &'a ConstTerm,
+            own: &[ConstParam],
+            out: &mut Vec<&'a ConstParam>,
+            walked: &mut HashSet<*const ConstFunction>,
+        ) {
             match term {
                 ConstTerm::Lit(_) => {}
                 ConstTerm::Param(p) => {
-                    if !out.contains(&p) {
+                    if !own.contains(p) && !out.contains(&p) {
                         out.push(p);
                     }
                 }
                 ConstTerm::Tuple(items) | ConstTerm::List(items) => {
-                    items.iter().for_each(|t| go(t, out));
+                    items.iter().for_each(|t| go(t, own, out, walked));
                 }
-                ConstTerm::Record(fields) => fields.iter().for_each(|(_, t)| go(t, out)),
+                ConstTerm::Record(fields) => {
+                    fields.iter().for_each(|(_, t)| go(t, own, out, walked));
+                }
                 ConstTerm::BinOp(_, l, r) | ConstTerm::Element(l, r) => {
-                    go(l, out);
-                    go(r, out);
+                    go(l, own, out, walked);
+                    go(r, own, out, walked);
                 }
-                ConstTerm::Neg(t) | ConstTerm::Not(t) | ConstTerm::Field(t, _) => go(t, out),
+                ConstTerm::Neg(t) | ConstTerm::Not(t) | ConstTerm::Field(t, _) => {
+                    go(t, own, out, walked);
+                }
                 ConstTerm::If(c, t, e) => {
-                    go(c, out);
-                    go(t, out);
-                    go(e, out);
+                    go(c, own, out, walked);
+                    go(t, own, out, walked);
+                    go(e, own, out, walked);
+                }
+                ConstTerm::Call { function, args, .. } => {
+                    args.iter().for_each(|t| go(t, own, out, walked));
+                    if walked.insert(Rc::as_ptr(function)) {
+                        go(&function.body, &function.params, out, walked);
+                    }
                 }
             }
         }
         let mut out = Vec::new();
-        go(self, &mut out);
+        go(self, &[], &mut out, &mut HashSet::new());
         out
+    }
+
+    /// The term with each call replaced by its function's body over its arguments, as a
+    /// consumer that has no call reads it.
+    ///
+    /// # Errors
+    ///
+    /// An operation over values the inlined body computes that has no result.
+    pub fn inlined(&self) -> Result<Self, NoValue> {
+        let ConstTerm::Call { function, args, .. } = self else {
+            return self.mapped(&mut |t| t.inlined());
+        };
+        let args = args
+            .iter()
+            .map(ConstTerm::inlined)
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = function.params.iter().map(|p| p.id).zip(args).collect();
+        function.body.inlined()?.substituted(&values)
+    }
+
+    /// The term with `f` applied to each immediate subterm, in normal form. A call's function
+    /// is not a subterm.
+    fn mapped(
+        &self,
+        f: &mut dyn FnMut(&ConstTerm) -> Result<Self, NoValue>,
+    ) -> Result<Self, NoValue> {
+        let mut boxed = |t: &ConstTerm| f(t).map(Box::new);
+        let term = match self {
+            ConstTerm::Lit(_) | ConstTerm::Param(_) => return Ok(self.clone()),
+            ConstTerm::Tuple(items) => {
+                ConstTerm::Tuple(items.iter().map(&mut *f).collect::<Result<_, _>>()?)
+            }
+            ConstTerm::List(items) => {
+                ConstTerm::List(items.iter().map(&mut *f).collect::<Result<_, _>>()?)
+            }
+            ConstTerm::Record(fields) => ConstTerm::Record(
+                fields
+                    .iter()
+                    .map(|(l, t)| Ok((l.clone(), f(t)?)))
+                    .collect::<Result<_, _>>()?,
+            ),
+            ConstTerm::BinOp(op, l, r) => ConstTerm::BinOp(*op, boxed(l)?, boxed(r)?),
+            ConstTerm::Neg(t) => ConstTerm::Neg(boxed(t)?),
+            ConstTerm::Not(t) => ConstTerm::Not(boxed(t)?),
+            ConstTerm::If(c, t, e) => ConstTerm::If(boxed(c)?, boxed(t)?, boxed(e)?),
+            ConstTerm::Field(t, k) => ConstTerm::Field(boxed(t)?, k.clone()),
+            ConstTerm::Element(t, i) => ConstTerm::Element(boxed(t)?, boxed(i)?),
+            ConstTerm::Call {
+                name,
+                function,
+                args,
+            } => ConstTerm::Call {
+                name: name.clone(),
+                function: Rc::clone(function),
+                args: args.iter().map(&mut *f).collect::<Result<_, _>>()?,
+            },
+        };
+        term.normalized()
     }
 
     /// The term with each parameter `values` maps replaced by its term, in normal form. As
@@ -186,6 +276,28 @@ impl ConstTerm {
             ConstTerm::Not(t) => ConstTerm::Not(boxed(t)?),
             ConstTerm::Field(t, f) => ConstTerm::Field(boxed(t)?, f.clone()),
             ConstTerm::Element(t, i) => ConstTerm::Element(boxed(t)?, boxed(i)?),
+            // The function's body is replaced too where it reads a parameter `values` maps: a
+            // `const` parameter of its module, never the caller's own.
+            ConstTerm::Call {
+                name,
+                function,
+                args,
+            } => {
+                let reads = function.body.params();
+                let function = if reads
+                    .iter()
+                    .any(|p| !function.params.contains(p) && values.contains_key(&p.id))
+                {
+                    Rc::new(function.substituted(values)?)
+                } else {
+                    Rc::clone(function)
+                };
+                ConstTerm::Call {
+                    name: name.clone(),
+                    function,
+                    args: args.iter().map(sub).collect::<Result<_, _>>()?,
+                }
+            }
         };
         term.normalized()
     }
@@ -256,6 +368,9 @@ impl ConstTerm {
                 ))),
                 (t, i) => Ok(ConstTerm::Element(Box::new(t), Box::new(i))),
             },
+            ConstTerm::Call { function, args, .. } if args.iter().all(Self::is_value) => {
+                function.applied(args)
+            }
             term => Ok(term),
         }
     }
@@ -343,6 +458,11 @@ impl fmt::Display for ConstTerm {
             ConstTerm::Field(t, ProjKey::Index(i)) => write!(f, "{t}.{i}"),
             ConstTerm::Field(t, ProjKey::Field(l)) => write!(f, "{t}.{}", l.name()),
             ConstTerm::Element(t, i) => write!(f, "{t}[{i}]!"),
+            ConstTerm::Call { name, args, .. } => {
+                write!(f, "{name}(")?;
+                list(f, args)?;
+                write!(f, ")")
+            }
         }
     }
 }
@@ -358,6 +478,41 @@ mod tests {
 
     fn op(kind: ArithmeticKind, l: ConstTerm, r: ConstTerm) -> ConstTerm {
         ConstTerm::BinOp(BinOpKind::Arithmetic(kind), Box::new(l), Box::new(r))
+    }
+
+    /// A call at a parameter stays a call that shares its function's body, and reads the
+    /// parameter; at a value it is the value its function computes.
+    #[test]
+    fn a_call_stays_a_call_until_its_arguments_are_values() {
+        let x = ConstParam::declared("x");
+        let double = Rc::new(ConstFunction {
+            params: vec![x.clone()],
+            body: op(
+                ArithmeticKind::Add,
+                ConstTerm::Param(x.clone()),
+                ConstTerm::Param(x),
+            ),
+        });
+        let call = |arg: ConstTerm| {
+            ConstTerm::Call {
+                name: SmolStr::from("double"),
+                function: Rc::clone(&double),
+                args: vec![arg],
+            }
+            .normalized()
+            .expect("a call has a value")
+        };
+        let y = ConstParam::declared("y");
+        let nested = call(call(ConstTerm::Param(y.clone())));
+        assert_eq!(nested.to_string(), "double(double(y))");
+        assert_eq!(nested.params(), vec![&y]);
+        assert_eq!(
+            nested.inlined().expect("inlines").to_string(),
+            "((y + y) + (y + y))"
+        );
+        let at = HashMap::from([(y.id, int(3))]);
+        assert_eq!(nested.substituted(&at), Ok(int(12)));
+        assert_eq!(call(int(5)), int(10));
     }
 
     /// An operation over values is the value it computes, and one over a parameter stays as

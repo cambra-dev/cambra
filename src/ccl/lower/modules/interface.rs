@@ -32,9 +32,16 @@ pub struct Interface {
     /// which a module reading it where a constant is required reports.
     pub(in crate::ccl::lower) constants: HashMap<SmolStr, Result<ConstTerm, Refused>>,
     /// What each public `def` is as a function a constant may call (`docs/chl-spec.md`, "9.19
-    /// Constants"): its term, or why it may not be called in one.
+    /// Constants"): its term, or why it may not be called in one. Whether it also requires and
+    /// causes nothing is what the module's check infers.
     pub(in crate::ccl::lower) const_functions:
         HashMap<SmolStr, Result<crate::ccl::constant::ConstFunction, Refused>>,
+    /// The functions each public constant's term calls, which the module's check confirms
+    /// require and cause nothing.
+    pub(in crate::ccl) constant_calls:
+        HashMap<SmolStr, Vec<crate::ccl::lower::constants::ConstCall>>,
+    /// Each read in the module where the language requires a constant.
+    pub(in crate::ccl) required_constants: Vec<crate::ccl::lower::constants::RequiredConstant>,
 }
 
 /// One parameter of a module.
@@ -640,6 +647,15 @@ impl Interface {
         self.write_contracts(contracts, false, run_because)
     }
 
+    /// The public `def`s whose bodies a constant may compute, which may be called in one when
+    /// they also require and cause nothing.
+    pub(in crate::ccl) fn computable_functions(&self) -> impl Iterator<Item = &SmolStr> {
+        self.const_functions
+            .iter()
+            .filter(|(_, function)| function.is_ok())
+            .map(|(name, _)| name)
+    }
+
     /// Write a failed check's interface, omitting values with no established contract.
     pub(crate) fn written_established(&self, contracts: &HashMap<SmolStr, Contract>) -> String {
         self.write_contracts(contracts, true, None)
@@ -687,15 +703,8 @@ impl Interface {
                     );
                     continue;
                 };
-                let constant = if matches!(self.constants.get(name), Some(Ok(_))) {
-                    "  # a constant"
-                } else if matches!(self.const_functions.get(name), Some(Ok(_))) {
-                    "  # callable in a constant"
-                } else {
-                    ""
-                };
                 let written = self.written_contract(contract);
-                members.push((member.declared, format!("pub {name}: {written}{constant}")));
+                members.push((member.declared, format!("pub {name}: {written}")));
             }
         }
         for (name, member) in &self.types {
@@ -831,6 +840,16 @@ impl Interface {
                     Some((binding.name.clone(), settled))
                 })
                 .collect(),
+            constant_calls: bindings
+                .iter()
+                .filter(|binding| binding.public)
+                .filter(|binding| matches!(ctx.constants.settled(&binding.name), Some(Ok(_))))
+                .map(|binding| {
+                    let calls = ctx.constants.settled_calls(&binding.name);
+                    (binding.name.clone(), calls)
+                })
+                .collect(),
+            required_constants: ctx.constants.required().to_vec(),
         }
     }
 }

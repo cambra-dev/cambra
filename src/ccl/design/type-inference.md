@@ -4875,9 +4875,10 @@ over the edges reaching a variable.
 
 Emission keeps a stack of frames, one for the module's top level and one for each function body
 under emission (`InferCtx::capability_frames`), each holding the telescope its function stands in,
-and gives each node its own capability variable ("Capabilities on every expression" below). A
-function's capabilities are its body's, through an edge from the body's variable into the variable
-of the function's type. Capabilities are recorded on the node that does them:
+and gives each node that anything reaches its own capability variable ("Capabilities on every
+expression" below). A function's capabilities are its body's, through an edge from the body's
+variable into the variable of the function's type. Capabilities are recorded on the node that does
+them:
 
 | Node | Capability |
 | --- | --- |
@@ -4895,8 +4896,10 @@ of the function's type. Capabilities are recorded on the node that does them:
 | a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
 | `Raise` of a value of type 𝐸 | `Raise(𝐸)`, identified by the `Raise` node and an instance each use's copy renews (`Raised`) |
 
-A value read is a mention whose place becomes its value (`read_value` in `emit.rs`). A mention
-borrowed with `&`, or passed to `await_final`, stays a place and reads nothing.
+A value read is a mention whose place becomes its value, in a position that reads it
+(`Typing::subexpr_reading`). A `let` passes the read on to its body, so it reaches the mention at
+the tail, which records it while it is under emission. A mention borrowed with `&`, or passed to
+`await_final`, stays a place and reads nothing.
 
 **A scope ends the history of each variable it binds.** On every edge, a capability naming a
 variable enters the receiving variable only when that variable's telescope binds the variable it
@@ -5191,14 +5194,29 @@ stands for what `f` does.
 Every expression carries what evaluating it requires and causes, `TypedExpr::capabilities`, beside
 its type, and what it does of its own besides its children, `TypedExpr::own_capabilities`: a
 variable's mention its read, a call what its function does, and a write, a feed, a definition or a
-block what it states. Emission gives each node a variable for each
-(`InferCtx::enter_node_capabilities`), which its slots hold until coalesce resolves them as it
+block what it states. Emission gives a node a variable for each the first time anything flows into
+it: a capability it records, an edge a call or a collection draws into it, or a child holding a
+variable (`NodeCapabilityVars::mint`). Its slots hold them until coalesce resolves them as it
 resolves the node's type, so a specialization's clone has its own copies
-(`freshen_expr_type_slots`). A capability is recorded on the own variable of the node that does it,
+(`freshen_expr_type_slots`). A node nothing reaches holds the empty set, which is what its
+variables would resolve to. Everything that flows into a node does so while it is under emission. A
+capability is recorded on the own variable of the node that does it,
 which flows into the node's, and a node's variable flows into its parent's, but into a `with
 begin():` block's less `Transaction`, which the block supplies, and not into a lambda's: making a
 function does nothing. A function body's frame is its body node's variable seen through the frame's
 filter, which keeps out what names a variable the body binds, a parameter's included.
+
+A refinement predicate in a written type is part of that type (`Typing::in_written_type`), and the
+type can be a parameter's, a result's, a `let`'s or a mutable variable's declaration. What the
+predicate requires is required where the type is written, and a bound on its root's variable
+refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a child of its lambda,
+and its variable reaches the function's type beside the body's, since each call supplies what the
+parameter types read (`Typing::function_body`). A predicate's read of a transactional variable
+records `Transaction` and no `ReadTxn`: the type is one per version, a transaction supplies the
+version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
+"Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type
+stands at a position of the variable's history, as a read in the body does. A comprehension's
+filter is not a written type: it runs, so its read is a read.
 
 A clone takes its use's copies (`capabilities::UseCapabilities`): a copy holds what the use's
 arguments bring where the definition's effect parameters stand, which a fresh copy does not, so one

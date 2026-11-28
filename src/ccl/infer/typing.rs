@@ -142,6 +142,18 @@ pub(super) trait Typing {
     /// constraints and writing its inferred type onto the child node.
     fn subexpr(&mut self, child: &mut Expr) -> Result<Type, LocatedInferError>;
 
+    /// [`Self::subexpr`] in a position that reads `child`'s value where `reads` holds. A `let`
+    /// passes the read on to its body ([`emit_let`](super::emit::emit_let)), so it reaches the
+    /// mention whose value the position reads, which records the read while it is under emission
+    /// ([`Self::record_read`]). Check records no read.
+    fn subexpr_reading(
+        &mut self,
+        child: &mut Expr,
+        _reads: bool,
+    ) -> Result<Type, LocatedInferError> {
+        self.subexpr(child)
+    }
+
     fn read_value_type(&self, ty: &Type) -> Type {
         ty.read_value_type().clone()
     }
@@ -236,6 +248,17 @@ pub(super) trait Typing {
     /// `restrict`/`iterate`) as bare `__elem`-Bool ones. Mirrors the Emit-only
     /// node-annotation predicate handling in [`emit_node`](super::emit::emit_node).
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError>;
+
+    /// Run `f`, which types a refinement predicate of a written type. What the predicate requires
+    /// is required wherever the type stands, and it causes nothing
+    /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Check records
+    /// no capabilities.
+    fn in_written_type<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// The type a refinement's element is bound at while its predicate is typed:
     /// `base` with each declared type parameter replaced by the one the open `Poly`
@@ -487,10 +510,10 @@ pub(super) trait Typing {
     /// mutable variable. Check records nothing.
     fn record_transactional_access(&mut self, _name: &Name) {}
 
-    /// Record what reading the mutable variable `name` as a value requires, on `mention`, the
-    /// variable's mention: a position in its history, `Read(name)`, and `Transaction` too for a
-    /// transactional one. Check records nothing.
-    fn record_read(&mut self, _name: &Name, _mention: &Expr) {}
+    /// Record what reading the mutable variable `name` as a value requires, on the node under
+    /// emission, the variable's mention: a position in its history, `Read(name)`, and
+    /// `Transaction` too for a transactional one. Check records nothing.
+    fn record_read(&mut self, _name: &Name) {}
 
     /// Record that the `Defer` whose rule is running binds a sink, when lowering marked it
     /// one, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the program"). Check

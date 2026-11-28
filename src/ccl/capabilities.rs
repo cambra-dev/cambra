@@ -2118,6 +2118,8 @@ pub enum Blame {
     /// A clause variable's bound, `E <: Effect except RunTransaction`, which each use's
     /// argument meets.
     Bound(chl_parser::ast::Span),
+    /// A written type's refinement predicate, at its root node, which causes nothing.
+    Predicate(NodeId),
 }
 
 /// An [`Upper`] that a variable's capabilities exceed.
