@@ -420,7 +420,9 @@ impl LoweringContext {
                 .map(|(param, term)| (param.id, term.clone()))
                 .collect();
             let term = match args.iter().find(|arg| arg.name.node == parameter.name) {
-                Some(arg) => match self.const_term(&arg.value, arg.value.span.start) {
+                Some(arg) => match self.required_const(arg.value.span, |this| {
+                    this.const_term(&arg.value, arg.value.span.start)
+                }) {
                     Ok(term) => term,
                     Err(refused) => {
                         refused.report(errors);

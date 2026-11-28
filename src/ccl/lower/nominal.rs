@@ -794,12 +794,12 @@ fn lower_parameter_type(
         if ctx.constants.param(&base).is_some() {
             continue;
         }
-        let term = match base.split_once("::") {
+        let term = ctx.required_const(ty.span, |ctx| match base.split_once("::") {
             // Another module's constant, as this module writes it.
             Some((qualifier, member)) => ctx.qualified_const(qualifier, member, ty.span),
             // A binding of the module, or another module's constant through a `use` name.
             None => ctx.declared_const(&base, ty.span),
-        };
+        });
         let term = match term {
             Ok(term) => term,
             Err(Refused(Some(error))) => return Err(error),
@@ -840,6 +840,8 @@ pub(in crate::ccl::lower) fn predicate_holds(term: &crate::ccl::constant::ConstT
         ConstTerm::Tuple(_) | ConstTerm::Record(_) | ConstTerm::List(_) => false,
         // A field or an element of a constant reads a tuple, a record or a list.
         ConstTerm::Field(..) | ConstTerm::Element(..) => false,
+        // A predicate holds a call as its function's body over the arguments.
+        ConstTerm::Call { .. } => term.inlined().is_ok_and(|t| predicate_holds(&t)),
     }
 }
 
@@ -854,6 +856,12 @@ pub(in crate::ccl::lower) fn predicate_term(
     use crate::ccl::UnaryOpKind;
     use crate::ccl::constant::ConstTerm;
     let expr = match term {
+        ConstTerm::Call { .. } => {
+            let inlined = term
+                .inlined()
+                .expect("a predicate holds the call's body over its arguments");
+            return predicate_term(&inlined, param, span, ctx);
+        }
         ConstTerm::Lit(lit) => Expr::lit(lit.clone()),
         ConstTerm::Param(p) => Expr::var(param(p)),
         ConstTerm::BinOp(op, l, r) => {
