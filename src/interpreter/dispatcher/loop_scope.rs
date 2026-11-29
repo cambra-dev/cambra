@@ -1711,7 +1711,7 @@ mod tests {
                 loop {
                     dispatcher.wait(generation);
                     generation = Generation(dispatcher.changes());
-                    if dispatcher.stopped.load(Ordering::SeqCst) {
+                    if dispatcher.run_state() != RunState::Running {
                         return;
                     }
                     if !finish_feeder

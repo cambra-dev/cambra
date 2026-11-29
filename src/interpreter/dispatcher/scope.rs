@@ -189,7 +189,7 @@ impl Scope {
         };
         let Some(request) = finished else {
             assert!(
-                dispatcher.failed.load(Ordering::SeqCst),
+                dispatcher.has_failed(),
                 "a scope's step finishes once the scope drains"
             );
             return None;
