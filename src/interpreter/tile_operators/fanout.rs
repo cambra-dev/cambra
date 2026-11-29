@@ -377,9 +377,13 @@ fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, ()> {
 }
 
 /// A fan-out's input producer, as [`FanOutShared::producer`] holds it.
+#[derive(Clone)]
 enum Inner {
-    /// An ordinary fan-out's input, which a slot pulls under the fan-out's shared state.
-    Owned(Box<dyn TileProducer>),
+    /// A pull or release can reach the breaker that is notifying this fan-out. Hold the
+    /// input separately so notifications can read the slots throughout either call.
+    // shared-state-ok: the subscribed producer, shared by the slots for pulls, releases and
+    // mutable plan traversal. No tile passes between operators through this handle.
+    Owned(Arc<RwLock<Box<dyn TileProducer>>>),
     /// A cyclic fan-out's input, a store, in a cell of its own. A slot pulls it under that
     /// cell's read alone, with the fan-out's shared state free, so a pull that re-enters
     /// through the store's recurrence finds the cell borrowed and is answered from the snapshot,
@@ -1271,7 +1275,7 @@ impl TileOperator for FanOutSlot {
                     let cell = Arc::new(Store::new(inner));
                     (Inner::Store(cell.clone()), Some(cell))
                 }
-                false => (Inner::Owned(inner), None),
+                false => (Inner::Owned(Arc::new(RwLock::new(inner))), None),
             };
             shared.producer = Some(held);
             shared.source_producers = producers;
@@ -1375,8 +1379,7 @@ impl TileProducer for FanOutProducer {
         self.inherited.as_ref()
     }
 
-    /// The fan-out's input, which every slot pulls through the shared state. Nothing is
-    /// visited while a pull holds that state, or after a recurrence's fan-out has gone.
+    /// Visit the shared input when both its handle and its producer can be read immediately.
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         let shared = match &self.hold {
             FanHold::Reader { shared, .. } => Some(shared.clone()),
@@ -1388,8 +1391,14 @@ impl TileProducer for FanOutProducer {
         let Ok(shared) = try_unpoison(shared.try_read()) else {
             return;
         };
-        match &shared.producer {
-            Some(Inner::Owned(input)) => visit("input", &**input),
+        let input = shared.producer.clone();
+        drop(shared);
+        match input {
+            Some(Inner::Owned(input)) => {
+                if let Ok(producer) = try_unpoison(input.try_read()) {
+                    visit("input", &**producer);
+                }
+            }
             Some(Inner::Store(cell)) => {
                 if let Ok(input) = cell.try_read() {
                     visit("input", &**input);
@@ -1406,20 +1415,24 @@ impl TileProducer for FanOutProducer {
         let FanHold::Reader { shared, .. } = &self.hold else {
             return;
         };
-        let cell = match &mut shared
-            .write()
+        let input = shared
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .producer
-        {
+            .clone();
+        match input {
             Some(Inner::Owned(input)) => {
-                visit("input", &mut **input);
-                return;
+                visit(
+                    "input",
+                    &mut **input.write().unwrap_or_else(PoisonError::into_inner),
+                );
             }
-            Some(Inner::Store(cell)) => cell.clone(),
-            None => return,
-        };
-        if let Ok(mut input) = cell.try_write() {
-            visit("input", &mut *input);
+            Some(Inner::Store(cell)) => {
+                if let Ok(mut input) = cell.try_write() {
+                    visit("input", &mut *input);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1475,14 +1488,18 @@ impl TileProducer for FanOutProducer {
                 0 => node,
                 held => node.with_held_values(held),
             };
-            let shared = self.shared();
-            let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-            let input = match shared
+            let input = self
+                .shared()
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
                 .producer
-                .as_ref()
-                .expect("an inspected slot is subscribed")
-            {
-                Inner::Owned(input) => input.inspect(opts),
+                .clone()
+                .expect("an inspected slot is subscribed");
+            let input = match input {
+                Inner::Owned(input) => input
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .inspect(opts),
                 // A store stepping itself has its cell borrowed, and is drawn as a leaf then.
                 Inner::Store(cell) => match cell.try_read() {
                     Ok(store) => store.inspect(opts),
@@ -1531,36 +1548,19 @@ impl TileProducer for FanOutProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        let cyclic = shared_rc
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .reentrancy
-            .is_some();
-        // A sibling that re-enters mid-pull is answered from the cache of the last completed
-        // pull, which has to cover whatever region that sibling asks for: a cyclic fan-out reads
-        // its input whole.
-        let projection_guard = match cyclic {
-            true => self.tiling().universal_guard(),
-            false => projection.guard(self.tiling()),
-        };
-        // A cyclic fan-out's store is pulled under its own cell's write, with the shared state
-        // free. A pull that finds the cell held is served the latest snapshot and never waits.
-        // The holder is one of three: this thread's own pull, re-entered through the store's
-        // recurrence; the store stepping itself as a pipeline breaker; or a pull of a sibling
-        // slot on another thread. Waiting deadlocks in the first two, and the pull cannot tell
-        // the third from them.
-        let store = match &shared_rc
+        let input = shared_rc
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .producer
-        {
-            Some(Inner::Store(cell)) => Some(cell.clone()),
-            _ => None,
-        };
-        let mut result = match store {
-            Some(cell) => match cell.try_write() {
+            .clone()
+            .expect("a pulled slot is subscribed");
+        // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
+        // busy cell may belong to this thread re-entering through the recurrence, the store's
+        // own step, or another slot. In all three cases the reader uses the last snapshot.
+        let mut result = match input {
+            Inner::Store(cell) => match cell.try_write() {
                 Ok(producer) => {
-                    let tile = producer.get(projection_guard);
+                    let tile = producer.get(self.tiling().universal_guard());
                     trace!("{} received {tile:?}", self.name());
                     // Replace, not merge: inner producers like `Memo` already return cumulative
                     // tiles, so each pull supplants the previous snapshot.
@@ -1586,16 +1586,10 @@ impl TileProducer for FanOutProducer {
                     cached
                 }
             },
-            None => match shared_rc
+            Inner::Owned(input) => input
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .producer
-                .as_ref()
-                .expect("a pulled slot is subscribed")
-            {
-                Inner::Owned(producer) => producer.get(projection_guard),
-                Inner::Store(_) => unreachable!("matched above"),
-            },
+                .get(projection.guard(self.tiling())),
         };
 
         // Filter by the stored obsolete guard. Because upstream retains data according to the
@@ -1788,18 +1782,18 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
         return;
     }
     shared.released = intersection.clone();
-    let Some(inner) = shared.producer.as_mut() else {
-        return;
-    };
-    let cell = match inner {
-        Inner::Owned(producer) => {
-            producer.release(intersection);
-            return;
-        }
-        Inner::Store(cell) => cell.clone(),
-    };
+    let input = shared.producer.clone();
     drop(shared);
-    cell.release(intersection);
+    match input {
+        Some(Inner::Owned(producer)) => {
+            producer
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(intersection);
+        }
+        Some(Inner::Store(cell)) => cell.release(intersection),
+        None => {}
+    }
 }
 
 /// An operator that logically forwards data from its input to its
@@ -3414,6 +3408,47 @@ mod projection_tests {
             Extent::uint_range(ROWS),
             Tiling::Scalar(Extent::Base(BaseType::Int)),
         )
+    }
+
+    #[test]
+    fn upstream_get_and_release_leave_slot_bookkeeping_available() {
+        struct Input {
+            base: ProducerBase,
+            fan: Weak<FanOut>,
+        }
+
+        impl TileProducer for Input {
+            impl_producer_base!();
+
+            fn get_impl(&self, _guard: TileGuard) -> Tile {
+                assert!(self.fan.upgrade().unwrap().shared.try_write().is_ok());
+                ints_by_position(&[11], true)
+            }
+
+            fn release_impl(&self, _guard: TileGuard) {
+                assert!(self.fan.upgrade().unwrap().shared.try_write().is_ok());
+            }
+        }
+
+        let upstream = ProjectionSpyOp::new(ints_by_position(&[11], true), ints()).0;
+        let fan = Arc::new(FanOut::new(Arc::new(upstream)));
+        let mut slot = fan.slot().subscribe(
+            ints().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let input = Input {
+            base: ProducerBase::unowned(Input::alloc_id(), &ints()),
+            fan: Arc::downgrade(&fan),
+        };
+        let input: Box<dyn TileProducer> = Box::new(input);
+        let input = Arc::new(RwLock::new(input));
+        fan.shared.write().unwrap().producer = Some(Inner::Owned(input.clone()));
+
+        let all = ints().universal_guard();
+        assert_eq!(int_entries(&slot.read_in_pipeline(all.clone())), [(0, 11)]);
+        slot.release(all);
+        assert!(input.read().unwrap().obsolete_guard().is_universal());
     }
 
     /// A fan-out over a stream of `0..ROWS`, with two slots subscribed, and the input's logs.
