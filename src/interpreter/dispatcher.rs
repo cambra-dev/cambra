@@ -312,6 +312,9 @@ struct PipelineInfo {
 struct PipelineState {
     queue: Queue,
     phase: AtomicPhase,
+    /// One count per settlement recording or landing a push. The low bit seals admission when
+    /// the breaker finishes. A scope request may still publish while waiting for its body.
+    settlements: AtomicUsize,
     /// How many of the pipelines it reads have not finished, plus one for the close of its
     /// arrivals where it takes arrivals and reads pipelines ([`Dispatcher::take_arrivals`]).
     /// Whichever brings it to zero closes the queue.
@@ -334,6 +337,7 @@ impl PipelineState {
         Self {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
+            settlements: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(reads),
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
@@ -1515,7 +1519,18 @@ impl Dispatcher {
     ///
     /// When the pipeline is not finishing, which a second finish of it finds, or a reader has
     /// begun to finish.
-    pub fn finish(&self, mut pushes: Pushes<'_>) {
+    pub fn finish(&self, pushes: Pushes<'_>) {
+        self.seal_settlements(PipelineId(pushes.pipeline));
+        self.finish_sealed(pushes);
+    }
+
+    fn seal_settlements(&self, pipeline: PipelineId) {
+        self.states[pipeline.0]
+            .settlements
+            .fetch_or(SEALED, Ordering::AcqRel);
+    }
+
+    fn finish_sealed(&self, mut pushes: Pushes<'_>) {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1525,6 +1540,17 @@ impl Dispatcher {
         let pending = std::mem::take(&mut pushes.pending);
         if self.failed.load(Ordering::SeqCst) {
             return;
+        }
+        loop {
+            // Read the generation first so the last landing cannot wake us before we start waiting.
+            let generation = Generation(self.changes());
+            if self.states[p].settlements.load(Ordering::Acquire) == SEALED {
+                break;
+            }
+            self.wait(generation);
+            if self.failed.load(Ordering::SeqCst) {
+                return;
+            }
         }
         let finished = self.states[p]
             .phase
@@ -2688,6 +2714,35 @@ fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPac
     dispatcher.acknowledge(package);
 }
 
+const SEALED: usize = 1;
+const ONE_SETTLEMENT: usize = 2;
+
+/// Keeps a pipeline's readers open from the recording of a settlement push through its landing.
+struct Settlement<'d> {
+    dispatcher: &'d Dispatcher,
+    count: &'d AtomicUsize,
+}
+
+impl<'d> Settlement<'d> {
+    fn claim(dispatcher: &'d Dispatcher, pipeline: PipelineId) -> Option<Self> {
+        let count = &dispatcher.states[pipeline.0].settlements;
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & SEALED == 0).then_some(state + ONE_SETTLEMENT)
+            })
+            .ok()?;
+        Some(Self { dispatcher, count })
+    }
+}
+
+impl Drop for Settlement<'_> {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(ONE_SETTLEMENT, Ordering::AcqRel) == SEALED + ONE_SETTLEMENT {
+            self.dispatcher.advance();
+        }
+    }
+}
+
 enum Publication {
     Busy,
     Published,
@@ -2707,10 +2762,12 @@ fn try_push_held(
         }
         let mut landed = None;
         let reached = reach(pipeline, &mut |breaker, _| {
-            if let Some(producer) = breaker.as_producer() {
+            if let Some(producer) = breaker.as_producer()
+                && let Some(settlement) = Settlement::claim(dispatcher, pipeline)
+            {
                 let mut pushes = dispatcher.pushes(pipeline);
                 pushes.push_final(producer);
-                landed = Some(pushes);
+                landed = Some((pushes, settlement));
             }
         });
         if !reached {
@@ -2720,9 +2777,10 @@ fn try_push_held(
                 Publication::Busy
             };
         }
-        if let Some(pushes) = landed {
+        if let Some((pushes, settlement)) = landed {
             published |= !pushes.pending.is_empty();
             dispatcher.land(pushes);
+            drop(settlement);
         }
     }
     if published {
@@ -2779,6 +2837,9 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
+        // Seal under the same breaker borrow used to record a settlement. Earlier settlements
+        // may still be landing downstream and must be free to reacquire this store to do so.
+        dispatcher.seal_settlements(pipeline);
         breaker.finish(input, &mut pushes);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
@@ -2788,11 +2849,79 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
         });
         finished = Some(pushes);
     });
-    dispatcher.finish(finished.expect("a reach calls the breaker it reaches"));
+    dispatcher.finish_sealed(finished.expect("a reach calls the breaker it reaches"));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finish_waits_for_a_recorded_settlement_push_to_land() {
+        use crate::interpreter::tile_operators::MemoProducer;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ProjectionSpy, ints_by_position, push_to,
+        };
+        use crate::interpreter::{BaseType, Extent};
+        use std::time::{Duration, Instant};
+
+        let ints = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let (input, _, _) = ProjectionSpy::new(ints_by_position(&[1, 2, 3], true), ints.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &ints);
+        memo.begin_run();
+        memo.consume_in_pipeline(InputId::ONLY, ints.universal_guard());
+        push_to(&mut memo, &[1]);
+        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let source = PipelineId(0);
+        let reader = PipelineId(1);
+        dispatcher.close(source);
+        dispatcher.begin_finish(source);
+
+        thread::scope(|threads| {
+            let published = try_push_held(&dispatcher, [source], |pipeline, call| {
+                call(&mut *handle.write().unwrap(), InputId::ONLY);
+                // Settlement has recorded the region and released the breaker. Pause here, before
+                // land, until the finisher either parks or (on the broken path) closes the reader.
+                threads.spawn(|| {
+                    finish_with(
+                        &dispatcher,
+                        &mut handles(std::slice::from_ref(&handle)),
+                        source,
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while dispatcher.waiting() == 0
+                    && dispatcher.state(pipeline).phase.load() != Phase::Finished
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the finisher must reach the landing wait"
+                    );
+                    thread::yield_now();
+                }
+                assert!(dispatcher.state(pipeline).phase.load() == Phase::Finishing);
+                assert!(
+                    handle.try_write().is_ok(),
+                    "the waiting finisher released the breaker"
+                );
+                true
+            });
+            assert!(matches!(published, Publication::Published));
+        });
+
+        assert!(dispatcher.state(source).phase.load() == Phase::Finished);
+        let package = dispatcher
+            .claim_of(reader)
+            .expect("the recorded push reaches the reader");
+        dispatcher.acknowledge(package);
+        assert!(
+            dispatcher.ready_to_finish(reader.0),
+            "the reader received exactly one package and closed"
+        );
+    }
+
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
