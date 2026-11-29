@@ -450,8 +450,8 @@ Transaction control retains no dispatcher handle and constructs no additional pr
 ## A loop in rounds
 
 An induction store owns its accumulator, published snapshot and optional run-local body
-(`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): the open
-request and its round, the round to run again, and the finish phase. The request, body and
+(`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
+round holds its request, and a loop between rounds can retain one emitted position to retry. The request, body and
 store-step pipelines share the program's dispatcher. The run's handlers hold the store cell, and
 the store holds no handle to its own cell.
 
