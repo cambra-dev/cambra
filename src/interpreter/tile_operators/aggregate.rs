@@ -364,21 +364,16 @@ pub struct ExtractAggregate {
     input: Arc<dyn TileOperator>,
     base: OperatorBase,
     kind: AggregateKind,
-    only_terminal: bool,
 }
 
 impl ExtractAggregate {
     pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind, only_terminal: bool) -> Self {
-        let tiling = if only_terminal {
-            Tiling::Scalar(input.extent())
-        } else {
-            todo!("functions on partial aggregates")
-        };
+        assert!(only_terminal, "partial aggregate extraction is unsupported");
+        let tiling = Tiling::Scalar(input.extent());
         Self {
             base: OperatorBase::new(tiling),
             input,
             kind,
-            only_terminal,
         }
     }
 }
@@ -402,7 +397,7 @@ impl TileOperator for ExtractAggregate {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let input = BreakerInput::new(consumer, self.input.tiling(), false);
-        let mut producer = ExtractAggregateProducer::new(
+        let producer = ExtractAggregateProducer::new(
             ProducerBase::new(
                 ExtractAggregateProducer::alloc_id(),
                 self.tiling(),
@@ -415,7 +410,6 @@ impl TileOperator for ExtractAggregate {
                 .subscribe(self.input.tiling().universal_guard(), input.consumer, cx),
             self.kind,
         );
-        producer.only_terminal = self.only_terminal;
         share_breaker(producer)
     }
 }
@@ -424,7 +418,6 @@ struct ExtractAggregateProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     kind: AggregateKind,
-    only_terminal: bool,
     // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<ExtractedAggregate>,
@@ -444,7 +437,6 @@ impl ExtractAggregateProducer {
             base,
             input,
             kind,
-            only_terminal: true,
             state: Mutex::new(ExtractedAggregate {
                 extracted,
                 complete: false,
@@ -466,18 +458,10 @@ impl ExtractAggregateProducer {
             );
         };
         // An empty tile has no terminal flag; it is not the completed fold of an empty input.
-        if terminal.is_empty() {
+        if terminal.is_empty() || !terminal.index_at(0).as_bool() {
             return self.tiling().empty_tile();
         }
-        if self.only_terminal {
-            if terminal.index_at(0).as_bool() {
-                self.kind.extract(*accumulator)
-            } else {
-                self.tiling().empty_tile()
-            }
-        } else {
-            todo!()
-        }
+        self.kind.extract(*accumulator)
     }
 }
 
@@ -987,12 +971,12 @@ pub(crate) fn map_aggregate_over(
     input: Box<dyn TileProducer>,
     tiling: &Tiling,
     kind: AggregateKind,
-) -> crate::interpreter::dispatcher::BreakerHandle {
-    Arc::new(RwLock::new(MapAggregateProducer::new(
+) -> Box<dyn TileProducer> {
+    share_breaker(MapAggregateProducer::new(
         ProducerBase::unowned(MapAggregateProducer::alloc_id(), tiling),
         input,
         kind,
-    )))
+    ))
 }
 
 impl MapAggregateProducer {
@@ -1251,6 +1235,15 @@ impl StatedLevel {
 }
 
 impl Stated {
+    /// Final keys at each enclosing level, including absent keys and completed groups. An
+    /// accumulator with more elements to fold has no final key until its group closes.
+    fn final_region(&self, tiling: &Tiling) -> TileGuard {
+        let levels = self.levels.iter().enumerate().map(|(level, stated)| {
+            Projection::keys_at(CurryLevel::new(level), stated.predicate.clone()).collection_guard()
+        });
+        closed_keeping_row_ends(TileGuard::flatten_or(levels.collect()), tiling)
+    }
+
     /// What two answers state together.
     fn union(&self, other: &Stated) -> Stated {
         debug_assert_eq!(
@@ -1408,11 +1401,11 @@ impl TileProducer for MapAggregateProducer {
     }
 }
 
-impl Breaker for MapAggregateProducer {
+impl MapAggregateProducer {
     /// Folds the groups the input answers at `guard`, a guard of the input's tiling, into the
     /// accumulators, releases the input at what the answer stated, and keeps what the answers
     /// state about completeness, together.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume_input(&self, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
         assert!(guard.check_from(self.input.tiling()));
         if guard.is_empty() {
             return;
@@ -1422,12 +1415,42 @@ impl Breaker for MapAggregateProducer {
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
-        state.stated = Some(match state.stated.take() {
+        let before = state.stated.take();
+        let after = match &before {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
             None => stated,
+        };
+        let publication = pushes.filter(|p| p.has_readers()).map(|pushes| {
+            let region = after.final_region(self.tiling());
+            let delta = match &before {
+                Some(before) => guard_minus(&region, &before.final_region(self.tiling())),
+                None => region,
+            };
+            (pushes, delta)
         });
+        state.stated = Some(after);
         drop(state);
         self.input.release(released);
+        if let Some((pushes, delta)) = publication {
+            let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
+            pushes.push_region(self, &held, |new, rows| self.morsels(new, rows));
+        }
+    }
+}
+
+impl Breaker for MapAggregateProducer {
+    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+        self.consume_input(guard, None);
+    }
+
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        guard: TileGuard,
+        pushes: &mut Pushes<'_>,
+    ) -> Option<&dyn BreakingProducer> {
+        self.consume_input(guard, Some(pushes));
+        None
     }
 
     fn finish_parallel_input(&mut self) {
@@ -1473,13 +1496,6 @@ impl Breaker for MapAggregateProducer {
 }
 
 impl BreakingProducer for MapAggregateProducer {
-    /// It holds an accumulator per group beneath the groups' keys, and what is left of that
-    /// after a release beneath them is a region beneath the outermost keys, and a reader's chain
-    /// may restate only the outermost keys (`TileProducer::restates`).
-    fn pushes_while_consuming(&self) -> bool {
-        false
-    }
-
     /// The guard of the output the accumulators build, less every group whose accumulator is not
     /// terminal; empty before the first consume. A group still folding holds no decided value, so
     /// a push names it once its input is complete, and a reader that read it before reads it again
@@ -1514,12 +1530,19 @@ impl BreakingProducer for MapAggregateProducer {
     /// Cut at the groups the accumulators hold.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(stated) = &state.stated else {
+        if state.accumulators.len() + state.keys_with_nothing_beneath.len() <= rows {
             return vec![guard.clone()];
-        };
-        let output = state.build(stated, &Projection::Everything, self.tiling());
-        let keys = output.live_keys().into_iter().flatten();
-        cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
+        }
+        // Only outer keys determine the cuts. Several nested groups can share one outer key.
+        let outer: HashSet<&Value> = state
+            .accumulators
+            .iter()
+            .filter(|(_, acc)| !state.kind.awaits_first_element(acc.tile()))
+            .map(|(path, _)| path)
+            .chain(&state.keys_with_nothing_beneath)
+            .map(|path| &path[0])
+            .collect();
+        cut_at_keys(guard, outer.into_iter().cloned(), rows, self.tiling())
     }
 }
 
@@ -1599,6 +1622,7 @@ mod tests {
     /// decided, and its sibling settled by the same answer is not.
     #[test]
     fn a_folding_group_beneath_a_level_is_not_held_decided() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
         let uints = || Extent::Base(BaseType::UInt);
         let input_tiling = Tiling::data_function(
@@ -1652,22 +1676,39 @@ mod tests {
             Box::new(input),
             AggregateKind::Sum,
         );
+        let (source, reader) = (PipelineId(0), PipelineId(1));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
         sums.begin_run();
-        sums.consume_in_pipeline(InputId::ONLY, input_tiling.universal_guard());
-        let held = sums.complete();
-        let group = |g: u64| [Value::UInt(0), Value::UInt(g)];
-        assert!(held.covers_path(&group(0)), "group 0 is settled: {held:?}");
+        sums.base_mut().downstream = Some(Arc::new(Entry::new(reader, output.clone())));
+        let mut pushes = dispatcher.pushes(source);
         assert!(
-            !held.covers_path(&group(1)),
-            "group 1 is still folding: {held:?}"
+            sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes)
+                .is_none()
         );
+        dispatcher.land(pushes);
+        let package = dispatcher
+            .claim_of(reader)
+            .expect("the inner group was published");
+        let group = |g: u64| [Value::UInt(0), Value::UInt(g)];
+        for held in [&sums.complete(), &package.guard] {
+            assert!(held.covers_path(&group(0)), "group 0 is settled: {held:?}");
+            assert!(
+                !held.covers_path(&group(1)),
+                "group 1 is still folding: {held:?}"
+            );
+        }
+        dispatcher.acknowledge(package);
+        assert!(dispatcher.claim_of(reader).is_none());
     }
 
     /// A group whose elements two answers state complete in parts is complete once the parts
     /// cover every element, as answers of pulls beneath the groups' keys state them; until then
     /// its accumulator is not terminal and the aggregate holds nothing decided under its key.
-    #[test]
-    fn a_group_stated_complete_in_parts_settles_once_they_cover_it() {
+    #[rstest_log::rstest]
+    #[case::with_last_elements(5)]
+    #[case::closure_without_an_element(3)]
+    fn a_group_stated_complete_in_parts_publishes_once_they_cover_it(#[case] count: u64) {
+        use crate::interpreter::dispatcher::{BreakerHandle, Dispatcher, Entry, PipelineId};
         use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, paths_guard};
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let input_tiling = Tiling::data_function(
@@ -1677,10 +1718,13 @@ mod tests {
                 Tiling::Scalar(Extent::Base(BaseType::Int)),
             ),
         );
-        // Group 0 holds the elements 0 to 4, every one stated complete.
+        // The second claim covers every position past element 2, including an empty tail.
         let whole = Tile::data_function(
             ColumnValue::UInts(vec![0]),
-            Box::new(int_function(vec![0, 1, 2, 3, 4], vec![1, 2, 3, 4, 5])),
+            Box::new(int_function(
+                (0..count).collect(),
+                (1..=count as i64).collect(),
+            )),
             Predicate::True,
             BitSet::new(),
         );
@@ -1699,28 +1743,38 @@ mod tests {
         );
         let through_two = Predicate::at_or_below(Value::UInt(2));
         sums.begin_run();
-        sums.consume_in_pipeline(
-            InputId::ONLY,
-            paths_guard(Predicate::qualified(point(0), through_two.clone())),
-        );
+        let (source, reader) = (PipelineId(0), PipelineId(1));
+        sums.base_mut().downstream = Some(Arc::new(Entry::new(reader, output.clone())));
+        let chain: BreakerHandle = Arc::new(RwLock::new(sums));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
+        let consume = |region| {
+            dispatcher.queue_for(source, &paths_guard(Predicate::qualified(point(0), region)));
+            let package = dispatcher.claim_of(source).expect("input package");
+            crate::interpreter::dispatcher::consume(
+                &dispatcher,
+                std::slice::from_ref(&chain),
+                package,
+            );
+        };
+        consume(through_two.clone());
         assert!(
-            !sums.complete().covers_path(&[Value::UInt(0)]),
-            "group 0 is still folding: {:?}",
-            sums.complete()
+            dispatcher.claim_of(reader).is_none(),
+            "the partial sum stays private"
         );
-        sums.consume_in_pipeline(
-            InputId::ONLY,
-            paths_guard(Predicate::qualified(
-                point(0),
-                Predicate::True.minus(&through_two),
-            )),
+        consume(Predicate::True.minus(&through_two));
+        let package = dispatcher
+            .claim_of(reader)
+            .expect("the last claim publishes group 0");
+        assert_eq!(
+            package.guard,
+            Projection::admitting(point(0)).guard(&output)
         );
+        let answer = chain.read().unwrap().get(package.guard.clone());
+        dispatcher.acknowledge(package);
         assert!(
-            sums.complete().covers_path(&[Value::UInt(0)]),
-            "{:?}",
-            sums.complete()
+            dispatcher.claim_of(reader).is_none(),
+            "one announcement for group 0"
         );
-        let answer = sums.get(output.universal_guard());
         let Tile::DataFunction {
             codomain,
             domain_predicate,
@@ -1731,6 +1785,13 @@ mod tests {
         };
         assert!(domain_predicate.contains(&Value::UInt(0)), "{answer:?}");
         assert!(codomain.is_terminal(), "{answer:?}");
+        let Tile::Aggregation { accumulator, .. } = &**codomain else {
+            panic!("a sum")
+        };
+        assert_eq!(
+            **accumulator,
+            Tile::Scalar(ColumnValue::Ints(vec![(1..=count as i64).sum()]))
+        );
     }
 
     /// An `Aggregate`'s accumulator *is* its whole output, so once the consumer
@@ -3285,6 +3346,10 @@ mod aggregate_consuming_tests {
         aggregate.begin_run();
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
         assert_eq!(held(&aggregate), (sum_of(2..=5), false));
+        assert!(
+            aggregate.final_guard().is_empty(),
+            "a running sum has no result to publish"
+        );
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
             vec![keys_between(2, 5)]

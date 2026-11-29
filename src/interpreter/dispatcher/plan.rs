@@ -12,7 +12,7 @@ use super::loop_scope::{self, Body, Member, induction};
 use super::scope::{Scope, ScopePipeline, ScopeSteps};
 #[cfg(test)]
 use super::transaction_scope::WriterPhase;
-use super::workers::{WorkerBreaker, WorkerPool, WorkerTarget};
+use super::workers::{WorkerBreaker, WorkerPipeline, WorkerPool, WorkerTarget};
 use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::interpreter::CurryLevel;
@@ -1021,9 +1021,9 @@ enum Handler {
 pub(super) struct Execution {
     handlers: Vec<Handler>,
     roots: usize,
-    /// Each scope's inner pipelines, its step, its own pipeline and its body's follower hold, as
-    /// attached.
-    bodies: Vec<(std::ops::Range<usize>, PipelineId, PipelineId, HoldGroup)>,
+    /// Map inner pipelines and steps to their program pipeline in the test worker report.
+    #[cfg(test)]
+    bodies: Vec<(std::ops::Range<usize>, PipelineId, PipelineId)>,
 }
 
 impl Execution {
@@ -1031,6 +1031,7 @@ impl Execution {
         let mut execution = Self {
             handlers: (0..scopes.len()).map(|_| Handler::Root).collect(),
             roots: scopes.len(),
+            #[cfg(test)]
             bodies: Vec::new(),
         };
         for (pipeline, scope) in scopes.iter().enumerate() {
@@ -1096,8 +1097,9 @@ impl Execution {
                 body.hold_followers(dispatcher);
             }
         });
+        #[cfg(test)]
         self.bodies
-            .push((base..base + members.len(), step, pipeline, hold));
+            .push((base..base + members.len(), step, pipeline));
         self.handlers[pipeline.0] = Handler::Request(Arc::new(scope));
         self.handlers.push(Handler::Step(pipeline));
         step
@@ -1162,22 +1164,6 @@ impl Execution {
         }
     }
 
-    /// Per pipeline, the follower hold of the scope whose body it is in: a worker that consumes a
-    /// package of the body holds it again before it acknowledges the package.
-    fn bodies_by_pipeline(&self) -> Vec<Option<HoldGroup>> {
-        let mut bodies = vec![None; self.handlers.len()];
-        for (pipelines, _, _, hold) in &self.bodies {
-            for pipeline in pipelines.clone() {
-                debug_assert!(
-                    bodies[pipeline].is_none(),
-                    "pipeline {pipeline} is in one scope's body"
-                );
-                bodies[pipeline] = Some(*hold);
-            }
-        }
-        bodies
-    }
-
     /// Per pipeline, whether it is a scope's step.
     fn steps(&self) -> Vec<bool> {
         self.handlers
@@ -1193,8 +1179,8 @@ impl Execution {
         let scope_of = |pipeline: usize| {
             self.bodies
                 .iter()
-                .find(|(body, step, _, _)| body.contains(&pipeline) || step.0 == pipeline)
-                .map(|(_, _, scope, _)| scope.0)
+                .find(|(body, step, _)| body.contains(&pipeline) || step.0 == pipeline)
+                .map(|(_, _, scope)| scope.0)
         };
         (0..self.handlers.len())
             .map(|pipeline| {
@@ -1213,45 +1199,50 @@ impl Execution {
         count: usize,
         root: impl Fn(usize) -> Option<WorkerBreaker>,
     ) -> WorkerPool {
-        let targets = self
+        let breaker = |handle: WorkerBreaker| {
+            let concurrent = match &handle {
+                WorkerBreaker::Chain(handle) => {
+                    let chain = handle.read().unwrap_or_else(PoisonError::into_inner);
+                    chain.as_producer().is_some() && consumes_at_once(&*chain)
+                }
+                WorkerBreaker::Sink(handle) => {
+                    consumes_at_once(&*handle.read().unwrap_or_else(PoisonError::into_inner))
+                }
+            };
+            WorkerPipeline::Breaker(WorkerTarget { handle, concurrent })
+        };
+        let pipelines = self
             .handlers
             .iter()
             .enumerate()
             .map(|(p, handler)| {
-                let target = match handler {
-                    Handler::Root => root(p)?,
-                    Handler::Body(handle) => WorkerBreaker::Chain(handle.clone()),
-                    _ => return None,
-                };
-                let concurrent = match &target {
-                    WorkerBreaker::Chain(handle) => {
-                        let chain = handle.read().unwrap_or_else(PoisonError::into_inner);
-                        chain.as_producer().is_some() && consumes_at_once(&*chain)
+                Some(match handler {
+                    Handler::Root => breaker(root(p)?),
+                    Handler::Body(handle) => breaker(WorkerBreaker::Chain(handle.clone())),
+                    Handler::Request(scope) => {
+                        WorkerPipeline::Scope(ScopePipeline::Request(scope.clone()))
                     }
-                    WorkerBreaker::Sink(handle) => {
-                        consumes_at_once(&*handle.read().unwrap_or_else(PoisonError::into_inner))
+                    Handler::Step(owner) => {
+                        let Handler::Request(scope) = &self.handlers[owner.0] else {
+                            unreachable!("a scope owner")
+                        };
+                        WorkerPipeline::Scope(ScopePipeline::Step(scope.clone()))
                     }
-                };
-                Some(WorkerTarget {
-                    handle: target,
-                    concurrent,
+                    Handler::Seed(store, input) => {
+                        WorkerPipeline::Scope(ScopePipeline::Seed(store.clone(), *input))
+                    }
                 })
             })
             .collect();
-        let workers = WorkerPool::new(
-            count,
-            targets,
-            self.bodies_by_pipeline(),
-            self.scope_pipelines(),
-            self.scope_steps(dispatcher),
-        );
+        let steps = self.scope_steps(dispatcher);
+        let workers = WorkerPool::new(count, pipelines, steps);
         for pipeline in workers.serial() {
             dispatcher.order(pipeline);
         }
         workers
     }
 
-    /// The settlement of every scope's body ([`ScopeSteps::poll`]).
+    /// Plan which groups a pipeline completion can make ready.
     pub(super) fn scope_steps(&self, dispatcher: &Dispatcher) -> ScopeSteps {
         ScopeSteps::plan(
             dispatcher,
@@ -1262,53 +1253,29 @@ impl Execution {
         )
     }
 
-    fn scope_pipelines(&self) -> Vec<Option<ScopePipeline>> {
-        self.handlers
-            .iter()
-            .map(|handler| match handler {
-                Handler::Request(scope) => Some(ScopePipeline::Request(scope.clone())),
-                Handler::Step(id) => {
-                    let Handler::Request(scope) = &self.handlers[id.0] else {
-                        unreachable!("a scope owner")
-                    };
-                    Some(ScopePipeline::Step(scope.clone()))
-                }
-                Handler::Seed(store, input) => Some(ScopePipeline::Seed(store.clone(), *input)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn hold_followers(&self, dispatcher: &Dispatcher) {
-        for &(_, _, request, hold) in &self.bodies {
-            self.request_scope(request)
-                .hold_followers(dispatcher, request, hold);
-        }
-    }
-
     pub(super) fn consume(
         &self,
         dispatcher: &Dispatcher,
         reach: &mut Reach<'_>,
         package: WorkPackage,
     ) {
-        match &self.handlers[package.pipeline.0] {
+        let pipeline = package.pipeline;
+        match &self.handlers[pipeline.0] {
             Handler::Request(scope) => scope.begin(dispatcher, package),
             Handler::Step(id) => self.request_scope(*id).step(dispatcher, package),
             Handler::Root | Handler::Body(_) | Handler::Seed(..) => {
                 consume_with(dispatcher, reach, package);
-                self.queue_scope_requests(dispatcher);
+                self.queue_scope_requests(dispatcher, pipeline);
             }
         }
-        self.hold_followers(dispatcher);
     }
 
     /// Have each scope queue the requests offered to it where they can run. A push that offers
     /// them lands in a consume, and a store opens on the consume of its seed, both before the
     /// pushing pipeline finishes and closes the queue of the scope's pipeline that reads it.
-    fn queue_scope_requests(&self, dispatcher: &Dispatcher) {
-        for handler in &self.handlers {
-            if let Handler::Request(scope) = handler {
+    fn queue_scope_requests(&self, dispatcher: &Dispatcher, pipeline: PipelineId) {
+        for &reader in &dispatcher.infos[pipeline.0].readers {
+            if let Handler::Request(scope) = &self.handlers[reader] {
                 scope.try_queue_requests(dispatcher);
             }
         }
@@ -1326,18 +1293,10 @@ impl Execution {
                 self.request_scope(*owner).finish_step(dispatcher, pipeline);
             }
             Handler::Root | Handler::Body(_) | Handler::Seed(..) => {
-                self.queue_scope_requests(dispatcher);
                 finish_with(dispatcher, reach, pipeline);
-                // A scope that closes once its reads have finished admits its close here
-                // (`Body::close_after_reads`).
-                for &reader in &dispatcher.infos[pipeline.0].readers {
-                    if let Handler::Request(scope) = &self.handlers[reader] {
-                        scope.try_queue_requests(dispatcher);
-                    }
-                }
+                self.queue_scope_requests(dispatcher, pipeline);
             }
         }
-        self.hold_followers(dispatcher);
     }
 
     /// Assert what [`RunObserver::drained`] promises: no claim is in flight. A pause discards what
@@ -1413,7 +1372,8 @@ impl Execution {
                 dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
             }
         }
-        match self.claim_until_quiescent(dispatcher, reach, workers, false) {
+        workers.start_scopes(dispatcher);
+        match self.claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done | Claimed::Failed => {}
             Claimed::Quiescent => {
                 panic!("an acyclic run with no pending loop has a pipeline that may finish")
@@ -1431,10 +1391,8 @@ impl Execution {
         dispatcher: &Dispatcher,
         reach: &mut Reach<'_>,
         workers: &WorkerPool,
-        live: bool,
     ) -> Claimed {
-        workers.begin_drain(dispatcher, live);
-        let outcome = loop {
+        loop {
             let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
             let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
                 if let Some(seed) = reserved.take() {
@@ -1444,31 +1402,35 @@ impl Execution {
                 }
             };
             match next {
-                Next::Package(package) if workers.admits(package.pipeline) => {
-                    workers.consume_on_coordinator(dispatcher, package, &mut claim_reach)
-                }
-                Next::Package(package) => self.consume(dispatcher, &mut claim_reach, package),
-                Next::Finish { pipeline } if workers.admits(pipeline) => {
-                    workers.finish(dispatcher, pipeline, &mut claim_reach)
+                Next::Package(WorkerPackage::Settle(visit)) => workers.run_visit(dispatcher, visit),
+                Next::Package(WorkerPackage::Input(package)) => {
+                    let pipeline = package.pipeline;
+                    if workers.admits(pipeline) {
+                        workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
+                    } else {
+                        self.consume(dispatcher, &mut claim_reach, package);
+                    }
+                    workers.wake_scopes(dispatcher, pipeline);
                 }
                 Next::Finish { pipeline } => {
-                    workers.finishing(pipeline, &mut claim_reach);
-                    self.finish(dispatcher, &mut claim_reach, pipeline)
+                    if workers.admits(pipeline) {
+                        workers.finish(dispatcher, pipeline, &mut claim_reach);
+                    } else {
+                        workers.finishing(pipeline, &mut claim_reach);
+                        self.finish(dispatcher, &mut claim_reach, pipeline);
+                    }
+                    workers.wake_scopes(dispatcher, pipeline);
                 }
-                Next::Wait(_) if workers.help_active_claim(dispatcher) => {}
-                Next::Wait(generation) if workers.may_progress(dispatcher) => {
-                    dispatcher.wait(generation)
+                Next::Wait(generation) => {
+                    if workers.drained(dispatcher, &generation) {
+                        return Claimed::Quiescent;
+                    }
+                    dispatcher.wait(generation);
                 }
-                Next::Wait(generation) if workers.drained(dispatcher, &generation) => {
-                    return Claimed::Quiescent;
-                }
-                Next::Wait(_) => {}
                 Next::Done => break Claimed::Done,
                 Next::Failed => break Claimed::Failed,
             }
-        };
-        workers.end_drain();
-        outcome
+        }
     }
 }
 
@@ -3562,6 +3524,7 @@ fn drive_live(
             dispatcher.start_source(PipelineId(pipeline), &input, &released);
         }
     }
+    let mut starting = true;
     loop {
         let mut sources: Vec<LiveSource> = Vec::new();
         for (_, leaf, _) in live.iter().flat_map(|at| &at.leaves) {
@@ -3580,9 +3543,16 @@ fn drive_live(
         observer.polled();
         let mut changed = false;
         for at in live.iter_mut() {
-            changed |= at.poll(dispatcher, execution, reach);
+            if at.poll(dispatcher, execution, reach) {
+                changed = true;
+                workers.wake_scopes(dispatcher, at.pipeline);
+            }
         }
-        match execution.claim_until_quiescent(dispatcher, reach, workers, true) {
+        if starting {
+            starting = false;
+            workers.start_scopes(dispatcher);
+        }
+        match execution.claim_until_quiescent(dispatcher, reach, workers) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
@@ -3689,12 +3659,8 @@ mod tests {
         (fan.store().unwrap(), run)
     }
 
-    #[rstest_log::rstest]
-    #[case::startup_replay(true)]
-    #[case::idle_publication(false)]
-    fn a_worker_publishes_held_output_and_runs_its_scalar_sink_before_source_close(
-        #[case] replay: bool,
-    ) {
+    #[test]
+    fn startup_replays_retained_output_once_before_source_close() {
         use crate::interpreter::{
             ColumnValue,
             tile_operators::{
@@ -3740,11 +3706,8 @@ mod tests {
 
         // There are no packages and the source is open. Only the background worker may
         // publish the memo, claim the sink, and finish both once the source closes.
-        if !replay {
-            workers.begin_drain(&dispatcher, true);
-        }
         thread::scope(|threads| {
-            let handles = workers.spawn(threads, &dispatcher, replay);
+            let handles = workers.spawn(threads, &dispatcher, true);
             let (done, joined) = mpsc::channel();
             threads.spawn(move || {
                 WorkerPool::join(handles);
@@ -3760,12 +3723,44 @@ mod tests {
             assert_eq!(result.unwrap(), tile);
             finished.expect("the worker also finishes the scalar sink");
         });
-        workers.end_drain();
         assert!(dispatcher.states[sink.0].phase.load() == Phase::Finished);
         assert!(
             received.try_recv().is_err(),
             "one delivery including the final drain"
         );
+    }
+
+    #[test]
+    fn an_idle_drain_does_not_revisit_a_store_with_readers() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = two_writer_fan().store().unwrap();
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        let workers = WorkerPool::new(
+            1,
+            vec![
+                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
+                    store.clone(),
+                    InputId::ONLY,
+                ))),
+                None,
+            ],
+            ScopeSteps::default(),
+        );
+        let held = store.write();
+        thread::scope(|threads| {
+            let (sent, received) = mpsc::channel();
+            let workers = &workers;
+            let dispatcher = &dispatcher;
+            threads.spawn(move || {
+                let quiet = workers.drained(dispatcher, &Generation(dispatcher.changes()));
+                sent.send(quiet).unwrap();
+            });
+            let quiet = received.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert!(quiet.expect("an idle pass only checks dispatcher and scope readiness"));
+        });
     }
 
     #[test]
@@ -3775,11 +3770,15 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![]], 1);
         let workers = WorkerPool::new(
             2,
-            vec![None, None],
-            vec![None; 2],
             vec![
-                Some(ScopePipeline::Seed(store.clone(), InputId::ONLY)),
-                Some(ScopePipeline::Seed(peer_store, InputId::ONLY)),
+                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
+                    store.clone(),
+                    InputId::ONLY,
+                ))),
+                Some(WorkerPipeline::Scope(ScopePipeline::Seed(
+                    peer_store,
+                    InputId::ONLY,
+                ))),
             ],
             ScopeSteps::default(),
         );
@@ -3807,7 +3806,7 @@ mod tests {
         dispatcher.finish(dispatcher.pushes(peer));
         drop(transition);
 
-        let (Next::Package(package), Some(claim)) = next() else {
+        let (Next::Package(WorkerPackage::Input(package)), Some(claim)) = next() else {
             panic!("the seed package becomes eligible")
         };
         assert_eq!(package.pipeline, seed);
@@ -3845,9 +3844,10 @@ mod tests {
         let seed = PipelineId(0);
         let workers = WorkerPool::new(
             2,
-            vec![None],
-            vec![None],
-            vec![Some(ScopePipeline::Seed(store.clone(), input))],
+            vec![Some(WorkerPipeline::Scope(ScopePipeline::Seed(
+                store.clone(),
+                input,
+            )))],
             ScopeSteps::default(),
         );
         dispatcher.queue_for(seed, &guard);
@@ -3872,15 +3872,67 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_body_member_leaves_the_scope_held_and_peer_work_claimable() {
+    fn wakes_during_a_claim_queue_exactly_one_more_visit() {
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![]], 1);
+        let mut execution = Execution::new(&[None, None], &mut dispatcher);
+        let mut runs = ScopeRuns::new();
+        for p in 0..2 {
+            let (store, run) = two_writer_run();
+            runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
+            execution.attach_transaction(&store, 0, PipelineId(p), &mut dispatcher);
+        }
+        let workers = execution.worker_pool(&mut dispatcher, 2, |_| None);
+        let next = || workers.next(&dispatcher, None, &|_| true);
+        let claim_visit = || {
+            let (Next::Package(WorkerPackage::Settle(visit)), activity) = next() else {
+                panic!("expected a dispatcher settlement claim");
+            };
+            (visit, activity)
+        };
+        let wake = |p| workers.wake_scopes(&dispatcher, PipelineId(p));
+        wake(0);
+        let (first, first_activity) = claim_visit();
+        let group = first.group;
+
+        // Another worker finishes while the owner still holds its readiness claim.
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                wake(0);
+                wake(0);
+                wake(1);
+            });
+        });
+        let (peer, peer_activity) = claim_visit();
+        assert_ne!(peer.group, group);
+        workers.run_visit(&dispatcher, peer);
+        drop(peer_activity);
+        assert!(
+            matches!(next().0, Next::Wait(_)),
+            "the successor cannot run beside its owner"
+        );
+        workers.run_visit(&dispatcher, first);
+        drop(first_activity);
+
+        wake(0); // This wake coalesces with the successor already queued.
+        let (retry, retry_activity) = claim_visit();
+        assert_eq!(retry.group, group);
+        workers.run_visit(&dispatcher, retry);
+        drop(retry_activity);
+        assert!(
+            matches!(next().0, Next::Wait(_)),
+            "a quiet acknowledgement schedules nothing"
+        );
+    }
+
+    #[test]
+    fn the_last_body_acknowledgement_allows_a_step_while_a_reader_holds_the_breaker() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         use std::sync::mpsc;
         use std::time::Duration;
 
         let request = PipelineId(0);
-        let peer = PipelineId(1);
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![]], 1);
-        let mut execution = Execution::new(&[None, None], &mut dispatcher);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let mut execution = Execution::new(&[None], &mut dispatcher);
         let (store, run) = two_writer_run();
         let mut runs = ScopeRuns::new();
         runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
@@ -3896,13 +3948,22 @@ mod tests {
             guard: guard.clone(),
             queued_at: 0,
         };
-        let (member, hold, step) = scope.with_body(|body| {
+        let (pipeline, member, hold, step) = scope.with_body(|body| {
             let Member::Chain(member) = &body.members[0] else {
                 unreachable!()
             };
-            (member.clone(), body.attached().hold, body.attached().step)
+            (
+                body.global(PipelineId(0)),
+                member.clone(),
+                body.attached().hold,
+                body.attached().step,
+            )
         });
-        dispatcher.queue_for(peer, &guard);
+        dispatcher.queue_for(pipeline, &guard);
+        let Next::Package(package) = dispatcher.try_claim(Some(pipeline)) else {
+            panic!("claim the last body package");
+        };
+        assert_eq!(package.pipeline, pipeline);
         let (locked, ready) = mpsc::channel();
         let (release, released) = mpsc::channel();
         thread::scope(|threads| {
@@ -3914,26 +3975,21 @@ mod tests {
                     .expect("settlement waited for the busy member");
             });
             ready.recv().unwrap();
-            assert!(
-                !steps.poll(&dispatcher),
-                "a busy check alone makes no progress"
-            );
+            steps.wake(&dispatcher, pipeline);
+            while steps.run_next_visit(&dispatcher) {}
             assert_ne!(dispatcher.followers_hold(hold).0 & 1, 0);
             assert_eq!(dispatcher.outstanding(step), 0);
-            let Next::Package(package) = dispatcher.try_claim(None) else {
-                panic!("claim the peer")
-            };
-            assert_eq!(package.pipeline, peer);
             dispatcher.acknowledge(package);
+            steps.wake(&dispatcher, pipeline);
+            while steps.run_next_visit(&dispatcher) {}
+            assert_eq!(dispatcher.followers_hold(hold).0 & 1, 0);
+            assert_eq!(dispatcher.outstanding(step), 1);
             release.send(()).unwrap();
         });
-        assert!(steps.poll(&dispatcher));
-        assert_eq!(
-            dispatcher.outstanding(step),
-            1,
-            "the next pass admits the deferred step"
+        assert!(
+            !steps.run_next_visit(&dispatcher),
+            "the group has gone idle"
         );
-        assert!(!steps.poll(&dispatcher), "only one step is outstanding");
     }
 
     #[test]
@@ -3970,11 +4026,19 @@ mod tests {
             .with_body(|body| body.global(body.driver));
         dispatcher.queue_for(driver, &guard);
         let package = dispatcher.claim_of(driver).expect("the writer's driver");
+        steps.wake(&dispatcher, driver);
+        while steps.run_next_visit(&dispatcher) {}
+        assert_eq!(
+            dispatcher.outstanding(controls[4].1),
+            0,
+            "an unrelated group's state was never inspected"
+        );
         let running = controls[0].0.write();
-        assert!(steps.poll(&dispatcher));
+        steps.start(&dispatcher);
+        while steps.run_next_visit(&dispatcher) {}
         assert_eq!(dispatcher.outstanding(controls[4].1), 1);
         drop(running);
-        while steps.poll(&dispatcher) {}
+        while steps.run_next_visit(&dispatcher) {}
         assert!(
             controls[..4]
                 .iter()
@@ -3982,10 +4046,11 @@ mod tests {
             "a connected decision would advance the driver's snapshot"
         );
         dispatcher.acknowledge(package);
+        steps.wake(&dispatcher, driver);
         // Keep every writer eligible. Each connected writer gets a turn before any repeats.
         let mut winners = Vec::new();
         for _ in 0..4 {
-            while steps.poll(&dispatcher) {}
+            while steps.run_next_visit(&dispatcher) {}
             let eligible: Vec<_> = (0..4)
                 .filter(|&id| dispatcher.outstanding(controls[id].1) != 0)
                 .collect();
@@ -4000,6 +4065,7 @@ mod tests {
                 .claim_of(controls[id].1)
                 .expect("the admitted step");
             dispatcher.acknowledge(step);
+            steps.wake(&dispatcher, controls[id].1);
         }
     }
 

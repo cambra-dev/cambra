@@ -163,8 +163,7 @@ impl WriterRun {
 
     pub(super) fn drain(&mut self, phase: &mut WriterPhase, dispatcher: &Dispatcher) {
         *phase = WriterPhase::Draining;
-        self.body.close_sources(dispatcher);
-        dispatcher.close(self.body.attached().step);
+        self.body.begin_drain(dispatcher);
     }
 
     pub(super) fn take_finish(

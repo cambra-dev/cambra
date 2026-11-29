@@ -2,6 +2,7 @@
 //! See `src/interpreter/design-dispatcher.md`, "A loop in rounds".
 
 use super::plan::{Planned, probe, pushes_of, routes_to};
+use super::scope::ScopeReady;
 use super::*;
 use crate::interpreter::commit_operator::InductionStoreProducer;
 #[cfg(test)]
@@ -474,12 +475,17 @@ impl Body {
 
     /// A step reads the active round's guard. Its outstanding dispatcher claim prevents
     /// another admission until the handler settles the round and acknowledges the claim.
-    pub(super) fn queue_step(&self, dispatcher: &Dispatcher, guard: &TileGuard) -> bool {
+    pub(super) fn queue_step(
+        &self,
+        dispatcher: &Dispatcher,
+        guard: &TileGuard,
+        ready: &Arc<ScopeReady>,
+    ) -> bool {
         let step = self.attached().step;
         if dispatcher.outstanding(step) != 0
             || !dispatcher.quiescent(self.pipelines().into_iter().map(|id| id.0))
             || dispatcher.followers_hold(self.attached().hold).0 & 1 == 1
-            || self.children_have_work(dispatcher)
+            || self.children_have_work(dispatcher, ready)
         {
             return false;
         }
@@ -487,13 +493,14 @@ impl Body {
         true
     }
 
-    /// Close the inner sources, so the inner pipelines finish once they have read what is queued.
-    pub(super) fn close_sources(&self, dispatcher: &Dispatcher) {
+    /// Close the body's sources, then the step's arrivals. The step finishes after its reads drain.
+    pub(super) fn begin_drain(&self, dispatcher: &Dispatcher) {
         for pipeline in self.pipelines() {
             if dispatcher.is_source(pipeline) {
                 dispatcher.close(pipeline);
             }
         }
+        dispatcher.close(self.attached().step);
     }
 
     /// The scope pipeline once its step has finished. The step reads every inner pipeline and
@@ -533,9 +540,9 @@ impl Body {
     /// position waiting for inputs, and the loop's publication of the row once the source delivers
     /// it brings the next request. A nested loop whose store another claimant holds counts as
     /// having work.
-    fn children_have_work(&self, dispatcher: &Dispatcher) -> bool {
+    fn children_have_work(&self, dispatcher: &Dispatcher, ready: &Arc<ScopeReady>) -> bool {
         self.members.iter().any(|member| match member {
-            Member::Scope(child) => match child.try_write() {
+            Member::Scope(child) => match ready.borrow(child) {
                 Ok(mut child) => {
                     let body = child
                         .as_induction_store_mut()
@@ -876,9 +883,7 @@ impl InductionStoreProducer {
         );
         self.activate(dispatcher);
         *schedule = LoopSchedule::Draining;
-        let body = &self.run().body;
-        body.close_sources(dispatcher);
-        dispatcher.close(body.attached().step);
+        self.run().body.begin_drain(dispatcher);
     }
 
     /// Place local entries for a planning probe; attached execution keeps global entries live.
@@ -1440,8 +1445,9 @@ mod tests {
             body.attached().pipeline
         };
         dispatcher.hold_followers(hold);
+        compiled.steps.wake(dispatcher, child_request);
         for _ in 0..dispatcher.infos.len() {
-            compiled.steps.poll(dispatcher);
+            compiled.steps.run_next_visit(dispatcher);
             if let Some(package) = dispatcher.claim_of(child_request) {
                 assert_eq!(dispatcher.outstanding(PipelineId(0)), 0);
                 dispatcher.acknowledge(package);
@@ -1593,8 +1599,9 @@ mod tests {
             let mut scopes = vec![None; dispatcher.infos.len()];
             scopes[0] = Some(scope.clone());
             let execution = Execution::new(&scopes, &mut dispatcher);
+            let steps = execution.scope_steps(&dispatcher);
             Self {
-                steps: execution.scope_steps(&dispatcher),
+                steps,
                 _runs: runs,
                 _program: program,
                 _ctx: ctx,
@@ -1617,16 +1624,18 @@ mod tests {
                     let pipeline = package.pipeline;
                     self.execution
                         .consume(&self.dispatcher, &mut reach, package);
+                    self.steps.wake(&self.dispatcher, pipeline);
                     Some(pipeline)
                 }
                 Next::Finish { pipeline } => {
                     self.execution
                         .finish(&self.dispatcher, &mut reach, pipeline);
+                    self.steps.wake(&self.dispatcher, pipeline);
                     Some(pipeline)
                 }
                 Next::Wait(_) => {
                     assert!(
-                        self.steps.poll(&self.dispatcher),
+                        self.steps.run_next_visit(&self.dispatcher),
                         "a pending loop has body, settlement, or step work"
                     );
                     None
@@ -1877,6 +1886,83 @@ mod tests {
         assert_eq!(compiled.value(), Value::Int(expected));
     }
 
+    #[test]
+    fn the_last_feeder_opens_the_flat_seed_before_an_idle_pass() {
+        let request = PipelineId(0);
+        let feeder = PipelineId(1);
+        let compiled = Compiled::over(
+            SUM,
+            Dispatcher::new(vec![vec![feeder.0], vec![]], usize::MAX),
+        );
+        let dispatcher = &compiled.dispatcher;
+        let scope = compiled.execution.request_scope(request);
+        dispatcher.notify(feeder, &keys_between(0, 0));
+        let Next::Package(package) = dispatcher.try_claim(Some(feeder)) else {
+            panic!("claim the seed feeder");
+        };
+        assert!(!scope.try_queue_requests(dispatcher));
+        dispatcher.acknowledge(package);
+
+        // This is the scope callback used by the worker that acknowledges the feeder.
+        assert!(scope.try_queue_requests(dispatcher));
+        assert_eq!(compiled.value(), Value::Int(0));
+        assert!(induction(&compiled.scope).final_guard().is_empty());
+        assert!(!scope.try_queue_requests(dispatcher), "the seed opens once");
+    }
+
+    #[test]
+    fn a_store_unlock_before_the_check_returns_keeps_one_outstanding_group() {
+        use std::task::Wake;
+
+        let compiled = Compiled::of(SUM);
+        let signal = &compiled.dispatcher.signal;
+        let ready = Arc::new(ScopeReady::new(signal.clone()));
+        let reader = compiled.scope.read();
+        ready.wake_by_ref();
+        assert!(ready.claim());
+        assert!(ready.borrow(&compiled.scope).is_err());
+        assert_eq!(signal.scope_work.load(Ordering::SeqCst), 1);
+
+        drop(reader); // The real store invokes the waker before the owner returns.
+        assert!(!ready.claim(), "the running owner keeps the check");
+        assert!(!ready.finish_check(false, false));
+        assert_eq!(signal.scope_work.load(Ordering::SeqCst), 1);
+        assert!(ready.claim(), "unlock queued one successor");
+        drop(ready.borrow(&compiled.scope).unwrap());
+        assert!(!ready.finish_check(false, false));
+        assert!(!ready.claim());
+        assert_eq!(signal.scope_work.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest_log::rstest]
+    #[case::reader(false)]
+    #[case::writer(true)]
+    fn releasing_a_borrowed_store_wakes_its_flat_seed(#[case] writer: bool) {
+        let mut compiled = Compiled::of(SUM);
+        let request = PipelineId(0);
+        let workers = compiled
+            .execution
+            .worker_pool(&mut compiled.dispatcher, 1, |_| None);
+        let dispatcher = &compiled.dispatcher;
+        let reader = (!writer).then(|| compiled.scope.read());
+        let writer = writer.then(|| compiled.scope.write());
+        workers.wake_scopes(dispatcher, request);
+        let (Next::Wait(generation), _) = workers.next(dispatcher, None, &|_| true) else {
+            panic!("the contended check stays asleep until unlock");
+        };
+        assert!(!workers.drained(dispatcher, &generation));
+        assert_eq!(dispatcher.signal.scope_work.load(Ordering::SeqCst), 1);
+        drop(reader);
+        drop(writer);
+        let (Next::Package(WorkerPackage::Settle(visit)), _) =
+            workers.next(dispatcher, None, &|_| true)
+        else {
+            panic!("unlock alone must queue the missed check");
+        };
+        workers.run_visit(dispatcher, visit);
+        assert_eq!(compiled.value(), Value::Int(0));
+    }
+
     #[rstest_log::rstest]
     #[case::flat_seed(false, 0)]
     #[case::missed_close(true, 6)]
@@ -1906,7 +1992,7 @@ mod tests {
         // the worker's scope check and the observation of its result.
         dispatcher.notify(peer, &keys_between(0, 0));
         dispatcher.close(peer);
-        let (Next::Package(package), (_, activity)) =
+        let (Next::Package(WorkerPackage::Input(package)), (_, activity)) =
             workers.next(dispatcher, Some(peer), &|_| true)
         else {
             panic!("the coordinator takes the independent package");
@@ -1931,7 +2017,10 @@ mod tests {
             );
         }
 
-        workers.begin_drain(dispatcher, false);
+        // Leave the retry for the pool worker while the coordinator keeps its peer claim.
+        let borrowed = compiled.scope.read();
+        workers.start_scopes(dispatcher);
+        drop(borrowed);
         let mut generation = Generation(dispatcher.changes());
         thread::scope(|threads| {
             let handles = workers.spawn(threads, dispatcher, false);
@@ -1961,7 +2050,6 @@ mod tests {
         assert_eq!(compiled.value(), Value::Int(expected));
         dispatcher.acknowledge(package);
         drop(activity);
-        workers.end_drain();
     }
 
     /// A loop scope's open request is its store pipeline's claimed package, in flight until the
@@ -2045,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_loop_queues_one_step_until_the_coordinator_runs_it() {
+    fn the_last_body_completion_queues_one_loop_step_directly() {
         let compiled = Compiled::of(SUM);
         let whole = induction(&compiled.scope)
             .input_tiling(InputId::ONLY)
@@ -2056,10 +2144,14 @@ mod tests {
             if compiled.dispatcher.outstanding(step) != 0 {
                 break;
             }
-            compiled.tick();
+            assert!(
+                compiled.tick().is_some(),
+                "a body completion queues the step directly"
+            );
         }
         assert_eq!(compiled.dispatcher.outstanding(step), 1);
-        assert!(!compiled.steps.poll(&compiled.dispatcher));
+        compiled.steps.wake(&compiled.dispatcher, PipelineId(0));
+        assert!(!compiled.steps.run_next_visit(&compiled.dispatcher));
         assert_eq!(compiled.dispatcher.outstanding(step), 1);
     }
 
