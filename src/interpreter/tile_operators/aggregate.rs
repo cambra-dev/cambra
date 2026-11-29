@@ -1025,8 +1025,7 @@ impl MapAggregateState {
                 }
             }
         }
-        let mut level_predicates: Vec<Predicate> = Vec::with_capacity(depth);
-        let mut follow_beneath: Vec<Follows> = Vec::with_capacity(depth);
+        let mut levels = Vec::with_capacity(depth);
         for level in 0..depth {
             let Tile::DataFunction {
                 domain,
@@ -1037,13 +1036,13 @@ impl MapAggregateState {
             else {
                 unreachable!("every level above the innermost one is a collection")
             };
-            level_predicates.push(domain_predicate.clone());
-            follow_beneath.push(Follows {
+            levels.push(StatedLevel {
+                predicate: domain_predicate.clone(),
                 follows: *keys_follow_beneath,
                 keys: domain.len(),
             });
         }
-        level_predicates[0] = domain_predicate;
+        levels[0].predicate = domain_predicate;
         let parent_paths = input_tile.row_paths_at(depth);
         let folded = input_tile.values_at(CurryLevel::new(depth));
         let Tile::DataFunction {
@@ -1090,8 +1089,7 @@ impl MapAggregateState {
         }
 
         Stated {
-            level_predicates,
-            follow_beneath,
+            levels,
             elements,
             complete,
         }
@@ -1122,9 +1120,7 @@ impl MapAggregateState {
 impl MapAggregateState {
     fn build(&self, stated: &Stated, projection: &Projection, tiling: &Tiling) -> Tile {
         let Stated {
-            level_predicates,
-            complete,
-            ..
+            levels, complete, ..
         } = stated;
         let (extents, output_tiling) = folded_shape(tiling);
         let kind = &self.kind;
@@ -1173,16 +1169,16 @@ impl MapAggregateState {
         );
         paths.sort_by(|a, b| compare_paths(a, b));
         let mut out =
-            build_levels_from_paths(&paths, &extents, aggregation, level_predicates[0].clone());
+            build_levels_from_paths(&paths, &extents, aggregation, levels[0].predicate.clone());
         // Each level beneath the outermost holds the input's keys at that level, so it
         // states what the input's does there: a group settles once some level on its path
         // is complete, and a level saying nothing would leave it looking open downstream.
-        for (level, stated) in level_predicates.iter().enumerate().skip(1) {
+        for (level, stated) in levels.iter().enumerate().skip(1) {
             if let Tile::DataFunction {
                 domain_predicate, ..
             } = out.values_at_mut(CurryLevel::new(level))
             {
-                *domain_predicate = stated.clone();
+                *domain_predicate = stated.predicate.clone();
             }
         }
         out.restrict_to(projection, tiling);
@@ -1194,74 +1190,68 @@ impl MapAggregateState {
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
 struct Stated {
-    /// Completion at each enclosing level, outermost first.
-    level_predicates: Vec<Predicate>,
-    /// Per enclosing level, outermost first, whether its keys follow the level beneath
-    /// (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
-    follow_beneath: Vec<Follows>,
+    /// Each enclosing collection level, outermost first.
+    levels: Vec<StatedLevel>,
     /// The folded level's statement: the elements no answer will add to, over whole paths.
     elements: Predicate,
     complete: Predicate,
 }
 
-/// Whether an enclosing level's keys follow the level beneath, and how many keys the answers
-/// held there. Two answers unite it as a merge of their tiles would
-/// ([`merged_follow`](crate::interpreter::tiling::merged_follow)).
-struct Follows {
+/// An enclosing level's explicit completion and the evidence used to merge its follow flag.
+struct StatedLevel {
+    predicate: Predicate,
     follows: KeysFollow,
     keys: usize,
 }
 
-impl Stated {
-    /// Each enclosing level's statement, read through its flag bottom-up as
-    /// [`settled`](Self::settled) reads it: a level whose keys follow the level beneath states
-    /// every key once the level beneath states every key.
-    fn stated_levels(&self) -> Vec<Predicate> {
-        let mut stated = self.level_predicates.clone();
-        for level in (0..stated.len()).rev() {
-            let beneath_whole = match level + 1 == stated.len() {
-                true => self.elements.is_true(),
-                false => stated[level + 1].is_true(),
-            };
-            if self.follow_beneath[level].follows == KeysFollow::Follows && beneath_whole {
-                stated[level] = Predicate::True;
-            }
+impl StatedLevel {
+    fn statement(&self, beneath_whole: bool) -> &Predicate {
+        if self.follows == KeysFollow::Follows && beneath_whole {
+            &Predicate::True
+        } else {
+            &self.predicate
         }
-        stated
     }
+}
 
+impl Stated {
     /// What two answers state together.
     fn union(&self, other: &Stated) -> Stated {
         debug_assert_eq!(
-            self.follow_beneath.len(),
-            other.follow_beneath.len(),
+            self.levels.len(),
+            other.levels.len(),
             "two answers of one map aggregate's input have the same enclosing levels"
         );
-        let follow_beneath: Vec<Follows> = self
-            .follow_beneath
-            .iter()
-            .zip(&other.follow_beneath)
-            .map(|(a, b)| Follows {
-                follows: crate::interpreter::tiling::merged_follow(
-                    a.follows, a.keys, b.follows, b.keys,
-                ),
-                keys: a.keys + b.keys,
-            })
-            .collect();
-        // Where the united level does not follow, each answer's statement through the flag is
-        // written into its predicate first, as a merge of tiles does, so the union keeps what an
-        // answer that follows states.
-        let (mine, theirs) = (self.stated_levels(), other.stated_levels());
+        let mut levels = Vec::with_capacity(self.levels.len());
+        let mut left_whole = self.elements.is_true();
+        let mut right_whole = other.elements.is_true();
+        for (left, right) in self.levels.iter().zip(&other.levels).rev() {
+            let left_statement = left.statement(left_whole);
+            let right_statement = right.statement(right_whole);
+            left_whole = left_statement.is_true();
+            right_whole = right_statement.is_true();
+            let follows = crate::interpreter::tiling::merged_follow(
+                left.follows,
+                left.keys,
+                right.follows,
+                right.keys,
+            );
+            // If the merged level stops following, preserve any completion its inputs
+            // inherited from the level beneath.
+            let predicate = if follows == KeysFollow::Follows {
+                left.predicate.union(&right.predicate)
+            } else {
+                left_statement.union(right_statement)
+            };
+            levels.push(StatedLevel {
+                predicate,
+                follows,
+                keys: left.keys + right.keys,
+            });
+        }
+        levels.reverse();
         Stated {
-            level_predicates: (0..follow_beneath.len())
-                .map(|level| match follow_beneath[level].follows {
-                    KeysFollow::Follows => {
-                        self.level_predicates[level].union(&other.level_predicates[level])
-                    }
-                    _ => mine[level].union(&theirs[level]),
-                })
-                .collect(),
-            follow_beneath,
+            levels,
             elements: self.elements.union(&other.elements),
             complete: self.complete.union(&other.complete),
         }
@@ -1274,19 +1264,17 @@ impl Stated {
     /// gain no element is complete at its level, as the input would state it of an answer
     /// naming the whole group.
     fn settled<'a>(mut self, groups: impl Iterator<Item = &'a Vec<Value>>) -> Stated {
-        let depth = self.level_predicates.len();
+        let depth = self.levels.len();
         // A level whose keys follow the level beneath is complete once the answers together
         // state the level beneath complete under every path, and every group beneath it is then
         // complete. Answers of pulls beneath its keys each state part of the level beneath.
-        for level in (0..depth).rev() {
-            let beneath = match level + 1 == depth {
-                true => &self.elements,
-                false => &self.level_predicates[level + 1],
-            };
-            if self.follow_beneath[level].follows == KeysFollow::Follows && beneath.is_true() {
-                self.level_predicates[level] = Predicate::True;
+        let mut beneath_whole = self.elements.is_true();
+        for level in self.levels.iter_mut().rev() {
+            if level.follows == KeysFollow::Follows && beneath_whole {
+                level.predicate = Predicate::True;
                 self.complete = Predicate::True;
             }
+            beneath_whole = level.predicate.is_true();
         }
         let whole = Predicate::union_all(
             groups
@@ -1309,10 +1297,10 @@ impl Stated {
         }
         self.complete = self.complete.union(&whole);
         let at_groups = self
-            .level_predicates
+            .levels
             .last_mut()
             .expect("a map aggregate folds beneath at least one level");
-        *at_groups = at_groups.union(&whole);
+        at_groups.predicate = at_groups.predicate.union(&whole);
         self
     }
 }
@@ -1970,14 +1958,17 @@ mod tests {
     fn answers_unite_the_groups_flag_as_a_merge_of_their_tiles_does() {
         use KeysFollow::{DoesNot, Follows as Follow, Unstated};
         let answer = |follows: KeysFollow, keys: usize| Stated {
-            level_predicates: vec![Predicate::False],
-            follow_beneath: vec![Follows { follows, keys }],
+            levels: vec![StatedLevel {
+                predicate: Predicate::False,
+                follows,
+                keys,
+            }],
             elements: Predicate::False,
             complete: Predicate::False,
         };
         let united = |a: (KeysFollow, usize), b: (KeysFollow, usize)| {
-            let one = answer(a.0, a.1).union(&answer(b.0, b.1)).follow_beneath[0].follows;
-            let other = answer(b.0, b.1).union(&answer(a.0, a.1)).follow_beneath[0].follows;
+            let one = answer(a.0, a.1).union(&answer(b.0, b.1)).levels[0].follows;
+            let other = answer(b.0, b.1).union(&answer(a.0, a.1)).levels[0].follows;
             assert_eq!(one, other, "{a:?} and {b:?} unite in either order");
             one
         };
@@ -1996,8 +1987,8 @@ mod tests {
     #[test]
     fn a_union_that_does_not_follow_keeps_what_an_answer_that_follows_states() {
         let withheld = Stated {
-            level_predicates: vec![Predicate::False],
-            follow_beneath: vec![Follows {
+            levels: vec![StatedLevel {
+                predicate: Predicate::False,
                 follows: KeysFollow::DoesNot,
                 keys: 0,
             }],
@@ -2005,8 +1996,8 @@ mod tests {
             complete: Predicate::False,
         };
         let whole = Stated {
-            level_predicates: vec![Predicate::False],
-            follow_beneath: vec![Follows {
+            levels: vec![StatedLevel {
+                predicate: Predicate::False,
                 follows: KeysFollow::Follows,
                 keys: 2,
             }],
@@ -2014,8 +2005,8 @@ mod tests {
             complete: Predicate::False,
         };
         for united in [withheld.union(&whole), whole.union(&withheld)] {
-            assert_eq!(united.follow_beneath[0].follows, KeysFollow::DoesNot);
-            assert!(united.level_predicates[0].is_true());
+            assert_eq!(united.levels[0].follows, KeysFollow::DoesNot);
+            assert!(united.levels[0].predicate.is_true());
         }
     }
 
