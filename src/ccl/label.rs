@@ -17,9 +17,9 @@ use std::fmt;
 /// - the tags of a compiler-provided nominal type's constructors, `Option`'s `some` and
 ///   `none`, which the runtime builds too.
 ///
-/// A declared nominal type's constructor tags belong to the declaration
-/// ([`Label::in_decl`]), so a value names the declaration it was built under, which is
-/// how it compares in that declaration's order at run time.
+/// A declared nominal type's constructor tag carries the order its payload compares in
+/// ([`Label::ctor_tag`]), which is how a value compares in its declaration's order at run
+/// time.
 ///
 /// A run's top-level mutable variable is labeled in its run instead
 /// ([`Label::in_run`]), and a shared import's in the shared import
@@ -30,10 +30,10 @@ use std::fmt;
 /// Labels order by spelling, then by module, so a record or variant written in
 /// one module keeps the order of its spellings.
 ///
-/// A constructor's tag carries its declaration ([`Label::in_decl`]), which is not part of the
-/// tag's identity: a nominal value meets only its own type's constructors and patterns, so its
-/// spelling and module already tell its tags apart. Equality, hashing and order leave it out,
-/// and a comparison of the value reads it ([`Label::decl`]).
+/// The payload order a constructor's tag carries is not part of the tag's identity: a nominal
+/// value meets only its own type's constructors and patterns, so its spelling and module already
+/// tell its tags apart. Equality, hashing and order leave it out, and a comparison of the value
+/// reads it ([`Label::payload_order`]).
 #[derive(Clone)]
 pub struct Label {
     name: SmolStr,
@@ -41,10 +41,10 @@ pub struct Label {
 }
 
 impl Label {
-    /// The part of the label that is its identity: everything but a constructor's declaration.
+    /// The part of the label that is its identity: everything but a constructor's payload order.
     fn identity(&self) -> (&SmolStr, Option<&Space>) {
         let space = match &self.space {
-            Some(Space::Decl(_)) | None => None,
+            Some(Space::Ctor(_)) | None => None,
             Some(space) => Some(space),
         };
         (&self.name, space)
@@ -77,13 +77,15 @@ impl Ord for Label {
     }
 }
 
-/// What a label belongs to, when not the root's namespace.
+/// What a label belongs to, when not the root's namespace, or what a constructor's tag carries.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Space {
     Module(ModulePath),
     Run(RunPath),
     Import(std::sync::Arc<ImportSpace>),
-    Decl(crate::ccl::nominal::DeclId),
+    /// A declared nominal type's constructor tag, which belongs to the root's namespace and
+    /// carries its payload's order ([`Label::ctor_tag`]).
+    Ctor(std::sync::Arc<crate::interpreter::ValueOrder>),
 }
 
 /// The shared import a label belongs to: its spelling, which is its identity, and
@@ -153,22 +155,25 @@ impl Label {
         }
     }
 
-    /// The tag of the constructor spelled `name` of the declaration `decl`
-    /// ([`crate::ccl::nominal::NominalDecl::tag`]).
-    pub fn in_decl(decl: crate::ccl::nominal::DeclId, name: impl Into<SmolStr>) -> Self {
+    /// The tag of a declared nominal type's constructor spelled `name`, whose payload compares
+    /// in `payload_order` ([`crate::ccl::nominal::NominalDecl::tag`]).
+    pub fn ctor_tag(
+        name: impl Into<SmolStr>,
+        payload_order: std::sync::Arc<crate::interpreter::ValueOrder>,
+    ) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
         Label {
             name,
-            space: Some(Space::Decl(decl)),
+            space: Some(Space::Ctor(payload_order)),
         }
     }
 
-    /// The declaration whose constructor's tag the label is, or `None` for any other label
-    /// ([`Label::in_decl`]).
-    pub fn decl(&self) -> Option<crate::ccl::nominal::DeclId> {
+    /// The order the payload of the constructor whose tag the label is compares in, or `None`
+    /// for any other label ([`Label::ctor_tag`]).
+    pub fn payload_order(&self) -> Option<&std::sync::Arc<crate::interpreter::ValueOrder>> {
         match &self.space {
-            Some(Space::Decl(decl)) => Some(*decl),
+            Some(Space::Ctor(order)) => Some(order),
             _ => None,
         }
     }
@@ -235,7 +240,7 @@ impl Label {
     pub fn module(&self) -> Option<&ModulePath> {
         match &self.space {
             Some(Space::Module(module)) => Some(module),
-            Some(Space::Run(_) | Space::Import(_) | Space::Decl(_)) | None => None,
+            Some(Space::Run(_) | Space::Import(_) | Space::Ctor(_)) | None => None,
         }
     }
 
@@ -244,7 +249,7 @@ impl Label {
     pub fn run(&self) -> Option<&RunPath> {
         match &self.space {
             Some(Space::Run(run)) => Some(run),
-            Some(Space::Module(_) | Space::Import(_) | Space::Decl(_)) | None => None,
+            Some(Space::Module(_) | Space::Import(_) | Space::Ctor(_)) | None => None,
         }
     }
 
@@ -256,7 +261,7 @@ impl Label {
             Some(Space::Import(space)) => Some(space.shared.as_ref().unwrap_or_else(|| {
                 panic!("`{self}` was read back from a run-time key, which keeps no shared import")
             })),
-            Some(Space::Module(_) | Space::Run(_) | Space::Decl(_)) | None => None,
+            Some(Space::Module(_) | Space::Run(_) | Space::Ctor(_)) | None => None,
         }
     }
 
@@ -269,7 +274,7 @@ impl Label {
     /// too: a tag is never a store's or a record's key, which is what the key is for.
     pub fn runtime_key(&self) -> SmolStr {
         match &self.space {
-            Some(Space::Decl(_)) => self.name.clone(),
+            Some(Space::Ctor(_)) => self.name.clone(),
             Some(Space::Module(module)) => smol_str::format_smolstr!("{module}::{}", self.name),
             Some(Space::Run(run)) => smol_str::format_smolstr!("@{run}::{}", self.name),
             Some(Space::Import(space)) => {
@@ -299,7 +304,7 @@ impl fmt::Display for Label {
             Some(Space::Module(module)) => write!(f, "{module}::{}", self.name),
             Some(Space::Run(run)) => write!(f, "{run}::{}", self.name),
             Some(Space::Import(space)) => write!(f, "{}::{}", space.spelled, self.name),
-            Some(Space::Decl(_)) | None => f.write_str(&self.name),
+            Some(Space::Ctor(_)) | None => f.write_str(&self.name),
         }
     }
 }

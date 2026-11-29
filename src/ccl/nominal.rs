@@ -11,7 +11,7 @@
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
@@ -68,72 +68,6 @@ pub fn effect() -> Rc<NominalDecl> {
 /// bounded by.
 pub fn context() -> Rc<NominalDecl> {
     CONTEXT_DECL.with(Rc::clone)
-}
-
-/// A nominal declaration as one version of a program defines it, named at run time: the
-/// constructor tags of a declared type carry it ([`NominalDecl::tag`]), and its constructors'
-/// payload orders are recorded under it ([`payload_order`]).
-///
-/// One id per identity and definition: the declaration's path and name, and its
-/// constructors' names, parameter types and written orders. Versions and branches agreeing
-/// on a definition share its id, so a value built by an operator one keeps matches the
-/// other's patterns, and a changed definition takes a new one, so two running at once each
-/// compare by their own order. The table is process-wide because a [`Value`] comparison
-/// takes no context to look it up in.
-///
-/// [`Value`]: crate::interpreter::Value
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DeclId(u32);
-
-#[derive(Default)]
-struct DeclTable {
-    ids: HashMap<DeclKey, DeclId>,
-    /// Each declaration's constructors' payload orders, by constructor name.
-    orders: Vec<HashMap<SmolStr, std::sync::Arc<crate::interpreter::ValueOrder>>>,
-}
-
-static DECLS: std::sync::LazyLock<std::sync::RwLock<DeclTable>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// A declaration's identity and definition, as [`DeclId`] keys them: its path, name and number
-/// of parameters, and each constructor's name, parameter types ([`TypeId`]) and written orders.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DeclKey {
-    module: Vec<SmolStr>,
-    name: SmolStr,
-    params: usize,
-    ctors: Vec<(SmolStr, Vec<TypeId>, Vec<WrittenOrder>)>,
-}
-
-/// A type in a [`DeclKey`]: equal canonical types ([`Type::canonical`]) get one id. A type is
-/// neither `Send` nor `Sync`, so it cannot key the process-wide table itself, and the ids are
-/// given per thread. The thread is part of the id, and one program and every version a reload
-/// replaces it with are compiled and run on one thread, since the operator graph holds `Rc`s.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct TypeId(std::thread::ThreadId, u32);
-
-thread_local! {
-    static TYPE_IDS: RefCell<HashMap<Type, u32>> = RefCell::new(HashMap::new());
-}
-
-impl TypeId {
-    fn of(ty: &Type) -> Self {
-        let id = TYPE_IDS.with(|ids| {
-            let mut ids = ids.borrow_mut();
-            let next = u32::try_from(ids.len()).expect("fewer than 2³² types");
-            *ids.entry(ty.canonical()).or_insert(next)
-        });
-        TypeId(std::thread::current().id(), id)
-    }
-}
-
-/// The order the payload of `ctor`, a constructor of the declaration `decl`, compares in.
-pub fn payload_order(
-    decl: DeclId,
-    ctor: &str,
-) -> Option<std::sync::Arc<crate::interpreter::ValueOrder>> {
-    let table = DECLS.read().unwrap_or_else(|e| e.into_inner());
-    table.orders.get(decl.0 as usize)?.get(ctor).cloned()
 }
 
 /// `order` with each field named as run time names it.
@@ -491,6 +425,9 @@ pub struct NominalBody {
     pub ctors: Vec<NominalCtor>,
     /// One per type parameter, read off the constructors' parameter types.
     pub variances: Vec<Variance>,
+    /// Each constructor's payload order as run time compares it ([`runtime_order`]), by
+    /// constructor name. The constructor's tag carries it ([`NominalDecl::tag`]).
+    runtime_orders: HashMap<SmolStr, std::sync::Arc<crate::interpreter::ValueOrder>>,
 }
 
 /// One constructor of a [`NominalDecl`].
@@ -813,6 +750,7 @@ impl NominalDecl {
                 body: Rc::new(OnceCell::from(NominalBody {
                     ctors,
                     variances: body.variances.clone(),
+                    runtime_orders: body.runtime_orders.clone(),
                 })),
                 ..self.instance()
             })
@@ -1050,7 +988,18 @@ impl NominalDecl {
             .iter()
             .map(|p| seen.get(&p.id).copied().ok_or_else(|| p.clone()))
             .collect::<Result<Vec<_>, _>>()?;
-        let defined = self.body.set(NominalBody { ctors, variances });
+        let runtime_orders = ctors
+            .iter()
+            .map(|c| {
+                let order = runtime_order(&c.payload_order());
+                (c.name.clone(), std::sync::Arc::new(order))
+            })
+            .collect();
+        let defined = self.body.set(NominalBody {
+            ctors,
+            variances,
+            runtime_orders,
+        });
         assert!(
             defined.is_ok(),
             "nominal type `{}` defined twice",
@@ -1134,61 +1083,23 @@ impl NominalDecl {
 
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.
     /// Construction, patterns and erasure all build it here, so they agree. A declared
-    /// type's tag belongs to the declaration ([`DeclId`]); a compiler-provided type's is the
-    /// constructor's name in the root's namespace, which the runtime's checked lookup builds
-    /// `Option`'s the same way ([`V_SOME`](crate::ccl::ty::V_SOME)).
+    /// type's tag carries the order its constructor's payload compares in ([`Label::ctor_tag`]);
+    /// a compiler-provided type's is the constructor's name in the root's namespace, which the
+    /// runtime's checked lookup builds `Option`'s the same way ([`V_SOME`](crate::ccl::ty::V_SOME)).
+    ///
+    /// # Panics
+    ///
+    /// Where `ctor` names no constructor of the declaration.
     pub fn tag(&self, ctor: &str) -> Label {
         if self.is_builtin() {
-            Label::new(ctor)
-        } else {
-            Label::in_decl(self.runtime_id(), ctor)
+            return Label::new(ctor);
         }
-    }
-
-    /// This declaration's [`DeclId`], recording its constructors' payload orders the first
-    /// time its definition is seen.
-    fn runtime_id(&self) -> DeclId {
-        let key = DeclKey {
-            module: self.module.clone(),
-            name: self.name.clone(),
-            params: self.params.len(),
-            ctors: self
-                .body()
-                .ctors
-                .iter()
-                .map(|c| {
-                    let params = c.params.iter().map(|(_, t)| TypeId::of(t)).collect();
-                    (c.name.clone(), params, c.orders.clone())
-                })
-                .collect(),
-        };
-        if let Some(id) = DECLS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .ids
-            .get(&key)
-        {
-            return *id;
-        }
-        let mut table = DECLS.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = table.ids.get(&key) {
-            return *id;
-        }
-        let id = DeclId(u32::try_from(table.orders.len()).expect("fewer than 2³² declarations"));
-        let orders = self
+        let order = self
             .body()
-            .ctors
-            .iter()
-            .map(|c| {
-                (
-                    c.name.clone(),
-                    std::sync::Arc::new(runtime_order(&c.payload_order())),
-                )
-            })
-            .collect();
-        table.orders.push(orders);
-        table.ids.insert(key, id);
-        id
+            .runtime_orders
+            .get(ctor)
+            .unwrap_or_else(|| panic!("`{ctor}` is not a constructor of `{}`", self.name));
+        Label::ctor_tag(ctor, std::sync::Arc::clone(order))
     }
 
     /// Whether another module reaches `extract`: the single-constructor form's, exported with
@@ -1656,6 +1567,39 @@ mod tests {
 
     fn int() -> Type {
         Type::Base(BaseType::Int)
+    }
+
+    #[test]
+    fn a_constructor_order_lives_as_long_as_its_tags() {
+        let span = Span::new(FileId::ROOT, 0, 0);
+        let decl = NominalDecl::declared("N".into(), vec![], span, false);
+        decl.define(vec![NominalCtor::unwritten(
+            "c".into(),
+            span,
+            vec![(None, int())],
+        )])
+        .unwrap();
+        let tag = decl.tag("c");
+        let transported = decl
+            .map_declared_types(&mut |ty| {
+                *ty = Type::Base(BaseType::String);
+                true
+            })
+            .unwrap();
+        let second = transported.tag("c");
+        let order = tag.payload_order().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            order,
+            second.payload_order().unwrap()
+        ));
+        let weak = std::sync::Arc::downgrade(order);
+        drop(decl);
+        drop(transported);
+        assert!(weak.upgrade().is_some());
+        drop(tag);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none());
     }
 
     /// Two instances whose implicit arguments are equal types are one key of a [`DeclMap`],

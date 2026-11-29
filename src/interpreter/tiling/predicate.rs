@@ -1259,7 +1259,7 @@ impl Predicate {
     }
 
     /// `order` is the order `v`'s fields compare in, where a declaration states one: a nominal
-    /// value's payload's ([`crate::ccl::nominal::payload_order`]). Without one, a record's
+    /// value's payload's ([`crate::ccl::Label::payload_order`]). Without one, a record's
     /// fields step in [`crate::interpreter::fields_in_order`].
     fn up_to(
         v: Value,
@@ -1283,19 +1283,12 @@ impl Predicate {
                     Ordering::Less => Some((t.clone(), Predicate::True)),
                     Ordering::Equal => {
                         let payload = match &tag {
-                            FieldKey::Name(label) => label
-                                .decl()
-                                .and_then(|d| crate::ccl::nominal::payload_order(d, label.name())),
+                            FieldKey::Name(label) => label.payload_order().map(AsRef::as_ref),
                             FieldKey::Index(_) => None,
                         };
                         Some((
                             t.clone(),
-                            Predicate::up_to(
-                                (*inner).clone(),
-                                inclusive,
-                                Some(e),
-                                payload.as_deref(),
-                            ),
+                            Predicate::up_to((*inner).clone(), inclusive, Some(e), payload),
                         ))
                     }
                     Ordering::Greater => None,
