@@ -754,8 +754,6 @@ impl Drop for Body {
 pub(super) struct Request {
     /// Whether the request has read the drive's source for newly delivered positions.
     read: bool,
-    /// Whether the request has run a position round.
-    emitted: bool,
     /// The positions the request runs: its package's, and those an earlier request left waiting
     /// for inputs.
     covers: TileGuard,
@@ -770,9 +768,10 @@ pub(super) enum Round {
     Closing,
 }
 
-/// What to do with a request after acknowledging its step package.
+/// Why a request is selecting another round or completing.
 pub(super) enum RoundOutcome {
-    Select,
+    Start,
+    PositionComplete,
     Park,
     End,
 }
@@ -842,7 +841,7 @@ impl InductionStoreProducer {
     ) -> (Option<WorkPackage>, RoundWork) {
         self.activate(dispatcher);
         let request = self.begin_package(schedule, package);
-        self.queue_package_round(schedule, dispatcher, request, RoundOutcome::Select)
+        self.queue_package_round(schedule, dispatcher, request, RoundOutcome::Start)
     }
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
@@ -1095,7 +1094,6 @@ impl InductionStoreProducer {
         }
         Request {
             read: rows,
-            emitted: false,
             covers,
             waited: waited.is_some(),
             package,
@@ -1141,7 +1139,7 @@ impl InductionStoreProducer {
         outcome: RoundOutcome,
     ) -> (Option<WorkPackage>, RoundWork) {
         match outcome {
-            RoundOutcome::Select => {}
+            RoundOutcome::Start | RoundOutcome::PositionComplete => {}
             RoundOutcome::Park => {
                 let waiting = guard_minus(&request.covers, &self.input_released(InputId::ONLY));
                 self.wait_for_inputs(waiting);
@@ -1181,7 +1179,6 @@ impl InductionStoreProducer {
             let starts = self.run().starts.clone();
             let mut work = self.placed(|store| store.round_on(dispatcher, &guard, &starts));
             self.run().body.queue_grown(&mut work);
-            request.emitted = true;
             *schedule = LoopSchedule::InRound {
                 request,
                 kind: Round::Position(guard),
@@ -1189,7 +1186,7 @@ impl InductionStoreProducer {
             return (None, work);
         }
         let closing = rows
-            || (!request.emitted
+            || (matches!(outcome, RoundOutcome::Start)
                 && !self.terminal()
                 && !guard_minus(&request.covers, &self.input_released(InputId::ONLY)).is_empty());
         if !closing {
@@ -1234,7 +1231,7 @@ impl InductionStoreProducer {
             Round::Position(guard) => {
                 self.placed(|scope| scope.step_round(&guard));
                 if guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty() {
-                    RoundOutcome::Select
+                    RoundOutcome::PositionComplete
                 } else {
                     // Retry the exact position when a later request wakes its wider coverage.
                     *schedule = LoopSchedule::BetweenRounds { rerun: Some(guard) };
@@ -1656,6 +1653,36 @@ mod tests {
             assert_eq!(state.len(), 1, "one variable: {state:?}");
             state.into_values().next().expect("one variable")
         }
+    }
+
+    #[test]
+    fn a_flat_request_closes_only_if_it_has_run_no_position() {
+        let request = PipelineId(0);
+        let fresh = Compiled::of(SUM);
+        // The drive starts at 0, outside this request. It still owes one close for 2.
+        fresh.dispatcher.notify(request, &keys_between(2, 2));
+        assert_eq!(fresh.tick(), Some(request));
+        let Scope::Loop { schedule, .. } = fresh.execution.request_scope(request) else {
+            unreachable!()
+        };
+        assert!(matches!(
+            &*schedule.lock().unwrap(),
+            LoopSchedule::InRound {
+                kind: Round::Closing,
+                ..
+            }
+        ));
+        fresh.run_one_round();
+        assert_eq!(fresh.dispatcher.outstanding(request), 0);
+
+        let advanced = Compiled::of(SUM);
+        // After 0, the drive is at 1. Position 2 is still undecided, but this
+        // request already ran a position and must finish without a closing round.
+        let disjoint = keys_between(0, 0).union(&keys_between(2, 2));
+        advanced.dispatcher.queue_for(request, &disjoint);
+        advanced.run_one_round();
+        assert_eq!(advanced.value(), Value::Int(1));
+        assert_eq!(advanced.dispatcher.outstanding(request), 0);
     }
 
     #[test]
