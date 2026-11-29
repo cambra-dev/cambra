@@ -1085,7 +1085,7 @@ mod strength_part_tests {
     fn pruned(mut expr: Expr) -> String {
         run(&mut expr);
         let rendered = crate::ccl::symbolic::symbolic(&expr);
-        if let Err(errors) = crate::ccl::planning::FragmentChecker::default().check(&expr) {
+        if let Err(errors) = crate::ccl::planning::std_checker().check(&expr) {
             panic!("the pruned term {rendered} is ill-typed: {errors:?}");
         }
         rendered

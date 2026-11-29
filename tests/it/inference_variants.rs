@@ -101,7 +101,7 @@ fn var(name: &str) -> TypedExpr {
 /// inference.
 fn run(expr: TypedExpr) -> Result<Type, Vec<InferError>> {
     let mut expr = uniquify::run(expr);
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).map_err(LocatedInferError::bare)
 }
 
@@ -109,7 +109,7 @@ fn run(expr: TypedExpr) -> Result<Type, Vec<InferError>> {
 /// inspect inner `expr.ty` / `binding.ty` slots, not just the root type).
 fn run_full(expr: TypedExpr) -> Result<TypedExpr, Vec<InferError>> {
     let mut expr = uniquify::run(expr);
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).map_err(LocatedInferError::bare)?;
     Ok(expr)
 }
@@ -799,7 +799,7 @@ fn a_bounded_variant_annotation_does_not_become_the_binders_type() {
         var("x"),
         Annotation::new(ann, Occurrence::mint()),
     );
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     let ty = infer(&mut e, &mut ctx).expect("bounded annotation admits the value");
     assert_eq!(ty, variant(&[("some", int_lit(1))]));
 }
@@ -861,11 +861,11 @@ fn an_upper_bound_alone_does_not_count_as_a_value_reaching_a_payload() {
             TypedExpr::let_bind("q", Occurrence::mint(), call(2), sum),
         ),
     );
-    let mut ctx = TypeInferenceContext::new();
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     assert_eq!(
         infer(&mut e, &mut ctx).expect("two call sites type-check"),
         int()
     );
-    cambra::ccl::infer::check_pre_channelize(&e)
+    crate::ccl::infer::check_pre_channelize(&e, &ctx.instances, crate::ccl::infer::CheckMode::Full)
         .expect("every arm's recorded type is the join the wall recomputes");
 }

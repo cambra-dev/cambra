@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn two_added_refinements_become_one_conjoined_filter() {
         let (mut expr, _) = site_adding(&["q1", "q2"]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         let (filter, site_ty) = planned(&expr);
         let filter = filter.expect("the site narrows, so a filter was inserted");
         assert_eq!(
@@ -565,7 +565,7 @@ mod tests {
         refinements.insert(closed);
 
         let before = expr.duplicate();
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(planned(&expr).0, None, "no filter was inserted");
         assert_eq!(expr, before, "the site is untouched");
         let rejected = reject_unmaterialized_narrowings(&expr)
@@ -585,7 +585,7 @@ mod tests {
         let elsewhere = Type::data_fun(Type::refined(Type::UIntRange(4), added), value);
         let site = var("m").with_ty(Type::pi(binder, unfiltered.clone(), elsewhere));
         let mut expr = Expr::compose(vec![var("u").with_ty(unfiltered), site]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(planned(&expr).0, None, "no filter was inserted");
         let rejected = reject_unmaterialized_narrowings(&expr)
             .expect_err("the narrowing no operator performs is rejected");
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn a_materialized_site_is_not_rejected() {
         let (mut expr, _) = site_adding(&["q1"]);
-        insert_per_group_filters(&mut expr, &mut Default::default()).unwrap();
+        insert_per_group_filters(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(reject_unmaterialized_narrowings(&expr), Ok(()));
     }
 }

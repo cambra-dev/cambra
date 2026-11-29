@@ -1378,7 +1378,7 @@ mod tests {
                 var("pl"),
             ),
             node(N::TraitFn {
-                trait_: crate::ccl::infer::solver::traits::InstanceTable::std()
+                trait_: Rc::new(crate::ccl::lower::std_instances())
                     .std_trait(crate::ccl::infer::solver::traits::StdTrait::Addable),
                 function: "add".into(),
                 operands: vec![Type::Hole],

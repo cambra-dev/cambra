@@ -1901,7 +1901,7 @@ ambiguous-type error, `UnresolvedInfer`. A later run that reads an undetermined 
 imposing nothing: a check of the typed tree or planning relates it to anything
 (`constrain_go`), and a run that imports one through a module's interface reads it as "infer this",
 one variable for each id (`normalize_annotation`). A small run after inference, the join of a
-`Case` built after it (`case_result_ty`) or a check of the typed tree (`check_located`), closes
+`Case` built after it (`case_result_ty`) or a check of the typed tree (`infer::check`), closes
 what it hands back as every run does.
 
 A comparison of two predicates during a run reduces each as its run would close it
@@ -4836,9 +4836,9 @@ every other instance's functions are its `def`s' bindings (`TraitInstance::binds
 inference reads that, not where an instance is declared.
 A program's `InstanceTable` holds every instance lowering adds, `std`'s among them, and the traits
 the compiler names (`InstanceTable::std_trait`), which an operator, a loop and `max` require. A
-tree no program lowered, as a test builds, reads `InstanceTable::std`, the table of `std` alone.
-Inference reads every obligation's candidates from the table, so a declared trait or instance is
-a table extension rather than a new mechanism.
+test over a tree no program lowered passes the table of `std` alone (`lower::std_instances`).
+Inference reads every obligation's candidates from the table it is given, so a declared trait or
+instance is a table extension rather than a new mechanism.
 
 #### What the tables hold
 
@@ -5402,7 +5402,7 @@ types the result by the operator's `OperatorResult`. Coalescing carries out the 
   keys, take the primitive extreme of the tuples, and read the element back.
 
 Every check after inference judges a comparison on a nominal type against the program's
-`InstanceTable`: the check at each phase boundary (`typecheck_in`), and planning's checks of the
+`InstanceTable`: the check at each phase boundary (`typecheck`), and planning's checks of the
 terms it builds, which read it from the `PlanningCtx`, since a term such as `converse` states
 `Equatable` of its keys.
 
