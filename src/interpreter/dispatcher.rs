@@ -64,6 +64,40 @@ pub struct WorkPackage {
     pub(crate) index: usize,
 }
 
+impl WorkPackage {
+    fn consume<'b>(
+        &self,
+        breaker: &'b dyn Breaker,
+        input: InputId,
+        pushes: &mut Pushes<'_>,
+    ) -> Option<&'b dyn BreakingProducer> {
+        debug_assert!(
+            self.guard.check_from(&breaker.input_tiling(input)),
+            "pipeline {} consumes a guard of the tiling its breaker's input answers: {:?}",
+            self.pipeline.0,
+            self.guard
+        );
+        breaker.consume_for_dispatch(input, self.guard.clone(), pushes)
+    }
+}
+
+/// A worker claim on a pending scope check.
+#[derive(Debug)]
+struct ScopeVisit {
+    group: usize,
+}
+
+enum WorkerPackage {
+    Input(WorkPackage),
+    Settle(ScopeVisit),
+}
+
+impl From<WorkPackage> for WorkerPackage {
+    fn from(package: WorkPackage) -> Self {
+        Self::Input(package)
+    }
+}
+
 /// What a source's notify did with a region ([`Dispatcher::try_notify`]).
 pub enum Admission {
     /// The region is queued, or names nothing.
@@ -78,10 +112,10 @@ pub enum Admission {
 
 /// What a worker does next, as [`Dispatcher::try_claim`] answers.
 #[cfg_attr(test, derive(Debug))]
-pub enum Next {
+pub enum Next<P = WorkPackage> {
     /// Hand the package to its pipeline's breaker, then [`acknowledge`](Dispatcher::acknowledge)
     /// it.
-    Package(WorkPackage),
+    Package(P),
     /// Finish the pipeline, which the claim moved to finishing, then
     /// [`finish`](Dispatcher::finish) it: push what it completed and no consume pushed, through the
     /// breaker's [`finish`][Breaker::finish], its last call.
@@ -207,18 +241,6 @@ impl Queue {
         self.append_locked(&mut state, morsels)
     }
 
-    /// A partial value can pull and release its whole enclosing row. Claims must be
-    /// disjoint at the granularity of that read, including when checking which waiter to wake.
-    fn reads_overlap(left: &TileGuard, right: &TileGuard) -> bool {
-        let left_rows = left.enclosing_read();
-        let right_rows = right.enclosing_read();
-        !left_rows
-            .as_ref()
-            .unwrap_or(left)
-            .intersect(right_rows.as_ref().unwrap_or(right))
-            .is_empty()
-    }
-
     /// Move the oldest ready package to in-flight while its dependencies permit the claim and it
     /// names no region a package in flight names.
     fn claim<R>(
@@ -237,7 +259,7 @@ impl Queue {
                 state
                     .in_flight
                     .values()
-                    .any(|running| Self::reads_overlap(next, running))
+                    .any(|running| !next.intersect(running).is_empty())
             })
         };
         // An append publishes prerequisite work before queuing this package. Inspect dependencies
@@ -279,7 +301,7 @@ impl Queue {
         let freed_head = state
             .ready
             .front()
-            .is_some_and(|(_, next)| Self::reads_overlap(next, &package.guard));
+            .is_some_and(|(_, next)| !next.intersect(&package.guard).is_empty());
         Some(freed_head)
     }
 
@@ -360,9 +382,6 @@ struct PipelineInfo {
 struct PipelineState {
     queue: Queue,
     phase: AtomicPhase,
-    /// One count per settlement recording or landing a push. The low bit seals admission when
-    /// the breaker finishes. A scope request may still publish while waiting for its body.
-    settlements: AtomicUsize,
     /// How many of the pipelines it reads have not finished, plus one for the close of its
     /// arrivals where it takes arrivals and reads pipelines ([`Dispatcher::take_arrivals`]).
     /// Whichever brings it to zero closes the queue.
@@ -381,7 +400,6 @@ impl PipelineState {
         Self {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
-            settlements: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(reads),
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
@@ -424,17 +442,7 @@ pub struct Dispatcher {
     unfinished: AtomicUsize,
     /// The run's shutdown state, shared by claimants and publishers.
     run_state: AtomicU8,
-    /// Advances at every change that can make a claim succeed or end the run: an append, a close,
-    /// an acknowledgement that frees an ordered pipeline's next package, completes a queue or
-    /// returns credit to a limited source, a finish, and a failure.
-    generation: AtomicU64,
-    /// How many threads sleep in [`Dispatcher::wait`]. An advance takes the `sleep` lock only when
-    /// it is not zero.
-    sleepers: AtomicUsize,
-    // shared-state-ok: the lock a sleeping worker waits under; it guards no data.
-    sleep: Mutex<()>,
-    /// Signalled, under `sleep`, whenever the generation advances while a thread sleeps.
-    wake: Condvar,
+    signal: Arc<DispatchSignal>,
     /// What the workers did, each event recorded before the change that lets a later event happen.
     #[cfg(test)]
     events: Mutex<Vec<Event>>,
@@ -448,6 +456,39 @@ pub struct Dispatcher {
     /// How many pipelines quiescence checks have read the counts of.
     #[cfg(test)]
     quiescence_reads: AtomicUsize,
+}
+
+#[derive(Default)]
+struct DispatchSignal {
+    /// Number of scope groups with a pending check, an owner, or an outstanding store wait.
+    scope_work: AtomicUsize,
+    /// Advances at every change that can make a claim succeed or end the run: an append, a close,
+    /// an acknowledgement that frees an ordered pipeline's next package, completes a queue or
+    /// returns credit to a limited source, a finish, and a failure.
+    generation: AtomicU64,
+    /// How many threads sleep in [`Dispatcher::wait`]. An advance takes the `sleep` lock only when
+    /// it is not zero.
+    sleepers: AtomicUsize,
+    // shared-state-ok: the lock a sleeping worker waits under; it guards no data.
+    sleep: Mutex<()>,
+    /// Signalled, under `sleep`, whenever the generation advances while a thread sleeps.
+    wake: Condvar,
+}
+
+impl DispatchSignal {
+    /// Advance the generation, and wake every sleeper when there is one.
+    ///
+    /// A sleeper counts itself under `sleep` before it reads the generation, and an advance writes
+    /// the generation before it reads the count, all four sequentially consistent. So either the
+    /// sleeper reads the new generation and does not sleep, or the advance reads its count and
+    /// takes `sleep`, which the sleeper holds until it waits on `wake`.
+    fn advance(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+            self.wake.notify_all();
+        }
+    }
 }
 
 impl Dispatcher {
@@ -528,10 +569,7 @@ impl Dispatcher {
             states,
             holds: Vec::new(),
             run_state: AtomicU8::new(RunState::Running as u8),
-            generation: AtomicU64::new(0),
-            sleepers: AtomicUsize::new(0),
-            sleep: Mutex::new(()),
-            wake: Condvar::new(),
+            signal: Arc::default(),
             #[cfg(test)]
             events: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -658,14 +696,11 @@ impl Dispatcher {
     /// The count of the dispatcher's changes so far ([`Generation`]): an equal count read twice
     /// says nothing was queued, consumed or finished between.
     pub(crate) fn changes(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.signal.generation.load(Ordering::SeqCst)
     }
 
     /// Whether every pipeline of `pipelines` has consumed every package queued for it, and every
-    /// pipeline it reads is quiescent too: no package of theirs is outstanding. A breaker that
-    /// pushes only what `try_push_held` asks of it, as `MapAggregate`, can be quiescent before its
-    /// readers took what it completed, which is why a loop's round holds its followers until its
-    /// pushes settle ([`hold_followers`](Self::hold_followers)).
+    /// pipeline it reads is quiescent too: no package of theirs is outstanding. Package claims land their pushes before acknowledging.
     ///
     /// One check reads each pipeline it reaches once, however many paths of reads reach it.
     fn quiescent(&self, pipelines: impl IntoIterator<Item = usize>) -> bool {
@@ -891,9 +926,8 @@ impl Dispatcher {
     ///
     /// Hold the pipelines of `group`, a scope body's, from taking a package that follows its
     /// reads ([`follow`](Self::follow)). A loop's round holds them while the pipelines they follow
-    /// push what they complete. A breaker that pushes only what `try_push_held` asks it to, as
-    /// `MapAggregate`, is quiescent before its readers have taken what it completed. Each hold is
-    /// counted, so a release that read the hold before this one fails
+    /// push what they complete. Each hold is counted, so a release that read the hold before
+    /// this one fails
     /// ([`release_followers_if`](Self::release_followers_if)). See
     /// `src/interpreter/design-dispatcher.md`, "A loop in rounds".
     pub(crate) fn hold_followers(&self, group: HoldGroup) {
@@ -1045,18 +1079,8 @@ impl Dispatcher {
         &self.states[pipeline.0]
     }
 
-    /// Advance the generation, and wake every sleeper when there is one.
-    ///
-    /// A sleeper counts itself under `sleep` before it reads the generation, and an advance writes
-    /// the generation before it reads the count, all four sequentially consistent. So either the
-    /// sleeper reads the new generation and does not sleep, or the advance reads its count and
-    /// takes `sleep`, which the sleeper holds until it waits on `wake`.
     fn advance(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if self.sleepers.load(Ordering::SeqCst) > 0 {
-            let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
-            self.wake.notify_all();
-        }
+        self.signal.advance();
     }
 
     /// Queue a source pipeline's input and close the source: `input`, the
@@ -1112,7 +1136,7 @@ impl Dispatcher {
         loop {
             // Read before the check: an acknowledgement or a stop the check misses advances the
             // generation past this one, so the wait returns at once.
-            let generation = self.generation.load(Ordering::SeqCst);
+            let generation = self.signal.generation.load(Ordering::SeqCst);
             match self.try_notify(pipeline, guard) {
                 Admission::Full => self.wait(Generation(generation)),
                 admitted => return admitted,
@@ -1281,24 +1305,29 @@ impl Dispatcher {
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
     /// [`Next::Failed`].
     pub fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
-        self.try_claim_with(preferred, &|_| true, &|_| Some(())).0
+        self.try_claim_with(preferred, &|_| true, &|_| Some(()), || None)
+            .0
     }
 
     /// A successful reservation stays with its claim. A losing finish drops its reservation
     /// before the scan tries another pipeline.
-    fn try_claim_with<R: Default>(
+    fn try_claim_with<R: Default, P: From<WorkPackage>>(
         &self,
         preferred: Option<PipelineId>,
         admits: &dyn Fn(PipelineId) -> bool,
         reserve: &dyn Fn(PipelineId) -> Option<R>,
-    ) -> (Next, R) {
+        control: impl FnOnce() -> Option<(P, R)>,
+    ) -> (Next<P>, R) {
         // Read before the scan: a change the scan misses advances the generation past this one,
         // so a wait on it returns at once.
-        let generation = self.generation.load(Ordering::SeqCst);
+        let generation = self.signal.generation.load(Ordering::SeqCst);
         match self.run_state() {
             RunState::Failed => return (Next::Failed, R::default()),
             RunState::Stopped => return (Next::Done, R::default()),
             RunState::Running => {}
+        }
+        if let Some((package, reservation)) = control() {
+            return (Next::Package(package), reservation);
         }
         let count = self.infos.len();
         if let Some(preferred) = preferred {
@@ -1309,7 +1338,7 @@ impl Dispatcher {
             .filter(|&p| admits(PipelineId(p)))
             .find_map(|p| self.claim_from(p, || reserve(PipelineId(p))))
         {
-            return (Next::Package(package), reservation);
+            return (Next::Package(package.into()), reservation);
         }
         for p in (0..count).filter(|&p| admits(PipelineId(p))) {
             if let Some(reservation) = self.try_begin_finish(p, || reserve(PipelineId(p))) {
@@ -1380,7 +1409,7 @@ impl Dispatcher {
     }
 
     /// A worker registers activity before claiming a finish. A request already
-    /// finishing can be waiting for its body and needs another settlement pass.
+    /// finishing can be waiting for its body and resumes when its group is woken.
     pub(crate) fn may_finish_where(&self, finishes: &dyn Fn(PipelineId) -> bool) -> bool {
         (0..self.infos.len())
             .filter(|&p| finishes(PipelineId(p)))
@@ -1427,19 +1456,24 @@ impl Dispatcher {
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
         let changed =
-            || self.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
+            || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
             return;
         }
-        let mut sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sleepers.fetch_add(1, Ordering::SeqCst);
+        let mut sleep = self
+            .signal
+            .sleep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
             sleep = self
+                .signal
                 .wake
                 .wait(sleep)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        self.sleepers.fetch_sub(1, Ordering::SeqCst);
+        self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Record `package` as consumed. After a failure it records nothing.
@@ -1575,18 +1609,7 @@ impl Dispatcher {
     ///
     /// When the pipeline is not finishing, which a second finish of it finds, or a reader has
     /// begun to finish.
-    pub fn finish(&self, pushes: Pushes<'_>) {
-        self.seal_settlements(PipelineId(pushes.pipeline));
-        self.finish_sealed(pushes);
-    }
-
-    fn seal_settlements(&self, pipeline: PipelineId) {
-        self.states[pipeline.0]
-            .settlements
-            .fetch_or(SEALED, Ordering::AcqRel);
-    }
-
-    fn finish_sealed(&self, mut pushes: Pushes<'_>) {
+    pub fn finish(&self, mut pushes: Pushes<'_>) {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1596,17 +1619,6 @@ impl Dispatcher {
         let pending = std::mem::take(&mut pushes.pending);
         if self.has_failed() {
             return;
-        }
-        loop {
-            // Read the generation first so the last landing cannot wake us before we start waiting.
-            let generation = Generation(self.changes());
-            if self.states[p].settlements.load(Ordering::Acquire) == SEALED {
-                break;
-            }
-            self.wait(generation);
-            if self.has_failed() {
-                return;
-            }
         }
         let finished = self.states[p]
             .phase
@@ -1718,7 +1730,7 @@ impl Dispatcher {
     /// How many threads sleep in [`wait`](Self::wait).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
-        self.sleepers.load(Ordering::SeqCst)
+        self.signal.sleepers.load(Ordering::SeqCst)
     }
 
     /// What the workers did, each event before the events it let happen.
@@ -1841,9 +1853,17 @@ impl Pushes<'_> {
     /// Push `region` to `reader` alone, through its usual notification path once the breaker has
     /// released its borrow. The breaker's other readers keep their own frontier.
     pub(crate) fn push_to(&mut self, reader: SharedConsumer, region: Projection) {
-        if !self.dispatcher.infos[self.pipeline].readers.is_empty() {
+        if self.has_readers() {
             self.pending.push(Push::Reader(reader, region));
         }
+    }
+
+    pub(crate) fn has_readers(&self) -> bool {
+        !self.dispatcher.infos[self.pipeline].readers.is_empty()
+    }
+
+    pub(crate) fn morsel_rows(&self) -> usize {
+        self.dispatcher.morsel_rows
     }
 
     /// Push what `breaker` has completed and the pipeline has not pushed before, its final guard
@@ -1858,9 +1878,28 @@ impl Pushes<'_> {
     /// Where the guard algebra has no exact difference of the two ([`guard_minus`]); in a debug
     /// build, when the morsels do not partition what is pushed ([`partition_gap`]).
     pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
-        if self.dispatcher.infos[self.pipeline].readers.is_empty() {
+        if !self.has_readers() {
             return;
         }
+        // A push names a projection of the breaker's keys, so it pushes the part of the final
+        // guard a projection spells. The rest, such as a record whose collection field is
+        // complete through some rows, is pushed once a projection spells what it has grown to, at
+        // the latest once it is whole, which a finish checks.
+        let complete = breaker.final_guard();
+        let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
+        self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
+        self.push_region(breaker, &spelled, |guard, rows| {
+            breaker.morsels(guard, rows)
+        });
+    }
+
+    /// Record a publishable region once across all claimants, then cut only its new part.
+    pub(crate) fn push_region<B: BreakingProducer + ?Sized>(
+        &mut self,
+        breaker: &B,
+        region: &TileGuard,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
         let to = breaker.base().downstream.clone();
         self.dispatcher.ensure(to.is_some(), || {
             format!(
@@ -1870,18 +1909,11 @@ impl Pushes<'_> {
             )
         });
         self.to = to;
-        // A push names a projection of the breaker's keys, so it pushes the part of the final
-        // guard a projection spells. The rest, such as a record whose collection field is
-        // complete through some rows, is pushed once a projection spells what it has grown to, at
-        // the latest once it is whole, which a finish checks.
-        let complete = breaker.final_guard();
-        let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
-        self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
         let guard = self.record(|pushed| match pushed {
-            Some(pushed) => guard_minus(&spelled, pushed),
-            None => spelled.clone(),
+            Some(pushed) => guard_minus(region, pushed),
+            None => region.clone(),
         });
-        self.cut(&guard, |guard, rows| breaker.morsels(guard, rows));
+        self.cut(&guard, cut);
     }
 
     /// Add the region `next` computes from the region pushed so far to that region, under its
@@ -2392,6 +2424,15 @@ pub(crate) fn pushed_guard(region: &Projection, input: &Tiling) -> Option<TileGu
         Projection::Everything => Some(input.universal_guard()),
         // A push of a row's remainder lands as itself: it states the row's end.
         Projection::Keys { .. } => Some(closed_keeping_row_ends(region.guard(input), input)),
+        // A tagged delta closes only the selected parts of each payload.
+        Projection::Arms(parts) => {
+            let Tiling::Union(arms) = input else {
+                panic!("{region:?} selects arms of {input}")
+            };
+            Some(TileGuard::Union(arms.map(|tag, ty| {
+                pushed_guard(parts.get(tag).unwrap(), ty).unwrap_or_else(|| ty.empty_guard())
+            })))
+        }
         // Each field is closed over its own tiling, as a push of that field alone would be.
         Projection::Fields { .. } => {
             let Tiling::Record(fields) = input else {
@@ -2738,110 +2779,19 @@ pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], packa
 }
 
 fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPackage) {
-    let p = package.pipeline.0;
-    // The pushes land once the reach has returned: a breaker reached through a fan-out slot is
-    // called while the walk holds the fan-out, which the push climbs.
-    let mut landed = None;
+    let mut pushes = dispatcher.pushes(package.pipeline);
     reach(package.pipeline, &mut |breaker, input| {
-        let tiling = breaker.input_tiling(input);
-        // A package carries a guard of the tiling of the pipeline that pushed it, or of this
-        // breaker's own input for a source or a pipeline that reads it whole, so it fits only a
-        // breaker whose input answers that tiling.
-        debug_assert!(
-            package.guard.check_from(&tiling),
-            "pipeline {p} consumes a guard of the tiling its breaker's input answers: {:?}",
-            package.guard
-        );
-
-        breaker.consume_impl(input, package.guard.clone());
-        if let Some(producer) = breaker.as_producer()
-            && producer.pushes_while_consuming()
-        {
-            let mut pushes = dispatcher.pushes(package.pipeline);
+        if let Some(producer) = package.consume(breaker, input, &mut pushes) {
             pushes.push_final(producer);
-            landed = Some(pushes);
         }
     });
-    if let Some(pushes) = landed {
+    if !pushes.pending.is_empty() {
         dispatcher.land(pushes);
     }
+    if let Some(hold) = dispatcher.infos[package.pipeline.0].hold {
+        dispatcher.hold_followers(hold);
+    }
     dispatcher.acknowledge(package);
-}
-
-const SEALED: usize = 1;
-const ONE_SETTLEMENT: usize = 2;
-
-/// Keeps a pipeline's readers open from the recording of a settlement push through its landing.
-struct Settlement<'d> {
-    dispatcher: &'d Dispatcher,
-    count: &'d AtomicUsize,
-}
-
-impl<'d> Settlement<'d> {
-    fn claim(dispatcher: &'d Dispatcher, pipeline: PipelineId) -> Option<Self> {
-        let count = &dispatcher.states[pipeline.0].settlements;
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & SEALED == 0).then_some(state + ONE_SETTLEMENT)
-            })
-            .ok()?;
-        Some(Self { dispatcher, count })
-    }
-}
-
-impl Drop for Settlement<'_> {
-    fn drop(&mut self) {
-        if self.count.fetch_sub(ONE_SETTLEMENT, Ordering::AcqRel) == SEALED + ONE_SETTLEMENT {
-            self.dispatcher.advance();
-        }
-    }
-}
-
-enum Publication {
-    Busy,
-    Published,
-    Settled,
-}
-
-/// Only a complete pass that published nothing can release a body's follower hold.
-fn try_push_held(
-    dispatcher: &Dispatcher,
-    pipelines: impl IntoIterator<Item = PipelineId>,
-    mut reach: impl FnMut(PipelineId, &mut Call<'_>) -> bool,
-) -> Publication {
-    let mut published = false;
-    for pipeline in pipelines {
-        if dispatcher.states[pipeline.0].phase.load() == Phase::Finished {
-            continue;
-        }
-        let mut landed = None;
-        let reached = reach(pipeline, &mut |breaker, _| {
-            if let Some(producer) = breaker.as_producer()
-                && let Some(settlement) = Settlement::claim(dispatcher, pipeline)
-            {
-                let mut pushes = dispatcher.pushes(pipeline);
-                pushes.push_final(producer);
-                landed = Some((pushes, settlement));
-            }
-        });
-        if !reached {
-            return if published {
-                Publication::Published
-            } else {
-                Publication::Busy
-            };
-        }
-        if let Some((pushes, settlement)) = landed {
-            published |= !pushes.pending.is_empty();
-            dispatcher.land(pushes);
-            drop(settlement);
-        }
-    }
-    if published {
-        Publication::Published
-    } else {
-        Publication::Settled
-    }
 }
 
 /// Finish `pipeline`, after checking what a finish rests on.
@@ -2891,9 +2841,6 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
-        // Seal under the same breaker borrow used to record a settlement. Earlier settlements
-        // may still be landing downstream and must be free to reacquire this store to do so.
-        dispatcher.seal_settlements(pipeline);
         breaker.finish(input, &mut pushes);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
@@ -2903,162 +2850,11 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
         });
         finished = Some(pushes);
     });
-    dispatcher.finish_sealed(finished.expect("a reach calls the breaker it reaches"));
+    dispatcher.finish(finished.expect("a reach calls the breaker it reaches"));
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_finish_waits_for_a_recorded_settlement_push_to_land() {
-        use crate::interpreter::tile_operators::MemoProducer;
-        use crate::interpreter::tile_operators::test_helpers::{
-            ConsumeInPipeline as _, ProjectionSpy, ints_by_position, push_to,
-        };
-        use crate::interpreter::{BaseType, Extent};
-        use std::time::{Duration, Instant};
-
-        let ints = Tiling::data_function(
-            Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
-        );
-        let (input, _, _) = ProjectionSpy::new(ints_by_position(&[1, 2, 3], true), ints.clone());
-        let mut memo = MemoProducer::over(Box::new(input), &ints);
-        memo.begin_run();
-        memo.consume_in_pipeline(InputId::ONLY, ints.universal_guard());
-        push_to(&mut memo, &[1]);
-        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
-        let source = PipelineId(0);
-        let reader = PipelineId(1);
-        dispatcher.close(source);
-        dispatcher.begin_finish(source);
-
-        thread::scope(|threads| {
-            let published = try_push_held(&dispatcher, [source], |pipeline, call| {
-                call(&mut *handle.write().unwrap(), InputId::ONLY);
-                // Settlement has recorded the region and released the breaker. Pause here, before
-                // land, until the finisher either parks or (on the broken path) closes the reader.
-                threads.spawn(|| {
-                    finish_with(
-                        &dispatcher,
-                        &mut handles(std::slice::from_ref(&handle)),
-                        source,
-                    )
-                });
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while dispatcher.waiting() == 0
-                    && dispatcher.state(pipeline).phase.load() != Phase::Finished
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the finisher must reach the landing wait"
-                    );
-                    thread::yield_now();
-                }
-                assert!(dispatcher.state(pipeline).phase.load() == Phase::Finishing);
-                assert!(
-                    handle.try_write().is_ok(),
-                    "the waiting finisher released the breaker"
-                );
-                true
-            });
-            assert!(matches!(published, Publication::Published));
-        });
-
-        assert!(dispatcher.state(source).phase.load() == Phase::Finished);
-        let package = dispatcher
-            .claim_of(reader)
-            .expect("the recorded push reaches the reader");
-        dispatcher.acknowledge(package);
-        assert!(
-            dispatcher.ready_to_finish(reader.0),
-            "the reader received exactly one package and closed"
-        );
-    }
-
-    /// A fan-out may also have a subscriber outside the pipeline graph. It can record an
-    /// announcement under the same lock its reader uses to read a previously announced row.
-    #[test]
-    fn settlement_leaves_the_breaker_available_to_a_fan_out_subscriber() {
-        use crate::interpreter::SubscribeContext;
-        use crate::interpreter::tile_operators::test_helpers::{
-            ConsumeInPipeline as _, ProjectionSpyOp, first_breaker, ints_by_position, keys_between,
-        };
-        use crate::interpreter::tile_operators::{FanOut, Memo};
-        use std::sync::mpsc;
-
-        let ints = Tiling::data_function(
-            Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
-        );
-        let input = ProjectionSpyOp::new(ints_by_position(&[11, 21], true), ints.clone()).0;
-        let fan = FanOut::new(Arc::new(Memo::new(Arc::new(input))));
-        let mut cx = SubscribeContext::new();
-        let (entry, placement) = Entry::unplaced(ints.clone());
-        let reader = PipelineId(1);
-        placement.set(Some(reader));
-        let planned = fan
-            .slot()
-            .subscribe(ints.universal_guard(), Box::new(entry), &mut cx);
-        let breaker = first_breaker(&*planned).expect("the fan-out reads the memo");
-
-        let observations = Arc::new(Mutex::new(0));
-        let (entered, at_notification) = mpsc::channel();
-        let subscriber = {
-            let observations = observations.clone();
-            fan.slot().subscribe(
-                ints.universal_guard(),
-                Box::new(move || {
-                    entered.send(()).unwrap();
-                    *observations.lock().unwrap() += 1;
-                }),
-                &mut cx,
-            )
-        };
-        let source = PipelineId(0);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
-        let publish = || {
-            try_push_held(&dispatcher, [source], |_, call| {
-                call(&mut *breaker.write().unwrap(), InputId::ONLY);
-                true
-            })
-        };
-        breaker.write().unwrap().begin_run();
-        let first = keys_between(0, 0);
-        breaker
-            .write()
-            .unwrap()
-            .consume_in_pipeline(InputId::ONLY, first.clone());
-        assert!(matches!(publish(), Publication::Published));
-        at_notification.recv().unwrap();
-        breaker
-            .write()
-            .unwrap()
-            .consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
-
-        // The subscriber is reading its first observation while the next notification arrives.
-        // Probe the breaker before the real pull so a lock-order regression fails without hanging.
-        let observed = observations.lock().unwrap();
-        assert_eq!(*observed, 1);
-        thread::scope(|threads| {
-            let sending = threads.spawn(publish);
-            at_notification
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            let available = breaker.try_read().is_ok();
-            let snapshot = available.then(|| subscriber.get(first.clone()));
-            drop(observed);
-            assert!(matches!(sending.join().unwrap(), Publication::Published));
-            let snapshot = snapshot
-                .expect("a settlement subscriber can read the memo while recording a notification");
-            assert_eq!(
-                crate::interpreter::tile_operators::test_helpers::int_entries(&snapshot),
-                [(0, 11)]
-            );
-        });
-        assert_eq!(*observations.lock().unwrap(), 2);
-    }
-
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
@@ -3358,50 +3154,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn nested_items_wait_for_a_pull_that_returns_the_same_row() {
-        use crate::interpreter::CurryLevel;
-        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
-        let source = PipelineId(0);
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
-        let history = Tiling::data_function(Extent::uint_range(4), scalar.clone());
-        let input = Tiling::data_function(
-            Extent::uint_range(2),
-            Tiling::Record([("name".into(), scalar), ("history".into(), history)].into()),
-        );
-        let item = |row, index| {
-            Projection::within(
-                CurryLevel::OUTERMOST,
-                Predicate::point(Value::UInt(row)),
-                Projection::of_field(
-                    "history",
-                    Projection::admitting(Predicate::point(Value::UInt(index))),
-                ),
-            )
-            .guard(&input)
-        };
-        for region in [item(0, 2), item(1, 2), item(0, 3)] {
-            dispatcher.notify(source, &region);
-        }
-        let first = dispatcher.claim_of(source).expect("row zero");
-        let other = dispatcher.claim_of(source).expect("row one is independent");
-        assert!(
-            dispatcher.claim_of(source).is_none(),
-            "items 2 and 3 both pull row zero"
-        );
-        let before = dispatcher.changes();
-        dispatcher.acknowledge(first);
-        assert_ne!(
-            dispatcher.changes(),
-            before,
-            "releasing row zero wakes its waiting claimant"
-        );
-        let last = dispatcher.claim_of(source).expect("row zero was released");
-        assert_eq!(last.guard, item(0, 3));
-        dispatcher.acknowledge(last);
-        dispatcher.acknowledge(other);
-    }
-
     /// A package whose region meets one in flight waits for that package's acknowledgement, and the
     /// packages behind it wait with it; a package disjoint from every one in flight claims at once.
     #[test]
@@ -3434,6 +3186,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disjoint_fields_can_be_claimed_on_the_same_row() {
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
+        );
+        let field = |key, name| {
+            Projection::within(
+                crate::interpreter::CurryLevel::OUTERMOST,
+                Predicate::point(Value::UInt(key)),
+                Projection::of_field(name, Projection::Everything),
+            )
+            .guard(&tiling)
+        };
+        let first = field(0, "a");
+        let other = field(1, "b");
+        let same = field(0, "b");
+        assert!(first.intersect(&same).is_empty());
+        let queue = Queue::new();
+        let guards = [first, other, same];
+        queue.append(&guards);
+        for guard in guards {
+            let (package, ()) = queue.claim(0, false, || Some(())).expect("disjoint field");
+            assert_eq!(package.guard, guard);
+        }
+    }
+
     /// The acknowledgement that frees a package waiting on an overlapping one wakes a claimant
     /// asleep on the pipeline, with no other change to the dispatcher. The claimant is asleep in
     /// [`Dispatcher::wait`] before the acknowledgement, and must return within a bounded wait.
@@ -3456,7 +3236,7 @@ mod tests {
             });
             // The claimant finds only the overlapping package and sleeps.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while dispatcher.sleepers.load(Ordering::SeqCst) == 0 {
+            while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
                 assert!(Instant::now() < deadline, "the claimant never slept");
                 thread::sleep(Duration::from_millis(1));
             }
@@ -3533,7 +3313,7 @@ mod tests {
             });
             // The publisher finds no credit and sleeps.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while dispatcher.sleepers.load(Ordering::SeqCst) == 0 {
+            while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
                 assert!(Instant::now() < deadline, "the publisher never slept");
                 thread::sleep(Duration::from_millis(1));
             }

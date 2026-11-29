@@ -107,10 +107,9 @@ is supplied through another pipeline also waits for that pipeline to decide each
 Compound source regions are retained as regions; they are not converted into an invented ordering of
 rows.
 
-The run alternates source polling and consuming claimable work. When claims drain, it publishes held
-breaker output and continues if that makes more work available. A live source can remain open while
-the run is quiescent. Quiescence permits an idle callback or pause; it does not imply completion.
-The run completes only after every pipeline finishes.
+The run alternates source polling and consuming claimable work. When claims drain, ready scope
+requests and steps can queue more work. An open live source permits an idle callback or pause
+once the run is quiescent. The run completes after every pipeline finishes.
 
 A sink receives each consumed answer. A finite main output collects its packages and emits its
 final answer at completion. A live main output emits package answers as they arrive and emits
@@ -210,7 +209,7 @@ pipeline's queue, `pushed` region and completeness are discarded with the plan, 
 pipeline whose operators a reload keeps, and run cleanup clears the placements the plan set.
 
 Control waits for one pass. `drive_live` polls each live source once, then claims until a
-`Next::Wait` at which `WorkerPool::settle` and publishing held output make no progress. During a
+`Next::Wait` with no outstanding scope check or worker activity. During a
 dispatched run the binary reads the control port only in its observer's `drained`
 (`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
 every round of a loop request it opened run before a control request is seen. `CAMBRA_MORSEL_ROWS`
@@ -470,12 +469,11 @@ position first runs the body, publishes held output, and then steps the store. T
 cannot pass that step. A nested request remains outstanding until its row finishes, so the outer
 step cannot pass an unfinished inner row. Other independent work remains claimable.
 
-Quiescence alone does not permit a step: a body breaker can hold complete output it has not yet
-published. Each scope settles its own body (`ScopeSteps::poll`). It publishes what the body's
-members hold until a pass publishes nothing, then releases the step's dependencies. A scope that is
-alone in its settlement group queues the step once the body is quiescent. A larger group queues one
-step at a time, by the rule below. A nested loop with an open request publishes through its own
-scope once the request completes. A loop settles its body from its first request until its step
+Each scope checks its body’s direct chains for queued work, active packages and finishes.
+Once they drain, it releases the followers if the hold version still matches.
+The step also waits for the body’s upstream dependencies and any nested request.
+A connected group chooses one eligible step at a time. A nested loop publishes through its own scope
+when its request completes. A loop settles its body from its first request until its step
 finishes, between requests too (`LoopSchedule::publishing`).
 
 The request and step are ordered dispatcher pipelines. Any admitted worker can claim them directly.
@@ -483,11 +481,11 @@ The loop schedule or writer phase serializes that scope's transitions. A handler
 before queuing the new body's work.
 
 Any claimant can settle a body and queue its next step. It tries the schedule lock and store, then
-releases the store before trying the body breakers. A busy breaker leaves the follower hold in
-place.
+checks the dispatcher queues for the body’s direct chains. A running claim or a runnable body
+package keeps the followers on hold.
 
 Scopes connected by reads, follows, containment or a shared store belong to one settlement group.
-A claimant publishes held output across the group and lets its runnable body packages drain.
+A claimant admits ready requests across the group and lets its runnable body packages drain.
 It then queues one eligible step, starting after the previous winner. This keeps a peer commit
 from advancing the snapshot while a writer is still processing its previous attempt. Each group has
 its own cursor. An unrelated group can publish, queue and run its next step while another group's
@@ -496,10 +494,12 @@ A parked request resumes through its scope's intake when input or peer progress 
 
 The first request initializes the store after its drive has read the source. A flat store can
 publish its seed before then, once the pipelines its loop reads have consumed what they were queued
-(`InductionStoreProducer::initialize_seed_if`). A position package emits only the next covered
-position. A nested row also has a closing round, including when it has no positions. A flat
-delivery that only establishes absence or source completion can require a closing round without
-emitting a position.
+(`InductionStoreProducer::initialize_seed_if`). The last feeder checks this during admission.
+A seed updates the carry snapshot. Its first downstream position arrives when a round decides it.
+A scope check retries admission if the feeder found the scope busy. A position package emits only
+the next covered position. A nested row also has a closing round, including when it has no
+positions. A flat delivery that establishes absence or source completion can require a closing
+round without emitting a position.
 
 An ordinary scope drive queues an offered request only once every pipeline its pipeline reads is quiescent
 (`Body::queue_offered`). The push that offers positions also queues packages on the pipelines the
@@ -548,11 +548,13 @@ removes its entry, even when an earlier package is still running. A package whos
 region of a package in flight is not claimed, and the packages behind it wait with it, until that
 package is acknowledged (`Queue::claim`). A pipeline can be notified of a region again before its
 package for the region is acknowledged, as a reader keyed by one row is at each push of what it
-reads, and two packages naming one region would read it at once. Package indices increase for the
-run and are never reused. An acknowledgement must match an in-flight index and guard. Ordered
-pipelines permit at most one package in flight. No queue lock is held while an operator executes.
-A delivery takes no lock beyond what each consumer's own state needs
-([The notification contract](design-operators.md#the-notification-contract)).
+reads, and two packages naming one region would read it at once. The queue reserves the guard it
+receives. A producer may pull enclosing keys internally and cut the answer to the requested fields
+before delivery and release. Disjoint field and item packages can run together, including beneath
+the same key. Package indices increase for the run and are never reused. An acknowledgement must
+match an in-flight index and guard. Ordered pipelines permit at most one package in flight. No queue
+lock is held while an operator executes. A delivery takes no lock beyond what each consumer's own
+state needs ([The notification contract](design-operators.md#the-notification-contract)).
 
 Queue entries retain only ready and in-flight guards. Collection capacity can retain its peak
 allocation; it does not grow with the number of acknowledged packages. The accumulated region
@@ -657,16 +659,31 @@ With more than one worker, two kinds of claimant share the dispatcher:
 
 A worker consumes, publishes and acknowledges its own claim, in that order:
 
-1. For a concurrent pipeline, it calls `consume_impl` under the shared breaker handle. An
-   ordered pipeline has at most one package in flight and holds the handle exclusively through
-   consume and publication.
-2. Where the breaker answers `pushes_while_consuming`, as on the coordinator (`consume_with`), it
-   computes the pipeline's pushes under the handle held exclusively (`Pushes::push_final`), so the
-   push reads the breaker with no consume between the merge of a consume's rows and the release of
-   its input. A sink or a breaker that publishes only at its finish or in the resume pass can
-   acknowledge a concurrent consume as soon as it drops the shared handle, even while a peer is
-   consuming.
-3. It lands the pushes with no handle held, then acknowledges the package.
+1. For a concurrent pipeline, the worker consumes under the shared breaker handle, and a memo
+   pushes the region its own consume newly completes:
+   - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
+     paths the cache already stated complete, so two workers never push one path twice.
+   - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
+     answer's own keys where the package is larger than a morsel. Another delta of outermost keys
+     is cut at the memo's cached keys (`MemoProducer::morsels`).
+   - A package of one field of some rows is pushed as one package, uncut.
+   - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
+     completes a row pushes the row's end, and a closure-only delivery can complete several
+     ancestor rows at once. Collections of scalar items, a selected record field among them,
+     record their completed paths in the collection statements.
+   - For other shapes, append subtracts the relevant prior coverage and releases from
+     the incoming region and the cache's completion statements. Nested record items
+     deliver their still-needed scalar fields together. Collection fields can keep growing.
+
+   The worker releases its input, then pushes its delta, even where a peer's merge has already
+   seen those paths in the cache. Two workers' deltas are disjoint because `Tile::append` returns
+   only paths the cache had not stated complete; the dispatcher subtracts the region pushed so far
+   from each push as well (`Pushes::push_region`).
+2. When another breaker needs a snapshot, the worker takes the breaker handle exclusively to run
+   `Pushes::push_final`. An ordered pipeline holds the handle exclusively through consume and
+   publication. A sink or a breaker that defers publication only consumes here.
+3. After the input release and with no breaker handle held, the worker lands the pushes and
+   acknowledges the package.
 
 A finish is claimable only once every package is acknowledged, so no claimant holds the pipeline.
 The claimant releases a concurrently consumed input whole (`Breaker::finish_parallel_input`) and
@@ -681,31 +698,33 @@ answered from the snapshot the store published after its last step (`consume_sto
 store's state until its next step. A reader of the round's first packages therefore finds the store
 free and pulls the round's state, not the snapshot from before the round.
 
-A round's step passes only output the resume pass has published. Each scope body has one follower
-hold over its inner pipelines and its step (`Dispatcher::add_hold_group`). The coordinator re-holds
-scope bodies after a coordinator-only claim. A scope transition re-holds its own body as it
-opens the next round or attempt. A breaker worker re-holds its body before it acknowledges the
-package (`WorkerPool::consume`). The resume pass reads the
-body's hold before it publishes and releases it only where the hold is unchanged
-(`Dispatcher::release_followers_if`). A hold counts each time it is taken, so a release decided
-before a worker's consume published fails, and the step waits for the next pass.
+Each body claim lands its output and re-holds its own followers before acknowledging its
+package. The coordinator and the workers use the same ownership rule. The scope reads the
+hold version before checking the body queues. If another claim re-holds the body during that
+check, the version changes and the release fails (`Dispatcher::release_followers_if`).
 
 ### Waiting and stalls
 
-The driver polls live sources and calls the observer on the caller's thread. Before the first
-poll, one claimant republishes held output from the previous run. Source startup waits for
-that publication. Between polls, any claimant can settle the run:
+A live run replays retained output before starting workers and polling sources.
+The run offers one initial readiness check for each scope group after starting its
+sources. This covers a flat loop that can open its seed before receiving a position.
 
-1. Each package and finish registers activity during reservation. A claimant can advance
-   independent scopes while another handler is busy. A scope poll tries its schedule and store,
-   opens a flat loop's seed once its input pipelines are quiescent and the seed is available,
-   and retries admission after the last read. Each of these checks uses the scope's own state.
-2. Once the queues have no claimable work and the active handlers have returned, one claimant
-   checks the scopes again. In a live run it then publishes output the breakers have held since
-   the last pass. Other workers can take the work that publication produces.
-3. A quiet pass records the dispatcher generation it observed. The driver can report a drained
-   boundary when the generation still matches and workers have no further work. The drain closes
-   before the next source poll or observer callback. A batch run must finish all its pipelines.
+The plan records which groups depend on each pipeline, including transitive reads, follows,
+nested bodies and writers sharing a store. Completing a package or finish, or a live source
+delivering new input or closing, wakes the affected groups. For an independent loop the caller
+checks readiness directly and queues the ordinary step package when its body has drained.
+One caller owns the check. A concurrent wake records one recheck for that owner before it
+returns. Writers and connected scopes still take turns through dispatcher visits.
+
+A check that finds a store borrowed registers its wake under the same lock that protects
+deferred releases. It tries the borrow again under that lock to cover an unlock during
+registration. An unlock marks the group pending for a worker, or requests a recheck from the
+current owner. This lets the caller finish unwinding its other locks before running a seed read. An active scope
+handler holding its schedule wakes the group when its pipeline operation ends.
+
+The coordinator can report an idle boundary once the claim scan returns empty, the generation
+still matches, and no handler or scope check is outstanding. A group counts once from its
+first wake until it goes idle, including while it waits for a store unlock. A batch run finishes all its pipelines.
 
 ### Lock order
 
@@ -714,16 +733,16 @@ No two threads wait on each other through these rules:
 - A thread holding a breaker handle takes only the handles of pipelines that breaker's chain
   reads, shared, and takes a store only with `try_write`.
 - No thread waits for a store's blocking `write` or in `Dispatcher::wait` while it holds a breaker
-  handle. Pushes land after the handle is released, in `consume_with` and `try_push_held` alike.
+  handle. Pushes land after the handle is released, in both package consumption and startup replay.
 - A landing reaches every consumer through `notifications::notify_shared`, which takes no lock. A
   consumer takes only the lock on its own state and releases it before it notifies another, so a
   landing holds at most one consumer's lock at a time. No consumer takes a breaker handle or a store
   while it is notified.
 - A scope handler takes its schedule lock before its store and releases the store before queuing
-  body packages. A writer validates commits under the shared store lock. Publication of an
-  active body takes the schedule lock with `try_lock` and releases the store before walking
-  breaker handles. Any claimant can run a transaction seed's package or finish. It tries to
-  reserve the store only when that work is ready. If the store is busy it tries other pipelines.
+  body packages. A writer validates commits under the shared store lock. A readiness check tries the
+  schedule and store and reads the body’s dispatcher queues. Any claimant can run a transaction
+  seed's package or finish. It tries to reserve the store only when that work is ready. If the
+  store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
 

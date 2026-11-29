@@ -118,6 +118,7 @@ EXPECTED_EXCEPTIONS = [
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `QueueState`"),
+    ("src/interpreter/dispatcher/scope.rs", "cell of `CheckPhase`"),
     # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
     # guard pushes what is not in it and grows it in one step, so two threads pushing for one
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
@@ -159,13 +160,6 @@ EXPECTED_EXCEPTIONS = [
     # one at a time. What crosses it is guards of the scope's input, never a tile.
     ("src/interpreter/dispatcher/scope.rs", "cell of `LoopSchedule`"),
     ("src/interpreter/dispatcher/scope.rs", "cell of `WriterPhase`"),
-    # A settlement group's rotating cursor: the scope whose step it tries first, one past the one
-    # it queued last. One claimant at a time advances it. What crosses it is that index, never a
-    # tile.
-    ("src/interpreter/dispatcher/scope.rs", "cell of `usize`"),
-    # The worker pool's drain between source polls: whether a replay or a drain is open and the
-    # generation its last quiet pass saw. What crosses it is a generation count, never a tile.
-    ("src/interpreter/dispatcher/workers.rs", "cell of `Drain`"),
     # The dispatcher tests' typed handle on a breaker they also pass to the driver. The file is
     # a `#[cfg(test)] mod` declared in `tile_operators/mod.rs`, which `_blank_test_items` does
     # not see.
@@ -176,10 +170,11 @@ EXPECTED_EXCEPTIONS = [
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
     # from the fan-out's state so a pull that re-enters through the store's recurrence finds it
     # borrowed and reads the snapshot, and the release region that waits for the current
-    # operation's borrow to end. What crosses them is the producer and a guard naming a region,
+    # operation's borrow to end, with wakers for scopes waiting on that borrow. What crosses
+    # them is the producer, a wake handle and a guard naming a region,
     # never a tile passed between operators.
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Box<dyn TileProducer>`"),
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `Option<TileGuard>`"),
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `PendingStore`"),
     # A breaker's own state. Several worker threads consume one breaker, so `get`,
     # `consume_impl` and `release` take `&self` and change it under the lock
     # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other
