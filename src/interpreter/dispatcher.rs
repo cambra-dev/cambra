@@ -119,6 +119,15 @@ enum Phase {
     Finished,
 }
 
+/// Shutdown is monotonic: a late failure takes precedence over a normal stop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum RunState {
+    Running,
+    Stopped,
+    Failed,
+}
+
 /// A [`Phase`] read and written atomically.
 struct AtomicPhase(AtomicU8);
 
@@ -413,10 +422,8 @@ pub struct Dispatcher {
     holds: Vec<AtomicU64>,
     /// How many pipelines have not finished. The finish that brings it to zero ends the run.
     unfinished: AtomicUsize,
-    /// Set by [`Dispatcher::fail`], and by every refusal before it panics ([`Dispatcher::ensure`]).
-    failed: AtomicBool,
-    /// Set by [`Dispatcher::stop_claims`]: every claim answers [`Next::Done`].
-    stopped: AtomicBool,
+    /// The run's shutdown state, shared by claimants and publishers.
+    run_state: AtomicU8,
     /// Advances at every change that can make a claim succeed or end the run: an append, a close,
     /// an acknowledgement that frees an ordered pipeline's next package, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
@@ -520,8 +527,7 @@ impl Dispatcher {
             infos,
             states,
             holds: Vec::new(),
-            failed: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+            run_state: AtomicU8::new(RunState::Running as u8),
             generation: AtomicU64::new(0),
             sleepers: AtomicUsize::new(0),
             sleep: Mutex::new(()),
@@ -1124,11 +1130,11 @@ impl Dispatcher {
     /// As [`notify`](Self::notify).
     pub fn try_notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
         let _publisher = self.publisher();
-        if self.failed.load(Ordering::SeqCst) {
+        if self.has_failed() {
             return Admission::Stopped;
         }
         self.ensure_source(pipeline);
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.run_state() != RunState::Running {
             return Admission::Stopped;
         }
         if guard.is_empty() {
@@ -1289,11 +1295,10 @@ impl Dispatcher {
         // Read before the scan: a change the scan misses advances the generation past this one,
         // so a wait on it returns at once.
         let generation = self.generation.load(Ordering::SeqCst);
-        if self.failed.load(Ordering::SeqCst) {
-            return (Next::Failed, R::default());
-        }
-        if self.stopped.load(Ordering::SeqCst) {
-            return (Next::Done, R::default());
+        match self.run_state() {
+            RunState::Failed => return (Next::Failed, R::default()),
+            RunState::Stopped => return (Next::Done, R::default()),
+            RunState::Running => {}
         }
         let count = self.infos.len();
         if let Some(preferred) = preferred {
@@ -1394,16 +1399,26 @@ impl Dispatcher {
         self.advance();
     }
 
+    fn run_state(&self) -> RunState {
+        match self.run_state.load(Ordering::SeqCst) {
+            0 => RunState::Running,
+            1 => RunState::Stopped,
+            2 => RunState::Failed,
+            state => unreachable!("invalid dispatcher run state {state}"),
+        }
+    }
+
     /// Whether the run has failed ([`fail`](Self::fail)).
     pub(crate) fn has_failed(&self) -> bool {
-        self.failed.load(Ordering::SeqCst)
+        self.run_state() == RunState::Failed
     }
 
     /// End the run's claims at a drained boundary: every claim from now answers [`Next::Done`],
     /// every notify that checks from now [`Admission::Stopped`], and every waiter wakes, so a
     /// worker of the pool stops before the run returns and a publisher waiting for credit returns.
     pub(crate) fn stop_claims(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.run_state
+            .fetch_max(RunState::Stopped as u8, Ordering::SeqCst);
         self.advance();
     }
 
@@ -1411,10 +1426,8 @@ impl Dispatcher {
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
-        let changed = || {
-            self.generation.load(Ordering::SeqCst) != generation.0
-                || self.failed.load(Ordering::SeqCst)
-        };
+        let changed =
+            || self.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
             return;
         }
@@ -1435,7 +1448,7 @@ impl Dispatcher {
     ///
     /// When `package` is not one a claim handed out for its pipeline and not yet acknowledged.
     pub fn acknowledge(&self, package: WorkPackage) {
-        if self.failed.load(Ordering::SeqCst) {
+        if self.has_failed() {
             return;
         }
         let p = package.pipeline.0;
@@ -1505,7 +1518,7 @@ impl Dispatcher {
         );
         let p = pushes.pipeline;
         let pending = std::mem::take(&mut pushes.pending);
-        if self.failed.load(Ordering::SeqCst) {
+        if self.has_failed() {
             return;
         }
         if pending.is_empty() {
@@ -1581,7 +1594,7 @@ impl Dispatcher {
         );
         let p = pushes.pipeline;
         let pending = std::mem::take(&mut pushes.pending);
-        if self.failed.load(Ordering::SeqCst) {
+        if self.has_failed() {
             return;
         }
         loop {
@@ -1591,7 +1604,7 @@ impl Dispatcher {
                 break;
             }
             self.wait(generation);
-            if self.failed.load(Ordering::SeqCst) {
+            if self.has_failed() {
                 return;
             }
         }
@@ -1643,7 +1656,8 @@ impl Dispatcher {
     /// that panics while it holds a [`Worker`], claiming or publishing, calls it by dropping the
     /// handle, so the others stop instead of waiting for what it held or would have published.
     pub fn fail(&self) {
-        self.failed.store(true, Ordering::SeqCst);
+        self.run_state
+            .store(RunState::Failed as u8, Ordering::SeqCst);
         self.advance();
     }
 
@@ -3461,6 +3475,23 @@ mod tests {
             assert_eq!(package.guard, keys_between(5, 14));
             dispatcher.acknowledge(package);
         });
+    }
+
+    #[test]
+    fn a_failure_takes_precedence_in_both_shutdown_orders() {
+        for fail_first in [false, true] {
+            let dispatcher = Dispatcher::new(vec![vec![]], 1);
+            if fail_first {
+                dispatcher.fail();
+                dispatcher.stop_claims();
+            } else {
+                dispatcher.stop_claims();
+                assert!(matches!(dispatcher.try_claim(None), Next::Done));
+                dispatcher.fail();
+            }
+            assert!(dispatcher.has_failed());
+            assert!(matches!(dispatcher.try_claim(None), Next::Failed));
+        }
     }
 
     /// A notify after the run's claims stop queues nothing: no claim will take it.
