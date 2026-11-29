@@ -30,20 +30,18 @@ pub(crate) struct InductionRun {
 /// A loop's request and round state, which its request and step handlers advance one at a time
 /// under the scope's own cell (`Scope::Loop` in `scope.rs`).
 #[derive(Default)]
-pub(super) struct LoopSchedule {
-    phase: LoopPhase,
-    round: Option<ActiveRound>,
-    /// The position round a request ended with undecided: the next request runs it again first,
-    /// since the drive has emitted its position already ([`complete_round`](InductionStoreProducer::complete_round)).
-    rerun: Option<TileGuard>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum LoopPhase {
+pub(super) enum LoopSchedule {
     /// No request has begun: the first opens the store.
     #[default]
     New,
-    Running,
+    BetweenRounds {
+        /// An emitted position left undecided. The next request retries it first.
+        rerun: Option<TileGuard>,
+    },
+    InRound {
+        request: Request,
+        kind: Round,
+    },
     /// The loop's finish has begun: the body's sources and the step's arrivals are closed.
     Draining,
     /// The step has finished, and with it the loop's pipeline.
@@ -97,22 +95,31 @@ impl LoopSchedule {
 
     /// Whether a request is open, whose claim is in flight until its last round steps.
     pub(super) fn has_request(&self) -> bool {
-        self.round.is_some()
+        matches!(self, Self::InRound { .. })
     }
 
     /// The guard of the open round's step package.
     pub(super) fn step_guard(&self) -> Option<&TileGuard> {
-        let active = self.round.as_ref()?;
-        Some(match &active.kind {
-            Round::Position(guard) => guard,
-            Round::Closing => &active.request.covers,
-        })
+        match self {
+            Self::InRound {
+                kind: Round::Position(guard),
+                ..
+            } => Some(guard),
+            Self::InRound {
+                kind: Round::Closing,
+                request,
+            } => Some(&request.covers),
+            _ => None,
+        }
     }
 
     /// Whether the body's held output is published and its follower hold settled: from the first
     /// request until the step finishes, between requests too, so a nested loop's woken retry runs.
     pub(super) fn publishing(&self) -> bool {
-        matches!(self.phase, LoopPhase::Running | LoopPhase::Draining)
+        matches!(
+            self,
+            Self::BetweenRounds { .. } | Self::InRound { .. } | Self::Draining
+        )
     }
 
     /// The loop's pipeline, once its finish has begun and its step has finished.
@@ -121,11 +128,11 @@ impl LoopSchedule {
         body: &Body,
         dispatcher: &Dispatcher,
     ) -> Option<PipelineId> {
-        if self.phase != LoopPhase::Draining {
+        if !matches!(self, Self::Draining) {
             return None;
         }
         let pipeline = body.finished_pipeline(dispatcher)?;
-        self.phase = LoopPhase::Finished;
+        *self = Self::Finished;
         Some(pipeline)
     }
 }
@@ -757,13 +764,8 @@ pub(super) struct Request {
     package: WorkPackage,
 }
 
-/// A round whose body is running or whose step is queued.
-struct ActiveRound {
-    request: Request,
-    kind: Round,
-}
-
-enum Round {
+/// The position or closing round whose body is running or whose step is queued.
+pub(super) enum Round {
     Position(TileGuard),
     Closing,
 }
@@ -851,12 +853,14 @@ impl InductionStoreProducer {
         dispatcher: &Dispatcher,
     ) {
         assert!(
-            !schedule.has_request()
-                && matches!(schedule.phase, LoopPhase::New | LoopPhase::Running),
+            matches!(
+                schedule,
+                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+            ),
             "a scope finishes after completing its requests"
         );
         self.activate(dispatcher);
-        schedule.phase = LoopPhase::Draining;
+        *schedule = LoopSchedule::Draining;
         let body = &self.run().body;
         body.close_sources(dispatcher);
         dispatcher.close(body.attached().step);
@@ -1061,8 +1065,10 @@ impl InductionStoreProducer {
 
     fn begin_package(&mut self, schedule: &mut LoopSchedule, package: WorkPackage) -> Request {
         assert!(
-            !schedule.has_request()
-                && matches!(schedule.phase, LoopPhase::New | LoopPhase::Running),
+            matches!(
+                schedule,
+                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+            ),
             "a loop completes one request before starting another"
         );
         let waited = self.run().body.take_waited();
@@ -1070,13 +1076,13 @@ impl InductionStoreProducer {
             Some(waited) => package.guard.union(waited),
             None => package.guard.clone(),
         };
-        if schedule.phase == LoopPhase::New {
+        if matches!(schedule, LoopSchedule::New) {
             // The drive reads before the opening step, so the step emits no position outside
             // a round. Each emitted position must run the body before the next store step.
             self.read_source();
             let none = self.input_tiling(InputId::ONLY).empty_guard();
             self.consume_impl(InputId::ONLY, none);
-            schedule.phase = LoopPhase::Running;
+            *schedule = LoopSchedule::BetweenRounds { rerun: None };
         }
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
         if rows {
@@ -1148,42 +1154,39 @@ impl InductionStoreProducer {
         }
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
         // A round an earlier request left undecided runs again first: what it read has grown.
-        if let Some(guard) = schedule.rerun.take()
-            && !guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty()
-        {
-            let starts = self.run().starts.clone();
-            let mut work = self.placed(|store| store.round_on(dispatcher, &guard, &starts));
-            self.run().body.queue_grown(&mut work);
-            request.emitted = true;
-            schedule.round = Some(ActiveRound {
-                request,
-                kind: Round::Position(guard),
-            });
-            return (None, work);
-        }
-        loop {
-            if !self.terminal()
-                && let Some(position) = self.next_round_position()
-                && request.covers.covers_path(&position)
-            {
-                let guard = Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY));
-                let starts = self.run().starts.clone();
-                let mut work = self.placed(|store| store.round_on(dispatcher, &guard, &starts));
-                self.run().body.queue_grown(&mut work);
-                request.emitted = true;
-                schedule.round = Some(ActiveRound {
-                    request,
-                    kind: Round::Position(guard),
-                });
-                return (None, work);
+        let LoopSchedule::BetweenRounds { rerun } = schedule else {
+            unreachable!("a loop selects its next round between rounds");
+        };
+        let mut position_guard = rerun
+            .take()
+            .filter(|guard| !guard_minus(guard, &self.input_released(InputId::ONLY)).is_empty());
+        while position_guard.is_none() && !self.terminal() {
+            if let Some(position) = self.next_round_position() {
+                if request.covers.covers_path(&position) {
+                    position_guard = Some(
+                        Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY)),
+                    );
+                }
+                break;
             }
             // A flat scope reads newly delivered source positions at most once per request,
             // after exhausting the positions the drive buffered before this request.
-            if request.read || self.terminal() || self.next_round_position().is_some() {
+            if request.read {
                 break;
             }
             self.placed(|scope| scope.read_source());
             request.read = true;
+        }
+        if let Some(guard) = position_guard {
+            let starts = self.run().starts.clone();
+            let mut work = self.placed(|store| store.round_on(dispatcher, &guard, &starts));
+            self.run().body.queue_grown(&mut work);
+            request.emitted = true;
+            *schedule = LoopSchedule::InRound {
+                request,
+                kind: Round::Position(guard),
+            };
+            return (None, work);
         }
         let closing = rows
             || (!request.emitted
@@ -1210,10 +1213,10 @@ impl InductionStoreProducer {
         // readers, a nested loop's among them, and a reader that has not read what grew would
         // offer the nested loop none of the positions it brings.
         self.run().body.queue_grown(&mut work);
-        schedule.round = Some(ActiveRound {
+        *schedule = LoopSchedule::InRound {
             request,
             kind: Round::Closing,
-        });
+        };
         (None, work)
     }
 
@@ -1222,10 +1225,11 @@ impl InductionStoreProducer {
         &mut self,
         schedule: &mut LoopSchedule,
     ) -> (Request, RoundOutcome) {
-        let ActiveRound { request, kind } = schedule
-            .round
-            .take()
-            .expect("a loop steps one queued round");
+        let LoopSchedule::InRound { request, kind } =
+            std::mem::replace(schedule, LoopSchedule::BetweenRounds { rerun: None })
+        else {
+            unreachable!("a loop steps one queued round");
+        };
         let outcome = match kind {
             Round::Position(guard) => {
                 self.placed(|scope| scope.step_round(&guard));
@@ -1233,7 +1237,7 @@ impl InductionStoreProducer {
                     RoundOutcome::Select
                 } else {
                     // Retry the exact position when a later request wakes its wider coverage.
-                    schedule.rerun = Some(guard);
+                    *schedule = LoopSchedule::BetweenRounds { rerun: Some(guard) };
                     RoundOutcome::Park
                 }
             }
@@ -1652,6 +1656,49 @@ mod tests {
             assert_eq!(state.len(), 1, "one variable: {state:?}");
             state.into_values().next().expect("one variable")
         }
+    }
+
+    #[test]
+    fn a_woken_loop_retries_its_emitted_position_before_the_next_one() {
+        let compiled = Compiled::of(GUARDED_SUM);
+        let dispatcher = &compiled.dispatcher;
+        let pipeline = PipelineId(0);
+        let mut store = induction(&compiled.scope);
+        let mut schedule = LoopSchedule::default();
+        let coverage = keys_between(0, 2);
+        let first = keys_between(0, 0);
+        dispatcher.notify(pipeline, &coverage);
+        let request = dispatcher.claim_of(pipeline).unwrap();
+        let (_, work) = store.begin_shared(&mut schedule, dispatcher, request);
+        work.queue(dispatcher);
+        assert_eq!(schedule.step_guard(), Some(&first));
+
+        // Only the drive has run. Its next position is 1, but the body's decision for 0
+        // is still absent when the store steps it.
+        let local_driver = store.drive();
+        let driver = store.pipeline(local_driver);
+        let package = dispatcher
+            .claim_of(driver)
+            .expect("the drive has a package");
+        store.reach_local(local_driver, &mut |breaker, input| {
+            breaker.consume_in_pipeline(input, package.guard.clone());
+        });
+        dispatcher.acknowledge(package);
+        assert_eq!(store.next_round_position(), Some(vec![Value::UInt(1)]));
+        let (request, outcome) = store.complete_round(&mut schedule);
+        assert!(matches!(outcome, RoundOutcome::Park));
+        let (done, work) = store.queue_package_round(&mut schedule, dispatcher, request, outcome);
+        work.queue(dispatcher);
+        dispatcher.acknowledge(done.unwrap());
+        assert!(!schedule.has_request());
+
+        let body = store.body_mut();
+        body.offers.lock().unwrap().wake();
+        assert!(body.queue_offered(dispatcher, true));
+        let retry = dispatcher.claim_of(pipeline).unwrap();
+        let (_, work) = store.begin_shared(&mut schedule, dispatcher, retry);
+        work.queue(dispatcher);
+        assert_eq!(schedule.step_guard(), Some(&first));
     }
 
     /// A morsel of one position is one round, which decides the position; the round of the last
