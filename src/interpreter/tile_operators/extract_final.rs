@@ -403,7 +403,9 @@ impl Breaker for ExtractFinalProducer {
         answered.compact();
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
-        if state.final_tile.is_some() {
+        // A peer can extract the value and its reader can reclaim it during the pull.
+        // Completion survives that release even though the cached tile is gone.
+        if state.complete || self.obsolete_guard().is_universal() {
             self.source.release(upstream_guard);
             return;
         }
@@ -415,7 +417,7 @@ impl Breaker for ExtractFinalProducer {
 
     fn finish_parallel_input(&mut self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.obsolete_guard().is_universal() || state.final_tile.is_some() {
+        if self.obsolete_guard().is_universal() || state.complete {
             return;
         }
         self.source.release(self.source.tiling().universal_guard());
@@ -429,8 +431,7 @@ impl ExtractFinalProducer {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .final_tile
-            .is_some()
+            .complete
     }
 
     /// Release the rows beneath the greatest key merged, while the source is not released whole;
@@ -858,6 +859,75 @@ mod tests {
             assert_eq!(retained(&producer), 0, "a released cache holds nothing");
             assert_eq!(producer.read_in_pipeline(guard).cell_count(), 0);
         }
+    }
+
+    #[test]
+    fn a_late_empty_read_cannot_reopen_a_released_extraction() {
+        use crate::interpreter::tile_operators::test_helpers::{int_column, keys_between};
+        use std::{sync::mpsc, time::Duration};
+
+        struct Source {
+            base: ProducerBase,
+            entered: mpsc::SyncSender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl TileProducer for Source {
+            impl_producer_base!();
+
+            fn get_impl(&self, guard: TileGuard) -> Tile {
+                let mut tile = int_column(vec![0], Predicate::True);
+                tile.remove_guarded(self.obsolete_guard());
+                tile.compact();
+                tile.restrict_to(&guard.projection_for(self), self.tiling());
+                if guard == keys_between(1, 1) {
+                    self.entered.send(()).unwrap();
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+                tile
+            }
+
+            fn release_impl(&self, _: TileGuard) {}
+        }
+
+        let (entered, reading) = mpsc::sync_channel(0);
+        let (resume, paused) = mpsc::channel();
+        let output = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let input = Tiling::data_function(Extent::uint_range(3), output.clone());
+        let extract = ExtractFinalProducer::new(
+            ProducerBase::unowned(ExtractFinalProducer::alloc_id(), &output),
+            Box::new(Source {
+                base: ProducerBase::unowned(Source::alloc_id(), &input),
+                entered,
+                resume: Mutex::new(paused),
+            }),
+            None,
+        );
+        // Keys 1 and 2 are known empty. A later notification repeats key 1
+        // while the worker with the only live row at key 0 can still finish.
+        let empty = keys_between(1, 2);
+        let remaining = guard_minus(&input.universal_guard(), &empty);
+        extract.consume_impl(InputId::ONLY, empty);
+        std::thread::scope(|threads| {
+            let late = threads.spawn(|| extract.consume_impl(InputId::ONLY, keys_between(1, 1)));
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            extract.consume_impl(InputId::ONLY, remaining);
+            let whole = output.universal_guard();
+            assert_eq!(
+                extract.get(whole.clone()),
+                Tile::Scalar(ColumnValue::Ints(vec![0]))
+            );
+            extract.release(whole.clone());
+            resume.send(()).unwrap();
+            late.join().unwrap();
+            assert_eq!(extract.complete(), whole);
+            assert!(extract.final_guard().is_empty());
+            assert!(extract.get(whole).is_empty());
+        });
     }
 
     /// Terminal extraction selects the row at the greatest live key, not the last row: the value
