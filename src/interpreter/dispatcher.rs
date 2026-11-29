@@ -2922,6 +2922,89 @@ mod tests {
         );
     }
 
+    /// A fan-out may also have a subscriber outside the pipeline graph. It can record an
+    /// announcement under the same lock its reader uses to read a previously announced row.
+    #[test]
+    fn settlement_leaves_the_breaker_available_to_a_fan_out_subscriber() {
+        use crate::interpreter::SubscribeContext;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ProjectionSpyOp, first_breaker, ints_by_position, keys_between,
+        };
+        use crate::interpreter::tile_operators::{FanOut, Memo};
+        use std::sync::mpsc;
+
+        let ints = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let input = ProjectionSpyOp::new(ints_by_position(&[11, 21], true), ints.clone()).0;
+        let fan = FanOut::new(Arc::new(Memo::new(Arc::new(input))));
+        let mut cx = SubscribeContext::new();
+        let (entry, placement) = Entry::unplaced(ints.clone());
+        let reader = PipelineId(1);
+        placement.set(Some(reader));
+        let planned = fan
+            .slot()
+            .subscribe(ints.universal_guard(), Box::new(entry), &mut cx);
+        let breaker = first_breaker(&*planned).expect("the fan-out reads the memo");
+
+        let observations = Arc::new(Mutex::new(0));
+        let (entered, at_notification) = mpsc::channel();
+        let subscriber = {
+            let observations = observations.clone();
+            fan.slot().subscribe(
+                ints.universal_guard(),
+                Box::new(move || {
+                    entered.send(()).unwrap();
+                    *observations.lock().unwrap() += 1;
+                }),
+                &mut cx,
+            )
+        };
+        let source = PipelineId(0);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        let publish = || {
+            try_push_held(&dispatcher, [source], |_, call| {
+                call(&mut *breaker.write().unwrap(), InputId::ONLY);
+                true
+            })
+        };
+        breaker.write().unwrap().begin_run();
+        let first = keys_between(0, 0);
+        breaker
+            .write()
+            .unwrap()
+            .consume_in_pipeline(InputId::ONLY, first.clone());
+        assert!(matches!(publish(), Publication::Published));
+        at_notification.recv().unwrap();
+        breaker
+            .write()
+            .unwrap()
+            .consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
+
+        // The subscriber is reading its first observation while the next notification arrives.
+        // Probe the breaker before the real pull so a lock-order regression fails without hanging.
+        let observed = observations.lock().unwrap();
+        assert_eq!(*observed, 1);
+        thread::scope(|threads| {
+            let sending = threads.spawn(publish);
+            at_notification
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let available = breaker.try_read().is_ok();
+            let snapshot = available.then(|| subscriber.get(first.clone()));
+            drop(observed);
+            assert!(matches!(sending.join().unwrap(), Publication::Published));
+            let snapshot = snapshot
+                .expect("a settlement subscriber can read the memo while recording a notification");
+            assert_eq!(
+                crate::interpreter::tile_operators::test_helpers::int_entries(&snapshot),
+                [(0, 11)]
+            );
+        });
+        assert_eq!(*observations.lock().unwrap(), 2);
+    }
+
     #[test]
     fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;

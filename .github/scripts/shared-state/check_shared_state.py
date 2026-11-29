@@ -170,6 +170,8 @@ EXPECTED_EXCEPTIONS = [
     # not see.
     ("src/interpreter/tile_operators/dispatcher_tests.rs", "shared cell of `T`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `bool`"),
+    # The ordinary fan-out releases its slot lock before accessing the shared input producer.
+    ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
     # from the fan-out's state so a pull that re-enters through the store's recurrence finds it
     # borrowed and reads the snapshot, and the release region that waits for the current
