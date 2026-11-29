@@ -196,7 +196,6 @@ impl RoundWork {
 #[derive(Default)]
 pub struct Offered {
     intake: ScopeInput,
-    close: IntakeClose,
     /// Per inner pipeline, what pushes from outside the body brought it since the last round or
     /// attempt began ([`Entry::wake`]): the next round or attempt queues it there, so the pipeline
     /// reads what grew.
@@ -210,13 +209,19 @@ pub struct Offered {
 /// Ordinary requests consume each offered region. A parent-fed loop retains delivery evidence
 /// because the parent can give it the same row again in a closing round.
 enum ScopeInput {
-    Ordinary(Option<TileGuard>),
+    Ordinary {
+        pending: Option<TileGuard>,
+        close: IntakeClose,
+    },
     Parent(Box<ParentRows>),
 }
 
 impl Default for ScopeInput {
     fn default() -> Self {
-        Self::Ordinary(None)
+        Self::Ordinary {
+            pending: None,
+            close: IntakeClose::Open,
+        }
     }
 }
 
@@ -255,14 +260,21 @@ struct Retry {
 
 impl Offered {
     pub(super) fn has_work(&self) -> bool {
-        matches!(self.intake, ScopeInput::Ordinary(Some(_)))
-            || self.ready_retry().is_some()
-            || self.close == IntakeClose::Requested
+        matches!(
+            self.intake,
+            ScopeInput::Ordinary {
+                pending: Some(_),
+                ..
+            } | ScopeInput::Ordinary {
+                close: IntakeClose::Requested,
+                ..
+            }
+        ) || self.ready_retry().is_some()
     }
 
     pub(super) fn offer(&mut self, guard: TileGuard) {
         let region = match &mut self.intake {
-            ScopeInput::Ordinary(pending) => pending,
+            ScopeInput::Ordinary { pending, .. } => pending,
             ScopeInput::Parent(rows) => &mut rows.delivered,
         };
         *region = Some(match region.take() {
@@ -534,7 +546,7 @@ impl Body {
         let offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
         let ready_row = match &offered.intake {
             ScopeInput::Parent(rows) => rows.ready().is_some_and(|(ready, _)| !ready.is_empty()),
-            ScopeInput::Ordinary(_) => false,
+            ScopeInput::Ordinary { .. } => false,
         };
         ready_row || offered.ready_retry().is_some()
     }
@@ -558,7 +570,10 @@ impl Body {
 
     pub(super) fn take_rows_from_outer(&mut self, input: Tiling) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        let ScopeInput::Ordinary(delivered) = &mut offered.intake else {
+        let ScopeInput::Ordinary {
+            pending: delivered, ..
+        } = &mut offered.intake
+        else {
             unreachable!("a nested scope is attached once")
         };
         offered.intake = ScopeInput::Parent(Box::new(ParentRows {
@@ -572,8 +587,10 @@ impl Body {
     /// offered to it is queued.
     pub(super) fn close_after_reads(&self) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        if offered.close == IntakeClose::Open {
-            offered.close = IntakeClose::AfterReads;
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && *close == IntakeClose::Open
+        {
+            *close = IntakeClose::AfterReads;
         }
     }
 
@@ -582,10 +599,11 @@ impl Body {
     /// admission that misses the last count finds it on any later admission.
     fn intake(&self, dispatcher: &Dispatcher) -> std::sync::MutexGuard<'_, Offered> {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        if offered.close == IntakeClose::AfterReads
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && *close == IntakeClose::AfterReads
             && dispatcher.only_arrivals_remain(self.attached().pipeline)
         {
-            offered.close = IntakeClose::Requested;
+            *close = IntakeClose::Requested;
         }
         offered
     }
@@ -593,8 +611,10 @@ impl Body {
     /// Close the scope's pipeline once everything offered to it is queued.
     pub(super) fn close_offers(&self) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(offered.close, IntakeClose::Open | IntakeClose::AfterReads) {
-            offered.close = IntakeClose::Requested;
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && matches!(close, IntakeClose::Open | IntakeClose::AfterReads)
+        {
+            *close = IntakeClose::Requested;
         }
     }
 
@@ -613,6 +633,8 @@ impl Body {
         let mut offered = self.intake(dispatcher);
         // A parent-fed loop queues the rows its drive's source has delivered, and a ready retry
         // with them or alone. Its intake never closes the pipeline.
+        let idle = dispatcher.outstanding(pipeline) == 0;
+        let can_close = idle && offered.retry.is_none();
         let mut region = match &mut offered.intake {
             ScopeInput::Parent(rows) => rows.ready().and_then(|(ready, rest)| {
                 if ready.is_empty() {
@@ -621,18 +643,20 @@ impl Body {
                 rows.held = (!rest.is_empty()).then_some(rest);
                 Some(ready)
             }),
-            ScopeInput::Ordinary(pending) if ready && reads_ready => pending.take(),
-            ScopeInput::Ordinary(_) => return false,
+            ScopeInput::Ordinary { pending, close } => {
+                if !ready || !reads_ready {
+                    return false;
+                }
+                // A request can park positions even after its last input arrived.
+                if *close == IntakeClose::Requested && pending.is_none() && can_close {
+                    *close = IntakeClose::Closed;
+                    drop(offered);
+                    dispatcher.close(pipeline);
+                    return true;
+                }
+                pending.take()
+            }
         };
-        // The pipeline stays open while a request is queued or running, which may leave positions
-        // waiting for inputs, and while any wait: what an input brings queues the request that
-        // runs them.
-        let idle = dispatcher.outstanding(pipeline) == 0;
-        let closing = matches!(offered.intake, ScopeInput::Ordinary(_))
-            && offered.close == IntakeClose::Requested
-            && idle
-            && region.is_none()
-            && offered.retry.is_none();
         // An ordinary request already queued on this ordered pipeline takes the retry when it
         // begins. Enqueueing a separate package behind it would revisit the same positions twice.
         if idle && let Some(retry) = offered.ready_retry() {
@@ -641,20 +665,12 @@ impl Body {
                 None => retry.clone(),
             });
         }
-        if region.is_none() && !closing {
-            return false;
-        }
-        if closing {
-            offered.close = IntakeClose::Closed;
-        }
         drop(offered);
         if let Some(region) = region {
             dispatcher.queue_for(pipeline, &region);
+            return true;
         }
-        if closing {
-            dispatcher.close(pipeline);
-        }
-        true
+        false
     }
 
     /// Whether anything offered is not queued yet.
@@ -1368,6 +1384,11 @@ mod tests {
         let row = keys_between(0, 0);
         body.offer(&row);
         body.take_rows_from_outer(input);
+        body.close_offers();
+        assert!(
+            !body.has_offers(&compiled.dispatcher),
+            "the parent owns this intake's close"
+        );
         assert!(!body.queue_offered(&compiled.dispatcher, true));
         for _ in 0..2 {
             body.hold_row(&row);
