@@ -4055,7 +4055,9 @@ mod tests {
         let mut expr = crate::ccl::uniquify::run(expr);
         crate::ccl::infer::infer(
             &mut expr,
-            &mut crate::ccl::infer::TypeInferenceContext::new(),
+            &mut crate::ccl::infer::TypeInferenceContext::with_instances(
+                crate::ccl::lower::std_instances(),
+            ),
         )
         .expect("fixture should type-check");
         expr

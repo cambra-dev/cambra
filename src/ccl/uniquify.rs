@@ -786,18 +786,18 @@ mod tests {
     use super::*;
     use crate::ccl::Duplicate;
     use crate::ccl::Occurrence;
-    use crate::ccl::lower::{LoweringContext, lower_stmts};
     use crate::ccl::{Expr, Lit, Refinement};
     use crate::chl_parser::ModulePath;
 
     /// Parse and lower a CHL program, *without* uniquifying.
     fn lower_only(code: &str) -> Expr {
-        let mut ctx = LoweringContext::default();
-        let root = chl_parser::FileId::ROOT;
-        let module = chl_parser::parse_module(root, code)
+        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
             .into_result()
             .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut ctx);
+        let lowered = crate::ccl::lower::test_helpers::lower_stmts(
+            &module,
+            &mut crate::ccl::lower::test_helpers::std_context(),
+        );
         assert!(lowered.errors.is_empty(), "{:?}", lowered.errors);
         lowered.value.expect("lowering produced no value")
     }

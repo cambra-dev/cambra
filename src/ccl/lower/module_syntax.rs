@@ -640,13 +640,13 @@ impl Refusals {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{LoweringContext, lower_stmts, test_helpers::parse_module};
+    use super::super::test_helpers::{lower_stmts, parse_module, std_context};
     use indoc::indoc;
 
     /// Each refusal of `src`, as the source text its span covers and its
     /// message.
     fn refusals(src: &str) -> Vec<(String, String)> {
-        let result = lower_stmts(&parse_module(src), &mut LoweringContext::default());
+        let result = lower_stmts(&parse_module(src), &mut std_context());
         assert!(
             result.value.is_none(),
             "a module using module syntax lowers nothing"

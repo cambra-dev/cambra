@@ -5625,7 +5625,7 @@ mod review_tests {
         // Our stack seeds the blame cursor at construction; this unit test has no
         // enclosing tree, so the predicate term itself is the root to blame.
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), shared.node_id());
-        ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let d1 = ctx.fresh();
         let d2 = ctx.fresh();
         emit_bare_predicate(&mut r1, &d1, &mut ctx).expect("first occurrence types");
@@ -5665,7 +5665,7 @@ mod review_tests {
             TypedExpr::lit(Lit::Int(0)),
         );
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
-        ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         emit_node(&mut expr, &mut ctx).expect("`1 > 0` types");
         let empty =
             |e: &Expr| holds_empty_set(&e.capabilities) && holds_empty_set(&e.own_capabilities);
@@ -5699,7 +5699,7 @@ mod review_tests {
                 body,
             );
             let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
-            ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
+            ctx.instances = Rc::new(crate::ccl::lower::std_instances());
             // A transactional variable is run-owned: the root scope binds it, as a run does.
             ctx.enter_run_owned(&expr);
             emit_node(&mut expr, &mut ctx).expect("the declaration types");

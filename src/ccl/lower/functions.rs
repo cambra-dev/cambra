@@ -865,8 +865,8 @@ pub(super) fn lower_function_body(
 
 #[cfg(test)]
 mod tests {
+
     use super::super::test_helpers::*;
-    use super::super::*;
     use crate::ccl::symbolic::symbolic;
     use rstest::rstest;
 
@@ -910,7 +910,7 @@ mod tests {
     )]
     fn a_refinement_may_reference_a_binder_outside_the_parameter_list(#[case] code: &str) {
         let stmts = parse_module(code);
-        lower_stmts(&stmts, &mut LoweringContext::default())
+        lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering accepts a reference to a binder outside the parameter list");
     }
@@ -938,7 +938,7 @@ mod tests {
     )]
     fn test_lower_function_def(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);

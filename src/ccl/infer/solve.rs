@@ -6171,17 +6171,18 @@ mod tests {
     /// Clones `infer` makes of generalized definitions in `code`.
     fn inference_clones(code: &str) -> usize {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lower");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lower");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::uniquify::run(lowered),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let clones = super::clone_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok();
@@ -7070,7 +7071,7 @@ mod predicate_resolution_tests {
                 &mut expr,
                 Default::default(),
                 Default::default(),
-                InstanceTable::std(),
+                Rc::new(crate::ccl::lower::std_instances()),
                 Default::default(),
             )
             .is_empty()
@@ -7099,7 +7100,7 @@ mod predicate_resolution_tests {
             &mut expr,
             Default::default(),
             Default::default(),
-            InstanceTable::std(),
+            Rc::new(crate::ccl::lower::std_instances()),
             Default::default(),
         );
     }

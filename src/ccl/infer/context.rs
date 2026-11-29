@@ -5608,7 +5608,7 @@ mod tests {
     #[test]
     fn fresh_variables_carry_the_live_telescope() {
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), NodeId::fresh());
-        ctx.instances = InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let k = Name::raw("k");
         let n = Name::raw("n");
         let inside = ctx.scoped(&k, &Type::Hole, |c| {
@@ -5635,7 +5635,7 @@ mod tests {
     #[test]
     fn an_unnamed_annotation_adopts_the_inferred_pi_binder() {
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), NodeId::fresh());
-        ctx.instances = InstanceTable::std();
+        ctx.instances = Rc::new(crate::ccl::lower::std_instances());
         let k = Name::raw("__gb_k");
         let codomain = Type::infer(&mut ctx.solver);
         let inferred = Type::pi_kinded_in(
