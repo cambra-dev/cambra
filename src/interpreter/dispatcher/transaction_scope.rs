@@ -47,8 +47,9 @@ pub(super) struct WriterRun {
 /// scope's own cell (`Scope::Writer` in `scope.rs`).
 #[derive(Default)]
 pub(super) enum WriterPhase {
+    /// No attempt or drain is active. The dispatcher owns the closed pipeline.
     #[default]
-    Idle,
+    Inactive,
     Attempt {
         /// The outstanding request, or `None` for the final attempt.
         request: Option<WorkPackage>,
@@ -57,7 +58,6 @@ pub(super) enum WriterPhase {
     },
     /// The final attempt has settled and the inner sources and step have closed.
     Draining,
-    Finished,
 }
 
 impl WriterPhase {
@@ -159,7 +159,7 @@ impl WriterRun {
             return None;
         }
         let pipeline = self.body.finished_pipeline(dispatcher)?;
-        *phase = WriterPhase::Finished;
+        *phase = WriterPhase::Inactive;
         Some(pipeline)
     }
 }
@@ -217,7 +217,7 @@ impl CommitProducer {
     ) {
         let input = self.writer_input(writer);
         assert!(
-            matches!(phase, WriterPhase::Idle),
+            matches!(phase, WriterPhase::Inactive),
             "a writer completes its request before another starts"
         );
         self.begin_delivery(input);
@@ -309,7 +309,7 @@ impl CommitProducer {
         writer: usize,
     ) {
         assert!(
-            matches!(phase, WriterPhase::Idle),
+            matches!(phase, WriterPhase::Inactive),
             "a writer finishes after its requests settle"
         );
         let whole = self

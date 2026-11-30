@@ -3255,7 +3255,7 @@ mod tests {
         let step = dispatcher.add_pipeline(inner.clone().collect());
         dispatcher.take_arrivals(step);
         writer.body.attach(scope, base, step);
-        let mut phase = transaction_scope::WriterPhase::Idle;
+        let mut phase = transaction_scope::WriterPhase::Inactive;
         assert_eq!(writer.take_finish(&mut phase, &dispatcher), None);
         writer.drain(&mut phase, &dispatcher);
         loop {
