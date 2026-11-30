@@ -2797,6 +2797,76 @@ mod map_aggregate_projection_tests {
     }
 
     #[test]
+    fn a_sole_member_accepts_a_late_scalar_while_its_collection_grows() {
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let element = Tiling::Record(
+            [
+                (
+                    "history".into(),
+                    Tiling::data_function(Extent::uint_range(4), scalar.clone()),
+                ),
+                ("code".into(), scalar),
+            ]
+            .into(),
+        );
+        let record = |keys: Vec<u64>, items: Vec<i64>, code: Vec<i64>| {
+            Tile::record(
+                [
+                    (
+                        "history".into(),
+                        Tile::data_function(
+                            ColumnValue::UInts(keys),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(items))),
+                            Predicate::False,
+                            BitSet::new(),
+                        ),
+                    ),
+                    ("code".into(), Tile::Scalar(ColumnValue::Ints(code))),
+                ]
+                .into(),
+            )
+        };
+        let output = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sole,
+                accumulator: Box::new(element),
+            },
+        );
+        // Both deliveries name member 1 of group 0.
+        let delivery = |value: Tile, complete: Predicate| {
+            Tile::data_function(
+                ColumnValue::UInts(vec![0]),
+                Box::new(Tile::data_function(
+                    ColumnValue::UInts(vec![1]),
+                    Box::new(value),
+                    complete.clone(),
+                    BitSet::new(),
+                )),
+                complete,
+                BitSet::new(),
+            )
+        };
+        let mut state = MapAggregateState::new(AggregateKind::Sole);
+        let release = output.empty_guard();
+        state.fold(
+            &delivery(record(vec![0], vec![10], vec![]), Predicate::False),
+            &output,
+            &release,
+        );
+        let stated = state.fold(
+            &delivery(record(vec![1], vec![20], vec![42]), Predicate::True),
+            &output,
+            &release,
+        );
+        let answer = state.build(&stated, &Projection::Everything, &output);
+        let Tile::Aggregation { accumulator, .. } = answer.deepest_values() else {
+            panic!("expected one Sole group")
+        };
+        assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+    }
+
+    #[test]
     fn a_sole_group_waiting_for_its_member_does_not_shift_a_ready_groups_row() {
         let keys = Extent::uint_range(2);
         let element =
@@ -4651,7 +4721,7 @@ impl GroupAccumulator {
 
     /// Take `element`, a delivery of member `member`'s element, stated within its own path: the
     /// element grown where it is the member held, merging its collections by key and keeping its
-    /// plain values as held, and otherwise a new element, which the law accepts only as the
+    /// plain values once delivered, and otherwise a new element, which the law accepts only as the
     /// group's first.
     fn add_element(&mut self, kind: AggregateKind, element: Tile, member: &[Value]) {
         let GroupAccumulator::Element {
@@ -4662,23 +4732,41 @@ impl GroupAccumulator {
             unreachable!("only a `Sole` group over elements holding a collection takes an element")
         };
         if held.as_deref() == Some(member) {
-            match (tile, element) {
-                (Tile::Record { fields, .. }, Tile::Record { fields: grown, .. }) => {
-                    for (name, field) in grown {
-                        if field.holds_a_level()
-                            && let Some(held) = fields.get_mut(&name)
-                        {
-                            held.merge(field);
-                        }
-                    }
-                }
-                (tile, grown) if grown.holds_a_level() => tile.merge(grown),
-                _ => {}
-            }
+            Self::extend_member(tile, element);
             return;
         }
         let rows = element.rows();
         kind.accumulate(tile, &element, 0, rows);
         *held = Some(member.to_vec());
+    }
+
+    /// A delivery of the same single member can fill a field for the first time.
+    /// Keep a present plain value, and merge new collection keys under that member.
+    fn extend_member(held: &mut Tile, incoming: Tile) {
+        match (held, incoming) {
+            (
+                Tile::Record { fields, absent },
+                Tile::Record {
+                    fields: added,
+                    absent: missing,
+                },
+            ) => {
+                for (name, value) in added {
+                    if missing.get(&name).is_some_and(|rows| rows.contains(0)) {
+                        continue;
+                    }
+                    if value.rows() != 0 {
+                        absent.remove(&name);
+                    }
+                    Self::extend_member(
+                        fields.get_mut(&name).expect("same member record shape"),
+                        value,
+                    );
+                }
+            }
+            (held, value) if value.holds_a_level() => held.merge(value),
+            (held, value) if held.rows() == 0 && value.rows() != 0 => *held = value,
+            _ => {}
+        }
     }
 }
