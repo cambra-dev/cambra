@@ -100,13 +100,9 @@ struct FanOutShared {
     /// ([`FanOutSlot::subscribe`]). They hold the reclamation intersection back until the
     /// handover settles ([`FanOut::settle_handover`]), so nothing a replacement still reads is
     /// reclaimed in between.
-    retired: Vec<RetiredSlot>,
-    /// Whether a version handover is open: from [`FanOut::reopen`] until
-    /// [`FanOut::settle_handover`]. While it is, a slot that dies keeps its guard in the
-    /// reclamation intersection where it served a reader
-    /// ([`counted_slots`](Self::counted_slots)). A replacement for that reader may subscribe
-    /// later in the same handover and start at that guard.
-    handing_over: bool,
+    /// `Some` from reopen until settle, even if every slot was live at reopen. A named
+    /// slot that dies during that interval still constrains reclamation.
+    retired: Option<Vec<RetiredSlot>>,
     /// Re-entrancy bookkeeping for cyclic op graphs.  `None` for non-cyclic
     /// fan-outs (the overwhelming majority); `Some` only when constructed
     /// via [`FanOut::new_cyclic`].
@@ -213,6 +209,7 @@ impl FanOutShared {
             .chain(
                 self.retired
                     .iter()
+                    .flatten()
                     .map(|slot| (&slot.guard, slot.history.as_ref())),
             )
             .find(|(_, history)| serves(&history.names, reader))
@@ -222,14 +219,19 @@ impl FanOutShared {
         self.slots
             .iter_mut()
             .filter_map(|slot| slot.history.as_deref_mut())
-            .chain(self.retired.iter_mut().map(|slot| slot.history.as_mut()))
+            .chain(
+                self.retired
+                    .iter_mut()
+                    .flatten()
+                    .map(|slot| slot.history.as_mut()),
+            )
     }
 
     /// A dead named slot can still be replaced while the handover is open.
     fn counted_slots(&self) -> impl Iterator<Item = &Subscription> {
         self.slots.iter().filter(|slot| {
             slot.live()
-                || (self.handing_over
+                || (self.retired.is_some()
                     && slot
                         .history
                         .as_ref()
@@ -250,11 +252,12 @@ impl FanOutShared {
                 next += 1;
                 return true;
             }
-            if let Some(mut history) = slot.history.take()
+            if let Some(retired) = &mut self.retired
+                && let Some(mut history) = slot.history.take()
                 && !history.names.is_empty()
             {
                 history.unannounced = None;
-                self.retired.push(RetiredSlot {
+                retired.push(RetiredSlot {
                     guard: slot.release.union(&self.released),
                     history,
                 });
@@ -589,8 +592,7 @@ impl FanOut {
             producer: None,
             slots: Vec::new(),
             released: tiling.empty_guard(),
-            retired: Vec::new(),
-            handing_over: false,
+            retired: None,
             reentrancy,
 
             source_producers: Vec::new(),
@@ -786,7 +788,7 @@ impl FanOut {
             .slots
             .iter()
             .filter_map(|s| s.history.as_deref())
-            .chain(shared.retired.iter().map(|s| s.history.as_ref()))
+            .chain(shared.retired.iter().flatten().map(|s| s.history.as_ref()))
             .map(|h| h.names.len())
             .max()
             .unwrap_or(0)
@@ -829,9 +831,8 @@ impl FanOut {
     /// has subscribed and started at its predecessor's release.
     pub fn settle_handover(&self) {
         let mut shared = self.shared.borrow_mut();
+        shared.retired = None;
         shared.compact();
-        shared.retired.clear();
-        shared.handing_over = false;
     }
 
     /// The name of every producer registered with a data source from inside
@@ -853,8 +854,8 @@ impl FanOut {
     pub fn reopen(&self) {
         *self.used.borrow_mut() = false;
         let mut shared = self.shared.borrow_mut();
+        shared.retired.get_or_insert_default();
         shared.compact();
-        shared.handing_over = true;
     }
 }
 
@@ -1543,7 +1544,7 @@ fn release_shared(shared_rc: &Rc<RefCell<FanOutShared>>) {
     let mut guards = shared
         .counted_slots()
         .map(|slot| &slot.release)
-        .chain(shared.retired.iter().map(|r| &r.guard));
+        .chain(shared.retired.iter().flatten().map(|r| &r.guard));
     let Some(first) = guards.next() else {
         return;
     };
@@ -2359,8 +2360,12 @@ mod tests {
     /// offer is released. A replacement that subscribes first releases past it, and a later
     /// replacement still starts at its predecessor's release. Once the handover settles, the dead
     /// slots stop counting.
-    #[test]
-    fn a_slot_that_dies_during_the_handover_holds_reclamation_back_until_it_settles() {
+    #[rstest::rstest]
+    #[case::sibling_survives(false)]
+    #[case::sibling_rebuilt(true)]
+    fn a_slot_that_dies_during_the_handover_holds_reclamation_back_until_it_settles(
+        #[case] rebuild_sibling: bool,
+    ) {
         let fan = keyed_fan();
         let mut sched = SubscribeContext::new();
         let (ahead, behind) = (a_reader(), a_reader());
@@ -2369,11 +2374,14 @@ mod tests {
         ahead_read.release(released_through(9));
         behind_read.release(released_through(4));
         fan.reopen();
-        drop(ahead_read);
         drop(behind_read);
-
-        let mut ahead_again = read_by(&fan, a_reader(), Some(ahead), &mut sched);
-        ahead_again.release(released_through(10));
+        let mut ahead_read = if rebuild_sibling {
+            drop(ahead_read);
+            read_by(&fan, a_reader(), Some(ahead), &mut sched)
+        } else {
+            ahead_read
+        };
+        ahead_read.release(released_through(10));
         assert_eq!(fan.shared.borrow().released, released_through(4));
         let behind_again = a_reader();
         let mut behind_read_again = read_by(&fan, behind_again, Some(behind), &mut sched);
