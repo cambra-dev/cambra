@@ -1710,9 +1710,14 @@ takes no `Vars`: `Type::pi` reads through a `Closed`, and `Type::pi_in` through 
 `Vars`. A check outside every run that solves, such as a subtype check or an instance search, runs
 in a `Solver` of its own.
 
-A rendering without its run, a type's `Display`, takes `Solver::detached()`, through which each
-variable reads as minted, with nothing recorded on it. The rendering may mint variables of its own,
-as resolving a type does, and record on those; recording on any other variable through it panics.
+A rendering takes a `RenderCtx` (`ty.rs`), which reads through a solver for each rendering question
+and never hands the solver out. Inside a run it reads through the run's, so a type renders what the
+run has recorded on its variables (`symbolic_in`, `Type::rendered_in`,
+`chl_print::Writer::ty_with`). A rendering without its run, a type's `Display`, takes
+`RenderCtx::detached()`. Its solver is detached: each variable reads through it as minted, with
+nothing recorded on it. The rendering may mint variables of its own, as resolving a type does, and
+record on those; recording on any other variable through it panics. `RenderCtx::detached` is the
+only code that makes a detached solver, so no pass other than a rendering reads through one.
 
 #### A run closes what it hands back
 
