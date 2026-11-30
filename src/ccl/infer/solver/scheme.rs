@@ -516,7 +516,7 @@ pub struct FreshenCache {
     /// constrained apart: a kind forced to `Data` at one use stays open at another, and a
     /// `String` use of `λ 𝑥 → 𝑥 + 1` does not narrow the `Int` use's obligation. A copy is
     /// recorded before the original's state is copied into it, so a cycle reaches the copy.
-    pub copies: HashMap<HeldKey, Held>,
+    pub copies: HashMap<HeldKey, CopyEntry>,
     /// Ordering copies whose operands are still being built.
     pub(crate) orderings_building: Vec<HeldKey>,
     /// Own capability entries that reach an ordering copy still being built.
@@ -592,6 +592,31 @@ pub struct FreshenCache {
         crate::ccl::ty::TypeParamId,
         (Rc<crate::ccl::ty::TypeParam>, Vec<crate::ccl::Name>, Type),
     >,
+    /// Fixed-field dependencies, each minted with its holder's fixed part, before the holder,
+    /// and installed once the holder is registered. Minting reads no recorded state.
+    pub(crate) pending_installation: Vec<Held>,
+    /// Type-variable records can wait until other records have named their copies.
+    /// Draining them at the outermost copy bounds the stack by type structure, not
+    /// by the length of the solver's bound graph.
+    pub(crate) deferred_installation: std::collections::VecDeque<Held>,
+    pub(crate) installing: bool,
+}
+
+/// A recorded copy's lifecycle, in the same map that makes it reachable.
+/// Proof copies and handles seeded by a caller are installed directly.
+pub enum CopyEntry {
+    Minting,
+    Minted(Held),
+    Installing(Held),
+    Installed(Held),
+}
+impl CopyEntry {
+    fn held(&self) -> Option<&Held> {
+        match self {
+            Self::Minting => None,
+            Self::Minted(held) | Self::Installing(held) | Self::Installed(held) => Some(held),
+        }
+    }
 }
 
 pub(crate) struct WaitingOrdering {
@@ -667,13 +692,16 @@ impl FreshenCache {
     pub fn copy_of<K: HeldKind + Clone>(&self, original: &K) -> Option<K> {
         self.copies
             .get(&original.held_key())
+            .and_then(CopyEntry::held)
             .and_then(K::from_held)
             .cloned()
     }
 
     /// Record `copy` as this freshening's copy of `original`.
     pub fn record_copy<K: HeldKind>(&mut self, original: &K, copy: K) {
-        let previous = self.copies.insert(original.held_key(), copy.into_held());
+        let previous = self
+            .copies
+            .insert(original.held_key(), CopyEntry::Installed(copy.into_held()));
         debug_assert!(
             previous.is_none(),
             "{:?} was copied twice by one freshening: a copy is registered before anything is \
@@ -686,7 +714,7 @@ impl FreshenCache {
     pub fn copies<K: HeldKind + Clone>(&self) -> impl Iterator<Item = (HeldKey, K)> + '_ {
         self.copies
             .iter()
-            .filter_map(|(key, held)| K::from_held(held).map(|k| (*key, k.clone())))
+            .filter_map(|(key, entry)| K::from_held(entry.held()?).map(|k| (*key, k.clone())))
     }
 
     /// The name a copied function, dependent-tuple or family binder `n` takes in this copy. An
@@ -1112,7 +1140,7 @@ fn freshen_filter_item(
     }
 }
 
-/// A copy of a capability variable carries its own capabilities, incoming edges and bounds.
+/// A copy of a capability variable carries its own capabilities, its edges and its bounds.
 impl Copied for Capabilities {
     fn copy_fixed(
         _solver: &mut Solver,
@@ -1190,6 +1218,16 @@ impl Copied for Capabilities {
             let filter = freshen_filter(solver, lim, filter, target, cache);
             copy.flows_from(solver, &source, filter);
         }
+        // An edge into a variable this freshening leaves in place, an enclosing scope's, is the
+        // copy's too: what the copy holds flows there as what the original holds does. An edge
+        // into a variable this freshening copies comes across with that copy's incoming edges.
+        for (sink, filter) in original.outgoing(solver) {
+            if cache.copy_of(&sink).is_some() || sink.level(solver) > lim {
+                continue;
+            }
+            let filter = freshen_filter(solver, lim, filter, target, cache);
+            sink.flows_from(solver, copy, filter);
+        }
         // Each use answers the bounds the definition states: a use's arguments can add capabilities
         // its copy holds and the definition's variable never does. A part a parameter stands in
         // admits whatever the use passes there, and the definition was checked against it, less
@@ -1227,6 +1265,10 @@ impl Copied for Capabilities {
 
 /// A sort of solver variable a freshening copies ([`copy_var`]).
 trait Copied: Recorded {
+    /// Whether copying other values can read this variable's installed state.
+    /// Kind copies bind witness names, for example, before a type names them.
+    const INSTALL_IMMEDIATELY: bool = true;
+
     /// What the copy of `original` carries besides what every variable has, made before the copy
     /// is minted at `level` in `telescope`.
     fn copy_fixed(
@@ -1265,13 +1307,102 @@ fn copy_var<V: Copied>(
 where
     Rc<SolverVar<V>>: HeldKind,
 {
+    let outermost = !cache.installing;
+    cache.installing = true;
+    let ahead = cache.pending_installation.len();
     let copy = mint_copy(solver, lim, original, target, cache);
-    V::copy_recorded(solver, lim, original, &copy, target, cache);
+    // The holder is registered before any of its fixed-field dependencies' records may reach
+    // it.
+    for dependency in cache.pending_installation.split_off(ahead) {
+        install_held(solver, lim, &dependency, target, cache);
+    }
+    if V::INSTALL_IMMEDIATELY {
+        install_copy(solver, lim, original, target, cache);
+    } else {
+        cache
+            .deferred_installation
+            .push_back(original.clone().into_held());
+    }
+    if outermost {
+        while let Some(pending) = cache.deferred_installation.pop_front() {
+            install_held(solver, lim, &pending, target, cache);
+        }
+        cache.installing = false;
+    }
     copy
 }
 
-/// Mint and register a copy without reading its recorded state. Where one variable holds another
-/// in its fixed part, this is the only operation it may perform before its own copy is registered.
+/// Mint a fixed-field dependency, without installing what it records.
+fn mint_dependency<V: Copied>(
+    solver: &mut Solver,
+    lim: Level,
+    original: &Rc<SolverVar<V>>,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> Rc<SolverVar<V>>
+where
+    Rc<SolverVar<V>>: HeldKind + Clone,
+{
+    if let Some(existing) = cache.copy_of(original) {
+        return existing;
+    }
+    if original.level(solver) <= lim {
+        return Rc::clone(original);
+    }
+    let copy = mint_copy(solver, lim, original, target, cache);
+    cache
+        .pending_installation
+        .push(original.clone().into_held());
+    copy
+}
+
+fn install_held(
+    solver: &mut Solver,
+    lim: Level,
+    held: &Held,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) {
+    match held {
+        Held::Infer(v) => install_copy(solver, lim, v, target, cache),
+        Held::FunKind(k) => install_copy(solver, lim, k, target, cache),
+        Held::Capability(c) => install_copy(solver, lim, c, target, cache),
+        Held::Ordering(_) | Held::Obligation(_) => {
+            unreachable!("only solver variables have fixed fields")
+        }
+    }
+}
+
+fn install_copy<V: Copied>(
+    solver: &mut Solver,
+    lim: Level,
+    original: &Rc<SolverVar<V>>,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) where
+    Rc<SolverVar<V>>: HeldKind + Clone,
+{
+    let key = original.held_key();
+    let copy = cache
+        .copy_of(original)
+        .expect("installation follows registration");
+    let previous = cache
+        .copies
+        .insert(key, CopyEntry::Installing(copy.clone().into_held()));
+    assert!(
+        matches!(previous, Some(CopyEntry::Minted(_))),
+        "a solver-variable copy installs its recorded state exactly once"
+    );
+    V::copy_recorded(solver, lim, original, &copy, target, cache);
+    let previous = cache
+        .copies
+        .insert(key, CopyEntry::Installed(copy.into_held()));
+    assert!(matches!(previous, Some(CopyEntry::Installing(_))));
+}
+
+/// The first half of [`copy_var`]: the copy of `original` minted and registered, with nothing
+/// recorded on it yet. A variable whose fixed part holds another variable mints that one's copy
+/// here and records on it once its own copy is registered.
 fn mint_copy<V: Copied>(
     solver: &mut Solver,
     lim: Level,
@@ -1282,11 +1413,19 @@ fn mint_copy<V: Copied>(
 where
     Rc<SolverVar<V>>: HeldKind,
 {
+    let key = original.held_key();
+    assert!(
+        cache.copies.insert(key, CopyEntry::Minting).is_none(),
+        "a fixed-field dependency cannot cycle before registration"
+    );
     let level = target.level_of(original.level(solver));
     let telescope = cache.copied_telescope(&original.telescope);
     let fixed = V::copy_fixed(solver, lim, original, level, &telescope, target, cache);
     let copy = SolverVar::mint(solver, level, telescope, fixed, V::State::default());
-    cache.record_copy(original, Rc::clone(&copy));
+    let previous = cache
+        .copies
+        .insert(key, CopyEntry::Minted(Rc::clone(&copy).into_held()));
+    assert!(matches!(previous, Some(CopyEntry::Minting)));
     copy
 }
 
@@ -1301,7 +1440,7 @@ fn freshen_held(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Held {
-    if let Some(copy) = cache.copies.get(&held.key()) {
+    if let Some(copy) = cache.copies.get(&held.key()).and_then(CopyEntry::held) {
         return copy.clone();
     }
     if !held_above(solver, lim, held) {
@@ -1357,17 +1496,17 @@ fn held_above(solver: &mut Solver, lim: Level, held: &Held) -> bool {
     }
 }
 
-/// A copy of a funkind variable carries its construction stamp, its binders renamed, every edge
-/// and what it was built over, and records the original it copies.
+/// A copy of a funkind variable carries its construction stamp, its binders renamed and every
+/// edge, and records the original it copies.
 impl Copied for FunKind {
     fn copy_fixed(
-        _solver: &mut Solver,
-        _lim: Level,
+        solver: &mut Solver,
+        lim: Level,
         original: &Rc<FunKindVar>,
         _level: Level,
         _telescope: &Telescope,
-        _target: FreshenLevel,
-        _cache: &mut FreshenCache,
+        target: FreshenLevel,
+        cache: &mut FreshenCache,
     ) -> crate::ccl::ty::FunKindVarFixed {
         // An annotation's funkind hole is normalized away before inference, so no funkind
         // variable a freshening copies is one.
@@ -1375,7 +1514,16 @@ impl Copied for FunKind {
             !original.is_hole(),
             "a run's funkind variable is never a hole"
         );
-        original.fixed.clone()
+        let fixed = original.fixed.clone();
+        // A proxy's copy binds the binders of its binders owner's copy, or of the binders owner
+        // itself where the freshening leaves it in place: the copied function type it stands in
+        // names those binders.
+        match original.binders_of() {
+            Some(owner) => {
+                fixed.binding_binders_of(mint_dependency(solver, lim, owner, target, cache))
+            }
+            None => fixed,
+        }
     }
 
     fn copy_recorded(
@@ -1393,15 +1541,16 @@ impl Copied for FunKind {
             // Not a hole, and stamped as the original was at construction (`copy_fixed`).
             hole: (),
             minted: (),
+            // The copy of the binders owner, or the binders owner itself where it stays
+            // (`copy_fixed`).
+            binders_of: (),
             // Minted by this solver.
             home: (),
             // The target's level for the original's.
             level: (),
             // The stamp, the binders and every edge, below.
             bounds: (),
-            // Memos of what the funkind variable resolved to, recomputed for the copy when it is
-            // read.
-            resolved_at: (),
+            // A memo of the variable's component, recomputed for the copy when it is read.
             component_at: (),
             // A copy's witness positions belong to its own graph, so start without the cache.
             binder_positions_at: (),
@@ -1410,11 +1559,8 @@ impl Copied for FunKind {
         // definition site acquires later must not reach this instantiation, which a fresh `uid`
         // with copied state gives and a shared variable would not.
         //
-        // All four, because all four are what the definition said: the construction stamp
-        // (`fresh_data`'s `Data`, which no edge spells), the bounds on either side, and what the
-        // collection was built over — a comprehension's instantiation binds one position per
-        // position of its sources exactly as the definition does, and a copy that drops the
-        // relation is a collection of unknown width that defaults to a compute function.
+        // All three, because all three are what the definition said: the construction stamp
+        // (`fresh_data`'s `Data`, which no edge spells) and the bounds on either side.
         if original.stamped(solver) == crate::ccl::ty::KindPin::Data {
             copy.stamp_data(solver);
         }
@@ -1507,10 +1653,6 @@ impl Copied for FunKind {
                 }
                 copy.record_under(solver, neighbor, lower, edge);
             }
-        }
-        for src in original.built_over(solver).into_iter().rev() {
-            let kind = freshen_fun_kind(solver, &src, lim, target, cache);
-            copy.contributes_first(solver, kind);
         }
         // **And recorded on the copy**, not only in this walk's cache. The cache rewrites the
         // references this instantiation carries and is then gone; a reference written in the
@@ -2174,6 +2316,8 @@ fn read_shared_under(solver: &mut Solver, ty: &mut Type, renames: &crate::ccl::s
 /// minted, and its bounds, kinding constraints, watches and suspended memberships, copied once
 /// it is registered.
 impl Copied for Type {
+    const INSTALL_IMMEDIATELY: bool = false;
+
     fn copy_fixed(
         solver: &mut Solver,
         lim: Level,
@@ -2201,8 +2345,8 @@ impl Copied for Type {
             opaque: (),
             // Freshened in `copy_recorded`, lower, upper and type kinds.
             bounds: (),
-            // The original's funkind variable freshened (below), related by
-            // `relate_kind_copy`.
+            // A copy of the original's funkind variable, minted below and recorded on in
+            // `copy_recorded`.
             fun_kind: (),
             // Freshened, each obligation's frames copied (`freshen_watches`).
             watches: (),
@@ -2224,18 +2368,7 @@ impl Copied for Type {
         // that reached it; over a kind the cache does not know, the copied bounds arrive spelled
         // in *their* copies' binders with nothing relating those to the copy's own, and a Σ then
         // materializes declaring one name and referencing another.
-        //
-        // Minted without its records by [`mint_copy`] and related in
-        // [`FreshenCache::relate_kind_copy`] after the bounds are copied, rather than through
-        // [`copy_var`]: that copies a kind's edges eagerly,
-        // and since an edge is recorded on both ends it would pull this variable's whole
-        // undirected component into every instantiation — kinds no part of this copy names. The
-        // edges this copy owes are the ones to kinds the instantiation actually copied, which is
-        // what the cache holds once the bounds are done.
-        let fun_kind = match cache.copy_of(original.fun_kind()) {
-            Some(existing) => existing,
-            None => mint_copy(solver, lim, original.fun_kind(), target, cache),
-        };
+        let fun_kind = mint_dependency(solver, lim, original.fun_kind(), target, cache);
         // A barrier variable's copy is one, standing under the copies of its opaque binders: an
         // instance binds its own copy of each binder its definition binds. The copied telescope
         // holds them, as the original's holds the originals.
@@ -2395,7 +2528,6 @@ impl Copied for Type {
         for held in readings {
             freshen_above(solver, lim, &Type::Infer(held), target, cache);
         }
-        cache.relate_kind_copy(solver, original.fun_kind(), copy.fun_kind(), lim, target);
         let watches = original.watches(solver).to_vec();
         if original.is_barrier() {
             // An upper bound's report is the edge's that recorded it, the copy's too.
@@ -2427,82 +2559,6 @@ impl Copied for Type {
                 target,
                 cache,
             );
-        }
-    }
-}
-
-impl FreshenCache {
-    /// Relate a freshened variable's kind to the copies of what the original's kind was
-    /// related to.
-    ///
-    /// A variable's kind states which positions its bounds' kinds are: a function-shaped
-    /// bound records an edge between the two, and compaction reads those edges to decide
-    /// that a reference in the bound and the position's binder are one binder
-    /// (`src/ccl/infer/solver/compact.rs`). A copy over a kind with none of those edges
-    /// leaves the copied bounds unrelatable to it, and the Σ it materializes declares one
-    /// binder while its domain references another.
-    ///
-    /// **Run once this variable's bounds are copied**, which is when every kind an edge of
-    /// its can reach is in the cache: an edge on a variable's kind is drawn by a
-    /// function-shaped bound *on that variable*, so its far ends are the kinds of the
-    /// bounds just copied.
-    ///
-    /// **Only edges whose far end this instantiation copied.** A kind not in the cache is
-    /// one no type in this copy names, so an edge to it would relate the copy to a position
-    /// outside itself. Concrete sum kinds carry freshened candidate types.
-    /// Carrying every edge instead pulls
-    /// the whole component across, since an edge is recorded on both ends.
-    pub fn relate_kind_copy(
-        &mut self,
-        solver: &mut Solver,
-        original: &Rc<FunKindVar>,
-        copy: &Rc<FunKindVar>,
-        lim: Level,
-        target: FreshenLevel,
-    ) {
-        let copied = |cache: &mut FreshenCache, solver: &mut Solver, k: &FunKind| match k {
-            FunKind::Var(v) => cache.copy_of(v).map(FunKind::Var),
-            concrete => Some(freshen_fun_kind(solver, concrete, lim, target, cache)),
-        };
-        {
-            // **A kind that cannot bind a position has no correspondence to carry.** The
-            // edges say which position of this kind each related kind's binder is, so a
-            // kind binding nothing relates its copy to nothing, and copying its edges only
-            // re-records the component of a graph no binder is ever read from. A consumer's
-            // kind is included on its stamp rather than its arity: it is a collection by
-            // construction ([`FunKind::fresh_data`]) and its width arrives from the
-            // collections that reach it, so it can bind a position without stating one yet.
-            let binds_a_position = original.arity(solver).is_some()
-                || !original.built_over(solver).is_empty()
-                || original.stamped(solver) == crate::ccl::ty::KindPin::Data;
-            if !binds_a_position {
-                return;
-            }
-            if original.stamped(solver) == crate::ccl::ty::KindPin::Data {
-                copy.stamp_data(solver);
-            }
-            for k in original.lower(solver) {
-                if let Some(c) = copied(self, solver, &k) {
-                    copy.record(solver, c, true);
-                }
-            }
-            for k in original.upper(solver) {
-                if let Some(c) = copied(self, solver, &k) {
-                    copy.record(solver, c, false);
-                }
-            }
-            for src in original.built_over(solver).into_iter().rev() {
-                if let Some(c) = copied(self, solver, &src) {
-                    copy.contributes_first(solver, c);
-                }
-            }
-            // **Which binder each position is, recorded on the copy**, as
-            // [`copy_var`] does: the cache rewrites the references this
-            // instantiation carries and is then gone, so a reference written in the
-            // original's binder that arrives later has nothing else to relate it to. A copy
-            // relation and not an edge — what the two share is which binder each position
-            // is, not what the kind resolves to.
-            copy.copied_from(solver, original);
         }
     }
 }
@@ -3216,6 +3272,103 @@ mod tests {
              freshened — sharing it with the definition mints a duplicate \
              specialization"
         );
+    }
+
+    /// A copy keeps the original's edge into a variable the freshening leaves in place, beside
+    /// the original's own. An edge into a variable it copies comes across with that variable's
+    /// copy instead.
+    #[test]
+    fn a_capability_copy_keeps_its_edge_into_a_variable_left_in_place() {
+        use crate::ccl::capabilities::Filter;
+        let solver = &mut Solver::new();
+        let original = CapabilityVar::fresh(solver, 2, &Telescope::empty());
+        let kept = CapabilityVar::fresh(solver, 0, &Telescope::empty());
+        let copied_sink = CapabilityVar::fresh(solver, 2, &Telescope::empty());
+        kept.flows_from(solver, &original, Filter::default());
+        copied_sink.flows_from(solver, &original, Filter::default());
+        let function = |capabilities, codomain| Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: FunKind::Compute,
+            domain: Box::new(Type::Base(BaseType::Int)),
+            codomain: Box::new(codomain),
+            capabilities,
+        };
+        let ty = function(
+            Capabilities::var(Rc::clone(&original)),
+            function(
+                Capabilities::var(Rc::clone(&copied_sink)),
+                Type::Base(BaseType::Int),
+            ),
+        );
+        let mut cache = FreshenCache::new();
+        freshen_above(solver, 1, &ty, FreshenLevel::At(1), &mut cache);
+        let copy = cache
+            .copy_of(&original)
+            .expect("above the cutoff, so copied");
+        let sink_copy = cache
+            .copy_of(&copied_sink)
+            .expect("above the cutoff, so copied");
+        let sources = |v: &CapabilityVar, solver: &Solver| -> Vec<CapabilityVarId> {
+            v.incoming(solver).iter().map(|(s, _)| s.uid).collect()
+        };
+        let into_kept = sources(&kept, solver);
+        assert!(
+            into_kept.contains(&original.uid) && into_kept.contains(&copy.uid),
+            "{into_kept:?}"
+        );
+        assert!(sources(&sink_copy, solver).contains(&copy.uid));
+        assert!(!sources(&copied_sink, solver).contains(&copy.uid));
+    }
+
+    #[test]
+    fn a_fixed_kind_can_record_a_candidate_reaching_its_copy_holder() {
+        let solver = &mut Solver::new();
+        let v = InferVar::fresh(solver, 1);
+        let kind = Rc::clone(v.fun_kind());
+        let sum = FunKind::Data(Some(Rc::new(vec![crate::ccl::Witness::mint(
+            crate::ccl::TypeKind::Enumerated(vec![Type::Infer(Rc::clone(&v))]),
+        )])));
+        kind.record(solver, sum, true);
+        let mut cache = FreshenCache::new();
+        let copied = freshen_above(
+            solver,
+            0,
+            &Type::Infer(Rc::clone(&v)),
+            FreshenLevel::At(0),
+            &mut cache,
+        );
+        let Type::Infer(copy) = copied else {
+            unreachable!()
+        };
+        assert_ne!(copy.uid, v.uid);
+        let copied_kind = copy.fun_kind();
+        assert_ne!(copied_kind.uid, kind.uid);
+        let candidate = copied_kind
+            .lower_edges(solver)
+            .into_iter()
+            .find_map(|(k, _)| {
+                if let FunKind::Data(Some(witnesses)) = k {
+                    Some(witnesses)
+                } else {
+                    None
+                }
+            })
+            .expect("the recorded candidate is installed");
+        let crate::ccl::TypeKind::Enumerated(types) = candidate[0].type_kind() else {
+            unreachable!()
+        };
+        assert_eq!(types[0], Type::Infer(Rc::clone(&copy)));
+        assert!(cache.pending_installation.is_empty());
+        assert!(cache.deferred_installation.is_empty());
+        assert!(!cache.installing);
+        assert!(matches!(
+            cache.copies[&v.held_key()],
+            CopyEntry::Installed(_)
+        ));
+        assert!(matches!(
+            cache.copies[&kind.held_key()],
+            CopyEntry::Installed(_)
+        ));
     }
 }
 

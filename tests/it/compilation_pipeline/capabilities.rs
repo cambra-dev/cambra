@@ -989,6 +989,29 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
             n
     "}
 )]
+// A call of a function the definition builds itself: what it causes is known there, and it
+// causes nothing.
+#[case::calling_a_function_the_definition_builds(
+    indoc! {"
+        def f(c, x):
+            g = (\\y -> y) if c else (\\y -> y + 1)
+            g(x)
+            x
+        f(True, 1)
+    "},
+    ""
+)]
+// A call of a parameter whose `causes _` the definition's own clause bounds to nothing: each use
+// passes a function that causes nothing.
+#[case::calling_an_open_clause_parameter_bounded_to_nothing(
+    indoc! {"
+        def each(f: (Int => Int causes _), x: Int) causes nothing:
+            f(x)
+            x
+        each(\\y -> y + 1, 2)
+    "},
+    ""
+)]
 fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[case] lib: &str) {
     let modules: &[(&str, &str)] = if lib.is_empty() { &[] } else { &[("lib", lib)] };
     let errors = super::modules::compile_errors(&program(root, modules));
@@ -1017,6 +1040,24 @@ fn a_statement_calling_a_parameter_is_kept() {
         &program(
             indoc! {"
                 def each(f, x):
+                    f(x)
+                    x
+                each(\\y -> y + 1, 2)
+            "},
+            &[],
+        ),
+        Value::Int(2),
+    );
+}
+
+/// A statement calling a parameter whose type writes `causes _` does what each use passes.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_statement_calling_an_open_clause_parameter_is_kept() {
+    super::helpers::check_program_scalar(
+        &program(
+            indoc! {"
+                def each(f: (Int => Int causes _), x: Int):
                     f(x)
                     x
                 each(\\y -> y + 1, 2)

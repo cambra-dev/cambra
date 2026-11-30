@@ -532,9 +532,8 @@ fn key_type_kind(
 }
 
 /// What the binder at `position` of a kind **variable** ranges over, keyed into `acc`, by the
-/// relations `compact`'s `var_binder_kind` reads — **change the two together**: the source
-/// that owns the position, else every kind below, else the demands above, read and not
-/// continued through. Whether anything answered.
+/// relations `compact`'s `var_binder_kind` reads — **change the two together**: every kind
+/// below, else the demands above, read and not continued through. Whether anything answered.
 #[expect(
     clippy::too_many_arguments,
     reason = "the run's solver, the question, and the key's accumulators"
@@ -555,24 +554,6 @@ fn key_var_binder(
     seen.push(k.uid);
     // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
     let subst_acc = &*subst_acc.binders_in(&k.telescope);
-    let mut offset = 0;
-    for src in k.built_over(solver) {
-        let n = src.arity(solver).unwrap_or(0);
-        if position < offset + n {
-            return key_kind_at(
-                solver,
-                &src,
-                position - offset,
-                pol,
-                true,
-                subst_acc,
-                ctx,
-                seen,
-                acc,
-            );
-        }
-        offset += n;
-    }
     let mut answered = false;
     for (f, edge) in k.lower_edges(solver) {
         let composed = Subst::then(solver, &edge, subst_acc);

@@ -3484,11 +3484,8 @@ pub(super) fn barrier_resolution(
 /// candidate takes. Answering it on [`crate::ccl::ty::FunKindVar`] instead put a second
 /// lattice beside this one, and the two then differ by whatever each did.
 ///
-/// Three relations reach a binder and they are not the same relation:
+/// Two relations reach a binder and they are not the same relation:
 ///
-/// * **Built over** — a comprehension binds one position per position of each generator, so
-///   its arity is their sum and one source *owns* each position. The range is that source's
-///   at its own offset, not a merge of everything at the same numeric position.
 /// * **Below** — a collection that flowed in contributes its own candidates, and several
 ///   arriving is a conditional collection over all of them.
 /// * **Above** — a demand says what the position must satisfy rather than what it ranges
@@ -3515,23 +3512,6 @@ fn var_binder_kind(
     seen.push(k.uid);
     // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
     let subst_acc = &*subst_acc.binders_in(&k.telescope);
-    let mut offset = 0;
-    for src in k.built_over(solver) {
-        let n = src.arity(solver).unwrap_or(0);
-        if position < offset + n {
-            return kind_at(
-                solver,
-                &src,
-                position - offset,
-                pol,
-                true,
-                subst_acc,
-                st,
-                seen,
-            );
-        }
-        offset += n;
-    }
     // **Which list decides the lattice operation, not where the position sits.** Everything
     // in `lower` is below this kind, so combining them is a join at either polarity, and
     // everything in `upper` is above it, so combining those is a meet. Reducing a list at
@@ -3751,62 +3731,42 @@ fn kind_renames(
     // reference already renamed by an outer hop has to be carried on by this one. Inserting
     // leaves the outer entry pointing at a name this hop has since moved, so a chain
     // resolves to its first hop and the walk answers with an intermediate spelling.
-    // A **bound** relates two spellings of one collection, so position *i* is position *i*;
-    // a **source** contributes its positions to a stretch of this kind's, so the offset
-    // walks.
+    // A bound relates two spellings of one collection, so position *i* is position *i*.
     //
     // This kind's own binders, picked once — every rename below targets one of them.
     let mine = k.binder_ids(solver);
     // **Downward without limit, upward one hop.** A spelling reaching this position can be
-    // several relations away: a filter over a conditional whose arms are themselves
-    // comprehensions puts the arm's source three hops below the consumer — built over the
-    // join, which holds the arms, each built over its own source — and a reference to that
-    // source arrives at this position spelled in the source's binder. Every hop downward
-    // says the same thing, that what flowed in is this position's index, so following them
-    // to the end is the same statement repeated rather than a new one.
+    // several relations away, through kinds below kinds below this one, and a reference to the
+    // furthest arrives at this position spelled in that kind's binder. Every hop downward says
+    // the same thing, that what flowed in is this position's index, so following them to the
+    // end is the same statement repeated rather than a new one.
     //
     // Closing over the whole *component* is what does not work, and the direction is why:
     // an edge is recorded on both ends, so expanding upward as well yields `σ_a → σ_b` at
     // one kind and `σ_b → σ_a` at another, and which applies depends on where the walk
-    // stands. `built_over` and `lower` are both directed away from this kind, so their
-    // closure stays a function onto `mine`. A demand above is read and not continued
-    // through, for the reason [`var_binder_kind`] gives under *Above*: the kinds below a
-    // consumer are the other collections reaching it, siblings of this one rather than more
-    // of it.
-    let push_below = |solver: &Solver,
-                      stack: &mut Vec<(crate::ccl::ty::FunKind, usize, bool)>,
-                      k: &Rc<crate::ccl::ty::FunKindVar>,
-                      at: usize| {
-        for l in k.lower(solver) {
-            stack.push((l, at, true));
-        }
-        let mut offset = at;
-        for src in k.built_over(solver) {
-            let n = src.arity(solver).unwrap_or(0);
-            stack.push((src, offset, true));
-            offset += n;
-        }
-    };
-    let mut stack: Vec<(crate::ccl::ty::FunKind, usize, bool)> =
-        k.upper(solver).into_iter().map(|u| (u, 0, false)).collect();
-    push_below(solver, &mut stack, k, 0);
+    // stands. `lower` is directed away from this kind, so its closure stays a function onto
+    // `mine`. A demand above is read and not continued through, for the reason
+    // [`var_binder_kind`] gives under *Above*: the kinds below a consumer are the other
+    // collections reaching it, siblings of this one rather than more of it.
+    let mut stack: Vec<(crate::ccl::ty::FunKind, bool)> =
+        k.upper(solver).into_iter().map(|u| (u, false)).collect();
+    stack.extend(k.lower(solver).into_iter().map(|l| (l, true)));
     let mut seen: Vec<crate::ccl::ty::FunKindVarId> = vec![k.uid];
     let mut hop = Subst::id();
-    while let Some((below, at, expand)) = stack.pop() {
-        if let crate::ccl::ty::FunKind::Var(v) = &below
+    while let Some((related, expand)) = stack.pop() {
+        if let crate::ccl::ty::FunKind::Var(v) = &related
             && expand
             && !seen.contains(&v.uid)
         {
             seen.push(v.uid);
-            push_below(solver, &mut stack, v, at);
+            stack.extend(v.lower(solver).into_iter().map(|l| (l, true)));
         }
-        for (i, id) in below.binder_ids(solver).into_iter().enumerate() {
-            if at + i >= arity {
-                break;
-            }
-            let Some(mine) = mine.get(at + i) else {
-                break;
-            };
+        for (id, mine) in related
+            .binder_ids(solver)
+            .into_iter()
+            .zip(&mine)
+            .take(arity)
+        {
             if id != *mine {
                 hop = hop.extended_witness_rename(&id, mine);
             }
