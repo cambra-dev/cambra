@@ -5594,6 +5594,60 @@ impl Type {
         }
         self.walk_children(|child| child.walk_infer_vars(f));
     }
+
+    /// [`Self::walk_infer_vars`], with each variable the term names this type binds around it:
+    /// a function's binder over its codomain, a family's binders over its body, and a dependent
+    /// tuple's component names over the components after them.
+    pub fn walk_infer_vars_under_binders(
+        &self,
+        f: &mut impl FnMut(&Rc<InferVar>, &[crate::ccl::Name]),
+    ) {
+        use crate::ccl::Name;
+        fn go(t: &Type, bound: &mut Vec<Name>, f: &mut impl FnMut(&Rc<InferVar>, &[Name])) {
+            if let Type::Infer(v) = t {
+                f(v, bound);
+            }
+            let binds: Vec<Name> = match t {
+                Type::Fun { binder, .. } => binder.names().cloned().collect(),
+                Type::Family { binders, .. } => {
+                    binders.iter().filter_map(|(n, _)| n.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            match t {
+                Type::Fun { codomain, .. } => t.walk_children(|child| {
+                    if std::ptr::eq(child, codomain.as_ref()) {
+                        let depth = bound.len();
+                        bound.extend(binds.iter().cloned());
+                        go(child, bound, f);
+                        bound.truncate(depth);
+                    } else {
+                        go(child, bound, f);
+                    }
+                }),
+                Type::Family { body, .. } => t.walk_children(|child| {
+                    if std::ptr::eq(child, body.as_ref()) {
+                        let depth = bound.len();
+                        bound.extend(binds.iter().cloned());
+                        go(child, bound, f);
+                        bound.truncate(depth);
+                    } else {
+                        go(child, bound, f);
+                    }
+                }),
+                Type::DepTuple(components) => {
+                    let depth = bound.len();
+                    for (name, component) in components {
+                        go(component, bound, f);
+                        bound.extend(name.iter().cloned());
+                    }
+                    bound.truncate(depth);
+                }
+                _ => t.walk_children(|child| go(child, bound, f)),
+            }
+        }
+        go(self, &mut Vec::new(), f);
+    }
 }
 
 /// Represents a type refinement: a base type narrowed by a boolean predicate.

@@ -394,24 +394,14 @@ fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
     seen: Mut(Map(String, Int), Txn) := box(map([]))
     0
 "#}, 0)]
+#[case::returned_by_a_def(indoc! {r#"
+    def mk():
+        box(set([]))
+    a: Set(String) = mk()
+    sum([1 for _ in a])
+"#}, 0)]
 fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[case] count: i64) {
     check_scalar(code, Value::Int(count));
-}
-
-/// Pinned: a `def` returning an empty re-keyed literal keeps its key type as a candidate of the
-/// sum it returns, which instantiation does not generalize, so a call's annotation does not
-/// determine it. Expected: `0`.
-#[test]
-fn a_def_returning_an_empty_set_takes_no_key_from_its_calls_yet() {
-    check_compile_error(
-        indoc! {"
-            def mk():
-                box(set([]))
-            a: Set(String) = mk()
-            sum([1 for _ in a])
-        "},
-        "Nothing determines the type of this expression",
-    );
 }
 
 // A collection literal's elements are compile-time values, so an element written as a
