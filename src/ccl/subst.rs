@@ -1156,11 +1156,13 @@ impl Subst {
         }
     }
 
-    /// The funkind variables this substitution's eliminations name.
-    pub(crate) fn elim_kinds(&self) -> impl Iterator<Item = &Rc<crate::ccl::ty::FunKindVar>> {
+    /// Each kind an elimination names, as [`Self::map_witness_half`] passes it to `kind`.
+    pub(crate) fn eliminated_kinds(
+        &self,
+    ) -> impl Iterator<Item = &Rc<crate::ccl::ty::FunKindVar>> + '_ {
         self.elims.iter().filter_map(|e| match e {
-            Elim::Kind(k, _) | Elim::ReadBack(k, _) | Elim::Onto(k) => Some(k),
             Elim::Top(_) | Elim::Map(_) => None,
+            Elim::Kind(k, _) | Elim::ReadBack(k, _) | Elim::Onto(k) => Some(k),
         })
     }
 
