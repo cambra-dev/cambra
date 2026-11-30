@@ -320,11 +320,10 @@ pub(crate) fn materialized_row(tile: Tile) -> Value {
 ///
 /// - `Tiling::Scalar` → `Tile::Scalar(cv)`
 /// - `Tiling::Record` → a [`Tile::Record`] whose fields are each rebuilt recursively
-pub(crate) fn column_value_to_tile(cv: ColumnValue, tiling: &Tiling) -> Tile {
+pub(crate) fn column_value_to_tile(mut cv: ColumnValue, tiling: &Tiling) -> Tile {
     match tiling {
         Tiling::Scalar(extent) => {
-            let mut cv = cv;
-            cv.retain_declared_fields(extent);
+            cv.retain_scalar_tile_fields(extent);
             Tile::Scalar(cv)
         }
         Tiling::Record(fields) => {
@@ -459,6 +458,61 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
 mod tests {
     use super::*;
     use crate::interpreter::BaseType;
+
+    #[test]
+    fn a_scalar_tile_keeps_its_row_oriented_record_buffer() {
+        let extent = Extent::Record(HashMap::from([("a".into(), Extent::Base(BaseType::Int))]));
+        let rows = vec![Value::Record(HashMap::from([("a".into(), Value::Int(7))]))];
+        let buffer = rows.as_ptr();
+        let tile = column_value_to_tile(ColumnValue::Variants(rows), &Tiling::Scalar(extent));
+        let Tile::Scalar(ColumnValue::Variants(rows)) = tile else {
+            panic!("expected row-oriented records");
+        };
+        assert_eq!(rows.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn row_records_drop_surplus_fields_inside_same_width_rows() {
+        let tag = crate::ccl::FieldKey::Name("r".into());
+        let payload = Extent::Record([("a".into(), Extent::Base(BaseType::Int))].into());
+        let tagged = Extent::Union([(tag.clone(), payload)].into_iter().collect());
+        let extent = Extent::Record([("v".into(), Extent::restricted(tagged))].into());
+        let row = |wide: bool| {
+            let mut fields = HashMap::from([("a".into(), Value::Int(7))]);
+            if wide {
+                fields.insert("w".into(), Value::Int(99));
+            }
+            let v = Value::Union {
+                tag: tag.clone(),
+                inner: Box::new(Value::Record(fields)),
+            };
+            Value::Record([("v".into(), v)].into())
+        };
+        let rows = ColumnValue::Variants(vec![row(false), row(true)]);
+        let tile = column_value_to_tile(rows, &Tiling::Scalar(extent));
+        assert_eq!(
+            tile,
+            Tile::Scalar(ColumnValue::Variants(vec![row(false), row(false)]))
+        );
+    }
+
+    #[test]
+    fn a_function_reads_a_field_from_a_row_oriented_scalar_tile() {
+        let int = Extent::Base(BaseType::Int);
+        let domain = Extent::Record([("a".into(), int.clone())].into());
+        let rows = [3, 1].map(|n| Value::Record([("a".into(), Value::Int(n))].into()));
+        let input = column_value_to_tile(
+            ColumnValue::Variants(rows.into()),
+            &Tiling::Scalar(domain.clone()),
+        );
+        let function = Tile::Scalar(ColumnValue::single(Value::ComputableFunction(
+            crate::interpreter::FunctionDef::RecordField("a".into()),
+        )));
+        assert_eq!(
+            apply_function_tile(function, scalar_tile_to_column_value(input), &domain, &int),
+            ColumnValue::Ints(vec![3, 1])
+        );
+    }
 
     fn map_value(bindings: Vec<(Value, Value)>) -> Value {
         Value::Function(

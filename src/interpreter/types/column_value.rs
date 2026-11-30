@@ -243,15 +243,45 @@ impl UnionArm {
     }
 }
 
+/// Narrow one materialized row without copying its retained field values.
+fn retain_value_fields(value: &mut Value, extent: &Extent) {
+    match (value, extent) {
+        (Value::Record(row), Extent::Record(fields)) => {
+            row.retain(|name, value| match fields.get(name) {
+                Some(field) => {
+                    retain_value_fields(value, field);
+                    true
+                }
+                None => false,
+            });
+        }
+        (Value::Union { tag, inner }, Extent::Union(arms)) => {
+            retain_value_fields(inner, arms.get(tag).expect("the row's tag is declared"));
+        }
+        (value, Extent::Restricted { base, .. }) => retain_value_fields(value, base),
+        _ => {}
+    }
+}
+
 impl ColumnValue {
     /// Drop surplus record fields at a typed boundary, including inside union payloads.
     /// The rows and their order stay the same.
     pub(crate) fn retain_declared_fields(&mut self, extent: &Extent) {
+        self.project_fields(extent, false);
+    }
+
+    /// A scalar tile can retain its row-oriented records. A join, by contrast,
+    /// needs one column representation to append arms from different producers.
+    pub(crate) fn retain_scalar_tile_fields(&mut self, extent: &Extent) {
+        self.project_fields(extent, true);
+    }
+
+    fn project_fields(&mut self, extent: &Extent, keep_record_rows: bool) {
         match (&mut *self, extent) {
             (ColumnValue::Records(values), Extent::Record(fields)) => {
                 values.retain(|name, value| {
                     if let Some(field) = fields.get(name) {
-                        value.retain_declared_fields(field);
+                        value.project_fields(field, keep_record_rows);
                         true
                     } else {
                         false
@@ -261,14 +291,30 @@ impl ColumnValue {
             (ColumnValue::Union(arms), Extent::Union(fields)) => {
                 for (tag, arm) in arms.iter_mut() {
                     if let Some(payload) = fields.get(tag) {
-                        arm.values.retain_declared_fields(payload);
+                        arm.values.project_fields(payload, keep_record_rows);
                     }
+                }
+            }
+            (ColumnValue::Variants(rows), Extent::Record(fields)) if keep_record_rows => {
+                // Well-typed rows contain every declared field. If the field values are
+                // leaves, a row of the declared width has nothing to project.
+                let flat = fields
+                    .values()
+                    .all(|field| matches!(field, Extent::Base(_) | Extent::UIntRange(_)));
+                for row in rows {
+                    if flat && matches!(row, Value::Record(record) if record.len() == fields.len())
+                    {
+                        continue;
+                    }
+                    retain_value_fields(row, extent);
                 }
             }
             (ColumnValue::Variants(values), Extent::Record(_) | Extent::Union(_)) => {
                 *self = Self::from_values(take(values), extent);
             }
-            (column, Extent::Restricted { base, .. }) => column.retain_declared_fields(base),
+            (column, Extent::Restricted { base, .. }) => {
+                column.project_fields(base, keep_record_rows)
+            }
             _ => {}
         }
     }

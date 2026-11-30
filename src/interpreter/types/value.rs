@@ -9,8 +9,7 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 use crate::interpreter::{
-    BinOpKind, CompareKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column,
-    tuple_field,
+    BinOpKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column, tuple_field,
 };
 use crate::pretty_graph::fmt_binop;
 use crate::util::fmt_record;
@@ -87,18 +86,28 @@ impl ValueOrder {
 }
 
 impl FunctionDef {
-    /// Compare records and wrapped records at the type the function accepts. Both
-    /// operands can physically carry the same extra field after width subtyping.
-    pub(crate) fn apply_at(&self, mut input: ColumnValue, argument_extent: &Extent) -> ColumnValue {
-        if matches!(
-            self,
-            FunctionDef::BinOp(BinOpKind::Compare(
-                CompareKind::Equals | CompareKind::NotEquals
-            ))
-        ) {
-            input.retain_declared_fields(argument_extent);
+    /// Project at the function's declared domain before a kernel reads columnar operands.
+    /// A field projection on row-oriented records needs only the selected field.
+    pub(crate) fn apply_at(&self, input: ColumnValue, argument_extent: &Extent) -> ColumnValue {
+        match (self, input) {
+            (Self::RecordField(name), ColumnValue::Variants(rows)) => {
+                let field = &argument_extent.record_fields().expect("a record argument")[name];
+                let values = rows
+                    .into_iter()
+                    .map(|row| {
+                        let Value::Record(mut record) = row else {
+                            panic!("expected a record row")
+                        };
+                        record.remove(name).expect("the projected field exists")
+                    })
+                    .collect();
+                ColumnValue::from_values(values, field)
+            }
+            (_, mut input) => {
+                input.retain_declared_fields(argument_extent);
+                self.apply(input)
+            }
         }
-        self.apply(input)
     }
 
     pub fn apply(&self, input: ColumnValue) -> ColumnValue {

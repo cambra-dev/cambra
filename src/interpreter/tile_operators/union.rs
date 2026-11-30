@@ -372,7 +372,15 @@ impl UnionOperator {
 /// level, a variant or a record holding one keeps its shape with its parts restated beneath.
 fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
     if !tile.holds_a_level() && !tiling.holds_a_level() {
-        return column_value_to_tile(scalar_tile_to_column_value(tile), tiling);
+        // An arm may have wider records than the join, including inside a variant.
+        // Project here so every arm has the same fields when their rows are appended.
+        let mut column = scalar_tile_to_column_value(tile);
+        if let Tiling::Scalar(extent) = tiling {
+            column.retain_declared_fields(extent);
+            return Tile::Scalar(column);
+        }
+        column.retain_declared_fields(&tiling.extent());
+        return column_value_to_tile(column, tiling);
     }
     match (tile, tiling) {
         (
@@ -1274,6 +1282,22 @@ mod tests {
                 .map(|(t, e)| (FieldKey::Name((*t).into()), e.clone()))
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn a_join_appends_row_oriented_and_columnar_records_at_its_declared_width() {
+        let extent = Extent::Record([("a".into(), Extent::Base(BaseType::Int))].into());
+        let tiling = Tiling::Scalar(extent);
+        let wide = Value::Record([("a".into(), Value::Int(7)), ("w".into(), Value::Int(8))].into());
+        let mut result = restated_in(Tile::Scalar(ColumnValue::Variants(vec![wide])), &tiling);
+        let narrow = ColumnValue::Records([("a".into(), ColumnValue::Ints(vec![9]))].into());
+        result.merge_rows(restated_in(Tile::Scalar(narrow), &tiling));
+        assert_eq!(
+            result,
+            Tile::Scalar(ColumnValue::Records(
+                [("a".into(), ColumnValue::Ints(vec![7, 9]))].into()
+            ))
+        );
     }
 
     fn function_with_codomain(codomain: Extent) -> Box<dyn TileOperator> {
