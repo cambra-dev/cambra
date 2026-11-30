@@ -365,7 +365,17 @@ fn respell_tuple_binders(solver: &mut Solver, ty: &mut Type) {
 /// predicate: the copy is for a message, so nothing shares it. See
 /// [`coalesce_for_error`] for why a message's types are resolved when it is raised.
 pub(super) fn resolve_predicate_types(solver: &mut Solver, ty: &mut Type) {
-    fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr) {
+    resolve_predicate_types_inside(solver, ty, &mut Vec::new());
+}
+
+/// [`resolve_predicate_types`] inside the held terms `path` holds, outermost first, which a
+/// term must not repeat ([`solve::assert_resolution_not_repeated`]).
+fn resolve_predicate_types_inside(
+    solver: &mut Solver,
+    ty: &mut Type,
+    path: &mut Vec<Rc<TypedExpr>>,
+) {
+    fn resolve_expr(solver: &mut Solver, e: &mut TypedExpr, path: &mut Vec<Rc<TypedExpr>>) {
         // A collection's `elements` call is the identity, which coalescing drops; the message
         // reads the collection as the program spells it.
         while let Some(collection) = solve::elements_of_a_collection(e) {
@@ -374,29 +384,38 @@ pub(super) fn resolve_predicate_types(solver: &mut Solver, ty: &mut Type) {
         if let Ok(resolved) = resolve_var_type(solver, &e.ty) {
             e.ty = resolved;
         }
-        resolve_predicate_types(solver, &mut e.ty);
-        e.walk_children_mut(|x| resolve_expr(solver, x));
+        resolve_predicate_types_inside(solver, &mut e.ty, path);
+        e.walk_children_mut(|x| resolve_expr(solver, x, path));
+    }
+    // A copy of `term`, its types resolved.
+    fn resolved(
+        solver: &mut Solver,
+        term: &Rc<TypedExpr>,
+        path: &mut Vec<Rc<TypedExpr>>,
+    ) -> Rc<TypedExpr> {
+        solve::assert_resolution_not_repeated(path, term);
+        let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
+        let mut copy = (**term).duplicate();
+        path.push(Rc::clone(term));
+        resolve_expr(solver, &mut copy, path);
+        path.pop();
+        Rc::new(copy)
     }
     match ty {
         Type::Refinement(_, refinements) => {
             refinements.rewrite_each(|_, r| {
-                let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-                let mut predicate = (*r.predicate).duplicate();
-                resolve_expr(solver, &mut predicate);
-                *r = Refinement::born(Rc::new(predicate));
+                *r = Refinement::born(resolved(solver, &r.predicate, path));
             });
         }
         // A projection holds the sum it reads, which a loop source reads through its
         // `elements` call.
         Type::WitnessProjection(p) => {
-            let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-            let mut term = (*p.term).duplicate();
-            resolve_expr(solver, &mut term);
-            *p = crate::ccl::ty::WitnessProjection::new(Rc::new(term), p.position);
+            *p =
+                crate::ccl::ty::WitnessProjection::new(resolved(solver, &p.term, path), p.position);
         }
         _ => {}
     }
-    ty.walk_children_mut(|x| resolve_predicate_types(solver, x));
+    ty.walk_children_mut(|x| resolve_predicate_types_inside(solver, x, path));
 }
 
 /// Map a [`ConstrainError`] onto the public [`InferError`] enum.

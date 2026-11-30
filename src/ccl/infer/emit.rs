@@ -705,8 +705,7 @@ fn stamp_fun_kind_from(solver: &mut Solver, target: &mut Type, reference: &Type)
         // A target already carrying a **concrete data kind** is already what the stamp
         // would say, and overwriting it loses what it says: a sum loses its binders, and a
         // plain collection loses the one fact that would have reached the annotation's kind
-        // variable as an edge — leaving that variable's width unknown, and a comprehension
-        // built over it binding nothing.
+        // variable as an edge — leaving that variable's width unknown.
         if matches!(fun_kind, FunKind::Data(_)) {
             return;
         }
