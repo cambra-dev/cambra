@@ -1082,15 +1082,7 @@ impl Execution {
         dispatcher.order(step);
         assert_eq!(step.0, self.handlers.len(), "each step has one handler");
         let hold = dispatcher.add_hold_group(body.iter().copied().chain([step]));
-        scope.with_body(|body| body.attach(pipeline, base, step, hold));
-        // The body's entries are placed, and marked the scope's, for the whole run: a push from
-        // outside the body that arrives before the scope's first request, as a live source's
-        // first poll of the run does, wakes the scope and is read with its next round.
-        scope.with_body(|body| {
-            if body.activate(dispatcher) {
-                body.hold_followers(dispatcher);
-            }
-        });
+        scope.with_body(|body| body.attach(dispatcher, pipeline, base, step, hold));
         self.bodies
             .push((base..base + members.len(), step, pipeline, hold));
         self.handlers[pipeline.0] = Handler::Request(Arc::new(scope));
@@ -2979,7 +2971,7 @@ impl Planner {
         debug_assert!(
             inner.is_source(drive),
             "a loop's drive is a source of its body, whose entries stay unplaced while the body \
-             runs (`Body::activate`)"
+             runs (`Body::attach`)"
         );
         assert!(
             members.iter().all(|member| match member {
@@ -3979,7 +3971,7 @@ mod tests {
         let step = dispatcher.add_pipeline(inner.clone().collect());
         dispatcher.take_arrivals(step);
         let hold = dispatcher.add_hold_group(inner.chain([step]));
-        body.attach(scope, base, step, hold);
+        body.attach(&dispatcher, scope, base, step, hold);
         let mut phase = WriterPhase::Inactive;
         assert_eq!(phase.take_finish(body, &dispatcher), None);
         phase.drain(body, &dispatcher);

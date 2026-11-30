@@ -218,7 +218,6 @@ impl CommitProducer {
         let body = &mut run.writers[writer];
         let (request, guard) = input(body);
         let mut work = RoundWork::default();
-        body.activate(dispatcher);
         body.hold_followers(dispatcher);
         // The request establishes readiness of the external source. Materialize any
         // source pipelines inside this writer before advancing its driver; the

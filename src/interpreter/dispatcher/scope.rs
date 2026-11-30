@@ -497,7 +497,7 @@ impl LocalSteps {
         }
         let admitted = self.scope.admit(dispatcher, &mut store);
         let body = self.scope.body_in(&mut store);
-        if !publishing || !body.is_active() || dispatcher.outstanding(self.step) != 0 {
+        if !publishing || dispatcher.outstanding(self.step) != 0 {
             return admitted;
         }
         let hold = body.attached().hold;
