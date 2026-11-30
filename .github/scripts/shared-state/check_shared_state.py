@@ -119,10 +119,6 @@ EXPECTED_EXCEPTIONS = [
     # guard pushes what is not in it and grows it in one step, so two threads pushing for one
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `Option<TileGuard>`"),
-    # A debug build's record of the packages a pipeline acknowledged, grown under the queue's lock
-    # and read at the finish to check its breaker's input released them. What crosses it is a
-    # guard naming a region, never a tile.
-    ("src/interpreter/dispatcher.rs", "cell of `Option<TileGuard>`"),
     # `Offers`, a scope's intake: what its input has offered and the scope has not queued, and the
     # positions waiting for inputs. The scope and the entries in its body hold it, and a push the
     # entries' pipelines do not take wakes the scope through it. What crosses it is guards of the

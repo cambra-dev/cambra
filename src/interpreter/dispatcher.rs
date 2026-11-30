@@ -139,6 +139,9 @@ struct QueueState {
     arrivals_closed: bool,
     ready: VecDeque<(usize, TileGuard)>,
     in_flight: HashMap<usize, TileGuard>,
+    /// Regions acknowledged, used at finish to check that the breaker released them.
+    #[cfg(debug_assertions)]
+    consumed: Option<TileGuard>,
 }
 
 impl Queue {
@@ -198,6 +201,13 @@ impl Queue {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.in_flight.get(&package.index) != Some(&package.guard) {
             return false;
+        }
+        #[cfg(debug_assertions)]
+        {
+            state.consumed = Some(match state.consumed.take() {
+                Some(before) => before.union(&package.guard),
+                None => package.guard.clone(),
+            });
         }
         on_ack();
         state.in_flight.remove(&package.index);
@@ -286,13 +296,6 @@ struct PipelineState {
     acknowledged: AtomicUsize,
     /// Whether this pipeline waits for its loop's round to settle before following its reads.
     followers_held: AtomicBool,
-    /// The union of the guards of the packages acknowledged, which a finish checks its breaker's
-    /// input has released ([`finish_with`]).
-    // shared-state-ok: a debug build's record of what was acknowledged, grown under the queue's
-    // lock at each acknowledgement and read at the finish; what crosses it is a guard, never a
-    // tile.
-    #[cfg(debug_assertions)]
-    consumed: Mutex<Option<TileGuard>>,
 }
 
 impl PipelineState {
@@ -304,8 +307,6 @@ impl PipelineState {
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
             followers_held: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
-            consumed: Mutex::new(None),
         }
     }
 
@@ -1156,17 +1157,6 @@ impl Dispatcher {
                 pipeline: package.pipeline,
                 guard: package.guard.clone(),
             });
-            #[cfg(debug_assertions)]
-            {
-                let mut consumed = state
-                    .consumed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                *consumed = Some(match consumed.take() {
-                    Some(before) => before.union(&package.guard),
-                    None => package.guard.clone(),
-                });
-            }
             acknowledged = state.acknowledged.fetch_add(1, Ordering::AcqRel) + 1;
         });
         let refused = || match self.infos[p].ordered {
@@ -2562,20 +2552,23 @@ pub fn finish_pipeline(dispatcher: &Dispatcher, breakers: &[BreakerHandle], pipe
 /// [Breaker::finish]: crate::interpreter::tile_operators::Breaker::finish
 fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: PipelineId) {
     let p = pipeline.0;
+    #[cfg(debug_assertions)]
+    let consumed = dispatcher.states[p]
+        .queue
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .consumed
+        .clone();
     // As in `consume_with`, the pushes land once the reach has returned.
     let mut finished = None;
     reach(pipeline, &mut |breaker, input| {
         #[cfg(debug_assertions)]
         {
-            let consumed = dispatcher.states[p]
-                .consumed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
             let released = breaker.input_released(input);
-            let left = consumed.and_then(|consumed| {
-                unreleased(&consumed, &released, &breaker.input_tiling(input))
-            });
+            let left = consumed
+                .as_ref()
+                .and_then(|consumed| unreleased(consumed, &released, &breaker.input_tiling(input)));
             dispatcher.ensure(left.is_none(), || {
                 format!(
                     "pipeline {p} finishes after its input has released every guard the \
