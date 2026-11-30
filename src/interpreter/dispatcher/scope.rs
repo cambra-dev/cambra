@@ -347,18 +347,16 @@ impl ScopeSteps {
         }
 
         let mut steps = Self::default();
-        let mut grouped = vec![false; upstream.len()];
         for &(first, _) in &scopes {
-            if grouped[first] {
+            if by_id[first].is_none() {
                 continue;
             }
             let mut connected = Vec::new();
             let mut stack = vec![first];
             while let Some(id) = stack.pop() {
-                if std::mem::replace(&mut grouped[id], true) {
+                let Some(scope) = by_id[id].take() else {
                     continue;
-                }
-                let scope = by_id[id].expect("a scope group member");
+                };
                 connected.push(scope.with_body(|body| {
                     LocalSteps {
                         scope: scope.clone(),
