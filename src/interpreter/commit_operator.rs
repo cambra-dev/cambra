@@ -2540,26 +2540,20 @@ impl CommitProducer {
     /// past the commit that made it stale, so a commit makes each writer's decision stale at most
     /// once (`src/interpreter/design-dispatcher.md`, "Transaction requests and attempts").
     pub(crate) fn complete_attempt(&mut self, writer: usize) -> bool {
-        let released = |producer: &Self| -> Vec<TileGuard> {
-            (0..producer.inputs())
-                .map(|input| producer.input_released(InputId(input)))
-                .collect()
-        };
-        let before = released(self);
-        let terminal_before = self.writer_terminal.clone();
+        // Only this writer is pulled and acknowledges proposals in this attempt. Publishing
+        // the resulting store snapshot invalidates cycle reads without pulling another writer.
+        let input = self.writer_input(writer);
+        let before = self.input_released(input);
+        let terminal_before = self.writer_terminal[writer];
         let decisions = self.take(writer);
         let (stale, committed) = self.commit_ready(writer, decisions);
         self.publish_commits();
-        let after = released(self);
-        let input = self.writer_input(writer).0;
+        let after = self.input_released(input);
         debug_assert!(
-            committed || !stale || after[input] == before[input],
-            "a stale decision releases nothing of its writer's source: writer {writer}'s release \
-             moved from {:?} to {:?}",
-            before[input],
-            after[input]
+            committed || !stale || after == before,
+            "a stale decision releases nothing of its writer's source: writer {writer}'s release moved from {before:?} to {after:?}"
         );
-        stale || committed || after != before || self.writer_terminal != terminal_before
+        stale || committed || after != before || self.writer_terminal[writer] != terminal_before
     }
     /// Whether writer `input`'s request over `guard` is done: its input has released all of
     /// `guard`. The drive releases an item once its decision commits, the positions it decides
