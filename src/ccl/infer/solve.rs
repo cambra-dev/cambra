@@ -986,7 +986,7 @@ fn for_each_positioned_var(
         | Type::ChanDom(..)
         | Type::Txn
         | Type::Hole
-        | Type::BarrierVar(_)
+        | Type::BarrierHole(_)
         | Type::SharedHole(_)
         | Type::Param(_)
         | Type::WitnessRef(_)
@@ -1519,7 +1519,7 @@ pub(super) fn assert_settled(
                 Held::Obligation(_) => {
                     panic!("a call obligation survived closing its inference run")
                 }
-                Held::Infer(_) | Held::Barrier(_) | Held::FunKind(_) => {}
+                Held::Infer(_) | Held::FunKind(_) => {}
             }
         }
 
@@ -1729,8 +1729,6 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
 pub(super) struct Closer<'m> {
     memo: &'m PredMemo,
     kinds: HashMap<crate::ccl::ty::FunKindVarId, Rc<crate::ccl::ty::FunKindVar>>,
-    /// The id each barrier variable closes to, minted for it.
-    barriers: HashMap<crate::ccl::BarrierVarId, InferVarId>,
 }
 
 impl<'m> Closer<'m> {
@@ -1738,7 +1736,6 @@ impl<'m> Closer<'m> {
         Closer {
             memo,
             kinds: HashMap::new(),
-            barriers: HashMap::new(),
         }
     }
 
@@ -1780,12 +1777,6 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Closer<'_> {
     fn type_variable(&mut self, ty: &Type) -> Option<Type> {
         match ty {
             Type::Infer(v) => Some(Type::Undetermined(v.uid)),
-            Type::BarrierVar(b) => Some(Type::Undetermined(
-                *self
-                    .barriers
-                    .entry(b.uid)
-                    .or_insert_with(crate::ccl::infer_var::fresh_infer_var_id),
-            )),
             _ => None,
         }
     }
@@ -3866,7 +3857,7 @@ fn coalesce_type_predicates_go(
         // A barrier var survives coalescing only in a slot whose
         // resolution failed, as an `Infer` does, and
         // `resolve_binder_slot` has already reported that failure.
-        Type::BarrierVar(_)
+        Type::BarrierHole(_)
         | Type::Undetermined(_)
         | Type::Base(_)
         | Type::UIntRange(_)
@@ -5763,33 +5754,6 @@ mod tests {
         };
         assert_eq!(resolve(&first), resolve(&first));
         assert_ne!(resolve(&first), resolve(&second));
-    }
-
-    #[test]
-    fn closed_barrier_variables_take_ids_of_their_own() {
-        let opaque: std::rc::Rc<[crate::ccl::Name]> = std::rc::Rc::from(Vec::new());
-        let a = crate::ccl::infer_var::BarrierVar::placeholder(std::rc::Rc::clone(&opaque));
-        let b = crate::ccl::infer_var::BarrierVar::placeholder(opaque);
-        let memo = crate::ccl::ccl_utils::PredMemo::new();
-        let mut closer = super::Closer::new(&memo);
-        let ids: Vec<_> = [&a, &b, &a]
-            .into_iter()
-            .map(|v| {
-                let mut ty = Type::BarrierVar(std::rc::Rc::clone(v));
-                closer.ty(&mut ty);
-                let Type::Undetermined(id) = ty else {
-                    panic!("a barrier variable closes to an undetermined type")
-                };
-                id
-            })
-            .collect();
-        assert_eq!(ids[0], ids[2], "one barrier variable closes to one id");
-        assert_ne!(ids[0], ids[1], "two barrier variables close to two ids");
-        let next = crate::ccl::infer_var::fresh_infer_var_id();
-        assert!(
-            !ids.contains(&next),
-            "a variable minted after the closing takes an id no closed one has"
-        );
     }
 
     use super::super::test_helpers::*;
