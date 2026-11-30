@@ -19,9 +19,25 @@ pub(crate) struct Fence(pub(super) u64);
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(Clone))]
 pub(crate) enum CheckpointKey {
+    /// A breaker's base record: its whole state.
     Breaker(usize),
     /// A sink's record, by the index of the root it pulls among the run's roots.
     Sink(usize),
+    /// The delta at position `at` of the chain on the base of `breaker`. The record names the
+    /// generation of the base it follows. The batch that writes the breaker's next base removes
+    /// it ([`CheckpointKey::superseded_chain`]).
+    Delta { breaker: usize, at: u64 },
+}
+
+impl CheckpointKey {
+    /// The breaker whose delta records a batch that writes this key removes: the breaker of a
+    /// base. A base holds the breaker's whole state, so recovery reads no delta written before it.
+    pub(super) fn superseded_chain(&self) -> Option<usize> {
+        match self {
+            Self::Breaker(breaker) => Some(*breaker),
+            Self::Sink(_) | Self::Delta { .. } => None,
+        }
+    }
 }
 
 /// Records that become durable together, each the latest checkpoint of its key.
@@ -77,7 +93,9 @@ pub(super) fn check_batch(batch: &Batch) {
 /// Where a run's checkpoints are written, as batches of records that become durable whole: a crash
 /// keeps every record of a batch or none of them. A write returns before its batch is durable, and
 /// the run reads [`durable_through`](Self::durable_through) to learn which batches are. An
-/// implementation keeps, per key, only the latest durable record.
+/// implementation keeps, per key, only the latest durable record. A batch that writes a breaker's
+/// base removes every delta record of that breaker written before it, atomically with the base
+/// ([`CheckpointKey::superseded_chain`]), so a store holds at most one chain per breaker.
 ///
 /// A store opens once, and a process that opens the storage again makes a new store over it, so
 /// every batch a store takes carries the one fence its open answered. An open by another store of
@@ -102,6 +120,18 @@ pub(crate) trait CheckpointStore: Send + Sync {
 
     /// The LSN through which every batch is durable, `None` before the first is.
     fn durable_through(&self) -> Option<Lsn>;
+}
+
+/// Make `batch` durable in `durable`, as a store does ([`CheckpointStore`]): remove the delta
+/// records each base of the batch supersedes, then write each record as its key's latest.
+#[cfg(test)]
+pub(super) fn make_durable(durable: &mut HashMap<CheckpointKey, Vec<u8>>, batch: Batch) {
+    for breaker in batch.iter().filter_map(|(key, _)| key.superseded_chain()) {
+        durable.retain(
+            |key, _| !matches!(key, CheckpointKey::Delta { breaker: of, .. } if *of == breaker),
+        );
+    }
+    durable.extend(batch);
 }
 
 /// A store in memory whose batches become durable when a test says so
@@ -136,6 +166,8 @@ struct MemoryOwn {
     /// The batches not yet durable, in LSN order.
     pending: Vec<(Lsn, Batch)>,
     durable_through: Option<Lsn>,
+    /// The bytes of every record written, durable or not.
+    written: usize,
 }
 
 #[cfg(test)]
@@ -171,9 +203,14 @@ impl MemoryStore {
         if let Some((last, _)) = pending.last() {
             own.durable_through = Some(*last);
         }
-        for (key, record) in pending.into_iter().flat_map(|(_, batch)| batch) {
-            storage.durable.insert(key, record);
+        for (_, batch) in pending {
+            make_durable(&mut storage.durable, batch);
         }
+    }
+
+    /// How many bytes the records written so far hold.
+    pub(crate) fn written(&self) -> usize {
+        self.own().written
     }
 
     /// How many batches are not durable yet.
@@ -224,6 +261,7 @@ impl CheckpointStore for MemoryStore {
             return Err(StoreError::Fenced);
         }
         own.next += 1;
+        own.written += batch.iter().map(|(_, record)| record.len()).sum::<usize>();
         let lsn = Lsn(own.next);
         own.pending.push((lsn, batch));
         Ok(lsn)

@@ -75,10 +75,16 @@
 //! the guard it released to each input it visits, and, per root, the guard its sink released
 //! and whether the run handed the output its terminal answer. A sink's breaker releases only the
 //! tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
-//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. The first
-//! run's plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every
-//! other producer's `obsolete_guard`, every fan-out's slot guards and the releases each source
-//! records per reader.
+//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. A breaker
+//! whose changes are keyed ([`Checkpointed::take_changes`]) writes a base record and then a
+//! chain of delta records (`CheckpointKey::Delta`), each holding the changes since the record
+//! before it. Recovery applies the chain to the base ([`Checkpointed::apply_deltas`]). The
+//! batch that writes a breaker's base removes the breaker's earlier delta records in the store
+//! ([`CheckpointStore`]), so the store holds at most one chain per breaker. Each delta names the
+//! generation of its base, and recovery checks that every delta it reads follows the base
+//! ([`following`]). The first run's plan rebuilds the dispatcher and every queue. The releases the
+//! start issues rebuild every other producer's `obsolete_guard`, every fan-out's slot guards and
+//! the releases each source records per reader.
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -124,10 +130,19 @@
 //!   release does.
 //! - An operation on a breaker that the run has dropped since it deferred its copy leaves its
 //!   token unresolved, so a gate holding a release that rests on it holds it for good.
-//! - The end of a store's borrow encodes each group member that something touched since its last
-//!   copy, and each member that another producer owns, to compare it with its latest record
-//!   ([`Capture::touch`]). A touch does not mean a change: taking a breaker handle's lock touches
-//!   the breaker, and any use of the store's borrow touches the store.
+//! - A copy encodes each breaker that something touched since its last copy, and each group member
+//!   that another producer owns, to compare it with its latest record ([`Capture::touch`]). A touch
+//!   does not mean a change: taking a breaker handle's lock touches the breaker, and any use of the
+//!   store's borrow touches the store. A keyed breaker encodes only the changed region of its
+//!   state, but cutting the state to that region scans all of it: every group of a map aggregate,
+//!   every key of a rekey's output, every outermost key of a memo's collections, and every entry
+//!   of a store's changelog.
+//! - A memo over a scalar, an aggregation or a store copies its whole cache at each copy. A memo
+//!   over a collection changes and removes each key whole where a release names some fields' cells
+//!   beneath it, and a memo over a record changes a store field whole at each consume.
+//! - A checkpoint holding a map encodes it in iteration order, so two equal states can differ in
+//!   bytes ([`Checkpointed::same_checkpoint`]), and a whole copy can be written again
+//!   unchanged.
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
@@ -150,7 +165,7 @@ mod redb_log;
 mod store;
 mod writer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
@@ -182,7 +197,9 @@ use crate::interpreter::sinks::ProducerSlot;
 #[cfg(doc)]
 use crate::interpreter::tile_operators::Checkpointed;
 use crate::interpreter::tile_operators::checkpoint::decode;
-use crate::interpreter::tile_operators::{BreakingProducer, ProducerBase, StoreCell, TileProducer};
+use crate::interpreter::tile_operators::{
+    BreakingProducer, Delta, ProducerBase, StoreCell, TileProducer,
+};
 
 /// What tells a breaker from another at the same position of [`walk`]: its name without the
 /// runtime counter that two compilations of one text number differently (`Memo#12` is `Memo`),
@@ -205,14 +222,35 @@ fn identity_of(producer: &dyn BreakingProducer) -> Identity {
     }
 }
 
-/// A breaker's checkpoint record.
+/// A breaker's base record.
 #[derive(Serialize, Deserialize)]
 struct BreakerRecord {
     identity: Identity,
+    /// One more than the generation of the breaker's base before it: the deltas that follow
+    /// this base carry it ([`DeltaRecord`]).
+    generation: u64,
     /// What [`Checkpointed::checkpoint`] encoded.
     state: Vec<u8>,
     /// The guard the breaker released to each input it visits, in visit order: a store's seeds as
     /// well as its body.
+    released: Vec<TileGuard>,
+}
+
+/// A delta record: the changes of a breaker since the record before it in its chain, which
+/// begins at the breaker's base (`CheckpointKey::Delta`).
+#[derive(Serialize, Deserialize)]
+struct DeltaRecord {
+    /// The generation of the base the delta follows.
+    generation: u64,
+    /// The guard the breaker released to each input it visits, as [`BreakerRecord::released`].
+    released: Vec<TileGuard>,
+    delta: Delta,
+}
+
+/// A breaker's recovered record: its base, with every delta of the base's chain applied.
+struct Recovered {
+    generation: u64,
+    state: Vec<u8>,
     released: Vec<TileGuard>,
 }
 
@@ -273,21 +311,33 @@ impl DurableRun {
             walk_roots(roots, &mut |breaker| identities.push(identity_of(breaker))),
             "a graph that has not run borrows no store"
         );
-        let breakers: Vec<Option<BreakerRecord>> = identities
+        let mut chains = deltas_by_breaker(&mut records);
+        let breakers: Vec<Option<(BreakerRecord, Vec<DeltaRecord>)>> = identities
             .iter()
             .enumerate()
             .map(|(at, identity)| {
-                let record: BreakerRecord = decode(
-                    "a breaker record",
-                    &records.remove(&CheckpointKey::Breaker(at))?,
-                );
+                let chain = chains.remove(&at).unwrap_or_default();
+                let Some(bytes) = records.remove(&CheckpointKey::Breaker(at)) else {
+                    assert!(
+                        chain.is_empty(),
+                        "a delta follows its breaker's base, at {at}"
+                    );
+                    return None;
+                };
+                let record: BreakerRecord = decode("a breaker record", &bytes);
                 assert_eq!(
                     record.identity, *identity,
                     "a graph compiled again from one text has the record's breaker at {at}"
                 );
-                Some(record)
+                let deltas = following(chain, record.generation);
+                Some((record, deltas))
             })
             .collect();
+        assert!(
+            chains.is_empty(),
+            "every delta is of a breaker of the graph: {:?}",
+            chains.keys().collect::<Vec<_>>()
+        );
         let mut roots_written: Vec<Option<SinkRecord>> = (0..roots.len())
             .map(|at| {
                 records
@@ -300,16 +350,35 @@ impl DurableRun {
             "every record is of a breaker or a root of the graph: {:?}",
             records.keys().collect::<Vec<_>>()
         );
-        let mut at = 0;
+        let mut breakers = breakers;
+        let mut recovered: Vec<Option<Recovered>> = Vec::new();
         walk_roots(roots, &mut |breaker| {
-            if let Some(record) = &breakers[at] {
+            let record = breakers[recovered.len()].take().map(|(base, deltas)| {
+                let released = match deltas.last() {
+                    Some(last) => last.released.clone(),
+                    None => base.released,
+                };
+                let state = if deltas.is_empty() {
+                    base.state
+                } else {
+                    let deltas: Vec<Delta> =
+                        deltas.into_iter().map(|record| record.delta).collect();
+                    breaker.apply_deltas(&base.state, &deltas)
+                };
+                Recovered {
+                    generation: base.generation,
+                    state,
+                    released,
+                }
+            });
+            if let Some(record) = &record {
                 breaker.restore(&record.state);
             }
-            at += 1;
+            recovered.push(record);
         });
         let mut at = 0;
         walk_roots(roots, &mut |breaker| {
-            if let Some(record) = &breakers[at] {
+            if let Some(record) = &recovered[at] {
                 let name = breaker.name();
                 let mut released = record.released.iter();
                 breaker.visit_input_producers_mut(&mut |role, input| {
@@ -349,17 +418,17 @@ impl DurableRun {
         let mut heads: Vec<(usize, Arc<Capture>)> = Vec::new();
         walk_roots_grouped(roots, &mut |breaker, group| {
             let at = captures.len();
-            let (released, state) = match breakers[at].as_ref() {
-                Some(record) => (record.released.clone(), record.state.clone()),
-                None => (inputs_of(breaker), breaker.checkpoint()),
+            let (record, generation) = match recovered[at].take() {
+                Some(record) => ((record.released, record.state), record.generation),
+                None => ((inputs_of(breaker), breaker.checkpoint()), 0),
             };
             let capture = Capture::breaker(
                 &shared,
                 at,
                 identities[at].clone(),
                 breaker,
-                released,
-                state,
+                record,
+                generation,
             );
             match group {
                 Group::None => {}
@@ -471,6 +540,55 @@ impl DurableRun {
     }
 }
 
+/// Take every delta record out of `records`, by breaker and position in its chain.
+fn deltas_by_breaker(
+    records: &mut HashMap<CheckpointKey, Vec<u8>>,
+) -> HashMap<usize, BTreeMap<u64, DeltaRecord>> {
+    let keys: Vec<(usize, u64)> = records
+        .keys()
+        .filter_map(|key| match key {
+            CheckpointKey::Delta { breaker, at } => Some((*breaker, *at)),
+            CheckpointKey::Breaker(_) | CheckpointKey::Sink(_) => None,
+        })
+        .collect();
+    let mut chains: HashMap<usize, BTreeMap<u64, DeltaRecord>> = HashMap::new();
+    for (breaker, at) in keys {
+        let bytes = records
+            .remove(&CheckpointKey::Delta { breaker, at })
+            .expect("a key just listed");
+        chains
+            .entry(breaker)
+            .or_default()
+            .insert(at, decode("a delta record", &bytes));
+    }
+    chains
+}
+
+/// The deltas of `chain`, the delta records of the breaker whose base is of `generation`, in
+/// order. The batch that wrote the base removed every delta record written before it
+/// ([`CheckpointKey::superseded_chain`]), and a batch is durable only after every earlier batch,
+/// so the chain holds positions `0..n` and each follows the base.
+///
+/// # Panics
+///
+/// Where a record names another base or a position is missing: a store kept a superseded delta,
+/// or lost one of the chain.
+fn following(chain: BTreeMap<u64, DeltaRecord>, generation: u64) -> Vec<DeltaRecord> {
+    chain
+        .into_iter()
+        .zip(0u64..)
+        .map(|((at, record), expected)| {
+            assert!(
+                at == expected && record.generation == generation,
+                "the delta at {at} is position {expected} of the chain on the base of generation \
+                 {generation}, and follows the base of generation {}",
+                record.generation
+            );
+            record
+        })
+        .collect()
+}
+
 /// Mark that the record of the producer whose base is `base` may have changed, where a durable
 /// run captures it ([`Capture::touch`]). A breaker handle's lock and a use of a store's borrow
 /// touch what they hold. The walks take both without touching ([`walk`]), so a visit that changes
@@ -538,6 +656,8 @@ fn forward(
     as_issued(vec![shared.covered_token()], || {
         producer.release_past_gate(released);
     });
+    // The walk took the holder without touching it, and the release changed it.
+    touch(producer.base());
     if let Some(operation) = operation {
         let breaker = producer
             .as_breaking_mut()

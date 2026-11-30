@@ -18,7 +18,8 @@ use super::store::{Batch, CheckpointKey, CheckpointStore, Fence, Lsn, StoreError
 
 /// Storage that makes batches durable in the order committed: a crash keeps a prefix of the
 /// batches committed, each batch whole or not at all. Of each key it keeps the latest durable
-/// record.
+/// record, and a batch that writes a breaker's base removes the breaker's earlier delta records,
+/// as [`CheckpointStore`] requires.
 pub(crate) trait Log: Send + Sync {
     /// Take the log for one process running `program`, as [`CheckpointStore::open`] does.
     /// Answers [`StoreError::Storage`] where the storage fails.
@@ -363,8 +364,8 @@ impl Log for MemoryLog {
         }
         state.commits += 1;
         state.batches += batches.len();
-        for (key, record) in batches.into_iter().flatten() {
-            state.durable.insert(key, record);
+        for batch in batches {
+            super::store::make_durable(&mut state.durable, batch);
         }
         Ok(())
     }

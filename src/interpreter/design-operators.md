@@ -1045,6 +1045,14 @@ driver's push after each consume and `Breaker`'s default `finish` push through t
 A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
 
+A durable run copies only what changed in a keyed breaker. `take_changes` answers the regions
+changed and removed since its previous answer, `checkpoint_delta` encodes the state restricted to a
+changed region with the parts no region holds, and `apply_deltas` applies a chain of such deltas to
+a checkpoint. `same_checkpoint` compares two checkpoints by the state they decode to, for a breaker
+whose encoding follows a map's iteration order. The default `take_changes` answers the whole state,
+and a breaker that keeps that default overrides none of the other three
+([The implementation](../../docs/durability.md#the-implementation)).
+
 `Breaker::input_taken` answers the guard a breaker has taken of an input: what it has released, and
 what it holds to release later. Only a sink's breaker holds such a region. It holds an answer's
 guard until it has handed the answer and the hand is durable

@@ -1033,9 +1033,10 @@ Each breaker and each root writes its own record as its operations end
 (`durability/capture.rs`). An operation is a consume, a finish, a pull, an acknowledgement or a
 release that reaches a breaker or a root, or a borrow of a store. It runs between
 `durability::begin` and an end, and carries a token. The end copies the breaker's issued releases
-and then its state. Where the copy differs from the breaker's latest record, the end writes it as a
-batch. The end then resolves the token to the LSN of the batch that holds the copy. An end that
-cannot take the breaker exclusively defers the copy to the breaker's next copy or to the run's step.
+and then its state, or the changes to its state. Where the copy differs from the breaker's latest
+record, the end writes it as a batch. The end then resolves the token to the LSN of the batch
+that holds the copy. An end that cannot take the breaker exclusively defers the copy to the
+breaker's next copy or to the run's step.
 
 A gate tags each release with the tokens of the operations it rests on: the operation that issued
 it, and for a fan-out's release upstream, the latest release through every slot and the store's
@@ -1055,12 +1056,80 @@ member leaves its token with the store, and the end of the store's next borrow c
 every member as one batch. Where a member is held elsewhere at that end, the copy waits for the next
 borrow or the run's step.
 
-The group's copy skips a member that nothing has touched since its last copy (`Capture::touch`). A
-use of a borrow of the store touches the store. Taking a breaker handle's lock touches the breaker
-(`BreakerCell`), whether or not the caller runs an operation. The run's walk takes handles and the
-store without touching them, and touches what it changes. A member that another producer owns,
-rather than a handle or the store cell, has no lock of its own to touch, so the group copies it at
-every end. A debug build compares a fresh copy of each skipped member with its latest record.
+Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
+operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store
+touches the store. Taking a breaker handle's lock touches the breaker (`BreakerCell`), whether or
+not the caller runs an operation. The run's walk takes handles and the store without touching them,
+and touches what it changes. A member that another producer owns, rather than a handle or the store
+cell, has no lock of its own to touch, so the group copies it at every end. A debug build compares a
+fresh copy of each skipped breaker with its latest record.
+
+A copy of a touched breaker asks it what changed (`Checkpointed::take_changes`). The default
+answer is the whole state: the copy is a base record, written where it differs from the latest
+record. A keyed breaker answers two regions of its tiling, the one it changed and the one it
+removed. It gathers both under the lock that guards each change, and the call clears them. The copy
+then writes a delta record under `CheckpointKey::Delta`: the state restricted to the changed region,
+the removed region, the breaker's whole parts (the state no region holds), and the guards it issued.
+A copy whose regions are empty, and whose whole parts and issued guards are unchanged, writes
+nothing. The deltas after a base form a chain, each numbered by its position and carrying the base's
+generation. A keyed copy writes a base instead once `DELTAS_PER_BASE` (64) deltas follow the base,
+once their bytes exceed the base's, until the run has written a base of its own, and after a group's
+copy that took the changes was discarded. Recovery restores the base, then applies the chain in
+order (`Checkpointed::apply_deltas`). The batch that writes a breaker's base removes the
+breaker's earlier delta records in the same commit (`CheckpointKey::superseded_chain`), so the store
+holds at most one base and one chain per breaker, at most `DELTAS_PER_BASE` deltas. `RedbLog`
+deletes the breaker's range of delta keys in the write transaction that inserts the base. The store
+folds no chain: the base a keyed copy writes on the run's thread is the fold. Recovery asserts that
+the chain holds positions `0..𝑛` and that each delta carries the base's generation. A debug build
+checks each delta against a fresh copy: the delta applied to the latest record's state decodes to
+the breaker's checkpoint (`Checkpointed::same_checkpoint`).
+
+The keyed breakers are `MapAggregate`, `RekeySorted`, `Memo` over a collection, a record or a
+variant, the transaction store and the induction store:
+
+- `MapAggregate`. Its changed region names the groups each fold reached and the keys a fold or a
+  release left with nothing beneath, and its removed region is its obsolete guard. Its whole part is
+  what its input's answers stated.
+- `RekeySorted`. Its changed region names the keys each consume merged into its output, and its
+  removed region the keys released. Its whole part is the rows held above a gap, the keys called
+  complete, the input consumed, and the keys its output states complete.
+- `Memo` (`MemoProducer`) whose tiling is a collection, a record or a variant. Its regions name
+  parts of the cache: a record's field by field, a variant's arm by arm, a collection's by
+  outermost key, and a scalar, an aggregation or a store whole. The changed region names the parts
+  of each input answer a consume merged, and the outermost keys of each row a release altered by
+  naming a path or a cell beneath the key. The removed region names the parts a release dropped
+  all or part of. A store field is changed whole at each consume and never removed, since a release
+  leaves a cached store as it is. A delta holds the cache's part at the changed region
+  (`Tile::select_part`), deleted keys included. The whole part is the cache's statements
+  (`Tile::statements`): each level's statement and what its keys follow, each variant's arms with
+  the rows they carry, and each record's absent cells. Applying a delta drops the changed and the
+  removed region and puts the part in its place (`Tile::replace_part`), which appends a
+  collection's carried keys after the ones it keeps. A variant takes its arms from the part. An arm
+  that carries the row before and after is replaced within. Every other arm is taken whole: it
+  holds no key, or its keys arrived or left with its tag. A record takes its absent cells from the
+  statements. Applying a chain then sorts each collection's keys ascending (`Tile::in_key_order`),
+  and two copies compare with their keys sorted. A memo over a scalar, an aggregation or a store
+  copies its whole cache. A scalar's or an aggregation's cache is one value, and a store's keys are
+  commit positions that a store row's changelog shares with every key's.
+- The transaction store (`CommitProducer`) and the induction store (`InductionStoreProducer`).
+  Their regions name positions of a store, under the rows above it for a nested induction store.
+  A store keeps no change set: a copy compares each store with where it stood at the copy before
+  (`EnginesAtCopy::changes`). A store changed only where its watermark or its first live position
+  moved. A store decides positions only above its watermark. A reclaim drops a prefix of the
+  positions and keeps at most one carry source per key below the first live position. So the
+  changed region is the positions added, the new watermark, and the carry sources. The removed
+  region is every position below the first live one, or every position through the watermark
+  where none is live. The removed region names no store whole: where the reclaimed prefix is every
+  position of the store's domain, the store is changed whole instead. A row or a store opened since
+  the copy before is changed whole, and a row dropped is removed whole. A delta carries a store's
+  seed and frontier with its changed positions. The whole part is the rest of the checkpoint: each
+  writer's progress for the transaction store, and the statements of completion for the induction
+  store.
+
+A memo's delta cuts the cache through `Tile::select_part`. `Tile::restrict_to` would not serve:
+it cuts the cache's completion statement to the projection as a reader reads it, so a
+restricted cache states more than the cache does. `select_part` has an exact cut only for regions
+of the shapes above, and panics on a region naming paths beneath a key.
 
 A durable run gates each transaction store's publication (`PublicationGate`). The store publishes a
 commit only once the store's record of the commit is durable: the frontier, the values, and every

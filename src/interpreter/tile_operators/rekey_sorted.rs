@@ -135,6 +135,7 @@ impl TileOperator for RekeySorted {
                 complete: Complete::new(self.order),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         })
     }
@@ -163,6 +164,52 @@ struct RekeyState {
     /// a key above it.
     released_through: Option<Value>,
     consumed: Predicate,
+    /// The keys changed and removed since a durable run's latest copy took them
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    #[serde(skip)]
+    changes: Option<Changes>,
+}
+
+/// A [`RekeyState`]'s parts outside its output's keys, which a delta carries whole.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct RekeyWhole {
+    held: Vec<(Value, Value)>,
+    complete: Complete,
+    released_through: Option<Value>,
+    consumed: Predicate,
+    /// The output's domain predicate: the keys it states complete.
+    stated: Predicate,
+}
+
+impl RekeyState {
+    fn whole(&self) -> RekeyWhole {
+        RekeyWhole {
+            held: self.held.clone(),
+            complete: self.complete.clone(),
+            released_through: self.released_through.clone(),
+            consumed: self.consumed.clone(),
+            stated: stated(&self.output).clone(),
+        }
+    }
+
+    /// The output compacted and the whole parts, for comparing two states: a release marks the
+    /// keys it removes deleted, where a delta applied to a copy drops them.
+    fn compacted(mut self) -> (Tile, RekeyWhole) {
+        self.output.compact();
+        let whole = self.whole();
+        (self.output, whole)
+    }
+}
+
+/// The keys `output` states complete.
+fn stated(output: &Tile) -> &Predicate {
+    let Tile::DataFunction {
+        domain_predicate, ..
+    } = output
+    else {
+        unreachable!("RekeySorted outputs a collection")
+    };
+    domain_predicate
 }
 
 impl TileProducer for RekeySortedProducer {
@@ -210,6 +257,11 @@ impl TileProducer for RekeySortedProducer {
         let state = &mut *state_guard;
 
         state.output.remove_guarded(self.reclaimed_guard().clone());
+        // The reclaimed guard names every key released so far, and the output holds none of them:
+        // a consume drops a released key from what it merges (`read_input`).
+        if let Some(Changes::Keyed { removed, .. }) = &mut state.changes {
+            *removed = removed.union(&self.reclaimed_guard());
+        }
         if self
             .base
             .placement
@@ -453,6 +505,12 @@ impl Breaker for RekeySortedProducer {
         let state = &mut *state_guard;
 
         let tile = self.read_input(state, guard.clone());
+        if let Some(Changes::Keyed { changed, .. }) = &mut state.changes
+            && let Some(keys) = tile.live_keys()
+        {
+            let keys = Predicate::union_all(keys.map(|(_, key)| Predicate::point(key)).collect());
+            *changed = changed.union(&TileGuard::Function(FunctionGuard::Domain(keys)));
+        }
         state.output.merge(tile);
         // What is consumed goes upstream exactly, above a gap as well, so the input's slot holds
         // what this read has finished with. The rows above a gap stay held: their keys become
@@ -507,6 +565,7 @@ impl Checkpointed for RekeySortedProducer {
                 complete: state.complete.clone(),
                 released_through: state.released_through.clone(),
                 consumed: state.consumed.clone(),
+                changes: None,
             },
         )
     }
@@ -515,10 +574,70 @@ impl Checkpointed for RekeySortedProducer {
         *self.state.get_mut().unwrap_or_else(PoisonError::into_inner) =
             checkpoint::decode::<RekeyState>(&self.name(), state);
     }
+
+    /// The keys each consume merged into the output, and the keys released as of the latest
+    /// release. A first call starts gathering and answers [`Changes::Whole`].
+    fn take_changes(&self) -> Changes {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let empty = Changes::Keyed {
+            changed: self.tiling().empty_guard(),
+            removed: self.tiling().empty_guard(),
+        };
+        state.changes.replace(empty).unwrap_or(Changes::Whole)
+    }
+
+    /// The output's entries at the keys `changed` covers, and the rest of the state whole: the
+    /// rows held above a gap, the keys called complete, the input consumed, and the keys the
+    /// output states complete.
+    fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut region = state.output.clone();
+        region.compact();
+        region.restrict_to_keys(&changed.whole_keys());
+        DeltaParts {
+            region: checkpoint::encode(&self.name(), &region),
+            whole: checkpoint::encode(&self.name(), &state.whole()),
+        }
+    }
+
+    fn apply_deltas(&self, state: &[u8], deltas: &[Delta]) -> Vec<u8> {
+        let name = self.name();
+        let mut saved = checkpoint::decode::<RekeyState>(&name, state);
+        for delta in deltas {
+            saved
+                .output
+                .remove_guarded(delta.changed.union(&delta.removed));
+            saved.output.compact();
+            saved
+                .output
+                .merge(checkpoint::decode::<Tile>(&name, &delta.region));
+            let whole = checkpoint::decode::<RekeyWhole>(&name, &delta.whole);
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut saved.output
+            else {
+                unreachable!("RekeySorted outputs a collection")
+            };
+            *domain_predicate = whole.stated;
+            saved.held = whole.held;
+            saved.complete = whole.complete;
+            saved.released_through = whole.released_through;
+            saved.consumed = whole.consumed;
+        }
+        checkpoint::encode(&name, &saved)
+    }
+
+    /// A release marks the keys it removes deleted, where a delta drops them, so the outputs
+    /// compare compacted.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        let name = self.name();
+        checkpoint::decode::<RekeyState>(&name, a).compacted()
+            == checkpoint::decode::<RekeyState>(&name, b).compacted()
+    }
 }
 
 /// The keys a [`RekeySortedProducer`] has called complete.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Complete {
     /// Under [`KeyOrder::Rising`], every key through the highest complete one, `None` before
     /// any.
@@ -615,6 +734,7 @@ mod tests {
                 complete: Complete::new(order),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, pair_tiling().universal_guard());
@@ -639,6 +759,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, pair_tiling().universal_guard());
@@ -685,6 +806,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(1))));
@@ -812,6 +934,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         producer.consume_in_pipeline(InputId::ONLY, input_tiling.universal_guard());
@@ -936,6 +1059,7 @@ mod tests {
                 complete: Complete::new(KeyOrder::Rising),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         assert_eq!(producer.get(tiling.empty_guard()), tiling.empty_tile());
@@ -965,6 +1089,15 @@ mod tests {
     /// A breaker over rising keys, whose input holds `row_keys` at positions 0, 1, …, consuming
     /// `positions` one morsel at a time, in that order.
     fn consumed_one_at_a_time(row_keys: &[u64], positions: &[u64]) -> RekeySortedProducer {
+        consumed_one_at_a_time_in(row_keys, positions, KeyOrder::Rising)
+    }
+
+    /// [`consumed_one_at_a_time`] for keys ordered as `order` says.
+    fn consumed_one_at_a_time_in(
+        row_keys: &[u64],
+        positions: &[u64],
+        order: KeyOrder,
+    ) -> RekeySortedProducer {
         use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
         let all: Vec<u64> = (0..row_keys.len() as u64).collect();
         let values: Vec<i64> = (0..row_keys.len() as i64).collect();
@@ -979,9 +1112,10 @@ mod tests {
             state: Mutex::new(RekeyState {
                 output: tiling.empty_tile(),
                 held: Vec::new(),
-                complete: Complete::new(KeyOrder::Rising),
+                complete: Complete::new(order),
                 released_through: None,
                 consumed: Predicate::False,
+                changes: None,
             }),
         };
         for &at in positions {
@@ -1073,5 +1207,75 @@ mod tests {
             "{:?}",
             released.read().unwrap_or_else(PoisonError::into_inner)
         );
+    }
+
+    /// A base and the deltas a rekey names, applied in order, give its checkpoint: after consumes
+    /// that add keys, and after a release that drops one. The keys rise with the positions or come
+    /// in any order, and the release reaches the rekey placed, as a pipeline's breaker, or
+    /// unplaced, as a scope body's source.
+    #[rstest::rstest]
+    #[case::rising_placed(KeyOrder::Rising, true)]
+    #[case::rising_unplaced(KeyOrder::Rising, false)]
+    #[case::any_placed(KeyOrder::Any, true)]
+    #[case::any_unplaced(KeyOrder::Any, false)]
+    fn a_rekey_delta_applied_to_its_base_is_its_checkpoint(
+        #[case] order: KeyOrder,
+        #[case] placed: bool,
+    ) {
+        let row_keys: &[u64] = match order {
+            KeyOrder::Rising => &[1, 3, 5, 7],
+            KeyOrder::Any => &[5, 3, 7, 1],
+        };
+        let mut producer = consumed_one_at_a_time_in(row_keys, &[], order);
+        assert!(
+            matches!(producer.take_changes(), Changes::Whole),
+            "the first call starts gathering"
+        );
+        let mut state = producer.checkpoint();
+        // Take the changes, check the delta against the checkpoint, and answer the delta.
+        let mut step = |producer: &RekeySortedProducer| {
+            let Changes::Keyed { changed, removed } = producer.take_changes() else {
+                panic!("a rekey gathering its changes names them")
+            };
+            let parts = producer.checkpoint_delta(&changed);
+            let delta = Delta {
+                changed,
+                removed,
+                region: parts.region,
+                whole: parts.whole,
+            };
+            let fresh = producer.checkpoint();
+            assert!(producer.same_checkpoint(
+                &producer.apply_deltas(&state, std::slice::from_ref(&delta)),
+                &fresh
+            ));
+            state = fresh;
+            delta
+        };
+        let consume = |producer: &mut RekeySortedProducer, at: u64| {
+            producer.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(at))));
+            if !placed && let Some(placement) = &producer.base.placement {
+                placement.set(None);
+            }
+        };
+        consume(&mut producer, 0);
+        consume(&mut producer, 1);
+        let first = step(&producer);
+        assert!(first.changed.covers_path(&[uint(3)]), "{:?}", first.changed);
+        consume(&mut producer, 2);
+        producer.release(keys(Predicate::point(uint(3))));
+        let second = step(&producer);
+        assert!(
+            !second.changed.covers_path(&[uint(row_keys[0])]),
+            "the first key is as it was: {:?}",
+            second.changed
+        );
+        assert!(
+            second.removed.covers_path(&[uint(3)]),
+            "{:?}",
+            second.removed
+        );
+        consume(&mut producer, 3);
+        step(&producer);
     }
 }

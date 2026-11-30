@@ -3,9 +3,10 @@
 //!
 //! The file holds two tables:
 //!
-//! - `records` maps an encoded [`CheckpointKey`] to the key's latest durable record. A key encodes
-//!   as nine bytes: a tag byte, `0` for [`CheckpointKey::Breaker`] and `1` for
-//!   [`CheckpointKey::Sink`], then the index as a big-endian `u64`.
+//! - `records` maps an encoded [`CheckpointKey`] to the key's latest durable record ([`encode`]).
+//!   The delta records of one breaker are one contiguous range of keys, which the commit of the
+//!   breaker's next base deletes ([`CheckpointKey::superseded_chain`]). The table holds at most a
+//!   base and one chain per breaker, and a record per root.
 //! - `meta` maps `"program"` to the digest of the program the first open recorded, and `"fence"`
 //!   to the latest fence an open answered.
 //!
@@ -29,6 +30,7 @@ const FENCE: &str = "fence";
 
 const BREAKER: u8 = 0;
 const SINK: u8 = 1;
+const DELTA: u8 = 2;
 
 /// A [`Log`] in a redb database file (the module doc). A storage error in [`open`](Log::open) or
 /// [`commit`](Log::commit) is answered as [`StoreError::Storage`].
@@ -91,8 +93,9 @@ impl RedbLog {
 
     /// [`Log::commit`], with a storage error answered rather than raised. The batches are one
     /// write transaction, so a crash keeps all of them or none, and the latest record of each key
-    /// wins. The fence is checked inside the transaction, so no open commits between the check
-    /// and the writes.
+    /// wins. A batch's bases delete their breakers' delta records before the batch's records are
+    /// written, so a delta of the new chain in a later batch of the group survives. The fence is
+    /// checked inside the transaction, so no open commits between the check and the writes.
     fn try_commit(&self, fence: Fence, batches: &[Batch]) -> Stored<()> {
         let transaction = self.begin()?;
         {
@@ -104,8 +107,14 @@ impl RedbLog {
                 return Ok(Err(StoreError::Fenced));
             }
             let mut table = transaction.open_table(RECORDS)?;
-            for (key, record) in batches.iter().flatten() {
-                table.insert(encode(key).as_slice(), record.as_slice())?;
+            for batch in batches {
+                for breaker in batch.iter().filter_map(|(key, _)| key.superseded_chain()) {
+                    let (first, last) = chain_bounds(breaker);
+                    table.retain_in(first.as_slice()..=last.as_slice(), |_, _| false)?;
+                }
+                for (key, record) in batch {
+                    table.insert(encode(key).as_slice(), record.as_slice())?;
+                }
             }
         }
         transaction.commit()?;
@@ -113,16 +122,27 @@ impl RedbLog {
     }
 }
 
-fn encode(key: &CheckpointKey) -> [u8; 9] {
-    let (tag, index) = match key {
-        CheckpointKey::Breaker(index) => (BREAKER, index),
-        CheckpointKey::Sink(index) => (SINK, index),
+/// A key's encoding: its tag, then its numbers as big-endian `u64`s, the breaker's or the root's
+/// index and, for a delta, its place in the breaker's chain. Keys of one tag sort by their numbers.
+fn encode(key: &CheckpointKey) -> Vec<u8> {
+    let number = |index: usize| u64::try_from(index).expect("a checkpoint key's index fits a u64");
+    let (tag, numbers) = match key {
+        CheckpointKey::Breaker(index) => (BREAKER, vec![number(*index)]),
+        CheckpointKey::Sink(index) => (SINK, vec![number(*index)]),
+        CheckpointKey::Delta { breaker, at } => (DELTA, vec![number(*breaker), *at]),
     };
-    let index = u64::try_from(*index).expect("a checkpoint key's index fits a u64");
-    let mut bytes = [0; 9];
-    bytes[0] = tag;
-    bytes[1..].copy_from_slice(&index.to_be_bytes());
+    let mut bytes = vec![tag];
+    for number in numbers {
+        bytes.extend_from_slice(&number.to_be_bytes());
+    }
     bytes
+}
+
+/// The first and the last encoded key of `breaker`'s delta records: every delta key of the
+/// breaker, and no other key, sorts between them ([`encode`]).
+fn chain_bounds(breaker: usize) -> (Vec<u8>, Vec<u8>) {
+    let at = |at| encode(&CheckpointKey::Delta { breaker, at });
+    (at(0), at(u64::MAX))
 }
 
 /// The key `bytes` encodes ([`encode`]).
@@ -131,19 +151,29 @@ fn encode(key: &CheckpointKey) -> [u8; 9] {
 ///
 /// Where `bytes` is not an encoding of a key: the log writes only encoded keys.
 fn decode(bytes: &[u8]) -> CheckpointKey {
-    let (&tag, index) = bytes
+    let (&tag, rest) = bytes
         .split_first()
         .expect("an encoded checkpoint key holds a tag");
-    let index = u64::from_be_bytes(
-        index
-            .try_into()
-            .expect("an encoded checkpoint key holds an eight-byte index"),
-    );
-    let index = usize::try_from(index).expect("a checkpoint key's index fits a usize");
-    match tag {
-        BREAKER => CheckpointKey::Breaker(index),
-        SINK => CheckpointKey::Sink(index),
-        other => panic!("an encoded checkpoint key's tag is {BREAKER} or {SINK}, not {other}"),
+    let numbers: Vec<u64> = rest
+        .chunks(8)
+        .map(|chunk| {
+            u64::from_be_bytes(
+                chunk
+                    .try_into()
+                    .expect("an encoded checkpoint key holds eight-byte numbers"),
+            )
+        })
+        .collect();
+    let index =
+        |number: u64| usize::try_from(number).expect("a checkpoint key's index fits a usize");
+    match (tag, numbers.as_slice()) {
+        (BREAKER, &[breaker]) => CheckpointKey::Breaker(index(breaker)),
+        (SINK, &[root]) => CheckpointKey::Sink(index(root)),
+        (DELTA, &[breaker, at]) => CheckpointKey::Delta {
+            breaker: index(breaker),
+            at,
+        },
+        _ => panic!("an encoded checkpoint key is a breaker's, a root's or a delta's: {bytes:?}"),
     }
 }
 
@@ -213,6 +243,10 @@ mod tests {
             CheckpointKey::Breaker(0),
             CheckpointKey::Breaker(usize::MAX),
             CheckpointKey::Sink(3),
+            CheckpointKey::Delta {
+                breaker: 2,
+                at: u64::MAX,
+            },
         ] {
             assert_eq!(decode(&encode(&key)), key);
         }
@@ -290,6 +324,56 @@ mod tests {
         assert!(
             matches!(log.open(8), Err(StoreError::OtherProgram)),
             "the program persists across reopening"
+        );
+    }
+
+    /// A breaker's base and its chain, cycled many times with chains of varying length: each base
+    /// deletes the earlier chain in its commit, so the file holds the latest base and its chain
+    /// alone, every delta of it names the latest generation, and the file stops growing.
+    #[test]
+    fn a_base_deletes_the_earlier_chain_and_the_file_stays_bounded() {
+        let file = TempFile::new();
+        let log = RedbLog::create(&file.0).expect("the file is created");
+        let (mut fence, _) = log.open(7).expect("an empty log opens");
+        let mut sizes = Vec::new();
+        for generation in 1..=200u8 {
+            let chain = u64::from(generation) * 37 % 64;
+            let mut batches = vec![vec![(CheckpointKey::Breaker(0), vec![generation; 4096])]];
+            batches.extend((0..chain).map(|at| {
+                vec![(
+                    CheckpointKey::Delta { breaker: 0, at },
+                    vec![generation; 512],
+                )]
+            }));
+            // The base commits with the first half of its chain, the rest one delta per commit.
+            let split = batches.len() / 2;
+            let rest = batches.split_off(split.max(1));
+            log.commit(fence, batches).expect("the fence commits");
+            for batch in rest {
+                log.commit(fence, vec![batch]).expect("the fence commits");
+            }
+            // Each cycle recovers, as a new process would, and writes on under the new fence.
+            let records;
+            (fence, records) = log.open(7).expect("the same program opens");
+            assert_eq!(
+                records.len(),
+                1 + usize::try_from(chain).expect("a chain's length fits a usize"),
+                "the latest base and its chain, at generation {generation}"
+            );
+            assert!(
+                records.values().all(|record| record[0] == generation),
+                "every record is of generation {generation}"
+            );
+            assert!(
+                (0..chain).all(|at| records.contains_key(&CheckpointKey::Delta { breaker: 0, at }))
+            );
+            sizes.push(std::fs::metadata(&file.0).expect("the file exists").len());
+        }
+        // redb reuses the pages a commit frees, so the file stays near its size after the first
+        // cycle rather than growing with the records written.
+        assert!(
+            sizes.iter().all(|size| *size <= 2 * sizes[0]),
+            "the file stays within twice its size after the first cycle: {sizes:?}"
         );
     }
 

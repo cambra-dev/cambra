@@ -51,6 +51,7 @@ mod aggregate;
 mod breaker_reader;
 pub(crate) mod checkpoint;
 pub(crate) use breaker_reader::share_breaker;
+pub(crate) use checkpoint::{Changes, Delta, DeltaParts};
 mod combinators;
 mod cycle_slot;
 #[cfg(test)]
@@ -2073,6 +2074,50 @@ pub trait Checkpointed: TileProducer {
     /// and the release that publication sends the store waits until the store is no longer
     /// borrowed.
     fn restore(&mut self, state: &[u8]);
+
+    /// What changed in the breaker since this method last answered, which a durable run asks
+    /// when it copies the breaker (`crate::interpreter::durability`). The answer covers every
+    /// change since the previous call, and the call starts the next interval: the breaker clears
+    /// what it gathered. The caller holds the breaker exclusively.
+    ///
+    /// The default answers [`Changes::Whole`]: the copy is the whole
+    /// [`checkpoint`](Self::checkpoint). A breaker that answers [`Changes::Keyed`] gathers the
+    /// regions under the lock that guards the change, and implements
+    /// [`checkpoint_delta`](Self::checkpoint_delta) and [`apply_deltas`](Self::apply_deltas).
+    fn take_changes(&self) -> Changes {
+        Changes::Whole
+    }
+
+    /// The parts of a delta record: the state restricted to `changed`, a region
+    /// [`take_changes`](Self::take_changes) answered, and the breaker's whole parts, the state
+    /// that no region of its tiling holds. [`apply_deltas`](Self::apply_deltas) reads both.
+    ///
+    /// # Panics
+    ///
+    /// The default panics: a breaker whose changes are always whole writes no delta.
+    fn checkpoint_delta(&self, _changed: &TileGuard) -> DeltaParts {
+        panic!("{} writes no delta", self.name())
+    }
+
+    /// `state`, a [`checkpoint`](Self::checkpoint) of this breaker's position, with `deltas`
+    /// applied in order. A delta drops the state in its changed and its removed region, inserts
+    /// its region payload, and replaces the whole parts. The answer is the checkpoint a copy would
+    /// have answered at the last delta ([`same_checkpoint`](Self::same_checkpoint)), which a debug
+    /// build checks at each delta it writes.
+    ///
+    /// # Panics
+    ///
+    /// The default panics, as [`checkpoint_delta`](Self::checkpoint_delta) does.
+    fn apply_deltas(&self, _state: &[u8], _deltas: &[Delta]) -> Vec<u8> {
+        panic!("{} writes no delta", self.name())
+    }
+
+    /// Whether the checkpoints `a` and `b` decode to one state. The default compares the bytes.
+    /// A checkpoint that holds a map encodes it in the map's iteration order, so two equal states
+    /// can encode to different bytes, and a breaker whose deltas rebuild such a map decodes both.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        a == b
+    }
 
     /// Called on each breaker once recovery has installed every breaker's state and replayed
     /// every recorded release. A transaction writer reports to its drive the attempts it has

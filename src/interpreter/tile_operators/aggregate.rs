@@ -1000,6 +1000,9 @@ pub(crate) struct MapAggregateState {
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
     stated: Option<Stated>,
+    /// The regions changed since a durable run's latest copy took them
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    changes: Option<Changes>,
 }
 
 /// A map-aggregate over `input` that nothing subscribed, folding each group with `kind` into the
@@ -1034,7 +1037,20 @@ impl MapAggregateState {
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
+            changes: None,
         }
+    }
+
+    /// Add the groups at `paths`, and every accumulator beneath them, to the changed region
+    /// where a durable run takes the changes. Each path names a key at the level of its length.
+    fn changed(&mut self, paths: &[Vec<Value>], tiling: &Tiling) {
+        let Some(Changes::Keyed { changed, .. }) = &mut self.changes else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        *changed = changed.union(&paths_guard(paths, tiling));
     }
     fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
         let Tile::DataFunction { .. } = input_tile else {
@@ -1051,12 +1067,17 @@ impl MapAggregateState {
             "MapAggregate folds a collection of collections, so the fold sits under a \
              level: {input_tile:?}"
         );
+        let tracking = self.changes.is_some();
+        let mut folded_paths = Vec::new();
         // An empty enclosing group has no accumulator path to preserve its key in `build`.
         for level in 1..depth {
             let children = input_tile.values_at(CurryLevel::new(level));
             for (row, path) in input_tile.row_paths_at(level).into_iter().enumerate() {
                 let (from, to) = children.row_run(row);
                 if from == to && !obsolete.covers_path(&path) {
+                    if tracking {
+                        folded_paths.push(path.clone());
+                    }
                     self.keys_with_nothing_beneath.insert(path);
                 }
             }
@@ -1108,6 +1129,9 @@ impl MapAggregateState {
             if obsolete.covers_path(path) {
                 continue;
             }
+            if tracking {
+                folded_paths.push(path.clone());
+            }
             let (start, end) = folded.row_run(row);
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
@@ -1127,6 +1151,7 @@ impl MapAggregateState {
                 None => acc.fold(*kind, values, start, end),
             }
         }
+        self.changed(&folded_paths, tiling);
 
         Stated {
             levels,
@@ -1136,7 +1161,7 @@ impl MapAggregateState {
         .settled(self.accumulators.keys())
     }
 
-    pub(crate) fn release(&mut self, obsolete: &TileGuard) {
+    pub(crate) fn release(&mut self, obsolete: &TileGuard, tiling: &Tiling) {
         let removed: Vec<_> = self
             .accumulators
             .keys()
@@ -1145,15 +1170,25 @@ impl MapAggregateState {
             .collect();
         self.accumulators
             .retain(|path, _| !obsolete.covers_path(path));
+        let mut emptied = Vec::new();
         for path in removed {
             for len in 1..path.len() {
-                if !obsolete.covers_path(&path[..len]) {
-                    self.keys_with_nothing_beneath.insert(path[..len].to_vec());
+                if !obsolete.covers_path(&path[..len])
+                    && self.keys_with_nothing_beneath.insert(path[..len].to_vec())
+                {
+                    emptied.push(path[..len].to_vec());
                 }
             }
         }
         self.keys_with_nothing_beneath
             .retain(|path| !obsolete.covers_path(path));
+        // The obsolete guard names everything dropped so far and nothing the state holds. A release
+        // can read an older obsolete guard than one that another release applied before it, so
+        // the removed region grows by union.
+        if let Some(Changes::Keyed { removed, .. }) = &mut self.changes {
+            *removed = removed.union(obsolete);
+        }
+        self.changed(&emptied, tiling);
     }
 }
 
@@ -1230,18 +1265,67 @@ impl MapAggregateState {
     }
 }
 
-/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out, each part sorted by path
+/// ([`compare_paths`]), so a state encodes to one sequence of bytes however its maps were built.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct MapAggregateCheckpoint {
-    accumulators: HashMap<Vec<Value>, GroupAccumulator>,
-    keys_with_nothing_beneath: HashSet<Vec<Value>>,
+    accumulators: Vec<(Vec<Value>, GroupAccumulator)>,
+    keys_with_nothing_beneath: Vec<Vec<Value>>,
     stated: Option<Stated>,
+}
+
+/// A map aggregate's state restricted to a changed region: the accumulators and the keys with
+/// nothing beneath that the region covers, sorted as [`MapAggregateCheckpoint`]'s.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MapAggregateRegion {
+    accumulators: Vec<(Vec<Value>, GroupAccumulator)>,
+    keys_with_nothing_beneath: Vec<Vec<Value>>,
+}
+
+/// `accumulators` and `keys` where `kept` holds of the path, cloned and sorted by path.
+fn sorted_parts(
+    accumulators: &HashMap<Vec<Value>, GroupAccumulator>,
+    keys: &HashSet<Vec<Value>>,
+    kept: impl Fn(&[Value]) -> bool,
+) -> MapAggregateRegion {
+    let mut accumulators: Vec<_> = accumulators
+        .iter()
+        .filter(|(path, _)| kept(path))
+        .map(|(path, acc)| (path.clone(), acc.clone()))
+        .collect();
+    accumulators.sort_by(|(a, _), (b, _)| compare_paths(a, b));
+    let mut keys: Vec<_> = keys.iter().filter(|path| kept(path)).cloned().collect();
+    keys.sort_by(|a, b| compare_paths(a, b));
+    MapAggregateRegion {
+        accumulators,
+        keys_with_nothing_beneath: keys,
+    }
+}
+
+/// The guard of `tiling` naming the key at each of `paths`, a path of `n` keys naming a key of
+/// level `n - 1` with everything beneath it.
+fn paths_guard(paths: &[Vec<Value>], tiling: &Tiling) -> TileGuard {
+    let mut by_depth: HashMap<usize, Vec<Predicate>> = HashMap::new();
+    for path in paths {
+        debug_assert!(!path.is_empty(), "a group's path names a key");
+        by_depth
+            .entry(path.len())
+            .or_default()
+            .push(Predicate::exactly(path));
+    }
+    by_depth
+        .into_iter()
+        .map(|(depth, keys)| {
+            Projection::keys_at(CurryLevel::new(depth - 1), Predicate::union_all(keys))
+                .collection_guard()
+        })
+        .fold(tiling.empty_guard(), |all, guard| all.union(&guard))
 }
 
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1251,7 +1335,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1413,7 +1497,7 @@ impl TileProducer for MapAggregateProducer {
         self.state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .release(&obsolete);
+            .release(&obsolete, self.tiling());
         {
             let input_guard = crate::interpreter::tiling::through_shared_levels(
                 guard,
@@ -1575,11 +1659,19 @@ impl Checkpointed for MapAggregateProducer {
     /// The kind is the compiled program's.
     fn checkpoint(&self) -> Vec<u8> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let MapAggregateRegion {
+            accumulators,
+            keys_with_nothing_beneath,
+        } = sorted_parts(
+            &state.accumulators,
+            &state.keys_with_nothing_beneath,
+            |_| true,
+        );
         checkpoint::encode(
             &self.name(),
             &MapAggregateCheckpoint {
-                accumulators: state.accumulators.clone(),
-                keys_with_nothing_beneath: state.keys_with_nothing_beneath.clone(),
+                accumulators,
+                keys_with_nothing_beneath,
                 stated: state.stated.clone(),
             },
         )
@@ -1588,9 +1680,73 @@ impl Checkpointed for MapAggregateProducer {
     fn restore(&mut self, state: &[u8]) {
         let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        state.accumulators = saved.accumulators;
-        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
+        state.accumulators = saved.accumulators.into_iter().collect();
+        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath.into_iter().collect();
         state.stated = saved.stated;
+    }
+
+    /// The groups each fold reached and the keys a fold or a release left with nothing beneath,
+    /// as keys of the output's levels, and the obsolete guard as of the latest release. A first
+    /// call starts gathering and answers [`Changes::Whole`].
+    fn take_changes(&self) -> Changes {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let empty = Changes::Keyed {
+            changed: self.tiling().empty_guard(),
+            removed: self.tiling().empty_guard(),
+        };
+        state.changes.replace(empty).unwrap_or(Changes::Whole)
+    }
+
+    /// The accumulators and the keys with nothing beneath that `changed` covers, and what the
+    /// answers stated as the whole part.
+    fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let region = sorted_parts(
+            &state.accumulators,
+            &state.keys_with_nothing_beneath,
+            |path| !changed.is_empty() && changed.covers_path(path),
+        );
+        DeltaParts {
+            region: checkpoint::encode(&self.name(), &region),
+            whole: checkpoint::encode(&self.name(), &state.stated),
+        }
+    }
+
+    fn apply_deltas(&self, state: &[u8], deltas: &[Delta]) -> Vec<u8> {
+        let name = self.name();
+        let saved = checkpoint::decode::<MapAggregateCheckpoint>(&name, state);
+        let mut accumulators: HashMap<_, _> = saved.accumulators.into_iter().collect();
+        let mut keys: HashSet<_> = saved.keys_with_nothing_beneath.into_iter().collect();
+        let mut stated = saved.stated;
+        for delta in deltas {
+            let dropped =
+                |path: &[Value]| delta.changed.covers_path(path) || delta.removed.covers_path(path);
+            accumulators.retain(|path, _| !dropped(path));
+            keys.retain(|path| !dropped(path));
+            let region = checkpoint::decode::<MapAggregateRegion>(&name, &delta.region);
+            accumulators.extend(region.accumulators);
+            keys.extend(region.keys_with_nothing_beneath);
+            stated = checkpoint::decode(&name, &delta.whole);
+        }
+        let MapAggregateRegion {
+            accumulators,
+            keys_with_nothing_beneath,
+        } = sorted_parts(&accumulators, &keys, |_| true);
+        checkpoint::encode(
+            &name,
+            &MapAggregateCheckpoint {
+                accumulators,
+                keys_with_nothing_beneath,
+                stated,
+            },
+        )
+    }
+
+    /// An accumulator holds values, whose records encode in map order.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        let name = self.name();
+        checkpoint::decode::<MapAggregateCheckpoint>(&name, a)
+            == checkpoint::decode::<MapAggregateCheckpoint>(&name, b)
     }
 }
 
@@ -1665,6 +1821,126 @@ mod tests {
             panic!("a collection of sums, got {answer:?}")
         };
         assert!(codomain.is_terminal(), "{answer:?}");
+    }
+
+    /// A release that read an older obsolete guard than one applied before it leaves the removed
+    /// region covering both, as two releases under shared holds of the breaker can.
+    #[test]
+    fn a_release_of_an_older_obsolete_guard_keeps_the_removed_region() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        let keys = |keys: &[u64]| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+                keys.iter()
+                    .map(|key| Predicate::point(Value::UInt(*key)))
+                    .collect(),
+            )))
+        };
+        let mut state = MapAggregateState::new(AggregateKind::Sum);
+        state.changes = Some(Changes::Keyed {
+            changed: tiling.empty_guard(),
+            removed: tiling.empty_guard(),
+        });
+        state.release(&keys(&[0, 1]), &tiling);
+        state.release(&keys(&[0]), &tiling);
+        let Some(Changes::Keyed { removed, .. }) = &state.changes else {
+            panic!("the state gathers its changes")
+        };
+        assert!(removed.covers_path(&[Value::UInt(1)]), "{removed:?}");
+    }
+
+    /// A base and the deltas a map aggregate names, applied in order, give its checkpoint: after
+    /// folds that add groups and grow one, and after a release that drops a group.
+    #[test]
+    fn a_map_aggregate_delta_applied_to_its_base_is_its_checkpoint() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let uints = || Extent::Base(BaseType::UInt);
+        let input_tiling = Tiling::data_function(
+            uints(),
+            Tiling::data_function(uints(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+        );
+        // Groups `keys`, each holding the elements `elements` with the value `value`.
+        let groups = |keys: Vec<u64>, elements: Vec<u64>, value: i64| {
+            let rows = keys.len();
+            Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(Tile::grouped(
+                    (0..rows).map(|row| row * elements.len()).collect(),
+                    Tile::from_uints(elements.repeat(rows)),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![
+                        value;
+                        rows * elements.len()
+                    ]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (input, cell) = ScriptedProducer::new(groups(vec![0, 1], vec![0, 1], 1), input_tiling);
+        let output = Tiling::data_function(
+            uints(),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        let mut sums = MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output),
+            Box::new(input),
+            AggregateKind::Sum,
+        );
+        let keys = |keys: &[u64]| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+                keys.iter()
+                    .map(|key| Predicate::point(Value::UInt(*key)))
+                    .collect(),
+            )))
+        };
+        sums.begin_run();
+        assert!(
+            matches!(sums.take_changes(), Changes::Whole),
+            "the first call starts gathering"
+        );
+        let mut state = sums.checkpoint();
+        // Take the changes, check the delta against the checkpoint, and answer the delta.
+        let mut step = |sums: &MapAggregateProducer| {
+            let Changes::Keyed { changed, removed } = sums.take_changes() else {
+                panic!("a map aggregate gathering its changes names them")
+            };
+            let parts = sums.checkpoint_delta(&changed);
+            let delta = Delta {
+                changed,
+                removed,
+                region: parts.region,
+                whole: parts.whole,
+            };
+            assert!(sums.apply_deltas(&state, std::slice::from_ref(&delta)) == sums.checkpoint());
+            state = sums.checkpoint();
+            delta
+        };
+        sums.consume_in_pipeline(InputId::ONLY, keys(&[0, 1]));
+        let first = step(&sums);
+        assert!(first.changed.covers_path(&[Value::UInt(1)]));
+        *cell.write().unwrap_or_else(PoisonError::into_inner) = groups(vec![1, 2], vec![2], 5);
+        sums.consume_in_pipeline(InputId::ONLY, keys(&[1, 2]));
+        let second = step(&sums);
+        assert!(
+            !second.changed.covers_path(&[Value::UInt(0)]),
+            "group 0 is as it was"
+        );
+        sums.release(keys(&[0]));
+        let third = step(&sums);
+        assert!(third.removed.covers_path(&[Value::UInt(0)]));
+        assert!(third.changed.is_empty(), "a release adds no group");
+        let empty = step(&sums);
+        assert!(empty.changed.is_empty() && empty.removed.is_empty());
     }
 
     /// Beneath an enclosing level, a group still folding is left out of what the aggregate holds
@@ -4875,7 +5151,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),

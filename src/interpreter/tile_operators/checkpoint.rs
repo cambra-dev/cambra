@@ -6,10 +6,12 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::interpreter::TileGuard;
+
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 3 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+const FORMAT: u8 = 4 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -37,6 +39,41 @@ pub(crate) fn decode<T: DeserializeOwned>(breaker: &str, bytes: &[u8]) -> T {
     );
     postcard::from_bytes(state)
         .unwrap_or_else(|error| panic!("{breaker} restores the state it encoded: {error}"))
+}
+
+/// What changed in a breaker since its previous copy
+/// ([`Checkpointed::take_changes`](super::Checkpointed::take_changes)).
+pub enum Changes {
+    /// The copy is the whole checkpoint: the breaker does not name its changes.
+    Whole,
+    /// The state outside `changed` and `removed`, two regions of the breaker's tiling, is as the
+    /// previous copy had it. `changed` covers every part of the state the breaker added or
+    /// replaced since that copy. `removed` covers every part it dropped, and no part it holds
+    /// outside `changed`. The whole parts are compared by their [`DeltaParts::whole`] bytes.
+    Keyed {
+        changed: TileGuard,
+        removed: TileGuard,
+    },
+}
+
+/// The payload of a delta, as
+/// [`Checkpointed::checkpoint_delta`](super::Checkpointed::checkpoint_delta) encodes it.
+pub struct DeltaParts {
+    /// The state restricted to the changed region.
+    pub(crate) region: Vec<u8>,
+    /// The whole parts: the state that no region of the breaker's tiling holds.
+    pub(crate) whole: Vec<u8>,
+}
+
+/// One delta of a breaker's checkpoint chain: what
+/// [`Checkpointed::apply_deltas`](super::Checkpointed::apply_deltas) applies to the state
+/// before it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Delta {
+    pub(crate) changed: TileGuard,
+    pub(crate) removed: TileGuard,
+    pub(crate) region: Vec<u8>,
+    pub(crate) whole: Vec<u8>,
 }
 
 #[cfg(test)]

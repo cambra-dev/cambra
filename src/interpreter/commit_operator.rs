@@ -71,6 +71,7 @@ use crate::interpreter::{
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
 use crate::interpreter::tile_operators::InputId;
+use crate::interpreter::tile_operators::{Changes, Delta, DeltaParts};
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     read_again_toward, stored_value_tile, with_values_at,
@@ -130,7 +131,7 @@ pub enum CommitOutcome {
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
@@ -1187,16 +1188,69 @@ impl Checkpointed for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::interpreter::tile_operators::checkpoint::encode(
             &self.name(),
-            &InductionStoreCheckpoint {
-                resumed_after: self.resumed_after.clone(),
-                complete_rows: state.complete_rows.clone(),
-                engines: state.engines.clone(),
-                opened: state.breaker.snapshot.is_some(),
-
-                #[cfg(debug_assertions)]
-                stepped_through: state.stepped_through.clone(),
-            },
+            &self.copy(&state, state.engines.clone()),
         )
+    }
+
+    /// The stores and rows opened and dropped, and in each store whose watermark or first live
+    /// position moved, the positions added, the new watermark, the carry sources and the
+    /// reclaimed prefix, against where the engines stood at the latest copy
+    /// ([`EnginesAtCopy::changes`]). A first call starts gathering and answers [`Changes::Whole`].
+    fn take_changes(&self) -> Changes {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let nodes = state.engines.nodes();
+        let changes = state.copied.as_ref().map_or(Changes::Whole, |copied| {
+            copied.changes(&nodes, self.tiling())
+        });
+        let copied = EnginesAtCopy::of(&nodes);
+        state.copied = Some(copied);
+        changes
+    }
+
+    /// The engines' state in `changed` ([`Engines::delta_parts`]), and the rest of the
+    /// checkpoint as the whole part, its engines left unopened.
+    fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = self.name();
+        DeltaParts {
+            region: crate::interpreter::tile_operators::checkpoint::encode(
+                &name,
+                &state.engines.delta_parts(changed),
+            ),
+            whole: crate::interpreter::tile_operators::checkpoint::encode(
+                &name,
+                &self.copy(&state, Engines::Store(None)),
+            ),
+        }
+    }
+
+    fn apply_deltas(&self, state: &[u8], deltas: &[Delta]) -> Vec<u8> {
+        use crate::interpreter::tile_operators::checkpoint::{decode, encode};
+        let name = self.name();
+        let mut engines = decode::<InductionStoreCheckpoint>(&name, state).engines;
+        let mut whole = None;
+        for delta in deltas {
+            engines.apply_delta(
+                &delta.changed.union(&delta.removed),
+                decode(&name, &delta.region),
+            );
+            whole = Some(decode::<InductionStoreCheckpoint>(&name, &delta.whole));
+        }
+        let whole = whole.expect("a chain applies at least one delta");
+        encode(&name, &InductionStoreCheckpoint { engines, ..whole })
+    }
+
+    /// A store's changelog is a map of keys, which encodes in map order.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        use crate::interpreter::tile_operators::checkpoint::decode;
+        let name = self.name();
+        decode::<InductionStoreCheckpoint>(&name, a) == decode::<InductionStoreCheckpoint>(&name, b)
     }
 
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
@@ -1671,28 +1725,77 @@ impl Checkpointed for CommitProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::interpreter::tile_operators::checkpoint::encode(
             &self.name(),
-            &CommitCheckpoint {
-                stale: state
-                    .stale
-                    .iter()
-                    .map(|item| item.as_ref().map(|item| item.value().clone()))
-                    .collect(),
-                unacknowledged: state.unacknowledged.clone(),
-                last_committed: state
-                    .last_committed
-                    .iter()
-                    .map(|item| item.as_ref().map(|item| item.value().clone()))
-                    .collect(),
-                consumed: state.consumed.clone(),
-                writer_terminal: state.writer_terminal.clone(),
-                seed: state.seed.clone(),
-                engine: state.engine.clone(),
-                opened: state.breaker.snapshot.is_some(),
-
-                #[cfg(debug_assertions)]
-                reported_closed: state.reported_closed.clone(),
-            },
+            &Self::copy(&state, state.engine.clone()),
         )
+    }
+
+    /// The engine opened, or, where its watermark or first live tick moved, the ticks committed,
+    /// the new watermark, the carry sources and the reclaimed prefix, against where the engine
+    /// stood at the latest copy ([`EnginesAtCopy::changes`]). A first call starts gathering and
+    /// answers [`Changes::Whole`].
+    fn take_changes(&self) -> Changes {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let nodes: Vec<_> = state
+            .engine
+            .iter()
+            .map(|engine| (Vec::new(), EnginesNode::Store(engine)))
+            .collect();
+        let changes = state.copied.as_ref().map_or(Changes::Whole, |copied| {
+            copied.changes(&nodes, self.tiling())
+        });
+        let copied = EnginesAtCopy::of(&nodes);
+        state.copied = Some(copied);
+        changes
+    }
+
+    /// The engine's state in `changed` ([`CommitEngine::delta_part`]), and the rest of the
+    /// checkpoint as the whole part, its engine left out.
+    fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut parts = Vec::new();
+        if let Some(engine) = &state.engine {
+            engine.delta_part(&[], changed, &mut parts);
+        }
+        let name = self.name();
+        DeltaParts {
+            region: crate::interpreter::tile_operators::checkpoint::encode(&name, &parts),
+            whole: crate::interpreter::tile_operators::checkpoint::encode(
+                &name,
+                &Self::copy(&state, None),
+            ),
+        }
+    }
+
+    fn apply_deltas(&self, state: &[u8], deltas: &[Delta]) -> Vec<u8> {
+        use crate::interpreter::tile_operators::checkpoint::{decode, encode};
+        let name = self.name();
+        let mut engines = Engines::Store(decode::<CommitCheckpoint>(&name, state).engine);
+        let mut whole = None;
+        for delta in deltas {
+            engines.apply_delta(
+                &delta.changed.union(&delta.removed),
+                decode(&name, &delta.region),
+            );
+            whole = Some(decode::<CommitCheckpoint>(&name, &delta.whole));
+        }
+        let Engines::Store(engine) = engines else {
+            unreachable!("a commit store's engine is one store")
+        };
+        let whole = whole.expect("a chain applies at least one delta");
+        encode(&name, &CommitCheckpoint { engine, ..whole })
+    }
+
+    /// The engine's changelog and the seed are maps of keys, which encode in map order.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        use crate::interpreter::tile_operators::checkpoint::decode;
+        let name = self.name();
+        decode::<CommitCheckpoint>(&name, a) == decode::<CommitCheckpoint>(&name, b)
     }
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
@@ -1821,7 +1924,7 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
@@ -1971,6 +2074,396 @@ impl Engines {
             });
         }
         walk(self, &mut Vec::new(), guard);
+    }
+
+    /// Every opened store and every row that holds rows, each with its path, in pre-order. A
+    /// row that holds a store shares the store's path, so the store names it.
+    fn nodes(&self) -> Vec<(Vec<Value>, EnginesNode<'_>)> {
+        fn walk<'a>(
+            at: &'a Engines,
+            path: &mut Vec<Value>,
+            out: &mut Vec<(Vec<Value>, EnginesNode<'a>)>,
+        ) {
+            match at {
+                Engines::Store(Some(engine)) => {
+                    out.push((path.clone(), EnginesNode::Store(engine)))
+                }
+                Engines::Store(None) => {}
+                Engines::Rows(rows) => {
+                    for (row, below) in rows {
+                        path.push(row.clone());
+                        if let Engines::Rows(_) = below {
+                            out.push((path.clone(), EnginesNode::Row));
+                        }
+                        walk(below, path, out);
+                        path.pop();
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// The state of the tree in the region `changed` covers
+    /// ([`Checkpointed::checkpoint_delta`]).
+    fn delta_parts(&self, changed: &TileGuard) -> Vec<EnginesPart> {
+        fn walk(
+            at: &Engines,
+            path: &mut Vec<Value>,
+            changed: &TileGuard,
+            out: &mut Vec<EnginesPart>,
+        ) {
+            match at {
+                Engines::Store(Some(engine)) => engine.delta_part(path, changed, out),
+                Engines::Store(None) => {}
+                Engines::Rows(rows) => {
+                    for (row, below) in rows {
+                        path.push(row.clone());
+                        match changed.covers_path(path) {
+                            true => out.push(EnginesPart::Row {
+                                path: path.clone(),
+                                below: below.clone(),
+                            }),
+                            false => walk(below, path, changed, out),
+                        }
+                        path.pop();
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut Vec::new(), changed, &mut out);
+        out
+    }
+
+    /// Apply a delta of this tree: drop the rows and the store entries its changed and removed
+    /// regions cover, then insert `parts`, its state in the changed region.
+    fn apply_delta(&mut self, dropped: &TileGuard, parts: Vec<EnginesPart>) {
+        self.remove_covered(dropped);
+        self.for_each_store_mut(&mut |path, engine| engine.drop_covered(path, dropped));
+        for part in parts {
+            match part {
+                EnginesPart::Opened(engine) => {
+                    let Engines::Store(store) = self else {
+                        panic!("a delta opens the store at the empty path, which holds no row")
+                    };
+                    *store = Some(engine);
+                }
+                EnginesPart::Row { path, below } => {
+                    let (row, above) = path.split_last().expect("a row's path names the row");
+                    let Engines::Rows(rows) = self.node_at_mut(above) else {
+                        panic!("a delta opens row {row} beneath a level, got a store")
+                    };
+                    debug_assert!(
+                        rows.iter().all(|(r, _)| r != row),
+                        "a delta opens row {row}, which the tree held only where the delta drops it"
+                    );
+                    let at = rows.partition_point(|(r, _)| {
+                        Position::new(r.clone()) < Position::new(row.clone())
+                    });
+                    rows.insert(at, (row.clone(), below));
+                }
+                EnginesPart::Store { path, part } => {
+                    let Engines::Store(Some(engine)) = self.node_at_mut(&path) else {
+                        panic!("a delta's entries at {path:?} land in an opened store")
+                    };
+                    engine.insert_part(&path, part, dropped);
+                }
+            }
+        }
+    }
+
+    /// The node at `path`, which exists.
+    fn node_at_mut(&mut self, path: &[Value]) -> &mut Engines {
+        let Some((row, rest)) = path.split_first() else {
+            return self;
+        };
+        let Engines::Rows(rows) = self else {
+            panic!("a path naming row {row} descends a level, got a store")
+        };
+        let (_, below) = rows
+            .iter_mut()
+            .find(|(r, _)| r == row)
+            .unwrap_or_else(|| panic!("a delta names row {row}, which the tree holds"));
+        below.node_at_mut(rest)
+    }
+}
+
+// ── Checkpoint deltas of a store's engines ────────────────────────────────────
+
+/// A row or an opened store of an engine tree ([`Engines::nodes`]).
+enum EnginesNode<'a> {
+    Row,
+    Store(&'a CommitEngine),
+}
+
+/// Where a store's engines stood at a durable run's latest copy, which the next copy's changes
+/// are taken against ([`Checkpointed::take_changes`]). Keyed by the path of each opened
+/// store and each row that holds rows ([`Engines::nodes`]).
+struct EnginesAtCopy(HashMap<Vec<Value>, NodeAtCopy>);
+
+enum NodeAtCopy {
+    Row,
+    /// An opened store: its watermark and its first live position.
+    Store {
+        watermark: Option<Position>,
+        first_live: Option<Position>,
+    },
+}
+
+impl EnginesAtCopy {
+    fn of(nodes: &[(Vec<Value>, EnginesNode<'_>)]) -> EnginesAtCopy {
+        let at_copy = EnginesAtCopy(
+            nodes
+                .iter()
+                .map(|(path, node)| {
+                    let copied = match node {
+                        EnginesNode::Row => NodeAtCopy::Row,
+                        EnginesNode::Store(engine) => NodeAtCopy::Store {
+                            watermark: engine.decided.clone(),
+                            first_live: engine.decided_positions.first().cloned(),
+                        },
+                    };
+                    (path.clone(), copied)
+                })
+                .collect(),
+        );
+        debug_assert_eq!(
+            at_copy.0.len(),
+            nodes.len(),
+            "an engine tree names each row and store by a path of its own"
+        );
+        at_copy
+    }
+
+    /// The regions of a store's state of `tiling` that changed and were removed between this
+    /// copy and `nodes`, its rows and stores now.
+    ///
+    /// A row or a store not in this copy is changed whole, and one of this copy that `nodes`
+    /// lacks is removed whole. A store present in both changed only where its watermark or its
+    /// first live position moved. Two invariants bound that change. A store decides positions
+    /// only above its watermark ([`CommitEngine::step`], [`CommitEngine::attempt`]). A reclaim
+    /// drops a prefix of the positions and keeps, below the first live position, at most one
+    /// carry source per key ([`CommitEngine::gc_released_prefix`]). So the changed region is
+    /// the positions added, the new watermark, and the carry sources. The removed region is
+    /// every position below the first live one, or through the watermark where none is live.
+    ///
+    /// The removed region names no store whole. A guard naming every position of a store names
+    /// the row above it whole, which a delta drops with the row. Where the reclaimed prefix is
+    /// every position of the domain, the store is changed whole instead.
+    fn changes(&self, nodes: &[(Vec<Value>, EnginesNode<'_>)], tiling: &Tiling) -> Changes {
+        let domain = path_levels(tiling)
+            .pop()
+            .expect("a store's tiling has a level of positions");
+        let mut changed = tiling.empty_guard();
+        let mut removed = tiling.empty_guard();
+        let mut now = std::collections::HashSet::new();
+        for (path, node) in nodes {
+            now.insert(path);
+            let (
+                EnginesNode::Store(engine),
+                Some(NodeAtCopy::Store {
+                    watermark,
+                    first_live,
+                }),
+            ) = (node, self.0.get(path))
+            else {
+                if !self.0.contains_key(path) {
+                    changed = changed.union(&node_guard(path, tiling));
+                }
+                continue;
+            };
+            let live = engine.decided_positions.first();
+            if engine.decided == *watermark && live == first_live.as_ref() {
+                continue;
+            }
+            // The decided positions ascend, so the added ones end them.
+            let added = engine
+                .decided_positions
+                .iter()
+                .rev()
+                .take_while(|at| watermark.as_ref().is_none_or(|w| *at > w));
+            let carried = engine.changes.values().flat_map(|log| {
+                log.keys()
+                    .take_while(|at| live.is_none_or(|live| *at < live))
+            });
+            let positions: BTreeSet<&Position> = added
+                .chain(carried)
+                .chain(engine.decided.as_ref())
+                .collect();
+            let reclaimed = match (live, &engine.decided) {
+                (Some(live), _) => Predicate::below_in(live.value().clone(), &domain),
+                (None, Some(watermark)) => {
+                    Predicate::at_or_below_in(watermark.value().clone(), &domain)
+                }
+                (None, None) => Predicate::False,
+            };
+            let reclaimed = store_positions_guard(path, reclaimed);
+            if names_store_whole(&reclaimed, path) {
+                changed = changed.union(&node_guard(path, tiling));
+                continue;
+            }
+            removed = removed.union(&reclaimed);
+            let points = positions
+                .into_iter()
+                .map(|at| Predicate::point(at.value().clone()))
+                .collect();
+            changed = changed.union(&store_positions_guard(path, Predicate::union_all(points)));
+        }
+        for path in self.0.keys().filter(|path| !now.contains(path)) {
+            removed = removed.union(&node_guard(path, tiling));
+        }
+        debug_assert!(
+            nodes
+                .iter()
+                .all(|(path, _)| !names_store_whole(&removed, path)),
+            "a delta's removed region names no row or store it keeps whole: {removed:?}"
+        );
+        Changes::Keyed { changed, removed }
+    }
+}
+
+/// Whether `guard` names the node at `path` whole: the row, or every position of the store at
+/// the empty path.
+fn names_store_whole(guard: &TileGuard, path: &[Value]) -> bool {
+    match path {
+        [] => guard.is_universal(),
+        _ => guard.covers_path(path),
+    }
+}
+
+/// The guard naming `positions` of the store at `path`, beneath one collection level per row of
+/// `path`.
+fn store_positions_guard(path: &[Value], positions: Predicate) -> TileGuard {
+    let keys = match path {
+        [] => positions,
+        _ => Predicate::qualified(Predicate::exactly(path), positions),
+    };
+    Projection::keys_at(CurryLevel::new(path.len()), keys).collection_guard()
+}
+
+/// The guard naming the row at `path` whole, or every position of the store at the empty path.
+fn node_guard(path: &[Value], tiling: &Tiling) -> TileGuard {
+    match path {
+        [] => tiling.universal_guard(),
+        _ => Projection::keys_at(CurryLevel::new(path.len() - 1), Predicate::exactly(path))
+            .collection_guard(),
+    }
+}
+
+/// One part of a delta of a store's engines: their state in the delta's changed region.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum EnginesPart {
+    /// The store at the empty path, which the changed region names whole: it opened since the
+    /// latest copy.
+    Opened(CommitEngine),
+    /// The row at `path` with everything beneath it, which the changed region names whole: it
+    /// opened since the latest copy.
+    Row { path: Vec<Value>, below: Engines },
+    /// The store at `path`, at the positions the changed region covers.
+    Store { path: Vec<Value>, part: StorePart },
+}
+
+/// A store's entries at some of its positions, with its seed and frontier.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StorePart {
+    seed: HashMap<Value, Value>,
+    decided: Option<Position>,
+    changes: Vec<(Value, Position, Value)>,
+    decided_positions: Vec<Position>,
+}
+
+impl CommitEngine {
+    /// Push this engine's part of a delta, as the store at `path`, onto `out`: the whole engine
+    /// where `changed` names every position of the store at the empty path, and otherwise the
+    /// entries and decided positions it covers, with the seed and frontier. The part is empty
+    /// where `changed` covers no entry, no decided position and not the watermark.
+    fn delta_part(&self, path: &[Value], changed: &TileGuard, out: &mut Vec<EnginesPart>) {
+        if path.is_empty() && changed.is_universal() {
+            out.push(EnginesPart::Opened(self.clone()));
+            return;
+        }
+        let mut at = path.to_vec();
+        at.push(Value::Unit);
+        let mut covers = |position: &Position| {
+            *at.last_mut().expect("a path to a position") = position.value().clone();
+            changed.covers_path(&at)
+        };
+        let changes: Vec<(Value, Position, Value)> = self
+            .changes
+            .iter()
+            .flat_map(|(key, log)| log.iter().map(move |(at, value)| (key, at, value)))
+            .filter(|(_, position, _)| covers(position))
+            .map(|(key, position, value)| (key.clone(), position.clone(), value.clone()))
+            .collect();
+        let decided_positions: Vec<Position> = self
+            .decided_positions
+            .iter()
+            .filter(|position| covers(position))
+            .cloned()
+            .collect();
+        let frontier_moved = self.decided.as_ref().is_some_and(&mut covers);
+        if changes.is_empty() && decided_positions.is_empty() && !frontier_moved {
+            return;
+        }
+        out.push(EnginesPart::Store {
+            path: path.to_vec(),
+            part: StorePart {
+                seed: self.seed.clone(),
+                decided: self.decided.clone(),
+                changes,
+                decided_positions,
+            },
+        });
+    }
+
+    /// Drop the entries and decided positions of this engine, the store at `path`, that `guard`
+    /// covers.
+    fn drop_covered(&mut self, path: &[Value], guard: &TileGuard) {
+        let mut at = path.to_vec();
+        at.push(Value::Unit);
+        let mut kept = |position: &Position| {
+            *at.last_mut().expect("a path to a position") = position.value().clone();
+            !guard.covers_path(&at)
+        };
+        for log in self.changes.values_mut() {
+            log.retain(|position, _| kept(position));
+        }
+        self.changes.retain(|_, log| !log.is_empty());
+        self.decided_positions.retain(|position| kept(position));
+    }
+
+    /// Insert `part` into this engine, the store at `path`, whose entries in the region `dropped`
+    /// covers a delta has dropped ([`CommitEngine::drop_covered`]).
+    fn insert_part(&mut self, path: &[Value], part: StorePart, dropped: &TileGuard) {
+        #[cfg(debug_assertions)]
+        {
+            let mut at = path.to_vec();
+            at.push(Value::Unit);
+            let mut covered = |position: &Position| {
+                *at.last_mut().expect("a path to a position") = position.value().clone();
+                dropped.covers_path(&at)
+            };
+            debug_assert!(
+                part.changes
+                    .iter()
+                    .all(|(_, position, _)| covered(position))
+                    && part.decided_positions.iter().all(&mut covered),
+                "a delta's part of the store at {path:?} lies in the region the delta drops"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (path, dropped);
+        self.seed = part.seed;
+        self.decided = part.decided;
+        for (key, position, value) in part.changes {
+            self.changes.entry(key).or_default().insert(position, value);
+        }
+        self.decided_positions.extend(part.decided_positions);
+        self.decided_positions.sort();
+        self.debug_check();
     }
 }
 
@@ -2771,6 +3264,7 @@ impl TileOperator for CommitOperator {
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
+                copied: None,
             }),
             run: None,
         })
@@ -2778,7 +3272,7 @@ impl TileOperator for CommitOperator {
 }
 
 /// A commit a gated store has made and not acknowledged to its writer.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Unacknowledged {
     /// The commit's tick, by its value.
     tick: Value,
@@ -2791,7 +3285,7 @@ struct Unacknowledged {
 }
 
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct CommitCheckpoint {
     /// Each writer's stale item ([`CommitState::stale`]), by its position's value.
     stale: Vec<Option<Value>>,
@@ -2874,6 +3368,9 @@ struct CommitState {
     /// writes one afterwards.
     #[cfg(debug_assertions)]
     reported_closed: std::collections::HashSet<Value>,
+    /// Where the engine stood at a durable run's latest copy
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    copied: Option<EnginesAtCopy>,
 }
 
 /// A proposal-stream record field, as its scalar column. The proposal codomain
@@ -2892,6 +3389,30 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
 }
 
 impl CommitProducer {
+    /// The checkpoint of `state` with `engine` in place of its own.
+    fn copy(state: &CommitState, engine: Option<CommitEngine>) -> CommitCheckpoint {
+        CommitCheckpoint {
+            stale: state
+                .stale
+                .iter()
+                .map(|item| item.as_ref().map(|item| item.value().clone()))
+                .collect(),
+            unacknowledged: state.unacknowledged.clone(),
+            last_committed: state
+                .last_committed
+                .iter()
+                .map(|item| item.as_ref().map(|item| item.value().clone()))
+                .collect(),
+            consumed: state.consumed.clone(),
+            writer_terminal: state.writer_terminal.clone(),
+            seed: state.seed.clone(),
+            engine,
+            opened: state.breaker.snapshot.is_some(),
+            #[cfg(debug_assertions)]
+            reported_closed: state.reported_closed.clone(),
+        }
+    }
+
     /// Have the operators of writer `input`'s chain on the path to its source read again at their
     /// next pull, so a request reads what its delivery brought the source.
     pub(crate) fn begin_delivery(&mut self, input: InputId) {
@@ -3869,6 +4390,7 @@ impl TileOperator for InductionStore {
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
                 stepped_through: None,
+                copied: None,
             }),
             run: None,
         })
@@ -3876,7 +4398,7 @@ impl TileOperator for InductionStore {
 }
 
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct InductionStoreCheckpoint {
     resumed_after: Option<Position>,
     complete_rows: Vec<Predicate>,
@@ -3924,9 +4446,24 @@ struct InductionState {
     /// moves [`decided_path`](InductionStoreProducer::decided_path) back when it drops the rows it names.
     #[cfg(debug_assertions)]
     stepped_through: Option<Path>,
+    /// Where the engines stood at a durable run's latest copy
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    copied: Option<EnginesAtCopy>,
 }
 
 impl InductionStoreProducer {
+    /// The checkpoint of `state` with `engines` in place of its own.
+    fn copy(&self, state: &InductionState, engines: Engines) -> InductionStoreCheckpoint {
+        InductionStoreCheckpoint {
+            resumed_after: self.resumed_after.clone(),
+            complete_rows: state.complete_rows.clone(),
+            engines,
+            opened: state.breaker.snapshot.is_some(),
+            #[cfg(debug_assertions)]
+            stepped_through: state.stepped_through.clone(),
+        }
+    }
+
     /// The store at `row`, opened at `seed` if this is the pull that reaches it.
     ///
     /// Every store opens here, whatever its depth: `resumed_after` is a position of the one
@@ -9543,6 +10080,102 @@ mod tests {
         }
     }
 
+    /// Run `source`, whose one store is a transaction or an induction store, to its end through
+    /// the producer path a durable run takes: the store's first copy, then a delta at each step
+    /// (`take_changes`, `checkpoint_delta`). The chain applied to the first copy in one
+    /// `apply_deltas` call is the store's last copy. Answers how many deltas named a change.
+    fn a_store_chain_recovers_the_store(source: &str) -> usize {
+        use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
+        struct TakesDeltas {
+            fan: Arc<FanOut>,
+            deltas: Vec<Delta>,
+        }
+        impl RunObserver for TakesDeltas {
+            fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+                std::ops::ControlFlow::Continue(())
+            }
+            fn stepped(&mut self) {
+                let cell = self.fan.store().expect("the store is subscribed");
+                let mut held = cell.write();
+                let store = held.as_breaking_mut().expect("a store is a breaker");
+                let Changes::Keyed { changed, removed } = store.take_changes() else {
+                    panic!("a store gathering its changes names them")
+                };
+                let parts = store.checkpoint_delta(&changed);
+                self.deltas.push(Delta {
+                    changed,
+                    removed,
+                    region: parts.region,
+                    whole: parts.whole,
+                });
+            }
+        }
+        let store = DispatchedStore::new(source);
+        let base = {
+            let cell = store.fan.store().expect("the store is subscribed");
+            let mut held = cell.write();
+            let breaker = held.as_breaking_mut().expect("a store is a breaker");
+            assert!(
+                matches!(breaker.take_changes(), Changes::Whole),
+                "the first call starts gathering"
+            );
+            breaker.checkpoint()
+        };
+        let mut observer = TakesDeltas {
+            fan: store.fan.clone(),
+            deltas: Vec::new(),
+        };
+        let mut targets = Targets::default();
+        targets.add_sinks(&store.program);
+        while let Ended::Paused(_) = targets
+            .run(1, &mut observer)
+            .expect("the fixture dispatches")
+        {}
+        let cell = store.fan.store().expect("the store is subscribed");
+        let mut held = cell.write();
+        let breaker = held.as_breaking_mut().expect("a store is a breaker");
+        assert!(
+            breaker.same_checkpoint(
+                &breaker.apply_deltas(&base, &observer.deltas),
+                &breaker.checkpoint()
+            ),
+            "a chain of {} deltas applied to the store's first copy is its last",
+            observer.deltas.len()
+        );
+        observer
+            .deltas
+            .iter()
+            .filter(|delta| !delta.changed.is_empty() || !delta.removed.is_empty())
+            .count()
+    }
+
+    /// A transaction store's chain, from before it opens to its last commit, recovers it.
+    #[test]
+    fn a_transaction_store_chain_recovers_the_store() {
+        let named = a_store_chain_recovers_the_store(indoc::indoc! {r#"
+            out = test_sink()
+            n: Mut(Int, Txn) := 0
+            for i in [1, 2, 3, 4, 5]:
+                with begin():
+                    n := n + i
+            out << await_final(n)
+        "#});
+        assert!(named >= 2, "the store changes at several steps: {named}");
+    }
+
+    /// A flat induction store's chain, from before it opens through its reclaims, recovers it.
+    #[test]
+    fn an_induction_store_chain_recovers_the_store() {
+        let named = a_store_chain_recovers_the_store(indoc::indoc! {r#"
+            out = test_sink()
+            total := 0
+            for i in [1, 2, 3, 4, 5]:
+                total += i
+            out << total
+        "#});
+        assert!(named >= 2, "the store changes at several steps: {named}");
+    }
+
     fn consume_input(fan: &Arc<FanOut>, input: usize, guard: TileGuard) {
         let cell = fan.store().expect("the store is subscribed");
         let mut store = cell.write();
@@ -9899,6 +10532,331 @@ mod tests {
     }
 
     // ── Engines ──────────────────────────────────────────────────────────────
+
+    /// The changes of `engines` against `copied`, as a delta applied to `base`, give `engines`.
+    /// Answers the delta's changed and removed regions and the copy `engines` stand at.
+    fn delta_of(
+        engines: &Engines,
+        copied: &EnginesAtCopy,
+        base: &Engines,
+        tiling: &Tiling,
+    ) -> (TileGuard, TileGuard, EnginesAtCopy) {
+        let nodes = engines.nodes();
+        let Changes::Keyed { changed, removed } = copied.changes(&nodes, tiling) else {
+            unreachable!("a copy names the changes after it")
+        };
+        let mut applied = base.clone();
+        applied.apply_delta(&changed.union(&removed), engines.delta_parts(&changed));
+        assert!(
+            applied == *engines,
+            "a delta applied to its base gives the engines: changed {changed:?}, removed \
+             {removed:?}"
+        );
+        (changed, removed, EnginesAtCopy::of(&nodes))
+    }
+
+    /// A base and the deltas of a nested store's engines, applied in order, give the engines:
+    /// after steps that open a row and decide positions, after a reclaim that keeps a carry
+    /// source, and after a release that drops a row.
+    #[test]
+    fn a_delta_of_nested_engines_applied_to_its_base_is_the_engines() {
+        let tiling = nested_store_tiling(
+            Extent::Base(BaseType::UInt),
+            Extent::Base(BaseType::UInt),
+            store_values(&["n"]),
+        );
+        let u = Value::UInt;
+        let mut engines = Engines::Rows(Vec::new());
+        let mut seed = || CommitEngine::seeded_at(None, balances(&[("n", 0)]));
+        engines
+            .store_at(&[u(0)], &mut seed)
+            .step(pos(1), Some(balances(&[("n", 1)])));
+        engines
+            .store_at(&[u(0)], &mut seed)
+            .step(pos(2), Some(balances(&[("n", 2)])));
+        let mut copied = EnginesAtCopy::of(&engines.nodes());
+        let mut base = engines.clone();
+
+        engines.store_at(&[u(0)], &mut seed).step(pos(3), None);
+        engines
+            .store_at(&[u(1)], &mut seed)
+            .step(pos(1), Some(balances(&[("n", 5)])));
+        let (changed, removed, now) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(changed.covers_path(&[u(0), u(3)]) && changed.covers_path(&[u(1)]));
+        assert!(!changed.covers_path(&[u(0), u(1)]), "{changed:?}");
+        assert!(
+            !removed.covers_path(&[u(0), u(1)]) && !removed.covers_path(&[u(1)]),
+            "{removed:?}"
+        );
+        (copied, base) = (now, engines.clone());
+
+        // Through 2, row 0 keeps its write at 2 as the carry source of position 3.
+        engines
+            .store_at(&[u(0)], &mut seed)
+            .gc_released_prefix(&pos(2));
+        let (changed, removed, now) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(changed.covers_path(&[u(0), u(2)]), "{changed:?}");
+        assert!(removed.covers_path(&[u(0), u(1)]), "{removed:?}");
+        assert!(!changed.covers_path(&[u(1)]) && !removed.covers_path(&[u(1)]));
+        (copied, base) = (now, engines.clone());
+
+        engines.remove_covered(&TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(u(1)),
+        )));
+        let (_, removed, _) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(removed.covers_path(&[u(1)]), "{removed:?}");
+    }
+
+    /// A delta carries a watermark that moved past positions a reclaim has already dropped: a store
+    /// that only carries, stepped and reclaimed through its new watermark, holds no change and
+    /// no live position, and still stands at the new watermark.
+    #[test]
+    fn a_delta_carries_a_watermark_whose_positions_were_reclaimed() {
+        let tiling = full_store_tiling(Extent::Base(BaseType::UInt), store_values(&["n"]));
+        let mut engines =
+            Engines::Store(Some(CommitEngine::seeded_at(None, balances(&[("n", 0)]))));
+        let step = |engines: &mut Engines, at: u64| {
+            let Engines::Store(Some(engine)) = engines else {
+                unreachable!("the store is open")
+            };
+            engine.step(pos(at), None);
+        };
+        for at in 0..=3 {
+            step(&mut engines, at);
+        }
+        let copied = EnginesAtCopy::of(&engines.nodes());
+        let base = engines.clone();
+        step(&mut engines, 4);
+        step(&mut engines, 5);
+        let Engines::Store(Some(store)) = &mut engines else {
+            unreachable!("the store is open")
+        };
+        store.gc_released_prefix(&pos(5));
+        delta_of(&engines, &copied, &base, &tiling);
+    }
+
+    /// A delta carries a watermark that moved while the store held no decided position, before
+    /// and after: the position the step decided was reclaimed before the copy.
+    #[test]
+    fn a_delta_carries_a_watermark_moved_with_no_position_live() {
+        let tiling = full_store_tiling(Extent::Base(BaseType::UInt), store_values(&["n"]));
+        let mut engines = Engines::Store(Some(CommitEngine::seeded_at(
+            Some(pos(3)),
+            balances(&[("n", 0)]),
+        )));
+        let copied = EnginesAtCopy::of(&engines.nodes());
+        let base = engines.clone();
+        let Engines::Store(Some(store)) = &mut engines else {
+            unreachable!("the store is open")
+        };
+        store.step(pos(4), None);
+        store.gc_released_prefix(&pos(4));
+        delta_of(&engines, &copied, &base, &tiling);
+    }
+
+    /// A delta of a reclaim that leaves a store no live position removes every position through
+    /// the watermark and keeps the carry source the reclaim kept.
+    #[test]
+    fn a_delta_of_a_reclaim_that_empties_a_store_keeps_its_carry_source() {
+        let tiling = full_store_tiling(Extent::Base(BaseType::UInt), store_values(&["n"]));
+        let mut engines =
+            Engines::Store(Some(CommitEngine::seeded_at(None, balances(&[("n", 0)]))));
+        let Engines::Store(Some(store)) = &mut engines else {
+            unreachable!("the store is open")
+        };
+        store.step(pos(1), Some(balances(&[("n", 1)])));
+        store.step(pos(2), None);
+        let copied = EnginesAtCopy::of(&engines.nodes());
+        let base = engines.clone();
+        let Engines::Store(Some(store)) = &mut engines else {
+            unreachable!("the store is open")
+        };
+        store.gc_released_prefix(&pos(2));
+        assert!(
+            store.decided_positions.is_empty() && store.changes.contains_key(&acct("n")),
+            "the reclaim leaves no live position and keeps the write at 1"
+        );
+        let (changed, removed, _) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(changed.covers_path(&[Value::UInt(1)]), "{changed:?}");
+        assert!(removed.covers_path(&[Value::UInt(2)]), "{removed:?}");
+    }
+
+    /// A base and the deltas of an induction store two row levels deep, applied in order, give
+    /// the engines: after an inner row opens under an outer row that holds rows, after a step,
+    /// and after a release that drops an inner row.
+    #[test]
+    fn a_delta_of_engines_two_rows_deep_applied_to_its_base_is_the_engines() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            nested_store_tiling(
+                Extent::Base(BaseType::UInt),
+                Extent::Base(BaseType::UInt),
+                store_values(&["n"]),
+            ),
+        );
+        let u = Value::UInt;
+        let mut engines = Engines::Rows(Vec::new());
+        let mut seed = || CommitEngine::seeded_at(None, balances(&[("n", 0)]));
+        engines
+            .store_at(&[u(0), u(0)], &mut seed)
+            .step(pos(1), Some(balances(&[("n", 1)])));
+        let mut copied = EnginesAtCopy::of(&engines.nodes());
+        let mut base = engines.clone();
+
+        engines
+            .store_at(&[u(0), u(1)], &mut seed)
+            .step(pos(1), Some(balances(&[("n", 2)])));
+        engines
+            .store_at(&[u(0), u(0)], &mut seed)
+            .step(pos(2), Some(balances(&[("n", 3)])));
+        let (changed, _, now) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(changed.covers_path(&[u(0), u(1)]), "{changed:?}");
+        assert!(changed.covers_path(&[u(0), u(0), u(2)]), "{changed:?}");
+        assert!(!changed.covers_path(&[u(0), u(0), u(1)]), "{changed:?}");
+        (copied, base) = (now, engines.clone());
+
+        engines.remove_covered(&TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(&[u(0), u(1)]))),
+        ))));
+        let (_, removed, _) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(removed.covers_path(&[u(0), u(1)]), "{removed:?}");
+        assert!(!removed.covers_path(&[u(0), u(0)]), "{removed:?}");
+    }
+
+    /// A record memo holding a store field changes the store whole at each consume, so a delta
+    /// carries the store's move to a later watermark.
+    #[test]
+    fn a_record_memo_with_a_store_field_carries_the_store_s_move() {
+        use crate::interpreter::tile_operators::memo_delta_tests::checked_delta;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ScriptedProducer,
+        };
+        use crate::interpreter::tile_operators::{Changes, MemoProducer};
+        let store = store_tiling(&["n"]);
+        let tiling = Tiling::Record(HashMap::from([
+            (SmolStr::new("s"), store.clone()),
+            (
+                SmolStr::new("x"),
+                Tiling::Scalar(Extent::Base(BaseType::Int)),
+            ),
+        ]));
+        let commit = |engine: &mut CommitEngine, value: i64| {
+            let snapshot = engine.watermark().clone();
+            engine.attempt(Proposal {
+                snapshot,
+                reads: HashMap::new(),
+                writes: balances(&[("n", value)]),
+            })
+        };
+        let record = |engine: &CommitEngine| {
+            Tile::record(HashMap::from([
+                (SmolStr::new("s"), engine.render_full_store_tile(&store)),
+                (SmolStr::new("x"), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            ]))
+        };
+        let mut engine = CommitEngine::new(balances(&[("n", 0)]));
+        commit(&mut engine, 1);
+        let (input, cell) = ScriptedProducer::new(record(&engine), tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        let mut state = memo.checkpoint();
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        checked_delta(&memo, &mut state);
+        commit(&mut engine, 2);
+        // The input answers the positions decided since its last answer, as a store's reader does.
+        let mut later = record(&engine);
+        let Tile::Record { fields, .. } = &mut later else {
+            unreachable!("the input answers a record")
+        };
+        let Some(Tile::Store {
+            state: logs,
+            decided,
+            ..
+        }) = fields.get_mut("s")
+        else {
+            unreachable!("the record holds the store")
+        };
+        let past_first = |collection: &mut Tile| {
+            let Tile::DataFunction { domain, .. } = &*collection else {
+                unreachable!("a changelog and a decided set are collections")
+            };
+            let keep: Vec<bool> = (0..domain.len())
+                .map(|at| domain.index_at(at) > Value::UInt(1))
+                .collect();
+            collection.retain_keys(&keep);
+        };
+        past_first(decided);
+        let Tile::Record { fields: logs, .. } = &mut **logs else {
+            unreachable!("a store's state is a record of changelogs")
+        };
+        logs.values_mut().for_each(past_first);
+        *cell
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = later;
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let delta = checked_delta(&memo, &mut state);
+        let TileGuard::Record(changed) = &delta.changed else {
+            panic!("a record memo's change is a record: {:?}", delta.changed)
+        };
+        assert!(changed["s"].is_universal(), "{:?}", delta.changed);
+        let cached =
+            crate::interpreter::tile_operators::checkpoint::decode::<Tile>(&memo.name(), &state);
+        let Tile::Record { fields, .. } = &cached else {
+            panic!("a record memo caches a record: {cached:?}")
+        };
+        assert_eq!(
+            store_frontier(&fields["s"]),
+            Some(engine.watermark().clone()),
+            "the store moved to the second commit"
+        );
+    }
+
+    /// A base and the deltas of a transaction store's engine, applied in order, give the engine:
+    /// after it opens, after a commit, and after a reclaim.
+    #[test]
+    fn a_delta_of_a_commit_engine_applied_to_its_base_is_the_engine() {
+        let tiling = store_tiling(&["n"]);
+        let u = Value::UInt;
+        let commit = |engine: &mut CommitEngine, value: i64| {
+            let snapshot = engine.watermark().clone();
+            engine.attempt(Proposal {
+                snapshot,
+                reads: HashMap::new(),
+                writes: balances(&[("n", value)]),
+            })
+        };
+        let mut engines = Engines::Store(None);
+        let mut copied = EnginesAtCopy::of(&engines.nodes());
+        let mut base = engines.clone();
+
+        let Engines::Store(store) = &mut engines else {
+            unreachable!("a commit store's engine is one store")
+        };
+        commit(store.insert(CommitEngine::new(balances(&[("n", 0)]))), 1);
+        let (changed, _, now) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(
+            changed.is_universal(),
+            "an opened store changes whole: {changed:?}"
+        );
+        (copied, base) = (now, engines.clone());
+
+        let Engines::Store(Some(engine)) = &mut engines else {
+            unreachable!("the store opened")
+        };
+        commit(engine, 2);
+        let (changed, removed, now) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(changed.covers_path(&[u(2)]) && !changed.covers_path(&[u(1)]));
+        assert!(!removed.covers_path(&[u(0)]), "{removed:?}");
+        (copied, base) = (now, engines.clone());
+
+        let Engines::Store(Some(engine)) = &mut engines else {
+            unreachable!("the store opened")
+        };
+        engine.gc_released_prefix(&pos(1));
+        let (_, removed, _) = delta_of(&engines, &copied, &base, &tiling);
+        assert!(removed.covers_path(&[u(1)]), "{removed:?}");
+    }
 
     /// The row a path names is opened on the way down, so a drive reaching a row needs no
     /// separate announcement: the row exists once one of its positions is decided.

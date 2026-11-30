@@ -10,8 +10,8 @@ use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use crate::interpreter::tile_operators::test_helpers::SharedCounter as Cell;
 use log::trace;
 use std::sync::PoisonError;
-use std::sync::RwLock;
 use std::sync::{Arc, Weak};
+use std::sync::{Mutex, RwLock};
 
 use super::*;
 use crate::ccl::provenance::NodeId;
@@ -1872,6 +1872,22 @@ pub(crate) struct MemoProducer {
     // release of the input, so a release waits for the consumes in flight; no other operator
     // holds it.
     reading_input: RwLock<()>,
+    // shared-state-ok: this producer's own record of its changes; no other operator holds it. A
+    // consume or a release records a change under the cache's write lock, and a copy takes the
+    // record without it, since a copy holds the breaker exclusively.
+    /// The parts changed since a durable run's latest copy took them
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    changes: Mutex<Option<CacheChanges>>,
+}
+
+/// The parts of a memo's cache that changed since a durable run's latest copy, as
+/// [`Changes::Keyed`] names them: regions of the cache's tiling that
+/// [`Tile::select_part`] cuts.
+struct CacheChanges {
+    /// The parts a consume or a release added to or altered.
+    changed: TileGuard,
+    /// The parts a release dropped all or part of.
+    removed: TileGuard,
 }
 
 impl MemoProducer {
@@ -1883,6 +1899,20 @@ impl MemoProducer {
             input,
             cached_tile: RwLock::new(cached_tile),
             reading_input: RwLock::new(()),
+            changes: Mutex::new(None),
+        }
+    }
+
+    /// Record a change of the cache where a durable run gathers them. The caller holds the
+    /// cache's write lock.
+    fn record_change(&self, record: impl FnOnce(&mut CacheChanges)) {
+        if let Some(changes) = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            record(changes);
         }
     }
 
@@ -1976,6 +2006,11 @@ impl MemoProducer {
             }
         }
         let mut cache = locked.unwrap_or_else(write_cache);
+        // The answer's parts are the ones the append adds or adds to. Every other change it makes
+        // is to a level's statement, which the whole parts of a delta hold.
+        self.record_change(|changes| {
+            changes.changed = changes.changed.union(&held_part(&input, self.tiling()));
+        });
         let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
 
         if let Projection::Keys { level, keys } = &projection {
@@ -2037,6 +2072,174 @@ fn flat_answer_keys<'a>(
         && !done.qualifies()
         && guard_covers(requested, completed))
     .then_some(domain)
+}
+
+/// The part of a memo's cache that `answer`, an input answer of the cache's `tiling`, holds: a
+/// record's fields and a variant's arms one by one, a collection's outermost keys, deleted ones
+/// included, and a scalar or an aggregation where it holds a value. A store is named whole, since
+/// an append can move its frontier and its closures with no change of its own.
+fn held_part(answer: &Tile, tiling: &Tiling) -> TileGuard {
+    match (answer, tiling) {
+        (Tile::Record { fields, .. }, Tiling::Record(types)) => TileGuard::Record(
+            types
+                .iter()
+                .map(|(name, ty)| {
+                    let part = match fields.get(name) {
+                        Some(field) => held_part(field, ty),
+                        None => ty.empty_guard(),
+                    };
+                    (name.clone(), part)
+                })
+                .collect(),
+        ),
+        (Tile::Union(arms), Tiling::Union(types)) => {
+            TileGuard::Union(types.map(|tag, ty| match arms.get(tag) {
+                Some(arm) if !arm.rows.is_empty() => held_part(&arm.tile, ty),
+                _ => ty.empty_guard(),
+            }))
+        }
+        (Tile::DataFunction { domain, .. }, Tiling::DataFunction { .. }) => {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(domain)))
+        }
+        (Tile::Scalar(cells), Tiling::Scalar(_)) => {
+            TileGuard::Scalar(TileGuard::leaf(!cells.is_empty()))
+        }
+        (Tile::Aggregation { terminal, .. }, Tiling::Aggregation { .. }) => {
+            TileGuard::Aggregation(TileGuard::leaf(!terminal.is_empty()))
+        }
+        (Tile::Store { .. }, Tiling::Store { .. }) => tiling.universal_guard(),
+        (answer, tiling) => unreachable!("an answer of {tiling:?} is no {answer:?}"),
+    }
+}
+
+/// The parts of a memo's cache that a release of `released`, a guard of the cache's `tiling`,
+/// alters and drops: the regions `(changed, removed)` that [`Tile::select_part`] cuts.
+///
+/// A record's and a variant's parts are read field by field and arm by arm. A collection's are
+/// its outermost keys ([`released_root_keys`]). A release of a scalar or an aggregation drops its
+/// value whole. A release leaves a store in the cache as it is ([`Tile::remove_guarded`]).
+fn released_parts(released: &TileGuard, tiling: &Tiling) -> (TileGuard, TileGuard) {
+    let nothing = || (tiling.empty_guard(), tiling.empty_guard());
+    match (released, tiling) {
+        (released, _) if released.is_empty() => nothing(),
+        (TileGuard::Or(arms), _) => arms.iter().fold(nothing(), |(changed, removed), arm| {
+            let (arm_changed, arm_removed) = released_parts(arm, tiling);
+            (changed.union(&arm_changed), removed.union(&arm_removed))
+        }),
+        (TileGuard::Record(fields), Tiling::Record(types)) => {
+            let (mut changed, mut removed) = (HashMap::new(), HashMap::new());
+            for (name, ty) in types {
+                let (field_changed, field_removed) = match fields.get(name) {
+                    Some(field) => released_parts(field, ty),
+                    None => (ty.empty_guard(), ty.empty_guard()),
+                };
+                changed.insert(name.clone(), field_changed);
+                removed.insert(name.clone(), field_removed);
+            }
+            (TileGuard::Record(changed), TileGuard::Record(removed))
+        }
+        (TileGuard::Union(arms), Tiling::Union(types)) => {
+            let parts = types.map(|tag, ty| match arms.get(tag) {
+                Some(arm) => released_parts(arm, ty),
+                None => (ty.empty_guard(), ty.empty_guard()),
+            });
+            (
+                TileGuard::Union(parts.map(|_, (changed, _)| changed.clone())),
+                TileGuard::Union(parts.map(|_, (_, removed)| removed.clone())),
+            )
+        }
+        (released, Tiling::DataFunction { .. }) => {
+            let (changed, removed) = released_root_keys(released);
+            (
+                TileGuard::Function(FunctionGuard::Domain(changed)),
+                TileGuard::Function(FunctionGuard::Domain(removed)),
+            )
+        }
+        (_, Tiling::Store { .. }) => nothing(),
+        (_, Tiling::Scalar(_) | Tiling::Aggregation { .. }) => {
+            (tiling.empty_guard(), tiling.universal_guard())
+        }
+        (released, tiling) => unreachable!("a release of {tiling:?} is no {released:?}"),
+    }
+}
+
+/// Whether a memo over `tiling` divides its cache into parts for its checkpoint deltas: a
+/// collection, a record or a variant does, and a scalar, an aggregation or a store does not
+/// ([`Checkpointed::take_changes`]).
+fn divides_by_part(tiling: &Tiling) -> bool {
+    matches!(
+        tiling,
+        Tiling::DataFunction { .. } | Tiling::Record(_) | Tiling::Union(_)
+    )
+}
+
+/// The outermost keys whose rows a release of `released` from a collection in a memo's cache
+/// reaches, as `(changed, removed)`: the keys whose rows it leaves altered rather than dropped
+/// whole, and every key it reaches.
+///
+/// A guard of the outermost keys drops their rows whole. A guard beneath them names the paths and
+/// cells it reaches by their outermost keys, and leaves each of those rows altered or dropped. A
+/// guard of another shape answers every key.
+fn released_root_keys(released: &TileGuard) -> (Predicate, Predicate) {
+    /// The outermost keys of the paths `paths` admits, a predicate over the keys of a level
+    /// beneath the outermost: the enclosing keys each qualified arm names, and every key for an
+    /// arm that holds under every enclosing path.
+    fn enclosing_keys(paths: &Predicate) -> Predicate {
+        match paths {
+            Predicate::Or(arms) => Predicate::union_all(arms.iter().map(enclosing_keys).collect()),
+            Predicate::Qualified { enclosing, .. } => outermost_keys(enclosing),
+            Predicate::False => Predicate::False,
+            _ => Predicate::True,
+        }
+    }
+    /// The outermost keys of the paths `keys` admits, where an unqualified arm names outermost
+    /// keys.
+    fn outermost_keys(keys: &Predicate) -> Predicate {
+        match keys {
+            Predicate::Or(arms) => Predicate::union_all(arms.iter().map(outermost_keys).collect()),
+            Predicate::Qualified { enclosing, .. } => outermost_keys(enclosing),
+            unqualified => unqualified.clone(),
+        }
+    }
+    /// The outermost keys whose rows `beneath`, a guard of what they map to, reaches.
+    fn reached_keys(beneath: &TileGuard) -> Predicate {
+        match beneath {
+            beneath if beneath.is_empty() => Predicate::False,
+            TileGuard::Function(FunctionGuard::Domain(paths)) => enclosing_keys(paths),
+            TileGuard::Function(FunctionGuard::Codomain(inner)) => reached_keys(inner),
+            TileGuard::Scalar(cells) | TileGuard::Aggregation(cells) => {
+                outermost_keys(TileGuard::leaf_rows(cells))
+            }
+            TileGuard::Record(fields) => {
+                Predicate::union_all(fields.values().map(reached_keys).collect())
+            }
+            TileGuard::Union(arms) => {
+                Predicate::union_all(arms.values().map(reached_keys).collect())
+            }
+            TileGuard::Or(arms) => Predicate::union_all(arms.iter().map(reached_keys).collect()),
+        }
+    }
+    match released {
+        TileGuard::Function(FunctionGuard::Domain(keys)) => {
+            let reached = outermost_keys(keys);
+            match keys.qualifies() {
+                true => (reached.clone(), reached),
+                false => (Predicate::False, reached),
+            }
+        }
+        TileGuard::Function(FunctionGuard::Codomain(beneath)) => {
+            let reached = reached_keys(beneath);
+            (reached.clone(), reached)
+        }
+        TileGuard::Or(arms) => arms.iter().fold(
+            (Predicate::False, Predicate::False),
+            |(changed, removed), arm| {
+                let (arm_changed, arm_removed) = released_root_keys(arm);
+                (changed.union(&arm_changed), removed.union(&arm_removed))
+            },
+        ),
+        _ => (Predicate::True, Predicate::True),
+    }
 }
 
 impl Breaker for MemoProducer {
@@ -2154,6 +2357,72 @@ impl Checkpointed for MemoProducer {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner) = cached;
     }
+
+    /// The parts of the cache each consume added to and each release altered, and the parts each
+    /// release dropped all or part of ([`CacheChanges`]). A first call starts gathering and
+    /// answers [`Changes::Whole`].
+    ///
+    /// A memo whose tiling is a scalar, an aggregation or a store answers [`Changes::Whole`] at
+    /// every call. A scalar's or an aggregation's cache is one value, which no region divides. A
+    /// store's keys are commit positions that a store row's changelog shares with every key's.
+    fn take_changes(&self) -> Changes {
+        if !divides_by_part(self.tiling()) {
+            return Changes::Whole;
+        }
+        let empty = CacheChanges {
+            changed: self.tiling().empty_guard(),
+            removed: self.tiling().empty_guard(),
+        };
+        match self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(empty)
+        {
+            None => Changes::Whole,
+            Some(CacheChanges { changed, removed }) => Changes::Keyed { changed, removed },
+        }
+    }
+
+    /// The part of the cache `changed` names ([`Tile::select_part`]), and as the whole parts the
+    /// cache's [`statements`](Tile::statements), which no part holds.
+    fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
+        let cache = self
+            .cached_tile
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        DeltaParts {
+            region: checkpoint::encode(&self.name(), &cache.select_part(changed)),
+            whole: checkpoint::encode(&self.name(), &cache.statements()),
+        }
+    }
+
+    /// The answer holds each collection's keys in ascending order, which can differ from the
+    /// order the cache took them in ([`same_checkpoint`](Self::same_checkpoint)).
+    fn apply_deltas(&self, state: &[u8], deltas: &[Delta]) -> Vec<u8> {
+        let name = self.name();
+        let mut cache = checkpoint::decode::<Tile>(&name, state);
+        for delta in deltas {
+            cache.replace_part(
+                &delta.changed.union(&delta.removed),
+                checkpoint::decode(&name, &delta.region),
+                &checkpoint::decode(&name, &delta.whole),
+            );
+        }
+        checkpoint::encode(&name, &cache.in_key_order())
+    }
+
+    /// The caches with their keys in ascending order are equal. A collection's keys have no order
+    /// beyond the one a run delivered them in, and a delta appends the keys it replaces after the
+    /// ones it keeps.
+    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
+        if !divides_by_part(self.tiling()) {
+            return a == b;
+        }
+        let name = self.name();
+        let sorted = |bytes| checkpoint::decode::<Tile>(&name, bytes).in_key_order();
+        sorted(a) == sorted(b)
+    }
 }
 
 impl TileProducer for MemoProducer {
@@ -2207,11 +2476,21 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // Releasing complementary fields can complete the release of their row. Apply
         // the accumulated guard so a later whole-row read cannot return its bare key.
-        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            cache.remove_guarded(guard.clone());
-        } else {
-            cache.remove_guarded(self.reclaimed_guard());
-        }
+        let applied = match guard {
+            TileGuard::Function(FunctionGuard::Domain(_)) => guard.clone(),
+            _ => self.reclaimed_guard(),
+        };
+        // The change is read from `guard` rather than from `applied`. Earlier releases applied
+        // the rest of `applied` already, and a row that they and `guard` release together lies
+        // under a part `guard` reaches. Nothing checks this here; a debug build checks each delta
+        // against a fresh checkpoint (`Checkpointed::same_checkpoint`), which fails where the
+        // cache changed outside the recorded parts.
+        self.record_change(|changes| {
+            let (changed, removed) = released_parts(&guard, self.tiling());
+            changes.changed = changes.changed.union(&changed);
+            changes.removed = changes.removed.union(&removed);
+        });
+        cache.remove_guarded(applied);
         cache.compact();
         drop(cache);
         self.input.release(guard);
@@ -2474,6 +2753,124 @@ mod nested_projection_tests {
         };
         assert_eq!(declared(FanOut::new_cyclic(spy())), None);
         assert_eq!(declared(FanOut::new(spy())), Some(level));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_delta_tests {
+    use super::*;
+    use crate::interpreter::tile_operators::test_helpers::{
+        ProjectionSpy, ScriptedProducer, int_column, keys_between, paths_guard, two_levels_of_ints,
+    };
+    use crate::interpreter::{BaseType, Extent, Value};
+
+    use super::memo_delta_tests::checked_delta as delta;
+
+    fn names(guard: &TileGuard, key: u64) -> bool {
+        guard.covers_path(&[Value::UInt(key)])
+    }
+
+    /// A flat memo names the keys each consume adds as changed and the keys each release drops
+    /// as removed, and a chain of its deltas applied at once is its checkpoint.
+    #[test]
+    fn a_flat_memo_names_the_keys_it_appends_and_reclaims() {
+        let tiling = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let (input, _) = ScriptedProducer::new(
+            int_column((0..8).collect(), Predicate::True),
+            tiling.clone(),
+        );
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        assert!(
+            matches!(memo.take_changes(), Changes::Whole),
+            "the first call starts gathering"
+        );
+        let base = memo.checkpoint();
+        let mut state = base.clone();
+        let mut chain = Vec::new();
+
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(0, 2));
+        let appended = delta(&memo, &mut state);
+        assert!(names(&appended.changed, 2) && !names(&appended.changed, 3));
+        assert!(appended.removed.is_empty());
+        chain.push(appended);
+
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(3, 5));
+        let second = delta(&memo, &mut state);
+        assert!(
+            names(&second.changed, 4) && !names(&second.changed, 0),
+            "key 0 is as it was"
+        );
+        chain.push(second);
+
+        memo.release(keys_between(0, 1));
+        let reclaimed = delta(&memo, &mut state);
+        assert!(names(&reclaimed.removed, 0) && names(&reclaimed.removed, 1));
+        assert!(
+            reclaimed.changed.is_empty(),
+            "a release of whole keys alters no row"
+        );
+        chain.push(reclaimed);
+
+        memo.consume_in_pipeline(InputId::ONLY, keys_between(6, 7));
+        memo.release(keys_between(2, 3));
+        let both = delta(&memo, &mut state);
+        assert!(names(&both.changed, 7) && names(&both.removed, 3));
+        chain.push(both);
+
+        let empty = delta(&memo, &mut state);
+        assert!(empty.changed.is_empty() && empty.removed.is_empty());
+        chain.push(empty);
+        assert!(memo.same_checkpoint(&memo.apply_deltas(&base, &chain), &memo.checkpoint()));
+    }
+
+    /// A release of paths beneath an outermost key alters that key's row: the key is both
+    /// changed and removed, and the delta carries what the row keeps.
+    #[test]
+    fn a_nested_memo_names_the_rows_a_release_of_paths_alters() {
+        let (tile, tiling) = two_levels_of_ints();
+        let (input, _, _) = ProjectionSpy::new(tile, tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        let mut state = memo.checkpoint();
+        let point = |k: u64| Predicate::point(Value::UInt(k));
+
+        memo.consume_in_pipeline(
+            InputId::ONLY,
+            paths_guard(Predicate::qualified(point(0), point(0).union(&point(1)))),
+        );
+        let first = delta(&memo, &mut state);
+        assert!(names(&first.changed, 0) && !names(&first.changed, 1));
+
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let second = delta(&memo, &mut state);
+        assert!(names(&second.changed, 0) && names(&second.changed, 1));
+
+        memo.release(paths_guard(Predicate::qualified(point(1), point(0))));
+        let altered = delta(&memo, &mut state);
+        assert!(names(&altered.changed, 1) && names(&altered.removed, 1));
+        assert!(!names(&altered.changed, 0), "row 0 is as it was");
+
+        memo.release(keys_between(0, 0));
+        let dropped = delta(&memo, &mut state);
+        assert!(names(&dropped.removed, 0) && !names(&dropped.changed, 0));
+    }
+
+    /// A memo over a scalar names no region: its cache is one value.
+    #[test]
+    fn a_scalar_memo_copies_its_whole_cache() {
+        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tile = Tile::Scalar(ColumnValue::Ints(vec![4]));
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        assert!(matches!(memo.take_changes(), Changes::Whole));
     }
 }
 
@@ -5502,5 +5899,175 @@ mod cycle_tests {
             .map(|arrival| arrival.pipeline)
             .collect();
         assert_eq!(reached, [PipelineId(1)]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod memo_delta_tests {
+    use std::collections::HashMap;
+
+    use bit_set::BitSet;
+    use smol_str::SmolStr;
+
+    use super::*;
+    use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+    use crate::interpreter::{BaseType, Extent};
+
+    /// Take `memo`'s changes, check that the delta applied to `state` is a fresh checkpoint, and
+    /// move `state` to that checkpoint. Answers the delta.
+    pub(crate) fn checked_delta(memo: &MemoProducer, state: &mut Vec<u8>) -> Delta {
+        let Changes::Keyed { changed, removed } = memo.take_changes() else {
+            panic!("a memo gathering its changes names them")
+        };
+        let parts = memo.checkpoint_delta(&changed);
+        let delta = Delta {
+            changed,
+            removed,
+            region: parts.region,
+            whole: parts.whole,
+        };
+        let fresh = memo.checkpoint();
+        assert!(
+            memo.same_checkpoint(
+                &memo.apply_deltas(state, std::slice::from_ref(&delta)),
+                &fresh
+            ),
+            "a delta applied to the last state is a fresh checkpoint"
+        );
+        *state = fresh;
+        delta
+    }
+
+    fn ints() -> Tiling {
+        Tiling::Scalar(Extent::Base(BaseType::Int))
+    }
+
+    fn pairs() -> Tiling {
+        Tiling::Record(HashMap::from([
+            (SmolStr::new("a"), ints()),
+            (SmolStr::new("b"), ints()),
+        ]))
+    }
+
+    /// Keys 0 and 1, each with a pair of fields `a` and `b`, stated complete.
+    fn pairs_tile() -> Tile {
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Box::new(Tile::record(HashMap::from([
+                (
+                    SmolStr::new("a"),
+                    Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+                ),
+                (
+                    SmolStr::new("b"),
+                    Tile::Scalar(ColumnValue::Ints(vec![3, 4])),
+                ),
+            ]))),
+            Predicate::True,
+            BitSet::new(),
+        )
+    }
+
+    fn pairs_tiling() -> Tiling {
+        Tiling::data_function(Extent::Base(BaseType::UInt), pairs())
+    }
+
+    /// Field `name`'s cell under key 0 of the pairs, and no cell of the other field.
+    fn cell_of_key_zero(name: &str) -> TileGuard {
+        let at_zero = Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True);
+        let field = |field: &str| {
+            let cells = match field == name {
+                true => at_zero.clone(),
+                false => Predicate::False,
+            };
+            (SmolStr::new(field), TileGuard::Scalar(cells))
+        };
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            HashMap::from([field("a"), field("b")]),
+        ))))
+    }
+
+    /// The memo over `tile`, consumed whole, with its first copy taken.
+    fn consumed(tile: Tile, tiling: &Tiling) -> (MemoProducer, Vec<u8>) {
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(input), tiling);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        let mut state = memo.checkpoint();
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        checked_delta(&memo, &mut state);
+        (memo, state)
+    }
+
+    /// A release of one field's cell under a key of a collection memo changes and removes that
+    /// key alone, and the release of the other field's cell, which completes the row, removes it.
+    #[test]
+    fn a_release_of_some_cells_changes_only_their_keys() {
+        let tiling = pairs_tiling();
+        let (memo, mut state) = consumed(pairs_tile(), &tiling);
+        memo.release(cell_of_key_zero("a"));
+        let first = checked_delta(&memo, &mut state);
+        assert!(
+            first.changed.covers_path(&[Value::UInt(0)]),
+            "{:?}",
+            first.changed
+        );
+        assert!(
+            !first.changed.covers_path(&[Value::UInt(1)]),
+            "{:?}",
+            first.changed
+        );
+        assert!(
+            first.removed.covers_path(&[Value::UInt(0)]),
+            "{:?}",
+            first.removed
+        );
+        assert!(
+            !first.removed.covers_path(&[Value::UInt(1)]),
+            "{:?}",
+            first.removed
+        );
+        memo.release(cell_of_key_zero("b"));
+        let second = checked_delta(&memo, &mut state);
+        assert!(second.removed.covers_path(&[Value::UInt(0)]));
+        assert!(!second.removed.covers_path(&[Value::UInt(1)]));
+        let cache = checkpoint::decode::<Tile>(&memo.name(), &state);
+        let Tile::DataFunction { domain, .. } = &cache else {
+            panic!("a collection memo caches a collection: {cache:?}")
+        };
+        assert_eq!(
+            **domain,
+            Tile::Scalar(ColumnValue::UInts(vec![1])),
+            "key 0's row is released"
+        );
+    }
+
+    /// In a record memo, a release of some cells of its collection field changes that field at
+    /// the keys it reaches and leaves the scalar field alone.
+    #[test]
+    fn a_record_memo_releases_some_cells_of_a_field() {
+        let tiling = Tiling::Record(HashMap::from([
+            (SmolStr::new("n"), ints()),
+            (SmolStr::new("xs"), pairs_tiling()),
+        ]));
+        let tile = Tile::record(HashMap::from([
+            (SmolStr::new("n"), Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            (SmolStr::new("xs"), pairs_tile()),
+        ]));
+        let (memo, mut state) = consumed(tile, &tiling);
+        let in_xs = |guard: TileGuard| {
+            TileGuard::Record(HashMap::from([
+                (SmolStr::new("n"), TileGuard::Scalar(Predicate::False)),
+                (SmolStr::new("xs"), guard),
+            ]))
+        };
+        memo.release(in_xs(cell_of_key_zero("a")));
+        let first = checked_delta(&memo, &mut state);
+        let TileGuard::Record(changed) = &first.changed else {
+            panic!("a record memo's change is a record: {:?}", first.changed)
+        };
+        assert!(changed["n"].is_empty(), "{:?}", first.changed);
+        memo.release(in_xs(cell_of_key_zero("b")));
+        checked_delta(&memo, &mut state);
     }
 }

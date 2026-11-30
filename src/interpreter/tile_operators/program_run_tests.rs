@@ -3923,6 +3923,30 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
     "sum([p.a * sum(p.b) for p in [(a=x, b=[y * x for y in [1, 2]]) for x in source1()]])",
     "165"
 )]
+// A memo over a record divides its cache by field, and its collection field by key.
+#[case::a_memo_over_a_record(indoc! {"
+    p = (a=sum(source1()), b=[x * 2 for x in source1()])
+    [y + p.a for y in p.b]
+"}, "[u0 -> 17, u1 -> 19, u2 -> 21, u3 -> 23, u4 -> 25]")]
+// A memo over a variant divides its cache by arm, and the arm's collection by key.
+#[case::a_memo_over_a_variant(indoc! {"
+    type Held:
+        some(List(Int))
+        none
+
+    v = Held::some(box([1, 2, 3])) if sum(source1()) > 10 else Held::none
+    s = match v:
+        case Held::some(ys):
+            sum(ys)
+        case Held::none:
+            0
+    t = match v:
+        case Held::some(ys):
+            sum([y * y for y in ys])
+        case Held::none:
+            0
+    s + t
+"}, "20")]
 fn a_run_recovered_from_a_checkpoint_answers_as_one_run(
     #[case] source: &str,
     #[case] expected: Answer,
@@ -4529,6 +4553,123 @@ impl crate::interpreter::dispatcher::RunObserver for Persisting {
             std::panic::resume_unwind(Box::new(Crashed));
         }
     }
+}
+
+/// The bytes a durable run of `source` over `rows` rows of `source1` writes per step, read in
+/// morsels of 64 rows. Prints the rows, steps, bytes and bytes per step.
+fn bytes_written_per_step(source: &str, rows: u64) {
+    let main = std::sync::Arc::new(MainAnswers::default());
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst {
+            answers: main.clone(),
+            ..KeepsFirst::default()
+        });
+    let entries: Vec<(Value, Value)> = (0..rows)
+        .map(|key| (Value::UInt(key), Value::Int(key as i64)))
+        .collect();
+    let (_ctx, _feed, slot, targets) = compiled_over_source1(
+        source,
+        &entries,
+        crate::interpreter::Predicate::True,
+        &recipient,
+    );
+    let store = TestStore::new(Durable::Lagging(1));
+    let TestStore::Lagging { store: memory, .. } = &store else {
+        unreachable!("a lagging store is in memory")
+    };
+    let memory = memory.clone();
+    let mut observer = Persisting::start(
+        source,
+        vec![slot],
+        store,
+        targets.main_handed_terminal(),
+        None,
+    );
+    while let crate::interpreter::dispatcher::Ended::Paused(_) = targets
+        .run_with_workers(64, 1, &mut observer)
+        .unwrap_or_else(|refused| panic!("{refused}"))
+    {}
+    let written = memory.written();
+    println!(
+        "BYTES rows={rows} steps={} written={written} per_step={}",
+        observer.steps,
+        written / observer.steps.max(1)
+    );
+}
+
+/// [`bytes_written_per_step`] for a group-by of 4000 rows into one sum per row. Run with
+/// `cargo test --release -p cambra --lib -- --ignored bytes_written_per_step --nocapture`.
+#[test]
+#[ignore = "a measurement, which prints and checks nothing"]
+fn bytes_written_per_step_by_a_group_by() {
+    bytes_written_per_step("[sum(g) for g in groupby(source1(), \\x -> x)]", 4000);
+}
+
+/// [`bytes_written_per_step`] for a loop over 4000 rows, whose induction store holds the sum.
+#[test]
+#[ignore = "a measurement, which prints and checks nothing"]
+fn bytes_written_per_step_by_a_loop() {
+    bytes_written_per_step(
+        indoc! {"
+            total := 0
+            for x in source1():
+                total += x
+            total
+        "},
+        4000,
+    );
+}
+
+/// [`bytes_written_per_step`] for a loop over 4000 rows that feeds its running sum out.
+#[test]
+#[ignore = "a measurement, which prints and checks nothing"]
+fn bytes_written_per_step_by_a_loop_feeding_out() {
+    bytes_written_per_step(
+        indoc! {"
+            out: Feed(_)
+            total := 0
+            for x in source1():
+                total += x
+                out << total
+            out
+        "},
+        4000,
+    );
+}
+
+/// [`bytes_written_per_step`] for a transaction per row of 4000 rows that reply nothing.
+#[test]
+#[ignore = "a measurement, which prints and checks nothing"]
+fn bytes_written_per_step_by_a_transaction() {
+    bytes_written_per_step(
+        indoc! {"
+            pool: Mut(Int, Txn) := 100
+            for x in source1():
+                with begin():
+                    pool := pool - x
+            await_final(pool)
+        "},
+        4000,
+    );
+}
+
+/// [`bytes_written_per_step`] for a transaction per row of 4000 rows, each replying, so the
+/// transaction store's changelog and the reply tap's `RekeySorted` grow with the run.
+#[test]
+#[ignore = "a measurement, which prints and checks nothing"]
+fn bytes_written_per_step_by_a_reply_per_transaction() {
+    bytes_written_per_step(
+        indoc! {"
+            out: Feed(_)
+            pool: Mut(Int, Txn) := 100
+            for x in source1():
+                with begin():
+                    pool := pool - x
+                    out << pool
+            out
+        "},
+        4000,
+    );
 }
 
 /// A `main` output's recipient that stands outside the processes of a run and its recoveries:
