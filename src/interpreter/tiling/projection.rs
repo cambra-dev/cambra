@@ -119,42 +119,41 @@ impl Projection {
         })
     }
 
-    /// The keys `guard` names whole: the union of the arms of its normal form
-    /// (`TileGuard::flatten_or`) that are domain guards, each inside the codomain guards that step
-    /// to its level. A domain arm that qualifies its keys by more enclosing levels than those
-    /// codomain guards step into is malformed, and the call panics.
-    ///
-    /// Every other arm names cells beneath keys or a keyless value and contributes no key. The
-    /// fields of a record released before their row are such cells
-    /// (`src/interpreter/design-operators.md`, "The release contract"). The answer is contained in
-    /// `guard`, and is `Nothing` where no arm names keys.
+    /// Whole collection keys named by a release, including collections inside record fields.
+    /// A release of individual scalar cells beneath a row does not announce the row. A
+    /// universal release announces the whole subscription, including a keyless output.
     pub fn keys_named_whole(guard: &TileGuard) -> Self {
         if guard.is_universal() {
             return Projection::Everything;
         }
         if guard.is_empty() {
-            return Projection::Nothing;
+            return Self::Nothing;
         }
-        let normal = TileGuard::flatten_or(vec![guard.clone()]);
-        let arms = match &normal {
-            TileGuard::Or(arms) => arms.as_slice(),
-            single => std::slice::from_ref(single),
-        };
-        let names_keys = |arm: &&TileGuard| {
-            let mut node = *arm;
-            while let TileGuard::Function(FunctionGuard::Codomain(inner)) = node {
-                node = inner;
+        Self::released_keys_at(&TileGuard::flatten_or(vec![guard.clone()]), 0)
+    }
+
+    fn released_keys_at(guard: &TileGuard, depth: usize) -> Self {
+        match guard {
+            TileGuard::Function(FunctionGuard::Domain(keys)) => {
+                Self::keys_at(CurryLevel::new(depth), keys.clone())
             }
-            matches!(node, TileGuard::Function(FunctionGuard::Domain(_)))
-        };
-        arms.iter()
-            .filter(names_keys)
-            .map(|arm| {
-                Projection::of_arm(arm, &normal).unwrap_or_else(|reason| {
-                    panic!("every domain arm of a release names the keys of a level: {reason}")
-                })
-            })
-            .fold(Projection::Nothing, |all, keys| all.union(&keys))
+            TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                Self::released_keys_at(inner, depth + 1)
+            }
+            TileGuard::Or(arms) => {
+                Self::any_of(arms.iter().map(|arm| Self::released_keys_at(arm, depth)))
+            }
+            TileGuard::Record(fields) if depth == 0 => Self::fields(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), Self::released_keys_at(field, 0)))
+                    .collect(),
+                Self::Nothing,
+            ),
+            TileGuard::Record(_) => within_released_keys(guard, CurryLevel::new(depth - 1))
+                .expect("released record keys lie within their enclosing rows"),
+            TileGuard::Scalar(_) | TileGuard::Aggregation(_) | TileGuard::Union(_) => Self::Nothing,
+        }
     }
 
     /// Whether [`of`](Self::of) may answer the keys of a level beneath the outermost for
@@ -885,6 +884,73 @@ fn split_beneath_keys(paths: &Predicate, relative: usize) -> Vec<(Predicate, Pre
             .collect(),
         unqualified => vec![(Predicate::True, unqualified.clone())],
     }
+}
+
+/// Invert `guard_beneath_keys`: partition the enclosing keys wherever a field's
+/// selection changes, then decode the value guard relative to each partition.
+fn within_released_keys(node: &TileGuard, level: CurryLevel) -> Option<Projection> {
+    fn partition(guard: &TileGuard, depth: usize, regions: &mut Vec<Predicate>) {
+        match guard {
+            TileGuard::Record(fields) => {
+                for field in fields.values() {
+                    partition(field, depth, regions);
+                }
+            }
+            TileGuard::Union(arms) => {
+                for arm in arms.values() {
+                    partition(arm, depth, regions);
+                }
+            }
+            TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                partition(inner, depth + 1, regions)
+            }
+            TileGuard::Or(arms) => {
+                for arm in arms {
+                    partition(arm, depth, regions);
+                }
+            }
+            TileGuard::Scalar(paths)
+            | TileGuard::Aggregation(paths)
+            | TileGuard::Function(FunctionGuard::Domain(paths)) => {
+                for (rows, _) in split_beneath_keys(paths, depth) {
+                    if rows.is_true() {
+                        continue;
+                    }
+                    // Newly appended partitions already lie wholly outside these rows.
+                    for at in 0..regions.len() {
+                        let inside = regions[at].intersect(&rows);
+                        if inside.is_false() {
+                            continue;
+                        }
+                        let outside = regions[at].minus(&rows);
+                        if !outside.is_false() {
+                            regions[at] = inside;
+                            regions.push(outside);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut regions = vec![Predicate::True];
+    partition(node, 0, &mut regions);
+    let mut arms = Vec::new();
+    for rows in regions {
+        if qualifying_levels(&rows) > level.index() {
+            return None;
+        }
+        let values = node.map_level_predicates(&mut |depth, paths| {
+            Predicate::union_all(
+                split_beneath_keys(paths, depth)
+                    .into_iter()
+                    .filter_map(|(above, part)| above.subsumes(&rows).then_some(part))
+                    .collect(),
+            )
+        });
+        let part = Projection::released_keys_at(&values, 0);
+        arms.push(Projection::within(level, rows, part));
+    }
+    Some(Projection::any_of(arms))
 }
 
 /// The projection a guard of cells beneath keys of `level` names, `node` being the record or

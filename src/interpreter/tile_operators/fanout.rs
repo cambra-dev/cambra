@@ -776,6 +776,16 @@ impl FanOut {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_inherited_keys(&self) -> Vec<Projection> {
+        self.shared
+            .borrow()
+            .slots
+            .iter()
+            .filter_map(|s| Some(s.history.as_ref()?.unannounced.as_ref()?.region.clone()))
+            .collect()
+    }
+
     /// What the slot that served `reader` released, live, dead or retired; `None` where no
     /// slot served it.
     pub fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
