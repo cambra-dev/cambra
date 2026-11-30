@@ -2787,6 +2787,17 @@ impl CommitProducer {
         } = &mut store
         {
             if self.taking_ahead {
+                debug_assert_eq!(self.writer_producers.len(), self.settled.len());
+                debug_assert_eq!(self.writer_producers.len(), self.again.len());
+                debug_assert!(
+                    self.queued
+                        .iter()
+                        .zip(&self.settled)
+                        .all(|(held, settled)| held
+                            .keys()
+                            .all(|item| !settled.contains(item.value()))),
+                    "a held decision belongs to an unsettled item"
+                );
                 *writer_takes = self
                     .settled
                     .iter()

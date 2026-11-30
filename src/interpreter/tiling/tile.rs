@@ -223,6 +223,20 @@ pub struct WriterTakes {
 }
 
 impl WriterTakes {
+    /// A snapshot can introduce writer statements on its first dispatched step.
+    /// Later publications retain every writer and every region already settled.
+    #[cfg(debug_assertions)]
+    pub(crate) fn valid_successor(old: &[Self], new: &[Self]) -> bool {
+        (old.is_empty() || old.len() == new.len())
+            && old
+                .iter()
+                .zip(new)
+                .all(|(a, b)| b.settled.subsumes(&a.settled))
+            && new
+                .iter()
+                .all(|w| w.again.iter().all(|item| !w.settled.contains(item.value())))
+    }
+
     /// Union the settled regions and retry items, excluding retries already settled.
     fn join(&mut self, other: WriterTakes) {
         self.settled = self.settled.union(&other.settled);
@@ -6456,6 +6470,23 @@ mod tests {
         };
         *takes = writer_takes;
         store
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn writer_publication_preserves_history_through_retry_and_settlement() {
+        let start = [takes(Some(0), &[]), takes(None, &[])];
+        let retry = [takes(Some(0), &[1]), takes(Some(2), &[])];
+        let finished = [takes(Some(1), &[]), takes(Some(3), &[])];
+        assert!(WriterTakes::valid_successor(&[], &start));
+        assert!(WriterTakes::valid_successor(&start, &retry));
+        assert!(WriterTakes::valid_successor(&retry, &finished));
+        assert!(!WriterTakes::valid_successor(&retry, &finished[..1]));
+        assert!(!WriterTakes::valid_successor(&finished, &retry));
+        assert!(!WriterTakes::valid_successor(
+            &start,
+            &[takes(Some(2), &[1]), takes(None, &[])]
+        ));
     }
 
     /// A join takes the higher `settled` and the union of the items to decide again, less those

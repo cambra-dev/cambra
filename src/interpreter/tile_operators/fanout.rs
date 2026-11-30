@@ -49,6 +49,27 @@ struct FanOutReentrancy {
     subscribing_inner: bool,
 }
 
+impl FanOutReentrancy {
+    fn publish(&mut self, tile: &Tile) {
+        #[cfg(debug_assertions)]
+        if let (
+            Tile::Store {
+                writer_takes: old, ..
+            },
+            Tile::Store {
+                writer_takes: new, ..
+            },
+        ) = (&self.cached_tile, tile)
+        {
+            assert!(
+                crate::interpreter::WriterTakes::valid_successor(old, new),
+                "a publication preserves every writer's settled region and retries only unsettled items"
+            );
+        }
+        self.cached_tile = tile.clone();
+    }
+}
+
 /// Mutable state shared across all slots from the same [`FanOut`] and all
 /// [`FanOutProducer`]s it creates.  Wrapping this in `Rc<RefCell<...>>` and
 /// creating it eagerly in [`FanOut::new`] ensures that every slot produced by
@@ -496,7 +517,7 @@ impl Cycle {
             .reentrancy
             .as_mut()
             .expect("a store's fan-out is cyclic")
-            .cached_tile = tile.clone();
+            .publish(tile);
     }
 }
 
@@ -1359,7 +1380,7 @@ impl TileProducer for FanOutProducer {
                         .reentrancy
                         .as_mut()
                         .expect("a fan-out holding a store is cyclic")
-                        .cached_tile = tile.clone();
+                        .publish(&tile);
                     tile
                 }
                 Err(_) => {
