@@ -442,31 +442,32 @@ impl Body {
         let Some(pipeline) = self.attached.as_ref().map(|attached| attached.pipeline) else {
             return false;
         };
-        // A nested loop queues each row given to it once its drive's source has delivered it.
-        if self.rows_from_outer {
-            let Some((ready_rows, rest)) = self.ready_rows() else {
-                return false;
-            };
-            if ready_rows.is_empty() {
-                return false;
-            }
-            // What the drive's source delivered stays delivered: a closing round gives the row
-            // again, which reads it again.
-            self.held = (!rest.is_empty()).then_some(rest);
-            dispatcher.queue_for(pipeline, &ready_rows);
-            return true;
-        }
-        let mut offered = self.intake(dispatcher);
-        // The pipeline stays open while a request is queued or running, which may leave positions
-        // waiting for inputs, and while any wait: what an input brings queues the request that
-        // runs them.
-        if !ready {
+        if !self.rows_from_outer && !ready {
             return false;
         }
+        // A parent-fed loop admits a retry even when no new parent row is ready. Its
+        // offered region records delivered rows and must survive the request for a later round.
+        let mut region = if self.rows_from_outer {
+            self.ready_rows().and_then(|(ready, rest)| {
+                if ready.is_empty() {
+                    return None;
+                }
+                self.held = (!rest.is_empty()).then_some(rest);
+                Some(ready)
+            })
+        } else {
+            None
+        };
+        let mut offered = self.intake(dispatcher);
+        if !self.rows_from_outer {
+            region = offered.region.take();
+        }
         let idle = dispatcher.outstanding(pipeline) == 0;
-        let closing =
-            offered.closing && idle && offered.region.is_none() && offered.retry.is_none();
-        let mut region = offered.region.take();
+        let closing = !self.rows_from_outer
+            && offered.closing
+            && idle
+            && region.is_none()
+            && offered.retry.is_none();
         // An ordinary request already queued on this ordered pipeline takes the retry when it
         // begins. Enqueueing a separate package behind it would revisit the same positions twice.
         if idle && let Some(retry) = offered.ready_retry() {
@@ -1165,12 +1166,17 @@ mod tests {
         assert_eq!(retry.guard, region);
     }
 
-    #[test]
-    fn a_wake_before_parking_and_one_after_admission_queue_one_retry() {
+    #[rstest_log::rstest]
+    #[case::ordinary(false)]
+    #[case::parent_row(true)]
+    fn a_wake_before_parking_and_one_after_admission_queue_one_retry(#[case] parent_row: bool) {
         let compiled = Compiled::of(SUM);
         let mut scope = induction(&compiled.scope);
         let (entry, placement) = Entry::unplaced(scope.input_tiling(InputId::ONLY));
         let body = scope.body_mut();
+        if parent_row {
+            body.take_rows_from_outer();
+        }
         placement.set_scope(Some(body.offers.clone()));
         let waiting = keys_between(0, 0);
         entry.wake(&Projection::Everything);
