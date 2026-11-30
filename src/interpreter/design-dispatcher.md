@@ -195,8 +195,9 @@ corresponds to. What it rebuilds starts from handovers:
   reclaims. The slots of retired readers hold that intersection back until the handover settles,
   since a replacement may still start at one
   ([program-evolution.md](../ccl/design/program-evolution.md#where-a-rebuilt-reader-picks-up)).
-  The rebuilt slot adds the keys its predecessor's own record names whole, less those its reader
-  has released, to each region a push delivers to the reader. Those keys hold no rows, so the
+  After placement, the plan announces the whole keys the rebuilt slot inherited and its reader
+  has yet to release. Root entries receive startup work, and scope bodies take external arrivals
+  through their intake. Those keys hold no rows, so the
   operators above the slot state them complete without reading a row twice. Cells released beneath
   keys, and rows the fan-out reclaimed after a predecessor in the slot's line died, are not
   announced.

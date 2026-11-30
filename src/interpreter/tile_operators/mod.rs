@@ -2123,6 +2123,12 @@ pub trait TileProducer: Send + Sync {
         format!("{}#{}", base, self.producer_id())
     }
 
+    /// Whole keys this subscription inherits as complete, with the reader to announce them to
+    /// at plan startup. A later plan can retry until the reader releases them.
+    fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
+        None
+    }
+
     /// The release this producer started at because it replaces a reader across a reload, read
     /// off that reader's fan-out slot (`FanOutSlot::subscribe`); `None` for a producer that
     /// replaces none. A store read starts its own release record there

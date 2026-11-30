@@ -864,6 +864,26 @@ fn run_targets(
             execution.close_on_reads(&mut dispatcher, PipelineId(pipeline));
         }
     }
+    for arrival in Landing::inherited_arrivals(&dispatcher, &planner.inherited) {
+        let pipeline = arrival.pipeline;
+        // Finite sources already start whole. Other root readers need only the part
+        // of their inherited input that the regular start will not queue.
+        if dispatcher.is_source(pipeline) && !planned[pipeline.0].live {
+            continue;
+        }
+        let mut guard = dispatcher.rows_named(pipeline.0, &arrival.guard);
+        if !offered_by_reads[pipeline.0] {
+            for (_, start) in start_regions
+                .iter()
+                .filter(|(reader, _)| reader.0 == pipeline.0)
+            {
+                guard = guard_minus(&guard, start);
+            }
+        }
+        if !guard.is_empty() && !execution.offer_request(pipeline, &guard) {
+            dispatcher.queue_for(pipeline, &guard);
+        }
+    }
     for (pipeline, guard) in &start_regions {
         if offered_by_reads[pipeline.0] {
             continue;
@@ -2080,6 +2100,8 @@ pub(super) struct Members<'p> {
 /// configured for each group; attachment later remaps those groups into the shared dispatcher.
 #[derive(Default)]
 pub(super) struct Planner {
+    /// Outstanding reader statements from a previous version, taken before any worker starts.
+    inherited: Vec<(SharedConsumer, Projection)>,
     /// Per discovered pipeline, its dependencies before scoped graph projection.
     reads: Vec<Vec<usize>>,
     located: Vec<Located>,
@@ -2242,6 +2264,23 @@ impl Planner {
         self.refused.get_or_insert(Refused(why));
     }
 
+    fn remember_inherited(
+        &mut self,
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
+    ) {
+        if let Some((reader, region)) = producer.inherited_completion() {
+            if let Some((_, known)) = self
+                .inherited
+                .iter_mut()
+                .find(|(seen, _)| Arc::ptr_eq(seen, &reader))
+            {
+                *known = known.union(&region);
+            } else {
+                self.inherited.push((reader, region));
+            }
+        }
+    }
+
     /// Plan a row-shaped root loop from a compiled sink graph with its inputs still undelivered.
     #[cfg(test)]
     pub(super) fn root_row_loop(program: &CompiledProgram, runs: &mut ScopeRuns) -> StoreCell {
@@ -2277,6 +2316,7 @@ impl Planner {
         if self.refused.is_some() || producer.recurrence_of().is_some() {
             return Beneath::default();
         }
+        self.remember_inherited(producer);
         if let Some(read) = producer.store_read() {
             return Beneath {
                 pipelines: self
@@ -2617,6 +2657,7 @@ impl Planner {
         if !reaches_recurrence(producer, fan) {
             return self.pipelines_under(producer, "input");
         }
+        self.remember_inherited(producer);
         if producer.store_read().is_some() {
             self.refuse(format!(
                 "a store is read inside another store's cycle, one that steps itself, which no \

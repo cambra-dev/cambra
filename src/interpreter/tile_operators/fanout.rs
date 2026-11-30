@@ -825,6 +825,19 @@ impl FanOut {
             .and_then(|(_, history)| history.position.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_inherited_keys(&self) -> Vec<Projection> {
+        self.shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .iter()
+            .filter(|slot| slot.live())
+            .filter_map(|slot| slot.history.as_deref())
+            .filter_map(|history| Some(history.unannounced.as_ref()?.region.clone()))
+            .collect()
+    }
+
     /// The most names one slot of this fan-out answers to, over its live, dead and retired
     /// slots.
     #[cfg(test)]
@@ -844,17 +857,6 @@ impl FanOut {
             .map(|history| history.names.len())
             .max()
             .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_inherited_keys(&self) -> Vec<Projection> {
-        self.shared
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .slots
-            .iter()
-            .filter_map(|s| Some(s.history.as_ref()?.unannounced.as_ref()?.region.clone()))
-            .collect()
     }
 
     /// What the slot that served `reader` released, live, dead or retired; `None` where no
@@ -1100,18 +1102,6 @@ impl TileOperator for FanOutSlot {
                     unannounced,
                 })
             });
-            let consumer: Box<dyn Consumer> = if history
-                .as_ref()
-                .is_some_and(|history| history.unannounced.is_some())
-            {
-                Box::new(AnnounceInherited {
-                    consumer,
-                    shared: Arc::downgrade(&shared_rc),
-                    slot: Arc::downgrade(&slot),
-                })
-            } else {
-                consumer
-            };
             shared.slots.push(Subscription {
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
@@ -1278,6 +1268,15 @@ impl TileProducer for FanOutProducer {
         if let Some(pending) = history.unannounced.take() {
             history.unannounced = pending.after(&obsolete_guard, tiling);
         }
+    }
+
+    fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
+        self.inherited.as_ref()?;
+        let shared = self.shared();
+        let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
+        let slot = &shared.slots[self.index()];
+        let pending = slot.history.as_ref()?.unannounced.as_ref()?;
+        Some((slot.consumer.clone(), pending.region.clone()))
     }
 
     fn inherited_release(&self) -> Option<&TileGuard> {
@@ -1572,7 +1571,7 @@ fn last_position_of_range(extent: &Extent) -> Option<Position> {
 }
 
 /// The keys a slot's predecessor released whole that its reader has not released
-/// ([`ReaderHistory::unannounced`]), which [`AnnounceInherited`] adds to each delivery.
+/// ([`ReaderHistory::unannounced`]), which the planner announces at startup.
 ///
 /// It names keys alone ([`Projection::keys_named_whole`]). The part of the predecessor's release
 /// that names cells beneath keys, such as the fields of a record released before their row, is
@@ -1608,65 +1607,6 @@ impl Unannounced {
 
     fn of(region: Projection, released: TileGuard) -> Option<Self> {
         (region != Projection::Nothing).then_some(Self { region, released })
-    }
-}
-
-/// The consumer a slot that inherited a release registers in place of its reader's: it adds the
-/// keys its predecessor released whole that the reader has not released ([`Unannounced`]) to each
-/// region delivered to the reader.
-///
-/// A rebuilt reader's slot starts at its predecessor's release
-/// (`src/ccl/design/program-evolution.md`, "Where a rebuilt reader picks up"), and its input pushes
-/// only what it still holds, so no push names the inherited keys. The operators above the slot
-/// are new, so nothing else states those keys complete to them. The slot answers the keys with no
-/// rows, because its release guard covers them, so the reader consumes a statement and replays no
-/// row. The announcement repeats on each delivery because a package queued and not claimed at a
-/// drained boundary is not carried into the next run's plan. Announcements stop once the reader's
-/// releases name the keys whole, in one release or across several, including releases the slot's
-/// inherited release already covers ([`ReaderHistory::own`]). Until then each delivery costs one
-/// [`Projection::union`].
-///
-/// Only the predecessor's own record is announced ([`ReaderHistory::own`]). Rows the fan-out
-/// reclaimed after a predecessor died, which that predecessor never received, stay unannounced,
-/// so their loss leaves the run unfinished rather than finishing it without them.
-struct AnnounceInherited {
-    consumer: Box<dyn Consumer>,
-    shared: Weak<RwLock<FanOutShared>>,
-    /// The slot's number, which [`FanOutShared::compact`] rewrites. It is weak, as
-    /// [`Subscription::subscriber`] is, because the slot dies with its producer.
-    slot: Weak<std::sync::atomic::AtomicUsize>,
-}
-
-impl Consumer for AnnounceInherited {
-    fn completion_key(&self) -> Option<&Value> {
-        self.consumer.completion_key()
-    }
-
-    fn notify(
-        &self,
-        region: &Projection,
-        landing: &mut crate::interpreter::dispatcher::Landing<'_>,
-    ) {
-        // The shared state's lock is released before the reader is notified, since a delivery
-        // can reach a pull of this fan-out.
-        let announced = match (
-            landing.is_delivery(),
-            self.shared.upgrade(),
-            self.slot.upgrade(),
-        ) {
-            (true, Some(shared), Some(slot)) => {
-                let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
-                let index = slot.load(std::sync::atomic::Ordering::Relaxed);
-                shared.slots[index]
-                    .history
-                    .as_ref()
-                    .and_then(|history| history.unannounced.as_ref())
-                    .map(|pending| region.union(&pending.region))
-            }
-            _ => None,
-        };
-        self.consumer
-            .notify(announced.as_ref().unwrap_or(region), landing);
     }
 }
 
@@ -2652,6 +2592,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_plan_retries_unclaimed_inheritance_and_leaves_nested_work_for_its_scope() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, Offers, PipelineId};
+        let fan = keyed_fan();
+        let mut cx = SubscribeContext::new();
+        let old = a_reader();
+        let predecessor = read_by(&fan, old, None, &mut cx);
+        let first = released_through(4);
+        predecessor.release(first.clone());
+        drop(predecessor);
+        fan.reopen();
+
+        let (entry, place) = Entry::unplaced(positions());
+        let reader = HELD.with(|v| {
+            fan.slot_read_by(a_reader(), Some(old), v).subscribe(
+                positions().empty_guard(),
+                Box::new(entry),
+                &mut cx,
+            )
+        });
+        fan.settle_handover();
+        let pipeline = PipelineId(0);
+        place.set(Some(pipeline));
+        let announce = |plan: &Dispatcher| {
+            let pending: Vec<_> = reader.inherited_completion().into_iter().collect();
+            Landing::inherited_arrivals(plan, &pending)
+        };
+        {
+            let plan = Dispatcher::new(vec![vec![]], 1);
+            let arrivals = announce(&plan);
+            assert_eq!(arrivals.len(), 1);
+            plan.queue_for(pipeline, &arrivals[0].guard);
+            assert_eq!(plan.outstanding(pipeline), 1);
+            // Pause at a drained boundary with the package still unclaimed.
+        }
+
+        let mut plan = Dispatcher::new(vec![vec![]], 1);
+        plan.restrict_ingress(pipeline, 0..1);
+        let intake = Offers::default();
+        place.set_scope(Some(intake.clone()));
+        assert!(announce(&plan).is_empty());
+        assert_eq!(plan.outstanding(pipeline), 0);
+        let (at, guard) = intake
+            .lock()
+            .unwrap()
+            .grown
+            .pop()
+            .expect("the next round takes the statement");
+        assert_eq!(at, pipeline);
+        assert_eq!(guard, first);
+        reader.release(guard);
+        assert!(reader.inherited_completion().is_none());
+    }
+
     /// A slot for `reader` replacing `predecessor`, whose deliveries `arrivals` records, and
     /// the consumer the fan-out registered for it.
     fn read_recorded(
@@ -2681,14 +2675,22 @@ mod tests {
         (read, consumer)
     }
 
-    /// What a delivery of `region` through `consumer` hands the reader behind it.
-    fn delivered(
+    /// Replay a pending statement, then deliver a separate fresh region. The reader should
+    /// observe the fresh delivery exactly as given, without inherited keys attached to it.
+    fn inherited_at_start(
+        reader: &dyn TileProducer,
         consumer: &SharedConsumer,
         arrivals: &Arrivals,
         region: &Projection,
     ) -> Projection {
+        if let Some((to, inherited)) = reader.inherited_completion() {
+            crate::interpreter::dispatcher::notify_for_test(&*to, &inherited);
+        }
+        let inherited = arrivals.take();
         crate::interpreter::dispatcher::notify_for_test(&**consumer, region);
-        arrivals.take()
+        let fresh = arrivals.take();
+        assert_eq!(&fresh, region);
+        inherited
     }
 
     fn keys_through(last: u64) -> Projection {
@@ -2700,7 +2702,7 @@ mod tests {
     }
 
     /// A compaction that drops a dead slot ahead of two announcing slots renumbers them, and
-    /// each delivery still announces its own slot's inherited keys.
+    /// each rebuilt reader still announces its own slot's inherited keys at startup.
     #[test]
     fn an_announcement_follows_its_slot_past_a_compacted_dead_slot() {
         let fan = keyed_fan();
@@ -2715,7 +2717,7 @@ mod tests {
 
         let ahead = read_by(&fan, a_reader(), None, &mut sched);
         let (first_arrivals, second_arrivals) = (Arrivals::new(), Arrivals::new());
-        let (_first_again, first_consumer) = read_recorded(
+        let (first_again, first_consumer) = read_recorded(
             &fan,
             &positions(),
             a_reader(),
@@ -2723,7 +2725,7 @@ mod tests {
             &first_arrivals,
             &mut sched,
         );
-        let (_second_again, second_consumer) = read_recorded(
+        let (second_again, second_consumer) = read_recorded(
             &fan,
             &positions(),
             a_reader(),
@@ -2745,12 +2747,12 @@ mod tests {
         );
 
         assert_eq!(
-            delivered(&first_consumer, &first_arrivals, &key(6)),
-            keys_through(4).union(&key(6))
+            inherited_at_start(&*first_again, &first_consumer, &first_arrivals, &key(6)),
+            keys_through(4)
         );
         assert_eq!(
-            delivered(&second_consumer, &second_arrivals, &key(6)),
-            key(9).union(&key(6))
+            inherited_at_start(&*second_again, &second_consumer, &second_arrivals, &key(6)),
+            key(9)
         );
     }
 
@@ -2778,7 +2780,7 @@ mod tests {
 
         let arrivals = Arrivals::new();
         let rebuilt = a_reader();
-        let (_read, consumer) = read_recorded(
+        let (read, consumer) = read_recorded(
             &fan,
             &positions(),
             rebuilt,
@@ -2788,8 +2790,8 @@ mod tests {
         );
         assert_eq!(fan.released_by(rebuilt), Some(released_through(9)));
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(12)),
-            keys_through(4).union(&key(12)),
+            inherited_at_start(&*read, &consumer, &arrivals, &key(12)),
+            keys_through(4),
             "positions 5 through 9 are announced by no one"
         );
     }
@@ -2840,18 +2842,21 @@ mod tests {
             &mut sched,
         );
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(5)),
-            key(0).union(&key(5)),
+            inherited_at_start(&*read, &consumer, &arrivals, &key(5)),
+            key(0),
             "the cells at key 1 are not announced"
         );
         read.release(cells("_1", 0).union(&keys(5)));
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(6)),
-            key(0).union(&key(6)),
+            inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
+            key(0),
             "a release of cells at key 0 leaves key 0 announced"
         );
         read.release(keys(0));
-        assert_eq!(delivered(&consumer, &arrivals, &key(6)), key(6));
+        assert_eq!(
+            inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
+            Projection::Nothing
+        );
     }
 
     /// A second reload replaces the replacement of a slot that died before the handover. The
@@ -2882,15 +2887,15 @@ mod tests {
         );
         fan.settle_handover();
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(12)),
-            keys_through(4).union(&key(12))
+            inherited_at_start(&*rebuilt_read, &consumer, &arrivals, &key(12)),
+            keys_through(4)
         );
         rebuilt_read.release(released_points(&[12]));
 
         fan.reopen();
         drop(rebuilt_read);
         let rebuilt_again = a_reader();
-        let (_read, consumer) = read_recorded(
+        let (read, consumer) = read_recorded(
             &fan,
             &positions(),
             rebuilt_again,
@@ -2904,8 +2909,8 @@ mod tests {
             Some(released_through(9).union(&released_points(&[12])))
         );
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(13)),
-            keys_through(4).union(&key(12)).union(&key(13)),
+            inherited_at_start(&*read, &consumer, &arrivals, &key(13)),
+            keys_through(4).union(&key(12)),
             "positions 5 through 9 are announced by no version"
         );
     }
@@ -2960,7 +2965,7 @@ mod tests {
 
         fan.reopen();
         drop(rebuilt_read);
-        let (_read, consumer) = read_recorded(
+        let (read, consumer) = read_recorded(
             &fan,
             &tiling,
             a_reader(),
@@ -2970,7 +2975,7 @@ mod tests {
         );
         fan.settle_handover();
         assert_eq!(
-            delivered(&consumer, &arrivals, &Projection::Nothing),
+            inherited_at_start(&*read, &consumer, &arrivals, &Projection::Nothing),
             Projection::admitting(at(&["a", "c"])),
             "tag b is announced by no version"
         );
@@ -3039,16 +3044,19 @@ mod tests {
         fan.settle_handover();
         read.release(released_through(1));
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(6)),
-            keys_through(4).minus(&keys_through(1)).union(&key(6))
+            inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
+            keys_through(4).minus(&keys_through(1))
         );
         read.release(released_points(&[2, 3]));
         assert_eq!(
-            delivered(&consumer, &arrivals, &key(6)),
-            key(4).union(&key(6))
+            inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
+            key(4)
         );
         read.release(released_points(&[4]));
-        assert_eq!(delivered(&consumer, &arrivals, &key(6)), key(6));
+        assert_eq!(
+            inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
+            Projection::Nothing
+        );
     }
 
     /// A slot's position rises on a release that is a prefix, accumulated or as given, and on

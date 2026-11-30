@@ -2010,12 +2010,15 @@ enum Target<'d> {
     /// Records each, for a planner that probes which region of a reader's input a pipeline's push
     /// names; which edges keep keys the planner reads off a route walk ([`Landing::route`]).
     Probe(Vec<Arrival>),
+    /// Inherited input has no publishing pipeline in this plan. Collect root work and let
+    /// body entries retain external arrivals until their scope opens a round.
+    Startup(&'d Dispatcher, Vec<Arrival>),
     /// Records each entry the push reaches, for a planner that reads a pusher's routes
     /// ([`Landing::route`]).
     Route { routes: Vec<Route> },
 }
 
-/// A region a probing push brought to an [`Entry`].
+/// A region that reached an [`Entry`] during planning or startup.
 pub(crate) struct Arrival {
     /// The pipeline whose entry it reached.
     pub(crate) pipeline: PipelineId,
@@ -2033,14 +2036,14 @@ impl Landing<'_> {
                         .as_ref()
                         .is_none_or(|from| from.contains(&self.from))
             }
+            Target::Startup(dispatcher, _) => dispatcher.infos[pipeline.0].ingress.is_none(),
             Target::Probe(_) | Target::Route { .. } => true,
         }
     }
 
-    /// Whether this landing queues what reaches an entry: a delivery, not a planner's probe or
-    /// route walk.
+    /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
-        matches!(self.target, Target::Queue { .. })
+        matches!(self.target, Target::Queue { .. } | Target::Startup(..))
     }
 
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
@@ -2078,6 +2081,27 @@ impl Landing<'_> {
         Landing::new(Target::Probe(Vec::new()), from.0)
     }
 
+    /// Deliver pending subscription statements after placement, before workers start.
+    /// Root entries return startup work. An entry inside a scope remembers the same
+    /// delivery in its intake for the next round or attempt.
+    pub(crate) fn inherited_arrivals(
+        dispatcher: &Dispatcher,
+        pending: &[(SharedConsumer, Projection)],
+    ) -> Vec<Arrival> {
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        // All inherited regions are already readable before this delivery. Paths that
+        // reconverge can announce their common region once, as in a single fan-out push.
+        let mut landing = Landing::new(Target::Startup(dispatcher, Vec::new()), usize::MAX);
+        in_a_run(|| {
+            for (reader, region) in pending {
+                crate::interpreter::notifications::notify_shared(reader, region, &mut landing);
+            }
+        });
+        landing.arrivals()
+    }
+
     /// A landing for a push of `from`: a breaker's, or the keys a range in `from`'s chain has newly
     /// yielded. What reaches another pipeline's entry is queued there; what reaches `from`'s own
     /// entry is collected ([`own_arrivals`](Self::own_arrivals)).
@@ -2106,12 +2130,12 @@ impl Landing<'_> {
         Landing::new(Target::Route { routes: Vec::new() }, usize::MAX)
     }
 
-    /// What a probing landing recorded.
+    /// Arrivals recorded by a probe or during startup.
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
-            Target::Probe(arrivals) => arrivals,
+            Target::Probe(arrivals) | Target::Startup(_, arrivals) => arrivals,
             Target::Queue { .. } | Target::Route { .. } => {
-                panic!("only a probing landing records arrivals")
+                panic!("only probe and startup landings record arrivals")
             }
         }
     }
@@ -2141,7 +2165,7 @@ impl Landing<'_> {
                 return;
             }
             Target::Queue { dispatcher, .. } => *dispatcher,
-            Target::Probe(arrivals) => {
+            Target::Probe(arrivals) | Target::Startup(_, arrivals) => {
                 arrivals.push(Arrival {
                     pipeline: reader,
                     guard: guard.clone(),
@@ -2187,7 +2211,9 @@ impl Landing<'_> {
             self.from
         );
         match &self.target {
-            Target::Queue { dispatcher, .. } => dispatcher.ensure(false, || message),
+            Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, _) => {
+                dispatcher.ensure(false, || message)
+            }
             Target::Probe(_) | Target::Route { .. } => {
                 panic!("{message}")
             }
