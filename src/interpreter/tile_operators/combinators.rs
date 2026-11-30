@@ -1295,7 +1295,14 @@ impl FilterProducer {
                     let Tile::DataFunction { ref domain, .. } = input else {
                         unreachable!("matched above")
                     };
-                    let func_result = f.apply(domain.clone());
+                    let Tiling::Scalar(Extent::Function {
+                        domain: argument_extent,
+                        ..
+                    }) = self.predicate.tiling()
+                    else {
+                        unreachable!("a computable predicate has a function extent")
+                    };
+                    let func_result = f.apply_at(domain.clone(), argument_extent);
                     let mask = func_result
                         .as_bools()
                         .unwrap_or_else(|| panic!("Expected boolean mask"));

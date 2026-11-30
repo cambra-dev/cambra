@@ -9,7 +9,8 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 use crate::interpreter::{
-    BinOpKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column, tuple_field,
+    BinOpKind, CompareKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column,
+    tuple_field,
 };
 use crate::pretty_graph::fmt_binop;
 use crate::util::fmt_record;
@@ -86,6 +87,20 @@ impl ValueOrder {
 }
 
 impl FunctionDef {
+    /// Compare records and wrapped records at the type the function accepts. Both
+    /// operands can physically carry the same extra field after width subtyping.
+    pub(crate) fn apply_at(&self, mut input: ColumnValue, argument_extent: &Extent) -> ColumnValue {
+        if matches!(
+            self,
+            FunctionDef::BinOp(BinOpKind::Compare(
+                CompareKind::Equals | CompareKind::NotEquals
+            ))
+        ) {
+            input.retain_declared_fields(argument_extent);
+        }
+        self.apply(input)
+    }
+
     pub fn apply(&self, input: ColumnValue) -> ColumnValue {
         match (self, input) {
             (FunctionDef::BinOp(op), ColumnValue::Records(fields)) => apply_binop_column(
