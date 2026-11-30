@@ -24,7 +24,7 @@ impl Notifying {
         let identity = Arc::as_ptr(shared) as *const () as usize;
         NOTIFYING
             .with(|notifying| notifying.borrow_mut().insert(identity))
-            .then_some(Notifying(identity))
+            .then(|| Notifying(identity))
     }
 }
 
@@ -299,6 +299,20 @@ impl SourceRegistry {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{RegionLog, keys_between};
+
+    #[test]
+    fn rejected_reentry_preserves_the_outer_notification_until_it_drops() {
+        let consumer = Arc::new(());
+        let outer = Notifying::enter(&consumer).unwrap();
+        assert!(Notifying::enter(&consumer).is_none());
+        let unwound = std::panic::catch_unwind(|| {
+            Notifying::enter(&consumer).expect("nested notification");
+        });
+        assert!(unwound.is_err());
+        assert!(Notifying::enter(&consumer).is_none());
+        drop(outer);
+        assert!(Notifying::enter(&consumer).is_some());
+    }
 
     #[test]
     fn a_replaced_whole_value_walks_a_widened_route() {

@@ -45,7 +45,7 @@ impl<T: ?Sized> CycleSlot<T> {
     /// Clone the wired operator handle.
     ///
     /// `None` means the slot has not been filled.
-    /// The subscribing caller is responsible for rejecting either case when an input is required.
+    /// A subscriber requiring the input must reject an unwired slot.
     pub fn get(&self) -> Option<Arc<T>> {
         self.0.get().cloned()
     }

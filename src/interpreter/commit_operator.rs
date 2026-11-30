@@ -3214,11 +3214,10 @@ impl TileOperator for InductionStore {
         // async source's incremental delivery and reads the store again.
         let consumer = shared_consumer(consumer);
 
-        let body_op = self.body_input.get().expect(
-            "InductionStore: the decision body is unwired at subscribe — either \
-                 `body_input_setter` was never called, or this store is being subscribed \
-                 twice (the first subscribe takes the slot)",
-        );
+        let body_op = self
+            .body_input
+            .get()
+            .expect("InductionStore: the decision body must be wired before subscription");
         // The body is the store's input as a pipeline breaker: the entry in front of it queues
         // what a pipeline beneath pushes for the store's pipeline once a planner places it, and
         // stops every push before then.
