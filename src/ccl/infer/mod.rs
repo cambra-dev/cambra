@@ -1847,7 +1847,6 @@ fn attempt_run(
         std::mem::take(&mut sub_ctx.bound_at_annotation),
         std::mem::take(&mut sub_ctx.definition_telescopes),
         Rc::clone(&sub_ctx.instances),
-        std::mem::take(&mut sub_ctx.use_capabilities),
     );
     let failed = |errors| RunFailure {
         coalesced: true,
