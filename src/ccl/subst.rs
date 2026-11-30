@@ -1612,6 +1612,8 @@ impl Subst {
                     None => continue,
                 },
             };
+            #[cfg(debug_assertions)]
+            assert_one_mapping(a, b, &k, &composed);
             // Drop entries that resolve back to the identity on `k` — for
             // either species: `[x ↦ x]` substitutes a variable for itself.
             let is_identity = match &composed {
@@ -5577,6 +5579,45 @@ mod capture_assert_probe {
     }
 }
 
+/// A binder eliminated by the first substitution is absent from the second's frame.
+/// A second mapping of it must agree with the composed mapping. Identity mappings and a
+/// contribution's unkeyed join are the exceptions: the latter leaves the binder available
+/// to the first substitution's other entries.
+/// See `src/ccl/design/type-inference.md`, "A composition maps each binder one way".
+#[cfg(debug_assertions)]
+fn assert_one_mapping(a: &Subst, b: &Subst, k: &Binder, through: &Mapping) {
+    let (Some(ma), Some(direct)) = (a.binders.get(k), b.binders.get(k)) else {
+        return;
+    };
+    if matches!(direct, Mapping::Rename(to) if to == k)
+        || matches!(ma, Mapping::Rename(to) if to == k)
+    {
+        return;
+    }
+    // An elimination or witness discharge that reads a joined binder still requires agreement.
+    if matches!(ma, Mapping::Join(None, JoinSite::Contribution))
+        && a.elims.is_empty()
+        && !a.witness_mappings().any(
+            |(_, w)| matches!(w, WitnessMapping::Discharge(t) if type_free_vars(t).contains(k)),
+        )
+    {
+        return;
+    }
+    let agree = match (through, direct) {
+        _ if through.var_target().is_some() || direct.var_target().is_some() => {
+            through.var_target() == direct.var_target()
+        }
+        (Mapping::Discharge(x), Mapping::Discharge(y)) => {
+            crate::ccl::ty::eq_term_modulo_ty_slots(x, y)
+        }
+        _ => through == direct,
+    };
+    assert!(
+        agree,
+        "a composition maps {k:?} two ways: through the first half to {through:?}, and by the second half's own entry to {direct:?} (see type-inference.md, \"A composition maps each binder one way\")"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5600,6 +5641,19 @@ mod tests {
         assert!(!context.contains(&x));
         assert!(subst.instance_context_holds(&v, &y));
         assert!(!subst.instance_context_holds(&v, &x));
+    }
+
+    #[test]
+    fn a_composition_checks_the_discharged_term_after_both_halves() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y.clone()));
+        let b = Subst::rename(y, z.clone()).extended_rename(x.clone(), z.clone());
+        let combined = Subst::then(solver, &a, &b);
+        assert_eq!(
+            combined.binders.get(&x).and_then(Mapping::var_target),
+            Some(z)
+        );
     }
 
     /// A read keeps the suspensions it mints to itself: applying a substitution to a variable
