@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::interpreter::tiling::KeysFollow;
+use crate::interpreter::tiling::FollowEvidence;
 
 use super::*;
 use crate::interpreter::nest_levels;
@@ -1038,8 +1038,7 @@ impl MapAggregateState {
             };
             levels.push(StatedLevel {
                 predicate: domain_predicate.clone(),
-                follows: *keys_follow_beneath,
-                keys: domain.len(),
+                follows: FollowEvidence::from_level(*keys_follow_beneath, domain.len()),
             });
         }
         levels[0].predicate = domain_predicate;
@@ -1187,13 +1186,12 @@ struct Stated {
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
 struct StatedLevel {
     predicate: Predicate,
-    follows: KeysFollow,
-    keys: usize,
+    follows: FollowEvidence,
 }
 
 impl StatedLevel {
     fn statement(&self, beneath_whole: bool) -> &Predicate {
-        if self.follows == KeysFollow::Follows && beneath_whole {
+        if self.follows == FollowEvidence::Follows && beneath_whole {
             &Predicate::True
         } else {
             &self.predicate
@@ -1217,24 +1215,15 @@ impl Stated {
             let right_statement = right.statement(right_whole);
             left_whole = left_statement.is_true();
             right_whole = right_statement.is_true();
-            let follows = crate::interpreter::tiling::merged_follow(
-                left.follows,
-                left.keys,
-                right.follows,
-                right.keys,
-            );
+            let follows = left.follows.union(right.follows);
             // If the merged level stops following, preserve any completion its inputs
             // inherited from the level beneath.
-            let predicate = if follows == KeysFollow::Follows {
+            let predicate = if follows == FollowEvidence::Follows {
                 left.predicate.union(&right.predicate)
             } else {
                 left_statement.union(right_statement)
             };
-            levels.push(StatedLevel {
-                predicate,
-                follows,
-                keys: left.keys + right.keys,
-            });
+            levels.push(StatedLevel { predicate, follows });
         }
         levels.reverse();
         Stated {
@@ -1257,7 +1246,7 @@ impl Stated {
         // complete. Answers of pulls beneath its keys each state part of the level beneath.
         let mut beneath_whole = self.elements.is_true();
         for level in self.levels.iter_mut().rev() {
-            if level.follows == KeysFollow::Follows && beneath_whole {
+            if level.follows == FollowEvidence::Follows && beneath_whole {
                 level.predicate = Predicate::True;
                 self.complete = Predicate::True;
             }
@@ -1456,6 +1445,7 @@ impl BreakingProducer for MapAggregateProducer {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{QuietSpy, ReleaseSpy};
+    use crate::interpreter::tiling::KeysFollow;
     use crate::interpreter::{BaseType, Extent, Predicate, Tile};
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
@@ -1947,8 +1937,7 @@ mod tests {
         let answer = |follows: KeysFollow, keys: usize| Stated {
             levels: vec![StatedLevel {
                 predicate: Predicate::False,
-                follows,
-                keys,
+                follows: FollowEvidence::from_level(follows, keys),
             }],
             elements: Predicate::False,
             complete: Predicate::False,
@@ -1959,13 +1948,20 @@ mod tests {
             assert_eq!(one, other, "{a:?} and {b:?} unite in either order");
             one
         };
-        assert_eq!(united((Follow, 2), (Unstated, 0)), Follow);
-        assert_eq!(united((Unstated, 0), (Follow, 0)), Follow);
-        assert_eq!(united((Unstated, 0), (Unstated, 0)), Unstated);
-        assert_eq!(united((DoesNot, 0), (Follow, 0)), DoesNot);
-        assert_eq!(united((DoesNot, 0), (Follow, 2)), DoesNot);
-        assert_eq!(united((Follow, 2), (Unstated, 1)), DoesNot);
-        assert_eq!(united((Follow, 2), (Follow, 1)), Follow);
+        assert_eq!(united((Follow, 2), (Unstated, 0)), FollowEvidence::Follows);
+        assert_eq!(united((Unstated, 0), (Follow, 0)), FollowEvidence::Follows);
+        assert_eq!(
+            united((Unstated, 0), (Unstated, 0)),
+            FollowEvidence::UnstatedEmpty
+        );
+        assert_eq!(united((DoesNot, 0), (Follow, 0)), FollowEvidence::DoesNot);
+        assert_eq!(united((DoesNot, 0), (Follow, 2)), FollowEvidence::DoesNot);
+        assert_eq!(united((Follow, 2), (Unstated, 1)), FollowEvidence::DoesNot);
+        assert_eq!(united((Follow, 2), (Follow, 1)), FollowEvidence::Follows);
+        assert_eq!(
+            united((Unstated, 0), (Unstated, 1)),
+            FollowEvidence::UnstatedWithKeys
+        );
     }
 
     /// An answer that follows states the groups' level complete once it states the level beneath
@@ -1976,8 +1972,7 @@ mod tests {
         let withheld = Stated {
             levels: vec![StatedLevel {
                 predicate: Predicate::False,
-                follows: KeysFollow::DoesNot,
-                keys: 0,
+                follows: FollowEvidence::DoesNot,
             }],
             elements: Predicate::False,
             complete: Predicate::False,
@@ -1985,14 +1980,13 @@ mod tests {
         let whole = Stated {
             levels: vec![StatedLevel {
                 predicate: Predicate::False,
-                follows: KeysFollow::Follows,
-                keys: 2,
+                follows: FollowEvidence::Follows,
             }],
             elements: Predicate::True,
             complete: Predicate::False,
         };
         for united in [withheld.union(&whole), whole.union(&withheld)] {
-            assert_eq!(united.levels[0].follows, KeysFollow::DoesNot);
+            assert_eq!(united.levels[0].follows, FollowEvidence::DoesNot);
             assert!(united.levels[0].predicate.is_true());
         }
     }

@@ -3376,6 +3376,46 @@ fn merged_cells(
     (combined.select_indices(picked.into_iter(), n), missing)
 }
 
+/// The evidence a merge needs from a collection level. An unstated level with keys
+/// can invalidate another input's promise that its keys follow the level beneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowEvidence {
+    Follows,
+    DoesNot,
+    UnstatedEmpty,
+    UnstatedWithKeys,
+}
+
+impl FollowEvidence {
+    pub(crate) fn from_level(flag: KeysFollow, keys: usize) -> Self {
+        match flag {
+            KeysFollow::Follows => Self::Follows,
+            KeysFollow::DoesNot => Self::DoesNot,
+            KeysFollow::Unstated if keys == 0 => Self::UnstatedEmpty,
+            KeysFollow::Unstated => Self::UnstatedWithKeys,
+        }
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        use FollowEvidence::*;
+        match (self, other) {
+            (DoesNot, _) | (_, DoesNot) => DoesNot,
+            (UnstatedEmpty, side) | (side, UnstatedEmpty) => side,
+            (Follows, Follows) => Follows,
+            (UnstatedWithKeys, UnstatedWithKeys) => UnstatedWithKeys,
+            (Follows, UnstatedWithKeys) | (UnstatedWithKeys, Follows) => DoesNot,
+        }
+    }
+
+    fn flag(self) -> KeysFollow {
+        match self {
+            Self::Follows => KeysFollow::Follows,
+            Self::DoesNot => KeysFollow::DoesNot,
+            Self::UnstatedEmpty | Self::UnstatedWithKeys => KeysFollow::Unstated,
+        }
+    }
+}
+
 /// What the level two merged sides make states about its keys, given each side's flag and how
 /// many keys it holds there. A side that states its keys do not follow keeps the merged level from
 /// following, and two that state nothing leave it unstated. Beside a side that follows, a side
@@ -3383,21 +3423,15 @@ fn merged_cells(
 /// them, so the merged level does not follow; one holding no key adds none. A merge of rows can
 /// join collections of different producers, as a union's arms are. The answer does not depend on
 /// the order of the sides.
-pub(crate) fn merged_follow(
+fn merged_follow(
     left: KeysFollow,
     left_keys: usize,
     right: KeysFollow,
     right_keys: usize,
 ) -> KeysFollow {
-    use KeysFollow::{DoesNot, Follows, Unstated};
-    match (left, right) {
-        (DoesNot, _) | (_, DoesNot) => DoesNot,
-        (Unstated, Unstated) => Unstated,
-        (Follows, Follows) => Follows,
-        (Follows, Unstated) if right_keys == 0 => Follows,
-        (Unstated, Follows) if left_keys == 0 => Follows,
-        (Follows, Unstated) | (Unstated, Follows) => DoesNot,
-    }
+    FollowEvidence::from_level(left, left_keys)
+        .union(FollowEvidence::from_level(right, right_keys))
+        .flag()
 }
 
 /// `left` and `right` standing over the rows `order` names, each row taking its content
