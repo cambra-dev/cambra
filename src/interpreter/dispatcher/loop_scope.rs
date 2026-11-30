@@ -370,9 +370,8 @@ impl Body {
                 .offers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .retry
-                .as_ref()
-                .is_some_and(|retry| retry.phase == RetryPhase::Ready)
+                .ready_retry()
+                .is_some()
     }
 
     /// For a nested loop, the rows it holds that its drive's source has delivered, and the rest:
@@ -471,10 +470,9 @@ impl Body {
         // begins. Enqueueing a separate package behind it would revisit the same positions twice.
         if idle && let Some(retry) = offered.ready_retry() {
             region = Some(match region {
-                Some(fresh) => fresh.union(&retry.guard),
-                None => retry.guard.clone(),
+                Some(fresh) => fresh.union(retry),
+                None => retry.clone(),
             });
-            retry.phase = RetryPhase::Queued;
         }
         if region.is_none() && !closing {
             return false;
@@ -494,12 +492,7 @@ impl Body {
     /// Whether anything offered is not queued yet.
     pub(super) fn has_offers(&self, dispatcher: &Dispatcher) -> bool {
         let offered = self.intake(dispatcher);
-        offered.region.is_some()
-            || offered
-                .retry
-                .as_ref()
-                .is_some_and(|retry| retry.phase == RetryPhase::Ready)
-            || offered.closing
+        offered.region.is_some() || offered.ready_retry().is_some() || offered.closing
     }
 
     /// Clear every inner pipeline's entries.
@@ -541,10 +534,8 @@ impl Body {
     /// in progress checks the store epoch when it settles.
     pub(super) fn offer_waiting(&self) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(retry) = &mut offered.retry
-            && retry.phase == RetryPhase::Parked
-        {
-            retry.phase = RetryPhase::Ready;
+        if let Some(retry) = &mut offered.retry {
+            retry.ready = true;
         }
     }
 
@@ -560,11 +551,7 @@ impl Body {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
         offered.retry = waiting.map(|guard| Retry {
             guard,
-            phase: if std::mem::take(&mut offered.woken) {
-                RetryPhase::Ready
-            } else {
-                RetryPhase::Parked
-            },
+            ready: std::mem::take(&mut offered.woken),
         });
     }
 }

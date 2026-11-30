@@ -1859,34 +1859,26 @@ pub struct Offered {
 
 struct Retry {
     guard: TileGuard,
-    phase: RetryPhase,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RetryPhase {
-    /// Await input, or an ordinary request that can revisit the positions.
-    Parked,
-    /// A wake made the positions eligible for admission.
-    Ready,
-    /// A package has been queued to cover these positions.
-    Queued,
+    /// A wake made these positions eligible. The next request takes the guard when it starts.
+    ready: bool,
 }
 
 impl Offered {
     fn wake(&mut self) {
         if let Some(retry) = &mut self.retry
-            && retry.phase == RetryPhase::Parked
+            && !retry.ready
         {
-            retry.phase = RetryPhase::Ready;
+            retry.ready = true;
         } else {
             self.woken = true;
         }
     }
 
-    fn ready_retry(&mut self) -> Option<&mut Retry> {
+    fn ready_retry(&self) -> Option<&TileGuard> {
         self.retry
-            .as_mut()
-            .filter(|retry| retry.phase == RetryPhase::Ready)
+            .as_ref()
+            .filter(|retry| retry.ready)
+            .map(|retry| &retry.guard)
     }
 }
 

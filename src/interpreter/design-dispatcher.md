@@ -238,8 +238,8 @@ A push that reaches one of the scope's entries and that no pipeline there takes 
 (`Entry::wake`): an unplaced entry, or a placed one whose ingress refuses the sender. The wake
 moves its one retry guard from parked to ready. Fresh input is recorded separately. An ordinary
 request already in the ordered queue takes the retry at its start. Otherwise, admission queues
-the ready guard together with any fresh input and marks it queued. Further wakes remember input
-growth without queuing a second retry. A placed entry also records which body input grew
+the ready guard together with any fresh input. While that request is outstanding, later wakes record input
+growth without queuing another retry. A placed entry also records which body input grew
 (`Offered::grown`). The next request takes the retry guard once (`Body::take_waited`). Its first
 round or attempt queues what grew on each affected pipeline. A closing round queues what grew too: it runs its rows' readers, a nested
 loop's among them, and a nested loop is offered only the positions its readers have read. A loop
