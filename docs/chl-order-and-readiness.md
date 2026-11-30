@@ -35,12 +35,66 @@ Track whether a collection is bounded and what input a result needs to become av
 An input limited to one element can stay silent forever. Membership can establish presence on the
 first match in an unbounded collection. Establishing absence requires a final domain.
 
+### Two loops writing the same variable
+
+Reject a second loop that continues the history of a `Mut` written by a first loop over an
+unbounded source. All writes in the first loop precede the first write in the second, even
+when both loops receive the same arrivals.
+
+```python
+total := 0
+for req in requests:
+    total += req.credit
+for req in requests:
+    total -= req.debit
+```
+
+At `total -= req.debit`, report “This update needs the final value of `total` from the first
+loop over `requests`, which can stay open.” Point to that loop. A helper that writes `&total`
+has the same dependency. A completed first batch can seed a live second loop. Two live loops
+with independent accumulators can both advance.
+
+A Cell (`Mut(Int, Txn)`) admits both writers when each update is inside `with begin():`. Each
+transaction reads the value at its commit position. Either loop can commit while the other is
+still receiving requests. To require each credit followed by its own debit in arrival order,
+put both induction updates in one loop.
+
 ### Which waits are errors?
 
-A final sum over all deposits waits for the deposit source to finish. A balance at a transaction
-cutoff requires only the deposits before that cutoff. The choice of checking policy is open.
+- **A live result needs the end of its own input.** Reject a per-request reply that reads
+  `total` after the credit loop, even if the replying loop iterates the same requests. A reply
+  from inside the credit loop can use the running total. A transaction can read a Cell's
+  snapshot while writers are live. Reject `await_final(cell)` in the reply's dependencies if
+  a writer of that Cell stays live for the service's lifetime. Report the read and the writer.
+- **A consumer needs an entire live collection.** At the sum in a balance reply, report
+  “This reply needs all deposits. The deposit endpoint remains open while serving requests.”
+  A sum over deposits before the balance transaction's cutoff can settle once that part is complete.
+  A transaction that stores a whole collection has the same completion requirement as any other
+  consumer of its final value.
+- **Completion depends on itself.** Reject a write whose input requires its own writer to
+  finish, even over a finite source. For example, if `b` is seeded with `await_final(a)` and
+  a writer of `a` needs `b`, report the dependency from the write through the seed and back
+  to the writer. Apply the check only where the value is demanded. A skipped operand of `and`
+  or `or` introduces no wait.
 
-- Require proof that every demanded result becomes available under its input assumptions.
-- Reject a wait only when the compiler proves the demanded result can never become available.
-- Require proof at interfaces that promise a result under stated conditions. Allow unknown waits
-  elsewhere.
+A batch command can intentionally wait for EOF on standard input to print a total. Its result
+is available if EOF arrives. For waits whose completion the compiler cannot establish, the open
+choice is whether to accept them, require proof everywhere, or require proof only at interfaces
+that promise a result.
+
+### Where a language construct would help
+
+The two-loop check can use the existing distinction between an induction variable and a Cell.
+An `ordered` header sequences positions within a loop. The later loop still needs the first
+loop to finish.
+
+An explicit final read and an input requirement are candidates for making waits visible in
+accepted programs.
+
+- A final read such as `closing_total = final(total)` could mark the use of an induction
+  variable's value after its loop. This would make an intentional batch wait visible at the
+  read. Writing it would still require checking the source for completion.
+- A generic batch function could declare `requires Completes(xs)`. A caller would have to
+  establish that `xs` reaches completion under its input assumptions. A bound on the number
+  of elements alone would not discharge it. Such a requirement could first be inferred and
+  gain a spelling if callers need to state it as part of a public contract.
