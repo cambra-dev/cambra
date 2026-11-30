@@ -457,7 +457,7 @@ fn run_targets(
             TargetEntry::Main(placement) => placement.set(Some(local)),
         }
     }
-    let transactions: Vec<(StoreCell, usize, transaction_scope::WriterRun)> = planner
+    let transactions: Vec<(StoreCell, usize, Body)> = planner
         .scopes
         .iter()
         .enumerate()
@@ -474,8 +474,8 @@ fn run_targets(
             )
         })
         .collect();
-    for (store, writer, run) in transactions {
-        runs.install_transaction(&store, writer, run);
+    for (store, writer, body) in transactions {
+        runs.install_transaction(&store, writer, body);
     }
     let members = planner.members(None);
     let scopes: Vec<Option<StoreCell>> = members
@@ -930,7 +930,7 @@ fn run_targets(
             let mut producer = transaction_scope::transaction(store);
             if let Some(writer) = producer.writer_of(InputId(*input)) {
                 planned[pipeline].rounds =
-                    std::mem::take(&mut producer.writer_run_mut(writer).body.planned);
+                    std::mem::take(&mut producer.writer_body_mut(writer).planned);
             }
         }
     }
@@ -958,12 +958,7 @@ impl ScopeRuns {
         }
     }
 
-    fn install_transaction(
-        &mut self,
-        store: &StoreCell,
-        writer: usize,
-        run: transaction_scope::WriterRun,
-    ) {
+    fn install_transaction(&mut self, store: &StoreCell, writer: usize, body: Body) {
         let mut producer = transaction_scope::transaction(store);
         if producer.run.is_none() {
             self.transactions.push(store.clone());
@@ -978,7 +973,7 @@ impl ScopeRuns {
             writer,
             "writer bodies are installed in order"
         );
-        writers.push(run);
+        writers.push(body);
     }
     fn install(&mut self, store: &StoreCell, run: loop_scope::InductionRun) {
         assert!(
@@ -1116,7 +1111,7 @@ impl Execution {
             phase: Mutex::default(),
         };
         let step = self.attach_body(scope, request, dispatcher);
-        // An attempt's step is closed once the finish's attempt has run (`WriterRun::drain`).
+        // An attempt's step is closed once the finish's attempt has run (`WriterPhase::drain`).
         dispatcher.take_arrivals(step);
     }
 
@@ -2999,12 +2994,7 @@ impl Planner {
         store
     }
 
-    fn build_transaction(
-        &self,
-        scope: usize,
-        morsel_rows: usize,
-        runs: &mut ScopeRuns,
-    ) -> transaction_scope::WriterRun {
+    fn build_transaction(&self, scope: usize, morsel_rows: usize, runs: &mut ScopeRuns) -> Body {
         let pipelines = self.members(Some(scope));
         let members = self.body_members(&pipelines, morsel_rows, runs);
         let placed = ClearsPlacements(&pipelines.placements);
@@ -3044,13 +3034,13 @@ impl Planner {
             }
         }
         drop(placed);
-        transaction_scope::WriterRun::new(Body::new(
+        Body::new(
             graph,
             members,
             pipelines.placements.clone(),
             planned,
             driver,
-        ))
+        )
     }
 }
 
@@ -3966,12 +3956,12 @@ mod tests {
             run.settle(0, queued_at, false),
             "writer zero can park at the current epoch"
         );
-        run.writers[0].body.set_waiting(Some(waiting.clone()), None);
+        run.writers[0].set_waiting(Some(waiting.clone()), None);
         assert!(run.settle(1, queued_at, false));
-        assert!(!run.writers[0].body.offers.lock().unwrap().has_work());
+        assert!(!run.writers[0].offers.lock().unwrap().has_work());
         assert!(!run.settle(1, queued_at, true));
-        assert!(run.writers[0].body.offers.lock().unwrap().has_work());
-        assert_eq!(run.writers[0].body.take_waited(), Some(waiting));
+        assert!(run.writers[0].offers.lock().unwrap().has_work());
+        assert_eq!(run.writers[0].take_waited(), Some(waiting));
         assert!(
             !run.settle(0, queued_at, false),
             "an attempt queued before the progress must retry"
@@ -3981,20 +3971,20 @@ mod tests {
     #[test]
     fn a_draining_writer_finishes_once_after_its_step() {
         let (_, mut run) = two_writer_run();
-        let writer = &mut run.writers[0];
+        let body = &mut run.writers[0];
         let scope = PipelineId(0);
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-        let base = dispatcher.append_graph(writer.body.take_graph());
-        let inner = (base..base + writer.body.members.len()).map(PipelineId);
+        let base = dispatcher.append_graph(body.take_graph());
+        let inner = (base..base + body.members.len()).map(PipelineId);
         let step = dispatcher.add_pipeline(inner.clone().collect());
         dispatcher.take_arrivals(step);
         let hold = dispatcher.add_hold_group(inner.chain([step]));
-        writer.body.attach(scope, base, step, hold);
+        body.attach(scope, base, step, hold);
         let mut phase = WriterPhase::Inactive;
-        assert_eq!(writer.take_finish(&mut phase, &dispatcher), None);
-        writer.drain(&mut phase, &dispatcher);
+        assert_eq!(phase.take_finish(body, &dispatcher), None);
+        phase.drain(body, &dispatcher);
         loop {
-            assert_eq!(writer.take_finish(&mut phase, &dispatcher), None);
+            assert_eq!(phase.take_finish(body, &dispatcher), None);
             let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
                 panic!("closing the writer must let the body and step finish");
             };
@@ -4003,8 +3993,8 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(writer.take_finish(&mut phase, &dispatcher), Some(scope));
-        assert_eq!(writer.take_finish(&mut phase, &dispatcher), None);
+        assert_eq!(phase.take_finish(body, &dispatcher), Some(scope));
+        assert_eq!(phase.take_finish(body, &dispatcher), None);
     }
 
     /// A record with a source in a field after its first is ordered by no field.

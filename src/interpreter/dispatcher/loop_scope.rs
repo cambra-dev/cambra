@@ -307,7 +307,7 @@ impl Offered {
 pub type Offers = Arc<Mutex<Offered>>;
 
 /// A scope's inner pipelines: a loop's body ([`InductionRun`]), or a transaction writer's
-/// ([`WriterRun`](super::transaction_scope::WriterRun)). Planning builds them as a graph of their
+/// ([`TransactionRun`](super::transaction_scope::TransactionRun)). Planning builds them as a graph of their
 /// own, which execution appends to the run's shared dispatcher between the scope's own pipeline
 /// and its step (`Execution::attach_body` in `plan.rs`).
 pub(super) struct Body {
