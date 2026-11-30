@@ -1938,6 +1938,29 @@ impl Planner {
         self.refused.get_or_insert(Refused(why));
     }
 
+    /// Plan a row-shaped root loop from a compiled sink graph with its inputs still undelivered.
+    #[cfg(test)]
+    pub(super) fn root_row_loop(program: &CompiledProgram, runs: &mut ScopeRuns) -> StoreCell {
+        let mut targets = Targets::default();
+        targets.add_sinks(program);
+        let mut planner = Self::default();
+        for (root, _, _) in &targets.0 {
+            let mut slot = root.borrow_mut();
+            planner.pipelines_under(&mut **slot.as_mut().unwrap(), "sink");
+        }
+        let root = planner
+            .scopes
+            .iter()
+            .position(|scope| {
+                scope
+                    .pipeline
+                    .is_some_and(|pipeline| planner.within[pipeline].is_none())
+                    && !matches!(scope.store.borrow().tiling(), Tiling::Store { .. })
+            })
+            .expect("a row-shaped root loop");
+        planner.build_scope(root, usize::MAX, runs)
+    }
+
     /// Discover the nearest breakers beneath `producer`, assigning each to its body planning
     /// scope ([`scope_of`](Self::scope_of)). A pipeline is numbered after its dependencies, and
     /// a shared breaker keeps its first index. A recurrence slot ends the walk: its reader pulls

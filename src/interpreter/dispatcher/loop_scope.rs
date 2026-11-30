@@ -897,20 +897,18 @@ impl InductionStoreProducer {
         }
     }
 
-    /// End a request over `covers`. For a flat store, the positions of `covers` the store has not
-    /// decided wait for inputs until the store is terminal: a request that ends before the
-    /// drive's source delivers a position leaves its undecided positions waiting, so the push that
-    /// delivers one wakes the scope (`Entry::wake`) and offers them again, since the drive's
-    /// source entry queues nothing itself. A nested loop's rows wait only where positions waited
-    /// before: the loop around it gives a row again with each round. None wait once all are
-    /// decided.
+    /// Keep a root request's undecided positions until the store is terminal. Even a root
+    /// loop with one store per row needs a later input push to wake those positions. A loop
+    /// that receives rows from its parent gets the row again next round, so only positions
+    /// already waiting when the request began need a retry there.
     fn keep_undecided(&mut self, covers: &TileGuard, waited: bool) {
         let undecided = guard_minus(covers, &self.input_released(InputId::ONLY));
-        let rows = !matches!(self.tiling(), Tiling::Store { .. });
-        let done = match rows {
-            true => !waited,
-            false => self.terminal(),
-        };
+        let done =
+            if !matches!(self.tiling(), Tiling::Store { .. }) && self.run().body.rows_from_outer {
+                !waited
+            } else {
+                self.terminal()
+            };
         match undecided.is_empty() || done {
             true => self.run().body.set_waiting(None, None),
             false => self.wait_for_inputs(undecided),
@@ -1124,6 +1122,48 @@ mod tests {
     use crate::interpreter::tile_operators::TileProducer;
     use crate::interpreter::tile_operators::test_helpers::keys_between;
     use crate::interpreter::{Position, Tile};
+
+    #[test]
+    fn a_root_loop_over_rows_retries_undecided_input_on_a_later_wake() {
+        let mut ctx = GlobalContext::default();
+        let _sink = ctx.register_test_sink("out");
+        let source = LoadedProgram::test(indoc! {"
+            def exc_big(n):
+                if n > 20:
+                    raise n
+                n
+            out = test_sink()
+            result = try:
+                         sum([sum([exc_big(7) for q in r]) for r in [[1, 2], [3, 4]]])
+                     except Int as e:
+                         0 - e
+            out << result
+        "});
+        let program = compile_program(&mut ctx, &source, Box::new(|| {})).unwrap();
+        let mut runs = ScopeRuns::new();
+        let scope = Planner::root_row_loop(&program, &mut runs);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
+        let _execution = Execution::new(&[Some(scope.clone())], &mut dispatcher);
+        let mut store = induction(&scope);
+        store.begin_run();
+
+        // The root request ends before the drive delivers its first position.
+        let input = store.input_tiling(InputId::ONLY);
+        let region = input.universal_guard();
+        assert!(!store.terminal());
+        assert!(store.input_released(InputId::ONLY).is_empty());
+        store.keep_undecided(&region, false);
+        let (entry, placement) = Entry::unplaced(input);
+        let body = store.body_mut();
+        placement.set_scope(Some(body.offers.clone()));
+        assert!(!body.queue_offered(&dispatcher, true));
+        entry.wake(&Projection::Everything);
+        assert!(body.queue_offered(&dispatcher, true));
+        let retry = dispatcher
+            .claim_of(PipelineId(0))
+            .expect("the root retries");
+        assert_eq!(retry.guard, region);
+    }
 
     #[test]
     fn a_wake_before_parking_and_one_after_admission_queue_one_retry() {
