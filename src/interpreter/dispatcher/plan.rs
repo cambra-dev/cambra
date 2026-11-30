@@ -624,7 +624,7 @@ fn run_targets(
             (!leaves.is_empty() || !inherited.is_empty()) && !reads.is_empty()
         })
         .collect();
-    let (mut dispatcher, mut planned, start_regions) = plan_edges(
+    let (mut dispatcher, mut planned, mut start_regions) = plan_edges(
         &members.reads,
         &members.names,
         &members.leaves,
@@ -864,32 +864,14 @@ fn run_targets(
             execution.close_on_reads(&mut dispatcher, PipelineId(pipeline));
         }
     }
-    for arrival in Landing::inherited_arrivals(&dispatcher, &planner.inherited) {
-        let pipeline = arrival.pipeline;
-        // Finite sources already start whole. Other root readers need only the part
-        // of their inherited input that the regular start will not queue.
-        if dispatcher.is_source(pipeline) && !planned[pipeline.0].live {
-            continue;
-        }
-        let mut guard = dispatcher.rows_named(pipeline.0, &arrival.guard);
-        if !offered_by_reads[pipeline.0] {
-            for (_, start) in start_regions
-                .iter()
-                .filter(|(reader, _)| reader.0 == pipeline.0)
-            {
-                guard = guard_minus(&guard, start);
-            }
-        }
-        if !guard.is_empty() && !execution.offer_request(pipeline, &guard) {
+    start_regions.retain(|reader, _| !offered_by_reads[*reader]);
+    let inherited = Landing::inherited_arrivals(&dispatcher, &planner.inherited)
+        .into_iter()
+        // A finite source starts with its whole input when the dispatcher starts it.
+        .filter(|a| !dispatcher.is_source(a.pipeline) || planned[a.pipeline.0].live);
+    for (pipeline, guard) in startup_packages(&dispatcher, &start_regions, inherited) {
+        if !execution.offer_request(pipeline, &guard) {
             dispatcher.queue_for(pipeline, &guard);
-        }
-    }
-    for (pipeline, guard) in &start_regions {
-        if offered_by_reads[pipeline.0] {
-            continue;
-        }
-        if !execution.offer_request(*pipeline, guard) {
-            dispatcher.queue_for(*pipeline, guard);
         }
     }
     let mut root_reach = reach;
@@ -1607,7 +1589,7 @@ pub(super) fn plan_edges(
             held: false,
         })
         .collect();
-    let mut starts = Vec::new();
+    let mut starts = Starts::new();
     for (reader, read) in reads.iter().enumerate() {
         if read.is_empty() {
             continue;
@@ -1727,11 +1709,7 @@ pub(super) fn plan_edges(
         }
         if !arrivals[reader] && !left.is_empty() {
             planned[reader].started = true;
-            starts.extend(
-                seed_within(&input, &left, dispatcher.morsel_rows)
-                    .into_iter()
-                    .map(|morsel| (PipelineId(reader), morsel)),
-            );
+            starts.insert(reader, left);
         }
     }
     (dispatcher, planned, starts)
@@ -1759,14 +1737,45 @@ fn unnamed_fields(input: &Tiling, named: TileGuard) -> TileGuard {
     Projection::fields(unnamed, Projection::Nothing).guard(input)
 }
 
-/// The regions [`plan_edges`] finds that no push names, each with the pipeline it is queued to at
-/// the start.
-type Starts = Vec<(PipelineId, TileGuard)>;
+/// The regular start region of each reader, before cutting it into morsels.
+type Starts = std::collections::BTreeMap<usize, TileGuard>;
 
-/// Queue each pipeline the start regions [`plan_edges`] returned.
+/// Each root reader takes its inherited completion once, followed by its regular start morsels.
+/// Scope bodies supply only regular starts here. Their external arrivals go through their intake.
+fn startup_packages<'a>(
+    dispatcher: &'a Dispatcher,
+    starts: &'a Starts,
+    arrivals: impl IntoIterator<Item = Arrival>,
+) -> impl Iterator<Item = (PipelineId, TileGuard)> + 'a {
+    let mut inherited = Starts::new();
+    for Arrival { pipeline, guard } in arrivals {
+        let rows = dispatcher.rows_named(pipeline.0, &guard);
+        inherited
+            .entry(pipeline.0)
+            .and_modify(|g| *g = g.union(&rows))
+            .or_insert(rows);
+    }
+    let uncovered = inherited.into_iter().filter_map(|(id, rows)| {
+        let rows = match starts.get(&id) {
+            Some(start) => guard_minus(&rows, start),
+            None => rows,
+        };
+        (!rows.is_empty()).then_some((PipelineId(id), rows))
+    });
+    uncovered.chain(starts.iter().flat_map(|(&id, start)| {
+        let input = dispatcher.infos[id]
+            .input
+            .as_ref()
+            .expect("a planned start has a breaker input");
+        seed_within(input, start, dispatcher.morsel_rows)
+            .into_iter()
+            .map(move |guard| (PipelineId(id), guard))
+    }))
+}
+
 fn queue_starts(dispatcher: &Dispatcher, starts: &Starts) {
-    for (reader, guard) in starts {
-        dispatcher.queue_for(*reader, guard);
+    for (reader, guard) in startup_packages(dispatcher, starts, []) {
+        dispatcher.queue_for(reader, &guard);
     }
 }
 
@@ -3634,6 +3643,48 @@ fn drive_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_startup_arrivals_preserve_each_readers_regular_morsels() {
+        use intervalsets::{Interval, IntervalSet};
+
+        let input = Tiling::data_function(
+            Extent::UIntRange(IntervalSet::from(Interval::closed(0, 6))),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let keys = |values: &[u64]| {
+            TileGuard::Function(FunctionGuard::Domain(
+                values.iter().fold(Predicate::False, |keys, &value| {
+                    keys.union(&Predicate::point(Value::UInt(value)))
+                }),
+            ))
+        };
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], 2);
+        dispatcher.consumes_input(PipelineId(1), input.clone());
+        dispatcher.consumes_input(PipelineId(2), input);
+        let starts = Starts::from([(1, keys(&[1, 2, 3, 4])), (2, keys(&[5]))]);
+        let arrival = |id, values: &[u64]| Arrival {
+            pipeline: PipelineId(id),
+            guard: keys(values),
+        };
+        let arrivals = [
+            arrival(1, &[0, 2, 5]),
+            arrival(2, &[5]),
+            arrival(1, &[3, 5, 6]),
+        ];
+        let packages: Vec<_> = startup_packages(&dispatcher, &starts, arrivals)
+            .map(|(reader, guard)| (reader.0, guard))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                (1, keys(&[0, 5, 6])),
+                (1, keys(&[1, 2])),
+                (1, keys(&[3, 4])),
+                (2, keys(&[5]))
+            ]
+        );
+    }
 
     /// A record range over a source field yields a prefix where that field's yield is every
     /// position at or below one, whatever its other fields hold.
