@@ -1715,6 +1715,8 @@ impl Subst {
                     None => continue,
                 },
             };
+            #[cfg(debug_assertions)]
+            assert_one_mapping(a, b, &k, &composed);
             // Drop entries that resolve back to the identity on `k` — for
             // either species: `[x ↦ x]` substitutes a variable for itself.
             let is_identity = match &composed {
@@ -5715,6 +5717,39 @@ mod capture_assert_probe {
     }
 }
 
+/// A binder eliminated by the first substitution is absent from the second's frame.
+/// A second mapping of it must agree with the composed mapping. Identity mappings and a
+/// contribution's unkeyed join are the exceptions: the latter leaves the binder in the frame,
+/// where the second substitution's entry acts on what the first's other entries map to it.
+/// See `src/ccl/design/type-inference.md`, "A composition maps each binder one way".
+#[cfg(debug_assertions)]
+fn assert_one_mapping(a: &Subst, b: &Subst, k: &Binder, through: &Mapping) {
+    let (Some(ma), Some(direct)) = (a.binders.get(k), b.binders.get(k)) else {
+        return;
+    };
+    if matches!(direct, Mapping::Rename(to) if to == k)
+        || matches!(ma, Mapping::Rename(to) if to == k)
+    {
+        return;
+    }
+    if matches!(ma, Mapping::Join(None, JoinSite::Contribution)) {
+        return;
+    }
+    let agree = match (through, direct) {
+        _ if through.var_target().is_some() || direct.var_target().is_some() => {
+            through.var_target() == direct.var_target()
+        }
+        (Mapping::Discharge(x), Mapping::Discharge(y)) => {
+            crate::ccl::ty::eq_term_modulo_ty_slots(x, y)
+        }
+        _ => through == direct,
+    };
+    assert!(
+        agree,
+        "a composition maps {k:?} two ways: through the first half to {through:?}, and by the second half's own entry to {direct:?} (see type-inference.md, \"A composition maps each binder one way\")"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5819,6 +5854,79 @@ mod tests {
         let context = subst.instance_context(&v);
         assert!(context.contains(&y));
         assert!(!context.contains(&x));
+    }
+
+    #[test]
+    fn a_composition_checks_the_discharged_term_after_both_halves() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y.clone()));
+        let b = Subst::rename(y, z.clone()).extended_rename(x.clone(), z.clone());
+        let combined = Subst::then(solver, &a, &b);
+        assert_eq!(
+            combined.binders.get(&x).and_then(Mapping::var_target),
+            Some(z)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a composition maps")]
+    fn a_composition_rejects_two_different_images() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y));
+        let b = Subst::rename(x, z);
+        Subst::then(solver, &a, &b);
+    }
+
+    #[test]
+    fn identity_and_a_contribution_join_leave_a_binder_available() {
+        let solver = &mut Solver::new();
+        let (x, y) = (Name::raw("x"), Name::raw("y"));
+        let identity = Subst::rename(x.clone(), x.clone());
+        let rename = Subst::rename(x.clone(), y.clone());
+        assert_eq!(Subst::then(solver, &identity, &rename), rename);
+        assert_eq!(Subst::then(solver, &rename, &identity), rename);
+        let join = Subst::join_from(x.clone(), JoinSite::Contribution);
+        let composed = Subst::then(solver, &join, &rename);
+        assert!(matches!(
+            composed.binders.get(&x),
+            Some(Mapping::Join(None, JoinSite::Contribution))
+        ));
+    }
+
+    /// A contribution's join leaves its binder in the frame, so the second half's entry for it
+    /// acts on what the first half's other entries map to it: a term discharge's term and a
+    /// witness discharge's type alike.
+    #[test]
+    fn a_contribution_join_leaves_its_binder_to_the_second_half_s_entry() {
+        let solver = &mut Solver::new();
+        let (x, y, z) = (Name::raw("x"), Name::raw("y"), Name::raw("z"));
+        let w = crate::ccl::ty::WitnessId(crate::ccl::infer_var::fresh_witness_binder_id());
+        let projection = Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+            Rc::new(TypedExpr::var(x.clone())),
+            0,
+        ));
+        let join = Subst::then(
+            solver,
+            &Subst::join_from(x.clone(), JoinSite::Contribution),
+            &Subst::discharge(z.clone(), TypedExpr::var(x.clone())),
+        )
+        .extended_witness_discharge(&w, &projection);
+        let composed = Subst::then(solver, &join, &Subst::rename(x.clone(), y.clone()));
+        assert!(matches!(
+            composed.binders.get(&x),
+            Some(Mapping::Join(None, JoinSite::Contribution))
+        ));
+        assert_eq!(
+            composed.binders.get(&z).and_then(Mapping::var_target),
+            Some(y.clone())
+        );
+        assert!(matches!(
+            composed.witnesses.get(&w),
+            Some(WitnessMapping::Discharge(t)) if type_free_vars(t) == BTreeSet::from([y])
+        ));
     }
 
     /// A read keeps the suspensions it mints to itself: applying a substitution to a variable

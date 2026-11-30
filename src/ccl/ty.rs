@@ -341,6 +341,36 @@ pub enum FunKind {
     Var(Rc<FunKindVar>),
 }
 
+/// The entries of `subst` that act on `k`, the far side of a funkind edge, as a type edge keeps
+/// the entries that act on its content (`Subst::acting_on_type`): the entries for a variable's
+/// telescope, and the entries acting on the types a sum's binders range over. A compute function
+/// and a plain collection hold no type, so no binder entry acts on them. The witness half and the
+/// eliminations are kept whole.
+fn acting_on_kind(
+    solver: &mut Solver,
+    k: &FunKind,
+    subst: &crate::ccl::subst::Subst,
+) -> crate::ccl::subst::Subst {
+    match k {
+        FunKind::Var(v) => subst.binders_in(&v.telescope).into_owned(),
+        FunKind::Data(Some(ws)) => {
+            let mut tys = Vec::new();
+            for w in ws.iter() {
+                w.map_types(|t| {
+                    tys.push(t.clone());
+                    t.clone()
+                });
+            }
+            let mut keep = std::collections::BTreeSet::new();
+            for t in &tys {
+                keep.extend(subst.acting_on_type(solver, t).binders().cloned());
+            }
+            subst.without_binders(|b| !keep.contains(b))
+        }
+        FunKind::Compute | FunKind::Data(None) => subst.without_binders(|_| true),
+    }
+}
+
 impl FunKind {
     /// The Σ binders this kind carries — empty for everything but a sum-carrying
     /// [`FunKind::Data`]. Outermost first.
@@ -908,6 +938,7 @@ impl FunKindVar {
         if matches!(&k, FunKind::Var(v) if v.uid == self.uid) {
             return;
         }
+        let subst = acting_on_kind(solver, &k, &subst);
         let b = self.bounds(solver);
         let side = if lower { &b.lower } else { &b.upper };
         if side
@@ -8130,6 +8161,51 @@ mod tests {
         assert!(ty.is_unresolved());
         assert!(ty.holds_an_unresolved_position());
         assert!(crate::ccl::subst::type_contains_infer(&ty));
+    }
+
+    /// A funkind edge keeps the entries of its substitution that act on its far side
+    /// (`acting_on_kind`): a variable's telescope, or the types a sum's binders range over. Drawn
+    /// again under a substitution that differs only off that side, the edge records once; drawn
+    /// under one that differs on it, the edge records again.
+    #[test]
+    fn a_kind_edge_records_the_entries_acting_on_its_far_side() {
+        use crate::ccl::infer_var::Telescope;
+        use crate::ccl::subst::Subst;
+        let solver = &mut Solver::new();
+        let (x, z) = (Name::raw("x"), Name::raw("z"));
+        let at = |solver: &mut Solver, x_at: i64, z_at: i64| {
+            Subst::then(
+                solver,
+                &Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(x_at))),
+                &Subst::discharge(z.clone(), TypedExpr::lit(Lit::Int(z_at))),
+            )
+        };
+        let reading_x = Type::refined_one(
+            Type::Base(BaseType::Int),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(x.clone()),
+            ))),
+        );
+        let over_x = FunKind::Var(FunKindVar::fresh(
+            solver,
+            0,
+            &Telescope::empty().extended(x.clone()),
+        ));
+        let sum_over_x = FunKind::Data(Some(Rc::new(vec![Witness::mint(TypeKind::SubtypesOf(
+            Box::new(reading_x),
+        ))])));
+        for far in [over_x, sum_over_x] {
+            let near = FunKindVar::fresh(solver, 0, &Telescope::empty());
+            let (first, off_the_far_side, on_it) =
+                (at(solver, 0, 1), at(solver, 0, 2), at(solver, 1, 1));
+            near.record_under(solver, far.clone(), true, first);
+            near.record_under(solver, far.clone(), true, off_the_far_side);
+            assert_eq!(near.lower_edges(solver).len(), 1, "{far:?}");
+            near.record_under(solver, far.clone(), true, on_it);
+            assert_eq!(near.lower_edges(solver).len(), 2, "{far:?}");
+        }
     }
 
     #[test]
