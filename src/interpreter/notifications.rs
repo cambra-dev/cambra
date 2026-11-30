@@ -350,6 +350,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zip_closes_rows_from_shared_and_row_specific_items() {
+        use crate::interpreter::{Predicate, Value};
+
+        let east = Predicate::point(Value::String("east".into()));
+        let other_rows = Predicate::True.minus(&east);
+        let rows = |keys| Projection::keys_at(CurryLevel::OUTERMOST, keys);
+        let items = |keys| Projection::keys_at(CurryLevel::new(1), keys);
+        let history = FieldBeneathRows {
+            name: "history".into(),
+            rows: CurryLevel::OUTERMOST,
+        };
+        let sum = FieldBeneathRows {
+            name: "sum".into(),
+            rows: CurryLevel::OUTERMOST,
+        };
+        let mut zip = ZipDeliveries {
+            announced: Predicate::False,
+            items: HashMap::new(),
+        };
+
+        // Item 0 arrives everywhere before the other arm matches any rows.
+        let zero = items(Predicate::point(Value::UInt(0)));
+        zip.arrival(0, &history, &zero, &Projection::Nothing, &Predicate::False);
+        let all_rows = rows(Predicate::True);
+        zip.arrival(1, &sum, &all_rows, &all_rows, &Predicate::True);
+
+        // Only east still lacks item 1 when the tail of every row closes.
+        let one = items(Predicate::qualified(
+            other_rows.clone(),
+            Predicate::point(Value::UInt(1)),
+        ));
+        let partial = zip.arrival(0, &history, &one, &one, &Predicate::True);
+        assert_ne!(
+            rows(other_rows.clone()).minus(&partial),
+            Projection::Nothing
+        );
+        let tail = items(Predicate::True.minus(&Predicate::at_or_below(Value::UInt(1))));
+        let closed = zip.arrival(0, &history, &tail, &tail, &Predicate::True);
+        assert_eq!(rows(other_rows).minus(&closed), Projection::Nothing);
+        assert_ne!(rows(east).minus(&closed), Projection::Nothing);
+    }
+
     /// Item deliveries at two levels beneath the rows union to keys at the deeper level, which
     /// is what `ZipDeliveries::arrival` reads the closed rows off.
     #[test]
