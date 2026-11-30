@@ -1810,7 +1810,7 @@ impl Tile {
                 let mut held = vec![false; rows.len()];
                 for (name, field) in fields {
                     let part = parts.record.as_ref().and_then(|fields| fields.get(name));
-                    if field.is_row_field() || matches!(field, Tile::Union(_)) {
+                    if field.is_row_field() {
                         let missing = absent.entry(name.clone()).or_default();
                         let mask: Vec<bool> = if matches!(field, Tile::Union(_)) {
                             // The tagged column is packed. Cut each payload using its original
@@ -2505,10 +2505,16 @@ mod tests {
             )
         };
         let projection = field(7, "id").union(&field(8, "variant"));
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let (mut producer, _) = ScriptedProducer::new(tile.clone(), tiling.clone());
+        let answer = producer.read_in_pipeline(projection.guard(&tiling));
         let mut remainder = tile.clone();
         tile.restrict_to(&projection, &tiling);
+        assert_eq!(answer, tile);
+        assert!(tile.check_from(&tiling) && crate::interpreter::validate_tile(&tile));
         assert_eq!(tile.to_guard(), projection.guard(&tiling));
         remainder.remove_guarded(tile.to_guard());
+        assert!(remainder.check_from(&tiling) && crate::interpreter::validate_tile(&remainder));
         assert_eq!(
             remainder.to_guard(),
             field(8, "id").union(&field(7, "variant")).guard(&tiling)

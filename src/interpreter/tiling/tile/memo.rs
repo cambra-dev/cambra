@@ -42,7 +42,8 @@ pub(super) fn check_cache_snapshot(tile: &Tile) {
 
 impl Tile {
     /// Materialize a delivery and return the newly completed region. Reclaimed
-    /// regions are excluded even when a later statement covers them.
+    /// regions are excluded even when a later statement covers them. Below two or more
+    /// collection levels, a record delivery carries all its unreleased scalar siblings or none.
     pub(crate) fn append(
         &mut self,
         incoming: Tile,
@@ -83,7 +84,7 @@ impl Tile {
             0,
             &mut Vec::new(),
             false,
-            cfg!(test).then_some(released),
+            Some(released),
         );
 
         // The fast paths track cells still in the cache. A closing statement can
@@ -316,7 +317,6 @@ impl Tile {
                     (i < field.rows()).then_some(i)
                 };
                 let released_fields = release.as_ref().and_then(|p| p.record.as_ref());
-                #[cfg(test)]
                 if path.len() >= 2 {
                     // Readers can release an unused field before the item reaches this Memo.
                     // Among the remaining scalar siblings a delivery carries all or none.

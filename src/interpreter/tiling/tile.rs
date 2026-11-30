@@ -726,7 +726,7 @@ impl Tile {
     pub(super) fn is_row_field(&self) -> bool {
         matches!(
             self,
-            Tile::Scalar(_) | Tile::Aggregation { .. } | Tile::Store { .. }
+            Tile::Scalar(_) | Tile::Aggregation { .. } | Tile::Store { .. } | Tile::Union(_)
         )
     }
 
