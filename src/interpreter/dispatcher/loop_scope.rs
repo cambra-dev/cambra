@@ -22,9 +22,10 @@ pub(super) enum Member {
 /// its own StoreCell; the plan's lifetime guard clears it before that run exits.
 pub(crate) struct InductionRun {
     pub(super) body: Body,
-    /// The inner pipelines a round queues its position for: the sources, and the nested loops,
-    /// which take it once the pipelines they read have finished the round.
-    starts: Vec<PipelineId>,
+    /// Body sources take the round's position directly. Nested loops with dependencies
+    /// hold their row until their drive has received it.
+    sources: Vec<PipelineId>,
+    nested_readers: Vec<PipelineId>,
 }
 
 /// A loop's request and round state, which its request and step handlers advance one at a time
@@ -584,8 +585,21 @@ struct Request {
 }
 
 impl InductionRun {
-    pub(super) fn new(body: Body, starts: Vec<PipelineId>) -> Self {
-        Self { body, starts }
+    pub(super) fn new(body: Body, reads: &[Vec<usize>]) -> Self {
+        let mut sources = Vec::new();
+        let mut nested_readers = Vec::new();
+        for (local, deps) in reads.iter().enumerate() {
+            if deps.is_empty() {
+                sources.push(PipelineId(local));
+            } else if matches!(body.members[local], Member::Scope(_)) {
+                nested_readers.push(PipelineId(local));
+            }
+        }
+        Self {
+            body,
+            sources,
+            nested_readers,
+        }
     }
 }
 
@@ -668,9 +682,8 @@ impl InductionStoreProducer {
         run(self)
     }
 
-    fn reach_local(&mut self, pipeline: PipelineId, call: &mut Call<'_>) {
-        let member = self.run().body.members[pipeline.0].clone();
-        reach_member(&member, call);
+    fn reach_local(&self, pipeline: PipelineId, call: &mut Call<'_>) {
+        self.run().body.reach(pipeline, call);
     }
 
     pub(super) fn clear_run(&mut self) {
@@ -784,15 +797,13 @@ impl InductionStoreProducer {
         });
     }
 
-    /// The row `guard`, a guard of the store's input, as each inner pipeline in `readers` takes
-    /// it: where a push of the row from the drive reaches the pipeline's entry, what it lands as
-    /// there, restated by every operator on the way, as `Uncurry` restates the row as the pairs it
-    /// heads; elsewhere the row itself, for a pipeline whose input the store's positions key.
-    fn row_for(
-        &mut self,
-        guard: &TileGuard,
-        readers: &[PipelineId],
-    ) -> Vec<(PipelineId, TileGuard)> {
+    /// Route the row to nested readers through the drive. A nested reader with no
+    /// arrival takes the row itself where its input accepts it.
+    fn rows_for_children(&self, guard: &TileGuard) -> Vec<(PipelineId, TileGuard)> {
+        let readers = &self.run().nested_readers;
+        if readers.is_empty() {
+            return Vec::new();
+        }
         let drive = self.drive();
         let mut consumer = None;
         self.reach_local(drive, &mut |breaker, _| {
@@ -1013,15 +1024,10 @@ impl InductionStoreProducer {
     /// Queue the body's work for one position or closing row, before the store steps it.
     fn queue_round_on(&mut self, dispatcher: &Dispatcher, guard: &TileGuard) {
         self.read_cycle_again();
-        let (sources, readers): (Vec<PipelineId>, Vec<PipelineId>) = self
-            .run()
-            .starts
-            .iter()
-            .partition(|&&start| dispatcher.is_source(self.pipeline(start)));
-        for source in sources {
+        for &source in &self.run().sources {
             dispatcher.notify(self.pipeline(source), guard);
         }
-        for (reader, row) in self.row_for(guard, &readers) {
+        for (reader, row) in self.rows_for_children(guard) {
             // A reader whose input has released the whole row consumed it final, its end
             // included, and reads it no more: it is no longer there to read. A row released in
             // part is read again whole, for its end.
@@ -1032,19 +1038,13 @@ impl InductionStoreProducer {
             if released {
                 continue;
             }
-            // A nested loop whose pipeline reads another holds the row until its drive's source
-            // has delivered it; any other reader takes it at once.
-            match &self.run().body.members[reader.0] {
-                Member::Scope(child)
-                    if !dispatcher.infos[self.pipeline(reader).0].reads.is_empty() =>
-                {
-                    let mut scope = induction(child);
-                    let body = scope.body_mut();
-                    body.hold_row(&row);
-                    body.queue_offered(dispatcher, true);
-                }
-                _ => dispatcher.queue_for(self.pipeline(reader), &row),
-            }
+            let Member::Scope(child) = &self.run().body.members[reader.0] else {
+                unreachable!("a nested reader is a loop")
+            };
+            let mut scope = induction(child);
+            let body = scope.body_mut();
+            body.hold_row(&row);
+            body.queue_offered(dispatcher, true);
         }
     }
 

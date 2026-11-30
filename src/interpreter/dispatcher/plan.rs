@@ -2648,10 +2648,6 @@ impl Planner {
                 plan.rounds = std::mem::take(&mut induction(scope).body_mut().planned);
             }
         }
-        let starts: Vec<PipelineId> = (0..members.len())
-            .filter(|&at| reads[at].is_empty() || !matches!(members[at], Member::Chain(_)))
-            .map(PipelineId)
-            .collect();
         let placements = kept
             .iter()
             .map(|&at| pipelines.placements[at].clone())
@@ -2670,7 +2666,7 @@ impl Planner {
             "run metadata does not retain its own store cell"
         );
         let body = Body::new(inner, members, placements, planned, drive);
-        let run = loop_scope::InductionRun::new(body, starts);
+        let run = loop_scope::InductionRun::new(body, &reads);
         runs.install(&store, run);
         store
     }
