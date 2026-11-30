@@ -166,13 +166,29 @@ impl Subscription {
 /// The evidence a replacement reader can inherit from this subscription.
 struct ReaderHistory {
     names: Vec<Named>,
-    /// What this reader and its predecessors actually released, excluding any additional
-    /// rows reclaimed upstream after a predecessor died.
-    own: TileGuard,
+    /// Actual releases across preceding versions, excluding rows reclaimed after a reader died.
+    predecessors: Option<TileGuard>,
+    /// Releases made by this reader since subscription, including keys it inherited.
+    acknowledged: TileGuard,
     /// Last ordered prefix, kept even after a universal release no longer names a position.
     position: Option<Position>,
-    /// Whole inherited keys this reader still needs to acknowledge.
-    unannounced: Option<Unannounced>,
+}
+
+impl ReaderHistory {
+    /// Combine the full guards before the successor determines which keys they name whole.
+    fn for_successor(&self, tiling: &Tiling) -> TileGuard {
+        match &self.predecessors {
+            Some(previous) => previous.union(&self.acknowledged).closed_over(tiling),
+            None => self.acknowledged.clone(),
+        }
+    }
+
+    /// The whole keys a new plan should announce through this reader's consumer.
+    fn pending_completion(&self, tiling: &Tiling) -> Option<Projection> {
+        let inherited = Projection::keys_named_whole(self.predecessors.as_ref()?, tiling);
+        let pending = inherited.minus(&Projection::keys_named_whole(&self.acknowledged, tiling));
+        (pending != Projection::Nothing).then_some(pending)
+    }
 }
 
 struct RetiredSlot {
@@ -234,10 +250,9 @@ impl FanOutShared {
                 return true;
             }
             if let Some(retired) = &mut self.retired
-                && let Some(mut history) = slot.history.take()
+                && let Some(history) = slot.history.take()
                 && !history.names.is_empty()
             {
-                history.unannounced = None;
                 retired.push(RetiredSlot {
                     guard: slot.release.union(&self.released),
                     history,
@@ -834,7 +849,7 @@ impl FanOut {
             .iter()
             .filter(|slot| slot.live())
             .filter_map(|slot| slot.history.as_deref())
-            .filter_map(|history| Some(history.unannounced.as_ref()?.region.clone()))
+            .filter_map(|history| history.pending_completion(self.tiling()))
             .collect()
     }
 
@@ -1082,24 +1097,11 @@ impl TileOperator for FanOutSlot {
                     "one live slot of a fan-out serves each reader: {:?}",
                     name.reader
                 );
-                let own = previous.map_or_else(
-                    || self.tiling().empty_guard(),
-                    |(_, history)| history.own.clone(),
-                );
-                let unannounced =
-                    previous.and_then(|(_, history)| Unannounced::new(&history.own, self.tiling()));
-                debug_assert!(
-                    unannounced.as_ref().is_none_or(|pending| {
-                        let keys = pending.region.guard(self.tiling());
-                        own.subsumes(&keys) && seed.subsumes(&keys)
-                    }),
-                    "a slot announces only inherited keys that it answers with no rows"
-                );
                 Box::new(ReaderHistory {
                     names: vec![name.clone()],
-                    own,
+                    predecessors: previous.map(|(_, history)| history.for_successor(self.tiling())),
+                    acknowledged: self.tiling().empty_guard(),
                     position: previous.and_then(|(_, history)| history.position.clone()),
-                    unannounced,
                 })
             });
             shared.slots.push(Subscription {
@@ -1244,12 +1246,8 @@ impl FanOutProducer {
 impl TileProducer for FanOutProducer {
     impl_producer_base!();
 
-    /// Release as every producer does, then record the argument as the reader gave it in the
-    /// slot's [`own`](ReaderHistory::own) record and its
-    /// [announcement](ReaderHistory::unannounced). The slot's obsolete guard starts at the
-    /// inherited release, so a release that completes it reaches
-    /// [`release_impl`](TileProducer::release_impl) as the universal guard. The records take the
-    /// argument instead, because the reader released that region and no more.
+    /// Record the release as the reader gave it. The release delivered to `release_impl`
+    /// can already include the keys this reader inherited.
     fn release(&self, obsolete_guard: TileGuard) {
         if !self.named {
             accumulate_release(self, obsolete_guard);
@@ -1264,10 +1262,10 @@ impl TileProducer for FanOutProducer {
             .history
             .as_mut()
             .expect("a named subscription has reader history");
-        history.own = history.own.union(&obsolete_guard).closed_over(tiling);
-        if let Some(pending) = history.unannounced.take() {
-            history.unannounced = pending.after(&obsolete_guard, tiling);
-        }
+        history.acknowledged = history
+            .acknowledged
+            .union(&obsolete_guard)
+            .closed_over(tiling);
     }
 
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {
@@ -1275,8 +1273,12 @@ impl TileProducer for FanOutProducer {
         let shared = self.shared();
         let shared = shared.read().unwrap_or_else(PoisonError::into_inner);
         let slot = &shared.slots[self.index()];
-        let pending = slot.history.as_ref()?.unannounced.as_ref()?;
-        Some((slot.consumer.clone(), pending.region.clone()))
+        let pending = slot.history.as_ref()?.pending_completion(self.tiling())?;
+        debug_assert!(
+            slot.release.subsumes(&pending.guard(self.tiling())),
+            "a slot announces only inherited keys that it answers with no rows"
+        );
+        Some((slot.consumer.clone(), pending))
     }
 
     fn inherited_release(&self) -> Option<&TileGuard> {
@@ -1568,46 +1570,6 @@ fn last_position_of_range(extent: &Extent) -> Option<Position> {
         bound.value().checked_sub(1)?
     };
     Some(Position::new(Value::UInt(last)))
-}
-
-/// The keys a slot's predecessor released whole that its reader has not released
-/// ([`ReaderHistory::unannounced`]), which the planner announces at startup.
-///
-/// It names keys alone ([`Projection::keys_named_whole`]). The part of the predecessor's release
-/// that names cells beneath keys, such as the fields of a record released before their row, is
-/// not announced: a pushed region is a region of keys, and no key spells those cells.
-struct Unannounced {
-    /// The announced keys the reader's releases do not name whole.
-    region: Projection,
-    /// Every release the reader made through the slot since it subscribed, accumulated. A key
-    /// leaves [`region`](Self::region) once this names it whole, whether one release named it or
-    /// several did between them.
-    released: TileGuard,
-}
-
-impl Unannounced {
-    /// The keys `own`, the predecessor's own record, names whole; `None` where it names none.
-    fn new(own: &TileGuard, tiling: &Tiling) -> Option<Self> {
-        Self::of(
-            Projection::keys_named_whole(own, tiling),
-            tiling.empty_guard(),
-        )
-    }
-
-    /// What is left once the reader also releases `release`: the announced keys less the keys
-    /// the reader's accumulated release names whole, `None` where none are left.
-    fn after(self, release: &TileGuard, tiling: &Tiling) -> Option<Self> {
-        let released = self.released.union(release).closed_over(tiling);
-        Self::of(
-            self.region
-                .minus(&Projection::keys_named_whole(&released, tiling)),
-            released,
-        )
-    }
-
-    fn of(region: Projection, released: TileGuard) -> Option<Self> {
-        (region != Projection::Nothing).then_some(Self { region, released })
-    }
 }
 
 /// Release upstream what every live slot, and every slot an open handover holds, has released
@@ -2965,19 +2927,30 @@ mod tests {
 
         fan.reopen();
         drop(rebuilt_read);
-        let (read, consumer) = read_recorded(
-            &fan,
-            &tiling,
-            a_reader(),
-            Some(rebuilt),
-            &arrivals,
-            &mut sched,
-        );
+        let next = a_reader();
+        let (read, consumer) =
+            read_recorded(&fan, &tiling, next, Some(rebuilt), &arrivals, &mut sched);
         fan.settle_handover();
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &Projection::Nothing),
             Projection::admitting(at(&["a", "c"])),
             "tag b is announced by no version"
+        );
+
+        // Once this reader explicitly releases b, the lineage covers all three tags.
+        // Its own quiet restart still has to announce a and c.
+        read.release(released(&["b"]));
+        assert_eq!(
+            inherited_at_start(&*read, &consumer, &arrivals, &Projection::Nothing),
+            Projection::admitting(at(&["a", "c"]))
+        );
+        fan.reopen();
+        drop(read);
+        let (last, _) = read_recorded(&fan, &tiling, a_reader(), Some(next), &arrivals, &mut sched);
+        fan.settle_handover();
+        assert_eq!(
+            last.inherited_completion().unwrap().1,
+            Projection::Everything
         );
     }
 

@@ -742,27 +742,30 @@ operators can mark them complete even when the source stays quiet. A memo skips 
 input has released only where the memo already states it complete, so a memo rebuilt over the slot
 reads a package naming only inherited keys
 (`a_rebuilt_direct_reader_states_positions_its_sibling_still_holds`). Ordinary pushes carry only
-their own region. The slot keeps the announcement until its reader releases the keys. A pause
-can discard an unclaimed package, in which case the next plan announces the outstanding keys
-again (`inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row`,
+their own region. Startup derives the outstanding keys from the predecessors' releases and the
+current reader's acknowledgements. A pause can discard an unclaimed package, in which case the
+next plan announces the outstanding keys again
+(`inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row`,
 `rebuilt_readers_state_the_prefix_their_predecessors_released_complete`). Every release the
-reader makes counts, including one the inherited release already covers, and the keys leave it as
-the reader's accumulated release names them whole
+reader makes counts, including one the inherited release already covers. A key stops being
+announced once the reader's accumulated releases name it whole
 (`an_announcement_shrinks_with_each_increment_the_reader_releases`).
 
-The announced keys are those the predecessor's own record names whole
-(`ReaderHistory::own`, `Projection::keys_named_whole`). A slot's own record is what its reader
-released, together with the own record of the slot it replaced. A pushed region is a region of
-keys, so cells the predecessor released beneath a key, such as some fields of a record's rows, are
-not announced (`an_announcement_names_the_keys_a_release_of_cells_leaves_whole`). A slot that died
-before the handover retires with what the fan-out reclaimed since added to its guard, and its
-replacement starts there. The own record leaves those rows out, because the predecessor never
-received them. They are not announced, and a run that needs them stays unfinished rather than
-finishing without them (`an_announcement_names_only_what_a_slot_dead_before_the_handover_released`).
-A later reload that replaces the replacement announces the same keys, since the replacement's own
-record also leaves the reclaimed rows out
+At handover, the slot combines its predecessors' releases with this reader's acknowledgements
+(`ReaderHistory::for_successor`). The successor announces the keys this combined guard names
+whole, less the keys it has itself acknowledged whole (`ReaderHistory::pending_completion`).
+This excludes individual cells beneath a key, such as a single field of a record's row
+(`an_announcement_names_the_keys_a_release_of_cells_leaves_whole`).
+Whole keys of a collection inside a record field keep their field and enclosing row when announced.
+A reader rebuilt over `pair.xs` can acknowledge its inherited prefix while the
+source is quiet (`a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record`).
+If a slot dies before handover, its replacement starts past any rows the fan-out reclaimed after
+it died. Those rows
+are absent from the reader's release history. A run that needs them stays unfinished
+(`an_announcement_names_only_what_a_slot_dead_before_the_handover_released`).
+A later reload that replaces the replacement announces the same keys, since the replacement's
+release history also leaves the reclaimed rows out
 (`a_second_reload_announces_only_what_a_slot_dead_before_the_first_released`).
-Whole keys of a collection inside a record retain their field and enclosing rows across reload.
 
 **A slot that served a reader holds reclamation back until the handover settles.**
 `FanOut::reopen` opens the handover and moves each dead slot that served a reader into the fan-out's
