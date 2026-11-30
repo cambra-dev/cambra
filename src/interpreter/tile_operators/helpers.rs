@@ -322,7 +322,11 @@ pub(crate) fn materialized_row(tile: Tile) -> Value {
 /// - `Tiling::Record` → a [`Tile::Record`] whose fields are each rebuilt recursively
 pub(crate) fn column_value_to_tile(cv: ColumnValue, tiling: &Tiling) -> Tile {
     match tiling {
-        Tiling::Scalar(_) => Tile::Scalar(cv),
+        Tiling::Scalar(extent) => {
+            let mut cv = cv;
+            cv.retain_declared_fields(extent);
+            Tile::Scalar(cv)
+        }
         Tiling::Record(fields) => {
             let ColumnValue::Records(mut cv_fields) = cv else {
                 panic!(
