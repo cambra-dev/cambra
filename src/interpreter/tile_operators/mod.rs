@@ -932,6 +932,40 @@ fn completeness_violation(
     None
 }
 
+/// Overlapping reads can observe different amounts of progress. Final facts common
+/// to their answers must agree, in either completion order.
+fn overlapping_violation(name: &str, a: &Tile, b: &Tile) -> Option<String> {
+    let (a_nodes, a_entries) = completion_view(a);
+    let (b_nodes, b_entries) = completion_view(b);
+    // Either pull can have a narrower projection. A key missing from its retained
+    // answer is not itself a statement of absence, even when its level is closed.
+    for (key, first) in &a_entries {
+        if let Some(other) = b_entries.get(key)
+            && first.complete
+            && other.complete
+            && first.value != other.value
+        {
+            return Some(format!(
+                "{name} returned incompatible completed values at {:?} {:?}: {:?} and {:?}",
+                key.0, key.1, first.value, other.value
+            ));
+        }
+    }
+    for (nodes, entries) in [(&a_nodes, &b_entries), (&b_nodes, &a_entries)] {
+        for (label, path) in entries.keys() {
+            if !path.is_empty()
+                && collection_of(nodes, label, path)
+                    .is_some_and(|node| node.absent.contains_path(path))
+            {
+                return Some(format!(
+                    "{name} returned both explicit absence and a held value at {label:?} {path:?}"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// The collection level of `nodes` an entry at `label` and the non-empty `path` sits in: a key's
 /// own label, or for a value in a record's field, the label that record's collection was reached
 /// by. A key and the scalar value at its path are one entry.
@@ -2202,7 +2236,7 @@ pub trait TileProducer: Send + Sync {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             // Another pull recorded an answer while this one ran, so the two have no order and
-            // neither holds the other to its statement.
+            // their common final facts must agree; either can have observed more progress.
             let concurrent = Some(
                 self.base()
                     .answers_recorded
@@ -2215,10 +2249,12 @@ pub trait TileProducer: Send + Sync {
                 }
                 last
             });
-            if !concurrent
-                && let Some(last) = &last_in_region
-                && let Some(violation) =
+            if let Some(last) = &last_in_region
+                && let Some(violation) = if concurrent {
+                    overlapping_violation(&self.name(), last, &result)
+                } else {
                     completeness_violation(&self.name(), last, &result, withheld)
+                }
             {
                 panic!(
                     "{violation}\nin the producer tree:\n{}",
@@ -3618,6 +3654,76 @@ mod tests {
 
     fn int_tiling() -> Tiling {
         Tiling::Scalar(Extent::Base(BaseType::Int))
+    }
+
+    #[test]
+    fn concurrent_reads_of_different_keys_can_restate_the_same_level_complete() {
+        use super::{overlapping_violation, test_helpers::int_column};
+        use crate::interpreter::Predicate;
+        // A broad read includes 0 and 1; the narrow read returns only the value at 1.
+        // Both carry the level's closure and both agree on the value they share.
+        let broad = int_column(vec![0, 1], Predicate::True);
+        let narrow = int_column(vec![1], Predicate::True);
+        assert!(overlapping_violation("partial", &broad, &narrow).is_none());
+        assert!(overlapping_violation("partial", &narrow, &broad).is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest_log::rstest]
+    #[case::agree(false)]
+    #[case::disagree(true)]
+    fn overlapping_pulls_check_their_final_value(#[case] disagree: bool) {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Overlap {
+            base: ProducerBase,
+            entered: AtomicUsize,
+            both: Barrier,
+            disagree: bool,
+        }
+        impl TileProducer for Overlap {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                let call = self.entered.fetch_add(1, Ordering::SeqCst);
+                self.both.wait();
+                Tile::Scalar(ColumnValue::Ints(vec![if self.disagree {
+                    call as i64
+                } else {
+                    1
+                }]))
+            }
+            fn release_impl(&self, _: TileGuard) {}
+        }
+        let tiling = int_tiling();
+        let producer = Overlap {
+            base: ProducerBase::unowned(Overlap::alloc_id(), &tiling),
+            entered: AtomicUsize::new(0),
+            both: Barrier::new(2),
+            disagree,
+        };
+        let pull = || {
+            super::super::dispatcher::in_pipeline_for_test(|| {
+                producer.get(tiling.universal_guard())
+            })
+        };
+        let panic = std::thread::scope(|s| {
+            let one = s.spawn(pull);
+            let two = s.spawn(pull);
+            [one.join(), two.join()]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(panic.len(), usize::from(disagree));
+        if let Some(err) = panic.first() {
+            assert!(
+                err.downcast_ref::<String>()
+                    .unwrap()
+                    .contains("incompatible completed values")
+            );
+        }
     }
 
     /// A producer over a two-level collection that pulls its input at member 1 under every row
