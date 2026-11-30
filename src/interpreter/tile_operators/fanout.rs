@@ -83,36 +83,9 @@ struct FanOutShared {
     id: usize,
     /// Inner producer, set on the first [`FanOutSlot::subscribe`] call.
     producer: Option<Inner>,
-    /// Every consumer registered via [`FanOutSlot::subscribe`], in order.
-    ///
-    /// Stored as `Rc<RefCell<...>>` so that the notification closure can clone the
-    /// handles, release the `shared` borrow, and then call each consumer without
-    /// holding `shared` across the notification.  This prevents a re-entrant panic
-    /// when a consumer (e.g. `SinkConsumer`) calls back into `FanOutProducer::get_impl`,
-    /// which itself needs `shared.borrow_mut()`.
-    consumers: Vec<Rc<RefCell<Box<dyn Consumer>>>>,
-    /// Per-subscriber release guards; intersected before passing upstream.
-    release_guards: Vec<TileGuard>,
-    /// Per subscriber, what its reader released, together with what the reader it replaces had
-    /// released by the same measure, parallel to [`release_guards`](Self::release_guards). Each
-    /// release through the slot grows it ([`FanOutProducer::release`]).
-    ///
-    /// It differs from the release guard by what the fan-out reclaimed past a slot that died
-    /// before a handover, which the guard a replacement starts at adds and this record does not.
-    /// The dead slot's reader never received those rows, so a replacement announces only this
-    /// record's keys ([`Unannounced`]), and so does the replacement of that replacement.
-    own: Vec<TileGuard>,
-    /// Per subscriber, the keys its predecessor's [`own`](Self::own) record names whole that its
-    /// reader has not released itself, which [`AnnounceInherited`] adds to each region delivered
-    /// to the reader ([`Unannounced`]). `None` once the reader has released all of them, and for
-    /// a subscriber whose predecessor released no key whole.
-    unannounced: Vec<Option<Unannounced>>,
-    /// Whether each subscriber reads through a [`recurrence_slot`](FanOut::recurrence_slot),
-    /// parallel to [`consumers`](Self::consumers): an operator inside the store's cycle, which a
-    /// push skips.
-    recurrence: Vec<bool>,
-    current_values: Vec<bool>,
-    /// What every slot [`counted_indices`](Self::counted_indices) names, and every retired slot,
+    /// Subscriptions in delivery order. Each producer learns its slot's new index on compaction.
+    slots: Vec<Subscription>,
+    /// What every slot [`counted_slots`](Self::counted_slots) names, and every retired slot,
     /// had agreed to release the last time one released, and so what this fan-out has already
     /// passed upstream.
     ///
@@ -122,20 +95,6 @@ struct FanOutShared {
     /// hold the intersection back at a frontier no one is waiting on. Within one version every
     /// subscription is made before any data flows, so this is the empty guard then.
     released: TileGuard,
-    /// The reader each slot serves, parallel to [`release_guards`](Self::release_guards): the
-    /// nodes of the terms whose conversion minted it, across the versions that kept the reader
-    /// and were held at the fan-out's last alias or compaction ([`FanOut::alias_readers`]).
-    /// Empty for a slot no version replaces a reader through, and for one whose versions are
-    /// all gone, which no compilation can name as a predecessor.
-    readers: Vec<Vec<Named>>,
-    /// The last position each slot's releases have named as a prefix, parallel to
-    /// [`release_guards`](Self::release_guards), for an output whose domain is ordered.
-    ///
-    /// Kept beside the guard rather than read off it, because a drive that finishes releases
-    /// the whole domain, and a universal release names no position. It rises only on a release
-    /// that is itself a prefix ([`Predicate::as_prefix_in`]), so a release of keys absent above
-    /// the drive's cursor does not move it.
-    positions: Vec<Option<Position>>,
     /// The slots a version handover found dead, with the readers they served, so that a
     /// subscriber replacing one starts at that reader's release
     /// ([`FanOutSlot::subscribe`]). They hold the reclamation intersection back until the
@@ -145,33 +104,9 @@ struct FanOutShared {
     /// Whether a version handover is open: from [`FanOut::reopen`] until
     /// [`FanOut::settle_handover`]. While it is, a slot that dies keeps its guard in the
     /// reclamation intersection where it served a reader
-    /// ([`counted_indices`](Self::counted_indices)). A replacement for that reader may subscribe
+    /// ([`counted_slots`](Self::counted_slots)). A replacement for that reader may subscribe
     /// later in the same handover and start at that guard.
     handing_over: bool,
-    /// Each subscriber's slot number, parallel to every other per-slot vector of
-    /// this struct: [`consumers`], [`release_guards`], [`own`](Self::own),
-    /// [`unannounced`](Self::unannounced), [`recurrence`](Self::recurrence),
-    /// `current_values`, [`readers`](Self::readers) and
-    /// [`positions`](Self::positions). [`compact`](Self::compact) drops a slot
-    /// from each of them.
-    ///
-    /// The [`FanOutProducer`] a subscription handed out owns the strong side, so
-    /// a dead entry means that subscriber's producer has been dropped. Its slot
-    /// is then skipped: it is not notified, and it holds the release intersection
-    /// back only while a handover is open and it served a reader
-    /// ([`counted_indices`](Self::counted_indices)).
-    ///
-    /// A `Cell<usize>` rather than a bare token because the slot number is the
-    /// subscription's identity, and [`compact`](Self::compact) renumbers. A
-    /// producer reads its index out of the cell it shares with this entry, so
-    /// dropping dead slots stays compatible with addressing a guard by index:
-    /// the survivors are told their new numbers. Without that the list would
-    /// grow by one dead slot per replaced subscriber on every reload, forever,
-    /// and both the notify walk and the release intersection scan it.
-    ///
-    /// [`release_guards`]: FanOutShared::release_guards
-    /// [`consumers`]: FanOutShared::consumers
-    subscribers: Vec<Weak<Cell<usize>>>,
     /// Re-entrancy bookkeeping for cyclic op graphs.  `None` for non-cyclic
     /// fan-outs (the overwhelming majority); `Some` only when constructed
     /// via [`FanOut::new_cyclic`].
@@ -209,7 +144,7 @@ impl SlotReader {
 #[derive(Clone, Default)]
 pub struct Version(Rc<()>);
 
-/// A name that a version gives the reader of a slot ([`FanOutShared::readers`]).
+/// A name that a version gives the reader of a slot ([`ReaderHistory::names`]).
 struct Named {
     reader: SlotReader,
     version: Weak<()>,
@@ -234,156 +169,98 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
     names.iter().any(|named| named.reader == reader)
 }
 
-/// A slot a version handover found dead ([`FanOutShared::retired`]).
-struct RetiredSlot {
-    readers: Vec<Named>,
-    /// What the slot holds back in the reclamation intersection, and what a replacement starts
-    /// at: the slot's release guard and, for a slot that died before the handover, what the
-    /// fan-out reclaimed since.
-    guard: TileGuard,
-    /// The slot's [`FanOutShared::own`] record.
-    own: TileGuard,
-    position: Option<Position>,
+/// A subscription's delivery and reclamation state. Only a named reader can have a successor.
+struct Subscription {
+    consumer: Rc<RefCell<Box<dyn Consumer>>>,
+    release: TileGuard,
+    recurrence: bool,
+    current_values: bool,
+    /// The producer owns the strong token. Compaction writes its new index through this handle.
+    subscriber: Weak<Cell<usize>>,
+    history: Option<Box<ReaderHistory>>,
 }
 
-/// What the slot that served a reader released ([`FanOutShared::release_of`]).
-struct SlotRelease<'a> {
-    /// The guard a replacement for the reader starts at.
-    guard: &'a TileGuard,
-    /// What the reader and the readers it replaced released ([`FanOutShared::own`]). It differs
-    /// from [`guard`](Self::guard) where a slot in that line died before a handover: the
-    /// fan-out may have reclaimed rows past it since, which no reader in the line received.
-    own: &'a TileGuard,
-    /// The last position the reader released as a prefix ([`FanOutShared::positions`]).
-    position: &'a Option<Position>,
+impl Subscription {
+    fn live(&self) -> bool {
+        self.subscriber.strong_count() > 0
+    }
+}
+
+/// The evidence a replacement reader can inherit from this subscription.
+struct ReaderHistory {
+    names: Vec<Named>,
+    /// What this reader and its predecessors actually released, excluding any additional
+    /// rows reclaimed upstream after a predecessor died.
+    own: TileGuard,
+    /// Last ordered prefix, kept even after a universal release no longer names a position.
+    position: Option<Position>,
+    /// Whole inherited keys this reader still needs to acknowledge.
+    unannounced: Option<Unannounced>,
+}
+
+struct RetiredSlot {
+    /// Includes rows reclaimed after this reader died.
+    guard: TileGuard,
+    history: Box<ReaderHistory>,
 }
 
 impl FanOutShared {
-    /// What the slot that served `reader` released, live, dead or retired.
-    fn release_of(&self, reader: SlotReader) -> Option<SlotRelease<'_>> {
-        let in_slots = (0..self.readers.len())
-            .find(|&i| serves(&self.readers[i], reader))
-            .map(|i| SlotRelease {
-                guard: &self.release_guards[i],
-                own: &self.own[i],
-                position: &self.positions[i],
-            });
-        in_slots.or_else(|| {
-            self.retired
-                .iter()
-                .find(|r| serves(&r.readers, reader))
-                .map(|r| SlotRelease {
-                    guard: &r.guard,
-                    own: &r.own,
-                    position: &r.position,
-                })
+    /// The effective release and reader history a replacement inherits.
+    fn release_of(&self, reader: SlotReader) -> Option<(&TileGuard, &ReaderHistory)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| Some((&slot.release, slot.history.as_deref()?)))
+            .chain(
+                self.retired
+                    .iter()
+                    .map(|slot| (&slot.guard, slot.history.as_ref())),
+            )
+            .find(|(_, history)| serves(&history.names, reader))
+    }
+
+    fn histories_mut(&mut self) -> impl Iterator<Item = &mut ReaderHistory> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.history.as_deref_mut())
+            .chain(self.retired.iter_mut().map(|slot| slot.history.as_mut()))
+    }
+
+    /// A dead named slot can still be replaced while the handover is open.
+    fn counted_slots(&self) -> impl Iterator<Item = &Subscription> {
+        self.slots.iter().filter(|slot| {
+            slot.live()
+                || (self.handing_over
+                    && slot
+                        .history
+                        .as_ref()
+                        .is_some_and(|history| !history.names.is_empty()))
         })
     }
 
-    /// Drop every name whose version is no longer held, from every slot and every retired slot.
-    fn drop_dead_names(&mut self) {
-        for names in self
-            .readers
-            .iter_mut()
-            .chain(self.retired.iter_mut().map(|r| &mut r.readers))
-        {
-            drop_dead_names(names);
-        }
-    }
-
-    /// The slots whose subscriber still exists, in subscription order.
-    fn live_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.subscribers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.strong_count() > 0)
-            .map(|(i, _)| i)
-    }
-
-    /// The slots whose guards constrain what the input may reclaim: every live slot, and while a
-    /// handover is open every dead slot that served a reader. A slot under an operator the new
-    /// version declined dies when the offer is released
-    /// ([`OpConversionContext::release_offer`]), and a replacement for its reader may subscribe
-    /// after that.
-    ///
-    /// [`OpConversionContext::release_offer`]: crate::interpreter::operator_conversion::OpConversionContext::release_offer
-    fn counted_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.subscribers
-            .iter()
-            .enumerate()
-            .filter(|&(i, s)| {
-                s.strong_count() > 0 || (self.handing_over && !self.readers[i].is_empty())
-            })
-            .map(|(i, _)| i)
-    }
-
-    /// Drop every slot whose subscriber is gone, renumbering the survivors.
-    ///
-    /// Each surviving producer learns its new index through the `Cell` it shares
-    /// with its entry in [`subscribers`](Self::subscribers), so the per-slot
-    /// vectors stay bounded by the number of live subscriptions rather than by
-    /// the number ever made.
-    ///
-    /// Safe only when no producer is mid-pull, since a renumber between a
-    /// producer reading its index and using it would address another
-    /// subscriber's guard. [`FanOut::reopen`] and [`FanOut::settle_handover`] are the
-    /// callers, and they run at a version handover with the graph already torn down.
-    ///
-    /// It also drops the reader names of every version no operator map holds any more.
+    /// Compact only at a version boundary, while no producer can be mid-pull. Retire
+    /// named slots so their successors can find them and hold back upstream reclamation.
     fn compact(&mut self) {
-        self.drop_dead_names();
-        // Upgrade once: `keep` and the renumbering must agree on which slots are
-        // live, and reading liveness twice would let them disagree.
-        let live: Vec<_> = self.subscribers.iter().map(Weak::upgrade).collect();
-        if live.iter().all(Option::is_some) {
-            return;
+        for history in self.histories_mut() {
+            drop_dead_names(&mut history.names);
         }
-        for (next, cell) in live.iter().flatten().enumerate() {
-            cell.set(next);
-        }
-        let keep: Vec<bool> = live.iter().map(Option::is_some).collect();
-        // A dead slot that served a reader is what that reader's replacement starts at.
-        for (at, kept) in keep.iter().enumerate() {
-            if !kept && !self.readers[at].is_empty() {
-                // A slot that died before the handover stopped counting toward the
-                // intersection, which may have moved past it since, and those rows are gone.
+        let mut next = 0;
+        self.slots.retain_mut(|slot| {
+            if let Some(index) = slot.subscriber.upgrade() {
+                index.set(next);
+                next += 1;
+                return true;
+            }
+            if let Some(mut history) = slot.history.take()
+                && !history.names.is_empty()
+            {
+                history.unannounced = None;
                 self.retired.push(RetiredSlot {
-                    readers: std::mem::take(&mut self.readers[at]),
-                    guard: self.release_guards[at].union(&self.released),
-                    own: self.own[at].clone(),
-                    position: self.positions[at].clone(),
+                    guard: slot.release.union(&self.released),
+                    history,
                 });
             }
-        }
-        retain_flagged(&mut self.subscribers, &keep);
-        retain_flagged(&mut self.consumers, &keep);
-        retain_flagged(&mut self.release_guards, &keep);
-        retain_flagged(&mut self.own, &keep);
-        retain_flagged(&mut self.unannounced, &keep);
-        retain_flagged(&mut self.recurrence, &keep);
-        retain_flagged(&mut self.readers, &keep);
-        retain_flagged(&mut self.positions, &keep);
-        retain_flagged(&mut self.current_values, &keep);
-        debug_assert_eq!(
-            self.consumers.len(),
-            self.subscribers.len(),
-            "consumers stay parallel to subscribers"
-        );
-        debug_assert_eq!(
-            self.release_guards.len(),
-            self.subscribers.len(),
-            "release guards stay parallel to subscribers"
-        );
-        debug_assert_eq!(
-            self.own.len(),
-            self.subscribers.len(),
-            "own release records stay parallel to subscribers"
-        );
-        debug_assert_eq!(
-            self.unannounced.len(),
-            self.subscribers.len(),
-            "unannounced keys stay parallel to subscribers"
-        );
+            false
+        });
     }
 }
 
@@ -575,31 +452,24 @@ impl Cycle {
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
                 .publish(tile);
-            if state.live_indices().any(|i| state.current_values[i])
+            if state.slots.iter().any(|s| s.live() && s.current_values)
                 && let Some(frontier) = crate::interpreter::commit_operator::store_frontier(tile)
             {
                 let prefix = crate::interpreter::tiling::domain_prefix_over(
                     vec![frontier.into_value()],
                     std::slice::from_ref(self.domain.as_ref().expect("a flat store has a domain")),
                 );
-                let current: Vec<usize> = state
-                    .live_indices()
-                    .filter(|&i| state.current_values[i])
-                    .collect();
-                for i in current {
-                    state.release_guards[i] = state.release_guards[i].union(&prefix);
+                for slot in state
+                    .slots
+                    .iter_mut()
+                    .filter(|slot| slot.live() && slot.current_values)
+                {
+                    slot.release = slot.release.union(&prefix);
                 }
             }
         }
         release_shared(&shared);
     }
-}
-
-/// Keep the elements of `v` whose flag in `keep` is set, in order.
-fn retain_flagged<T>(v: &mut Vec<T>, keep: &[bool]) {
-    debug_assert_eq!(v.len(), keep.len(), "one flag per element");
-    let mut flags = keep.iter();
-    v.retain(|_| *flags.next().unwrap_or(&false));
 }
 
 /// The consumer a fan-out installs on its input: it forwards each region to every live slot.
@@ -634,9 +504,10 @@ impl FanOutInput {
         };
         let shared = shared_rc.borrow();
         shared
-            .live_indices()
-            .filter(|&i| !shared.recurrence[i])
-            .map(|i| shared.consumers[i].clone())
+            .slots
+            .iter()
+            .filter(|s| s.live() && !s.recurrence)
+            .map(|s| s.consumer.clone())
             .collect()
     }
 }
@@ -716,18 +587,10 @@ impl FanOut {
         let shared = Rc::new(RefCell::new(FanOutShared {
             id: FanOutProducer::alloc_id(),
             producer: None,
-            consumers: Vec::new(),
-            release_guards: Vec::new(),
-            own: Vec::new(),
-            unannounced: Vec::new(),
-            recurrence: Vec::new(),
-            current_values: Vec::new(),
+            slots: Vec::new(),
             released: tiling.empty_guard(),
-            readers: Vec::new(),
-            positions: Vec::new(),
             retired: Vec::new(),
             handing_over: false,
-            subscribers: Vec::new(),
             reentrancy,
 
             source_producers: Vec::new(),
@@ -906,10 +769,12 @@ impl FanOut {
     /// output is not position-domained, which are one answer to the caller: there is no
     /// position to start above. A drive that finished the iteration is not one of those cases:
     /// the position it got to is kept past the universal release that closed it
-    /// ([`FanOutShared::positions`]).
+    /// ([`ReaderHistory::position`]).
     pub fn released_position_of(&self, reader: SlotReader) -> Option<Position> {
         let shared = self.shared.borrow();
-        shared.release_of(reader).and_then(|r| r.position.clone())
+        shared
+            .release_of(reader)
+            .and_then(|(_, h)| h.position.clone())
     }
 
     /// The most names one slot of this fan-out answers to, over its live, dead and retired
@@ -918,10 +783,11 @@ impl FanOut {
     pub(crate) fn most_names_of_a_slot(&self) -> usize {
         let shared = self.shared.borrow();
         shared
-            .readers
+            .slots
             .iter()
-            .chain(shared.retired.iter().map(|r| &r.readers))
-            .map(Vec::len)
+            .filter_map(|s| s.history.as_deref())
+            .chain(shared.retired.iter().map(|s| s.history.as_ref()))
+            .map(|h| h.names.len())
             .max()
             .unwrap_or(0)
     }
@@ -930,7 +796,7 @@ impl FanOut {
     /// slot served it.
     pub fn released_by(&self, reader: SlotReader) -> Option<TileGuard> {
         let shared = self.shared.borrow();
-        shared.release_of(reader).map(|r| r.guard.clone())
+        shared.release_of(reader).map(|(guard, _)| guard.clone())
     }
 
     /// Record that the readers this fan-out's slots served under the nodes `renamed` maps from
@@ -944,13 +810,9 @@ impl FanOut {
     /// [`OpConversionContext::keep_region`]: crate::interpreter::operator_conversion::OpConversionContext
     pub fn alias_readers(&self, renamed: &HashMap<NodeId, NodeId>, version: &Version) {
         let mut shared = self.shared.borrow_mut();
-        let shared = &mut *shared;
-        shared.drop_dead_names();
-        let lists = shared
-            .readers
-            .iter_mut()
-            .chain(shared.retired.iter_mut().map(|r| &mut r.readers));
-        for readers in lists {
+        for history in shared.histories_mut() {
+            let readers = &mut history.names;
+            drop_dead_names(readers);
             let aliases: Vec<Named> = readers
                 .iter()
                 .filter_map(|named| renamed.get(&named.reader.node))
@@ -1121,38 +983,55 @@ impl TileOperator for FanOutSlot {
         // number lives in the cell the producer holds, so `compact` can renumber.
         let slot = Rc::new(Cell::new(0usize));
         let shared_rc = self.shared();
+        let named = self.reader.is_some();
         let (seed, inherited) = {
             let mut shared = shared_rc.borrow_mut();
-            slot.set(shared.consumers.len());
-            // A slot subscribes once, so its name moves into the fan-out's record.
-            let (reader, predecessor) = self.reader.take().unzip();
-            // A reader that replaces one starts where that one released, and every other
-            // starts at what the fan-out has reclaimed.
-            let release = predecessor.flatten().and_then(|p| shared.release_of(p));
-            // The announcement names only the keys of the predecessor's own record. A slot that
-            // died before the handover starts past rows the fan-out reclaimed since, and its
-            // reader never received them, so announcing them would hide their loss.
-            let unannounced = release
+            slot.set(shared.slots.len());
+            let names = self.reader.take();
+            let previous = names
                 .as_ref()
-                .and_then(|release| Unannounced::new(release.own, self.tiling()));
-            let own = release.as_ref().map_or_else(
-                || self.tiling().empty_guard(),
-                |release| release.own.clone(),
-            );
+                .and_then(|(_, predecessor)| predecessor.and_then(|p| shared.release_of(p)));
+            let inherited = previous.map(|(guard, _)| guard.clone());
+            let seed = inherited.as_ref().unwrap_or(&shared.released).clone();
             debug_assert!(
-                unannounced.as_ref().is_none_or(|pending| {
-                    own.subsumes(&pending.region.guard(self.tiling()))
-                        && release.as_ref().is_some_and(|release| {
-                            release.guard.subsumes(&pending.region.guard(self.tiling()))
-                        })
-                }),
-                "a slot announces only keys its predecessor's own record names, and answers them \
-                 with no rows, so its release covers them: {:?} vs own {own:?}",
-                unannounced.as_ref().map(|pending| &pending.region),
+                seed.subsumes(&shared.released),
+                "a slot starts past the rows already reclaimed"
             );
-            let carried = release.map(|release| (release.guard.clone(), release.position.clone()));
-            let inherited = carried.as_ref().map(|(guard, _)| guard.clone());
-            let consumer: Box<dyn Consumer> = if unannounced.is_some() {
+            let history = names.map(|(name, _)| {
+                debug_assert!(
+                    shared
+                        .slots
+                        .iter()
+                        .filter(|slot| slot.live())
+                        .filter_map(|slot| slot.history.as_deref())
+                        .all(|history| !serves(&history.names, name.reader)),
+                    "one live slot of a fan-out serves each reader: {:?}",
+                    name.reader
+                );
+                let own = previous.map_or_else(
+                    || self.tiling().empty_guard(),
+                    |(_, history)| history.own.clone(),
+                );
+                let unannounced =
+                    previous.and_then(|(_, history)| Unannounced::new(&history.own, self.tiling()));
+                debug_assert!(
+                    unannounced.as_ref().is_none_or(|pending| {
+                        let keys = pending.region.guard(self.tiling());
+                        own.subsumes(&keys) && seed.subsumes(&keys)
+                    }),
+                    "a slot announces only inherited keys that it answers with no rows"
+                );
+                Box::new(ReaderHistory {
+                    names: vec![name],
+                    own,
+                    position: previous.and_then(|(_, history)| history.position.clone()),
+                    unannounced,
+                })
+            });
+            let consumer: Box<dyn Consumer> = if history
+                .as_ref()
+                .is_some_and(|history| history.unannounced.is_some())
+            {
                 Box::new(AnnounceInherited {
                     consumer,
                     shared: Rc::downgrade(&shared_rc),
@@ -1161,39 +1040,14 @@ impl TileOperator for FanOutSlot {
             } else {
                 consumer
             };
-            shared.consumers.push(Rc::new(RefCell::new(consumer)));
-            shared.unannounced.push(unannounced);
-            let (seed, position) = match carried {
-                Some((guard, at)) => {
-                    // The intersection ran over the predecessor's slot, so what it reclaimed
-                    // the predecessor had released. Otherwise the replacement would ask for
-                    // rows that are gone.
-                    debug_assert!(
-                        guard.subsumes(&shared.released),
-                        "a replaced reader's release covers what the fan-out reclaimed: \
-                         {guard:?} vs {:?}",
-                        shared.released
-                    );
-                    (guard, at)
-                }
-                None => (shared.released.clone(), None),
-            };
-            debug_assert!(
-                reader.as_ref().is_none_or(|named| shared
-                    .live_indices()
-                    .all(|i| !serves(&shared.readers[i], named.reader))),
-                "one live slot of a fan-out serves each reader: {:?}",
-                reader.as_ref().map(|named| named.reader)
-            );
-            shared.release_guards.push(seed.clone());
-            shared.own.push(own);
-            shared.readers.push(reader.into_iter().collect());
-            shared.positions.push(position);
-            shared.current_values.push(self.current_values);
-            shared
-                .recurrence
-                .push(matches!(self.hold, FanHold::Recurrence { .. }));
-            shared.subscribers.push(Rc::downgrade(&slot));
+            shared.slots.push(Subscription {
+                subscriber: Rc::downgrade(&slot),
+                consumer: Rc::new(RefCell::new(consumer)),
+                release: seed.clone(),
+                history,
+                recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
+                current_values: self.current_values,
+            });
             (seed, inherited)
         }; // borrow released here before we might call input.subscribe
 
@@ -1279,6 +1133,7 @@ impl TileOperator for FanOutSlot {
             // way this slot does: a recurrence's producer must not own it
             // either.
             hold: self.hold.clone(),
+            named,
             slot,
             inherited,
         })
@@ -1294,10 +1149,9 @@ struct FanOutProducer {
     /// Shared state (consumers + release guards), held the same way the slot
     /// this producer came from holds it — see [`FanHold`].
     hold: FanHold,
-    /// This producer's index into `shared.consumers` and `shared.release_guards`,
-    /// and the token that keeps its slot counted for as long as the producer
-    /// exists — one object, since the index *is* the subscription's identity.
-    /// Written by [`FanOutShared::compact`]. See [`FanOutShared::subscribers`].
+    /// Anonymous producers can release without locking the slots again to record reload history.
+    named: bool,
+    /// Index rewritten at compaction. Its strong token keeps the subscription live.
     // shared-state-ok: which slot this subscription owns — bookkeeping between a
     // producer and the fan-out it subscribed to, not a back channel for data. No
     // tile, tile guard, or program value passes through it; a producer only reads
@@ -1325,21 +1179,29 @@ impl TileProducer for FanOutProducer {
     impl_producer_base!();
 
     /// Release as every producer does, then record the argument as the reader gave it in the
-    /// slot's [`own`](FanOutShared::own) record and its
-    /// [announcement](FanOutShared::unannounced). The slot's obsolete guard starts at the
+    /// slot's [`own`](ReaderHistory::own) record and its
+    /// [announcement](ReaderHistory::unannounced). The slot's obsolete guard starts at the
     /// inherited release, so a release that names only inherited keys reaches no
     /// [`release_impl`](TileProducer::release_impl), and one that completes the inherited release
     /// reaches it as the universal guard. The records take the argument in both cases, because
     /// the reader released that region and no more.
     fn release(&mut self, obsolete_guard: TileGuard) {
+        if !self.named {
+            accumulate_release(self, obsolete_guard);
+            return;
+        }
         accumulate_release(self, obsolete_guard.clone());
         let shared_rc = self.shared();
         let mut shared = shared_rc.borrow_mut();
         let index = self.index();
         let tiling = self.tiling();
-        shared.own[index] = shared.own[index].union(&obsolete_guard).closed_over(tiling);
-        if let Some(pending) = shared.unannounced[index].take() {
-            shared.unannounced[index] = pending.after(&obsolete_guard, tiling);
+        let history = shared.slots[index]
+            .history
+            .as_mut()
+            .expect("a named subscription has reader history");
+        history.own = history.own.union(&obsolete_guard).closed_over(tiling);
+        if let Some(pending) = history.unannounced.take() {
+            history.unannounced = pending.after(&obsolete_guard, tiling);
         }
     }
 
@@ -1535,7 +1397,7 @@ impl TileProducer for FanOutProducer {
         // Filter by the stored obsolete guard. Because upstream retains data according to the
         // intersection of all obsolete guards, it may have more data than this specific consumer
         // is interested in.
-        let guard = shared_rc.borrow().release_guards[self.index()].clone();
+        let guard = shared_rc.borrow().slots[self.index()].release.clone();
         trace!("{} removing {guard:?} from {result:?}", self.name());
         result.remove_guarded(guard);
         result.restrict_to(&projection, self.tiling());
@@ -1550,37 +1412,39 @@ impl TileProducer for FanOutProducer {
         // would forget previously-released ranges, causing FanOutSlot to
         // re-deliver data that a consumer has already released.
         let index = self.index();
-        let accumulated = shared.release_guards[index].union(&obsolete_guard);
+        let accumulated = shared.slots[index].release.union(&obsolete_guard);
         trace!(
             "{} slot {index} accumulate {:?} + {obsolete_guard:?} = {accumulated:?}",
             self.name(),
-            shared.release_guards[index]
+            shared.slots[index].release
         );
         // The slot's position rises to the last position of whichever of its accumulated
         // release and this increment is a prefix: a drive that releases position by position
         // releases no prefix each time but accumulates one, and a release of keys absent above
         // the drive's cursor leaves the accumulated release no prefix while the drive's own
         // increments still are.
-        let domain = self.tiling().domain_extent();
-        let through = |guard: &TileGuard| match guard {
-            TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                match pred.as_prefix_in(domain.as_ref()) {
-                    Some(Prefix::Through(position)) => Some(position),
-                    _ => None,
+        if let Some(history) = shared.slots[index].history.as_mut() {
+            let domain = self.tiling().domain_extent();
+            let through = |guard: &TileGuard| match guard {
+                TileGuard::Function(FunctionGuard::Domain(pred)) => {
+                    match pred.as_prefix_in(domain.as_ref()) {
+                        Some(Prefix::Through(position)) => Some(position),
+                        _ => None,
+                    }
                 }
-            }
-            _ => None,
-        };
-        let position = through(&accumulated).max(through(&obsolete_guard));
-        shared.positions[index] = shared.positions[index].clone().max(position);
-        shared.release_guards[index] = accumulated;
+                _ => None,
+            };
+            let position = through(&accumulated).max(through(&obsolete_guard));
+            history.position = history.position.clone().max(position);
+        }
+        shared.slots[index].release = accumulated;
         drop(shared);
         release_shared(&shared_rc);
     }
 }
 
 /// The keys a slot's predecessor released whole that its reader has not released
-/// ([`FanOutShared::unannounced`]), which [`AnnounceInherited`] adds to each delivery.
+/// ([`ReaderHistory::unannounced`]), which [`AnnounceInherited`] adds to each delivery.
 ///
 /// It names keys alone ([`Projection::keys_named_whole`]). The part of the predecessor's release
 /// that names cells beneath keys, such as the fields of a record released before their row, is
@@ -1630,14 +1494,14 @@ impl Unannounced {
 /// including one the slot's inherited release already covers. Until then each delivery costs one
 /// [`Projection::union`].
 ///
-/// Only the predecessor's own record is announced ([`FanOutShared::own`]). Rows the fan-out
+/// Only the predecessor's own record is announced ([`ReaderHistory::own`]). Rows the fan-out
 /// reclaimed after a predecessor died, which that predecessor never received, stay unannounced,
 /// so their loss leaves the run unfinished rather than finishing it without them.
 struct AnnounceInherited {
     consumer: Box<dyn Consumer>,
     shared: Weak<RefCell<FanOutShared>>,
     /// The slot's number, which [`FanOutShared::compact`] rewrites. It is weak, as
-    /// [`FanOutShared::subscribers`] is, because the slot dies with its producer.
+    /// [`Subscription::subscriber`] is, because the slot dies with its producer.
     // shared-state-ok: the slot number `FanOutProducer::slot` holds, read here to index the
     // fan-out's record of this slot; no tile, tile guard or program value passes through it.
     slot: Weak<Cell<usize>>,
@@ -1656,8 +1520,10 @@ impl Consumer for AnnounceInherited {
             self.shared.upgrade(),
             self.slot.upgrade(),
         ) {
-            (true, Some(shared), Some(slot)) => shared.borrow().unannounced[slot.get()]
+            (true, Some(shared), Some(slot)) => shared.borrow().slots[slot.get()]
+                .history
                 .as_ref()
+                .and_then(|h| h.unannounced.as_ref())
                 .map(|pending| region.union(&pending.region)),
             _ => None,
         };
@@ -1675,8 +1541,8 @@ fn release_shared(shared_rc: &Rc<RefCell<FanOutShared>>) {
     // been dropped never releases again, so counting its guard would hold the intersection
     // wherever that subscriber left it and the input would retain everything from there on.
     let mut guards = shared
-        .counted_indices()
-        .map(|i| &shared.release_guards[i])
+        .counted_slots()
+        .map(|slot| &slot.release)
         .chain(shared.retired.iter().map(|r| &r.guard));
     let Some(first) = guards.next() else {
         return;
@@ -2300,7 +2166,7 @@ mod tests {
         let mut second = fan
             .slot()
             .subscribe(tiling.empty_guard(), Box::new(|| {}), &mut cx);
-        assert_eq!(fan.shared.borrow().subscribers.len(), 2);
+        assert_eq!(fan.shared.borrow().slots.len(), 2);
 
         // Distinguish the survivor's guard from the empty one the dead slot holds.
         let mine = TileGuard::Scalar(Predicate::True);
@@ -2310,13 +2176,13 @@ mod tests {
         fan.reopen();
 
         let shared = fan.shared.borrow();
-        assert_eq!(shared.subscribers.len(), 1, "the dead slot is gone");
-        assert_eq!(shared.consumers.len(), 1, "consumers stay parallel");
-        assert_eq!(shared.release_guards.len(), 1, "guards stay parallel");
-        drop(shared);
+        assert_eq!(shared.slots.len(), 1, "the dead slot is gone");
+        assert!(
+            shared.slots[0].history.is_none(),
+            "anonymous readers keep no reload history"
+        );
         assert_eq!(
-            fan.shared.borrow().release_guards[0],
-            mine,
+            shared.slots[0].release, mine,
             "the survivor's guard moved with it, and it reads its new slot"
         );
     }
@@ -2537,9 +2403,10 @@ mod tests {
         let consumer = fan
             .shared
             .borrow()
-            .consumers
+            .slots
             .last()
             .expect("the slot registered a consumer")
+            .consumer
             .clone();
         (read, consumer)
     }
@@ -2597,11 +2464,7 @@ mod tests {
         fan.settle_handover();
         drop(ahead);
         fan.reopen();
-        assert_eq!(
-            fan.shared.borrow().subscribers.len(),
-            2,
-            "the dead slot is gone"
-        );
+        assert_eq!(fan.shared.borrow().slots.len(), 2, "the dead slot is gone");
 
         assert_eq!(
             delivered(&first_consumer, &first_arrivals, &key(6)),
@@ -2968,7 +2831,11 @@ mod tests {
         fan.alias_readers(&HashMap::from([(first.node, second)]), &v2);
         fan.alias_readers(&HashMap::from([(second, third)]), &v3);
         let names = |fan: &FanOut| -> Vec<NodeId> {
-            fan.shared.borrow().readers[0]
+            fan.shared.borrow().slots[0]
+                .history
+                .as_ref()
+                .unwrap()
+                .names
                 .iter()
                 .map(|named| named.reader.node)
                 .collect()
@@ -3063,7 +2930,7 @@ mod tests {
             .slot()
             .subscribe(tiling.empty_guard(), Box::new(|| {}), &mut cx);
         assert_eq!(
-            fan.shared.borrow().release_guards[0],
+            fan.shared.borrow().slots[0].release,
             TileGuard::Scalar(Predicate::True),
             "the late subscriber inherits the release rather than starting at nothing"
         );

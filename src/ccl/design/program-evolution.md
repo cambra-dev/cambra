@@ -674,10 +674,11 @@ dropping data that operator has not finished with.
 
 ### Guards intersect at a fan-out
 
-A fan-out holds one release guard per subscriber slot and intersects them before releasing upstream.
+A fan-out holds one slot record per subscription and intersects their release guards before releasing upstream.
+Only slots with named readers keep release history for a replacement.
 A slot whose producer is gone is skipped, both when notifying and when intersecting, so a departed
 subscriber does not pin the intersection where it stopped. A producer addresses its guard by slot
-number, so the number lives in a `Cell` the producer and the registry share. `FanOut::reopen` drops
+number, so the producer and registry share an atomic slot index. `FanOut::reopen` drops
 the dead slots and writes each survivor its new number. Without that, the slot list would grow by
 one dead entry per replaced subscriber on every reload, and both the notify walk and the
 intersection scan it (`reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest`).
@@ -743,7 +744,7 @@ covers, and the keys leave it as the reader's accumulated release names them who
 (`an_announcement_shrinks_with_each_increment_the_reader_releases`).
 
 The announced keys are those the predecessor's own record names whole
-(`FanOutShared::own`, `Projection::keys_named_whole`). A slot's own record is what its reader
+(`ReaderHistory::own`, `Projection::keys_named_whole`). A slot's own record is what its reader
 released, together with the own record of the slot it replaced. A pushed region is a region of
 keys, so cells the predecessor released beneath a key, such as some fields of a record's rows, are
 not announced (`an_announcement_names_the_keys_a_release_of_cells_leaves_whole`). A slot that died
@@ -1338,7 +1339,7 @@ Registrations for a compiled version end when its producer graph is retired. Fan
 weak ownership; sources track producer release records; sink operators hold their consumers
 weakly.
 
-- **Fan-out slots.** `FanOutShared::subscribers` holds a weak reference per slot, and the strong
+- **Fan-out slots.** Each entry in `FanOutShared::slots` holds a weak reference, and the strong
   side lives in the `FanOutProducer` that slot handed out. A dead slot is skipped and renumbered per
   [Guards intersect at a fan-out](#guards-intersect-at-a-fan-out).
 - **Source release records.** `IterateExtent` registers each producer with the sources it reads
