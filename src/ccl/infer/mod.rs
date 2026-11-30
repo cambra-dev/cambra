@@ -158,7 +158,7 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             Type::Base(_)
             | Type::UIntRange(_)
             | Type::Hole
-            | Type::BarrierVar(_)
+            | Type::BarrierHole(_)
             | Type::SharedHole(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
@@ -1064,7 +1064,7 @@ fn unavailable_contracts(tree: &Expr) -> HashSet<Name> {
                 Type::Hole
                     | Type::Infer(_)
                     | Type::Undetermined(_)
-                    | Type::BarrierVar(_)
+                    | Type::BarrierHole(_)
                     | Type::SharedHole(_)
                     | Type::BoundedHole(_)
             )
