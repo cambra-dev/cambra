@@ -678,7 +678,7 @@ A fan-out holds one slot record per subscription and intersects their release gu
 Only slots with named readers keep release history for a replacement.
 A slot whose producer is gone is skipped, both when notifying and when intersecting, so a departed
 subscriber does not pin the intersection where it stopped. A producer addresses its guard by slot
-number, so the producer and registry share an atomic slot index. `FanOut::reopen` drops
+number, so the producer and registry share a slot index. `FanOut::reopen` drops
 the dead slots and writes each survivor its new number. Without that, the slot list would grow by
 one dead entry per replaced subscriber on every reload, and both the notify walk and the
 intersection scan it (`reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest`).
