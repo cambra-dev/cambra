@@ -1147,14 +1147,14 @@ impl MapAggregateState {
         let kind = &self.kind;
         // Completion is per path. An inner group can be complete while its enclosing
         // collections remain open; `complete` combines the statements at every level.
-        let mut entries: Vec<(Vec<Value>, Tile)> = self
+        let mut entries: Vec<(&[Value], &Tile)> = self
             .accumulators
             .iter()
-            .map(|(path, acc)| (path.clone(), acc.tile().clone()))
+            .map(|(path, acc)| (path.as_slice(), acc.tile()))
             .collect();
         // Sorted so the outermost column stays ordered and a parent's children sit
         // contiguously, which is what rebuilding the offsets assumes.
-        entries.sort_by(|a, b| compare_paths(&a.0, &b.0));
+        entries.sort_by(|a, b| compare_paths(a.0, b.0));
         // A Sole group can be present before its member arrives. An empty accumulator
         // contributes no value row, so it cannot contribute a key or terminal flag either.
         entries.retain(|(path, acc)| {
@@ -1177,7 +1177,7 @@ impl MapAggregateState {
         // One accumulator per key, run together in path order: a scalar fold's rows are a
         // column, and `Sole`'s are the elements' own levels.
         let mut accumulator = output_tiling.empty_at_no_rows();
-        for (_, acc) in &entries {
+        for &(_, acc) in &entries {
             accumulator.merge_rows(acc.clone());
         }
         let aggregation = Tile::Aggregation {
@@ -1185,7 +1185,7 @@ impl MapAggregateState {
             accumulator: Box::new(accumulator),
             terminal: ColumnValue::Bools(terminal),
         };
-        let mut paths: Vec<&[Value]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
+        let mut paths: Vec<&[Value]> = entries.iter().map(|&(path, _)| path).collect();
         paths.extend(
             self.keys_with_nothing_beneath
                 .iter()
