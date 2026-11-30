@@ -3370,6 +3370,27 @@ impl Capabilities {
         }
     }
 
+    /// Map a union's parts and the types each part catches.
+    pub(crate) fn map_children(
+        &self,
+        mut f: impl FnMut(
+            &Capabilities,
+            Option<&[crate::ccl::Type]>,
+        ) -> (Capabilities, Option<Rc<[crate::ccl::Type]>>),
+    ) -> Capabilities {
+        let Repr::Children(children) = self.repr() else {
+            unreachable!("only a capability union has children");
+        };
+        Capabilities(Rc::new(Repr::Children(Children::new(
+            children
+                .parts
+                .iter()
+                .map(|(part, catches)| f(part, catches.as_deref()))
+                .collect(),
+            children.begin,
+        ))))
+    }
+
     /// This with each variable it reads replaced by `f`'s answer, a union's parts included: a
     /// clone takes its use's copies of a definition's variables
     /// ([`crate::ccl::infer::solver::scheme`]'s `freshen_expr_type_slots`).
@@ -3831,37 +3852,6 @@ pub fn own_state_as_module(
     ty.walk_children_mut(|child| own_state_as_module(vars, child, own));
 }
 
-/// The highest level of a capability variable standing at an input of `ty`: in a function type
-/// at a negative position, as a parameter's type is. A definition whose parameter's clause is
-/// left open by its body is polymorphic in it, as it is in an open type
-/// (`docs/chl-spec.md`, "Writing requirements and effects"), and `type_level` leaves capabilities
-/// out.
-pub fn input_capability_level(solver: &Solver, ty: &crate::ccl::Type) -> Level {
-    fn go(solver: &Solver, ty: &crate::ccl::Type, positive: bool) -> Level {
-        match ty {
-            crate::ccl::Type::Fun {
-                domain,
-                codomain,
-                capabilities,
-                ..
-            } => {
-                let own = match capabilities.repr() {
-                    Repr::Var(v) if !positive => v.level(solver),
-                    _ => 0,
-                };
-                own.max(go(solver, domain, !positive))
-                    .max(go(solver, codomain, positive))
-            }
-            other => {
-                let mut level = 0;
-                other.walk_children(|child| level = level.max(go(solver, child, positive)));
-                level
-            }
-        }
-    }
-    go(solver, ty, true)
-}
-
 impl crate::ccl::infer::solver::held::HoldsSolverState for Capabilities {
     fn walk_held(&self, v: &mut dyn crate::ccl::infer::solver::held::HeldVisitor) {
         use crate::ccl::infer::solver::held::Held;
@@ -4018,9 +4008,12 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for CapabilitySet {
 impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
     fn walk_held(&self, v: &mut dyn crate::ccl::infer::solver::held::HeldVisitor) {
         use crate::ccl::infer::solver::held::Held;
-        self.0.walk_held(v);
         if let Some(order) = &self.1 {
             v.held(Held::Ordering(self.clone()));
+            if !v.enter_ordering(self) {
+                return;
+            }
+            self.0.walk_held(v);
             order.positions.walk_held(v);
             if let Some(iter) = &order.iter {
                 iter.walk_held(v);
@@ -4029,6 +4022,8 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
             for assumption in &order.assumptions {
                 assumption.walk_held(v);
             }
+        } else {
+            self.0.walk_held(v);
         }
     }
     fn rewrite_held(&mut self, m: &mut dyn crate::ccl::infer::solver::held::HeldRewriter) -> bool {

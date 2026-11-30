@@ -3681,17 +3681,20 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// The checks on `Mut` and `Feed` places that need the resolved tree. A place type stands only
 /// as the whole type of a declaration or a parameter, or as a function type's parameter
 /// ([`crate::ccl::place::visit_places`], which lowering applies to written types), and a
-/// `Mut(V)` or `Feed(V)` is well-formed only if no function type in `V` acts on a place. A `&` reaches only
-/// a parameter that borrows, one call reaches an exclusive place at most once
+/// `Mut(V)` or `Feed(V)` is well-formed only if no function type in `V` acts on a place. A `&`
+/// reaches only a parameter that borrows, one call reaches an exclusive place at most once
 /// ([`exclusive_borrows`]), and a function writes no induction variable it captures
 /// ([`captured_induction_writes`]). The rules a node's own typing decides, a binding holding a
 /// place, a missing `&`, a feed target that is no place, are refused where the node is emitted,
 /// before any mismatch it would also meet. See `src/ccl/design/mutability.md`, "`Feed` is a CCL
 /// type".
-pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
-    debug_assert_no_mut_var_let(expr);
-    let mut errors = Vec::new();
-    let mut places = HashMap::new();
+///
+/// The rules hold of every definition, whether or not a use clones it. `expr` holds the clones,
+/// and `checked_alone` holds each generalized definition as inference checked it alone
+/// (`src/ccl/design/type-inference.md`, "Checking a definition alone"). A definition reads
+/// places declared outside it. Every binder is bound at one site, so one map from each name to
+/// its place's kind serves every tree.
+pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<LocatedInferError>> {
     fn collect_places(expr: &Expr, places: &mut HashMap<Name, crate::ccl::place::PlaceKind>) {
         expr.walk_binders(|binding| {
             if let Some(place) = binding.ty.as_place() {
@@ -3700,19 +3703,29 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
         });
         expr.walk_children(|child| collect_places(child, places));
     }
-    collect_places(expr, &mut places);
-    check_places_go(expr, false, &mut errors);
-    exclusive_borrows(expr, &places, &mut errors);
-    captured_induction_writes(expr, &places, &mut errors);
-    // A function returning a mutable variable carries it at the lambda, its binding and each
-    // use, so a nested `Mut` is reported once per value.
-    let (nested, mut errors): (Vec<_>, Vec<_>) = errors.into_iter().partition(|e| {
-        matches!(
-            e.error,
-            InferError::MutInCompositeType { .. } | InferError::PlaceValueActsOnPlace { .. }
-        )
-    });
-    errors.extend(one_per_value(expr, nested));
+    let trees = || std::iter::once(expr).chain(checked_alone);
+    let mut places = HashMap::new();
+    for tree in trees() {
+        collect_places(tree, &mut places);
+    }
+    let mut errors = Vec::new();
+    for tree in trees() {
+        debug_assert_no_mut_var_let(tree);
+        let mut found = Vec::new();
+        check_places_go(tree, false, &mut found);
+        exclusive_borrows(tree, &places, &mut found);
+        captured_induction_writes(tree, &places, &mut found);
+        // A function returning a mutable variable carries it at the lambda, its binding and
+        // each use, so a nested `Mut` is reported once per value.
+        let (nested, found): (Vec<_>, Vec<_>) = found.into_iter().partition(|e| {
+            matches!(
+                e.error,
+                InferError::MutInCompositeType { .. } | InferError::PlaceValueActsOnPlace { .. }
+            )
+        });
+        errors.extend(found);
+        errors.extend(one_per_value(tree, nested));
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -4097,7 +4110,7 @@ mod tests {
             body,
         )
         .with_ty(Type::Base(BaseType::Unit));
-        assert!(check_places(&program).is_ok());
+        assert!(check_places(&program, &[]).is_ok());
     }
 
     #[test]

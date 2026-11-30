@@ -961,14 +961,25 @@ fn freshen_capabilities(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Capabilities {
-    capabilities.map_leaves(&mut |leaf| match leaf.repr() {
+    match capabilities.repr() {
         Repr::Var(v) => Capabilities::var(freshen_handle(solver, lim, v, target, cache)),
         Repr::Known(set) => {
             Capabilities::known(freshen_capability_set(solver, lim, set, target, cache))
         }
-        Repr::Written(_) => leaf.clone(),
-        Repr::Children(_) => unreachable!("`map_leaves` hands over no union"),
-    })
+        Repr::Written(_) => capabilities.clone(),
+        Repr::Children(_) => capabilities.map_children(|part, catches| {
+            let part = freshen_capabilities(solver, lim, part, target, cache);
+            let catches = catches.map(|types| {
+                Rc::from(
+                    types
+                        .iter()
+                        .map(|ty| freshen_above(solver, lim, ty, target, cache))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            (part, catches)
+        }),
+    }
 }
 
 /// A known capability set's copy: its requirements and raised types freshened, as a copied
@@ -1005,58 +1016,31 @@ fn freshen_capability_set(
             (c.uid, c)
         })
         .collect();
+    copy.params = copy
+        .params
+        .into_iter()
+        .map(|mut p| {
+            p.except = p
+                .except
+                .into_iter()
+                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+                .collect();
+            p
+        })
+        .collect();
+    copy.tops = copy
+        .tops
+        .into_iter()
+        .map(|mut top| {
+            top.except = top
+                .except
+                .into_iter()
+                .map(|item| freshen_filter_item(solver, lim, item, target, cache))
+                .collect();
+            top
+        })
+        .collect();
     copy
-}
-
-/// The level of what `capabilities` hold that freshening copies ([`freshen_level`]): a variable's
-/// own, and within a known set the highest of its raised types', its requirements' and its
-/// variables'. An ordering requirement is copied wherever freshening reaches it, so a set holding
-/// one is above every cutoff.
-fn capabilities_level(solver: &mut Solver, capabilities: &Capabilities) -> Level {
-    let mut level = 0;
-    capabilities.map_leaves(&mut |leaf| {
-        level = level.max(match leaf.repr() {
-            Repr::Var(v) => v.level(solver),
-            Repr::Known(set) => {
-                if set.requires.iter().any(|r| r.ordering().is_some()) {
-                    Level::MAX
-                } else {
-                    let raised = set.causes.iter().map(|e| match e {
-                        crate::ccl::capabilities::Effect::Raise(raised) => {
-                            freshen_level(solver, &raised.ty)
-                        }
-                        _ => 0,
-                    });
-                    let raised = raised.collect::<Vec<_>>().into_iter().max().unwrap_or(0);
-                    let vars = set
-                        .vars
-                        .values()
-                        .map(|v| v.level(solver))
-                        .max()
-                        .unwrap_or(0);
-                    let requirements = set
-                        .requires
-                        .iter()
-                        .map(|r| {
-                            let r = r.requirement();
-                            r.args
-                                .iter()
-                                .chain(r.assoc.iter().map(|(_, t)| t))
-                                .chain(r.binders.iter().map(|(_, t)| t))
-                                .map(|t| freshen_level(solver, t))
-                                .max()
-                                .unwrap_or(0)
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    raised.max(vars).max(requirements)
-                }
-            }
-            Repr::Written(_) | Repr::Children(_) => 0,
-        });
-        leaf.clone()
-    });
-    level
 }
 
 /// `filter`, an edge of a copied capability variable's, as the copy's edge: it waits on the
@@ -1487,13 +1471,8 @@ fn freshen_handle<K: HeldKind + Clone>(
 /// cutoff, and an ordering requirement or an obligation, which has no level, wherever freshening
 /// reaches it. A funkind variable lowering minted is the program's, not a run's: it stands at
 /// level 0, so a copy keeps it.
-fn held_above(solver: &mut Solver, lim: Level, held: &Held) -> bool {
-    match held {
-        Held::Infer(v) => v.level(solver) > lim,
-        Held::FunKind(k) => k.level(solver) > lim,
-        Held::Capability(c) => c.level(solver) > lim,
-        Held::Ordering(_) | Held::Obligation(_) => true,
-    }
+fn held_above(solver: &Solver, lim: Level, held: &Held) -> bool {
+    held.level(solver).is_none_or(|level| level > lim)
 }
 
 /// A copy of a funkind variable carries its construction stamp, its binders renamed and every
@@ -1664,82 +1643,18 @@ impl Copied for FunKind {
     }
 }
 
-/// The highest level of any inference variable **reachable** in `ty` — including
-/// the ones inside refinement predicates' own type slots.
+/// The level freshening compares with its cutoff: the highest level of the solver state `ty`
+/// holds that an instantiation copies ([`super::levels::copy_level`]). That is every type,
+/// funkind and capability variable, those in a capability set's payloads and in a held term's
+/// type slots included, and each channel domain's introduction level. A trait obligation or an
+/// ordering requirement has no level, and each use copies it, so a type holding one stands at
+/// [`Level::MAX`] and is always walked.
 ///
-/// This is deliberately *not* [`type_level`], and the difference is the whole
-/// point. The two answer different questions:
-///
-/// * [`type_level`] asks "does this participate in the lattice above `lim`?", for
-///   extrusion, bound-recording scope, and let-generalization. A refinement is
-///   lattice-blind, so it defers to its base and the predicate is correctly
-///   invisible; a `ChanDom` reports 0 so a rigid atom flows through bounds
-///   unchanged. Both are load-bearing there.
-/// * Freshening asks "does this contain a variable I must **copy**?" A predicate
-///   carries real type slots holding real quantified variables, so for *this*
-///   question they count.
-///
-/// Sharing one function between the two is what let an unfreshened predicate into
-/// a specialization clone: `type_level` reports the base's level for a nested
-/// refinement, so a type whose only above-`lim` content lives in a predicate
-/// short-circuits and is returned verbatim — still pointing at the definition's
-/// live inference variables, which `src/ccl/design/type-inference.md`
-/// ("3.1 Let-Polymorphism is Freshening (Instantiation)") states it must not.
-/// The symptom is a duplicate specialization: the clone reaches the same
-/// generalized `let` twice, once through freshened variables and once through
-/// the definition's own.
-fn freshen_level(solver: &mut Solver, ty: &Type) -> Level {
-    fn predicate_level(solver: &mut Solver, expr: &TypedExpr) -> Level {
-        let mut lvl = 0;
-        expr.walk_type_slots(|t| lvl = lvl.max(freshen_level(solver, t)));
-        expr.walk_children(|c| lvl = lvl.max(predicate_level(solver, c)));
-        lvl
-    }
-    // One walk, not `type_level` plus a second descent: `walk_children` already
-    // reaches every structural position, so the only thing to add is the
-    // predicate it documents itself as skipping. A `ChanDom` reports its stored
-    // introduction level, where `type_level` reports 0: a channel minted inside the
-    // definition is quantified, and [`freshen_above`] renames it. A history whose value
-    // reads its key holds one in a predicate, as the key binder's type, beside
-    // nothing else to freshen.
-    let mut lvl = match ty {
-        Type::Infer(v) => v.level(solver),
-        // A declared parameter, in an annotation slot a clone copies, is a name the
-        // solver never reads; normalization replaced it where the right-hand side was
-        // emitted.
-        Type::Param(param) => param.opened_at.unwrap_or(0),
-        // An application of an opened family parameter is quantified with its parameter,
-        // and its terms hold type slots as a predicate does.
-        Type::FamilyApp(app) => app
-            .args
-            .iter()
-            .map(|a| predicate_level(solver, &a.term))
-            .fold(app.param.opened_at.unwrap_or(0), Level::max),
-        Type::ChanDom(_, l) => l.0,
-        // A function's capabilities and kind are copied like any state above the cutoff, so a
-        // type whose only quantified content is either is not returned verbatim: each use would
-        // add what its arguments bring to the definition's own variables.
-        Type::Fun {
-            capabilities,
-            fun_kind,
-            ..
-        } => {
-            let kind = match fun_kind {
-                FunKind::Var(k) => k.level(solver),
-                _ => 0,
-            };
-            capabilities_level(solver, capabilities).max(kind)
-        }
-        _ => 0,
-    };
-    for r in ty.refinements() {
-        lvl = lvl.max(predicate_level(solver, &r.predicate));
-    }
-    if let Type::WitnessProjection(p) = ty {
-        lvl = lvl.max(predicate_level(solver, &p.term));
-    }
-    ty.walk_children(|c| lvl = lvl.max(freshen_level(solver, c)));
-    lvl
+/// [`type_level`](super::type_level) is the bound's question instead: the level a bound holding
+/// `ty` must stand at, which a held term's slots and a channel's level do not raise
+/// ([`super::levels::bound_level`]).
+fn freshen_level(solver: &Solver, ty: &Type) -> Level {
+    super::levels::copy_level(solver, ty)
 }
 
 /// Whether `ty` holds an application of an opened family parameter.

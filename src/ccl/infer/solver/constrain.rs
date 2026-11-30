@@ -31,11 +31,11 @@ use crate::ccl::{
 };
 
 use super::barrier::EdgeReport;
-use super::extrusion_level;
 use super::smt::{ScopeEnv, SmtError};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
 };
+use super::type_level;
 use crate::ccl::FieldKey;
 
 // ---------------------------------------------------------------------------
@@ -2681,7 +2681,7 @@ fn constrain_go_impl(
         (Type::Infer(barrier), rhs)
             if barrier.is_barrier()
                 && !is_ordinary_var(rhs)
-                && extrusion_level(solver, rhs) <= barrier.level(solver) =>
+                && type_level(solver, rhs) <= barrier.level(solver) =>
         {
             let bound = Bound::edge(solver, sl.clone(), rhs.clone(), sr.clone())
                 .with_origin(cache.origins.1);
@@ -2697,7 +2697,7 @@ fn constrain_go_impl(
         (lhs, Type::Infer(barrier))
             if barrier.is_barrier()
                 && !is_ordinary_var(lhs)
-                && extrusion_level(solver, lhs) <= barrier.level(solver) =>
+                && type_level(solver, lhs) <= barrier.level(solver) =>
         {
             let bound = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
                 .with_origin(cache.origins.0);
@@ -2723,9 +2723,7 @@ fn constrain_go_impl(
         // existing lower (`low.ty‹low.ty_subst› <: V‹low.self_subst›`) against
         // the new upper by bridging the holder gap and composing **forward**
         // onto the two content sides.
-        (Type::Infer(lv), _)
-            if !lv.is_barrier() && extrusion_level(solver, rhs) <= lv.level(solver) =>
-        {
+        (Type::Infer(lv), _) if !lv.is_barrier() && type_level(solver, rhs) <= lv.level(solver) => {
             // The content side keeps what can act on `rhs` (`Subst::acting_on_type`).
             let sr = &sr.acting_on_type(solver, rhs);
             let lows = {
@@ -2835,9 +2833,7 @@ fn constrain_go_impl(
         // edge's forward morphism was reconstructed by inverting its stored
         // inverse, and a non-invertible discharge degraded to `id` twice over.
         // Here the forward morphism is read directly off the edge.
-        (_, Type::Infer(rv))
-            if !rv.is_barrier() && extrusion_level(solver, lhs) <= rv.level(solver) =>
-        {
+        (_, Type::Infer(rv)) if !rv.is_barrier() && type_level(solver, lhs) <= rv.level(solver) => {
             // The content side keeps what can act on `lhs` (`Subst::acting_on_type`).
             let sl = &sl.acting_on_type(solver, lhs);
             let ups = {
@@ -2979,7 +2975,7 @@ fn constrain_go_impl(
         // lifted: below its level no use has substituted for it, so carrying one
         // down is the parameter escaping its definition.
         (Type::Infer(lv), _) => {
-            if let Some(param) = escaping_param(rhs, lv.level(solver)) {
+            if let Some(param) = super::levels::escaping_param(solver, rhs, lv.level(solver)) {
                 return Err(ConstrainError::TypeParamEscapes { param });
             }
             let new_rhs = extrude(
@@ -2992,7 +2988,7 @@ fn constrain_go_impl(
             constrain_go(solver, lhs, &new_rhs, sl, sr, cache, scope)
         }
         (_, Type::Infer(rv)) => {
-            if let Some(param) = escaping_param(lhs, rv.level(solver)) {
+            if let Some(param) = super::levels::escaping_param(solver, lhs, rv.level(solver)) {
                 return Err(ConstrainError::TypeParamEscapes { param });
             }
             let new_lhs = extrude(
@@ -3326,8 +3322,8 @@ fn record_guarded_upper(
     scope: &dyn ScopeEnv,
 ) -> Result<(), ConstrainError> {
     // An upper bound sits at or below its holder's level, as the upper-bound arm keeps it.
-    let rhs = if extrusion_level(solver, rhs) > lv.level(solver) {
-        if let Some(param) = escaping_param(rhs, lv.level(solver)) {
+    let rhs = if type_level(solver, rhs) > lv.level(solver) {
+        if let Some(param) = super::levels::escaping_param(solver, rhs, lv.level(solver)) {
             return Err(ConstrainError::TypeParamEscapes { param });
         }
         extrude(
@@ -3507,27 +3503,6 @@ fn is_ordinary_var(ty: &Type) -> bool {
     matches!(ty, Type::Infer(v) if !v.is_barrier())
 }
 
-/// A type parameter in `ty`'s structure opened above `target_level`, if one is: the
-/// parameter an edge to a variable at `target_level` would carry out of its
-/// definition. Variables are not entered; an edge reaching one records the
-/// parameter on that variable, where the same check meets it.
-fn escaping_param(ty: &Type, target_level: Level) -> Option<Rc<crate::ccl::ty::TypeParam>> {
-    match ty {
-        Type::Param(param) if param.level() > target_level => Some(Rc::clone(param)),
-        Type::FamilyApp(app) if app.param.level() > target_level => Some(Rc::clone(&app.param)),
-        Type::Infer(_) => None,
-        _ => {
-            let mut found = None;
-            ty.walk_children(|child| {
-                if found.is_none() {
-                    found = escaping_param(child, target_level);
-                }
-            });
-            found
-        }
-    }
-}
-
 /// Lift `ty` so that all its variables live at level ≤ `target_level`.
 ///
 /// When a constraint crosses level boundaries (e.g. an outer-scope variable
@@ -3548,7 +3523,7 @@ pub fn extrude(
     target_level: Level,
     cache: &mut ExtrudeCache,
 ) -> Type {
-    if extrusion_level(solver, ty) <= target_level {
+    if type_level(solver, ty) <= target_level {
         return ty.clone();
     }
     match ty {
@@ -3981,11 +3956,21 @@ fn extrude_kind(
     proxy
 }
 
-/// `capabilities` as seen from `target_level`: themselves unless they are a variable above it,
-/// which crosses through a proxy at the target level in each of `directions`. A positive proxy
-/// holds what the original holds (`original → proxy`); a negative one flows into the original
-/// (`proxy → original`). An instantiation that copies the original keeps the copy's edge to the
-/// proxy, which stands outside it ([`crate::ccl::infer::solver::scheme`]).
+/// `capabilities` as seen from `target_level`: every capability variable and every type they
+/// hold, rewritten to stand at the target level. That covers a variable, a known or written set,
+/// and each part of a union with its catch types.
+///
+/// A capability variable above the target crosses through a proxy there in each of
+/// `directions`. A positive proxy holds what the original holds (`original → proxy`); a negative
+/// one flows into the original (`proxy → original`). An instantiation that copies the original
+/// keeps the copy's edge to the proxy, which stands outside it
+/// ([`crate::ccl::infer::solver::scheme`]).
+///
+/// A raised type takes the polarity of the position the capabilities stand at, both directions
+/// at an invariant one.
+///
+/// A requirement's arguments, an exclusion's types and a catch's types are invariant: they
+/// extrude in both directions.
 fn extrude_capabilities(
     solver: &mut Solver,
     capabilities: &Capabilities,
@@ -3993,11 +3978,51 @@ fn extrude_capabilities(
     target_level: Level,
     cache: &mut ExtrudeCache,
 ) -> Capabilities {
-    let Repr::Var(original) = capabilities.repr() else {
-        return capabilities.clone();
-    };
+    match capabilities.repr() {
+        Repr::Var(v) => Capabilities::var(extrude_capability_var(
+            solver,
+            v,
+            directions,
+            target_level,
+            cache,
+        )),
+        Repr::Known(set) => Capabilities::known(extrude_capability_set(
+            solver,
+            set,
+            directions,
+            target_level,
+            cache,
+        )),
+        Repr::Written(written) => {
+            let mut written = written.clone();
+            written.set =
+                extrude_capability_set(solver, &written.set, directions, target_level, cache);
+            Capabilities::written(written)
+        }
+        Repr::Children(_) => capabilities.map_children(|part, catches| {
+            let part = extrude_capabilities(solver, part, directions, target_level, cache);
+            let catches = catches.map(|types| {
+                Rc::from(
+                    types
+                        .iter()
+                        .map(|ty| extrude_invariant(solver, ty, target_level, cache))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            (part, catches)
+        }),
+    }
+}
+
+fn extrude_capability_var(
+    solver: &mut Solver,
+    original: &Rc<crate::ccl::capabilities::CapabilityVar>,
+    directions: &[bool],
+    target_level: Level,
+    cache: &mut ExtrudeCache,
+) -> Rc<crate::ccl::capabilities::CapabilityVar> {
     if original.level(solver) <= target_level {
-        return capabilities.clone();
+        return Rc::clone(original);
     }
     let proxy = directions
         .iter()
@@ -4031,7 +4056,121 @@ fn extrude_capabilities(
             .capabilities
             .insert((original.uid, positive), Rc::clone(&proxy));
     }
-    Capabilities::var(proxy)
+    proxy
+}
+
+fn extrude_capability_set(
+    solver: &mut Solver,
+    set: &crate::ccl::capabilities::CapabilitySet,
+    directions: &[bool],
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::CapabilitySet {
+    let mut set = set.clone();
+    set.requires = set
+        .requires
+        .iter()
+        .map(|r| extrude_requirement(solver, r, level, cache))
+        .collect();
+    set.causes = set
+        .causes
+        .iter()
+        .map(|e| extrude_effect(solver, e, directions, level, cache))
+        .collect();
+    set.vars = set
+        .vars
+        .values()
+        .map(|v| {
+            let v = extrude_capability_var(solver, v, directions, level, cache);
+            (v.uid, v)
+        })
+        .collect();
+    set.params = set
+        .params
+        .into_iter()
+        .map(|mut p| {
+            p.except = extrude_exclusions(solver, &p.except, level, cache);
+            p
+        })
+        .collect();
+    set.tops = set
+        .tops
+        .into_iter()
+        .map(|mut top| {
+            top.except = extrude_exclusions(solver, &top.except, level, cache);
+            top
+        })
+        .collect();
+    set
+}
+
+fn extrude_requirement(
+    solver: &mut Solver,
+    requirement: &crate::ccl::capabilities::Requirement,
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::Requirement {
+    if requirement.ordering().is_some() {
+        return requirement.clone();
+    }
+    requirement.map_trait_types(|ty| extrude_invariant(solver, ty, level, cache))
+}
+
+fn extrude_effect(
+    solver: &mut Solver,
+    effect: &crate::ccl::capabilities::Effect,
+    directions: &[bool],
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::Effect {
+    use crate::ccl::capabilities::{Effect, Raised};
+    match effect {
+        Effect::Raise(raised) => {
+            let ty = match directions {
+                [positive] => extrude(solver, &raised.ty, *positive, level, cache),
+                _ => extrude_invariant(solver, &raised.ty, level, cache),
+            };
+            Effect::Raise(Raised {
+                ty,
+                ..raised.clone()
+            })
+        }
+        _ => effect.clone(),
+    }
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "capability ordering does not read solver state"
+)]
+fn extrude_exclusions(
+    solver: &mut Solver,
+    exclusions: &std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> std::collections::BTreeSet<crate::ccl::capabilities::Capability> {
+    use crate::ccl::capabilities::Capability;
+    exclusions
+        .iter()
+        .map(|item| match item {
+            Capability::Requires(r) => {
+                Capability::Requires(extrude_requirement(solver, r, level, cache))
+            }
+            Capability::Causes(e) => {
+                Capability::Causes(extrude_effect(solver, e, &[true, false], level, cache))
+            }
+            Capability::Param(p) => {
+                let mut p = p.clone();
+                p.except = extrude_exclusions(solver, &p.except, level, cache);
+                Capability::Param(p)
+            }
+            Capability::Every(top) => {
+                let mut top = top.clone();
+                top.except = extrude_exclusions(solver, &top.except, level, cache);
+                Capability::Every(top)
+            }
+        })
+        .collect()
 }
 
 /// `ty` as seen from `level`: every variable it reaches above `level` is moved down to
@@ -4062,45 +4201,57 @@ fn lower_chan_levels(ty: &mut Type, level: Level) {
 }
 
 fn lower_var_levels(solver: &mut Solver, ty: &Type, level: Level) {
-    if extrusion_level(solver, ty) <= level {
-        return;
+    use super::held::{Held, HeldVisitor, HoldsSolverState};
+    // Lowering a monomorphic binding also covers the handles in its held terms.
+    #[derive(Default)]
+    struct Handles {
+        pending: Vec<Held>,
+        terms: std::collections::HashSet<*const crate::ccl::TypedExpr>,
     }
-    if let Type::Infer(v) = ty {
-        // Lowered before its bounds are walked, which is what ends a cycle.
-        v.lower_level(solver, level);
-        let bounds = v.bounds(solver);
-        let reached: Vec<Type> = bounds
-            .lower()
-            .iter()
-            .chain(bounds.upper().iter())
-            .chain(bounds.guarded_upper.iter().map(|g| &g.bound))
-            .map(|b| b.ty.clone())
-            .chain(
-                bounds
-                    .type_kinds
+    impl HeldVisitor for Handles {
+        fn held(&mut self, held: Held) {
+            if !matches!(held, Held::Ordering(_) | Held::Obligation(_)) {
+                self.pending.push(held);
+            }
+        }
+        fn enter_term(&mut self, term: &Rc<crate::ccl::TypedExpr>) -> bool {
+            self.terms.insert(Rc::as_ptr(term))
+        }
+        fn enter_ordering(&mut self, _: &crate::ccl::capabilities::Requirement) -> bool {
+            false
+        }
+    }
+    let mut handles = Handles::default();
+    ty.walk_held(&mut handles);
+    while let Some(held) = handles.pending.pop() {
+        if held.level(solver).is_none_or(|at| at <= level) {
+            continue;
+        }
+        match held {
+            Held::Infer(v) => {
+                // Lower before following its bounds, so a cycle returns to a lowered variable.
+                v.lower_level(solver, level);
+                handles.pending.push(Held::FunKind(Rc::clone(v.fun_kind())));
+                let bounds = v.bounds(solver);
+                for b in bounds
+                    .lower()
                     .iter()
-                    .flat_map(|k| k.children().iter().cloned()),
-            )
-            .collect();
-        for t in &reached {
-            lower_var_levels(solver, t, level);
-        }
-        return;
-    }
-    if let Type::Fun {
-        fun_kind,
-        capabilities,
-        ..
-    } = ty
-    {
-        if let FunKind::Var(kind) = fun_kind {
-            kind.lower_level(solver, level);
-        }
-        if let Repr::Var(v) = capabilities.repr() {
-            v.lower_level(solver, level);
+                    .chain(bounds.upper().iter())
+                    .chain(bounds.guarded_upper.iter().map(|g| &g.bound))
+                {
+                    b.ty.walk_held(&mut handles);
+                }
+                for kind in &bounds.type_kinds {
+                    for ty in kind.children() {
+                        ty.walk_held(&mut handles);
+                    }
+                }
+            }
+            Held::FunKind(k) => k.lower_level(solver, level),
+            Held::Capability(v) => v.lower_level(solver, level),
+            Held::Ordering(_) | Held::Obligation(_) => unreachable!(),
         }
     }
-    ty.walk_children(|child| lower_var_levels(solver, child, level));
 }
 
 /// Extrusion for an *invariant* position — a [`Type::History`] payload.
@@ -4146,7 +4297,7 @@ fn extrude_invariant(
     target_level: Level,
     cache: &mut ExtrudeCache,
 ) -> Type {
-    if extrusion_level(solver, ty) <= target_level {
+    if type_level(solver, ty) <= target_level {
         return ty.clone();
     }
     match ty {
@@ -4339,7 +4490,6 @@ mod tests {
 
     use super::*;
     use crate::ccl::infer::solver::test_helpers::{record, refined, variant};
-    use crate::ccl::infer::solver::type_level;
     use crate::ccl::infer::solver::{coalesce_compact, compact_type, fresh_var, fun, prim};
     use crate::ccl::subst::Subst;
     use crate::ccl::{
@@ -4452,9 +4602,10 @@ mod tests {
             capabilities: Capabilities::none(),
         };
         let nested = Type::Tuple(vec![function]);
-        assert_eq!(type_level(solver, &nested), 0);
+        assert_eq!(type_level(solver, &nested), 2);
         lower_levels(solver, &nested, 0);
         assert_eq!(kind.level(solver), 0);
+        assert_eq!(type_level(solver, &nested), 0);
     }
 
     /// Extrusion gives a function's kind above the target a proxy at the target, which binds the
@@ -4481,7 +4632,7 @@ mod tests {
                 } else {
                     extrude(solver, &function, true, 0, &mut ExtrudeCache::new())
                 };
-                assert_eq!(extrusion_level(solver, &extruded), 0);
+                assert_eq!(type_level(solver, &extruded), 0);
                 assert_eq!(kind.level(solver), 2);
                 let Type::Fun {
                     fun_kind: FunKind::Var(proxy),
@@ -4495,6 +4646,97 @@ mod tests {
                 assert_eq!(proxy.binder_id_at(solver, 0), kind.binder_id_at(solver, 0));
             }
         }
+    }
+
+    #[test]
+    fn capability_exclusions_cross_levels_with_their_types() {
+        use super::super::held::{Held, HoldsSolverState};
+        use super::super::scheme::{FreshenCache, FreshenLevel, freshen_above};
+        use crate::ccl::capabilities::{Capability, CapabilitySet, Effect, Every, Raised};
+        let solver = &mut Solver::new();
+        let raised = InferVar::fresh(solver, 2);
+        let excluded = InferVar::fresh(solver, 3);
+        let function = Type::Fun {
+            binder: FunBinder::None,
+            fun_kind: FunKind::Compute,
+            domain: Box::new(prim(BaseType::Int)),
+            codomain: Box::new(prim(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                causes: [Effect::Raise(Raised::at(
+                    crate::ccl::provenance::NodeId::fresh(),
+                    Type::Infer(Rc::clone(&raised)),
+                ))]
+                .into(),
+                tops: [Every {
+                    except: [Capability::Causes(Effect::Raise(Raised::at(
+                        crate::ccl::provenance::NodeId::fresh(),
+                        Type::Infer(Rc::clone(&excluded)),
+                    )))]
+                    .into(),
+                    ..Every::of_direction(true)
+                }]
+                .into(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(type_level(solver, &function), 3);
+        for positive in [true, false] {
+            let cache = &mut ExtrudeCache::new();
+            let copy = extrude(solver, &function, positive, 0, cache);
+            assert_eq!(type_level(solver, &copy), 0);
+            let mut vars = Vec::new();
+            copy.walk_held(&mut |h| {
+                if let Held::Infer(v) = h {
+                    vars.push(v);
+                }
+            });
+            assert_eq!(vars.len(), 2);
+            assert!(
+                vars.iter()
+                    .all(|v| v.uid != raised.uid && v.uid != excluded.uid)
+            );
+            let points_to = |proxy: &Rc<InferVar>| {
+                let uid = proxy.uid;
+                move |b: &Bound| matches!(&b.ty, Type::Infer(v) if v.uid == uid)
+            };
+            // The raised type crosses in its position's direction only: the original flows into
+            // its proxy at a positive position, and the proxy into the original at a negative one.
+            let raised_proxy = &cache.vars[&(raised.uid, positive)];
+            assert!(!cache.vars.contains_key(&(raised.uid, !positive)));
+            let (into_proxy, from_proxy) = (
+                raised
+                    .bounds(solver)
+                    .upper()
+                    .iter()
+                    .any(points_to(raised_proxy)),
+                raised
+                    .bounds(solver)
+                    .lower()
+                    .iter()
+                    .any(points_to(raised_proxy)),
+            );
+            assert_eq!((into_proxy, from_proxy), (positive, !positive));
+            // The excluded type is invariant: one proxy, linked both ways.
+            let excluded_proxy = &cache.vars[&(excluded.uid, true)];
+            assert!(Rc::ptr_eq(
+                excluded_proxy,
+                &cache.vars[&(excluded.uid, false)]
+            ));
+            let links = excluded.bounds(solver);
+            assert!(links.lower().iter().any(points_to(excluded_proxy)));
+            assert!(links.upper().iter().any(points_to(excluded_proxy)));
+        }
+        let copy = freshen_above(
+            solver,
+            0,
+            &function,
+            FreshenLevel::At(1),
+            &mut FreshenCache::new(),
+        );
+        assert_eq!(type_level(solver, &copy), 1);
+        assert_eq!(type_level(solver, &function), 3);
+        let mono = lower_levels(solver, &function, 0);
+        assert_eq!(type_level(solver, &mono), 0);
     }
 
     #[rstest::rstest]

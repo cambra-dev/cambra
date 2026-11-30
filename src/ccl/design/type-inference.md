@@ -128,7 +128,7 @@ it does not control that level increment (`in_let_rhs` in `infer/context.rs`, `i
 - Bound recording cannot place a deeper variable directly on a shallower variable's bounds.
   **Extrusion** makes a proxy at the shallower level and relates it to the original with a
   polarity-appropriate bound (`infer/solver/constrain.rs`). The level it compares counts each
-  function type's funkind and capability variables (`extrusion_level`), and each of those above
+  function type's funkind and capability variables (`type_level`), and each of those above
   the shallower level gets a proxy too.
 
 For a schematic `let id = λ x → x`, if `x` has type `α` above the binding cutoff, separate uses
@@ -1304,7 +1304,8 @@ sibling's included, and a type parameter reaching it escapes
 
 Every generalized definition is checked alone before its binding is dropped.
 `typecheck_discarded_definition` coalesces it in its definition-site scope, with its quantified
-variables flexible, and retains diagnostics, not its resolved expression. A used definition is
+variables flexible. The tree keeps only the definition's specializations, and the stamp pass keeps
+the coalesced definition for the place checks (`CoalesceCtx::checked_alone`). A used definition is
 checked after its last use is specialized, since coalescing it in place overwrites the
 bound-bearing variables its clones freshen from; an unused one has no clones.
 
@@ -1322,6 +1323,16 @@ the `let` that binds it, in place of the call's.
 The definition can retain unresolved positions because no use supplies their types. That residue
 is tolerated during inference and disappears with the dropped subtree; it is not evidence that a
 surviving unresolved function can pass strict compilation checks.
+
+The place rules hold of every definition, whether or not a use clones it. `check_places` reads the
+tree a run hands back, which holds the clones, and each definition checked alone, settled as the
+tree is (`coalesce_pass`). A definition reads places declared outside it. Every binder is bound at
+one site ([Every binder is bound in one place](#every-binder-is-bound-in-one-place)), so one map
+from each name to its place's kind serves the tree and every definition. An unresolved position is
+neither a place nor a function, so no place rule reads it in the definition; each use's clone
+reads the type that use gives it. A defect the definition and its clones both raise has one source
+position, and reporting merges errors of one defect at one position (`Blame::infer` in
+`src/ccl/context.rs`), so it is reported once.
 
 An error is the definition's or a use's
 ([chl-spec.md, "A use that checks compiles"](../../../docs/chl-spec.md#a-use-that-checks-compiles)),
@@ -5735,23 +5746,27 @@ the copies one use makes agree without a table relating them.
 
 ### Polymorphism and materialization
 
-**Levels.** A capability variable is minted at the emission level. `type_level` leaves capabilities
-out: counting the variable of every function body would generalize every function. A capability
-variable at an input, a parameter's function type, decides that a definition is polymorphic as a
-type variable does (`capabilities::input_capability_level` in `should_generalize`): a body that
-calls the parameter leaves it open. A type becoming a bound of a variable at a shallower level
+**Levels.** A capability variable is minted at the emission level. `type_level` counts it as it
+counts every solver variable, including those in known capability payloads, so a definition whose
+type holds a capability variable above the binding level generalizes (`should_generalize`), as one
+holding a type variable there does. A type becoming a bound of a variable at a shallower level
 gives each capability variable above that level a proxy there (`extrude_capabilities`). At a
 positive position the original flows into the proxy, at a negative one the proxy flows into the
-original, and at an invariant one both. A negative proxy of an open input is an open input
-(`CapabilityVar::open_input`): what each use supplies to the original, it supplies to the proxy. A
-monomorphic binding lowers its capability variables with its other variables (`lower_levels`). An
-edge is recorded on both of its variables (`CapabilityVar::flows_from`, `CapabilityVar::outgoing`).
-Instantiation copies a capability variable above the scheme's cutoff with its capabilities, its
-upper bounds, the edges into it, and its edges into variables the copy leaves in place
-(`copy_var`), so two uses of one polymorphic function collect their capabilities
-apart, and a proxy below the cutoff collects both. `freshen_level` counts a function type's
-capability variable, so a type whose only quantified part is its capabilities is copied rather than
-shared.
+original, and at an invariant one both. A negative proxy of
+an open input is an open input (`CapabilityVar::open_input`): what each use supplies to the
+original, it supplies to the proxy. A monomorphic binding lowers its capability variables with its
+other variables (`lower_levels`). An edge is recorded on both of its variables
+(`CapabilityVar::flows_from`, `CapabilityVar::outgoing`). Instantiation copies a capability variable
+above the scheme's cutoff with its capabilities, its upper bounds, the edges into it, and its edges
+into variables the copy leaves in place (`copy_var`), so two uses of one polymorphic function
+collect their capabilities apart, and a proxy below the cutoff collects both. `freshen_level` counts
+a function type's capability variable, so a type whose only quantified part is its capabilities is
+copied rather than shared. The bound and copy levels read the same walk of the solver state a type
+holds ([Solver state a value holds](#solver-state-a-value-holds)): a bound's level leaves out the
+type slots of the terms a type holds, channel levels and ordering requirements, and a copy's level
+counts them, since each use copies them (`levels::bound_level`, `levels::copy_level`). A raised
+type extrudes with the polarity of its position. A requirement's arguments, an exclusion's types
+and a catch's types are invariant.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every
