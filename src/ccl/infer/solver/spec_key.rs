@@ -71,7 +71,7 @@ struct KeyView {
     /// What a function at this position requires and causes, resolved: a clone has one set of
     /// capabilities at each node, so uses whose functions do different things share none
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Compared as a set.
-    capabilities: Vec<crate::ccl::capabilities::CapabilitySet>,
+    capabilities: Vec<KeyCapabilities>,
     /// Function contributions, keyed by kind and parameter count so a compute function and a data
     /// collection at one position stay distinguishable rather than one shadowing
     /// the other — exactly as [`history`](Self::history) is keyed by
@@ -144,6 +144,48 @@ impl PartialEq for KeyRefinement {
     }
 }
 
+/// What a function at one position requires and causes, as a key reads it: each raised
+/// exception by its site and resolved type, not by which copy it is
+/// ([`crate::ccl::capabilities::ExceptionInstance`]), and the rest of the set as is
+/// (`src/ccl/design/type-inference.md`, "Capabilities on every expression").
+#[derive(Debug, Clone)]
+struct KeyCapabilities {
+    /// The set, with no `Raise`.
+    set: crate::ccl::capabilities::CapabilitySet,
+    /// Each raised exception's site and resolved type, deduplicated, compared as a set.
+    raised: Vec<(crate::ccl::provenance::NodeId, Type)>,
+}
+
+impl KeyCapabilities {
+    fn of(solver: &mut Solver, mut set: crate::ccl::capabilities::CapabilitySet) -> Self {
+        use crate::ccl::capabilities::Effect;
+        let mut raised = Vec::new();
+        set.causes.retain(|e| {
+            let Effect::Raise(r) = e else {
+                return true;
+            };
+            raised.push((r.site, r.ty.clone()));
+            false
+        });
+        let mut keyed: Vec<(crate::ccl::provenance::NodeId, Type)> = Vec::new();
+        for (site, ty) in raised {
+            let ty = crate::ccl::infer::solve::resolve_var_type(solver, &ty).unwrap_or(ty);
+            if !keyed.contains(&(site, ty.clone())) {
+                keyed.push((site, ty));
+            }
+        }
+        KeyCapabilities { set, raised: keyed }
+    }
+}
+
+impl PartialEq for KeyCapabilities {
+    fn eq(&self, other: &Self) -> bool {
+        self.set == other.set
+            && self.raised.len() == other.raised.len()
+            && self.raised.iter().all(|r| other.raised.contains(r))
+    }
+}
+
 /// Structural equality, with `refinements` compared as a set.
 ///
 /// Refinements accumulate in first-insertion order, which depends on the order the
@@ -159,10 +201,7 @@ impl PartialEq for KeyView {
         fn same_kinds(a: &[crate::ccl::ty::TypeKind], b: &[crate::ccl::ty::TypeKind]) -> bool {
             a.len() == b.len() && a.iter().all(|k| b.contains(k))
         }
-        fn same_capabilities(
-            a: &[crate::ccl::capabilities::CapabilitySet],
-            b: &[crate::ccl::capabilities::CapabilitySet],
-        ) -> bool {
+        fn same_capabilities(a: &[KeyCapabilities], b: &[KeyCapabilities]) -> bool {
             a.len() == b.len() && a.iter().all(|e| b.contains(e))
         }
         self.atoms == other.atoms
@@ -813,7 +852,7 @@ fn key_go(
                 capabilities: if does.is_empty() {
                     Vec::new()
                 } else {
-                    vec![does]
+                    vec![KeyCapabilities::of(solver, does)]
                 },
                 ..Default::default()
             };
