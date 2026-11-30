@@ -1074,19 +1074,6 @@ impl MapAggregateState {
                 .or_insert_with(|| kind.initial_accumulator(&output_tiling));
             kind.accumulate(acc, &values, start, end);
         }
-        // A key above the groups' level with nothing beneath it stands over no group, so no
-        // accumulator's path reaches it. Its value is the empty collection, which the output
-        // keeps as the key with nothing beneath.
-        for level in 0..depth - 1 {
-            let keys = input_tile.paths_at(CurryLevel::new(level));
-            let beneath = input_tile.values_at(CurryLevel::new(level + 1));
-            for (row, key) in keys.into_iter().enumerate() {
-                let (start, end) = beneath.row_run(row);
-                if start == end && !obsolete.covers_path(&key) {
-                    self.keys_with_nothing_beneath.insert(key);
-                }
-            }
-        }
 
         Stated {
             levels,
