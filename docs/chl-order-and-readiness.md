@@ -8,13 +8,15 @@ This draft proposes ways to expose those distinctions in source and diagnostics.
 
 ## Loop headers
 
-A loop header could infer, check, or impose source-position order. The keywords are provisional.
+A loop header could infer, check, or impose source-position order. The unkeyed spellings are
+provisional.
 
 | Proposed header | Contract |
 | --- | --- |
 | `for x in xs:` | Infer order from the body's effects, as today. |
 | `unordered for x in xs:` | Check that the body requires no source-position order. |
 | `ordered for x in xs:` | Run iterations in source-position order. Require orderable positions. |
+| `for x in xs ordered per key(x):` | Preserve source-position order among iterations with equal keys. |
 
 Consider a loop whose only statement is `f(x)`. If `f` appends to a feed, the checked unordered
 form accepts the call. If `f` writes an induction variable bound outside the loop or can raise out
@@ -27,6 +29,24 @@ admits either commit order. The ordered form would let a reservation handler giv
 to the first eligible request in arrival order. As in Chapel, permission for iterations to overlap
 leaves the runtime free to execute them sequentially.
 [Chapel's `forall`](https://chapel-lang.org/docs/language/spec/data-parallelism.html#the-forall-statement)
+
+### Source-position order per key
+
+```python
+for req in requests ordered per req.sku:
+    with begin():
+        inventory::reserve(req.sku, req.qty)
+```
+
+The key expression groups iterations by equality. The source supplies the order within each
+group. Suppose requests arrive as A₁, B₁, A₂, where the letter is the SKU. A₁'s reservation
+precedes A₂'s. The header leaves B₁ unordered relative to both A requests.
+Transactions for different SKUs that touch the same Cell can still serialize in either order.
+
+The proposed check rejects a body that requires source-position order across keys. For example,
+incrementing an ordinary counter declared outside the loop would order all iterations, including
+when a helper performs the increment. The diagnostic would name the write that requires that
+stronger order.
 
 ## Mark a call that can raise
 
