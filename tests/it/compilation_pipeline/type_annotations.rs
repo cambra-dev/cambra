@@ -763,6 +763,46 @@ fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
+/// A function parameter called at a parameter whose type reads an earlier one: the call's
+/// arguments for the definition's parameters and the body's argument for the function's own
+/// parameter discharge different binders of the function's result, and the result at the call is
+/// what the passed function returns there.
+#[rstest]
+#[case::a_constant_result(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> 7)
+"#}, 7)]
+#[case::the_argument_returned(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_the_earlier_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(lo)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::a_written_function_parameter(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    outer(0, 0, \k -> k)
+"#}, 0)]
+#[case::called_at_a_variable(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f: (j: Int) => _):
+        f(y)
+    a = 0
+    outer(a, a, \k -> k)
+"#}, 0)]
+#[case::a_curried_function(indoc! {r#"
+    def outer(lo: Int, y: {Int where _ >= lo}, f):
+        f(y)(lo)
+    outer(0, 0, \k -> \m -> k + m)
+"#}, 0)]
+fn a_function_parameter_called_at_a_dependent_parameter(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
 /// A value whose later component does not have its type with the earlier ones in place is
 /// refused, and the message writes the annotation as the program did.
 #[rstest]
