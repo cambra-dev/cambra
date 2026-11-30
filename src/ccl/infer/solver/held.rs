@@ -18,7 +18,7 @@ use crate::ccl::capabilities::{Capabilities, CapabilityVar, CapabilityVarId, Req
 use crate::ccl::expr::TypedExpr;
 use crate::ccl::infer::solver::traits::{TraitObligation, TraitObligationId};
 use crate::ccl::infer_var::{InferVar, InferVarId};
-use crate::ccl::ty::{FunKind, FunKindVar, FunKindVarId, HeldTerm, TraitRequirement};
+use crate::ccl::ty::{FunKind, FunKindVar, FunKindVarId, TermHolder, TraitRequirement};
 
 /// One handle to a typing run's state.
 #[derive(Clone)]
@@ -102,7 +102,7 @@ pub trait HeldVisitor {
     /// Whether to walk `term`, a term a type holds (a refinement's predicate, a projection's
     /// sum, a family's argument). A term can be shared by many types, so a walk that has seen
     /// one may skip it.
-    fn enter_term(&mut self, _term: &Rc<TypedExpr>) -> bool {
+    fn enter_term(&mut self, _term: &Rc<crate::ccl::ty::HeldTerm>) -> bool {
         true
     }
 }
@@ -147,14 +147,14 @@ pub trait HeldRewriter {
 
     /// Rewrite the term `held` holds; whether the slot changed, including a repoint at a term
     /// already rewritten. A rewriter uses [`rewrite_held_term`] to share those copies.
-    fn held_term(&mut self, held: &mut dyn HeldTerm) -> bool;
+    fn held_term(&mut self, held: &mut dyn TermHolder) -> bool;
 }
 
 /// Rewrite one held-term slot, reporting a cache hit that repoints it as a change. Callers
 /// rewriting a copy of a containing value need to install that copy even on such a hit.
 pub(crate) fn rewrite_held_term(
     memo: &crate::ccl::ccl_utils::PredMemo,
-    held: &mut dyn HeldTerm,
+    held: &mut dyn TermHolder,
     rewrite: impl FnOnce(&mut TypedExpr) -> bool,
 ) -> bool {
     let before = Rc::as_ptr(held.held());
@@ -302,7 +302,7 @@ impl HoldsSolverState for TypedExpr {
 
 /// The terms `ty` holds at its own node: a refinement's predicates, a projection's sum, a
 /// family's arguments.
-fn held_terms_here(ty: &Type) -> impl Iterator<Item = &Rc<TypedExpr>> {
+fn held_terms_here(ty: &Type) -> impl Iterator<Item = &Rc<crate::ccl::ty::HeldTerm>> {
     let predicates = match ty {
         Type::Refinement(_, refinements) => Some(refinements.iter().map(|r| &r.predicate)),
         _ => None,

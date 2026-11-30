@@ -68,7 +68,7 @@ pub use compact::{
 };
 pub use constrain::{
     ConstrainCache, ConstrainError, Derivation, constrain_subtype, constrain_subtype_in,
-    constrain_subtype_under_in, extrude,
+    constrain_subtype_under_in, constrain_subtype_under_lets_in, extrude,
 };
 pub use scheme::{
     FreshenCache, FreshenLevel, PolyScheme, freshen_above, freshen_expr_type_slots,
@@ -131,6 +131,9 @@ pub fn type_level(solver: &Solver, ty: &Type) -> Level {
             .max()
             .unwrap_or(0)
             .max(type_level(solver, body)),
+        // The definition is a held term, which the level reads no more than a refinement's
+        // predicate.
+        Type::Let(l) => type_level(solver, &l.body),
         Type::Record(fs) => fs
             .iter()
             .map(|(_, t)| type_level(solver, t))
@@ -255,9 +258,9 @@ pub(crate) mod test_helpers {
 
     /// The dependent refinement `__elem == <name>` — a predicate referencing an
     /// enclosing Pi binder by (raw) name, the mid-solve form.
-    pub(crate) fn dep_pred(name: &str) -> Rc<crate::ccl::TypedExpr> {
+    pub(crate) fn dep_pred(name: &str) -> Rc<crate::ccl::HeldTerm> {
         use crate::ccl::{BinOpKind, CompareKind, Name, TypedExpr};
-        Rc::new(TypedExpr::binop(
+        crate::ccl::HeldTerm::new(TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Equals),
             TypedExpr::var(Name::raw(name)),
@@ -306,7 +309,10 @@ pub(crate) mod test_helpers {
             BinOpKind::Compare(CompareKind::Equals),
             TypedExpr::lit(Lit::Int(marker)),
         );
-        Type::refined_one(base, Refinement::born(Rc::new(predicate)))
+        Type::refined_one(
+            base,
+            Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+        )
     }
 
     /// Helper: build a `Type::Variant({tag: payload, ...})` with named

@@ -240,11 +240,31 @@ pub(crate) fn transport<T: Transport + ?Sized>(
             let mut term = (*p.term).duplicate();
             transport_term(solver, &mut term, t);
             Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
-                Rc::new(term),
+                crate::ccl::ty::HeldTerm::derived(term, &p.term),
                 p.position,
             ))
         }
         Type::WitnessRef(w) => Type::WitnessRef(t.witness(w)),
+        // A type `let`: its definition is a held term, mapped as a projection's is, standing
+        // where the `let` does, and its body is read at the `let`'s side. The binder is one the
+        // type labels, so a copy that names it afresh renames what the body reads of it.
+        Type::Let(l) => {
+            let name = t.label(&l.name);
+            let definition = {
+                let _f = crate::ccl::provenance::copy_frame("infer.transport_let_definition");
+                let mut term = l.definition.term().duplicate();
+                transport_term(solver, &mut term, t);
+                crate::ccl::ty::HeldTerm::derived(term, &l.definition)
+            };
+            let body = transport(solver, &l.body, side, t);
+            let body = if name == l.name {
+                body
+            } else {
+                crate::ccl::ty::TypeLet::new(l.name.clone(), Rc::clone(&definition), body)
+                    .body_as(&name)
+            };
+            crate::ccl::ty::TypeLet::wrap(name, definition, body)
+        }
         Type::Refinement(inner, refinements) => Type::refined(
             transport(solver, inner, side, t),
             refinements
@@ -291,7 +311,7 @@ pub(crate) fn transport_refinement<T: Transport + ?Sized>(
     let _f = crate::ccl::provenance::copy_frame("infer.transport_predicate");
     let mut pred = (*r.predicate).duplicate();
     transport_term(solver, &mut pred, t);
-    Refinement::born(Rc::new(pred))
+    Refinement::born(crate::ccl::ty::HeldTerm::derived(pred, &r.predicate))
 }
 
 /// `capabilities` as `t` makes them stand. A capability variable stands through

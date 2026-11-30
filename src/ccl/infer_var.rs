@@ -457,10 +457,11 @@ pub struct InferBounds {
 
 /// One of [`InferBounds::guarded_upper`]: `{α | guard}‹bound.self_subst› <: bound.ty‹bound.ty_subst›`.
 /// The guard is stored transported through the holder side's morphism, in the frame where the
-/// two sides meet, as the refinement arm compares predicates.
+/// two sides meet, as the refinement arm compares predicates: a refinement type over a hole,
+/// `let 𝐿 in {_ | 𝑅}`, holding the type `let`s its predicates read.
 #[derive(Debug, Clone)]
 pub struct GuardedBound {
-    pub guard: crate::ccl::ty::RefinementSet,
+    pub guard: Type,
     pub bound: Bound,
 }
 
@@ -1543,11 +1544,11 @@ mod tests {
     fn bound_scope_gaps_reads_the_bound_as_its_edge_leaves_it() {
         let solver = &mut Solver::new();
         use crate::ccl::{Lit, Name, Refinement, TypedExpr, subst::Subst};
-        use std::rc::Rc as StdRc;
+
         let dep = |referenced: &str| {
             Type::refined_one(
                 Type::Base(BaseType::Int),
-                Refinement::born(StdRc::new(TypedExpr::binop(
+                Refinement::born(crate::ccl::ty::HeldTerm::new(TypedExpr::binop(
                     TypedExpr::var(Name::elem()),
                     crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
                     TypedExpr::var(Name::raw(referenced)),
@@ -1664,10 +1665,12 @@ mod tests {
     fn recording_an_open_bound_is_an_internal_error() {
         let solver = &mut Solver::new();
         use crate::ccl::{Name, Refinement, TypedExpr};
-        use std::rc::Rc as StdRc;
+
         let dep = Type::refined_one(
             Type::Base(BaseType::Int),
-            Refinement::born(StdRc::new(TypedExpr::var(Name::fresh("escaped")))),
+            Refinement::born(crate::ccl::ty::HeldTerm::new(TypedExpr::var(Name::fresh(
+                "escaped",
+            )))),
         );
         let holder = InferVar::fresh(solver, 0);
         enforce_bound_scope(solver, &holder, "lower", &Bound::conc(dep));
@@ -1683,10 +1686,12 @@ mod tests {
     fn a_raw_gap_is_an_internal_error() {
         let solver = &mut Solver::new();
         use crate::ccl::{Name, Refinement, TypedExpr};
-        use std::rc::Rc as StdRc;
+
         let dep = Type::refined_one(
             Type::Base(BaseType::Int),
-            Refinement::born(StdRc::new(TypedExpr::var(Name::raw("a")))),
+            Refinement::born(crate::ccl::ty::HeldTerm::new(TypedExpr::var(Name::raw(
+                "a",
+            )))),
         );
         let holder = InferVar::fresh(solver, 0);
         enforce_bound_scope(solver, &holder, "lower", &Bound::conc(dep));

@@ -29,8 +29,8 @@ use type_gen::{Fragment, Rng, edit, env_or, gen_leaf, gen_pred, gen_ty, maybe_ki
 
 /// `__elem == <name>` — the dependent-refinement predicate shape, aimed at
 /// a specific Pi binder.
-fn dep_pred(name: &str) -> Rc<TypedExpr> {
-    Rc::new(TypedExpr::binop(
+fn dep_pred(name: &str) -> Rc<cambra::ccl::HeldTerm> {
+    cambra::ccl::HeldTerm::new(TypedExpr::binop(
         TypedExpr::var(Name::elem()),
         BinOpKind::Compare(CompareKind::Equals),
         TypedExpr::var(Name::raw(name)),

@@ -265,8 +265,10 @@ pub(super) fn settle_const_params(
             );
             ctx.tag_predicate(&predicate, *span, LABEL);
             if let Some(annotation) = &mut binding.user_annotation {
-                annotation.ty =
-                    Type::refined_one(Type::Base(base), Refinement::born(Rc::new(predicate)));
+                annotation.ty = Type::refined_one(
+                    Type::Base(base),
+                    Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+                );
             }
             // The `let` holds its term: a literal is its value, and a term over the
             // parameters of a module checked alone is a value known only by its type, the
@@ -408,17 +410,26 @@ pub(super) fn compound_const_reads(
 /// predicate's nodes are copies of the module's, as the chain's are.
 /// `copies` holds each predicate copied, with the original, which keeps its address from
 /// being reused while it keys the map.
-fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>, Rc<Expr>)>) {
-    fn in_type(ty: &mut Type, copies: &mut HashMap<PredicateId, (Rc<Expr>, Rc<Expr>)>) {
+fn copy_predicates(
+    expr: &mut Expr,
+    copies: &mut HashMap<PredicateId, (Rc<crate::ccl::ty::HeldTerm>, Rc<crate::ccl::ty::HeldTerm>)>,
+) {
+    fn in_type(
+        ty: &mut Type,
+        copies: &mut HashMap<
+            PredicateId,
+            (Rc<crate::ccl::ty::HeldTerm>, Rc<crate::ccl::ty::HeldTerm>),
+        >,
+    ) {
         if let Type::Refinement(_, refinements) = ty {
             refinements.rewrite_each(|_, refinement| {
                 let id = refinement.predicate_id();
                 let copy = match copies.get(&id) {
                     Some((_, copy)) => Rc::clone(copy),
                     None => {
-                        let mut copy = (*refinement.predicate).duplicate();
+                        let mut copy = refinement.predicate.term().duplicate();
                         copy_predicates(&mut copy, copies);
-                        let copy = Rc::new(copy);
+                        let copy = crate::ccl::ty::HeldTerm::derived(copy, &refinement.predicate);
                         let original = Rc::clone(&refinement.predicate);
                         copies.insert(id, (original, Rc::clone(&copy)));
                         copy

@@ -1,6 +1,5 @@
 use cambra::ccl::Occurrence;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use bit_set::BitSet;
 use indoc::indoc;
@@ -1973,7 +1972,12 @@ fn pi_typed_collection() -> Type {
     let int = || Type::Base(BaseType::Int);
     let elem = || Expr::var(Name::elem());
     let int_lit = |n| Expr::lit(Lit::Int(n));
-    let refined = |predicate| Type::refined_one(int(), Refinement::born(Rc::new(predicate)));
+    let refined = |predicate| {
+        Type::refined_one(
+            int(),
+            Refinement::born(cambra::ccl::HeldTerm::new(predicate)),
+        )
+    };
 
     let keys = refined(Expr::binop(
         Expr::binop(

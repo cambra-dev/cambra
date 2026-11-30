@@ -62,8 +62,9 @@ impl Rng {
 /// compound ones reached through a bounded recursion so a binder reference can
 /// sit under a projection or a call — which is where a walk that names the node
 /// kinds it descends stops seeing it.
-pub fn gen_pred(rng: &mut Rng) -> Rc<TypedExpr> {
-    gen_pred_at(rng, 2)
+pub fn gen_pred(rng: &mut Rng) -> Rc<cambra::ccl::HeldTerm> {
+    let term = gen_pred_at(rng, 2);
+    cambra::ccl::HeldTerm::new(Rc::try_unwrap(term).unwrap_or_else(|t| t.duplicate()))
 }
 
 fn gen_pred_at(rng: &mut Rng, depth: u32) -> Rc<TypedExpr> {

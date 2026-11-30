@@ -3262,11 +3262,11 @@ fn lower_quantified_trait(
         }
     }
     let domains: Vec<Type> = binders.iter().map(|(_, t)| t.clone()).collect();
-    let terms: Vec<Rc<crate::ccl::TypedExpr>> = binders
+    let terms: Vec<Rc<crate::ccl::HeldTerm>> = binders
         .iter()
         .map(|(n, t)| {
             let term = Expr::var(n.clone()).with_ty(t.clone());
-            Rc::new(ctx.tag_machinery(term, span, "lower.quantified_member"))
+            crate::ccl::HeldTerm::new(ctx.tag_machinery(term, span, "lower.quantified_member"))
         })
         .collect();
     let mut declared: Vec<(
@@ -4378,7 +4378,7 @@ fn lower_type_expr_inner(
             let pred = ctx.with_in_refinement_predicate(|ctx| lower_expr(predicate, ctx))?;
             Ok(Type::refined_one(
                 base_ty,
-                crate::ccl::Refinement::born(Rc::new(pred)),
+                crate::ccl::Refinement::born(crate::ccl::ty::HeldTerm::new(pred)),
             ))
         }
         // A variant type is delimited, so its arms are never bare: without the
@@ -5782,7 +5782,7 @@ fn passed_on_family(
     let terms = binders
         .iter()
         .map(|(b, d)| {
-            Rc::new(ctx.tag_machinery(
+            crate::ccl::HeldTerm::new(ctx.tag_machinery(
                 Expr::var(b.clone()).with_ty(d.clone()),
                 arg.span,
                 "lower.family_argument",
@@ -5987,7 +5987,7 @@ fn family_application(
             ));
         }
         let term = Expr::var(Name::raw(n.clone())).with_ty(ty.clone());
-        terms.push(Rc::new(ctx.tag_machinery(
+        terms.push(crate::ccl::HeldTerm::new(ctx.tag_machinery(
             term,
             arg.span,
             "lower.family_application",

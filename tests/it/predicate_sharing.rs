@@ -1,9 +1,8 @@
 //! Regression tests for refinement-predicate allocation sharing through inference.
 //!
-//! The comprehension corpus uses distinct authored filters. After inference,
-//! structurally equal predicates at different `Rc` allocations therefore expose
-//! a split during rewriting rather than independent equal source predicates.
-//! The assertion checks that shape instead of a fixed allocation-count threshold.
+//! After inference, two equal predicates of one origin at different `Rc` allocations expose a
+//! split during rewriting; equal predicates written in two places have different origins and stay
+//! apart. The assertion checks that shape instead of a fixed allocation-count threshold.
 //!
 //! These tests cover comprehensions, not predicate-bearing generic instantiation,
 //! and measure neither downstream compilation cost nor global interning.
@@ -25,7 +24,6 @@ use cambra::ccl::{BaseType, Expr, Lit, Refinement, Type, TypedExprNode};
 use cambra::chl_parser;
 use cambra::chl_parser::FileId;
 use indoc::indoc;
-use std::rc::Rc;
 
 /// Parse → lower → uniquify → comprehension → opaque output `code` (the pipeline prefix up to
 /// type inference; comprehensions over literals need no source registration).
@@ -61,7 +59,7 @@ fn a_failed_run_leaves_no_capability_variable() {
             .count();
         let mut below = 0;
         e.walk_held_terms(&mut |term| {
-            if seen.insert(Rc::as_ptr(term)) {
+            if seen.insert(std::ptr::from_ref(term)) {
                 below += unsettled(term, seen);
             }
         });
@@ -80,19 +78,18 @@ fn a_failed_run_leaves_no_capability_variable() {
     assert_eq!(unsettled(&expr, &mut std::collections::HashSet::new()), 0);
 }
 
-/// Group `expr`'s `Rc`-distinct refinements by `Refinement`'s own (structural,
-/// type-blind) equality and report every group with more than one member: each
-/// surplus member is one refinement that entered inference as a single `Rc` and
-/// left it as several — which is exactly what defeats planning's `Rc`-keyed
-/// compile memo.
-///
-/// (Two *independently authored* predicates that happened to coincide would be a
-/// false positive, so the programs below use pairwise-distinct filters — any
-/// duplicate group is a genuine split.)
+/// Group `expr`'s `Rc`-distinct refinements by origin ([`cambra::ccl::HeldOrigin`]) and by
+/// `Refinement`'s own (structural, type-blind) equality, and report every group with more than
+/// one member: each surplus member is one refinement that entered inference as a single `Rc` and
+/// left it as several — which is exactly what defeats planning's `Rc`-keyed compile memo. Equal
+/// predicates written in two places have different origins, so they are never counted.
 fn splits(expr: &Expr) -> (usize, String) {
     let mut groups: Vec<(Refinement, usize)> = Vec::new();
     for r in reachable_refinements(expr) {
-        match groups.iter_mut().find(|(q, _)| *q == r) {
+        match groups
+            .iter_mut()
+            .find(|(q, _)| q.predicate.origin() == r.predicate.origin() && *q == r)
+        {
             Some(g) => g.1 += 1,
             None => groups.push((r, 1)),
         }
@@ -165,7 +162,7 @@ fn a_cast_target_does_not_carry_its_value_s_refinements() {
             *casts += 1;
             let refs_of = |t: &Type| -> Vec<Refinement> {
                 t.domain()
-                    .map(|d| d.refinements().to_vec())
+                    .map(|d| d.standalone_refinements())
                     .unwrap_or_default()
             };
             let (target_refs, value_refs) = (refs_of(target), refs_of(&value.ty));
@@ -244,6 +241,30 @@ fn filtered_join_nesting_stays_shared() {
     }
 }
 
+/// One filter written in two places is two predicates of two origins, each kept as one `Rc`
+/// however many slots carry it.
+#[test]
+fn a_filter_written_twice_is_two_shared_predicates() {
+    assert_no_split(indoc! {"
+        xs = [1, 2, 3]
+        [[a + b for b in xs if b > 1] for a in [x for x in xs if x > 1]]
+    "});
+}
+
+/// A filtered definition used twice keeps its filter as one `Rc`: instantiation copies the
+/// predicate for each use, and the copies keep its origin. Coalesce leaves two equal copies of
+/// `keep`'s filter apart (`src/ccl/design/type-inference.md`, "One known exception, scoped and
+/// unfixed: generic instantiation").
+#[test]
+#[ignore = "generic instantiation leaves two equal copies of one filter apart"]
+fn an_instantiated_filter_shares_predicate_rcs() {
+    assert_no_split(indoc! {"
+        def keep(ys):
+            [y for y in ys if y > 1]
+        (keep([1, 2, 3]), keep([4, 5]))
+    "});
+}
+
 // ---------------------------------------------------------------------------
 // Coverage of the metric itself.
 //
@@ -262,7 +283,7 @@ fn filtered_join_nesting_stays_shared() {
 fn refined_int() -> Type {
     Type::refined_one(
         Type::Base(BaseType::Int),
-        Refinement::born(Rc::new(Expr::lit(Lit::Bool(true)))),
+        Refinement::born(cambra::ccl::HeldTerm::new(Expr::lit(Lit::Bool(true)))),
     )
 }
 
