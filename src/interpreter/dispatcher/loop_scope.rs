@@ -784,27 +784,6 @@ impl InductionStoreProducer {
         });
     }
 
-    /// The inner pipelines a closing round gives its row: each one no other inner pipeline feeds,
-    /// and each nested loop. A pipeline that reads another inner pipeline takes the row from that
-    /// pipeline's push, once the pipeline it reads has finished the row. A nested loop holds the
-    /// row until its drive's source offers it, which that push does.
-    fn closing_readers(&self, dispatcher: &Dispatcher) -> Vec<PipelineId> {
-        let count = self.run().body.members.len();
-        let inner: Vec<usize> = (0..count)
-            .map(|local| self.pipeline(PipelineId(local)).0)
-            .collect();
-        (0..count)
-            .map(PipelineId)
-            .filter(|&pipeline| {
-                matches!(self.run().body.members[pipeline.0], Member::Scope(_))
-                    || !dispatcher.infos[self.pipeline(pipeline).0]
-                        .reads
-                        .iter()
-                        .any(|read| inner.contains(read))
-            })
-            .collect()
-    }
-
     /// The row `guard`, a guard of the store's input, as each inner pipeline in `readers` takes
     /// it: where a push of the row from the drive reaches the pipeline's entry, what it lands as
     /// there, restated by every operator on the way, as `Uncurry` restates the row as the pairs it
@@ -956,8 +935,7 @@ impl InductionStoreProducer {
         if let Some(guard) = schedule.rerun.take()
             && !guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty()
         {
-            let starts = self.run().starts.clone();
-            self.placed(|store| store.queue_round_on(dispatcher, &guard, &starts));
+            self.placed(|store| store.queue_round_on(dispatcher, &guard));
             self.run().body.queue_grown(dispatcher);
             request.emitted = true;
             request.round = Some(guard);
@@ -970,8 +948,7 @@ impl InductionStoreProducer {
                 && request.covers.covers_path(&position)
             {
                 let guard = Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY));
-                let starts = self.run().starts.clone();
-                self.placed(|store| store.queue_round_on(dispatcher, &guard, &starts));
+                self.placed(|store| store.queue_round_on(dispatcher, &guard));
                 self.run().body.queue_grown(dispatcher);
                 request.emitted = true;
                 request.round = Some(guard);
@@ -1001,11 +978,7 @@ impl InductionStoreProducer {
             if rows {
                 scope.read_source();
             }
-            scope.queue_round_on(
-                dispatcher,
-                &request.covers,
-                &scope.closing_readers(dispatcher),
-            );
+            scope.queue_round_on(dispatcher, &request.covers);
         });
         // What grew since the last round is read in this one too: a closing round runs its rows'
         // readers, a nested loop's among them, and a reader that has not read what grew would
@@ -1038,14 +1011,11 @@ impl InductionStoreProducer {
     }
 
     /// Queue the body's work for one position or closing row, before the store steps it.
-    fn queue_round_on(
-        &mut self,
-        dispatcher: &Dispatcher,
-        guard: &TileGuard,
-        starts: &[PipelineId],
-    ) {
+    fn queue_round_on(&mut self, dispatcher: &Dispatcher, guard: &TileGuard) {
         self.read_cycle_again();
-        let (sources, readers): (Vec<PipelineId>, Vec<PipelineId>) = starts
+        let (sources, readers): (Vec<PipelineId>, Vec<PipelineId>) = self
+            .run()
+            .starts
             .iter()
             .partition(|&&start| dispatcher.is_source(self.pipeline(start)));
         for source in sources {
