@@ -181,6 +181,18 @@ impl Queue {
         self.append_locked(&mut state, morsels)
     }
 
+    /// A partial value can pull and release its whole enclosing row. Claims must be
+    /// disjoint at the granularity of that read, including when checking which waiter to wake.
+    fn reads_overlap(left: &TileGuard, right: &TileGuard) -> bool {
+        let left_rows = left.enclosing_read();
+        let right_rows = right.enclosing_read();
+        !left_rows
+            .as_ref()
+            .unwrap_or(left)
+            .intersect(right_rows.as_ref().unwrap_or(right))
+            .is_empty()
+    }
+
     /// Move the oldest ready package to in-flight while its dependencies permit the claim and it
     /// names no region a package in flight names.
     fn claim<R>(
@@ -199,7 +211,7 @@ impl Queue {
                 state
                     .in_flight
                     .values()
-                    .any(|running| !next.intersect(running).is_empty())
+                    .any(|running| Self::reads_overlap(next, running))
             })
         };
         // An append publishes prerequisite work before queuing this package. Inspect dependencies
@@ -241,7 +253,7 @@ impl Queue {
         let freed_head = state
             .ready
             .front()
-            .is_some_and(|(_, next)| !next.intersect(&package.guard).is_empty());
+            .is_some_and(|(_, next)| Self::reads_overlap(next, &package.guard));
         Some(freed_head)
     }
 
@@ -3278,6 +3290,50 @@ mod tests {
             closed_runs(&runs, uint_position, unbounded),
             expected.map(|run| vec![run])
         );
+    }
+
+    #[test]
+    fn nested_items_wait_for_a_pull_that_returns_the_same_row() {
+        use crate::interpreter::CurryLevel;
+        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        let source = PipelineId(0);
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let history = Tiling::data_function(Extent::uint_range(4), scalar.clone());
+        let input = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Record([("name".into(), scalar), ("history".into(), history)].into()),
+        );
+        let item = |row, index| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                Predicate::point(Value::UInt(row)),
+                Projection::of_field(
+                    "history",
+                    Projection::admitting(Predicate::point(Value::UInt(index))),
+                ),
+            )
+            .guard(&input)
+        };
+        for region in [item(0, 2), item(1, 2), item(0, 3)] {
+            dispatcher.notify(source, &region);
+        }
+        let first = dispatcher.claim_of(source).expect("row zero");
+        let other = dispatcher.claim_of(source).expect("row one is independent");
+        assert!(
+            dispatcher.claim_of(source).is_none(),
+            "items 2 and 3 both pull row zero"
+        );
+        let before = dispatcher.changes();
+        dispatcher.acknowledge(first);
+        assert_ne!(
+            dispatcher.changes(),
+            before,
+            "releasing row zero wakes its waiting claimant"
+        );
+        let last = dispatcher.claim_of(source).expect("row zero was released");
+        assert_eq!(last.guard, item(0, 3));
+        dispatcher.acknowledge(last);
+        dispatcher.acknowledge(other);
     }
 
     /// A package whose region meets one in flight waits for that package's acknowledgement, and the

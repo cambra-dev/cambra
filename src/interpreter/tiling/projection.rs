@@ -1372,6 +1372,17 @@ fn within_paths(stated: &Predicate, keys: &Predicate, level: usize, depth: usize
 }
 
 impl TileGuard {
+    /// The enclosing collection rows returned by a pull of part of their values.
+    pub(crate) fn enclosing_read(&self) -> Option<Self> {
+        if !Projection::may_name_inner_level(self) {
+            return None;
+        }
+        let asked = Projection::of(self).ok()?;
+        asked
+            .names_part_of_values()
+            .then(|| asked.rows().collection_guard())
+    }
+
     /// The projection this guard names, for a producer that restates the outermost keys only
     /// ([`Restates::Outermost`]), or a panic naming `producer` and the guard.
     pub fn projection(&self, producer: &str) -> Projection {

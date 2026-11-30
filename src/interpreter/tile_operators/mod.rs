@@ -2109,10 +2109,8 @@ pub trait TileProducer: Send + Sync {
         // A pull of part of some values, as a record whose collection field is complete through
         // some rows, pulls the rows holding it: pulling more is sound for a `get`
         // (`src/interpreter/design-operators.md`, "Projection guards").
-        if let Ok(asked) = Projection::of(&projection_guard)
-            && asked.names_part_of_values()
-        {
-            return self.get(asked.rows().guard(self.tiling()));
+        if let Some(rows) = projection_guard.enclosing_read() {
+            return self.get(rows);
         }
         // A pull at keys of a level the producer does not restate pulls the keys above them at
         // the nearest level it restates, and the answer is cut to the keys asked for: pulling
