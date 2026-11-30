@@ -1,131 +1,46 @@
-# Reading execution order and readiness in CHL
+# Proposed CHL ordering and completion rules
 
-CHL orders operations by their dependencies. A use of a value names its dependency directly.
-A call can also introduce an ordering dependency through a mutable variable or an exception.
-A consumer of a collection can depend on one element, a snapshot, or the collection's completion.
-This draft proposes ways to expose those distinctions in source and diagnostics.
-[Current ordering rules](chl-spec.md#85-ordering-and-concurrency)
+## Loop order
 
-## Loop headers
-
-A loop header could infer, check, or impose source-position order. The unkeyed spellings are
-provisional.
-
-| Proposed header | Contract |
+| Loop header (unkeyed spellings provisional) | Rule |
 | --- | --- |
-| `for x in xs:` | Infer order from the body's effects, as today. |
-| `unordered for x in xs:` | Check that the body requires no source-position order. |
+| `for x in xs:` | Infer whether the body requires source-position order, as today. |
+| `unordered for x in xs:` | Reject a body that requires source-position order, including through a call. |
 | `ordered for x in xs:` | Run iterations in source-position order. Require orderable positions. |
-| `for x in xs ordered per key(x):` | Preserve source-position order among iterations with equal keys. |
+| `for req in requests ordered per req.sku:` | Preserve source-position order within each group of equal SKUs. Reject a body that requires source-position order across groups. |
 
-Consider a loop whose only statement is `f(x)`. If `f` appends to a feed, the checked unordered
-form accepts the call. If `f` writes an induction variable bound outside the loop or can raise out
-of the iteration, the check fails. The diagnostic can name the call and the effect. An unmarked
-loop in a generic function retains its conditional ordering requirement.
-[Ordered loops](chl-spec.md#ordered-loops)
+If requests arrive as A₁, B₁, A₂, keyed by SKU, `ordered per` puts A₁ before A₂. B₁ may reserve
+stock before, between, or after them. Incrementing a shared induction variable would require order
+across SKUs. Updating a shared Cell in a transaction allows either commit order across SKUs.
 
-If each iteration runs a transaction updating the same Cell, the checked unordered form still
-admits either commit order. The ordered form would let a reservation handler give the last item
-to the first eligible request in arrival order. As in Chapel, permission for iterations to overlap
-leaves the runtime free to execute them sequentially.
-[Chapel's `forall`](https://chapel-lang.org/docs/language/spec/data-parallelism.html#the-forall-statement)
+## Calls that can raise
 
-### Source-position order per key
+Require `try` at a call that can raise, including through a callback. In
+`enabled and try validate(req)`, validation can raise only when `enabled` is true.
+The exception propagates to the enclosing matching `except`.
 
-```python
-for req in requests ordered per req.sku:
-    with begin():
-        inventory::reserve(req.sku, req.qty)
-```
+## Order between arguments and operands
 
-The key expression groups iterations by equality. The source supplies the order within each
-group. Suppose requests arrive as A₁, B₁, A₂, where the letter is the SKU. A₁'s reservation
-precedes A₂'s. The header leaves B₁ unordered relative to both A requests.
-Transactions for different SKUs that touch the same Cell can still serialize in either order.
+Flag sibling arguments or operands whose effects require written order. Inside one transaction,
+if `reserve(sku)` writes the stock that `remaining(sku)` reads, write the calls as separate
+statements before passing their results to `make_receipt`.
 
-The proposed check rejects a body that requires source-position order across keys. For example,
-incrementing an ordinary counter declared outside the loop would order all iterations, including
-when a helper performs the increment. The diagnostic would name the write that requires that
-stronger order.
+Allow the selection dependencies expressed by `and`, `or`, and conditionals. In
+`k in m.keys() and m[k]! > 0`, the guard establishes that the lookup is valid. Check ordinary
+arguments and operands within each branch. Whether a violation is a lint or an error is open.
 
-## Mark a call that can raise
+## Collection boundedness and completion
 
-The proposed expression `try validate(req)` marks a call whose capabilities admit an escaping
-exception. The existing `try:` and `except` blocks handle exceptions. At a higher-order call, the
-instantiated callback capabilities determine whether the call needs the marker.
-[CHL exceptions](chl-spec.md#exceptions) · [Swift error handling](https://docs.swift.org/swift-book/LanguageGuide/ErrorHandling.html)
-
-```python
-accepted = enabled and try validate(req)
-```
-
-If `enabled` is false, the expression yields false even if validation would raise or would wait
-indefinitely. If validation raises, its exception follows the enclosing handler rules. A handler
-inside the iteration can catch it there. An exception escaping the iteration orders the loop.
-
-## Surface ordering between sibling expressions
-
-One candidate check rejects sibling arguments or operands when their effects require written
-order. Suppose `reserve` writes the inventory Cell and `remaining` reads it in the same
-transaction. In `make_receipt(reserve(sku), remaining(sku))`, the comma hides which stock value
-goes on the receipt. A diagnostic could point to the write and the read and suggest naming each
-result in a separate statement.
-
-```python
-with begin():
-    reservation = reserve(sku)
-    left = remaining(sku)
-    receipt = make_receipt(reservation, left)
-```
-
-The check concerns ordinary sibling expressions. In `k in m.keys() and m[k]! > 0`, the left
-operand establishes that the lookup is valid. The syntax of `and`, `or`, and conditional
-expressions already identifies which operand selects the next one. A skipped operand need never
-produce a value and contributes no effects. Independent pure work may still overlap. The sibling
-check would apply within each operand. Whether to make it a lint or a language rule is open.
-[Evaluation order](chl-spec.md#evaluation-order-is-unspecified) · [Short-circuiting](chl-spec.md#35-short-circuit-not-and-or)
-
-An alternative under consideration is a `where` block of freely reorderable equations. All
-dependencies within it would be visible as uses of names. A reader would still have to trace those
-names to find what a result needs. It is open whether that guarantee warrants another body form.
-[Lustre equations](https://www-verimag.univ-grenoble-alpes.fr/The-Lustre-Programming-Language-and.html)
-
-## Collection bounds and the availability of a result
-
-A collection's cardinality and its completion answer different questions. An input that admits
-at most one element can remain silent indefinitely. An unbounded input can supply a witness for
-membership on its first arrival. The proposed analysis tracks boundedness and explains what must
-happen for a particular result to become available.
-
-| Result | What can settle it? |
-| --- | --- |
-| `k in keys` | A matching key establishes presence. A final domain excluding the key establishes absence. |
-| `False and (k in keys)` | The first operand settles the expression immediately. |
-| A final sum of deposit amounts | Every contributing amount must be available and the set of contributions complete. |
-| A balance at a transaction cutoff | Only deposits before the cutoff contribute. Later deposits can continue to arrive. |
-
-The ledger example restricts deposits to the transaction's cutoff before summing them. An editor
-query or CLI diagnostic for the reply could identify that cutoff. For an unrestricted sum it
-could explain that the reply waits for the deposit endpoint to finish. The same condition should
-be traceable through a helper call.
-[Ledger program](../tests/programs/ledger_balance/program.cambra) ·
-[Membership readiness](chl-spec.md#membership-expressions-decided) · [Absence at a cut](chl-spec.md#absence-at-a-cut-open)
+Track whether a collection is bounded and what input a result needs to become available.
+An input limited to one element can stay silent forever. Membership can establish presence on the
+first match in an unbounded collection. Establishing absence requires a final domain.
 
 ### Which waits are errors?
 
-General termination is undecidable. A diagnostic can still distinguish a proved impossibility,
-a sufficient condition such as end-of-input, and a case the analysis cannot settle.
+A final sum over all deposits waits for the deposit source to finish. A balance at a transaction
+cutoff requires only the deposits before that cutoff. The choice of checking policy is open.
 
-- A required reply unconditionally needs a final sum, and the source contract keeps deposits open
-  for the service's lifetime. Rejecting proved non-termination would flag the reply.
-- A batch command prints a sum at end-of-input. Its dependency on EOF can be stated even when
-  the environment decides whether EOF arrives.
-- An interface promises a reply once its declared inputs are available. Requiring a proof at
-  that boundary would also reject an implementation whose additional wait cannot be ruled out.
-
-The policy is open. Requiring proof everywhere could reject useful computations. Rejecting only
-proved impossibilities admits some waits that never finish. A third option accepts unknowns in
-ordinary code and requires proof where an interface promises progress. A cardinality bound alone
-would be insufficient evidence for that promise. Beam requires a suitable window or trigger
-where a grouping operation consumes an unbounded collection.
-[Beam's rule for grouping an unbounded collection](https://beam.apache.org/documentation/programming-guide/#groupbykey-and-unbounded-pcollections)
+- Require proof that every demanded result becomes available under its input assumptions.
+- Reject a wait only when the compiler proves the demanded result can never become available.
+- Require proof at interfaces that promise a result under stated conditions. Allow unknown waits
+  elsewhere.
