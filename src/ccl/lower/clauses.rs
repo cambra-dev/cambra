@@ -8,6 +8,7 @@
 //! A name in `Write(x)`, `Append(x)` or `Read(x)` is lowered raw, and `uniquify` resolves it
 //! against the scope the clause is written in.
 
+use crate::ccl::infer::solver::Closed;
 use chl_parser::ast::{
     Clause, Expr as ChlExpr, Requirement as ChlRequirement, Span, Spanned, TraitType,
 };
@@ -185,8 +186,8 @@ pub(super) fn lower_clauses(
             .iter()
             .filter(|i| i.of_causes() == t.of_causes)
             .cloned();
-        let less = t.less(taken);
-        if less.is_taken() {
+        let less = t.less(&mut Closed::default(), taken);
+        if less.is_taken(&mut Closed::default()) {
             let items = if t.of_causes {
                 causes.except.iter().map(|e| e.span).collect::<Vec<_>>()
             } else {
@@ -206,7 +207,10 @@ pub(super) fn lower_clauses(
         .map(|p| {
             let taken = except.iter().filter(|i| i.of_causes() == p.of_causes);
             ClauseParam {
-                except: pruned(p.except.iter().chain(taken).cloned()),
+                except: pruned(
+                    &mut Closed::default(),
+                    p.except.iter().chain(taken).cloned(),
+                ),
                 ..p
             }
         })
@@ -306,6 +310,7 @@ fn scope<T>(
             Lowered::Param(p) => {
                 set.params.insert(ClauseParam {
                     except: pruned(
+                        &mut Closed::default(),
                         p.except
                             .iter()
                             .cloned()
@@ -327,8 +332,8 @@ fn scope<T>(
         return Err(takes_nothing(*at, taken));
     }
     for top in tops {
-        let less = top.less(own.iter().map(|(_, i)| i.clone()));
-        if less.is_taken() {
+        let less = top.less(&mut Closed::default(), own.iter().map(|(_, i)| i.clone()));
+        if less.is_taken(&mut Closed::default()) {
             return Err(takes_everything(span, &top));
         }
         set.add_every(less);
@@ -496,7 +501,7 @@ fn unlisted<T>(
                 Lowered::Every(other) => Capability::Every(other.clone()),
                 Lowered::Param(_) | Lowered::Hole => continue,
             };
-            if i != j && top.holds(&held) {
+            if i != j && top.holds(&mut Closed::default(), &held) {
                 return Err(LoweringError::unsupported(
                     *span,
                     format!(
