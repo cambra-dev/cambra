@@ -66,13 +66,15 @@ const MORSEL_ROWS_VAR: &str = "CAMBRA_MORSEL_ROWS";
 /// The rows a dispatched run's cut of a work package targets where [`MORSEL_ROWS_VAR`] is unset.
 const DEFAULT_MORSEL_ROWS: usize = 1 << 16;
 
-/// Compile and run `loaded` through the dispatcher, printing its `main` output.
-/// Compilation or planning errors return `Err(())`.
+/// Compile and run `loaded` through the dispatcher, printing its `main` output, durably to the
+/// checkpoint store at `durable` where it is given. Compilation or planning errors, a store that
+/// refuses the run, and a refused run return `Err(())`.
 ///
 /// # Panics
 ///
-/// Where [`MORSEL_ROWS_VAR`] is set to anything but a positive count.
-fn run_dispatched(loaded: &LoadedProgram) -> Result<(), ()> {
+/// Where [`MORSEL_ROWS_VAR`] or [`ABORT_AFTER_POINTS_VAR`] is set to anything but a positive
+/// count.
+fn run_dispatched(loaded: &LoadedProgram, durable: Option<&Path>) -> Result<(), ()> {
     let rows = morsel_rows();
     let mut ctx = GlobalContext::default();
     let mut program = match compile_program(&mut ctx, loaded, Box::new(|| {})) {
@@ -82,17 +84,98 @@ fn run_dispatched(loaded: &LoadedProgram) -> Result<(), ()> {
             return Err(());
         }
     };
-    if let Err(refused) = dispatcher::run_program_into(
-        &mut program,
-        rows,
-        std::sync::Arc::new(PrintedMain),
-        &mut || thread::sleep(Duration::from_millis(1)),
-    ) {
+    let main = std::sync::Arc::new(PrintedMain);
+    let mut on_idle = || thread::sleep(Duration::from_millis(1));
+    let ran = match durable {
+        None => dispatcher::run_program_into(&mut program, rows, main, &mut on_idle),
+        Some(path) => {
+            let storage =
+                crate::interpreter::durability::RedbStorage::create(path).map_err(|failed| {
+                    eprintln!(
+                        "error: opening the checkpoint store {}: {failed}",
+                        path.display()
+                    );
+                })?;
+            if let Some(points) = abort_after_points() {
+                #[cfg(debug_assertions)]
+                crate::interpreter::durability::abort_point::arm(points);
+                #[cfg(not(debug_assertions))]
+                {
+                    eprintln!(
+                        "error: {ABORT_AFTER_POINTS_VAR}={points} needs a build with debug \
+                         assertions, which carries the abort hook"
+                    );
+                    return Err(());
+                }
+            }
+            let store =
+                std::sync::Arc::new(crate::interpreter::durability::CheckpointCommitter::new(
+                    std::sync::Arc::new(storage),
+                ));
+            dispatcher::run_program_durably(
+                &mut program,
+                rows,
+                main,
+                store,
+                program_digest(loaded),
+                &mut on_idle,
+            )
+        }
+    };
+    if let Err(refused) = ran {
         eprintln!("error: {refused}");
         return Err(());
     }
     Ok(())
 }
+
+/// A digest of the text of every file of `loaded`, in load order, which a durable run's store
+/// records and checks: the records restore only into a graph compiled from the same text. The
+/// digest leaves out each file's path, so one program named by another path, such as `./p.cambra`
+/// for `p.cambra` or the same file from another directory, recovers from the store. The digest
+/// also covers the checkpoint format ([`checkpoint::FORMAT`]), so a store that a build with
+/// another format wrote, such as a release build's for a debug build, is refused rather than
+/// decoded.
+///
+/// The digest names no build of the compiler. [`DefaultHasher`](std::hash::DefaultHasher) hashes
+/// with fixed keys, and Rust does not fix its algorithm across releases, so two builds by one Rust
+/// release give one text one digest. A store that another such build of the same format wrote
+/// passes the check, and only each breaker's identity is checked against it. A build by another
+/// Rust release may give another digest, and its store is then refused as another program's.
+///
+/// [`checkpoint::FORMAT`]: crate::interpreter::tile_operators::checkpoint::FORMAT
+fn program_digest(loaded: &LoadedProgram) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut digest = std::hash::DefaultHasher::new();
+    crate::interpreter::tile_operators::checkpoint::FORMAT.hash(&mut digest);
+    let sources = loaded.sources();
+    for file in sources.files() {
+        sources.text(file).hash(&mut digest);
+    }
+    digest.finish()
+}
+
+/// The abort point at which a durable run aborts its process, as a crash does:
+/// [`ABORT_AFTER_POINTS_VAR`], for exercising recovery
+/// (`crate::interpreter::durability::abort_point` says what an abort point is). Only a build with
+/// debug assertions carries the abort hook.
+///
+/// # Panics
+///
+/// Where [`ABORT_AFTER_POINTS_VAR`] is set to anything but a positive count.
+fn abort_after_points() -> Option<usize> {
+    std::env::var(ABORT_AFTER_POINTS_VAR).ok().map(|points| {
+        points
+            .parse::<usize>()
+            .ok()
+            .filter(|points| *points > 0)
+            .unwrap_or_else(|| panic!("{ABORT_AFTER_POINTS_VAR} is a positive count: {points}"))
+    })
+}
+
+/// The environment variable that makes a durable run abort after that many abort points
+/// ([`abort_after_points`]).
+const ABORT_AFTER_POINTS_VAR: &str = "CAMBRA_ABORT_AFTER_POINTS";
 
 /// The rows a dispatched run's cut of a work package targets: [`MORSEL_ROWS_VAR`], or
 /// [`DEFAULT_MORSEL_ROWS`] where it is unset.
@@ -650,8 +733,12 @@ pub fn main() {
     let mut control_port: Option<u16> = None;
     let mut inspect_only_port: Option<u16> = None;
     let mut dump_snapshot = false;
+    let mut durable: Option<String> = None;
 
-    for arg in &args[1..] {
+    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] | --durable[=]STORE \
+| --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
         if arg == "--inspect" {
             inspect_port = Some(DEFAULT_INSPECT_PORT);
         } else if let Some(port_str) = arg.strip_prefix("--inspect=") {
@@ -666,13 +753,20 @@ pub fn main() {
             inspect_only_port = Some(port_str.parse().expect("Invalid port for --inspect-only"));
         } else if arg == "--dump-snapshot" {
             dump_snapshot = true;
+        } else if let Some(path) = arg.strip_prefix("--durable=") {
+            durable = Some(path.to_owned());
+        } else if arg == "--durable" {
+            let Some(path) = rest.next() else {
+                eprintln!("error: --durable names the checkpoint store's file");
+                eprintln!("{usage}");
+                std::process::exit(1);
+            };
+            durable = Some(path.clone());
         } else {
             input_file = Some(arg.clone());
         }
     }
 
-    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] \
-| --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
     let mode = match (inspect_port, control_port, inspect_only_port, dump_snapshot) {
         (None, None, Some(port), false) => Mode::InspectOnly { port },
         (None, None, None, true) => Mode::DumpSnapshot,
@@ -689,6 +783,21 @@ pub fn main() {
             std::process::exit(1);
         }
     };
+    let unserved = matches!(
+        mode,
+        Mode::Run {
+            inspect_port: None,
+            control_port: None
+        }
+    );
+    if durable.is_some() && !unserved {
+        eprintln!(
+            "error: --durable runs a program without --inspect, --control, --inspect-only \
+             or --dump-snapshot"
+        );
+        eprintln!("{usage}");
+        std::process::exit(1);
+    }
 
     let input_file = input_file.unwrap_or_else(|| {
         eprintln!("{usage}");
@@ -718,7 +827,7 @@ pub fn main() {
             let result = if served {
                 run_program(&loaded, inspect_port, control_port, morsel_rows())
             } else {
-                run_dispatched(&loaded)
+                run_dispatched(&loaded, durable.as_deref().map(Path::new))
             };
             if result.is_err() {
                 std::process::exit(1);
@@ -743,6 +852,28 @@ mod tests {
     use super::run_program;
     use crate::ccl::load::LoadedProgram;
     use test_log::test;
+
+    /// A durable run's store names its program by the text alone, so a recovery through another
+    /// spelling of the file's path opens the store the first run wrote.
+    #[test]
+    fn a_program_named_by_another_path_has_the_same_digest() {
+        let dir = std::env::temp_dir().join(format!("cambra-digest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("the directory is created");
+        std::fs::write(dir.join("p.cambra"), "1 + 2").expect("the program is written");
+        let read = |path: &std::path::Path| {
+            LoadedProgram::read(path).unwrap_or_else(|failed| panic!("{failed}"))
+        };
+        let plain = super::program_digest(&read(&dir.join("p.cambra")));
+        let dotted = super::program_digest(&read(&dir.join(".").join("p.cambra")));
+        let round_about =
+            super::program_digest(&read(&dir.join("sub").join("..").join("p.cambra")));
+        std::fs::write(dir.join("p.cambra"), "1 + 3").expect("the program is rewritten");
+        let edited = super::program_digest(&read(&dir.join("p.cambra")));
+        std::fs::remove_dir_all(&dir).expect("the directory is removed");
+        assert_eq!(plain, dotted, "`./` names the same program");
+        assert_eq!(plain, round_about, "`sub/..` names the same program");
+        assert_ne!(plain, edited, "another text is another program");
+    }
 
     #[test]
     fn a_reload_waits_for_an_in_flight_probe_snapshot() {

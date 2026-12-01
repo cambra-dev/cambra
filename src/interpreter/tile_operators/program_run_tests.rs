@@ -3790,6 +3790,21 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 #[case::a_filter("[x for x in source1() if x != 2]", "[u0: 1, u2: 3, u3: 4, u4: 5]")]
 #[case::a_group_by("sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])", "15")]
 #[case::a_sum("sum(source1())", "15")]
+// A filter's rows reach the reader as deleted rows, which the reader drops and releases from the
+// state it built on a pull (`DroppedRows`). Recovery does not rebuild that state, so each holder
+// recovers what its gate had passed on only through a breaker's or a root's release that covers
+// the dropped rows. `a_filter_dropping_a_whole_delivery` drops every row of the first delivery,
+// and `a_zip_over_a_filter` puts a `Zip` above the filter.
+#[case::a_sum_over_a_filter("sum([x for x in source1() if x != 2])", "13")]
+#[case::a_filter_dropping_a_whole_delivery("sum([x for x in source1() if x > 3])", "9")]
+#[case::a_filter_keeping_only_the_last_delivery(
+    "[x for x in source1() if x > 3]",
+    "[u3: 4, u4: 5]"
+)]
+#[case::a_zip_over_a_filter(
+    "sum([p.a * sum(p.b) for p in [(a=x, b=[y * x for y in [1, 2]]) for x in source1() if x > 3]])",
+    "123"
+)]
 #[case::a_live_product("sum([x * y for x in source1() for y in source1()])", "225")]
 #[case::a_live_static_product("sum([x * y for x in source1() for y in [10, 20]])", "450")]
 #[case::a_static_read(

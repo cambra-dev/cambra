@@ -1239,7 +1239,7 @@ mod tests {
             self.value.load(Ordering::SeqCst).to_le_bytes().to_vec()
         }
 
-        fn apply_parts(&self, _: &[u8], _: KeyedParts) {
+        fn apply_parts(&self, _: &[u8], _: KeyedParts) -> Result<(), String> {
             unreachable!("no durable run restores a test breaker")
         }
     }
@@ -1731,7 +1731,7 @@ mod tests {
             encode("a test", &())
         }
 
-        fn apply_parts(&self, _: &[u8], _: KeyedParts) {
+        fn apply_parts(&self, _: &[u8], _: KeyedParts) -> Result<(), String> {
             unreachable!("no durable run restores a test breaker")
         }
     }

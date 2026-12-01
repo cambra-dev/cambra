@@ -339,7 +339,8 @@ impl CommitProducer {
         body.queue_grown(&mut work);
         work.queue_round(body.global(body.driver), &guard);
         // The first attempt after a restore re-emits rows that readers behind a holder may not
-        // have taken (`Body::deliver_again`). A crash inside an attempt reaches it.
+        // have taken (`Body::deliver_again`). A crash inside an attempt reaches it: the `ints`
+        // and `variants` programs of `tests/it/durable_cli.rs` stall on recovery without it.
         let mut restored = false;
         body.reach(body.driver, &mut |breaker, _| {
             restored = breaker

@@ -81,7 +81,24 @@ pub(crate) fn encode_key<T: Serialize + ?Sized>(key: &T) -> Vec<u8> {
 ///
 /// Where `bytes` does not hold a `T`.
 pub(crate) fn decode_key<T: DeserializeOwned>(bytes: &[u8]) -> T {
-    postcard::from_bytes(bytes).unwrap_or_else(|error| panic!("a part's key decodes: {error}"))
+    try_decode_key(bytes).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// [`decode_key`], answering why `bytes` holds no key of a `T`.
+pub(crate) fn try_decode_key<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    postcard::from_bytes(bytes).map_err(|error| format!("a part's key decodes: {error}"))
+}
+
+/// Refuse `keyed` where it holds a part: `breaker` holds its whole state as one part
+/// ([`Checkpointed::apply_parts`](super::Checkpointed::apply_parts)).
+pub(crate) fn whole_state_only(breaker: &str, keyed: &KeyedParts) -> Result<(), String> {
+    match keyed.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "{breaker} holds its whole state as one part, and the store holds {} keyed parts of it",
+            keyed.len()
+        )),
+    }
 }
 
 /// Which keys of a breaker's parts a removal names, by the key as [`Part::Key`] holds it. A

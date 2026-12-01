@@ -382,17 +382,14 @@ impl Checkpointed for AggregateProducer {
         )
     }
 
-    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let accumulator = checkpoint::decode::<Tile>(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::whole_state_only(&self.name(), &keyed)?;
+        let accumulator = checkpoint::try_decode::<Tile>(&self.name(), state)?;
         *self
             .accumulator
             .write()
             .unwrap_or_else(PoisonError::into_inner) = accumulator;
+        Ok(())
     }
 }
 
@@ -606,17 +603,14 @@ impl Checkpointed for ExtractAggregateProducer {
         checkpoint::encode(&self.name(), &(&state.extracted, state.complete))
     }
 
-    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let (extracted, complete) = checkpoint::decode::<(Tile, bool)>(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) -> Result<(), String> {
+        checkpoint::whole_state_only(&self.name(), &keyed)?;
+        let (extracted, complete) = checkpoint::try_decode::<(Tile, bool)>(&self.name(), state)?;
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = ExtractedAggregate {
             extracted,
             complete,
         };
+        Ok(())
     }
 }
 
@@ -1685,13 +1679,13 @@ impl Checkpointed for MapAggregateProducer {
         }
     }
 
-    fn apply_parts(&self, whole: &[u8], keyed: KeyedParts) {
+    fn apply_parts(&self, whole: &[u8], keyed: KeyedParts) -> Result<(), String> {
         let name = self.name();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.stated = checkpoint::decode(&name, whole);
+        state.stated = checkpoint::try_decode(&name, whole)?;
         for (key, bytes) in keyed {
-            let path: Vec<Value> = checkpoint::decode_key(&key);
-            let part: MapAggregatePart = checkpoint::decode(&name, &bytes);
+            let path: Vec<Value> = checkpoint::try_decode_key(&key)?;
+            let part: MapAggregatePart = checkpoint::try_decode(&name, &bytes)?;
             if part.nothing_beneath {
                 state.keys_with_nothing_beneath.insert(path.clone());
             }
@@ -1699,6 +1693,7 @@ impl Checkpointed for MapAggregateProducer {
                 state.accumulators.insert(path, accumulator);
             }
         }
+        Ok(())
     }
 }
 
@@ -1857,7 +1852,9 @@ mod tests {
         let (whole, keyed) = parts_of(&sums);
         assert_eq!(keyed.len(), 8, "a part per group the release left");
         let restored = gathering_sums(0..10);
-        restored.apply_parts(&whole, keyed.clone());
+        restored
+            .apply_parts(&whole, keyed.clone())
+            .expect("the parts decode");
         assert!(parts_of(&restored) == (whole, keyed));
     }
 

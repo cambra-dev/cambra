@@ -448,12 +448,7 @@ impl Checkpointed for ScriptBreaker {
         unreachable!("no durable run copies a test breaker")
     }
 
-    fn apply_parts(&self, _state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
+    fn apply_parts(&self, _: &[u8], _: KeyedParts) -> Result<(), String> {
         unreachable!("no durable run restores a test breaker")
     }
 }
@@ -1527,12 +1522,7 @@ impl Checkpointed for SharedHeld {
         unreachable!("no durable run copies a test breaker")
     }
 
-    fn apply_parts(&self, _state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
+    fn apply_parts(&self, _: &[u8], _: KeyedParts) -> Result<(), String> {
         unreachable!("no durable run restores a test breaker")
     }
 }

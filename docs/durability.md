@@ -1019,7 +1019,8 @@ between packages, where it borrows no store (`DurableRun::catch_up`). A loop bor
 through most of each round, so without that the releases beneath the store would wait for the
 interval, and the loop's drive would hold that many more rows. The run's observer reads the store's
 refusal, and a quiescent run waits while a commit or a pass is pending (`DurableRun::settling`)
-instead of reporting a pipeline that may finish.
+instead of reporting a pipeline that may finish. The CLI runs a program durably with
+`cambra --durable=STORE`.
 
 ##### The checkpoint store
 
@@ -1226,8 +1227,12 @@ its kind, tiling and input roles. A constructor's tag encodes its declaration as
 the declaration's content, so a checkpoint decodes in another process that compiled the same text.
 
 Recovery releases each holder through the replayed releases of breakers and roots alone. A
-non-breaker's release from state it built on a pull, such as a row its input deleted, has no record.
-In the recovery test a later release of a breaker or a root covers it.
+non-breaker's release from state it built on a pull has no record: a row its input deleted, a field
+of a pair a `Zip` emitted, or a `Converse` group by value. A recovered holder can therefore keep a
+region its gate passed on before the crash, until a later release covers it. A `Converse` releases
+such a region again at its first release after a pull that reads it. The module documentation of
+`src/interpreter/durability/mod.rs` names a run where no breaker's or root's release covers a
+`Converse` release.
 
 A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
 readers released (`ReaderEvent::Released`), since a row it emitted again would carry another
@@ -1264,6 +1269,23 @@ points that ends at a run's last step, and at every crash point with `CAMBRA_EVE
 It also crashes with each prefix of the queued batches committed. The storage is in memory. With
 every row in one pull, a retaining source and one worker, the test also runs each program over a
 `RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
+
+The command-line test (`tests/it/durable_cli.rs`) runs each process through
+`cambra --durable=STORE`. In a build with debug assertions, `CAMBRA_ABORT_AFTER_POINTS` aborts a run
+after that many abort points; a release build refuses the variable, since it carries no abort hook.
+An abort point is a package's acknowledgement, before the queue records it, or a pipeline's finish,
+after it, on any thread of the run (`abort_point` in `src/interpreter/durability/`), so an abort
+lands between any two of a worker's packages, including inside a loop over a literal list. For
+fifteen programs over loops, nested loops, transactions, comprehensions, `groupby` and variants, at
+one and at four workers, the test aborts a fresh store at each of abort points 1 to 8 and 12, and
+recovers it in a new process. With `CAMBRA_EVERY_CRASH_POINT=1` it aborts at every point from 1 to
+15. A run that ends before its abort point finishes, and the test checks its answer instead. Five of
+the programs also crash two and three times in a row, each recovering process crashing again, before
+the final recovery. The processes over one store print the answer at least once, and every answer
+they print equals the uncrashed run's: a process that crashes after sending the answer and before
+recording it makes the recovering process send it again. Since the count spans every thread, every
+abort point the default matrix tries aborts each program at one worker and at four. An ignored
+variant aborts at every abort point until a run finishes.
 
 ### Sinks persist their release
 
