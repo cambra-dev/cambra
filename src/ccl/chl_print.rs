@@ -26,7 +26,7 @@ use smol_str::SmolStr;
 
 use crate::ccl::infer::solver::display::InferredPoly;
 use crate::ccl::names::SyntheticKind;
-use crate::ccl::ty::{FunKind, PolyType, RenderCtx, TypeKind, TypeParamId};
+use crate::ccl::ty::{FunKind, PolyType, RenderCtx, TypeKind};
 use crate::ccl::{BaseType, BinOpKind, Builtin, Expr, HistoryKind, Lit, Name, Type, TypedExprNode};
 use crate::ccl::{FieldKey, FunBinder, ProjKey, UnaryOpKind};
 
@@ -93,7 +93,6 @@ impl Writer {
 
     fn inferred_poly_in(&self, inferred: &InferredPoly, home: Option<&[SmolStr]>) -> String {
         let mut p = Printer {
-            joins: inferred.join_texts(|ty| self.ty_in(ty, home)),
             home: home.map(<[SmolStr]>::to_vec),
             variables: Rc::clone(&self.variables),
             ..Printer::for_type(&Type::Poly(Rc::new(inferred.poly.clone())))
@@ -140,8 +139,7 @@ fn written_in(ty: &Type, home: Option<&[SmolStr]>) -> String {
 }
 
 /// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
-/// has no parameters, with each join or meet the notation cannot write written as its
-/// operands, `A ∨ Int`.
+/// has no parameters.
 pub fn chl_inferred_poly(inferred: &InferredPoly) -> String {
     chl_inferred_poly_in(inferred, None)
 }
@@ -171,9 +169,6 @@ struct Printer<'c, 'r> {
     /// Every spelling a name in the printed type has, so a binder the compiler minted is
     /// given one that no other name in the text reads as.
     taken: HashSet<String>,
-    /// The text of each parameter that stands for a join or meet
-    /// ([`chl_inferred_poly`]).
-    joins: Vec<(TypeParamId, String)>,
     /// The path of the module the text is written in, whose own nominal types are written
     /// by their names alone ([`chl_type_in`]).
     home: Option<Vec<SmolStr>>,
@@ -465,10 +460,7 @@ impl Printer<'_, '_> {
             Type::SharedHole(_) | Type::BarrierHole(_) | Type::Infer(_) | Type::Undetermined(_) => {
                 self.variable(ty)
             }
-            Type::Param(p) => match self.joins.iter().find(|(id, _)| *id == p.id) {
-                Some((_, text)) => text.clone(),
-                None => p.spelling.to_string(),
-            },
+            Type::Param(p) => p.spelling.to_string(),
             // A compiler-made family has no CHL spelling.
             Type::FamilyApp(app) if app.param.generalized => NOT_PRINTABLE.to_string(),
             Type::FamilyApp(app) => {

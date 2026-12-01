@@ -499,6 +499,14 @@ fn requirements_check_and_run(#[case] code: &str, #[case] expected: Value) {
     "},
     Value::Int(7),
 )]
+// A printed join, written back as an annotation, checks: `def inc(a): a + 1` prints this.
+#[case::a_printed_join_written_back(
+    indoc! {r"
+        inc: forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C = \a -> a + 1
+        inc(1) + 1
+    "},
+    Value::Int(3),
+)]
 // The clause may state a parameter's bound, as the parameter list would.
 #[case::a_bound_stated_in_the_clause(
     indoc! {"
@@ -850,8 +858,8 @@ fn type_parameter_errors(#[case] code: &str, #[case] needle: &str) {
         pick: forall (T) T => T = inc
         1
     "},
-    "annotated as forall (T) T => T, but inferred as forall (A, B) A => B ∨ Int requires r: Addable(A, Int), \
-     r::Output <: B",
+    "annotated as forall (T) T => T, but inferred as forall (A, B, C) A => C requires r: Addable(A, Int), \
+     r::Output <: B, B <: C, Int <: C",
 )]
 #[case::requirement_over_two_parameters(
     indoc! {"
@@ -908,14 +916,14 @@ fn type_parameter_errors(#[case] code: &str, #[case] needle: &str) {
         pick: forall (T) (Bool, T) => T = f
         1
     "},
-    "inferred as forall (A) (Bool, A) => A ∨ {Int where _ == 1}",
+    "inferred as forall (A, B) (Bool, A) => B requires A <: B, {Int where _ == 1} <: B",
 )]
 #[case::lambda_right_hand_side(
     indoc! {"
         pick: forall (T) T => T = \\x -> x + 1
         1
     "},
-    "inferred as forall (A, B) A => B ∨ Int requires r: Addable(A, Int), r::Output <: B",
+    "inferred as forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C",
 )]
 #[case::filter_reading_a_collection(
     indoc! {"
@@ -945,6 +953,21 @@ fn type_parameter_errors(#[case] code: &str, #[case] needle: &str) {
         outer(2)
     "},
     "inferred as forall (A) A => r::Output requires r: Addable(A, ‹?",
+)]
+// A meet, the result `f` returns that is passed back to `f` and returned, is a parameter stated
+// below what it meets.
+#[case::a_meet_the_notation_writes_as_bounds(
+    indoc! {"
+        def ap(f, b):
+            match b:
+                case `some(v):
+                    f(f(v))
+                case `none:
+                    0
+        q: forall (T) T => T = ap
+        1
+    "},
+    "=> D requires C <: A, C <: B, B <: D, {Int where _ == 0} <: D, R causes E",
 )]
 fn an_annotation_mismatch_prints_the_inferred_polymorphic_type(
     #[case] code: &str,

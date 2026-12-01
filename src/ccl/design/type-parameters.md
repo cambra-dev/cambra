@@ -667,8 +667,7 @@ hashed tree holds one after inference.
 ## Printing an inferred polymorphic type
 
 `poly_for_display` (`ccl::infer::solver::display`) renders a type as an `InferredPoly`: a
-`PolyType` over declared parameters, one per variable above a cutoff, as lowering writes one, with
-the joins and meets the notation cannot write recorded beside it. An annotation mismatch against a
+`PolyType` over declared parameters, one per variable above a cutoff, as lowering writes one. An annotation mismatch against a
 `Poly` (`InferError::PolyAnnotationMismatch`) uses it for the right-hand side's type, with the
 cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `add` as
 `forall (A, B) {A, B} => r::Output requires r: Addable(A, B)`, written in CHL by
@@ -726,11 +725,12 @@ cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `
 - **Requirements.** Each obligation becomes a requirement unless every operand is concrete, which
   the definition already answered. Refinements are dropped, since an instance row matches a base
   whatever its refinements. An obligation a product answered is stated by its components.
-- **Joins.** A join or meet the notation cannot write is an `InferredPoly::joins` entry, its
-  operands the parameters and type that meet there, and a parameter stands in its place, written
-  as its operands: `A ∨ {Int where _ == 1}` where a parameter and a concrete type meet at a
-  positive position (`def f(c, a): a if c else 1`), `A ∨ B` where two parameters do, and `A ∧ B`
-  at a negative one.
+- **Joins.** A join at a positive position is a parameter its operands are stated below, after
+  the parameters they name: `def f(c, a): a if c else 1` prints as
+  `forall (A, B) (Bool, A) => B requires A <: B, {Int where _ == 1} <: B`. Each join of one set of
+  variables and one type is one parameter, wherever it stands.
+- **Meets.** A meet at a negative position is dually a parameter its operands are stated above:
+  where two variables meet, `C` under `C <: A, C <: B`.
 
 An obligation's requirement is read off its own operand positions, so a freshened copy has to hold
 every operand. Freshening a copy freshens every operand of the original, not only those the type

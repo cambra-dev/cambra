@@ -5180,10 +5180,10 @@ its uses, and has to wait for the use's types.
 Until it is decided, a printed contract does not rely on a deposit
 ([type-parameters.md](type-parameters.md), "Printing an inferred polymorphic type"). The `Int`
 deposited on `inc`'s `Output` reaches its result, so `def inc(a): a + 1` prints as
-`forall (A, B) A => B ∨ Int requires r: Addable(A, Int), r::Output <: B`, with the join kept rather
-than read as implied by `Output`. That contract does not round-trip as an annotation, and neither
-does `forall (A) A => r::Output requires r: Addable(A, Int)`: the definition's result holds the
-deposited `Int`, which an abstract `r` does not promise.
+`forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C`, with the
+join kept rather than read as implied by `Output`. That contract, written back as an annotation,
+checks. `forall (A) A => r::Output requires r: Addable(A, Int)` does not: the definition's result
+holds the deposited `Int`, which an abstract `r` does not promise.
 
 ### Requirements are read together, once
 
