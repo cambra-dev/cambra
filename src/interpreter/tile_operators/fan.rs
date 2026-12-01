@@ -467,122 +467,13 @@ impl ZipProducer {
         fields.insert(name.clone(), field);
         answer
     }
-}
-
-impl TileProducer for ZipProducer {
-    impl_producer_base!();
-
-    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        for (i, input) in self.inputs.iter().enumerate() {
-            visit(&format!("_{i}"), &**input);
-        }
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        for (i, input) in self.inputs.iter_mut().enumerate() {
-            visit(&format!("_{i}"), &mut **input);
-        }
-    }
-
-    /// It keeps its input's keys above its level and computes the values beneath it.
-    fn restates(&self) -> Restates {
-        Restates::Above(self.level)
-    }
-
-    fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
-        // An exact field read can descend through the collection levels of its input.
-        let arm: usize = role.strip_prefix('_')?.parse().ok()?;
-        Some(if self.level.index() == 1 {
-            level.max(CurryLevel::new(
-                self.inputs[arm].tiling().levels().saturating_sub(1),
-            ))
-        } else {
-            level
-        })
-    }
-
-    fn get(&self, guard: TileGuard) -> Tile {
-        self.checked_get(guard, &|guard| {
-            let Some(rows) = guard.enclosing_rows() else {
-                return self.get_impl(guard);
-            };
-            let projection = guard.projection_for(self);
-            let mut answer = match self.matched_field(&projection) {
-                Some((arm, name)) => self.read_field(guard, arm, name),
-                None => self.get_impl(rows),
-            };
-            answer.restrict_to(&projection, self.tiling());
-            answer
-        })
-    }
-
-    /// The arms share the pair's keys, so each arm is pulled at the projection.
-    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
-        let projection = projection_guard.projection_for(self);
-        if projection == Projection::Nothing {
-            return self.tiling().empty_tile();
-        }
-        // The presence intersection below runs on every pull, inputs that already agree
-        // included: N predicate intersections, N `to_remove` minuses and one `remove_guarded`
-        // per input.
-        //
-        // An input's own deleted rows are dropped here and reach no consumer, so each input is
-        // released through its own (below); a row only absent from another input may still
-        // arrive there, so it is not.
-        let (mut tiles, dropped): (Vec<Tile>, Vec<Option<TileGuard>>) = self
-            .inputs
-            .iter()
-            .map(|i| {
-                let mut tile = i.get(projection.guard(i.tiling()));
-                let dropped = tile.deleted_keys_guard();
-                // Presence is read off the key columns, so a key an arm has dropped is gone
-                // from them first.
-                tile.compact();
-                (tile, dropped)
-            })
-            .unzip();
-        // A scalar arm gives back each row's value once its consumer has taken it, while a
-        // sibling holding a level keeps the row open (`src/interpreter/design-operators.md`,
-        // "The release contract"). Such a row stays, holding no cell of that field; only a
-        // row an arm lacks without having released it is one the arms disagree on.
-        let released: Vec<Option<TileGuard>> = self
-            .names
-            .iter()
-            .zip(self.inputs.iter())
-            .map(|(name, input)| {
-                // In canonical form, where a release of every cell under a key names the
-                // key, which is what a path is read against.
-                (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
-                    TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
-                        self.obsolete_guard().clone(),
-                        self.level.index(),
-                        name,
-                        input.tiling(),
-                    )])
-                })
-            })
-            .collect();
-        // A release covering a row the arm never held, one its input never had, gives
-        // nothing back: the row is absent from that arm, and so from the pair.
-        // Held across the merge below, which reads no input: a pull on another thread waits
-        // for the rows this one adds and the pairs it emits, and a release for the rows it gives
-        // back.
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(rows_level) = self.level.enclosing() {
-            for (arm, tile) in tiles.iter().enumerate() {
-                if tile.is_data_function() {
-                    state.held[arm].extend(tile.paths_at(rows_level));
-                }
-            }
-        }
-        // A path above the rows was given back where the arm held a row beneath it.
-        let gave_back = |arm: usize, path: &[Value]| {
-            released[arm]
-                .as_ref()
-                .is_some_and(|guard| guard.covers_path(path))
-                && state.held[arm].iter().any(|row| row.starts_with(path))
-        };
-
+    /// Assemble the owned inputs. Only a missing row can consult the arm's release history.
+    fn assemble(
+        &self,
+        mut tiles: Vec<Tile>,
+        released: &[Option<TileGuard>],
+        gave_back: impl Fn(usize, &[Value]) -> bool,
+    ) -> Tile {
         // Every level above the pair has to agree before anything pairs beneath it. The
         // arms are pulled from their own branches, so one may already hold a row under a
         // key the other has not reached, and beneath a standing level a key alone does not
@@ -802,13 +693,6 @@ impl TileProducer for ZipProducer {
                         .collect(),
                     absent,
                 };
-                // A row an arm deleted reaches no consumer, so no consumer releases it: the arm
-                // gives it back here and stops tracking it.
-                for (arm, dropped) in dropped.into_iter().enumerate() {
-                    if let Some(dropped) = dropped {
-                        state.remember_dropped(arm, dropped);
-                    }
-                }
                 let mut out = skeleton;
                 *out.values_at_mut(self.level) = codomain_record;
                 // The pair's enclosing level holds a record of the arms' values beneath it, which
@@ -869,23 +753,164 @@ impl TileProducer for ZipProducer {
                     let vouched = held.union(domain_predicate);
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
-                // The arms keep the rows a consumer released only a field of
-                // ([`ZipProducer::release_impl`]), so those cells are taken back out here.
-                if !self.obsolete_guard().is_empty() {
-                    out.remove_guarded(self.obsolete_guard());
-                }
-                if let (1, Tile::DataFunction { domain, .. }) = (self.level.index(), &out) {
-                    state.emitted = state.emitted.union(&Predicate::from_column_value(domain));
-                }
-                drop(state);
-                // The completeness intersected above is each arm's, which an arm restating fewer
-                // levels than the projection's states over the region it was pulled at, so it is
-                // cut to the projection.
-                out.restrict_to(&projection, self.tiling());
                 out
             }
             other => panic!("Zip: every input must be a function tile, got {other:?}"),
         }
+    }
+}
+
+impl TileProducer for ZipProducer {
+    impl_producer_base!();
+
+    fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        for (i, input) in self.inputs.iter().enumerate() {
+            visit(&format!("_{i}"), &**input);
+        }
+    }
+
+    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
+        for (i, input) in self.inputs.iter_mut().enumerate() {
+            visit(&format!("_{i}"), &mut **input);
+        }
+    }
+
+    /// It keeps its input's keys above its level and computes the values beneath it.
+    fn restates(&self) -> Restates {
+        Restates::Above(self.level)
+    }
+
+    fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
+        // An exact field read can descend through the collection levels of its input.
+        let arm: usize = role.strip_prefix('_')?.parse().ok()?;
+        Some(if self.level.index() == 1 {
+            level.max(CurryLevel::new(
+                self.inputs[arm].tiling().levels().saturating_sub(1),
+            ))
+        } else {
+            level
+        })
+    }
+
+    fn get(&self, guard: TileGuard) -> Tile {
+        self.checked_get(guard, &|guard| {
+            let Some(rows) = guard.enclosing_rows() else {
+                return self.get_impl(guard);
+            };
+            let projection = guard.projection_for(self);
+            let mut answer = match self.matched_field(&projection) {
+                Some((arm, name)) => self.read_field(guard, arm, name),
+                None => self.get_impl(rows),
+            };
+            answer.restrict_to(&projection, self.tiling());
+            answer
+        })
+    }
+
+    /// The arms share the pair's keys, so each arm is pulled at the projection.
+    fn get_impl(&self, projection_guard: TileGuard) -> Tile {
+        let projection = projection_guard.projection_for(self);
+        if projection == Projection::Nothing {
+            return self.tiling().empty_tile();
+        }
+        // The presence intersection below runs on every pull, inputs that already agree
+        // included: N predicate intersections, N `to_remove` minuses and one `remove_guarded`
+        // per input.
+        //
+        // An input's own deleted rows are dropped here and reach no consumer, so each input is
+        // released through its own (below); a row only absent from another input may still
+        // arrive there, so it is not.
+        let (tiles, dropped): (Vec<Tile>, Vec<Option<TileGuard>>) = self
+            .inputs
+            .iter()
+            .map(|i| {
+                let mut tile = i.get(projection.guard(i.tiling()));
+                let dropped = tile.deleted_keys_guard();
+                // Presence is read off the key columns, so a key an arm has dropped is gone
+                // from them first.
+                tile.compact();
+                (tile, dropped)
+            })
+            .unzip();
+        // A scalar arm gives back each row's value once its consumer has taken it, while a
+        // sibling holding a level keeps the row open (`src/interpreter/design-operators.md`,
+        // "The release contract"). Such a row stays, holding no cell of that field; only a
+        // row an arm lacks without having released it is one the arms disagree on.
+        let released: Vec<Option<TileGuard>> = self
+            .names
+            .iter()
+            .zip(self.inputs.iter())
+            .map(|(name, input)| {
+                // In canonical form, where a release of every cell under a key names the
+                // key, which is what a path is read against.
+                (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
+                    TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
+                        self.obsolete_guard().clone(),
+                        self.level.index(),
+                        name,
+                        input.tiling(),
+                    )])
+                })
+            })
+            .collect();
+        let rows_level = self.level.enclosing().expect("a pair stands beneath a row");
+        let held: Vec<_> = tiles.iter().map(|t| t.paths_at(rows_level)).collect();
+        // Compare both keys and run boundaries at every standing level. The same leaves
+        // alone would miss an empty group or an item under a different parent.
+        let aligned = (0..self.level.index()).all(|depth| {
+            let at = CurryLevel::new(depth);
+            let Tile::DataFunction {
+                row_starts, domain, ..
+            } = tiles[0].values_at(at)
+            else {
+                return false;
+            };
+            tiles[1..].iter().all(|tile| {
+                matches!(tile.values_at(at),
+                Tile::DataFunction { row_starts: starts, domain: keys, .. }
+                    if starts == row_starts && keys == domain)
+            })
+        });
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for (arm, paths) in state.held.iter_mut().zip(held) {
+            arm.extend(paths);
+        }
+        let finish = |mut state: std::sync::MutexGuard<'_, ZipState>, skeleton: &Tile| {
+            for (arm, guard) in dropped.into_iter().enumerate() {
+                if let Some(guard) = guard {
+                    state.remember_dropped(arm, guard);
+                }
+            }
+            if let (1, Tile::DataFunction { domain, .. }) = (self.level.index(), skeleton) {
+                state.emitted = state.emitted.union(&Predicate::from_column_value(domain));
+            }
+            self.obsolete_guard()
+        };
+        let (mut out, obsolete) = if aligned {
+            // Every arm already supplied every row. A release observing this match can
+            // reclaim the inputs while this reader assembles its own tiles.
+            let obsolete = finish(state, &tiles[0]);
+            #[cfg(test)]
+            if let Some(pause) = tests::AFTER_MATCH.take() {
+                pause();
+            }
+            (self.assemble(tiles, &released, |_, _| false), obsolete)
+        } else {
+            let gave_back = |arm: usize, path: &[Value]| {
+                released[arm]
+                    .as_ref()
+                    .is_some_and(|guard| guard.covers_path(path))
+                    && state.held[arm].iter().any(|row| row.starts_with(path))
+            };
+            let out = self.assemble(tiles, &released, gave_back);
+            let obsolete = finish(state, &out);
+            (out, obsolete)
+        };
+        if !obsolete.is_empty() {
+            out.remove_guarded(obsolete);
+        }
+        out.restrict_to(&projection, self.tiling());
+        out
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -2963,6 +2988,67 @@ mod tests {
     }
 
     const KEYS: u64 = 64;
+
+    thread_local! {
+        pub(super) static AFTER_MATCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_release_can_finish_while_a_matched_zip_read_assembles_its_record() {
+        use std::{sync::mpsc, time::Duration};
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let arm_ty = Tiling::data_function(uint(), int());
+        let pair_ty = Tiling::data_function(
+            uint(),
+            Tiling::Record([(tuple_field(0), int()), (tuple_field(1), int())].into()),
+        );
+        let arm = || -> Box<dyn TileProducer> {
+            Box::new(KeysAsked {
+                base: ProducerBase::unowned(KeysAsked::alloc_id(), &arm_ty),
+            })
+        };
+        let zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &pair_ty),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![arm(), arm()],
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let (matched, matching) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let zip = &zip;
+            let read = scope.spawn(move || {
+                AFTER_MATCH.set(Some(Box::new(move || {
+                    matched.send(()).unwrap();
+                    paused
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release must finish during assembly");
+                })));
+                crate::interpreter::dispatcher::in_a_run(|| zip.get(keys_between(7, 7)))
+            });
+            matching.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(zip.state.lock().unwrap().emitted.contains(&Value::UInt(7)));
+            zip.release(keys_between(7, 7));
+            assert!(
+                zip.inputs
+                    .iter()
+                    .all(|arm| arm.obsolete_guard().subsumes(&keys_between(7, 7)))
+            );
+            resume.send(()).unwrap();
+            let tile = read.join().unwrap();
+            let Tile::Record { fields, .. } = tile.values_at(CurryLevel::new(1)) else {
+                panic!("expected a pair");
+            };
+            for field in [tuple_field(0), tuple_field(1)] {
+                assert_eq!(fields[&field], Tile::Scalar(ColumnValue::Ints(vec![7])));
+            }
+            let state = zip.state.lock().unwrap();
+            assert!(state.held.iter().all(HashSet::is_empty));
+            assert!(!state.emitted.contains(&Value::UInt(7)));
+        });
+    }
 
     /// Pulls of one zip from several threads at once, each for its own keys, leave the zip
     /// recording, per arm, the rows of every pull: no pull's rows are lost to another's.
