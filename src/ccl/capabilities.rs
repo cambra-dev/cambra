@@ -302,18 +302,13 @@ impl Requirement {
 
     /// This requirement with `f` applied to each term argument.
     pub fn map_terms(&self, f: &mut dyn FnMut(&Name) -> Name) -> Requirement {
-        fn mapped(capabilities: &Capabilities, f: &mut dyn FnMut(&Name) -> Name) -> Capabilities {
-            match capabilities.repr() {
-                Repr::Written(w) => Capabilities::written(w.map_names(f)),
-                Repr::Known(_) => capabilities.map_known_names(f),
-                Repr::Var(_) => capabilities.clone(),
-                Repr::Children(children) => Capabilities(Rc::new(Repr::Children(
-                    children.map_parts(&mut |part| mapped(part, f)),
-                ))),
-            }
-        }
         if let Some(order) = self.ordering() {
-            let capabilities = mapped(&order.capabilities, f);
+            let capabilities = match order.capabilities.repr() {
+                Repr::Written(w) => Capabilities::written(w.map_names(f)),
+                Repr::Known(_) => order.capabilities.map_known_names(f),
+                Repr::Var(_) => order.capabilities.clone(),
+                Repr::Children(_) => unreachable!("a node's union is in no type"),
+            };
             return self.with_ordering(order.positions.clone(), capabilities);
         }
         Requirement::of(self.0.trait_.clone(), self.0.terms.iter().map(f).collect())
@@ -800,8 +795,12 @@ impl Capabilities {
     /// Whether a requirement or an effect this states names `name`. A variable is inference's,
     /// which no term substitution reaches, and names nothing here.
     pub fn names(&self, name: &Name) -> bool {
-        let Repr::Known(set) = self.repr() else {
-            return false;
+        let set = match self.repr() {
+            Repr::Children(children) => {
+                return children.parts.iter().any(|(part, _)| part.names(name));
+            }
+            Repr::Known(set) => set,
+            _ => return false,
         };
         set.requires
             .iter()
@@ -813,8 +812,14 @@ impl Capabilities {
     /// it gives a name, and dropped, with what names it, where it gives none. A variable is
     /// inference's, which no term substitution reaches, and is kept.
     pub fn mapped(&self, map: &impl Fn(&Name) -> Option<Name>) -> Capabilities {
-        let Repr::Known(set) = self.repr() else {
-            return self.clone();
+        let set = match self.repr() {
+            Repr::Children(children) => {
+                return Capabilities(Rc::new(Repr::Children(
+                    children.map_parts(&mut |part| part.mapped(map)),
+                )));
+            }
+            Repr::Known(set) => set,
+            _ => return self.clone(),
         };
         let mapped = |names: &[Name]| names.iter().map(map).collect::<Option<Vec<Name>>>();
         Capabilities::known(CapabilitySet {
@@ -3573,6 +3578,24 @@ mod tests {
 
     /// Context requirements order by supplier, so a `requires` clause lists the transaction,
     /// then the run's input, then the reads; and a term argument is written in parentheses.
+    #[test]
+    fn a_union_names_and_renames_its_known_part() {
+        let solver = &mut Solver::new();
+        let y = Name::from("y");
+        let known = Capabilities::known(set_of(solver, &items_at([write("y")])));
+        let var = Capabilities::var(CapabilityVar::fresh(0, &Telescope::empty()));
+        let union = of_parts_in(solver, &[&var, &known]);
+        assert!(union.names(&y));
+        let renamed = union.mapped(&|n| Some(if *n == y { Name::from("z") } else { n.clone() }));
+        assert!(
+            renamed
+                .set_in(solver)
+                .causes
+                .contains(&Effect::Write(Name::from("z")))
+        );
+        assert!(!renamed.names(&y));
+    }
+
     #[test]
     fn context_requirements_order_by_supplier() {
         let x = Name::from("x");
