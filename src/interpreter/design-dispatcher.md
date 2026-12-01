@@ -790,6 +790,10 @@ No two threads wait on each other through these rules:
   store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
+- A recovered loop's first round reads the store of a nested loop in its body while it holds its
+  own store, to learn whether the nested loop has decided the round's row (`Body::deliver_again`).
+  No thread that holds a nested loop's store takes the store of the loop around it: a nested
+  store's pushes land through consumers, which take no store.
 
 ### Failure and pause
 

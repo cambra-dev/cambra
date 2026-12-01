@@ -1228,6 +1228,23 @@ readers released (`ReaderEvent::Released`), since a row it emitted again would c
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
 from the stores and drives.
 
+A body reader whose record took less of a row than the holder in front of it takes the row again.
+The first round or attempt after the restore gives each such reader the region its holder states,
+since the drive's re-emit reaches no reader behind a holder whose record took the row
+(`Body::deliver_again`). A reader's region is queued once every pipeline the reader reads is
+quiescent and no other waiting region is for a pipeline upstream of it (`Body::ready_redelivered`).
+A reader that also reads a pipeline the same redelivery feeds therefore reads that pipeline's whole
+region. If its region were queued with that pipeline's, the reader could consume first, read part
+of the row, and leave the position undecided. The body's step waits until every region is queued.
+A nested loop queues a row once its drive's source has delivered it. When a body is planned, each
+nested loop is offered the rows that the holders it reads state. A nested loop that has decided the round's whole row runs no request for
+it, so the redelivery gives the readers behind it the row its store states.
+
+A transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable
+write. Lowering refuses a `for` in a `with begin():` block, and the transaction phase refuses a
+write that a call in the block reaches where the block cannot order it, which includes a write in a
+called function's loop (`src/ccl/transact_phase.rs`).
+
 ##### Tests
 
 The recovery test (`a_run_recovered_from_a_checkpoint_answers_as_one_run` in `program_run_tests.rs`)

@@ -1253,6 +1253,10 @@ decided: the run stopped between the drive's emit and the store's step. Until it
 drive answers that position from `Drive::emitted_undecided`, and the loop's next round runs
 it again. A running drive answers `None`, since a running loop plans its rounds ahead
 ([The implementation](../../docs/durability.md#the-implementation)).
+A restored transaction drive that has not stepped since answers `emitted_before_restore` `true`: a
+reader's record may hold less of the rows it renders than the record of the holder in front of the
+reader. The first round or attempt after the restore then queues each such reader the region its
+holder states.
 
 `run_program` plans a transaction store's pipelines where it reaches a reader slot of the store's
 fan-out (`TileProducer::store_read`), one per input, numbered one after another. The pipeline of an

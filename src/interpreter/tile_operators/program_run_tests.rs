@@ -3649,6 +3649,9 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
             pool := pool - x
     await_final(pool)
 "}, "85")]
+// The second run's plan offers the nested loop the rows its holders state
+// (`Body::offer_stated_rows`), outside a durable run too, and the offer passes through a pairing,
+// which records it as delivered (`Landing::records_delivery`).
 #[case::a_nested_loop(indoc! {"
     total := 0
     for x in source1():
@@ -3905,6 +3908,12 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             total += x * y
     total
 "}, "90")]
+#[case::a_loop_summing_a_comprehension(indoc! {"
+    total := 0
+    for x in source1():
+        total += sum([x * y for y in [1, 2]])
+    total
+"}, "45")]
 #[case::a_nested_loop_over_the_source(indoc! {"
     total := 0
     for x in source1():
