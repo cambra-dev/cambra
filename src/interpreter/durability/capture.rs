@@ -222,9 +222,9 @@ struct Group {
 enum Of {
     /// A breaker.
     Breaker { identity: Identity },
-    /// A sink, by the root it pulls, and whether a run handed its `main` output the terminal
-    /// answer: the recorded value at the start, set by the `SinkBreaker` as it hands it.
-    Sink { handed_terminal: AtomicBool },
+    /// A sink, by the root it pulls, and whether a run sent its output, a `main` output or a
+    /// sink, the terminal answer: the recorded value at the start, set as the run sends it.
+    Sink { sent_terminal: AtomicBool },
 }
 
 struct Last {
@@ -279,7 +279,7 @@ impl Capture {
             recorder: recorder.clone(),
             key,
             of: Of::Sink {
-                handed_terminal: AtomicBool::new(record.handed_terminal),
+                sent_terminal: AtomicBool::new(record.sent_terminal),
             },
             last: Mutex::new(Last {
                 record: Recorded::Sink(record),
@@ -394,34 +394,34 @@ impl Capture {
     fn sink_record(&self, producer: &dyn TileProducer) -> SinkRecord {
         SinkRecord {
             released: producer.obsolete_guard(),
-            handed_terminal: self.handed_terminal(),
+            sent_terminal: self.sent_terminal(),
         }
     }
 
-    /// Whether a run handed the root's `main` output its terminal answer, this one or the one its
-    /// record is of.
+    /// Whether a run sent the root's output its terminal answer, this one or the one its record is
+    /// of.
     ///
     /// # Panics
     ///
     /// Where this is a breaker's capture.
-    pub(crate) fn handed_terminal(&self) -> bool {
-        let Of::Sink { handed_terminal } = &self.of else {
+    pub(crate) fn sent_terminal(&self) -> bool {
+        let Of::Sink { sent_terminal } = &self.of else {
             unreachable!("only a root's capture records a terminal answer")
         };
-        handed_terminal.load(Ordering::SeqCst)
+        sent_terminal.load(Ordering::SeqCst)
     }
 
-    /// Record that the run handed the root's `main` output its terminal answer. The root's next
-    /// copy holds it.
+    /// Record that the run sent the root's output its terminal answer. The root's next copy holds
+    /// it.
     ///
     /// # Panics
     ///
     /// Where this is a breaker's capture.
-    pub(crate) fn hand_terminal(&self) {
-        let Of::Sink { handed_terminal } = &self.of else {
+    pub(crate) fn send_terminal(&self) {
+        let Of::Sink { sent_terminal } = &self.of else {
             unreachable!("only a root's capture records a terminal answer")
         };
-        handed_terminal.store(true, Ordering::SeqCst);
+        sent_terminal.store(true, Ordering::SeqCst);
     }
 
     /// Write the `copies` that differ from their breakers' latest records as one batch, and
@@ -910,7 +910,7 @@ mod tests {
             self.tiling().clone()
         }
 
-        fn input_released(&self, _: InputId) -> TileGuard {
+        fn input_claimed(&self, _: InputId) -> TileGuard {
             self.tiling().universal_guard()
         }
 

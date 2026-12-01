@@ -453,6 +453,9 @@ pub struct Dispatcher {
     unfinished: AtomicUsize,
     /// The run's shutdown state, shared by claimants and publishers.
     run_state: AtomicU8,
+    /// Why an operator failed the run without a panic, the first reason given
+    /// ([`fail_with`](Self::fail_with)).
+    failure: Mutex<Option<String>>,
     signal: Arc<DispatchSignal>,
     /// What the workers did, each event recorded before the change that lets a later event happen.
     #[cfg(test)]
@@ -580,6 +583,7 @@ impl Dispatcher {
             states,
             holds: Vec::new(),
             run_state: AtomicU8::new(RunState::Running as u8),
+            failure: Mutex::new(None),
             signal: Arc::default(),
             #[cfg(test)]
             events: Mutex::new(Vec::new()),
@@ -1712,6 +1716,25 @@ impl Dispatcher {
         self.advance();
     }
 
+    /// End the run as [`fail`](Self::fail) does, for `why`, which the run answers as its error
+    /// ([`failure`](Self::failure)). An operator that cannot go on, such as a sink whose write
+    /// failed, fails the run here rather than by a panic. The first reason given is kept.
+    pub(crate) fn fail_with(&self, why: String) {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+        self.fail();
+    }
+
+    /// Why an operator failed the run ([`fail_with`](Self::fail_with)), `None` where none did.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     #[cfg(test)]
     fn record(&self, event: Event) {
         if !self.recording {
@@ -1889,6 +1912,11 @@ enum Push {
 }
 
 impl Pushes<'_> {
+    /// Fail the run for `why` ([`Dispatcher::fail_with`]): the pushing breaker cannot go on.
+    pub(crate) fn fail_run(&self, why: String) {
+        self.dispatcher.fail_with(why);
+    }
+
     /// Complete a breaker package. A follower can observe the body's last acknowledgement,
     /// so all pending output must land and a previous release decision must expire first.
     fn acknowledge(self, package: WorkPackage) {
@@ -2745,7 +2773,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         fn input_tiling(&self, _: InputId) -> Tiling {
             Tiling::cells(Extent::Base(crate::interpreter::BaseType::Unit))
         }
-        fn input_released(&self, _: InputId) -> TileGuard {
+        fn input_claimed(&self, _: InputId) -> TileGuard {
             TileGuard::Scalar(if self.work.borrow().is_none() {
                 Predicate::True
             } else {
@@ -2873,16 +2901,16 @@ fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPac
 ///
 /// When the pipeline has begun to finish already, its queue is not closed or not empty, a package
 /// claimed for it is in flight, or a pipeline it reads has not finished. In a debug build, also
-/// when its breaker's input has not released every guard the pipeline acknowledged
-/// ([`Breaker::input_released`]), and where the guard algebra has no exact difference of the
-/// acknowledged guards and the guard the input released ([`guard_minus`]).
+/// when its breaker has not taken every guard the pipeline acknowledged
+/// ([`Breaker::input_claimed`]), and where the guard algebra has no exact difference of the
+/// acknowledged guards and the guard the breaker has taken ([`guard_minus`]).
 pub fn finish_pipeline(dispatcher: &Dispatcher, breakers: &[BreakerHandle], pipeline: PipelineId) {
     dispatcher.begin_finish(pipeline);
     finish_with(dispatcher, &mut handles(breakers), pipeline);
 }
 
-/// Finish `pipeline`, which has begun: in a debug build check that its breaker's input has
-/// released every guard the pipeline acknowledged ([`Breaker::input_released`]), push what it
+/// Finish `pipeline`, which has begun: in a debug build check that its breaker has taken every
+/// guard the pipeline acknowledged ([`Breaker::input_claimed`]), push what it
 /// completed and no consume pushed, through the breaker's [`finish`][Breaker::finish], then mark
 /// it finished.
 ///
@@ -2902,7 +2930,7 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
     reach(pipeline, &mut |breaker, input| {
         #[cfg(debug_assertions)]
         {
-            let released = breaker.input_released(input);
+            let released = breaker.input_claimed(input);
             let left = consumed
                 .as_ref()
                 .and_then(|consumed| unreleased(consumed, &released, &breaker.input_tiling(input)));

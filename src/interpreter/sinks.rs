@@ -21,8 +21,8 @@ use crate::interpreter::{
 
 /// Shared slot for injecting the producer after `subscribe` returns.
 ///
-/// [`SinkConsumer::new`] hands one clone to the consumer and returns the other
-/// to the caller so it can be filled once [`crate::interpreter::tile_operators::TileOperator::subscribe`] completes.
+/// [`SinkConsumer::new`] sends one clone to the consumer and returns the other to the caller so it
+/// can be filled once [`crate::interpreter::tile_operators::TileOperator::subscribe`] completes.
 pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 
 // ---------------------------------------------------------------------------
@@ -97,7 +97,8 @@ pub struct SinkConsumer {
 }
 
 impl SinkConsumer {
-    /// Pair `sink` and `done` with an empty producer slot for the caller to fill after subscription.
+    /// Pair `sink` and `done` with an empty producer slot for the caller to fill after
+    /// subscription.
     pub fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
         let producer = Arc::new(RwLock::new(None));
         (
@@ -112,25 +113,56 @@ impl SinkConsumer {
         )
     }
 
-    /// Reconcile terminal output and signal completion after all sink pipelines finish.
-    pub(crate) fn complete(&self) {
+    /// Reconcile terminal output and signal completion after all sink pipelines finish. The send
+    /// is an operation on the root, so a durable run's sink record holds the release with whether
+    /// the sink has its terminal tile. The sink makes the tile durable ([`DataSink::flush`])
+    /// before the flag is set, so the record never claims a send the sink does not hold. A run
+    /// whose record holds the flag sends nothing and only signals `done`.
+    ///
+    /// # Errors
+    ///
+    /// Why the sink failed to take or keep the terminal tile. The send's operation ends unrecorded
+    /// and the producer is not released, so a recovered run sends the tile again, and `done` is
+    /// not signalled.
+    pub(crate) fn complete(&self) -> Result<(), crate::interpreter::SinkError> {
         if self.completed.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_ref().expect("a compiled sink holds its producer");
+        let operation = crate::interpreter::durability::begin(&**producer);
         // A producer released whole answers nothing more, and the run's finish states what it
-        // handed complete ([`pull_at_finish`]).
+        // sent complete ([`pull_at_finish`]).
         let tile = pull_at_finish(&**producer);
         let release = sink_release(self.sink.as_ref(), &tile);
-        let tile = live_rows(tile);
-        self.sink.process(&tile);
+        // In a durable run, the root's record says whether a run sent the terminal tile, this one
+        // or the one the record is of. A recovered run whose record holds it sends nothing more.
+        let capture = producer.base().capture.get().cloned();
+        if !capture
+            .as_ref()
+            .is_some_and(|capture| capture.sent_terminal())
+        {
+            let tile = live_rows(tile);
+            assert!(
+                tile.is_terminal(),
+                "a finished sink reconciles a terminal tile"
+            );
+            // A failed send leaves the consumer to complete again, so a later call sends the tile.
+            let sent = self.sink.process(&tile).and_then(|()| self.sink.flush());
+            if let Err(failed) = sent {
+                self.completed.store(false, Ordering::Release);
+                return Err(failed);
+            }
+            if let Some(capture) = capture {
+                capture.send_terminal();
+            }
+        }
         producer.release(release);
-        assert!(
-            tile.is_terminal(),
-            "a finished sink reconciles a terminal tile"
-        );
+        if let Some(operation) = operation {
+            operation.end_root(&**producer);
+        }
         self.done.signal();
+        Ok(())
     }
 
     /// The slot holding the producer this consumer pulls, which a dispatched run walks.
@@ -138,7 +170,7 @@ impl SinkConsumer {
         &self.producer
     }
 
-    /// The sink this consumer hands its producer's answers to.
+    /// The sink this consumer sends its producer's answers to.
     pub(crate) fn sink(&self) -> Arc<dyn DataSink> {
         self.sink.clone()
     }
@@ -184,19 +216,19 @@ impl Consumer for SinkConsumer {
 }
 
 /// `tile` without the rows it marks deleted ([`Tile::compact`]), which is what a sink is
-/// handed.
+/// sent.
 ///
 /// Removing the marked rows leaves whether the tile is terminal unchanged, which a debug build
 /// checks. `Tile::is_terminal` counts held keys toward closing a collection over a finite key
-/// type, and `MainOutput` reads it from the tile it is handed. A filter and `Restrict` state
+/// type, and `MainOutput` reads it from the tile it is sent. A filter and `Restrict` state
 /// each key they reject complete (`Tile::reject_keys`), and a tagged union carries each arm's
 /// statement under the arm's tag, so a removed key stays stated.
 ///
 /// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
-/// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's
-/// `PrintedMain` would therefore print a marked row. `TestSink` and the HTTP sink check in a
-/// debug build, as each tile is handed to them, that it marks no row. The release guard is computed before compaction
-/// so it includes keys known absent.
+/// sink reads each row it is sent. `Collected`, which `Run.main` reads, and the CLI's `PrintedMain`
+/// would therefore print a marked row. `TestSink` and the HTTP sink check in a debug build, as each
+/// tile is sent to them, that it marks no row. The release guard is computed before compaction so
+/// it includes keys known absent.
 pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
     tile.compact();
@@ -209,7 +241,7 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
 }
 
 /// What a sink's or a `main` output's producer answers at the run's finish: its pull at the
-/// universal guard, closed over its tiling. A producer its reader released whole has handed all it
+/// universal guard, closed over its tiling. A producer its reader released whole has sent all it
 /// holds, and the run has finished every pipeline, so where that pull does not state the producer
 /// complete the finish states it complete with an empty collection that states every key
 /// complete ([`complete_and_empty`]) (`src/interpreter/design-dispatcher.md`, "A widened
@@ -220,8 +252,8 @@ pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
     if pulled.is_terminal() || !producer.obsolete_guard().is_universal() {
         return pulled;
     }
-    // The finish states complete only what the reads handed: a producer released whole answers
-    // no key, and a key it holds no level beneath was complete once handed.
+    // The finish states complete only what the reads sent: a producer released whole answers
+    // no key, and a key it holds no level beneath was complete once sent.
     debug_assert!(
         pulled.is_empty(),
         "a producer released whole answers no key at the finish: {pulled:?}"

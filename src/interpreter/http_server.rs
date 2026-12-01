@@ -496,7 +496,7 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
 pub struct UnopenedRouteSink;
 
 impl DataSink for UnopenedRouteSink {
-    fn process(&self, _tile: &Tile) {
+    fn process(&self, _tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         unreachable!("a route that was never opened has no client to answer");
     }
 }
@@ -797,7 +797,7 @@ impl DataSink for HttpServerSharedState {
     /// Collects request/response pairs from the pending map while holding the
     /// lock, then releases the lock and sends each response outside of it so that
     /// HTTP I/O does not block other threads waiting on the pending map.
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile) -> Result<(), crate::interpreter::SinkError> {
         let Tile::DataFunction {
             domain,
             codomain,
@@ -806,11 +806,11 @@ impl DataSink for HttpServerSharedState {
         } = tile
         else {
             debug!("HttpServerSharedState::process: expected a collection, got {tile:?}");
-            return;
+            return Ok(());
         };
         let Tile::Scalar(ColumnValue::UInts(indices)) = &**domain else {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
-            return;
+            return Ok(());
         };
         let complete = tile.complete_keys();
         let ready: Vec<usize> = indices
@@ -854,6 +854,7 @@ impl DataSink for HttpServerSharedState {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1161,7 +1162,7 @@ mod tests {
         fast.read_to_string(&mut wire).unwrap();
         assert!(wire.ends_with("fast"), "{wire}");
         assert!(sink.pending.lock().unwrap().contains_key(&0));
-        assert_eq!(breaker.input_released(InputId::ONLY).whole_keys(), key(1));
+        assert_eq!(breaker.input_claimed(InputId::ONLY).whole_keys(), key(1));
 
         *held.write().unwrap() = rows(payload, key(0).union(&key(1)));
         breaker.consume_in_pipeline(InputId::ONLY, package(key(0)));

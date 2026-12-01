@@ -4,53 +4,188 @@
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::PoisonError;
 
 use super::*;
-use crate::interpreter::DataSink;
+use crate::interpreter::durability::Capture;
 use crate::interpreter::sinks::{ProducerSlot, live_rows};
+use crate::interpreter::{DataSink, SinkError};
 
 /// The pipeline breaker of a sink or a `main` output: it consumes a package by pulling the
-/// producer at the package's guard, releasing what the answer states, and handing the answer
-/// to the sink ([`Hands`]). No
-/// pipeline reads it, so it is no producer: it offers nothing and pushes nothing.
+/// producer at the package's guard, sending the answer to the sink ([`Sending`]), and releasing
+/// what the answer states once the answer is durable ([`Durable`]). No pipeline reads it, so it
+/// is no producer: it offers nothing and pushes nothing.
 ///
 /// A package's answer states only its own region complete, so it is terminal only where the
-/// package is the producer's whole input. The sink is done once its producer is released whole
-/// ([`input_released`]), however many packages that took.
+/// package is the producer's whole input. The sink is done once it has taken its producer's whole
+/// input ([`input_claimed`]), however many packages that took.
 ///
-/// [`input_released`]: Breaker::input_released
+/// [`input_claimed`]: Breaker::input_claimed
 pub(crate) struct SinkBreaker {
     producer: ProducerSlot,
     sink: Arc<dyn DataSink>,
     // shared-state-ok: the sink breaker's own state at the I/O boundary, which each consume changes
     // through `&self`; nothing reads it back into the graph.
-    hands: Mutex<Hands>,
+    sends: Mutex<Sending>,
+    // shared-state-ok: as `sends`; the sink's first failure, which ends the breaker's sends.
+    failed: Mutex<Option<SinkError>>,
+    // shared-state-ok: as `sends`. Locked inside `sends` where both are held, so the breaker
+    // numbers its sends in the order it calls `process`.
+    pending_sends: Mutex<PendingSends>,
 }
 
-/// When a [`SinkBreaker`] hands its sink what it pulled.
-enum Hands {
+/// Where an answer sent to the sink is durable, which is where the [`SinkBreaker`] releases the
+/// producer at what the answer states. The sink's record holds the release, so a release before
+/// the answer is durable would let a recovered run skip rows the sink never wrote
+/// (`docs/durability.md`, "Sinks persist their release").
+enum Durable {
+    /// When the sink's `process` returns: the sink does not batch
+    /// ([`DataSink::durable_through`] answers `None`).
+    Sent,
+    /// Where the sink's [`DataSink::durable_through`] reaches the send. The guard is what the
+    /// sends it has reached state, less those the breaker has already released. It is `None`
+    /// where the count reached no new send.
+    Through(Option<TileGuard>),
+    /// At the breaker's finish, which sends the merged answer: the breaker keeps the guard until
+    /// then. Until the finish, the producer's holders keep every row of the output while the
+    /// merged answer holds a copy.
+    AtFinish,
+}
+
+/// The sends of a sink that batches its writes ([`DataSink::durable_through`]) that are not yet
+/// durable.
+struct PendingSends {
+    /// Whether the sink batches its writes: its `durable_through` answers `Some`, at every call.
+    batches: bool,
+    /// The number of the breaker's last send. A sink outlives the breaker of one run, and its
+    /// count of durable tiles goes on across runs, so a breaker numbers its sends on from the
+    /// count at its first send ([`PendingSends::number`]). The numbers match the sink's count only
+    /// while one breaker at a time sends to the sink: a second breaker's sends would raise the
+    /// count past this breaker's sends, which [`durable`](Self::durable) and the finish check in a
+    /// debug build.
+    sent: u64,
+    /// Whether the breaker has taken the sink's count, which its first send or its finish does.
+    numbered: bool,
+    /// The highest count `durable_through` has answered, which never decreases.
+    through: u64,
+    /// Each send's number and what its answer states, in send order, for every send past the
+    /// sink's `durable_through`. A send at the finish has no entry: the finish releases what its
+    /// answer states itself.
+    guards: VecDeque<(u64, TileGuard)>,
+}
+
+impl PendingSends {
+    /// The sends of a breaker over `sink`, numbered from the sink's count at the first send
+    /// ([`number`](Self::number)). Building the breaker does no I/O.
+    fn new(sink: &dyn DataSink) -> Self {
+        Self {
+            batches: sink.durable_through().is_some(),
+            sent: 0,
+            numbered: false,
+            through: 0,
+            guards: VecDeque::new(),
+        }
+    }
+
+    /// Take the sink's count before the breaker's first send to a sink that batches. Every tile an
+    /// earlier breaker sent `sink` is made durable first ([`DataSink::flush`]), so the count of
+    /// durable tiles is the count of tiles sent, and the first send is numbered one past it.
+    /// Answers whether it flushed the sink, or why the sink failed.
+    fn number(&mut self, sink: &dyn DataSink) -> Result<bool, SinkError> {
+        if !self.batches || self.numbered {
+            return Ok(false);
+        }
+        sink.flush()?;
+        let through = sink
+            .durable_through()
+            .expect("a sink either batches its writes at every call or at none");
+        self.sent = through;
+        self.through = through;
+        self.numbered = true;
+        Ok(true)
+    }
+
+    /// Remove the sends numbered `through` or below, and answer the union of what they state.
+    fn durable(&mut self, through: u64) -> Option<TileGuard> {
+        debug_assert!(
+            self.through <= through && through <= self.sent,
+            "a sink's count of durable tiles never decreases and never passes the tiles this \
+             breaker sent it, the only breaker sending to it: {through} after {}, of {}",
+            self.through,
+            self.sent
+        );
+        self.through = through;
+        let mut durable: Option<TileGuard> = None;
+        while let Some((_, claimed)) = self.guards.pop_front_if(|(send, _)| *send <= through) {
+            durable = Some(match durable {
+                Some(before) => before.union(&claimed),
+                None => claimed,
+            });
+        }
+        durable
+    }
+
+    /// Have `sink` make every send durable ([`DataSink::flush`]), remove every send, and answer
+    /// the union of what they state, or why the sink failed.
+    fn flush(&mut self, sink: &dyn DataSink) -> Result<Option<TileGuard>, SinkError> {
+        if !self.number(sink)? {
+            sink.flush()?;
+        }
+        Ok(self.durable(self.sent))
+    }
+
+    /// The union of what every send not yet durable states.
+    fn claimed(&self) -> Option<TileGuard> {
+        self.guards
+            .iter()
+            .map(|(_, claimed)| claimed)
+            .fold(None, |union, claimed| {
+                Some(match union {
+                    Some(union) => union.union(claimed),
+                    None => claimed.clone(),
+                })
+            })
+    }
+}
+
+/// Merge `tile` into `answer`.
+fn merge_into(answer: &mut Option<Box<Tile>>, tile: Tile) {
+    match answer {
+        None => *answer = Some(Box::new(tile)),
+        Some(answer) => answer.merge(tile),
+    }
+}
+
+/// When a [`SinkBreaker`] sends its sink what it pulled.
+enum Sending {
     /// Each package's answer, as the package is consumed: a sink output's breaker.
     EachPackage,
     /// A `main` output's breaker, whose driver prints each answer. At its finish it pulls the
     /// producer at the universal guard, which states what the producer states complete.
     Main {
-        /// Whether it hands each package's answer as it consumes it, and at its finish the answer
+        /// Whether it sends each package's answer as it consumes it, and at its finish the answer
         /// that states it complete where no answer before was terminal
-        /// ([`SinkBreaker::hand_each_package`]); otherwise it merges the answers and hands them
+        /// ([`SinkBreaker::send_each_package`]); otherwise it merges the answers and sends them
         /// once, at its finish.
         each_package: bool,
-        /// The answers of the packages consumed, merged: all of them, or, where it hands each
-        /// package's answer, in a debug build only, for the check that they add up to a terminal
-        /// one.
+        /// The answers of the packages consumed, merged. Outside a durable run it holds all of
+        /// them, and in a durable run none until the finish pulls them again (`held`). Where it
+        /// sends each package's answer, it holds them in a debug build only, for the check that
+        /// they add up to a terminal one.
         answer: Option<Box<Tile>>,
-        /// Whether an answer handed so far was terminal, in this run or, in a durable run, the
-        /// run its root's record is of ([`SinkBreaker::hand_terminal`]).
-        handed_terminal: bool,
-        /// Whether `handed_terminal` was set as the run began: an earlier run handed the terminal
-        /// answer, so this one hands nothing.
-        handed_before: bool,
+        /// In a durable run, the region of the answers its consumes pulled, which the finish pulls
+        /// again and releases once the answer it sends is durable ([`Durable::AtFinish`]). Empty
+        /// outside a durable run, which releases each answer as it merges it, and where it sends
+        /// each package's answer.
+        held: Option<TileGuard>,
+        /// Whether an answer sent so far was terminal, in this run or, in a durable run, the run
+        /// its root's record is of ([`SinkBreaker::terminal_sent`]).
+        sent_terminal: bool,
+        /// Whether `sent_terminal` was set as the run began: an earlier run sent the terminal
+        /// answer, so this one sends nothing.
+        sent_before: bool,
         /// Whether the output reads a loop's scope, directly or through other pipelines
         /// ([`SinkBreaker::reads_a_loop`]).
         loop_beneath: bool,
@@ -58,75 +193,312 @@ enum Hands {
 }
 
 impl SinkBreaker {
-    /// Hand `tile` to the sink, or merge it into the `main` output's answer, without the rows it
-    /// marks deleted ([`live_rows`]). `producer` is the root it pulled the tile from.
-    fn deliver(&self, tile: Tile, producer: &dyn TileProducer) {
+    /// Send `tile`, which states `claimed`, to the sink, or merge it into the `main` output's
+    /// answer, without the rows it marks deleted ([`live_rows`]). Answers where the answer is
+    /// durable, or why the sink failed. `capture` is the root's, in a durable run.
+    fn deliver(
+        &self,
+        tile: Tile,
+        claimed: &TileGuard,
+        capture: Option<&Capture>,
+    ) -> Result<Durable, SinkError> {
         let tile = live_rows(tile);
-        match &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner) {
-            Hands::EachPackage => self.sink.process(&tile),
-            Hands::Main {
+        match &mut *self.sends.lock().unwrap_or_else(PoisonError::into_inner) {
+            Sending::EachPackage => {
+                Self::send(&*self.sink, &mut self.pending_sends(), &tile, Some(claimed))
+            }
+            Sending::Main {
                 each_package,
                 answer,
-                handed_terminal,
+                held,
+                sent_terminal,
                 ..
             } => {
                 if *each_package {
+                    let mut durable =
+                        Self::send(&*self.sink, &mut self.pending_sends(), &tile, Some(claimed))?;
                     if tile.is_terminal() {
-                        Self::hand_terminal(handed_terminal, producer);
+                        Self::terminal_sent(&*self.sink, sent_terminal, capture)?;
+                        // The flush made every send durable, the terminal one included. The
+                        // consume releases them with the record that holds `sent_terminal`, so a
+                        // recovered run that sends nothing more holds none of their rows.
+                        if let Durable::Through(through) = &mut durable {
+                            let flushed = self.sink.durable_through().expect(
+                                "a sink either batches its writes at every call or at none",
+                            );
+                            if let Some(flushed) = self.pending_sends().durable(flushed) {
+                                *through = Some(match through.take() {
+                                    Some(before) => before.union(&flushed),
+                                    None => flushed,
+                                });
+                            }
+                        }
                     }
-                    self.sink.process(&tile);
-                    if !cfg!(debug_assertions) {
-                        return;
+                    if cfg!(debug_assertions) {
+                        merge_into(answer, tile);
                     }
+                    return Ok(durable);
                 }
-                match answer {
-                    None => *answer = Some(Box::new(tile)),
-                    Some(answer) => answer.merge(tile),
+                if capture.is_none() {
+                    // Outside a durable run no record keeps the release, so the consume releases
+                    // what it merged.
+                    merge_into(answer, tile);
+                    return Ok(Durable::Sent);
                 }
+                // A durable run keeps the region unreleased until its finish sends the answer, and
+                // keeps no copy of it: the finish pulls the region again (`finish_sending`).
+                *held = Some(match held.take() {
+                    Some(before) => before.union(claimed),
+                    None => claimed.clone(),
+                });
+                Ok(Durable::AtFinish)
             }
         }
     }
 
-    /// The breaker of the sink that hands what it pulls of `producer`, which `subscribe` has
+    /// `guard` without what the breaker has claimed and not released: the merged answers it holds
+    /// until its finish ([`Durable::AtFinish`]), and the sends not yet durable
+    /// ([`Durable::Through`]).
+    fn unheld(&self, guard: TileGuard) -> TileGuard {
+        let guard = match &*self.sends.lock().unwrap_or_else(PoisonError::into_inner) {
+            Sending::Main {
+                held: Some(held), ..
+            } => guard_minus(&guard, held),
+            _ => guard,
+        };
+        match self.pending_sends().claimed() {
+            Some(claimed) => guard_minus(&guard, &claimed),
+            None => guard,
+        }
+    }
+
+    /// Send `tile` to `sink`, and answer where it is durable, or why the sink failed. `claimed`,
+    /// what the tile states, is
+    /// the guard to release once it is. A send at the finish passes none: the finish releases
+    /// what its answer states itself.
+    ///
+    /// Every caller holds the breaker's `sends`, or owns the breaker, so concurrent consumes
+    /// number their sends in the order they call `process`, which is the order
+    /// [`DataSink::durable_through`] counts.
+    fn send(
+        sink: &dyn DataSink,
+        pending_sends: &mut PendingSends,
+        tile: &Tile,
+        claimed: Option<&TileGuard>,
+    ) -> Result<Durable, SinkError> {
+        pending_sends.number(sink)?;
+        sink.process(tile)?;
+        let durable = sink.durable_through();
+        debug_assert_eq!(
+            durable.is_some(),
+            pending_sends.batches,
+            "a sink either batches its writes at every send or at none"
+        );
+        let Some(through) = durable else {
+            return Ok(Durable::Sent);
+        };
+        pending_sends.sent += 1;
+        if let Some(claimed) = claimed {
+            let send = pending_sends.sent;
+            pending_sends.guards.push_back((send, claimed.clone()));
+        }
+        Ok(Durable::Through(pending_sends.durable(through)))
+    }
+
+    fn pending_sends(&self) -> std::sync::MutexGuard<'_, PendingSends> {
+        self.pending_sends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that the `main` output has its terminal answer, which the breaker has just sent, in
+    /// `sent_terminal` and, in a durable run, in `capture`, the root's. The sink makes the answer
+    /// durable first ([`DataSink::flush`]): the sink's record, written at the end of the
+    /// operation, holds the flag, and a recovered run whose record holds it sends nothing. A
+    /// consume flushes while it holds `sends`, so every other consume waits for the flush.
+    fn terminal_sent(
+        sink: &dyn DataSink,
+        sent_terminal: &mut bool,
+        capture: Option<&Capture>,
+    ) -> Result<(), SinkError> {
+        sink.flush()?;
+        *sent_terminal = true;
+        if let Some(capture) = capture {
+            capture.send_terminal();
+        }
+        Ok(())
+    }
+
+    /// [`Breaker::finish_impl`]'s sends: a batching sink makes every send durable
+    /// ([`DataSink::flush`]), and a `main` output sends its answer. Answers why the sink failed,
+    /// where it did. A failure ends the finish's operation unrecorded: its token stays unresolved,
+    /// so a durable run's gates pass on nothing that rests on it.
+    fn finish_sending(&self) -> Result<(), SinkError> {
+        let sink = &self.sink;
+        // Locked in the order a consume takes them ([`deliver`](Self::deliver)).
+        let mut sends = self.sends.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending_sends = self.pending_sends();
+        if !pending_sends.batches && matches!(*sends, Sending::EachPackage) {
+            // Every send was durable as it returned, and released at its consume.
+            return Ok(());
+        }
+        let slot = Self::reading(&self.producer);
+        let producer = slot.as_ref().expect("a sink has subscribed its producer");
+        let operation = crate::interpreter::durability::begin(&**producer);
+        // Every send of the consumes is durable after the flush, so their guards are released
+        // before a `main` output's pull below, which then reads none of their keys again.
+        if let Some(durable) = pending_sends.flush(&**sink)? {
+            producer.release(durable);
+        }
+        if let Sending::Main {
+            each_package,
+            answer,
+            held,
+            sent_terminal,
+            loop_beneath,
+            sent_before,
+        } = &mut *sends
+        {
+            // The merged answers are durable after the send below, or were after an earlier
+            // run's. Released inside the finish's operation, they reach the sink's record only
+            // with that send, which the record writes after it. A durable run kept no copy of
+            // them, so the finish pulls their region again before it releases it.
+            if let Some(claimed) = held.take() {
+                if !*sent_before {
+                    merge_into(answer, live_rows(producer.get(claimed.clone())));
+                }
+                producer.release(claimed);
+            }
+            'sent: {
+                if *sent_before {
+                    break 'sent;
+                }
+                let rest = crate::interpreter::sinks::pull_at_finish(&**producer);
+                producer.release(rest.to_guard());
+                let rest = live_rows(rest);
+                // The packages consumed all the producer holds, so the pull adds no key, except
+                // the rows of a loop's rounds where the output reads a loop's scope
+                // (`reads_a_loop`).
+                debug_assert!(
+                    rest.is_empty()
+                        || *loop_beneath
+                            && matches!(&rest, Tile::DataFunction { domain_predicate, .. }
+                            if rest.within(&Projection::admitting(domain_predicate.clone())).is_ok()),
+                    "the pull at the finish of a `main` output adds no key, unless it reads a \
+                     loop's scope, and then only keys the producer states complete: {rest:?}"
+                );
+                let merged = answer.take().map(|mut answer| {
+                    answer.merge(rest.clone());
+                    *answer
+                });
+                let sent = if *each_package {
+                    debug_assert!(
+                        merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
+                        "the answers sent to a `main` output add up to a terminal one: {merged:?}"
+                    );
+                    // Sent even with no row where no answer sent before was terminal: it
+                    // states the output complete, as after a delivery of no key or a key a filter
+                    // drops.
+                    if *sent_terminal {
+                        break 'sent;
+                    }
+                    rest
+                } else {
+                    // Packages merge in the order they finish, so the answer is put in key order
+                    // once, here.
+                    let answer = merged.unwrap_or(rest).in_key_order();
+                    debug_assert!(
+                        answer.is_terminal(),
+                        "a `main` output is sent a terminal answer at its finish"
+                    );
+                    answer
+                };
+                let durable = Self::send(&**sink, &mut pending_sends, &sent, None)?;
+                debug_assert!(
+                    matches!(durable, Durable::Sent | Durable::Through(None)),
+                    "the flush above left no send to release"
+                );
+                Self::terminal_sent(
+                    &**sink,
+                    sent_terminal,
+                    producer.base().capture.get().map(Arc::as_ref),
+                )?;
+            }
+        }
+        debug_assert!(
+            sink.durable_through()
+                .is_none_or(|through| through == pending_sends.sent),
+            "a flush makes every tile sent durable, and only this breaker sends to the sink"
+        );
+        // The sink's record holds the release and that the output was sent its terminal answer.
+        if let Some(operation) = operation {
+            operation.end_root(&**producer);
+        }
+        Ok(())
+    }
+
+    /// Keep the sink's first failure ([`failure`](Self::failure)).
+    fn fail(&self, failed: SinkError) {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(failed);
+    }
+
+    /// Why the sink failed, where it did. A breaker whose sink failed sends nothing more and
+    /// releases nothing more, and its run fails with the error ([`Pushes::fail_run`]).
+    fn failure(&self) -> Option<SinkError> {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The breaker of the sink that sends what it pulls of `producer`, which `subscribe` has
     /// filled, to `sink`, one answer per package.
     pub(crate) fn new(producer: ProducerSlot, sink: Arc<dyn DataSink>) -> Self {
         Self {
             producer,
+            pending_sends: Mutex::new(PendingSends::new(&*sink)),
             sink,
-            hands: Mutex::new(Hands::EachPackage),
+            sends: Mutex::new(Sending::EachPackage),
+            failed: Mutex::new(None),
         }
     }
 
-    /// The breaker of a `main` output, which hands what it pulls of `producer` to `sink` once, at
-    /// its finish ([`Hands::Main`]). In a durable run, the root's record says whether an earlier
-    /// run handed the terminal answer.
+    /// The breaker of a `main` output, which sends what it pulls of `producer` to `sink` once, at
+    /// its finish ([`Sending::Main`]). In a durable run, the root's record says whether an earlier
+    /// run sent the terminal answer.
     pub(crate) fn main(producer: ProducerSlot, sink: Arc<dyn DataSink>) -> Self {
-        let handed_before = Self::reading(&producer)
+        let sent_before = Self::reading(&producer)
             .as_ref()
             .expect("a sink has subscribed its producer")
             .base()
             .capture
             .get()
-            .is_some_and(|capture| capture.handed_terminal());
+            .is_some_and(|capture| capture.sent_terminal());
         Self {
             producer,
+            pending_sends: Mutex::new(PendingSends::new(&*sink)),
             sink,
-            hands: Mutex::new(Hands::Main {
+            failed: Mutex::new(None),
+            sends: Mutex::new(Sending::Main {
                 each_package: false,
                 answer: None,
-                handed_terminal: handed_before,
-                handed_before,
+                held: None,
+                sent_terminal: sent_before,
+                sent_before,
                 loop_beneath: false,
             }),
         }
     }
 
-    /// Have a `main` output hand each package's answer as it consumes it, and at its finish the
+    /// Have a `main` output send each package's answer as it consumes it, and at its finish the
     /// answer that states it complete: a run over a live source finishes it only once every
     /// source yields everything.
-    pub(crate) fn hand_each_package(&self) {
-        if let Hands::Main { each_package, .. } =
-            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn send_each_package(&self) {
+        if let Sending::Main { each_package, .. } =
+            &mut *self.sends.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *each_package = true;
         }
@@ -136,19 +508,10 @@ impl SinkBreaker {
     /// that scope's store, rows the loop's rounds have written. Each is final as it
     /// is written, and the producer states it complete.
     pub(crate) fn reads_a_loop(&self) {
-        if let Hands::Main { loop_beneath, .. } =
-            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Sending::Main { loop_beneath, .. } =
+            &mut *self.sends.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *loop_beneath = true;
-        }
-    }
-
-    /// Record that the output was handed its terminal answer, in `handed_terminal` and, in a
-    /// durable run, in the capture of `producer`, the root, whose next record holds it.
-    fn hand_terminal(handed_terminal: &mut bool, producer: &dyn TileProducer) {
-        *handed_terminal = true;
-        if let Some(capture) = producer.base().capture.get() {
-            capture.hand_terminal();
         }
     }
 
@@ -160,13 +523,17 @@ impl SinkBreaker {
 }
 
 impl Breaker for SinkBreaker {
-    /// A consume hands the sink what the answer holds and releases it, so a row is handed once. A
-    /// `main` output that merges its answers and hands them once, at its finish, publishes
-    /// nothing a read before its finish could bring forward.
+    /// A consume sends the sink what the answer holds and releases what is durable of it
+    /// ([`Durable`]). A `main` output that merges its answers and sends them once, at its
+    /// finish, releases nothing here, and publishes nothing a read before its finish could bring
+    /// forward.
     ///
     /// A sink's breaker keeps no mode: it pulls its producer at each consume, in a dispatched run
     /// only.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
+        if self.failure().is_some() {
+            return;
+        }
         // `get` and `release` take the producer shared, so workers consume several packages at
         // once.
         let slot = Self::reading(&self.producer);
@@ -174,80 +541,49 @@ impl Breaker for SinkBreaker {
         // An operation on the root, so the sink's record covers the release
         // (`crate::interpreter::durability`).
         let operation = crate::interpreter::durability::begin(&**producer);
-        let tile = producer.get(guard);
-        let release = crate::interpreter::sinks::sink_release(self.sink.as_ref(), &tile);
-        self.deliver(tile, &**producer);
-        producer.release(release);
+        // A region the breaker has claimed and not released is not pulled again: a pull answers
+        // nothing of it, as it answers nothing of a released region.
+        let ask = self.unheld(guard);
+        let tile = producer.get(ask);
+        let capture = producer.base().capture.get().cloned();
         drop(slot);
-        // After the answer is handed: the sink's record holds whether the output has its
-        // terminal answer.
+        // A sink that consumes whole rows takes only the rows the tile completes
+        // (`sinks::sink_release`); the rest is pulled again with the rows that complete it.
+        let claimed = crate::interpreter::sinks::sink_release(self.sink.as_ref(), &tile);
+        let durable = match self.deliver(tile, &claimed, capture.as_deref()) {
+            Ok(durable) => durable,
+            // The operation ends unrecorded: its token stays unresolved, so a durable run's gates
+            // pass on nothing that rests on it, and the answer's rows stay unreleased.
+            Err(failed) => return self.fail(failed),
+        };
+        let slot = Self::reading(&self.producer);
+        let producer = slot.as_ref().expect("a sink has subscribed its producer");
+        match durable {
+            Durable::Sent => producer.release(claimed),
+            Durable::Through(Some(durable)) => producer.release(durable),
+            Durable::Through(None) | Durable::AtFinish => {}
+        }
+        // After the answer is sent or merged: the sink's record holds the release, which covers
+        // only durable answers, and whether the output has its terminal answer.
         if let Some(operation) = operation {
-            let slot = Self::reading(&self.producer);
-            operation.end_root(&**slot.as_ref().expect("a sink has subscribed its producer"));
+            operation.end_root(&**producer);
         }
     }
 
-    fn finish_impl(&self, _input: InputId, _: &mut Pushes<'_>) {
-        let Hands::Main {
-            each_package,
-            answer,
-            handed_terminal,
-            loop_beneath,
-            handed_before,
-        } = &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
-        else {
-            return;
-        };
-        if *handed_before {
-            return;
+    /// A finish has a batching sink make every send durable ([`DataSink::flush`]) and releases what
+    /// the sends not yet released state. A `main` output's finish then sends its answer
+    /// ([`Sending::Main`]), which it makes durable before it records the terminal answer sent.
+    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        self.consume_impl(input, guard);
+        if let Some(failed) = self.failure() {
+            pushes.fail_run(failed.to_string());
         }
-        let slot = Self::reading(&self.producer);
-        let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let operation = crate::interpreter::durability::begin(&**producer);
-        'handed: {
-            let rest = crate::interpreter::sinks::pull_at_finish(&**producer);
-            producer.release(rest.to_guard());
-            let rest = live_rows(rest);
-            // The packages consumed all the producer holds, so the pull adds no key, except the
-            // rows of a loop's rounds where the output reads a loop's scope (`reads_a_loop`).
-            debug_assert!(
-                rest.is_empty()
-                    || *loop_beneath
-                        && matches!(&rest, Tile::DataFunction { domain_predicate, .. }
-                        if rest.within(&Projection::admitting(domain_predicate.clone())).is_ok()),
-                "the pull at the finish of a `main` output adds no key, unless it reads a loop's \
-                 scope, and then only keys the producer states complete: {rest:?}"
-            );
-            let merged = answer.take().map(|mut answer| {
-                answer.merge(rest.clone());
-                *answer
-            });
-            if *each_package {
-                debug_assert!(
-                    merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
-                    "the answers handed to a `main` output add up to a terminal one: {merged:?}"
-                );
-                // Handed even with no row where no answer handed before was terminal: it states the
-                // output complete, as after a delivery of no key or a key a filter drops.
-                if !*handed_terminal {
-                    self.sink.process(&rest);
-                    Self::hand_terminal(handed_terminal, &**producer);
-                }
-                break 'handed;
-            }
-            // Packages merge in the order they finish, so the answer is put in key order once,
-            // here.
-            let answer = merged.unwrap_or(rest).in_key_order();
-            debug_assert!(
-                answer.is_terminal(),
-                "a `main` output is handed a terminal answer at its finish"
-            );
-            self.sink.process(&answer);
-            Self::hand_terminal(handed_terminal, &**producer);
-        }
-        // The sink's record holds the release and that the output was handed its terminal answer.
-        if let Some(operation) = operation {
-            operation.end_root(&**producer);
+    }
+
+    fn finish_impl(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+        if let Err(failed) = self.finish_sending() {
+            self.fail(failed.clone());
+            pushes.fail_run(failed.to_string());
         }
     }
 
@@ -259,12 +595,28 @@ impl Breaker for SinkBreaker {
             .clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
-        Self::reading(&self.producer)
+    /// What the producer has released, what an answer merged and not yet sent states, and what
+    /// every send not yet durable states: the breaker has taken all three from its input.
+    fn input_claimed(&self, _: InputId) -> TileGuard {
+        let released = Self::reading(&self.producer)
             .as_ref()
             .expect("a sink has subscribed its producer")
             .obsolete_guard()
-            .clone()
+            .clone();
+        let released = match &*self.sends.lock().unwrap_or_else(PoisonError::into_inner) {
+            Sending::Main {
+                held: Some(claimed),
+                ..
+            } => released.union(claimed),
+            _ => released,
+        };
+        // A consume releases a send's guard after it leaves the queue, so between the two a
+        // concurrent read reports less than the breaker has taken. Only the finish check reads
+        // this as exact, after every consume has returned.
+        match self.pending_sends().claimed() {
+            Some(claimed) => released.union(&claimed),
+            None => released,
+        }
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -276,19 +628,20 @@ impl Breaker for SinkBreaker {
 mod tests {
     use std::sync::Arc;
     use std::sync::RwLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{ProjectionSpy, TestTileProducer};
     use crate::interpreter::{BaseType, ColumnValue, Extent};
 
-    /// A sink that counts the tiles it is handed.
+    /// A sink that counts the tiles it is sent.
     #[derive(Default)]
     struct Counting(AtomicUsize);
 
     impl DataSink for Counting {
-        fn process(&self, _tile: &Tile) {
+        fn process(&self, _tile: &Tile) -> Result<(), SinkError> {
             self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -311,7 +664,7 @@ mod tests {
             breaker.input_tiling(InputId::ONLY).universal_guard(),
         );
         assert_eq!(sink.0.load(Ordering::SeqCst), 1);
-        assert!(breaker.input_released(InputId::ONLY).is_universal());
+        assert!(breaker.input_claimed(InputId::ONLY).is_universal());
     }
 
     /// A collection consumed in two packages is released whole only once both are consumed.
@@ -335,12 +688,12 @@ mod tests {
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
         assert!(
-            !breaker.input_released(InputId::ONLY).is_universal(),
+            !breaker.input_claimed(InputId::ONLY).is_universal(),
             "one package of two"
         );
         breaker.consume_in_pipeline(InputId::ONLY, domain(Predicate::True.minus(&one)));
         assert!(
-            breaker.input_released(InputId::ONLY).is_universal(),
+            breaker.input_claimed(InputId::ONLY).is_universal(),
             "both packages"
         );
         assert_eq!(sink.0.load(Ordering::SeqCst), 2);
@@ -356,13 +709,13 @@ mod tests {
             breaker.input_tiling(InputId::ONLY).universal_guard(),
         );
         assert_eq!(sink.0.load(Ordering::SeqCst), 1);
-        assert!(!breaker.input_released(InputId::ONLY).is_universal());
+        assert!(!breaker.input_claimed(InputId::ONLY).is_universal());
     }
 
-    /// A sink is handed only the rows its producer's answer holds live, and the producer is
+    /// A sink is sent only the rows its producer's answer holds live, and the producer is
     /// released at the answer's marked keys too.
     #[test]
-    fn a_sink_is_handed_no_marked_row_and_its_producer_is_released_at_it() {
+    fn a_sink_is_sent_no_marked_row_and_its_producer_is_released_at_it() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -382,39 +735,37 @@ mod tests {
         let sink = Arc::new(Recording::default());
         let breaker = SinkBreaker::new(producer, sink.clone());
         breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
-        let handed = sink.0.lock().expect("no hand-off panics");
+        let sent = sink.0.lock().expect("no send panics");
         let [
             Tile::DataFunction {
                 domain, deleted, ..
             },
-        ] = handed.as_slice()
+        ] = sent.as_slice()
         else {
-            panic!("one collection handed: {handed:?}")
+            panic!("one collection sent: {sent:?}")
         };
         assert_eq!(
             *domain,
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
-            "{handed:?}"
+            "{sent:?}"
         );
-        assert!(deleted.is_empty(), "{handed:?}");
+        assert!(deleted.is_empty(), "{sent:?}");
         let TileGuard::Function(FunctionGuard::Domain(released)) =
-            breaker.input_released(InputId::ONLY)
+            breaker.input_claimed(InputId::ONLY)
         else {
             panic!("a collection's release names its keys")
         };
         assert!(released.contains(&Value::Int(2)), "{released:?}");
     }
 
-    /// A sink that keeps each tile it is handed.
+    /// A sink that keeps each tile it is sent.
     #[derive(Default)]
     struct Recording(Mutex<Vec<Tile>>);
 
     impl DataSink for Recording {
-        fn process(&self, tile: &Tile) {
-            self.0
-                .lock()
-                .expect("no hand-off panics")
-                .push(tile.clone());
+        fn process(&self, tile: &Tile) -> Result<(), SinkError> {
+            self.0.lock().expect("no send panics").push(tile.clone());
+            Ok(())
         }
     }
 
@@ -452,8 +803,8 @@ mod tests {
     }
 
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
-    /// finish: what the sink was handed, as each answer's keys and whether it is terminal.
-    fn handed(
+    /// finish: what the sink was sent, as each answer's keys and whether it is terminal.
+    fn sent(
         breaker: SinkBreaker,
         sink: &Recording,
         script: &RwLock<Tile>,
@@ -468,10 +819,9 @@ mod tests {
             InputId::ONLY,
             &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
         );
-        assert!(breaker.input_released(InputId::ONLY).is_universal());
-        let handed = sink.0.lock().expect("no hand-off panics");
-        handed
-            .iter()
+        assert!(breaker.input_claimed(InputId::ONLY).is_universal());
+        let sent = sink.0.lock().expect("no send panics");
+        sent.iter()
             .map(|tile| match tile {
                 Tile::DataFunction { domain, .. } => (
                     match domain.as_ref() {
@@ -485,28 +835,429 @@ mod tests {
             .collect()
     }
 
-    /// A `main` output's breaker merges its packages' answers and hands them once, at its finish,
+    /// A `main` output's breaker merges its packages' answers and sends them once, at its finish,
     /// with what the producer states complete: a terminal answer.
     #[test]
-    fn a_main_output_is_handed_its_merged_answers_at_its_finish() {
+    fn a_main_output_is_sent_its_merged_answers_at_its_finish() {
         let (breaker, sink, script) = main_over();
-        assert_eq!(handed(breaker, &sink, &script), [(vec![0, 2, 3], true)]);
+        assert_eq!(sent(breaker, &sink, &script), [(vec![0, 2, 3], true)]);
     }
 
-    /// A `main` output's breaker that hands each package's answer hands each as it consumes it,
+    /// In a durable run, a `main` output that sends its answer at its finish releases nothing
+    /// before its finish, so the sink's record holds no release of rows the sink was not sent. A
+    /// process that stops after the consumes leaves the producer whole, and a breaker over it in
+    /// the next process sends the whole answer.
+    #[test]
+    fn a_main_output_releases_its_merged_answers_only_once_it_sends_them() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let (spy, _) = ProjectionSpy::scripted(input(vec![0, 2, 3], Predicate::True), tiling);
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let _durable_run = crate::interpreter::durability::DurableRun::start(
+            Arc::new(crate::interpreter::durability::CheckpointCommitter::in_memory()),
+            0,
+            std::slice::from_ref(&producer),
+        )
+        .expect("an empty store opens");
+        let released = || {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .expect("a subscribed producer")
+                .obsolete_guard()
+                .clone()
+        };
+        let finish = |breaker: SinkBreaker| {
+            let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+            breaker.finish(
+                InputId::ONLY,
+                &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            );
+        };
+
+        let crashed = Arc::new(Recording::default());
+        let breaker = SinkBreaker::main(producer.clone(), crashed.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![0, 2]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![3]));
+        assert!(released().is_empty(), "no release before the send");
+        assert!(
+            breaker
+                .input_claimed(InputId::ONLY)
+                .subsumes(&keys(vec![0, 2, 3])),
+            "the breaker has taken what it merged"
+        );
+        assert!(crashed.0.lock().unwrap().is_empty());
+        drop(breaker);
+
+        let recovered = Arc::new(Recording::default());
+        let breaker = SinkBreaker::main(producer.clone(), recovered.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![0, 2, 3]));
+        finish(breaker);
+        assert!(released().is_universal(), "released once sent");
+        let sent = recovered.0.lock().unwrap();
+        let [answer] = sent.as_slice() else {
+            panic!("one answer sent: {sent:?}")
+        };
+        assert!(answer.is_terminal());
+        let Tile::DataFunction { domain, .. } = answer else {
+            panic!("an answer of keys: {answer:?}")
+        };
+        let Tile::Scalar(ColumnValue::Ints(keys)) = &**domain else {
+            panic!("an answer of keys: {answer:?}")
+        };
+        assert_eq!(*keys, [0, 2, 3]);
+    }
+
+    /// A `main` output that sends its answer at its finish takes a region it consumes again only
+    /// once. Outside a durable run the first consume releases the region; in a durable run it
+    /// holds the region. Either way the second pull answers nothing of it, and a durable run's
+    /// finish pulls the held region again.
+    #[test]
+    fn a_main_output_consuming_a_region_twice_sends_each_row_once() {
+        for durable in [false, true] {
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::Int),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+            );
+            let (spy, _) = ProjectionSpy::scripted(input(vec![0, 2, 3], Predicate::True), tiling);
+            let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            let _durable_run = durable.then(|| {
+                crate::interpreter::durability::DurableRun::start(
+                    Arc::new(crate::interpreter::durability::CheckpointCommitter::in_memory()),
+                    0,
+                    std::slice::from_ref(&producer),
+                )
+                .expect("an empty store opens")
+            });
+            let sink = Arc::new(Recording::default());
+            let breaker = SinkBreaker::main(producer, sink.clone());
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![0, 2]));
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![0, 2]));
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![2, 3]));
+            let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+            breaker.finish(
+                InputId::ONLY,
+                &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            );
+            let sent = sink.0.lock().unwrap();
+            let [Tile::DataFunction { domain, .. }] = sent.as_slice() else {
+                panic!("durable {durable}: one answer of keys: {sent:?}")
+            };
+            let Tile::Scalar(ColumnValue::Ints(sent_keys)) = &**domain else {
+                panic!("durable {durable}: one answer of keys: {sent:?}")
+            };
+            assert_eq!(*sent_keys, [0, 2, 3], "durable {durable}");
+        }
+    }
+
+    /// A `main` output's breaker that sends each package's answer sends each as it consumes it,
     /// then at its finish the answer that states it complete, since none before was terminal.
     #[test]
-    fn a_main_output_handing_each_package_hands_its_answers_as_it_consumes_them() {
+    fn a_main_output_sending_each_package_sends_its_answers_as_it_consumes_them() {
         let (breaker, sink, script) = main_over();
-        breaker.hand_each_package();
+        breaker.send_each_package();
         assert_eq!(
-            handed(breaker, &sink, &script),
+            sent(breaker, &sink, &script),
             [
                 (vec![0], false),
                 (vec![2], false),
                 (vec![3], false),
                 (vec![], true)
             ]
+        );
+    }
+
+    /// Whether `breaker`, a `main` output's, has recorded its terminal answer.
+    fn sent_terminal(breaker: &SinkBreaker) -> bool {
+        match &*breaker.sends.lock().unwrap_or_else(PoisonError::into_inner) {
+            Sending::Main { sent_terminal, .. } => *sent_terminal,
+            Sending::EachPackage => unreachable!("a `main` output's breaker"),
+        }
+    }
+
+    /// A sink that batches its writes: the tiles it is sent are durable up to the count the
+    /// test sets, and all of them after a flush.
+    #[derive(Default)]
+    struct Batching {
+        sent: AtomicU64,
+        durable: AtomicU64,
+        /// Whether a terminal tile was sent.
+        terminal: std::sync::atomic::AtomicBool,
+        /// Whether a flush made a terminal tile durable.
+        flushed_terminal: std::sync::atomic::AtomicBool,
+        /// The keys of every collection sent, in send order.
+        keys: Mutex<Vec<i64>>,
+    }
+
+    impl DataSink for Batching {
+        fn process(&self, tile: &Tile) -> Result<(), SinkError> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            if tile.is_terminal() {
+                self.terminal.store(true, Ordering::SeqCst);
+            }
+            if let Tile::DataFunction { domain, .. } = tile
+                && let Tile::Scalar(ColumnValue::Ints(keys)) = &**domain
+            {
+                self.keys.lock().expect("no send panics").extend(keys);
+            }
+            Ok(())
+        }
+
+        fn durable_through(&self) -> Option<u64> {
+            Some(self.durable.load(Ordering::SeqCst))
+        }
+
+        fn flush(&self) -> Result<(), SinkError> {
+            let sent = self.sent.load(Ordering::SeqCst);
+            if sent > self.durable.load(Ordering::SeqCst) && self.terminal.load(Ordering::SeqCst) {
+                self.flushed_terminal.store(true, Ordering::SeqCst);
+            }
+            self.durable.store(sent, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A sink that batches its writes has its producer released only at the sends it states
+    /// durable, and at every send once the finish flushes it. The sends not yet durable count as
+    /// taken from the input.
+    #[test]
+    fn a_batching_sink_releases_only_what_is_durable_and_everything_at_its_finish() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Predicate::True,
+            bit_set::BitSet::new(),
+        );
+        let (spy, _, _) = ProjectionSpy::new(tile, tiling);
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Batching::default());
+        let breaker = SinkBreaker::new(producer.clone(), sink.clone());
+        let released = || {
+            let guard = producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .expect("the producer stays subscribed")
+                .obsolete_guard()
+                .clone();
+            if guard.is_universal() {
+                return vec![1, 2, 3];
+            }
+            let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
+                panic!("a collection's release names its keys: {guard:?}")
+            };
+            [1, 2, 3]
+                .into_iter()
+                .filter(|key| keys.contains(&Value::Int(*key)))
+                .collect::<Vec<i64>>()
+        };
+        let domain = |keys: Vec<i64>| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
+                &Tile::Scalar(ColumnValue::Ints(keys)),
+            )))
+        };
+        breaker.consume_in_pipeline(InputId::ONLY, domain(vec![1]));
+        assert_eq!(released(), Vec::<i64>::new(), "no send is durable");
+        sink.durable.store(1, Ordering::SeqCst);
+        breaker.consume_in_pipeline(InputId::ONLY, domain(vec![2]));
+        assert_eq!(released(), vec![1], "the first send is durable");
+        let rest = Predicate::True.minus(&Predicate::from_column_value(&Tile::Scalar(
+            ColumnValue::Ints(vec![1, 2]),
+        )));
+        breaker.consume_in_pipeline(
+            InputId::ONLY,
+            TileGuard::Function(FunctionGuard::Domain(rest)),
+        );
+        assert_eq!(released(), vec![1], "the later sends are not durable");
+        assert!(
+            breaker.input_claimed(InputId::ONLY).is_universal(),
+            "every package is taken, so the sink is done"
+        );
+        let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+        breaker.finish(
+            InputId::ONLY,
+            &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+        );
+        assert_eq!(sink.sent.load(Ordering::SeqCst), 3);
+        assert!(
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .expect("the producer stays subscribed")
+                .obsolete_guard()
+                .is_universal(),
+            "the finish flushes the sink and releases every send"
+        );
+    }
+
+    fn obsolete(producer: &ProducerSlot) -> TileGuard {
+        producer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("the producer stays subscribed")
+            .obsolete_guard()
+            .clone()
+    }
+
+    fn finish(breaker: &mut SinkBreaker) {
+        let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+        breaker.finish(
+            InputId::ONLY,
+            &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+        );
+    }
+
+    /// A breaker built for a later run over the same batching sink numbers its sends on from the
+    /// sink's count, so the tiles an earlier breaker made durable do not release its own sends.
+    #[test]
+    fn a_later_run_over_a_batching_sink_releases_none_of_its_sends_before_they_are_durable() {
+        let sink = Arc::new(Batching::default());
+        let scalar = || {
+            let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+            let (spy, _, _) = ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![3])), tiling);
+            let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            producer
+        };
+        let earlier = scalar();
+        let mut breaker = SinkBreaker::new(earlier.clone(), sink.clone());
+        breaker.consume_in_pipeline(
+            InputId::ONLY,
+            breaker.input_tiling(InputId::ONLY).universal_guard(),
+        );
+        finish(&mut breaker);
+        assert!(
+            obsolete(&earlier).is_universal(),
+            "the earlier run finished"
+        );
+        drop(breaker);
+        let later = scalar();
+        let breaker = SinkBreaker::new(later.clone(), sink.clone());
+        breaker.consume_in_pipeline(
+            InputId::ONLY,
+            breaker.input_tiling(InputId::ONLY).universal_guard(),
+        );
+        assert_eq!(sink.sent.load(Ordering::SeqCst), 2);
+        assert!(
+            obsolete(&later).is_empty(),
+            "the later run's send is not durable: {:?}",
+            obsolete(&later)
+        );
+    }
+
+    /// Two breakers sending to one batching sink interleave their send numbering, so the sink's
+    /// count passes the sends of either, and a debug build panics at the finish that sees it.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "only this breaker sends to the sink")]
+    fn a_batching_sink_sent_to_by_two_breakers_panics_at_a_finish() {
+        let scalar = || {
+            let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+            let (spy, _, _) = ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![3])), tiling);
+            let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            producer
+        };
+        let sink: Arc<dyn DataSink> = Arc::new(Batching::default());
+        let mut first = SinkBreaker::new(scalar(), sink.clone());
+        let mut second = SinkBreaker::new(scalar(), sink);
+        for breaker in [&mut first, &mut second] {
+            breaker.consume_in_pipeline(
+                InputId::ONLY,
+                breaker.input_tiling(InputId::ONLY).universal_guard(),
+            );
+        }
+        finish(&mut first);
+    }
+
+    /// A `main` output over a batching sink records its terminal answer sent only after the
+    /// sink has flushed it, and its finish releases everything, whether it sends each package's
+    /// answer or the merged answer at its finish.
+    #[test]
+    fn a_main_output_over_a_batching_sink_records_its_terminal_answer_once_it_is_durable() {
+        for each_package in [false, true] {
+            let tiling = Tiling::data_function(
+                Extent::Base(BaseType::Int),
+                Tiling::Scalar(Extent::Base(BaseType::Int)),
+            );
+            let (spy, script) = ProjectionSpy::scripted(input(vec![0], through(0)), tiling);
+            let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+            let sink = Arc::new(Batching::default());
+            let mut breaker = SinkBreaker::main(producer.clone(), sink.clone());
+            if each_package {
+                breaker.send_each_package();
+            }
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![0]));
+            *script.write().unwrap_or_else(PoisonError::into_inner) =
+                input(vec![0, 2, 3], Predicate::True);
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![2]));
+            breaker.consume_in_pipeline(InputId::ONLY, keys(vec![3]));
+            if each_package && sent_terminal(&breaker) {
+                assert!(
+                    breaker.pending_sends().guards.is_empty(),
+                    "the consume that records the terminal answer releases every send its flush \
+                     made durable"
+                );
+            }
+            finish(&mut breaker);
+            let sent = sink.sent.load(Ordering::SeqCst);
+            assert!(sent > 0, "each_package {each_package}");
+            assert!(sent_terminal(&breaker), "each_package {each_package}");
+            assert!(
+                sink.flushed_terminal.load(Ordering::SeqCst),
+                "each_package {each_package}: a flush makes the terminal answer durable"
+            );
+            assert_eq!(
+                sink.durable.load(Ordering::SeqCst),
+                sent,
+                "each_package {each_package}"
+            );
+            assert!(
+                obsolete(&producer).is_universal(),
+                "each_package {each_package}: the finish releases everything"
+            );
+        }
+    }
+
+    /// A sink output over a batching sink pulls a region it consumes again only once while the
+    /// region's send is not durable: the send holds the region, so the second pull answers
+    /// nothing of it.
+    #[test]
+    fn a_batching_sink_consuming_a_region_twice_is_sent_each_row_once() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let tile = Tile::data_function(
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Predicate::True,
+            bit_set::BitSet::new(),
+        );
+        let (spy, _, _) = ProjectionSpy::new(tile, tiling);
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Batching::default());
+        let mut breaker = SinkBreaker::new(producer.clone(), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![1, 2]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![1, 2]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![2, 3]));
+        finish(&mut breaker);
+        assert_eq!(*sink.keys.lock().expect("no send panics"), [1, 2, 3]);
+        let TileGuard::Function(FunctionGuard::Domain(released)) = obsolete(&producer) else {
+            panic!("a collection's release names its keys")
+        };
+        assert!(
+            [1, 2, 3]
+                .into_iter()
+                .all(|key| released.contains(&Value::Int(key))),
+            "the finish releases every send: {released:?}"
         );
     }
 }

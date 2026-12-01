@@ -416,7 +416,7 @@ impl Breaker for ScriptBreaker {
         self.input.clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         self.input.universal_guard()
     }
 
@@ -1498,7 +1498,7 @@ impl Breaker for SharedHeld {
         keys_tiling(UNIVERSE)
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         keys_tiling(UNIVERSE).universal_guard()
     }
 

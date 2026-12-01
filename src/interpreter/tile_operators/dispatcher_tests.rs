@@ -149,7 +149,7 @@ impl Breaker for Scripted {
         self.input.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         self.input.obsolete_guard().clone()
     }
 
