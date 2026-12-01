@@ -16,7 +16,7 @@ use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_p
 /// `stacker::maybe_grow`. An overflow aborts the whole test binary, so every example compiled in
 /// process runs here. The `cambra` binary compiles on its 8 MB main thread and does not overflow.
 /// The overflow is a compiler defect.
-fn on_large_stack(test: impl FnOnce() + Send + 'static) {
+pub(super) fn on_large_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(test)

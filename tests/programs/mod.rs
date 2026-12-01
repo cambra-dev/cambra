@@ -46,6 +46,7 @@ mod prefix_lines;
 mod reachability;
 mod refinement;
 mod skill_examples;
+mod skill_habits;
 mod source_accumulator;
 mod source_shared;
 mod source_two_runs;

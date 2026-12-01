@@ -302,7 +302,16 @@ When planning, include updates to the appropriate docs to reflect the changes; v
 
 `tests/programs/skill_examples.rs` runs every program in `.claude/skills/cambra-coding/examples/`
 and fails when one stops compiling or answering as its header says. When a change breaks one,
-update the example and its comments in the same change. Also update the skill when you:
+update the example and its comments in the same change.
+
+`tests/programs/skill_habits.rs` runs the rows of `references/python-habits.md`. `ROWS` holds
+each row's programs. A row that quotes a diagnostic has a program that commits the habit, with
+text of the diagnostic that the row's last cell quotes. A row that quotes none has a program in
+the CHL form the row gives, with its value. The test fails when main rewords a quoted diagnostic
+or starts accepting a habit, and names the row. Correct the row and its case in the same change.
+A new row needs a case, or an entry in `UNCHECKED` with the reason.
+
+Also update the skill when you:
 - implement or drop a `[Planned]`/`[Decided]` CHL feature (`return`, `in`, `while`, recursion,
   `with t = begin()`, `@Discard`, structured HTTP requests) — `references/python-habits.md` lists
   each as missing, with its diagnostic;
@@ -313,7 +322,8 @@ update the example and its comments in the same change. Also update the skill wh
   `chl-parser/src/builtins.rs`, `stdlib/`, sources and sinks such as `std::http`) — the skill
   tells authors what exists, and `references/python-habits.md` lists what is missing;
 - change the grammar, a keyword, or a lowering refusal's wording — the habits table quotes each
-  diagnostic, and the skill's rows go stale silently.
+  diagnostic. `skill_habits.rs` catches the rows it has a case for; the prose in `SKILL.md` and
+  `references/reload.md` goes stale silently.
 
 The skill is user-facing: agents read it to write CHL, and its readers can't see the compiler's
 source. When you change it:
@@ -326,7 +336,8 @@ source. When you change it:
   Don't promise a `[Planned]` design or describe one as if it worked.
 - **Check every claim against main.** Run each habit and copy its diagnostic verbatim from the
   output; don't paraphrase it or write it from the source. The example programs run under
-  `tests/programs/skill_examples.rs`.
+  `tests/programs/skill_examples.rs`, and the habits table's rows under
+  `tests/programs/skill_habits.rs`.
 - **Keep answers in the skill.** A spec link backs a rule; it doesn't replace stating the rule. A
   pointer into compiler source or the tests serves a reader who has this repository, so state the
   answer first and give the pointer only as a fallback.
