@@ -1165,8 +1165,9 @@ impl Predicate {
             Predicate::Or(arms) => arms.iter().collect(),
             one => vec![one],
         };
-        // An unqualified statement stands under every row.
-        if arms.iter().any(|arm| arm.is_true()) {
+        // Unqualified child keys count toward the completion of every row.
+        let shared_keys = self.unqualified_arms();
+        if shared_keys.is_true() {
             return Predicate::True;
         }
         let qualified: Vec<(&Predicate, &Predicate)> = arms
@@ -1180,7 +1181,7 @@ impl Predicate {
             qualified
                 .iter()
                 .filter(|(row, here)| {
-                    let mut keys = (*here).clone();
+                    let mut keys = here.union(&shared_keys);
                     for (covering, more) in &qualified {
                         if keys.is_true() {
                             break;

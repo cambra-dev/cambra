@@ -135,16 +135,6 @@ impl WriterPhase {
         }
     }
 
-    pub(super) fn has_request(&self) -> bool {
-        matches!(
-            self,
-            WriterPhase::Attempt {
-                request: Some(_),
-                ..
-            }
-        )
-    }
-
     /// Whether the writer's followers wait on it: a request or a finish is open.
     pub(super) fn open(&self) -> bool {
         matches!(self, WriterPhase::Attempt { .. } | WriterPhase::Draining)
@@ -152,8 +142,7 @@ impl WriterPhase {
 
     pub(super) fn drain(&mut self, body: &Body, dispatcher: &Dispatcher) {
         *self = Self::Draining;
-        body.close_sources(dispatcher);
-        dispatcher.close(body.attached().step);
+        body.begin_drain(dispatcher);
     }
 
     pub(super) fn take_finish(

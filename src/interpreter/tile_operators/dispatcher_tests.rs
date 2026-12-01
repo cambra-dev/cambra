@@ -751,14 +751,15 @@ fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tilin
         ))),
     };
     let reading = |read: &BreakerHandle| Box::new(ReadsBreaker::of(read));
+    let map_sum = || {
+        let reader = map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum);
+        test_helpers::first_breaker(&*reader).unwrap()
+    };
     let mut breakers = vec![base.clone()];
     let (top, tiling) = match top {
         Top::Memo => (memo_reading(&base) as BreakerHandle, ints()),
         Top::Sum => (aggregate_over(reading(&base), &sum_tiling()), sum_tiling()),
-        Top::MapSum => (
-            map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum),
-            sums_tiling(),
-        ),
+        Top::MapSum => (map_sum(), sums_tiling()),
         Top::Final => (extract_final_of(reading(&base), None, &int()), int()),
         Top::MemoThenSum => {
             let middle: BreakerHandle = memo_reading(&base);
@@ -769,10 +770,7 @@ fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tilin
             )
         }
         Top::MapSumThenMemo => {
-            let (middle, tiling) = (
-                map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum),
-                sums_tiling(),
-            );
+            let (middle, tiling) = (map_sum(), sums_tiling());
             breakers.push(middle.clone());
             let memo: BreakerHandle =
                 Arc::new(RwLock::new(MemoProducer::over(reading(&middle), &tiling)));
@@ -1165,35 +1163,20 @@ fn keys_without_an_order_are_refused_a_cut() {
     cut_at_keys(&ints().universal_guard(), keys, 1, &ints());
 }
 
-/// A `MapAggregate` read by a memo pushes one package per morsel of the groups it holds, one per
-/// [`SPARSE`] key: each names at most `rows` of them, and together they name every one.
+/// Each newly final group reaches the memo once, within the package row limit. A package
+/// that establishes absence can reach the memo before a later one supplies more groups.
 #[test]
 fn a_map_aggregate_pushes_a_package_per_morsel_of_its_groups() {
-    for (rows, expected) in [
-        (
-            1,
-            vec![
-                vec![0],
-                vec![1],
-                vec![3],
-                vec![4],
-                vec![5],
-                vec![8],
-                vec![10],
-                vec![11],
-            ],
-        ),
-        (3, vec![vec![0, 1, 3], vec![4, 5, 8], vec![10, 11]]),
-        (UNBOUNDED, vec![SPARSE.to_vec()]),
-    ] {
+    for rows in [1, 3, UNBOUNDED] {
         let (events, _, _, _) = run_chain(Top::MapSumThenMemo, rows);
-        assert!(read_after_finish(&events, 1, 2), "at morsels of {rows}");
         let packages = consumed_by(&events, 2);
-        let named: Vec<Vec<u64>> = packages
-            .iter()
-            .map(|m| named(m, SPARSE).into_iter().collect())
-            .collect();
-        assert_eq!(named, expected, "at morsels of {rows}");
+        let mut seen = Vec::new();
+        for package in &packages {
+            let keys = named(package, SPARSE);
+            assert!(keys.len() <= rows, "at most {rows} held groups per package");
+            seen.extend(keys);
+        }
+        assert_eq!(seen, SPARSE, "each group arrives once at morsels of {rows}");
         assert_eq!(
             partition_gap(&sums_tiling().universal_guard(), &packages),
             None,

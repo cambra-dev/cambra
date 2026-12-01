@@ -639,6 +639,56 @@ fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {
     );
 }
 
+/// A rebuilt reader can acknowledge old keys at a quiet boundary, without replaying any
+/// writes or waiting for the open source to produce another position.
+#[test]
+fn inherited_feed_keys_reach_rebuilt_readers_before_the_next_source_row() {
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live =
+        LiveProgram::start_text(&mut ctx, &two_readers_of_a_feed(1, false, false), &no_main)
+            .expect("the first version compiles");
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    live.reload_text(
+        &mut ctx,
+        MAIN_BRANCH,
+        &two_readers_of_a_feed(2, false, false),
+        &no_main,
+    )
+    .expect("the replacement compiles");
+    let fans: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let before = [a.written_so_far().unwrap(), b.written_so_far().unwrap()];
+    assert!(
+        fans.iter()
+            .any(|fan| !fan.pending_inherited_keys().is_empty())
+    );
+    run_to_drained(&mut live);
+    assert!(
+        !fans
+            .iter()
+            .any(|fan| !fan.pending_inherited_keys().is_empty()),
+        "the quiet plan acknowledged the inherited keys"
+    );
+    run_to_drained(&mut live);
+    assert_eq!(
+        [a.written_so_far().unwrap(), b.written_so_far().unwrap()],
+        before
+    );
+    add_nums(&nums, 2, 2);
+    nums.write().unwrap().set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert_eq!(by_position(&a), [(0, 1), (1, 3), (2, 12)]);
+    assert_eq!(by_position(&b), [(0, 1), (1, 3), (2, 12)]);
+}
+
 #[test]
 fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() {
     use cambra::interpreter::{Projection, Tiling};
@@ -694,6 +744,10 @@ fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() 
         "rebuilt field reader must inherit its released prefix: {inherited:?}"
     );
     run_to_drained(&mut live);
+    assert!(
+        pending().is_empty(),
+        "the quiet plan acknowledged the inherited keys"
+    );
     assert_eq!(writes(&a), [(0, 2), (1, 4)]);
     assert_eq!(writes(&b), [(0, 1)]);
     assert!(!live.poll_finished());
@@ -702,12 +756,6 @@ fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() 
     assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
     assert_eq!(writes(&b), [(0, 1)]);
     assert!(!live.poll_finished());
-    assert!(
-        pending()
-            .iter()
-            .all(|keys| keys.field("xs") == Projection::Nothing),
-        "the next delivery acknowledged the inherited keys"
-    );
     nums.write().unwrap().set_yield_predicate(Predicate::True);
     others.write().unwrap().set_yield_predicate(Predicate::True);
     run_to_drained(&mut live);
@@ -803,4 +851,72 @@ fn a_replacement_held_behind_its_sibling_starts_at_its_predecessors_release() {
         ],
         "`b`'s replacement starts after position 1"
     );
+}
+
+#[test]
+fn a_rebuilt_sink_over_a_tagged_live_collection_resumes_without_replay() {
+    use cambra::interpreter::Tiling;
+    let program = |factor| {
+        formatdoc! {r#"
+        type Streams(T):
+            live(T)
+            other(T)
+        a = test_sink()
+        b = test_sink()
+        stream = Streams::live(nums())
+        def scaled(s):
+            match s:
+                case Streams::live(xs):
+                    [x * {factor} for x in xs]
+                case Streams::other(ys):
+                    ys
+        def plain(s):
+            match s:
+                case Streams::live(xs):
+                    xs
+                case Streams::other(ys):
+                    ys
+        for x in scaled(stream):
+            a << x
+        for y in plain(stream):
+            b << y
+    "#}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    let writes = |sink: &TestSink| {
+        sink.written_so_far()
+            .unwrap()
+            .as_function()
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_int()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2)]);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+        .unwrap();
+    let fans: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|fan| matches!(fan.tiling(), Tiling::Union(_)))
+        .collect();
+    assert!(
+        !fans.is_empty(),
+        "the compiled graph retains a tagged fan-out"
+    );
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2)]);
+    add_nums(&nums, 2, 2);
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(writes(&b), [(0, 1), (1, 2), (2, 3)]);
 }
