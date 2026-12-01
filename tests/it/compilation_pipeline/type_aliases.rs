@@ -608,9 +608,9 @@ fn alias_declared_in_a_loop_body_does_not_escape() {
     );
 }
 
-/// A transactional mutable variable's value type is an ordinary type position,
-/// so an alias stands where the type it names does. `Mut(V, Txn)` is read by
-/// `pre_register_txn_decls`, which runs at block entry, so this is what pins the
+/// A root cell's value type is an ordinary type position,
+/// so an alias stands where the type it names does. `Cell(V)` is read by
+/// `pre_register_cell_decls`, which runs at block entry, so this is what pins the
 /// alias declaration ahead of it.
 #[test]
 fn alias_is_the_value_type_of_a_transactional_variable() {
@@ -618,7 +618,7 @@ fn alias_is_the_value_type_of_a_transactional_variable() {
         indoc! {r#"
             Cents = Int
 
-            balance: Mut(Cents, Txn) := 0
+            balance: Cell(Cents) := 0
 
             for i in [1, 2, 3]:
                 with begin():
@@ -631,7 +631,7 @@ fn alias_is_the_value_type_of_a_transactional_variable() {
 }
 
 /// A `Mut` parameter's value type is lowered by `mut_param_history_type` rather
-/// than through `lower_type_annotation`, and `pre_register_txn_decls` reads the
+/// than through `lower_type_annotation`, and `pre_register_cell_decls` reads the
 /// same annotation to decide the curried call shape. Both sit at block entry, so
 /// this pins the second annotation-lowering pass the alias declaration precedes.
 #[test]
@@ -680,7 +680,7 @@ fn an_if_branch_alias_does_not_escape_to_its_sibling() {
 fn alias_declared_in_a_transaction_body() {
     check_scalar(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
 
             for r in [10, 20, 30]:
                 with begin():
@@ -697,7 +697,7 @@ fn alias_declared_in_a_transaction_body() {
 fn alias_declared_in_a_transaction_body_does_not_escape() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
 
             for r in [10]:
                 with begin():

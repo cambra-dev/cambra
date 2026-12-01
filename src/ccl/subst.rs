@@ -2684,7 +2684,7 @@ impl Subst {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
-        capabilities.mapped(&|name: &Name| match self.binders.get(name) {
+        let mapped = capabilities.mapped(&|name: &Name| match self.binders.get(name) {
             None => Some(name.clone()),
             Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
                 let TypedExprNode::Borrow(place) = &term.node else {
@@ -2693,7 +2693,34 @@ impl Subst {
                 Some(place.root.clone())
             }
             Some(mapping) => mapping.var_target(),
-        })
+        });
+        let cells: Vec<Name> = self
+            .binders
+            .values()
+            .filter_map(|m| match m {
+                Mapping::Discharge(term) => match &term.node {
+                    TypedExprNode::Var(x)
+                        if matches!(term.ty.history_parts(), Some((Type::Txn, _, _))) =>
+                    {
+                        Some(x.clone())
+                    }
+                    TypedExprNode::Borrow(place)
+                        if place.root_ty.as_deref().is_some_and(|ty| {
+                            matches!(ty.history_parts(), Some((Type::Txn, _, _)))
+                        }) =>
+                    {
+                        Some(place.root.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if cells.is_empty() {
+            mapped
+        } else {
+            mapped.in_cell_family(&|x| cells.contains(x))
+        }
     }
 
     /// Apply this substitution to a term **in place** — the pass-level mode

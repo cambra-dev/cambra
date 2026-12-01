@@ -319,9 +319,7 @@ either a structure of cells linked by `Ref`s, or a table whose rows hold keys.
 | `Ref(𝑉, 𝑅)` | An opaque reference to a cell | Yes | Keeps its cell alive |
 | `Pin(𝑉, 𝑅)` | A transparent key to an allocated cell, for references that leave the program | Yes, and serializable | Until `unpin`, or until its time-to-live passes |
 
-`Cell(𝑉, 𝑅)` replaces `Mut(𝑉, Txn)`. With `Txn` gone from `Mut`, the domain slot of `Mut` holds
-only induction domains, which inference always supplies, so the surface type is `Mut(𝑉)`. `Txn(𝑅)`
-remains as the internal domain of cell histories.
+`Mut(𝑉)` has an inferred sequencing domain. `Txn(𝑅)` is the internal domain of cell histories.
 
 The second argument is the cell's realm ([Realms](#realms)), fixed where the cell is created. A root
 cell's declaration names it; `x: Cell(𝑉) := init` places the cell in the default realm.
@@ -415,9 +413,9 @@ The `Ref` operations follow from it:
 | `r.f` | A type error: a `Ref` has no fields |
 | `r == s` | Whether `r` and `s` point at the same cell |
 
-`to_mut(𝑥)` holds the cell's content at the transaction's current version. A write to it, or to a
-path within it, produces the transaction's next version, and the cell receives the write when the
-transaction commits ([Transaction boundaries](#transaction-boundaries)).
+`to_mut(𝑥)` is a `Mut` seeded with the cell's content at the transaction's read version. A write to
+it, or to a path within it, changes that `Mut` and nothing else. The commit writes only its final
+value to the cell ([Transaction boundaries](#transaction-boundaries)).
 
 Nothing is inserted at an argument, so an argument's spelling says which place is lent.
 `tally(&counts, order)` with `counts: Cell(Map(Sku, Int))` lends the root cell's content, and
@@ -1553,9 +1551,9 @@ that land with it. Work not listed here is in [Future work](#future-work).
    writing transaction, and `@index` ([In-transaction materialized
    views](#in-transaction-materialized-views)). Their footprint and latency fall on the writers.
 
-## Changes relative to the current implementation and the effects stack
+## Changes from the implementation before the mutability rework
 
-| Today | This design |
+| Earlier implementation | This design |
 |---|---|
 | `Mut(𝑉, Txn)` | `Cell(𝑉, 𝑅)`, with `𝑅` the default realm when omitted |
 | `Mut(𝑉, 𝐷)` with an inferred induction domain | `Mut(𝑉)` |

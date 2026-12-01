@@ -2155,7 +2155,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 )]
 #[case::transactional(
     indoc! {"
-        o: Mut(Held, Txn) := Held::some(box([1, 2]))
+        o: Cell(Held) := Held::some(box([1, 2]))
         for x in [3, 4]:
             with begin():
                 o := Held::some(box([7, 8]))
@@ -2168,7 +2168,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 // other field no reader takes.
 #[case::transactional_in_a_branch(
     indoc! {"
-        o: Mut(Held, Txn) := Held::some(box([1, 2]))
+        o: Cell(Held) := Held::some(box([1, 2]))
         for x in [3, 4]:
             with begin():
                 if x > 3:

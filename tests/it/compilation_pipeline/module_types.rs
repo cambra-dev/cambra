@@ -29,7 +29,7 @@ const STORE: &str = indoc! {"
     pub def id(x):
         x
     hidden = 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module that uses a generic member of the module it takes at two types.
@@ -130,7 +130,7 @@ fn two_module_parameters_can_call_the_same_feed_writer() {
 const HOLDER: &str = indoc! {"
     run store as c
     pub k = c
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A parameter of Module type reaches the members of the module its argument
@@ -639,7 +639,7 @@ fn a_misused_module_type_is_refused(#[case] root: &str, #[case] needle: &str) {
                     indoc! {"
                         pub def id(x):
                             x + 1
-                        visits: Mut(Int, Txn) := 0
+                        visits: Cell(Int) := 0
                     "},
                 ),
                 (
@@ -720,7 +720,7 @@ fn a_binder_taking_a_bound_members_name_is_reported_once() {
     indoc! {"
         param dep: Module{n: Int}
         pub m = dep::n
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "}
 )]
 #[case::to_an_import(
@@ -790,7 +790,7 @@ const POSITIVES: &str = indoc! {"
     pub start: Count = 3
     pub def keep(c: Count) => Count:
         c
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose type member is `Int`, a value of it, and a function over it.
@@ -799,7 +799,7 @@ const INTS: &str = indoc! {"
     pub start: Count = 0
     pub def keep(c: Count) => Count:
         c
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module that knows its parameter's `Count` only through a bound, so it

@@ -326,7 +326,7 @@ fn pub_marks_each_statement_that_introduces_a_member() {
         Stmt::Assign { .. }
     ));
     assert!(matches!(
-        pub_inner("pub stock: Mut(Map(String, Int), Txn) := []\n"),
+        pub_inner("pub stock: Cell(Map(String, Int)) := []\n"),
         Stmt::MutAssign { .. }
     ));
 }

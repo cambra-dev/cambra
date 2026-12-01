@@ -1658,7 +1658,7 @@ mod tests {
         acc
     "};
     const TXN: &str = indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         reqs = [1, 2, 3]
         for r in reqs:
             with begin():
@@ -2083,7 +2083,7 @@ mod tests {
         assert_stable_and_localizing(
             TXN,
             indoc! {"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 reqs = [1, 2, 3]
                 for r in reqs:
                     with begin():
@@ -2701,7 +2701,7 @@ mod tests {
         let program = |k: i64| {
             lower(&format!(
                 indoc! {"
-                    m: Mut(Map(Int, Int), Txn) := box(map([(0, 1)]))
+                    m: Cell(Map(Int, Int)) := box(map([(0, 1)]))
                     for r in [1, 2]:
                         with begin():
                             m[r + {}] := 10 * r
@@ -2771,8 +2771,8 @@ mod tests {
             format!(
                 "{}{tail}\n",
                 indoc! {"
-                    a: Mut(Int, Txn) := 0
-                    b: Mut(Int, Txn) := 0
+                    a: Cell(Int) := 0
+                    b: Cell(Int) := 0
                     for x in [1, 2]:
                         with begin():
                             a := a + x

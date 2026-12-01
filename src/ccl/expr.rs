@@ -17,6 +17,22 @@ use crate::ccl::{
 use crate::chl_parser::ModulePath;
 use crate::chl_parser::ast::Span;
 
+/// Storage introduced by a mutable declaration, independent of its history domain.
+/// A borrowed parameter introduces no storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StorageKind {
+    /// A local accumulator sequenced by its writing loop or statement spine.
+    Induction,
+    /// A run-owned cell; borrowing it lends its content in the current transaction.
+    Cell,
+}
+
+impl StorageKind {
+    pub fn is_cell(self) -> bool {
+        matches!(self, Self::Cell)
+    }
+}
+
 /// The `writes` field of a [`WriterSite`] decision record — each mutable variable the
 /// writer may write, keyed by the variable (`writes.k` for the key spelled `k`, via
 /// [`Name::field_key`](crate::ccl::Name::field_key)), holding its new value where the
@@ -823,7 +839,7 @@ pub enum TypedExprNode {
         payload: Box<TypedExpr>,
     },
 
-    /// A transactional mutable variable: a set of scalar-variable **keys** sharing one
+    /// A root cell: a set of scalar-variable **keys** sharing one
     /// sequencing domain, driven by concurrent **writers** that read the
     /// shared mutable variables and propose per-position writes.
     ///
@@ -899,9 +915,9 @@ pub enum TypedExprNode {
     /// stream, and feed output into one letrec, and operator conversion
     /// *recognizes patterns* in the group (a `get_prev_seq`-guarded
     /// self-cycle is a fold; a commit-record binding read through
-    /// `get_prev_txn` is a transactional mutable variable) to pick the engine.
+    /// `get_prev_txn` is a root cell) to pick the engine.
     /// The induction `mut_elim` emits it for every mutation loop, and
-    /// `transact_phase` emits it for every `Mut(V, Txn)` transaction block, both
+    /// `transact_phase` emits it for every cell transaction block, both
     /// as causal groups. The group then travels — bodies point-freed — through
     /// `channelize` and `lambda_elim`; `planning::plan_loops` runs *after*
     /// `lambda_elim` on the point-free normal form and lowers every recognized
@@ -994,6 +1010,8 @@ pub enum TypedExprNode {
     /// A `Lambda` param *can* still bind a mutable variable: that is a borrowed parameter,
     /// where the mutable variable genuinely crosses a function boundary.
     MutDecl {
+        /// Fixed by the declaration, not inferred from the history's domain.
+        storage: StorageKind,
         /// The mutable variable's binder. Its `ty` is the history `Mut(V, D)`.
         binding: TypedBinding,
         /// The seed — the mutable variable's value at the first position of its domain.
@@ -1088,7 +1106,7 @@ pub enum TypedExprNode {
     /// evaluated once, so it is a constant for the whole life of this version and
     /// carries no dependency on `x` going forward. That is what keeps it out of
     /// the transactional read discipline — a loaded value is not a read of a
-    /// transactional variable, so it needs no `with begin():` block
+    /// root cell, so it needs no `with begin():` block
     /// (`src/ccl/design/program-evolution.md`, "Which variable a load site addresses").
     ///
     /// The name is the source's own spelling. Which variable it addresses is
@@ -1663,10 +1681,12 @@ impl Duplicate for TypedExprNode {
                 body: body.copied(ids),
             },
             N::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
             } => N::MutDecl {
+                storage: *storage,
                 binding: binding.copied(ids),
                 init: init.copied(ids),
                 body: body.copied(ids),
@@ -2327,12 +2347,11 @@ impl TypedExpr {
         })
     }
 
-    /// Construct a [`TypedExprNode::MutDecl`] — a mutable variable introduction `x := init`.
+    /// Construct a local mutable variable introduction `x := init`.
+    /// Use [`Self::storage_decl`] for a root cell.
     ///
-    /// `history` is the binder's `Mut(V, D)` type: `V` the declared value type (a
-    /// [`Type::Hole`] when it is to be inferred) and `D` the sequencing domain
-    /// (`Txn` for a transactional mutable variable, a `Hole` for an induction accumulator
-    /// whose domain the unified phase resolves).
+    /// `history` is the internal `Mut(V, D)` history: the content type `V`
+    /// and the local sequencing domain `D`, each a hole when inferred.
     pub fn mut_decl(
         name: impl Into<Name>,
         occurrence: Occurrence,
@@ -2340,7 +2359,28 @@ impl TypedExpr {
         init: Self,
         body: Self,
     ) -> Self {
+        Self::storage_decl(
+            StorageKind::Induction,
+            name,
+            occurrence,
+            history,
+            init,
+            body,
+        )
+    }
+
+    /// Introduce overwrite storage of the given kind, retaining the internal history
+    /// type shared by local accumulators and cells.
+    pub fn storage_decl(
+        storage: StorageKind,
+        name: impl Into<Name>,
+        occurrence: Occurrence,
+        history: Type,
+        init: Self,
+        body: Self,
+    ) -> Self {
         Self::new(TypedExprNode::MutDecl {
+            storage,
             binding: TypedBinding {
                 parameter_mode: Default::default(),
                 name: name.into(),

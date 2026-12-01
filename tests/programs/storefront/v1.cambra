@@ -41,7 +41,7 @@ SKU = {String where _ in catalog.keys()}
 # A full map has an entry for every element of its domain,
 # so lookups are statically guaranteed to never miss.
 # Negative stock is prevented by the type checker on `Qty`.
-inventory: Mut(FullMap(SKU, Qty), Txn) := [
+inventory: Cell(FullMap(SKU, Qty)) := [
     "tee-black": 500,
     "hoodie": 200,
     "poster": 1000,

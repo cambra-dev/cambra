@@ -236,7 +236,7 @@ fn a_top_level_mutable_variable_keeps_its_reading() {
     );
 }
 
-/// A transactional variable holding a reading keeps it across a reload that edits its
+/// A root cell holding a reading keeps it across a reload that edits its
 /// initializer: the declaration already ran, so the new initializer is not evaluated. A block
 /// that only reads `t` is a transaction of its store, so `t` is a key the reload carries.
 #[test]
@@ -244,7 +244,7 @@ fn a_transactional_variable_keeps_its_reading() {
     let (before, after) = across_a_reload(
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next()
+            t: Cell(Int) := random::next()
             ys: Feed(_)
             for x in source1():
                 with begin():
@@ -253,7 +253,7 @@ fn a_transactional_variable_keeps_its_reading() {
         "},
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next() + 1
+            t: Cell(Int) := random::next() + 1
             ys: Feed(_)
             for x in source1():
                 with begin():

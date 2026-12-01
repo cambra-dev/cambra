@@ -106,7 +106,7 @@ fn leading_deny_converges_no_stall() {
     // r=0 denies (guard `r != 0` false); r=1 commits q:=2; r=2 commits q:=3.
     let v = drive_single_int(indoc::indoc! {r#"
             out: Feed(_)
-            q: Mut(Int, Txn) := 0
+            q: Cell(Int) := 0
             for r in [0, 1, 2]:
                 with begin():
                     if r != 0:
@@ -128,7 +128,7 @@ fn leading_deny_converges_no_stall() {
 fn middle_deny_converges_no_stall() {
     let v = drive_single_int(indoc::indoc! {r#"
             out: Feed(_)
-            q: Mut(Int, Txn) := 0
+            q: Cell(Int) := 0
             for r in [1, 0, 2]:
                 with begin():
                     if r != 0:

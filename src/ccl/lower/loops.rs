@@ -183,7 +183,7 @@ pub(super) fn lower_generator_for(
         let frame_introduced = HashSet::from([iter_var.clone()]);
         // Plain yield without loop-carried mutation: desugar yield → defer + feed.
         let defer_name = ctx.fresh_result_name();
-        // The loop target shadows a like-named transactional mutable variable in the body.
+        // The loop target shadows a like-named root cell in the body.
         let for_body = ctx.with_shadowed([iter_var.clone()], |ctx| {
             lower_for_body_stmts(
                 body,
@@ -208,7 +208,7 @@ pub(super) fn lower_generator_for(
     } else {
         let source = lower_loop_source(iter, ctx)?;
         let frame_introduced = HashSet::from([iter_var.clone()]);
-        // The loop target shadows a like-named transactional mutable variable in the body.
+        // The loop target shadows a like-named root cell in the body.
         let for_body = ctx.with_shadowed([iter_var.clone()], |ctx| {
             lower_for_body_stmts(body, None, outer_bindings, frame_introduced, ctx)
         })?;
@@ -499,6 +499,8 @@ fn lower_for_body_stmts_scoped(
         "lower_for_body_stmts: empty body (parser invariant violated)"
     );
 
+    refuse_nested_cells(stmts)?;
+
     // The body's value is its last *contributing* statement ([`contributing_stmts`]).
     // A body that contributes nothing is `unit` — the same terminal a guard with no
     // `else` falls through to — so the loop still runs, once per element of its source,
@@ -559,7 +561,7 @@ fn lower_for_body_stmts_scoped(
                 if mutation_scope.contains(&name) {
                     return Err(outer_binding_write_error(stmt.span, &name));
                 }
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(
@@ -950,7 +952,7 @@ fn lower_for_body_stmt(
                 None => inner_mutation_scope,
             };
             let inner_frame = HashSet::from([inner_var.clone()]);
-            // The inner loop target shadows a like-named transactional mutable variable.
+            // The inner loop target shadows a like-named root cell.
             let inner_body = ctx.with_shadowed([inner_var.clone()], |ctx| {
                 lower_for_body_stmts(body, defer_name, &inner_mutation_scope, inner_frame, ctx)
             })?;
@@ -1525,7 +1527,7 @@ pub(super) fn lower_direct_mirror_loop(
 
     // Build the statement chain right-to-left, ending in Unit (the For's
     // body is a statement, not a value). The loop target is in scope over the
-    // body — shadow it so a body read of a like-named transactional mutable variable is
+    // body — shadow it so a body read of a like-named root cell is
     // read as the loop local, not gated as a mutable variable read outside a transaction.
     let chain = ctx.with_shadowed([iter_var.clone()], |ctx| {
         lower_loop_body_chain(
@@ -1603,6 +1605,7 @@ fn lower_loop_body_chain_scoped(
     for_span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(body_stmts)?;
     // Every node this chain mints is recorded: an unrecorded lowering mint is a
     // `Leak::Unrecorded` at the lowering boundary. A statement's own image gets
     // `tag_image`; the `ExprStmt` that sequences one statement before the rest is
@@ -1703,16 +1706,14 @@ fn lower_loop_body_chain_scoped(
                     })?
                     .to_string();
                 if introduced.get(&name) == Some(&i) {
-                    // A transactional mutable variable is sequenced by commit time, not by
-                    // the loop around it, so an introduction inside a body has no domain
-                    // the nest can carry.
-                    let (value_ty, is_txn) = match annotation {
-                        None => (Type::Hole, false),
+                    let (value_ty, storage) = match annotation {
+                        None => (Type::Hole, crate::ccl::StorageKind::Induction),
                         Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
                     };
-                    if is_txn {
-                        return Err(in_loop_mut_var_error(stmt.span, &name));
-                    }
+                    assert!(
+                        !storage.is_cell(),
+                        "`refuse_nested_cells` refuses a cell declared in a loop body"
+                    );
                     // `D = Hole`: the domain is whatever writes it — an inner `for`, or
                     // the rest of this body — which the unified phase resolves exactly as
                     // it does for one declared before a top-level loop.
@@ -1757,7 +1758,7 @@ fn lower_loop_body_chain_scoped(
                 value,
             } => {
                 let name = extract_name_target(target, "annotated assignment")?;
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(

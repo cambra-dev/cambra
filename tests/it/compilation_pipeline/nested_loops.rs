@@ -589,7 +589,7 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 fn a_nested_loop_around_a_transaction_is_refused() {
     check_compile_error(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in [1, 2]:
                 for y in [10, 20]:
                     with begin():
@@ -607,7 +607,7 @@ fn a_nested_loop_around_a_transaction_is_refused() {
 fn a_flat_loop_around_a_transaction_still_commits() {
     check_scalar(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10, 20]:
                 with begin():
                     t := t + y
@@ -699,7 +699,7 @@ fn a_statement_may_follow_the_inner_loop() {
 fn a_commit_site_reading_an_outer_accumulator_is_refused() {
     check_compile_error(
         indoc! {r"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt := 0
             for x in [1, 2]:
                 cnt += 1
@@ -1921,7 +1921,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
 /// body's top level is, whether the `if` or `match` is a statement or a value.
 #[rstest]
 #[case::under_an_if(indoc! {r"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     for x in [1, 2]:
         for y in [10, 20]:
             if y > 10:
@@ -1930,7 +1930,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
     await_final(t)
 "})]
 #[case::under_a_match_arm(indoc! {r"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     for x in [1, 2]:
         for y in [10, 20]:
             match `some(y):
@@ -1942,7 +1942,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
     await_final(t)
 "})]
 #[case::under_a_value_position_if(indoc! {r"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     cnt := 0
     for x in [1, 2]:
         for y in [10, 20]:
@@ -1956,7 +1956,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
     await_final(t)
 "})]
 #[case::under_a_value_position_match_arm(indoc! {r"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     cnt := 0
     for x in [1, 2]:
         for y in [10, 20]:
@@ -1983,7 +1983,7 @@ fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &
 fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
     check_scalar(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             cnt := 0
             for y in [10, 20]:
                 cnt += 1

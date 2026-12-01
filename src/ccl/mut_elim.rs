@@ -212,23 +212,56 @@ pub fn run(expr: Expr) -> Expr {
 /// only: a write left in the definiens is scoped to it and never reaches the
 /// statements after the call. A binding over a `body` with none of the three
 /// stays, since nothing in this phase reads into it.
-fn peel_effectful_outputs(mut expr: Expr) -> Expr {
-    expr.map_children(peel_effectful_outputs);
+fn peel_effectful_outputs(expr: Expr) -> Expr {
+    peel_outputs(expr, &|body| {
+        holds_loop(body) || writes(body) || feeds(body)
+    })
+}
+
+/// [`peel_effectful_outputs`] for the bodies that write an induction variable and no root cell.
+///
+/// The transaction phase reads a loop's accumulator writes off the spine, as this phase does, so
+/// a block that reads an accumulator a loop body writes through an inlined helper
+/// (`add(&total, n)`) needs the write there first. A body that writes a root cell stays under its
+/// binding: the transaction planner reads the call whole.
+pub(crate) fn peel_induction_outputs(expr: Expr) -> Expr {
+    peel_outputs(expr, &|body| {
+        writes_an_induction_variable(body) && !writes_a_root_cell(body)
+    })
+}
+
+/// Replace each `let __output : 𝑇 = body in __output` by `body` where `peels` holds of `body`.
+fn peel_outputs(mut expr: Expr, peels: &dyn Fn(&Expr) -> bool) -> Expr {
+    expr.map_children(|child| peel_outputs(child, peels));
     match opaque_output::output_body(&expr) {
-        Some(body) if holds_loop(body) || writes(body) || feeds(body) => opaque_output::peel(expr),
+        Some(body) if peels(body) => opaque_output::peel(expr),
         _ => expr,
     }
 }
 
 /// Whether evaluating `e` writes a mutable variable ([`Expr::capabilities`]).
 fn writes(e: &Expr) -> bool {
-    e.capabilities.set().causes.iter().any(|c| {
-        matches!(
-            c,
-            crate::ccl::capabilities::Effect::Write(_)
-                | crate::ccl::capabilities::Effect::WriteTxn(_)
-        )
-    })
+    writes_an_induction_variable(e) || writes_a_root_cell(e)
+}
+
+/// Whether evaluating `e` writes an induction variable ([`Expr::capabilities`]).
+fn writes_an_induction_variable(e: &Expr) -> bool {
+    use crate::ccl::capabilities::Effect;
+    e.capabilities
+        .set()
+        .causes
+        .iter()
+        .any(|c| matches!(c, Effect::Write(_)))
+}
+
+/// Whether evaluating `e` writes a root cell ([`Expr::capabilities`]).
+fn writes_a_root_cell(e: &Expr) -> bool {
+    use crate::ccl::capabilities::Effect;
+    e.capabilities
+        .set()
+        .causes
+        .iter()
+        .any(|c| matches!(c, Effect::WriteTxn(_)))
 }
 
 /// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
@@ -1243,6 +1276,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         binding,
         init,
         body,
+        ..
     } = expr.node
     {
         expr.node = TypedExprNode::Let {
@@ -1362,11 +1396,13 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
             body: rest,
         } => Expr::let_in_preserving(id, binding, *bound_expr, end_with(*rest, end, ty)),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body: rest,
         } => Expr {
             node: TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(end_with(*rest, end, ty)),
@@ -2359,7 +2395,7 @@ fn transform_loop(
     collect_writes(&loop_body, declared, &mut accs);
     if accs.is_empty() {
         // A loop with no accumulator. If its body feeds — a stateless generator,
-        // or an unwrapped `with begin():` block that mentions no transactional variable
+        // or an unwrapped `with begin():` block that mentions no root cell
         // (`for r in iter: with begin(): out << r`) —
         // it's the design's "plain map" path: each feed in the block becomes an
         // ordinary map of the loop source. Otherwise the body inlined to neither
@@ -2538,7 +2574,7 @@ impl AccumulatorVariable {
 /// *without* touching the continuation — the reusable core shared by the
 /// induction path ([`transform_loop`], which wraps it in a nested `LetRec`) and
 /// the transaction path ([`crate::ccl::transact_phase`], which merges the
-/// `binding` into a shared `Mut(_, Txn)` letrec so a commit decision can read an
+/// `binding` into a shared store letrec over the commit order, so a commit decision can read an
 /// induction accumulator at its request position — the `cnt(r)` cross-domain
 /// read). The caller applies `renames` to its continuation, recurses, prepends
 /// `reads`, and hoists `feed_views`. The `hist`/type/`accs` fields let the
@@ -2887,7 +2923,7 @@ pub(crate) fn fold_induction_loop(
 }
 
 /// Rewrite an accumulator-free loop — one whose `with begin():` block mentions no
-/// transactional variable and was unwrapped onto it (`for target in iter: out << value`) —
+/// root cell and was unwrapped onto it (`for target in iter: out << value`) —
 /// to the plain-map form. Each
 /// feed in the block becomes a loop of its own, `iter ≫ (λ target → Feed(defer, value))`,
 /// which `channelize` routes as an ordinary loop's feed: its channel is the loop
@@ -3073,6 +3109,7 @@ fn collect_writes_in(
         binding,
         init,
         body,
+        ..
     } = &expr.node
     {
         collect_writes_in(init, None, declared, introduced, out);
@@ -3203,6 +3240,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
         // instead leaves the whole introduction in *effect* position, where a statement
         // walk meets a `MutDecl` as an `ExprStmt`'s effect and has no arm for it.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -3215,6 +3253,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
                     binding,
                     init,
                     body: Box::new(spliced),
+                    storage,
                 },
             )
             .with_ty(ty)
@@ -3636,6 +3675,7 @@ impl<'a> WriterWalk<'a> {
                 binding: b,
                 init,
                 body,
+                ..
             } => {
                 let seed = Subst::discharge_env_in_place(*init, &self.env, crate::ccl::Ids::Fresh);
                 self.named_at.insert(b.name.clone(), b.occurrence.id());

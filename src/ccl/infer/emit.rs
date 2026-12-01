@@ -358,10 +358,11 @@ fn emit_node_inner(
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
 
@@ -571,7 +572,7 @@ fn emit_node_inner(
             let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
             ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
-            ctx.record_transactional_access(name);
+            ctx.record_cell_access(name);
             // The written value flows into the mutable variable's *value* type, not
             // the `Mut` place itself — which is what a write means: it updates `V`.
             // Nothing would deref it on the way in, since the relation holds no
@@ -579,8 +580,8 @@ fn emit_node_inner(
             let mut_value = var_ty.mut_value_type();
             // A write's target is a mutable variable: a binder bound at its history, which a
             // `:=` introduction and a borrowed parameter are and nothing else is
-            // (`src/ccl/design/mutability.md`, "Mutability is the type (no lowering
-            // registry)"). `x = 0; x += 1` writes a value.
+            // (`src/ccl/design/mutability.md`, "Mutable declarations and writes").
+            // `x = 0; x += 1` writes a value.
             let Some(mut_val) = mut_value else {
                 return Err(ctx.raise(InferError::MutWriteToNonMutable {
                     name: name.base().to_string(),
@@ -1682,7 +1683,6 @@ fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), 
     ))
 }
 
-/// A loan has the history domain of its root and the content type selected by its path.
 fn emit_borrow(
     place: &mut crate::ccl::place::Place,
     ctx: &mut InferCtx,
@@ -1698,19 +1698,29 @@ fn emit_borrow(
             place.occurrence.id(),
         ));
     }
-    if place.is_whole() {
-        return Ok(ty);
+    let cell = ctx.is_root_cell(root);
+    if cell {
+        ctx.record_cell_access(root);
     }
-    let borrowed = projected_loan_type(place, &ty, ctx)?;
-    place.root_ty = Some(Box::new(ty));
+    let borrowed = loan_type(place, &ty, ctx)?;
+    if cell || !place.is_whole() {
+        place.root_ty = Some(Box::new(ty));
+    }
     Ok(borrowed)
 }
 
-pub(super) fn projected_loan_type<C: Typing>(
+/// The type of a loan of `place`, whose root has type `root_ty`. A cell lends one version of its
+/// content inside one commit, so the loan has a domain of its own, a fresh variable, and no
+/// position in the cell's history over `Txn`. The place retains the type of its storage root.
+pub(super) fn loan_type<C: Typing>(
     place: &mut crate::ccl::place::Place,
     root_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let cell = ctx.is_root_cell(&place.root);
+    if !cell && place.is_whole() {
+        return Ok(root_ty.clone());
+    }
     let Some((domain, content, kind)) = root_ty.history_parts() else {
         return Err(ctx.raise(InferError::Unsupported(
             "a projected loan requires a mutable variable with a known content type".to_string(),
@@ -1722,7 +1732,8 @@ pub(super) fn projected_loan_type<C: Typing>(
         )));
     }
     let selected = emit_place_path(&mut place.path, content, &place.root, PathAccess::Loan, ctx)?;
-    Ok(Type::mutable(domain.clone(), selected))
+    let domain = if cell { ctx.fresh() } else { domain.clone() };
+    Ok(Type::mutable(domain, selected))
 }
 
 /// Check a call's borrows against its parameters, one argument per parameter: the argument
@@ -1789,7 +1800,7 @@ fn borrowed_arguments<C: Typing>(
                 if let Some(borrowed) = borrowed {
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
-                        | crate::ccl::place::PlaceKind::Transactional => {
+                        | crate::ccl::place::PlaceKind::Cell => {
                             ctx.record_capability(Capability::Requires(Requirement::read(
                                 name.clone(),
                             )));
@@ -2073,7 +2084,7 @@ fn keyed_access_type<C: Typing>(
             if matches!(collection, Type::Infer(_) | Type::Hole) {
                 return InferError::Unsupported(format!(
                     "{} needs the collection's type at this point, but `{}` is not resolved \
-                     yet — annotate the introduction (`{label}: Mut(Map(K, V), Txn) := …`)",
+                     yet — annotate the introduction with its collection type",
                     access.keyed(label),
                     chl_type(collection)
                 ));
@@ -2856,7 +2867,7 @@ pub(super) fn emit_let<C: Typing>(
     let declares_feed = matches!(bound_expr.node, TypedExprNode::Defer);
     let body_ty = ctx.scoped_let(binding, defined.then_some(&*bound_expr), scheme, |ctx| {
         if declares_feed {
-            ctx.declare_mutable(&binding.name, &binding.ty);
+            ctx.declare_mutable(&binding.name, &binding.ty, None);
         }
         ctx.subexpr_reading(body, reads)
     })?;
@@ -3600,6 +3611,7 @@ pub(super) fn emit_letrec<C: Typing>(
 /// The node's own type is its body's: a mutable variable introduction scopes a mutable variable
 /// over `body` and yields whatever `body` yields, exactly as a `let` does.
 pub(super) fn emit_mut_decl<C: Typing>(
+    storage: crate::ccl::StorageKind,
     binding: &mut TypedBinding,
     init: &mut Expr,
     body: &mut Expr,
@@ -3664,7 +3676,7 @@ pub(super) fn emit_mut_decl<C: Typing>(
     // object with one writer set, so there is nothing to generalize and
     // specializing it would duplicate the mutable variable.
     let body_ty = ctx.scoped_mut(&binding.name, &history, |ctx| {
-        ctx.declare_mutable(&binding.name, &history);
+        ctx.declare_mutable(&binding.name, &history, Some(storage));
         emit_value_read(body, ctx)
     })?;
     // The body type is returned as-is, *not* through `close_let_type`. A `let`'s
@@ -5623,7 +5635,7 @@ pub(super) fn emit_transact<C: Typing>(
         let read_ty = crate::ccl::ccl_utils::history_ty(domain, &value_ty);
         let init_ty = ctx.subexpr(&mut k.init)?;
         // The seed is one contribution to the mutable variable's value type, same as on the
-        // `MutWrite` path, and flows in verbatim. A transactional mutable variable's writes
+        // `MutWrite` path, and flows in verbatim. A root cell's writes
         // reach this variable too — each `with begin(): flag := True` is an ordinary
         // `MutWrite` against it — so `flag := False` written `True` joins to `Bool`
         // rather than claiming `False`.
@@ -5895,7 +5907,7 @@ mod review_tests {
             );
             let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
             ctx.instances = Rc::new(crate::ccl::lower::std_instances());
-            // A transactional variable is run-owned: the root scope binds it, as a run does.
+            // A root cell is run-owned: the root scope binds it, as a run does.
             ctx.enter_run_owned(&expr);
             emit_node(&mut expr, &mut ctx).expect("the declaration types");
             let TypedExprNode::MutDecl { body, .. } = expr.node else {
