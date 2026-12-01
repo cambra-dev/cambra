@@ -1096,7 +1096,7 @@ impl Breaker for InductionStoreProducer {
         state.body_producer.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         let mut state_guard = self
             .state
             .lock()
@@ -1502,7 +1502,7 @@ impl Breaker for CommitProducer {
     /// exhausted. The drive releases an item once the store releases the decision's proposal step,
     /// which it does at the commit. For the seed input, all of it once the store has opened, and
     /// nothing before.
-    fn input_released(&self, input: InputId) -> TileGuard {
+    fn input_claimed(&self, input: InputId) -> TileGuard {
         let state = self
             .state
             .lock()
@@ -6920,7 +6920,7 @@ impl Breaker for InductionDriverProducer {
     }
 
     /// What the drive has released of its source: every position it has emitted or read past.
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         let mut state_guard = self
             .state
             .lock()
@@ -7893,7 +7893,7 @@ impl Breaker for TransactDriverProducer {
         state.source_producer.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         let mut state_guard = self
             .state
             .lock()
@@ -9018,7 +9018,7 @@ impl Breaker for TransactWriterProducer {
         state.body_producer.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_claimed(&self, _: InputId) -> TileGuard {
         let mut state_guard = self
             .state
             .lock()
@@ -9865,7 +9865,7 @@ mod tests {
                     .snapshot
                     .clone()
                     .expect("the loop has stepped"),
-                store.input_released(InputId::ONLY),
+                store.input_claimed(InputId::ONLY),
             )
         }
 

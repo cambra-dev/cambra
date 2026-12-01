@@ -1173,6 +1173,32 @@ the program is a sink for its requests and an observation point for its replies,
 release a request until the reply's entry is durable
 ([A call made outside the program](#a-call-made-outside-the-program)).
 
+The sink breaker (`SinkBreaker`) releases its producer only at answers that are
+durable, and the sink's record holds that release with whether the output was sent its terminal
+answer. An answer is durable once the sink's `process` returns, unless the sink batches its writes.
+So a sink, and a `main` output that sends each package's answer, release what an answer states at
+the consume that sends it. A `main` output that sends its merged answer once, at its finish,
+releases at the finish in a durable run: its consumes record the regions they pulled and release
+nothing, and the finish pulls those regions again, sends the answer, and releases everything inside
+the operation whose record it writes after the send. Until the finish, the holders beneath keep
+every row of the output, and the breaker keeps no copy of it. Outside a durable run no record holds
+the release, so each consume releases what it merges.
+
+A sink that batches its writes makes a tile durable later than `process` returns, for example at an
+`fsync` or at an upload's confirmation. It reports how many of the tiles it was sent are durable,
+counted from the first (`DataSink::durable_through`). The count runs across the breakers of
+successive runs over the sink. The breaker numbers its tiles in the order it calls `process`, on
+from the count it reads at its first call. The numbers match the count only while one breaker at a
+time sends to the sink. It holds each tile's guard until the count reaches the
+tile. Each consume releases the guards of every tile the count has reached. A tile made durable
+after the last consume is released at the breaker's finish. The finish blocks until every tile is
+durable (`DataSink::flush`) and releases the rest. A `main` output records its terminal answer sent
+only once the sink has flushed that tile. A sink is sent its terminal tile once the run ends
+(`SinkConsumer::complete`), as an operation on the root, and records it the same way. A run whose
+sink record holds the flag sends that output nothing more. A write or a flush that fails ends the
+run with the sink's error (`SinkError`): its tiles stay unreleased, and a recovered run sends them
+again.
+
 Recovery starts each sink from its latest persisted release, which is what
 [recovery catch-up](#recovery-catch-up) compares against the sink's recovery set. Under the release
 model, a term upstream computes a released position only where another consumer still asks for it

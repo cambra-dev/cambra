@@ -666,8 +666,8 @@ returns that part and nothing outside it, and states completeness only for that 
 A projection (`Projection`) is everything, nothing, the keys of one collection level that a
 predicate 𝑝 admits (`Projection::Keys`), or a region of a structured value. Records name each
 field's region (`Projection::Fields`). A tagged value names a region of each constructor's payload
-(`Projection::Arms`), so a group key inside one constructor can be delivered independently.
-At the outermost collection level the key projection's guard is `Domain(𝑝)`. At level 𝑛 beneath it, 𝑝
+(`Projection::Arms`), so a group key inside one constructor can be delivered independently. At the
+outermost collection level the key projection's guard is `Domain(𝑝)`. At level 𝑛 beneath it, 𝑝
 admits whole paths ([Qualified predicates](#qualified-predicates)), and its guard wraps the domain
 guard in 𝑛 codomain guards (`CurryLevel::wrap_guard`). Two projections meet at the deeper of their
 levels, where a key above is every path beneath it, and a region of every path beneath some keys is
@@ -1031,10 +1031,10 @@ terminal output and signals completion after every pipeline finishes.
 
 A pipeline breaker is the end of a pipeline: it consumes the pipeline's work packages into state of
 its own. `Breaker` (`src/interpreter/tile_operators/mod.rs`) is what the dispatcher drives:
-`consume_impl`, `input_tiling`, `input_released`, `inputs`, `as_producer` and `finish`. A breaker
+`consume_impl`, `input_tiling`, `input_claimed`, `inputs`, `as_producer` and `finish`. A breaker
 consumes one input per pipeline it is the breaker of: `inputs` answers how many, one but for a
 transaction store, which consumes one per writer. `consume_impl`, `input_tiling` and
-`input_released` name the input (`InputId`). A breaker that other pipelines read is also a producer,
+`input_claimed` name the input (`InputId`). A breaker that other pipelines read is also a producer,
 which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
 adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`,
 the placement of the entry at an input, which a planner sets to that input's pipeline. Its
@@ -1044,6 +1044,11 @@ run (`src/interpreter/durability/`) is their only caller. Its `as_producer` answ
 driver's push after each consume and `Breaker`'s default `finish` push through that producer.
 A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
+
+`Breaker::input_claimed` answers the guard a breaker has claimed of an input: what it has released,
+and what it holds to release later. Only a sink's breaker holds such a region. It holds an answer's
+guard until it has sent the answer and the send is durable ([Sinks persist their
+release](../../docs/durability.md#sinks-persist-their-release)).
 
 | Call | What it does |
 |---|---|
@@ -1058,20 +1063,20 @@ A sink's breaker is no producer, so its `as_producer` answers
 An operator that consumes its input into state of its own is a breaker. One that answers pulls from
 that state is a producer; `SinkBreaker`, the breaker of a sink's pipeline and of the `main`
 output's, is one that is not. The planner assigns each breaker it drives a pipeline. Its reads
-answer held state, including an empty answer before its first consume. Operators kept inside
-another pipeline read their inputs within that pipeline's execution.
-`final_guard` is provided over `complete()`: it is `complete()` less the guard released
-to the breaker, and the driver pushes the part of it no earlier push named, after each consume and
-at its `finish`. When a pipeline may finish is the dispatcher's to check ([The
-dispatcher](design-dispatcher.md#the-dispatcher)). A release removes rows from the state and leaves the statement of the
-tile as it was, so the difference is taken in the guard algebra. `guard_minus`
-(`tile_operators/mod.rs`) spells it for guards of a collection's outermost keys, of a scalar and of
-an aggregation, none of them qualified by an enclosing path, and for a record of such guards field
-by field. Two guards of a collection's keys at any levels differ as their projections do: a release
-up to the path `(𝑘, 𝑗)` leaves of a held row 𝑘 its paths past 𝑗, which `TileGuard::closed_over`
-drops where the row's level is a finite range of positions with none past 𝑗; `final_guard` closes
-the difference over the producer's tiling. A state of another shape has no spelling, and a push
-after the first panics naming the gap instead of answering a smaller or larger region.
+answer held state, including an empty answer before its first consume. Operators kept inside another
+pipeline read their inputs within that pipeline's execution. `final_guard` is provided over
+`complete()`: it is `complete()` less the guard released to the breaker, and the driver pushes the
+part of it no earlier push named, after each consume and at its `finish`. When a pipeline may finish
+is the dispatcher's to check ([The dispatcher](design-dispatcher.md#the-dispatcher)). A release
+removes rows from the state and leaves the statement of the tile as it was, so the difference is
+taken in the guard algebra. `guard_minus` (`tile_operators/mod.rs`) spells it for guards of a
+collection's outermost keys, of a scalar and of an aggregation, none of them qualified by an
+enclosing path, and for a record of such guards field by field. Two guards of a collection's keys at
+any levels differ as their projections do: a release up to the path `(𝑘, 𝑗)` leaves of a held row 𝑘
+its paths past 𝑗, which `TileGuard::closed_over` drops where the row's level is a finite range of
+positions with none past 𝑗; `final_guard` closes the difference over the producer's tiling. A state
+of another shape has no spelling, and a push after the first panics naming the gap instead of
+answering a smaller or larger region.
 
 ### Memo
 
@@ -1123,14 +1128,13 @@ forwards the release to the input.
 the input's keys at that level one level in, beneath the values that become the keys there, and each
 input key stands beneath exactly one value. So a region of the input's keys names exactly the output
 paths it changed, with the value step admitting anything: `Converse` passes its input a consumer
-that restates the region there (`notifications::one_level_in`), and a pull at such a region pulls the
-input at the same keys (`Predicate::without_open_level`) and inverts only those rows. A region of
-the standing keys above the inverted level passes through as it is. It keeps the input rows it read
-and has not released, which a release of a group names by their values. At the outermost level its
-answers' groups follow the input keys beneath them
-([Keys that follow the level beneath](#keys-that-follow-the-level-beneath)): a group is the rows
-whose value is its key, so once a reader holds every input key complete, a value no row carried
-has no group.
+that restates the region there (`notifications::one_level_in`), and a pull at such a region pulls
+the input at the same keys (`Predicate::without_open_level`) and inverts only those rows. A region
+of the standing keys above the inverted level passes through as it is. It keeps the input rows it
+read and has not released, which a release of a group names by their values. At the outermost level
+its answers' groups follow the input keys beneath them ([Keys that follow the level
+beneath](#keys-that-follow-the-level-beneath)): a group is the rows whose value is its key, so once
+a reader holds every input key complete, a value no row carried has no group.
 
 #### A release of a converse group
 
@@ -1165,18 +1169,18 @@ stays until the consumer releases the output, which is all or nothing.
 
 A transaction store (`CommitProducer`, `commit_operator.rs`) is the breaker of one pipeline per
 writer (`Breaker::inputs`): a writer's cycle, the store, the writer and its drive, is the pipeline
-of the writer's input. Operators inside that pipeline read their inputs during its execution. An induction store
-(`InductionStoreProducer`) owns both accumulator state and optional per-run control. Its request and
-ordered step pipelines target that same producer. The loop runs in rounds
-([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)), and its store steps once per round. A nested request covers
-one row of its store per enclosing round. A cyclic `FanOut` holds its store in a cell of its own (`Inner::Store`,
-`tile_operators/fanout.rs`) and hands the store a `Cycle` when it subscribes it
-(`TileProducer::enter_cycle`). The call that steps the store holds the store's cell, so the
-recurrence's pull of the store finds the cell borrowed and is answered from the snapshot the store
-published after its previous step. The fan-out forwards the intersection of its live slots' release
-guards to the store. A release that finds the store borrowed joins its pending release guard. A
-mutable store borrow applies that guard after its operation returns, before ending the borrow,
-including a direct dispatcher operation or a borrow mapped to concrete induction state. Read
+of the writer's input. Operators inside that pipeline read their inputs during its execution. An
+induction store (`InductionStoreProducer`) owns both accumulator state and optional per-run control.
+Its request and ordered step pipelines target that same producer. The loop runs in rounds ([A loop
+in rounds](design-dispatcher.md#a-loop-in-rounds)), and its store steps once per round. A nested
+request covers one row of its store per enclosing round. A cyclic `FanOut` holds its store in a cell
+of its own (`Inner::Store`, `tile_operators/fanout.rs`) and hands the store a `Cycle` when it
+subscribes it (`TileProducer::enter_cycle`). The call that steps the store holds the store's cell,
+so the recurrence's pull of the store finds the cell borrowed and is answered from the snapshot the
+store published after its previous step. The fan-out forwards the intersection of its live slots'
+release guards to the store. A release that finds the store borrowed joins its pending release
+guard. A mutable store borrow applies that guard after its operation returns, before ending the
+borrow, including a direct dispatcher operation or a borrow mapped to concrete induction state. Read
 borrows defer settlement until the last read borrow ends. Settlement drains releases queued by
 release callbacks before returning.
 
@@ -1249,20 +1253,19 @@ recurrence slot of the store (`reaches_recurrence`) is planned as any chain is, 
 a breaker is no pipeline. A store's pipelines are ordered, since a store decides its positions in
 order. A store that steps itself runs in the run's dispatcher, and the pipeline of an input that
 reads pipelines reads the input whole, or over a live source each delivery once those pipelines have
-decided it (below). A transaction store with seed streams reads them as its input 0, ahead
-of its writers' sources, which are its inputs from 1: each seed is subscribed behind an entry placed
-in input 0's pipeline, a push of any seed queues that input whole, and the store's consume of it
-opens the store. A store opens before it steps, so each writer's pipeline reads input 0's, its
-sibling, and takes no package before input 0's has finished
-([Waiting for input completion](design-dispatcher.md#waiting-for-input-completion)). A store's
-decided push that reaches its own
-pipelines around its recurrence is no read and records nothing. An induction store runs in a loop's
-scope instead ([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)). A reader of a store reads every pipeline of
-it, so its queue closes once the last of them has finished. The pipelines of
-one store share one record of what the store has pushed (`Dispatcher::share_pushes`), so no tick is
-pushed twice, and `plan_edges` plans their edges into one reader as one. A transaction key can
-close without a commit, which leaves the clock at the same tick. The store then pushes the region
-beyond that tick to the key's change-stream and final-value readers alone
+decided it (below). A transaction store with seed streams reads them as its input 0, ahead of its
+writers' sources, which are its inputs from 1: each seed is subscribed behind an entry placed in
+input 0's pipeline, a push of any seed queues that input whole, and the store's consume of it opens
+the store. A store opens before it steps, so each writer's pipeline reads input 0's, its sibling,
+and takes no package before input 0's has finished ([Waiting for input
+completion](design-dispatcher.md#waiting-for-input-completion)). A store's decided push that reaches
+its own pipelines around its recurrence is no read and records nothing. An induction store runs in a
+loop's scope instead ([A loop in rounds](design-dispatcher.md#a-loop-in-rounds)). A reader of a
+store reads every pipeline of it, so its queue closes once the last of them has finished. The
+pipelines of one store share one record of what the store has pushed (`Dispatcher::share_pushes`),
+so no tick is pushed twice, and `plan_edges` plans their edges into one reader as one. A transaction
+key can close without a commit, which leaves the clock at the same tick. The store then pushes the
+region beyond that tick to the key's change-stream and final-value readers alone
 (`CommitProducer::push_store`). The change stream is complete there, and the final-value reader
 widens the region to its whole value.
 
@@ -1407,11 +1410,11 @@ the wired `Arc` through `get`. A required input must be wired before subscriptio
 closure is `FnOnce`. Filling the cell twice through different setters panics in every build.
 
 A data source is not a graph node. `IterateExtent` enumerates its domain and registers its source
-handle with `SourceRegistry`; `MapResultWithSource` reads values at supplied keys. A source lookup descends from an
-iteration of that source, since inference admits no literal source-domain key. The invariant is
-pinned by `a_source_read_descends_from_an_iteration_of_that_source` in
-`tests/it/inspector_wire.rs`. Neither operator adds an edge to the source itself.
-`source_nodes` derives source-to-iteration ids from the current graph's iteration-domain tilings.
+handle with `SourceRegistry`; `MapResultWithSource` reads values at supplied keys. A source lookup
+descends from an iteration of that source, since inference admits no literal source-domain key. The
+invariant is pinned by `a_source_read_descends_from_an_iteration_of_that_source` in
+`tests/it/inspector_wire.rs`. Neither operator adds an edge to the source itself. `source_nodes`
+derives source-to-iteration ids from the current graph's iteration-domain tilings.
 
 [A node on the wire](../inspector_model/design.md#a-node-on-the-wire) owns serialization. Operator
 nodes include a label, tiling, and input edges; boundary nodes have no tiling. Walk roots are
@@ -1582,13 +1585,13 @@ recognized as the `Wrap` of its payload.
 selected by `binop::compared_fields`, joining the results with `and` for `==` or `or` for `!=`. Two
 variants of one tag compare their payloads, so the program builds no union for them. A record inside
 a payload compares the fields its extent names, as one at the top level does. The unfused comparison
-also reads both operands at the function's declared domain, so a surplus field on both
-payloads cannot affect equality. Two `unit` values are equal at every row, and two variants of different
-tags differ at every row, so their comparison is decided while parsing. A decided field drops out of
-the join when its answer is the join's identity (`true` under `and`, `false` under `or`), and
-decides the whole comparison otherwise. A comparison decided as a whole computes no column, so it
-has no program. Operands may be input records, constants, or products and variants constructed in
-the chain. A union read from the input is compared by no program.
+also reads both operands at the function's declared domain, so a surplus field on both payloads
+cannot affect equality. Two `unit` values are equal at every row, and two variants of different tags
+differ at every row, so their comparison is decided while parsing. A decided field drops out of the
+join when its answer is the join's identity (`true` under `and`, `false` under `or`), and decides
+the whole comparison otherwise. A comparison decided as a whole computes no column, so it has no
+program. Operands may be input records, constants, or products and variants constructed in the
+chain. A union read from the input is compared by no program.
 
 Equal instructions share one slot: `Parser::emit` returns the slot of an equal instruction emitted
 before, other than a constructor, so a path read twice, a constant written twice, and an operation
@@ -1707,17 +1710,89 @@ evaluate the operation, so an empty division by a constant zero does not fault.
 
 ### Sum compilation
 
-**Value-selecting `Case` in a writer decision body** (a conditional induction write `if 𝑝: acc += a else: acc += b`, or a `with begin():` per-key routing merge — a gate that varies with the element at a site with **no visible iteration source**). `lambda_elim` compiles it to the same **union of domain-restricts** as every other value-`Case`, over the *fed* element stream: `⧺ᵢ (filter_values(π̂ᵢ) ≫ eᵢ)`, first-match `π̂ᵢ`. `filter_values` (`Builtin::FilterValues` → the `Filter` tile operator, input stream + predicate) is a **value-preserving** filter — unlike `Restrict` (which returns the domain identity `{D|p}⤇{D|p}` for a source a map re-indexes), it keeps each surviving element's value `V`, so `eᵢ` maps the kept elements directly and a **partial op** (`//`) in `eᵢ` runs only where its guard holds — never eagerly at a rejected position (the retired `Select` computed both arms and faulted on the off-path one). The arms filter the *same* fed stream disjointly (first-match), so their union is a **flat merge** (`UnionOperator::new_flat`): it stays on one domain extent (not a tagged `Extent::Union`) and reassembles the full column sorted by domain key, co-iterating with the decision record's sibling fields. The key is the arm's domain *value*, not a position: reassembly needs only a total order (to restore the fed order) and equality (to catch two arms claiming one key), and both hold for any single collection's keys, since its domain is one `Extent`. A `UInt` position is the common case; a fed stream whose own index set is a coproduct — a conditional-element comprehension, whose `Copair` domain is `Variant({Index(i): {D | π̂ᵢ}})` — carries `Union { tag, inner }` keys, which `Value`'s order compares lexicographically by tag then payload. Keys that are *not* mutually comparable mean the arms were fed different domains, which is a copairing rather than a disjoint join, and `flat_merge` says so. The legs of a realized conditional are the one flat merge whose arms are over different domains: each leg is its arm over the arm's own domain, the first-match gates leave at most one holding rows, and the merged keys range over the bound the sum's type declares (`UnionOperator::new_flat_over`). A sourceless value-`Case` (a top-level ternary) still takes the `UIntRange(1)`-driver C-form + `final_or_default` (a tagged union dispatch); the writer-body case differs only in filtering the fed stream rather than a synthetic driver.
+**Value-selecting `Case` in a writer decision body** (a conditional induction write `if 𝑝: acc += a
+else: acc += b`, or a `with begin():` per-key routing merge — a gate that varies with the element at
+a site with **no visible iteration source**). `lambda_elim` compiles it to the same **union of
+domain-restricts** as every other value-`Case`, over the *fed* element stream: `⧺ᵢ
+(filter_values(π̂ᵢ) ≫ eᵢ)`, first-match `π̂ᵢ`. `filter_values` (`Builtin::FilterValues` → the
+`Filter` tile operator, input stream + predicate) is a **value-preserving** filter — unlike
+`Restrict` (which returns the domain identity `{D|p}⤇{D|p}` for a source a map re-indexes), it keeps
+each surviving element's value `V`, so `eᵢ` maps the kept elements directly and a **partial op**
+(`//`) in `eᵢ` runs only where its guard holds — never eagerly at a rejected position (the retired
+`Select` computed both arms and faulted on the off-path one). The arms filter the *same* fed stream
+disjointly (first-match), so their union is a **flat merge** (`UnionOperator::new_flat`): it stays
+on one domain extent (not a tagged `Extent::Union`) and reassembles the full column sorted by domain
+key, co-iterating with the decision record's sibling fields. The key is the arm's domain *value*,
+not a position: reassembly needs only a total order (to restore the fed order) and equality (to
+catch two arms claiming one key), and both hold for any single collection's keys, since its domain
+is one `Extent`. A `UInt` position is the common case; a fed stream whose own index set is a
+coproduct — a conditional-element comprehension, whose `Copair` domain is `Variant({Index(i): {D |
+π̂ᵢ}})` — carries `Union { tag, inner }` keys, which `Value`'s order compares lexicographically by
+tag then payload. Keys that are *not* mutually comparable mean the arms were fed different domains,
+which is a copairing rather than a disjoint join, and `flat_merge` says so. The legs of a realized
+conditional are the one flat merge whose arms are over different domains: each leg is its arm over
+the arm's own domain, the first-match gates leave at most one holding rows, and the merged keys
+range over the bound the sum's type declares (`UnionOperator::new_flat_over`). A sourceless
+value-`Case` (a top-level ternary) still takes the `UIntRange(1)`-driver C-form + `final_or_default`
+(a tagged union dispatch); the writer-body case differs only in filtering the fed stream rather than
+a synthetic driver.
 
-**Scrutinee-`Case` over a variant** (`λ 𝑥 → match 𝑥 { 𝑐ᵢ(𝑤ᵢ) → 𝑒ᵢ }` — sum elimination, the read-dual of `VariantCtor`). `lambda_elim` compiles it to the same **union of restricts** as the value-`Case`, keyed on **tag** rather than a boolean first-match gate: `⧺ᵢ (𝑥 ≫ variant_project(𝑐ᵢ) ≫ (λ 𝑤ᵢ → 𝑒ᵢ))` — a `≫`-chain, because every element of it is a morphism out of the eliminated binder: the scrutinee is `𝑥 ⇒ scrut_ty`, `variant_project(𝑐ᵢ)` is `scrut_ty ⇒ Pᵢ`, and the eliminated arm body is `Pᵢ ⇒ V`. `variant_project(𝑐ᵢ)` (`Builtin::VariantProject(tag)` → the `VariantProject` tile op) fuses the tag-restrict and the payload projection into one step (an arm stores its own rows — see the operator table). The tags **partition** the scrutinee's domain, so the arms' sub-domains are disjoint and the union is a **flat merge** (`UnionOperator::new_flat`), re-totaling to the full domain — exhaustive by typing (inference's width-subtyping demands one arm per scrutinee tag), so no `final_or_default` scalar collapse is needed (this is the fan-out shape, not the C-form). A const arm (`idle → 0`, ignoring its payload) keeps its `variant_project` through simplification: `try_const_reduce` refuses to collapse past either element that *narrows the domain at runtime with no refinement left to re-materialise* (`simplify`'s `narrows_domain_irrecoverably` — `variant_project` and `filter_values`), since dropping one would apply the constant at every position and make the arms overlap. It also keeps a `const` whose type is dependent, `(𝑘: 𝐾) ⇒ 𝐶[𝑘]`, as a step of its own: collapsed into what precedes it, nothing would bind `𝑘`. **Outer-binder arms.** When an arm body reads the *outer* binder as well as its payload (`𝑒ᵢ(𝑥, 𝑤ᵢ)` — e.g. `λ __c → match __c.write { fired(w) → (time: __c.time, value: w) }`, reading both the record's sibling field and the fired payload), the arm zips the whole element alongside the projected payload: `⧺ᵢ (⟨id, 𝑥.f ≫ variant_project(𝑐ᵢ)⟩ ≫ (λ (𝑥, 𝑤ᵢ) → 𝑒ᵢ))`. Both components of the pair are morphisms out of the *outer* binder, which is why `id` sits beside the projection chain rather than inside it — `𝑥.f ≫ ⟨id, variant_project(𝑐ᵢ)⟩` would pair the *scrutinee* with the payload, not the element the arm body reads its sibling fields off. For this, `VariantProject` keeps the scrutinee's **real domain keys** (a union *stream* `DataFunction { D ⇒ Scalar(Union) }` carries them explicitly, unlike a bare `Scalar(Union)` whose implicit `0..N` positions become the keys), so the outer `id` arm and the tag-restricted payload co-iterate by key under the `zip`/`Zip`, which inner-joins on shared keys — the outer arm need not be pre-restricted (the join drops the positions not carrying `𝑐ᵢ`). lambda_elim detects the outer-binder dependence structurally (the arm body has `𝑥` free beyond the payload binder) and merges the two into one pair binder (`𝑥 ↦ pair.0`, `𝑤ᵢ ↦ pair.1`); the payload-only path is unchanged. A scalar one-off `match` on a concrete value (rather than a per-element `λ x → match x`) would need the C-form scalar collapse; not built until a term needs it.
+**Scrutinee-`Case` over a variant** (`λ 𝑥 → match 𝑥 { 𝑐ᵢ(𝑤ᵢ) → 𝑒ᵢ }` — sum elimination, the
+read-dual of `VariantCtor`). `lambda_elim` compiles it to the same **union of restricts** as the
+value-`Case`, keyed on **tag** rather than a boolean first-match gate: `⧺ᵢ (𝑥 ≫ variant_project(𝑐ᵢ)
+≫ (λ 𝑤ᵢ → 𝑒ᵢ))` — a `≫`-chain, because every element of it is a morphism out of the eliminated
+binder: the scrutinee is `𝑥 ⇒ scrut_ty`, `variant_project(𝑐ᵢ)` is `scrut_ty ⇒ Pᵢ`, and the
+eliminated arm body is `Pᵢ ⇒ V`. `variant_project(𝑐ᵢ)` (`Builtin::VariantProject(tag)` → the
+`VariantProject` tile op) fuses the tag-restrict and the payload projection into one step (an arm
+stores its own rows — see the operator table). The tags **partition** the scrutinee's domain, so the
+arms' sub-domains are disjoint and the union is a **flat merge** (`UnionOperator::new_flat`),
+re-totaling to the full domain — exhaustive by typing (inference's width-subtyping demands one arm
+per scrutinee tag), so no `final_or_default` scalar collapse is needed (this is the fan-out shape,
+not the C-form). A const arm (`idle → 0`, ignoring its payload) keeps its `variant_project` through
+simplification: `try_const_reduce` refuses to collapse past either element that *narrows the domain
+at runtime with no refinement left to re-materialise* (`simplify`'s `narrows_domain_irrecoverably` —
+`variant_project` and `filter_values`), since dropping one would apply the constant at every
+position and make the arms overlap. It also keeps a `const` whose type is dependent, `(𝑘: 𝐾) ⇒
+𝐶[𝑘]`, as a step of its own: collapsed into what precedes it, nothing would bind `𝑘`. **Outer-binder
+arms.** When an arm body reads the *outer* binder as well as its payload (`𝑒ᵢ(𝑥, 𝑤ᵢ)` — e.g. `λ __c
+→ match __c.write { fired(w) → (time: __c.time, value: w) }`, reading both the record's sibling
+field and the fired payload), the arm zips the whole element alongside the projected payload: `⧺ᵢ
+(⟨id, 𝑥.f ≫ variant_project(𝑐ᵢ)⟩ ≫ (λ (𝑥, 𝑤ᵢ) → 𝑒ᵢ))`. Both components of the pair are morphisms out
+of the *outer* binder, which is why `id` sits beside the projection chain rather than inside it —
+`𝑥.f ≫ ⟨id, variant_project(𝑐ᵢ)⟩` would pair the *scrutinee* with the payload, not the element the
+arm body reads its sibling fields off. For this, `VariantProject` keeps the scrutinee's **real
+domain keys** (a union *stream* `DataFunction { D ⇒ Scalar(Union) }` carries them explicitly, unlike
+a bare `Scalar(Union)` whose implicit `0..N` positions become the keys), so the outer `id` arm and
+the tag-restricted payload co-iterate by key under the `zip`/`Zip`, which inner-joins on shared keys
+— the outer arm need not be pre-restricted (the join drops the positions not carrying `𝑐ᵢ`).
+lambda_elim detects the outer-binder dependence structurally (the arm body has `𝑥` free beyond the
+payload binder) and merges the two into one pair binder (`𝑥 ↦ pair.0`, `𝑤ᵢ ↦ pair.1`); the
+payload-only path is unchanged. A scalar one-off `match` on a concrete value (rather than a
+per-element `λ x → match x`) would need the C-form scalar collapse; not built until a term needs it.
 
-**`VariantCtor` inside a lambda body** (sum *introduction*, the dual of the scrutinee-`Case`). A `VariantCtor` in a lambda (``λ 𝑝 → `𝑐ᵢ(𝑒ᵢ(𝑝))``) must elaborate to a composable morphism `param_ty ⇒ Union` so it can be the RHS of a `≫` — e.g. a conditional write's arm ``filter_values(π̂ᵢ) ≫ 𝑒ᵢ ≫ variant_wrap(`fired)`` in the value-`Case` fan-out `⧺ᵢ (filter_values(π̂ᵢ) ≫ 𝑒ᵢ)`. `lambda_elim` compiles it to `𝑒ᵢ ≫ variant_wrap(𝑐ᵢ)` (`Builtin::VariantWrap(tag)` → the `VariantWrap` tile, fed the payload stream, wrapping it element-wise). The full arm set resolves from the node's `Type::Variant` codomain, mirroring `variant_project`. A `VariantCtor` whose payload is *constant* in the binder never reaches this arm — the `const` rule lifts the whole scalar variant with ``const(`𝑐ᵢ(…))``, which `MapResultToConst` broadcasts over the stream (`ColumnValue::repeat` handles a singleton `Union`). A genuinely scalar `VariantCtor` outside any lambda keeps its own node and its `expect_no_input` op-conversion arm (`Scalar(Union)`).
+**`VariantCtor` inside a lambda body** (sum *introduction*, the dual of the scrutinee-`Case`). A
+`VariantCtor` in a lambda (``λ 𝑝 → `𝑐ᵢ(𝑒ᵢ(𝑝))``) must elaborate to a composable morphism `param_ty ⇒
+Union` so it can be the RHS of a `≫` — e.g. a conditional write's arm ``filter_values(π̂ᵢ) ≫ 𝑒ᵢ ≫
+variant_wrap(`fired)`` in the value-`Case` fan-out `⧺ᵢ (filter_values(π̂ᵢ) ≫ 𝑒ᵢ)`. `lambda_elim`
+compiles it to `𝑒ᵢ ≫ variant_wrap(𝑐ᵢ)` (`Builtin::VariantWrap(tag)` → the `VariantWrap` tile, fed
+the payload stream, wrapping it element-wise). The full arm set resolves from the node's
+`Type::Variant` codomain, mirroring `variant_project`. A `VariantCtor` whose payload is *constant*
+in the binder never reaches this arm — the `const` rule lifts the whole scalar variant with
+``const(`𝑐ᵢ(…))``, which `MapResultToConst` broadcasts over the stream (`ColumnValue::repeat`
+handles a singleton `Union`). A genuinely scalar `VariantCtor` outside any lambda keeps its own node
+and its `expect_no_input` op-conversion arm (`Scalar(Union)`).
 
 ---
 
 ## The commit operator (`interpreter/commit_operator.rs`)
 
-The transaction engine that backs a `Type::Txn` [`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store: concurrent writers propose transactions against a shared multi-key mutable variable, and the operator serializes them onto one monotonic commit-time clock with optimistic-concurrency validation (allocate-on-validate + backward validation + serialize-and-retry). Op-conversion's `build_commit_store` assembles it. The design splits into a **pure engine** and its **tile adapters**:
+The transaction engine that backs a `Type::Txn`
+[`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store:
+concurrent writers propose transactions against a shared multi-key mutable variable, and the
+operator serializes them onto one monotonic commit-time clock with optimistic-concurrency validation
+(allocate-on-validate + backward validation + serialize-and-retry). Op-conversion's
+`build_commit_store` assembles it. The design splits into a **pure engine** and its **tile
+adapters**:
 
 - **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and
@@ -1787,13 +1862,14 @@ The transaction engine that backs a `Type::Txn` [`Transact`](../ccl/design/ir.md
   Rekeying qualifies nested collection predicates by each row’s new key, including collections
   inside records and variants.
 
-A single-writer induction store is the degenerate no-conflict case of this same contract, which is why one `Transact` serves both engines.
+A single-writer induction store is the degenerate no-conflict case of this same contract, which is
+why one `Transact` serves both engines.
 
 ### The store is a changelog, not a function
 
-`CommitOperator`'s output is a [`Tile::Store`], not a `DataFunction`: each key carries only the ticks
-that wrote it, and a tick absent from a key's changelog is **decided-absent** — its value holds from
-the latest earlier change. Consumers must therefore **fold** the store (`store_current` /
+`CommitOperator`'s output is a [`Tile::Store`], not a `DataFunction`: each key carries only the
+ticks that wrote it, and a tick absent from a key's changelog is **decided-absent** — its value
+holds from the latest earlier change. Consumers must therefore **fold** the store (`store_current` /
 `store_value_at`), never index it. That is what makes a mutable variable readable while its store is
 still live: the current value is defined at the decided frontier, with no need for the history to
 end. Terminality is a flag separate from the frontier watermark, so a terminal store with trailing
@@ -1821,7 +1897,17 @@ only the taps that fired. A read set omits a key the store holds no value for ye
 
 ### The decision record
 
-A writer body returns one **decision record** per transaction, `{writes: {𝑘: …}, __to_<defer>*}` (`ccl_utils::writer_decision`): one entry per variable the writer may write, keyed by the variable, and one per reply tap. Each entry is `` {`fired{𝑉} | `idle} `` — the value on the positions its own control-flow path admits, `` `idle `` on the rest (see [mutability.md](../ccl/design/mutability.md#general-in-transaction-conditionals-and-conditional-writes), "General in-transaction conditionals (and conditional writes)"). The proposal carries the entries that fire, so a deny proposes an empty write set and a routed reply fires only on its own route; an `` `idle `` write carries no value, so nothing reads a write the transaction did not make. `body_decision_at` decodes each tag by name, so the two ends agree without a canonical arm position. Carrying the gate as the value's tag is what lets a value be domain-restricted: a value beside a separate `Bool` gate would have to answer wherever the record exists.
+A writer body returns one **decision record** per transaction, `{writes: {𝑘: …}, __to_<defer>*}`
+(`ccl_utils::writer_decision`): one entry per variable the writer may write, keyed by the variable,
+and one per reply tap. Each entry is `` {`fired{𝑉} | `idle} `` — the value on the positions its own
+control-flow path admits, `` `idle `` on the rest (see
+[mutability.md](../ccl/design/mutability.md#general-in-transaction-conditionals-and-conditional-writes),
+"General in-transaction conditionals (and conditional writes)"). The proposal carries the entries
+that fire, so a deny proposes an empty write set and a routed reply fires only on its own route; an
+`` `idle `` write carries no value, so nothing reads a write the transaction did not make.
+`body_decision_at` decodes each tag by name, so the two ends agree without a canonical arm position.
+Carrying the gate as the value's tag is what lets a value be domain-restricted: a value beside a
+separate `Bool` gate would have to answer wherever the record exists.
 
 ### Transaction progress
 
@@ -1835,11 +1921,23 @@ the store to completion. A drained live writer waits for its source to gain item
 
 ### Every read of a transactional variable is a transaction's
 
-A `with begin():` block that reads or writes a `Txn` mutable variable is a site of its store, a block that only reads included, so every read of one is a snapshot read at the tick the `CommitEngine` places that transaction at, and a reply the block feeds is a tap keyed by the item it answers ([mutability.md](../ccl/design/mutability.md#every-transaction-takes-a-tick), "Every transaction takes a tick"). A bare read *outside* a block never reaches here: lowering rejects it (`lower_expr`'s read gate). The **terminal** read, `await_final(x)` (see `src/ccl/design/mutability.md`, "`await_final`"), is a `StoreFinalRead`, which samples the key once its own writers have drained.
+A `with begin():` block that reads or writes a `Txn` mutable variable is a site of its store, a
+block that only reads included, so every read of one is a snapshot read at the tick the
+`CommitEngine` places that transaction at, and a reply the block feeds is a tap keyed by the item it
+answers ([mutability.md](../ccl/design/mutability.md#every-transaction-takes-a-tick), "Every
+transaction takes a tick"). A bare read *outside* a block never reaches here: lowering rejects it
+(`lower_expr`'s read gate). The **terminal** read, `await_final(x)` (see
+`src/ccl/design/mutability.md`, "`await_final`"), is a `StoreFinalRead`, which samples the key once
+its own writers have drained.
 
 ### Bounding a long-lived store
 
-Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: committed prefixes are compacted away, and superseded proposals are dropped. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).
+Two release paths keep a store that never ends from growing without bound. The writer's proposal
+stream is an **offset window**: committed prefixes are compacted away, and superseded proposals are
+dropped. The engine's `gc_released_prefix` reclaims released committed versions below the frontier
+while keeping the carry source a live position still reads — this is the load-bearing GC, because
+the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s
+`remove_guarded` a no-op (a released tick is not a deletable position).
 
 ---
 
@@ -1916,14 +2014,14 @@ while their arms carry one level and two.
 | a nested `Transact` | its source and its seeds at the `Transact`'s level, a seed being one value per enclosing position; its body one level in |
 | every other node, composition included | the level it is converted at |
 
-The operators that act at one level ([Curry levels](#curry-levels)) take it from here. `Zip`
-pairs at it, and so does a product morphism with no input, at the domains its type is curried
-over. `MapResult` and `MapResultToConst` apply at it. `Filter` masks the keys one level above it, the keys a `filter_values`' elements
-stand at; under `map`, one level in, those are the keys of each element collection. A composed
-`Converse` inverts the collections at it and a composed `MapDomain` re-values them. A composed
-`VariantWrap` wraps at it, and an applied one at the outermost level, its whole payload being one
-variant value. A fed copairing merges one level above it, and a nested `Transact` leaves standing
-the levels above its own row, one fewer than it.
+The operators that act at one level ([Curry levels](#curry-levels)) take it from here. `Zip` pairs
+at it, and so does a product morphism with no input, at the domains its type is curried over.
+`MapResult` and `MapResultToConst` apply at it. `Filter` masks the keys one level above it, the keys
+a `filter_values`' elements stand at; under `map`, one level in, those are the keys of each element
+collection. A composed `Converse` inverts the collections at it and a composed `MapDomain` re-values
+them. A composed `VariantWrap` wraps at it, and an applied one at the outermost level, its whole
+payload being one variant value. A fed copairing merges one level above it, and a nested `Transact`
+leaves standing the levels above its own row, one fewer than it.
 
 Three operators read their level off a tiling. `VariantProject` projects at the level
 holding its scrutinee's union column, which is always the deepest: an arm holds its payload as one
@@ -2370,9 +2468,9 @@ completeness reads over the undelivered paths, so a nested loop keeps the quadra
 The driver releases the source prefix it has consumed: every position it has emitted, and every
 filtered row it has read past. A filtered row stays in the source tile, marked deleted, and no
 decision or ack ever names it, so the driver releases it once the source calls it complete along
-with every path before it. Releasing a prefix the source has not called
-complete would name a position still to arrive, and a drive placed across a reload resumes past
-whatever its predecessor released. A transaction driver releases exact decided-absent regions without requiring a prefix.
+with every path before it. Releasing a prefix the source has not called complete would name a
+position still to arrive, and a drive placed across a reload resumes past whatever its predecessor
+released. A transaction driver releases exact decided-absent regions without requiring a prefix.
 
 A flat induction driver also releases keys the source proves absent beyond its consumed prefix.
 It records that absence independently of the next item to execute. Such keys require no decision
