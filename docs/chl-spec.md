@@ -3901,10 +3901,11 @@ footprints and `await_final` dependencies even when the body makes no assignment
   one block's, while a function's clause holds those of every block it runs. A written clause
   counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x` for
   these rules whether or not its body does, and one whose clause holds a top writes every variable
-  the top holds. Inferred capabilities for projected writes and loans retain their field and
-  literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
-  overlap a captured write of `x.b`. A whole-root clause covers its subregions.
-  Ordinary value reads and the commit store still use whole roots; written path clauses and
+  the top holds. Inferred capabilities for projected reads, writes and loans retain their field
+  and literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
+  overlap a captured read or write of `x.b`. Copying the whole value requires the whole root,
+  as does an application not established to be a collection lookup. A whole-root clause
+  covers its subregions. The commit store still uses whole roots; written path clauses and
   path-sensitive commit scheduling remain unimplemented.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.

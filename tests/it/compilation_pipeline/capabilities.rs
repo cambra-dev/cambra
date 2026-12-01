@@ -1734,6 +1734,103 @@ fn footprint_inference_preserves_literal_and_unknown_keys() {
     );
 }
 
+/// The capability belongs to the snapshot, but names the regions its readers take.
+#[rstest]
+#[case::field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        stock.b := stock.a
+    await_final(stock)
+"#}, &["ReadCell(stock.a)"], &["ReadCell(stock)"])]
+#[case::nested_field(indoc! {r#"
+    stock: Cell({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+    with begin():
+        stock.b := stock.a.x
+    await_final(stock)
+"#}, &["ReadCell(stock.a.x)"], &["ReadCell(stock.a)", "ReadCell(stock)"])]
+#[case::two_regions(indoc! {r#"
+    stock: Cell({a: Int, b: Int, c: Int}) := (a=1, b=2, c=3)
+    with begin():
+        stock.c := stock.a + stock.b
+    await_final(stock)
+"#}, &["ReadCell(stock.a)", "ReadCell(stock.b)"], &["ReadCell(stock)"])]
+#[case::named_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := snapshot.a
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.a)"])]
+#[case::mixed_whole_and_part(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        first = stock.a
+        snapshot = stock
+        stock.b := first + snapshot.a
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &[])]
+#[case::checked_lookup(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[1]
+    out
+"#}, &["ReadCell(stock[1])"], &["ReadCell(stock)"])]
+#[case::key_read(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    key: Cell(Int) := 1
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[key]
+    out
+"#}, &["ReadCell(stock[*])", "ReadCell(key)"], &["ReadCell(stock)"])]
+#[case::array_lookup(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    with begin():
+        stock[int_to_uint(1)] := stock[int_to_uint(0)]!
+    await_final(stock)
+"#}, &["ReadCell(stock[*])"], &["ReadCell(stock)"])]
+#[case::entry_field(indoc! {r#"
+    stock: Cell(Array(2, {a: Int, b: Int})) := [(a=1, b=2), (a=3, b=4)]
+    out: Feed(Int)
+    with begin():
+        out << stock[int_to_uint(0)]!.b
+    out
+"#}, &["ReadCell(stock[*].b)"], &["ReadCell(stock[*])", "ReadCell(stock)"])]
+#[case::stored_function(indoc! {r#"
+    stock: Cell(Int => Int) := \x -> x + 1
+    out: Feed(Int)
+    with begin():
+        out << stock(2)
+    out
+"#}, &["ReadCell(stock)"], &["ReadCell(stock[2])"])]
+fn footprint_projected_value_reads(
+    #[case] code: &str,
+    #[case] expected: &[&str],
+    #[case] absent: &[&str],
+) {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1, "{clauses:?}");
+    let clause = &clauses[0];
+    for required in expected {
+        assert!(clause.contains(required), "expected {required} in {clause}");
+    }
+    for broad in absent {
+        assert!(!clause.contains(broad), "unexpected {broad} in {clause}");
+    }
+}
+
 /// A read of a mutable variable is its mention's own capability, so it stays with the mention
 /// wherever a pass moves it (`src/ccl/design/type-inference.md`, "Capabilities on every
 /// expression").

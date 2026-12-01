@@ -136,6 +136,9 @@
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
 
+mod footprints;
+pub(crate) use footprints::ReadFootprints;
+
 use crate::ccl::Occurrence;
 use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
