@@ -301,3 +301,28 @@ fn an_http_server_answers_requests_dispatched() {
     server.stop();
     assert!(answer.contains("Hello, stranger!"), "the answer: {answer}");
 }
+
+/// With no `z3` on PATH, the command line reports one error, which names the solver. The
+/// standard library's `Option::value` omits `none`, so every program asks the solver to refute
+/// it, and an unanswered query must not read as an unhandled constructor.
+#[test]
+fn a_missing_solver_is_reported_once_by_name() {
+    let program = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/programs/arithmetic/program.cambra");
+    let output = crate::it::cli::command()
+        .arg(&program)
+        .env(
+            "PATH",
+            std::env::temp_dir().join("cambra-no-solver-on-path"),
+        )
+        .output()
+        .expect("the command line spawns");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr.matches("`z3` could not be started").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("has no arm for"), "{stderr}");
+}

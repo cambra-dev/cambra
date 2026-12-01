@@ -4005,7 +4005,13 @@ fn emit_nominal_scrutinee<C: Typing>(
                 let _g = arm_facts_recording(scrut);
                 crate::ccl::nominal::arm_facts(scrut, decl, &args, &c.name, None)
             };
-            if facts.is_some_and(|facts| ctx.refutes(facts, recorded.contains(&tag))) {
+            let refuted_here = match facts {
+                Some(facts) => ctx
+                    .refutes(facts, recorded.contains(&tag))
+                    .map_err(|e| ctx.raise(e))?,
+                None => false,
+            };
+            if refuted_here {
                 refuted.push(tag);
             } else {
                 unhandled.push(format!("`{}::{}`", decl.name, c.name));

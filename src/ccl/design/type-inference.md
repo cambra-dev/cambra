@@ -1905,9 +1905,11 @@ outcome as a mismatch: failure to encode is not evidence of entailment. A guarde
 the exception (`smt_sub_guarded`): an unsupported guard predicate is left out of the antecedent, as
 an unsupported scope assumption is, since leaving it out only weakens the antecedent. Under the
 guard `__elem in kvs`, `{Int | __elem == 1} <: {Int | __elem > 0}` holds by its own predicate, and
-the membership has no encoding. Other SMT errors reach
-`map_constrain_err`, which currently panics. `TODO(smt-undecided)` records a proposed change to
-some of that policy; it is not implemented error recovery.
+the membership has no encoding. Other SMT errors reach `map_constrain_err`. A solver that cannot
+be started becomes `InferError::SolverUnavailable`. A compilation reports that error alone, since
+the solver's absence may cause every other error. An `unknown` answer or a solver error panics.
+`TODO(smt-undecided)` records a proposed change to that policy; it is not implemented error
+recovery.
 
 ##### A product is reached through its fields
 
@@ -5372,6 +5374,11 @@ coverage. With no default arm, each constructor `c` that no arm names must be re
 (`Typing::refutes`): `Γ`, with the fact `𝑠 ▷ ctor_is(N::c)` added, entails `false`. A constructor
 that is not refuted is `InferError::UnhandledConstructors`. A scrutinee that is no term refutes
 nothing, so its `match` names every constructor.
+
+A refutation query that the solver does not decide leaves the constructor unrefuted. An
+unsupported predicate, an `unknown` answer, and a solver error each leave it undecided. A solver
+that cannot be started is `InferError::SolverUnavailable` instead, because no program compiles
+without it.
 
 `match o: case Option::some(v): v` is exhaustive for `o : {Option(T) where not _.is_none()}`. It
 is rejected for `o : Option({Int where False})`: the payload's refinement holds only under the

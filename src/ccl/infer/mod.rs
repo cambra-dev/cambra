@@ -565,16 +565,18 @@ pub(super) fn map_constrain_err(err: ConstrainError, ctx_label: &str) -> InferEr
                 .join(" | "),
             origin: ctx_label.to_string(),
         },
-        // TODO(smt-undecided): every arm below aborts the compiler, which is a
-        // prototype tripwire rather than the policy. The policy this wants is the
-        // one `constrain`'s deficit rule already applies to a predicate the
-        // encoder cannot read — an undecided query is a structural mismatch —
+        // TODO(smt-undecided): the `unknown` and solver-error arm below aborts the
+        // compiler, which is a prototype tripwire rather than the policy. The
+        // policy this wants is the one `constrain`'s deficit rule already applies
+        // to a predicate the encoder cannot read — an undecided query is a
+        // structural mismatch —
         // extended to `unknown`, which z3 answers for reasons outside this
         // encoder's control, and to `SolverError`, which the variant's own doc
         // calls a misencoding on this side and which
         // `smt::tests::the_solver_will_error_on_type_errors` reaches from a
-        // well-formed query. A solver that will not start stays a hard failure
-        // under any policy: it is a fact about the machine, not about the program.
+        // well-formed query. A solver that will not start is a hard failure under
+        // any policy, reported as `SolverUnavailable`: it is a fact about the
+        // machine, not about the program.
         ConstrainError::SmtError { lhs, rhs, error } => match error.as_ref() {
             // `constrain` decides an unreadable predicate as a mismatch, so the
             // variant reaches no caller.
@@ -583,11 +585,31 @@ pub(super) fn map_constrain_err(err: ConstrainError, ctx_label: &str) -> InferEr
             }
             // Names no types: which comparison raised the query says nothing about
             // a solver that is not there.
-            SmtError::Process { .. } => panic!("{error}"),
+            SmtError::Process { message } => InferError::SolverUnavailable {
+                message: message.clone(),
+            },
             SmtError::SolverReportedUnknown | SmtError::SolverError { .. } => {
                 panic!("could not compare {lhs} <: {rhs}: {error}")
             }
         },
+    }
+}
+
+/// [`Typing::refutes`]'s reading of a refutation query's answer.
+///
+/// A query that did not decide leaves the arm unrefuted, which the `match` then reports as
+/// unhandled: an unreadable predicate, an `unknown`, and a solver error all decide nothing.
+/// A solver that will not start is [`InferError::SolverUnavailable`], because no program
+/// compiles without it.
+pub(super) fn refutation(answer: Result<bool, SmtError>) -> Result<bool, InferError> {
+    match answer {
+        Ok(refuted) => Ok(refuted),
+        Err(SmtError::Process { message }) => Err(InferError::SolverUnavailable { message }),
+        Err(
+            SmtError::Encoding { .. }
+            | SmtError::SolverReportedUnknown
+            | SmtError::SolverError { .. },
+        ) => Ok(false),
     }
 }
 

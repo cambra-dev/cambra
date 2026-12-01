@@ -91,11 +91,17 @@ Ordered for a newcomer; each layer is precise about what is implemented versus d
 
 ## Building from source
 
-Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and
-[z3](https://github.com/Z3Prover/z3/releases) on `PATH`. The type checker decides a refinement
-subtyping question structural matching leaves open by running a query against z3 as a subprocess,
-so without it the test suite fails. `./ci.sh solver` reports whether it is there; CI installs the
-release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Prerequisites:
+
+- A Rust toolchain, pinned in [rust-toolchain.toml](rust-toolchain.toml).
+- The [z3](https://github.com/Z3Prover/z3) SMT solver on `PATH`. CI uses z3 4.16.0, pinned in
+  [.github/actions/rust/action.yml](.github/actions/rust/action.yml).
+  - macOS: `brew install z3`
+  - Debian and Ubuntu: `apt install z3`
+  - Other platforms: a release from [Z3Prover/z3](https://github.com/Z3Prover/z3/releases)
+
+The type checker runs z3 as a subprocess to decide refinement subtyping, so compiling any program
+needs it, not only the tests. `./ci.sh solver` reports whether it is on `PATH`.
 
 ```bash
 cargo build          # build

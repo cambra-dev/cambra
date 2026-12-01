@@ -356,7 +356,10 @@ pub(super) trait Typing {
     ///
     /// `recorded` is whether the `Case` records the arm as refuted. A derivation that decides
     /// no refinement answers it in place of a proof.
-    fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> bool;
+    ///
+    /// A query the solver does not decide answers `false`. A solver that will not start is
+    /// [`InferError::SolverUnavailable`] ([`super::refutation`]).
+    fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> Result<bool, InferError>;
 
     /// Enter one parameter of the lambda whose parameters `group` names, the first of them:
     /// a contribution through any parameter crosses the whole signature. Ordinary lexical

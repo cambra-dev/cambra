@@ -2248,7 +2248,8 @@ fn run_frontend(
         blame,
         &mut panes,
         lowering_failed,
-    );
+    )
+    .map_err(solver_unavailable_alone);
     if lowering_failed {
         let mut errors = stood_in_for;
         errors.extend(inferred.err().unwrap_or_default());
@@ -2263,6 +2264,24 @@ fn run_frontend(
         resolved_names,
         table_session,
     })
+}
+
+/// `errors`, or only the first [`InferError::SolverUnavailable`] among them. A solver that will
+/// not start fails every refinement query of every module, so each other error the checks and
+/// inference report may be one its absence caused.
+fn solver_unavailable_alone(mut errors: Vec<CompileError>) -> Vec<CompileError> {
+    match errors.iter().position(|e| {
+        matches!(
+            e,
+            CompileError::Infer {
+                error: InferError::SolverUnavailable { .. },
+                ..
+            }
+        )
+    }) {
+        Some(i) => vec![errors.swap_remove(i)],
+        None => errors,
+    }
 }
 
 struct CheckedModules {

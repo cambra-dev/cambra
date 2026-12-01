@@ -4137,7 +4137,7 @@ impl Typing for InferCtx {
         r
     }
 
-    fn refutes(&mut self, facts: Vec<Expr>, _recorded: bool) -> bool {
+    fn refutes(&mut self, facts: Vec<Expr>, _recorded: bool) -> Result<bool, InferError> {
         let scope = SolverScope {
             scopes: &self.scopes,
             opaque_binders: &self.opaque_binders,
@@ -4148,7 +4148,7 @@ impl Typing for InferCtx {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&scope).unwrap_or(false)
+        super::refutation(crate::ccl::infer::solver::smt::refuted(&scope))
     }
 
     fn function_body<R>(

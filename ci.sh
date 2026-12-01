@@ -83,17 +83,16 @@ ci_formal() {
 }
 # Refinement subtyping decides a structural deficit by asking `z3`
 # (`src/ccl/infer/solver/smt.rs`), spawned as a subprocess. Without the binary
-# every query fails and the thread's solver slot poisons, which shows up as
-# dozens of unrelated test failures reporting an OS error that never names z3 —
-# so this gate says it once, up front, instead. The `lake` precedent skips;
-# this one cannot, because a missing solver does not make a gate a no-op, it
-# makes the suite red.
+# no program compiles: the compiler reports that `z3` could not be started, so
+# every test that compiles a program fails with that report. This gate says it
+# once, up front. The `lake` precedent skips; this one cannot, because a
+# missing solver does not make a gate a no-op, it makes the suite red.
 ci_solver() {
   if ! command -v z3 >/dev/null 2>&1; then
     echo "ci_solver: no \`z3\` on PATH — refinement subtyping runs queries against it," >&2
-    echo "  so the test suite fails with Process { message: \"No such file or directory\" }." >&2
+    echo "  so no program compiles and the test suite fails." >&2
     echo "  Install it from https://github.com/Z3Prover/z3/releases and put it on PATH;" >&2
-    echo "  .github/workflows/ci.yml pins the release CI installs." >&2
+    echo "  .github/actions/rust/action.yml pins the release CI installs." >&2
     return 1
   fi
 }

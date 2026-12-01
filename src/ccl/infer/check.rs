@@ -581,18 +581,18 @@ impl Typing for CheckCtx {
         r
     }
 
-    fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> bool {
+    fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> Result<bool, InferError> {
         // Refinement-blind checking decides no refinement, so it takes the proof inference
         // recorded on the `Case`.
         if matches!(self.mode, CheckMode::RefinementBlind) {
-            return recorded;
+            return Ok(recorded);
         }
         let scope = self.scope();
         let scope = crate::ccl::infer::solver::smt::WithFacts {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&scope).unwrap_or(false)
+        super::refutation(crate::ccl::infer::solver::smt::refuted(&scope))
     }
 
     fn instantiate_generalized(&mut self, ty: &Type, incoming: &Type) -> Type {

@@ -114,9 +114,10 @@ impl std::fmt::Display for SmtError {
             ),
             SmtError::Process { message } => write!(
                 f,
-                "refinement subtyping runs queries against `{SOLVER_BINARY}`, which could not be \
-                 started: {message}. Install it and put it on PATH — `./ci.sh solver` checks for \
-                 it, and `.github/workflows/ci.yml` pins the release CI installs."
+                "`{SOLVER_BINARY}` could not be started ({message}). Cambra's type checker needs \
+                 the `{SOLVER_BINARY}` binary on PATH to compile any program. Install it with \
+                 `brew install z3` on macOS or `apt install z3` on Debian and Ubuntu, or download \
+                 a release from https://github.com/Z3Prover/z3/releases. CI uses z3 4.16.0."
             ),
             SmtError::SolverReportedUnknown => {
                 write!(f, "`{SOLVER_BINARY}` answered `unknown`")

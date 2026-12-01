@@ -598,6 +598,14 @@ pub enum InferError {
     },
     /// The expression kind is not yet handled by this inference pass.
     Unsupported(String),
+    /// The SMT solver could not be started, so no refinement query was answered. A fact about
+    /// the machine rather than the program: the message is
+    /// [`SmtError::Process`](crate::ccl::infer::solver::smt::SmtError::Process)'s, and a
+    /// compilation reports it alone.
+    SolverUnavailable {
+        /// A stringified [`std::io::Error`], as [`SmtError::Process`](crate::ccl::infer::solver::smt::SmtError::Process) carries it.
+        message: String,
+    },
     /// A `match` over a value of a nominal type `ty` with no arm for the constructors `ctors`,
     /// whose arms the value's refinement does not rule out (`src/ccl/design/type-inference.md`,
     /// "Unreachable arms").
@@ -1218,6 +1226,7 @@ impl InferError {
             | InferError::HandsOutItsVariable { .. }
             | InferError::HandsOutAWriter { .. }
             | InferError::Unsupported(_)
+            | InferError::SolverUnavailable { .. }
             | InferError::Place { .. }
             | InferError::EmptyCase { .. }
             | InferError::UnhandledConstructors { .. }
@@ -2255,6 +2264,13 @@ impl std::fmt::Debug for InferError {
                 )
             }
             InferError::Unsupported(msg) => write!(f, "Unsupported: {}", msg),
+            InferError::SolverUnavailable { message } => write!(
+                f,
+                "{}",
+                crate::ccl::infer::solver::smt::SmtError::Process {
+                    message: message.clone()
+                }
+            ),
             InferError::EmptyCase { .. } => {
                 write!(f, "A `match` must have at least one `case`")
             }
