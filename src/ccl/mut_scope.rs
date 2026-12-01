@@ -30,6 +30,10 @@ impl Muts {
         Self::default()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
     /// Whether `name` is a mutable variable in scope.
     pub fn contains(&self, name: &Name) -> bool {
         self.vars.contains_key(name)

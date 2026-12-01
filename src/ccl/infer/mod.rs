@@ -1548,6 +1548,7 @@ fn attempt_run(
         errors,
         recovered: Vec::new(),
     };
+    sub_ctx.read_footprints = crate::ccl::mut_read::ReadFootprints::collect(expr);
     let opened = sub_ctx
         .open_module_params(params)
         .map_err(|e| failed(vec![e]))?;

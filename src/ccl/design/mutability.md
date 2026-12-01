@@ -166,6 +166,12 @@ position A-normalization leaves in place, a value-position `match`'s scrutinee. 
 segment references the segment's binder, which is opaque (`^=`), so a type lifted out of its scope
 keeps the binder rather than reading the mutable variable back in its place.
 
+The snapshot binding holds the root's value at its original evaluation position even when its
+read requirement names only a projected part. Before inference, `mut_read::ReadFootprints`
+collects the regions used through compiler-generated snapshot and projection names. A snapshot
+with several readers requires their union; a copy of the whole value requires the root.
+This analysis leaves the read segments, bindings and evaluation order unchanged.
+
 A refinement is what demands the name. Inference refines a computed value by the term that computed
 it, so an operand reading `x` types as `{Int | __elem == x + 1}` — a type naming a mutable
 variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit-operation) and

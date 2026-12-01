@@ -5434,12 +5434,19 @@ effects, including capabilities held by tops. A concrete region is a root and a 
 capability set. It retains fields and literal keys; an index whose term is not a literal ranges
 over all entries. Steps after a wildcard still describe a part of each entry.
 
-The footprint records a projected write or an explicit loan at inference. Ordinary value reads
-still record whole-root requirements. A whole-place clause covers its subregions; two regions
-overlap if their roots agree and their paths may reach the same part. Coverage checks written
-bounds, and overlap checks exclusivity. A path through a borrowed parameter is prefixed by the
-argument's path when `Subst::apply_capabilities` discharges the parameter. Renaming its binder
-keeps the path.
+Inference records the written or lent region of a projected write or explicit loan. A value read
+records the region selected from its snapshot. `mut_read::ReadFootprints` follows the
+compiler-generated names of that snapshot through product projections and lookups. Several
+uses contribute the union of their regions. A source-written copy, an ordinary value operand,
+or a type reference consumes the region reached there, without forwarding a later demand.
+An application selects an entry only when the read's content type establishes that its
+function is a data collection; otherwise the read covers the enclosing region. Checked lookup
+selects an entry by construction. An unknown index retains a wildcard.
+
+A whole-place clause covers its subregions; two regions overlap if their roots agree and
+their paths may reach the same part. Coverage checks written bounds, and overlap checks
+exclusivity. A path through a borrowed parameter is prefixed by the argument's path when
+`Subst::apply_capabilities` discharges the parameter. Renaming its binder keeps the path.
 
 Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
 onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including
@@ -5450,8 +5457,7 @@ definition has in each clone what that clone's use brings
 The commit store remains keyed by whole roots. `transact_phase::block_keys` selects every root
 overlapping a read or write region; it also requests a snapshot for the whole-value
 reconstruction of projected writes. This keeps the physical read/write set conservative.
-Written path clauses, symbolic keys, precise projected-value reads and conflict elision remain
-unimplemented.
+Written path clauses, symbolic keys and conflict elision remain unimplemented.
 
 
 ## 5. CCL-specific inference rules

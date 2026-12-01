@@ -581,9 +581,9 @@ fn emit_node_inner(
     // under emission, on its own variable.
     if reads
         && let TypedExprNode::Var(name) = &expr.node
-        && ty.mut_value_type().is_some()
+        && let Some(content) = ty.mut_value_type()
     {
-        ctx.record_read(name);
+        ctx.record_read(name, content);
     }
 
     // User-annotation check: constrain_subtype the inferred type to the user's

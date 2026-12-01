@@ -197,6 +197,10 @@ pub(super) struct InferCtx {
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, which causes `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
+    /// Access regions of read-segment snapshots and direct reads, collected
+    /// from the named tree before emission.
+    pub(super) read_footprints: crate::ccl::mut_read::ReadFootprints,
+
     /// Each public member of the module, with its type and its `let`.
     capability_public: Vec<(Name, Type, NodeId)>,
     /// Each generalized `def` whose `requires` clause is an upper bound: its type, the level
@@ -1022,6 +1026,7 @@ impl InferCtx {
             effect_raises: Vec::new(),
             capability_calls_of_variables: Vec::new(),
             marks: HashMap::new(),
+            read_footprints: Default::default(),
             capability_calls: HashSet::new(),
             capability_public: Vec::new(),
             bounded_requires: Vec::new(),
@@ -4727,7 +4732,7 @@ impl Typing for InferCtx {
         }
     }
 
-    fn record_read(&mut self, name: &Name) {
+    fn record_read(&mut self, name: &Name, content: &Type) {
         // The mention reads the variable, whatever node reads through it: its own capabilities
         // state the read, so it stays where the mention does.
         let Some(place) = self.places.get(name) else {
@@ -4739,7 +4744,9 @@ impl Typing for InferCtx {
         let version_only = place.transactional && self.written_type_predicates > 0;
         self.record_transactional_access(name);
         if !version_only {
-            self.record_capability(Capability::Requires(Requirement::read(name.clone())));
+            for region in self.read_footprints.regions(self.current_node_id, name, content) {
+                self.record_capability(Capability::Requires(Requirement::read_region(region)));
+            }
         }
     }
 

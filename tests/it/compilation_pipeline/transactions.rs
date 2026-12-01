@@ -3660,6 +3660,65 @@ fn footprint_overlapping_capture_is_rejected() {
     );
 }
 
+/// A captured read-modify-write reads as well as writes its field. It does
+/// not reach a disjoint lent field.
+#[rstest]
+#[case::compound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a += 6
+        other += 7
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::read_only_capture(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=7, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 2
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::before_and_after_a_write(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def advance(p: Mut(Int)) => Int:
+        p := 7
+        0
+    out: Feed(Int)
+    with begin():
+        observed = (stock.a, advance(&stock.a), stock.a)
+        out << observed.0 * 100 + observed.2
+    sum(out)
+"#}, 107)]
+fn footprint_projected_read_and_write(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::same_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 1
+    with begin():
+        update(&stock.a)
+    await_final(stock)
+"#})]
+#[case::whole_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        snapshot = stock
+        other := snapshot.a + 1
+    with begin():
+        update(&stock.b)
+    await_final(stock)
+"#})]
+fn footprint_projected_read_overlap_is_rejected(#[case] code: &str) {
+    check_compile_error(code, "reached twice");
+}
+
 /// Each run owns a separate cell. A function crossing a module boundary can lend
 /// its private cell's content to an ordinary Mut helper in the caller's transaction.
 #[test]
