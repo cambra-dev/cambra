@@ -1,5 +1,6 @@
 use crate::ccl::Label;
 use crate::ccl::RecordEntry;
+use crate::ccl::infer::solver::Closed;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -6122,7 +6123,8 @@ fn union_operand_ops(
     // its arms must be disjoint by how they were built; a debug build checks the shape here.
     if cfg!(debug_assertions)
         && matches!(shape, UnionShape::DisjointJoin { .. })
-        && let Some(gap) = crate::ccl::ccl_utils::disjoint_join_gap(operands)
+        && let Some(gap) =
+            crate::ccl::ccl_utils::disjoint_join_gap(&mut Closed::default(), operands)
     {
         let legs: Vec<String> = operands.iter().map(symbolic).collect();
         panic!("a disjoint join's legs are not disjoint by construction: {gap}: {legs:?}");

@@ -28,7 +28,7 @@ use crate::ccl::{
 };
 
 /// A `const` value parameter of a module (`docs/chl-spec.md`, "9.4 Parameters").
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConstParam {
     /// Tells apart the parameters of two modules that share a spelling. Drawn from the
     /// [`TypeParam`] counter, so it is distinct from every type parameter's id too.
@@ -49,7 +49,7 @@ impl ConstParam {
 }
 
 /// A constant, as a term over `const` parameters, in normal form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConstTerm {
     Lit(Lit),
     Param(ConstParam),
@@ -78,7 +78,7 @@ pub enum ConstTerm {
 /// body, as a term over its parameters and the `const` parameters of its module. A call at
 /// values is the body with each parameter replaced by its argument; any other call stays a
 /// [`ConstTerm::Call`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConstFunction {
     pub params: Vec<ConstParam>,
     pub body: ConstTerm,

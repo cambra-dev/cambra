@@ -1,0 +1,448 @@
+//! The state of one typing run: what each variable has recorded, and the run's other facts.
+//!
+//! A variable is a handle carrying only what is fixed when it is minted: its identity, its
+//! scope, its kind's handle. Everything a run learns about it lives in the [`Solver`] the run
+//! owns, reached through the handle. Reading takes `&Solver`, writing `&mut Solver`, and
+//! dropping the solver releases every fact at once: no variable holds another, so a bound
+//! cycle is a cycle of handles inside the solver's tables rather than of `Rc`s.
+//!
+//! A handle the solver did not mint is **foreign**: a variable lowering minted before any run,
+//! or one a finished run left in the tree. It reads as freshly minted until this run records
+//! on it, and what this run records stays with this run. See
+//! `src/ccl/design/type-inference.md`, "3.2 The solver: who owns inference variables".
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::ccl::Type;
+use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarTable};
+use crate::ccl::infer_var::{
+    Barrier, BarrierState, BarrierVar, InferState, InferVar, InferVarId, SuspendedMemberships,
+};
+use crate::ccl::ty::{FunKind, FunKindState, FunKindVar};
+
+/// Identity of a [`Solver`], so a handle can tell the solver that minted it from any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SolverId(u64);
+
+/// Never wraps in practice: a process that made one solver per nanosecond would take 584 years.
+/// A wrapped counter would let a new solver read a finished run's handles as its own.
+static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Where a variable's state lives: the solver that minted it and its slot in that solver's
+/// table. `None` on a handle minted outside every solver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Home {
+    pub(crate) solver: SolverId,
+    pub(crate) slot: u32,
+}
+
+/// A variable handle whose recorded state a [`Table`] holds.
+pub(crate) trait Handle {
+    /// The handle's globally unique identity, the key of its state when this solver did not
+    /// mint it.
+    fn key(&self) -> u32;
+    /// The solver slot holding its state, where a solver minted it.
+    fn home(&self) -> Option<Home>;
+}
+
+/// The state of one kind of variable: a slot per handle this solver minted, and an entry per
+/// foreign handle this run recorded on.
+pub(crate) struct Table<H, S> {
+    handles: Vec<Rc<H>>,
+    owned: Vec<S>,
+    foreign: HashMap<u32, S>,
+    /// What a foreign handle nothing recorded on reads as.
+    unrecorded: S,
+}
+
+impl<H: Handle, S: Default> Default for Table<H, S> {
+    fn default() -> Self {
+        Table {
+            handles: Vec::new(),
+            owned: Vec::new(),
+            foreign: HashMap::new(),
+            unrecorded: S::default(),
+        }
+    }
+}
+
+impl<H: Handle, S: Default> Table<H, S> {
+    pub(crate) fn next_home(&self, solver: SolverId) -> Home {
+        Home {
+            solver,
+            slot: u32::try_from(self.owned.len()).expect("fewer than 2^32 variables per run"),
+        }
+    }
+
+    pub(crate) fn adopt(&mut self, solver: SolverId, handle: &Rc<H>, state: S) {
+        debug_assert_eq!(handle.home(), Some(self.next_home(solver)));
+        self.handles.push(Rc::clone(handle));
+        self.owned.push(state);
+    }
+
+    fn get(&self, solver: SolverId, handle: &H) -> &S {
+        match handle.home() {
+            Some(home) if home.solver == solver => &self.owned[home.slot as usize],
+            _ => self.foreign.get(&handle.key()).unwrap_or(&self.unrecorded),
+        }
+    }
+
+    fn has_state(&self, solver: SolverId, handle: &H) -> bool {
+        handle.home().is_some_and(|home| home.solver == solver)
+            || self.foreign.contains_key(&handle.key())
+    }
+
+    fn get_mut(&mut self, solver: SolverId, handle: &H) -> &mut S {
+        match handle.home() {
+            Some(home) if home.solver == solver => &mut self.owned[home.slot as usize],
+            _ => self.foreign.entry(handle.key()).or_default(),
+        }
+    }
+}
+
+/// One typing run's state: every variable's recorded facts, and the facts that belong to the
+/// run rather than to a variable.
+pub struct Solver {
+    id: SolverId,
+    /// Whether this is [`Solver::detached`], which records nothing.
+    detached: bool,
+    /// What is recorded on each inference variable.
+    infer: VarTable<Type>,
+    /// The slot of each inference variable this solver minted, by identity ([`Self::lookup`]).
+    infer_slots: HashMap<InferVarId, usize>,
+    /// What is recorded on each funkind variable.
+    funkinds: VarTable<FunKind>,
+    /// What is recorded on each barrier variable.
+    barriers: VarTable<Barrier>,
+    /// How many facts have been written to funkind variables: the bounds, stamps and sources
+    /// [`FunKindVar::resolved`] reads. Every write bumps it, so an answer cached at the current
+    /// count is still the answer.
+    pub(crate) funkind_facts: u64,
+    /// How many times a funkind variable has minted binder names
+    /// ([`Self::funkind_names_mut`]): a name is no fact [`FunKindVar::resolved`] reads, but the
+    /// binder positions and a component's names are answered from them.
+    pub(crate) funkind_names: u64,
+    /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
+    pub(crate) suspended_memberships: SuspendedMemberships,
+    /// The substitution entries dropped on reaching a variable, checked when the run ends
+    /// ([`crate::ccl::subst::check_dropped_entries`]).
+    #[cfg(debug_assertions)]
+    pub(crate) dropped: crate::ccl::subst::Dropped,
+    /// Every obligation holding an answer from a quantified assumption about a bounded family
+    /// ([`crate::ccl::infer::solver::traits::Held`]), which
+    /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
+    pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
+    /// The compactions shared while a batch reads a fixed graph
+    /// ([`crate::ccl::infer::solver::compact::with_fixed_graph_compactions`]).
+    #[cfg(debug_assertions)]
+    pub(crate) fixed_compactions: Option<crate::ccl::infer::solver::compact::FixedCompactions>,
+}
+
+/// Where a type operation reads the solver variables its types hold: a typing run's [`Solver`],
+/// or [`Closed`] for types outside every run. Each operation that inference shares with the
+/// passes around it takes `&dyn Vars` or `&mut dyn Vars`.
+pub trait Vars {
+    /// The typing run whose variables the types hold, or `None` for closed types.
+    fn run(&self) -> Option<&Solver>;
+    /// [`Self::run`], for recording.
+    fn run_mut(&mut self) -> Option<&mut Solver>;
+    /// What has been recorded on the kind `var` ([`Solver::funkind_state`]).
+    fn funkind_state(&self, var: &FunKindVar) -> &FunKindState;
+    /// Whether this kind has private state in which its cached answers can live.
+    fn funkind_has_state(&self, var: &FunKindVar) -> bool;
+    /// [`Solver::funkind_facts`].
+    fn funkind_facts(&self) -> u64;
+    /// [`Solver::funkind_names`].
+    fn funkind_names(&self) -> u64;
+}
+
+impl dyn Vars + '_ {
+    /// The typing run's solver, for an operation that reaches an inference or barrier variable or
+    /// a kind a solver minted. Closed types hold none of these.
+    #[track_caller]
+    pub(crate) fn solver(&self) -> &Solver {
+        self.run().expect(REACHED_FROM_CLOSED)
+    }
+
+    /// [`Self::solver`], for recording.
+    #[track_caller]
+    pub(crate) fn solver_mut(&mut self) -> &mut Solver {
+        self.run_mut().expect(REACHED_FROM_CLOSED)
+    }
+
+    /// `f` run in the typing run's solver, or for closed types in a solver of its own. A check
+    /// that solves, such as a subtype check, reaches no variable of closed types, and what it
+    /// mints there is its own.
+    pub(crate) fn solving<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
+        match self.run_mut() {
+            Some(solver) => f(solver),
+            None => f(&mut Solver::new()),
+        }
+    }
+}
+
+const REACHED_FROM_CLOSED: &str = "an operation on closed types reached a solver variable, which only a typing run's solver holds";
+
+impl Vars for Solver {
+    fn run(&self) -> Option<&Solver> {
+        Some(self)
+    }
+    fn run_mut(&mut self) -> Option<&mut Solver> {
+        Some(self)
+    }
+    fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
+        Solver::funkind_state(self, var)
+    }
+    fn funkind_has_state(&self, var: &FunKindVar) -> bool {
+        self.funkinds.has_state(self.id, var)
+    }
+    fn funkind_facts(&self) -> u64 {
+        self.funkind_facts
+    }
+    fn funkind_names(&self) -> u64 {
+        self.funkind_names
+    }
+}
+
+/// The variables of closed types: a type outside every typing run holds no inference or barrier
+/// variable, and only kinds no solver minted (`FunKindVar::unowned_data`, and the kinds a run
+/// closes as it ends). Such a kind reads as unrecorded, as it does through any solver.
+#[derive(Default)]
+pub struct Closed {
+    unrecorded_kind: FunKindState,
+}
+
+impl Vars for Closed {
+    fn run(&self) -> Option<&Solver> {
+        None
+    }
+    fn run_mut(&mut self) -> Option<&mut Solver> {
+        None
+    }
+    #[track_caller]
+    fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
+        assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
+        &self.unrecorded_kind
+    }
+    fn funkind_has_state(&self, _: &FunKindVar) -> bool {
+        false
+    }
+    fn funkind_facts(&self) -> u64 {
+        0
+    }
+    fn funkind_names(&self) -> u64 {
+        0
+    }
+}
+
+impl Default for Solver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Solver {
+    /// A solver with nothing recorded.
+    pub fn new() -> Self {
+        Solver {
+            id: SolverId(SOLVER_COUNTER.fetch_add(1, Ordering::Relaxed)),
+            detached: false,
+            infer: Table::default(),
+            infer_slots: HashMap::new(),
+            funkinds: Table::default(),
+            barriers: Table::default(),
+            funkind_facts: 0,
+            funkind_names: 0,
+            suspended_memberships: SuspendedMemberships::default(),
+            #[cfg(debug_assertions)]
+            dropped: Default::default(),
+            held_answers: Vec::new(),
+            #[cfg(debug_assertions)]
+            fixed_compactions: None,
+        }
+    }
+
+    /// The solver a rendering outside its run reads through ([`std::fmt::Display`] of a type):
+    /// each variable reads as minted, with nothing recorded on it. A rendering shows what a type
+    /// holds, and what a run recorded on its variables only through that run's solver. It may
+    /// mint variables of its own, as resolving a type does, and record on those; recording on any
+    /// other variable through it panics.
+    pub fn detached() -> Self {
+        let mut solver = Self::new();
+        solver.detached = true;
+        solver
+    }
+
+    /// Check that an operation through this solver may record on `what`, minted at `home`.
+    fn record(&self, home: Option<Home>, what: std::fmt::Arguments<'_>) {
+        assert!(
+            !self.detached || home.is_some_and(|home| home.solver == self.id),
+            "a rendering recorded on {what}, which it did not mint"
+        );
+    }
+
+    /// This solver's identity.
+    pub(crate) fn id(&self) -> SolverId {
+        self.id
+    }
+
+    /// What has been recorded on the solver variable `var`: nothing, for a foreign handle this
+    /// run has not recorded on.
+    pub(crate) fn var_state<V: Recorded>(&self, var: &SolverVar<V>) -> &V::State {
+        V::table(self).get(self.id, var)
+    }
+
+    /// What has been recorded on the solver variable `var`, for recording more.
+    pub(crate) fn var_state_mut<V: Recorded>(&mut self, var: &SolverVar<V>) -> &mut V::State {
+        V::note_write(self, var);
+        let id = self.id;
+        V::table_mut(self).get_mut(id, var)
+    }
+
+    /// Every inference variable this solver minted, in minting order.
+    pub(crate) fn infer_vars(&self) -> &[Rc<InferVar>] {
+        &self.infer.handles
+    }
+
+    /// The variable this solver minted under `uid`.
+    pub(crate) fn lookup(&self, uid: &InferVarId) -> Option<Rc<InferVar>> {
+        self.infer_slots
+            .get(uid)
+            .map(|slot| Rc::clone(&self.infer.handles[*slot]))
+    }
+
+    /// What has been recorded on `var`: nothing, for a foreign handle this run has not
+    /// recorded on.
+    pub(crate) fn infer_state(&self, var: &InferVar) -> &InferState {
+        self.var_state(var)
+    }
+
+    /// What has been recorded on `var`, for recording more.
+    pub(crate) fn infer_state_mut(&mut self, var: &InferVar) -> &mut InferState {
+        self.var_state_mut(var)
+    }
+
+    /// Every barrier variable this solver minted, in minting order.
+    pub(crate) fn barrier_vars(&self) -> &[Rc<BarrierVar>] {
+        &self.barriers.handles
+    }
+
+    /// What has been recorded on the barrier `var`.
+    pub(crate) fn barrier_state(&self, var: &BarrierVar) -> &BarrierState {
+        self.var_state(var)
+    }
+
+    /// What has been recorded on the barrier `var`, for recording more.
+    pub(crate) fn barrier_state_mut(&mut self, var: &BarrierVar) -> &mut BarrierState {
+        self.var_state_mut(var)
+    }
+
+    /// Every funkind variable this solver minted, in minting order, which only a diagnostic dump
+    /// reads.
+    #[cfg(debug_assertions)]
+    pub(crate) fn funkind_vars(&self) -> &[Rc<FunKindVar>] {
+        &self.funkinds.handles
+    }
+
+    /// What has been recorded on the kind `var`. A kind no solver minted, as lowering mints
+    /// one, reads as unrecorded even here: no run's facts are at stake.
+    pub(crate) fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
+        self.var_state(var)
+    }
+
+    /// The binder names the kind `var` has settled on, for settling more: a name is not a
+    /// fact any cached answer reads, so the fact count stays.
+    pub(crate) fn funkind_names_mut(
+        &mut self,
+        var: &FunKindVar,
+    ) -> &mut Vec<crate::ccl::infer_var::WitnessBinderId> {
+        self.funkind_names += 1;
+        self.funkinds.get_mut(self.id, var).names_mut()
+    }
+
+    /// What has been recorded on the kind `var`, for recording a fact: the fact count moves,
+    /// so every answer cached before it is stale.
+    pub(crate) fn funkind_state_mut(&mut self, var: &FunKindVar) -> &mut FunKindState {
+        self.var_state_mut(var)
+    }
+}
+
+impl<V: Solved> Handle for SolverVar<V> {
+    fn key(&self) -> u32 {
+        V::key(self.uid)
+    }
+    fn home(&self) -> Option<Home> {
+        SolverVar::home(self)
+    }
+}
+
+impl Recorded for Type {
+    type State = InferState;
+    fn table(solver: &Solver) -> &VarTable<Self> {
+        &solver.infer
+    }
+    fn table_mut(solver: &mut Solver) -> &mut VarTable<Self> {
+        &mut solver.infer
+    }
+    fn note_write(solver: &mut Solver, var: &InferVar) {
+        solver.record(var.home(), format_args!("{var:?}"));
+    }
+    fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {
+        solver
+            .infer_slots
+            .insert(var.uid, solver.infer.handles.len());
+        let id = solver.id;
+        solver.infer.adopt(id, var, state);
+    }
+}
+
+impl Recorded for FunKind {
+    type State = FunKindState;
+    fn table(solver: &Solver) -> &VarTable<Self> {
+        &solver.funkinds
+    }
+    fn table_mut(solver: &mut Solver) -> &mut VarTable<Self> {
+        &mut solver.funkinds
+    }
+    /// A fact recorded on a funkind variable moves the fact count, so every answer cached before
+    /// it is stale.
+    fn note_write(solver: &mut Solver, var: &FunKindVar) {
+        solver.record(var.home(), format_args!("{var:?}"));
+        solver.funkind_facts += 1;
+    }
+    fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: FunKindState) {
+        let id = solver.id;
+        solver.funkinds.adopt(id, var, state);
+    }
+}
+
+impl Recorded for Barrier {
+    type State = BarrierState;
+    fn table(solver: &Solver) -> &VarTable<Self> {
+        &solver.barriers
+    }
+    fn table_mut(solver: &mut Solver) -> &mut VarTable<Self> {
+        &mut solver.barriers
+    }
+    fn note_write(solver: &mut Solver, var: &BarrierVar) {
+        solver.record(var.home(), format_args!("{var:?}"));
+    }
+    fn adopt(solver: &mut Solver, var: &Rc<BarrierVar>, state: BarrierState) {
+        let id = solver.id;
+        solver.barriers.adopt(id, var, state);
+    }
+}
+
+impl Drop for Solver {
+    /// The run has ended: every scope [`crate::ccl::subst::Subst::acting_on`] read has reached
+    /// its final size, so an entry it dropped must not act on its variable now. A panicking
+    /// run may have stopped mid-solve, with scopes still to grow.
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if !std::thread::panicking() {
+            crate::ccl::subst::check_dropped_entries(self);
+        }
+    }
+}

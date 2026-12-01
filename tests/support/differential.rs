@@ -6,6 +6,7 @@
 //! a dispatched run ([`dispatch`]). [`run_compiled`] also dispatches the compilation-pipeline
 //! tests' `check_sink`.
 
+use crate::ccl::infer::solver::Closed;
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompiledProgram, GlobalContext, compile_program};
 use cambra::interpreter::dispatcher::run_program;
@@ -221,7 +222,7 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
             let ctor = tag.to_string();
             let payload = decl
                 .ctor(&ctor)
-                .map(|c| decl.instantiate(&c.payload(), args))
+                .map(|c| decl.instantiate(&mut Closed::default(), &c.payload(), args))
                 .unwrap_or(Type::Hole);
             Value::Nominal {
                 ty: decl.name.to_string(),
