@@ -2616,7 +2616,7 @@ pub(super) fn value_type(solver: &mut Solver, ty: &Type) -> Option<Type> {
 fn resolve_binder_slot(
     solver: &mut Solver,
     slot: &mut Type,
-    label: impl FnOnce() -> String,
+    label: impl Fn() -> String,
     level: Level,
     ctx: &mut CoalesceCtx,
 ) {
@@ -2624,15 +2624,14 @@ fn resolve_binder_slot(
         crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
             resolve_var_type(solver, slot)
         });
-    let label = label();
     match resolved {
         Ok(ty) => *slot = ty,
         Err(err) => {
-            ctx.push_type_error(solver, slot, map_coalesce_err(err, &label));
+            ctx.push_type_error(solver, slot, map_coalesce_err(err, &label()));
         }
     }
     coalesce_type_predicates(solver, slot, level, ctx);
-    decide_memberships(solver, pending, level, ctx, &|_| label.clone());
+    decide_memberships(solver, pending, level, ctx, &|_| label());
 }
 
 /// Decide the memberships a materialization collected, now that the types they read are types
