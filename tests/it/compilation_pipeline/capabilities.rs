@@ -36,6 +36,18 @@ fn interface_of(code: &str) -> String {
         .unwrap_or_else(|errors| panic!("{errors:?}"))
 }
 
+#[test]
+fn a_trait_function_that_raises_prints_its_clause() {
+    let interface = interface_of(indoc! {"
+        pub trait Fail(T):
+            def fail(t: T) => Int causes Raise(Int)
+    "});
+    assert!(
+        interface.contains("fail: T => Int causes Raise(Int)"),
+        "{interface}"
+    );
+}
+
 /// The errors checking `code` as a module reports, rendered.
 fn errors_of(code: &str) -> String {
     match check_program(&mut GlobalContext::default(), &program(code, &[])) {
