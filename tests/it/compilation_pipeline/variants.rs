@@ -816,6 +816,22 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+/// A written variant domain carries every tag it lists. At a use whose argument carries no value
+/// at `` `b ``, the scrutinee still carries `` `b ``, and the arm's payload is pinned.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_written_variant_domain_carries_a_tag_its_argument_does_not() {
+    let code = indoc::indoc! {r#"
+        def pick(A, B, x: {`a{A} | `b{B}}) => Int:
+            match x:
+                case `a(v):
+                    1
+                case `b(w):
+                    2
+        pick(`a(1))"#};
+    check_scalar(code, Value::Int(1));
+}
+
 /// A function-typed parameter applied to a payload taken out of a `match` on another
 /// parameter.
 ///

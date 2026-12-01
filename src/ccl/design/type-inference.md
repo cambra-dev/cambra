@@ -6184,8 +6184,11 @@ is an upper bound and so the payload's position. Choosing `Unit` before reading 
 to the result join and conflict with the reachable arms.
 
 The pin is recorded on the variable, not only on the binding slot, because the scrutinee's expected
-variant holds the same variable. A debug-only `assert_pinned_tags_are_unreachable` checks, after
-the scrutinee resolves, that the scrutinee carries none of the pinned tags.
+variant holds the same variable. A debug-only `assert_pinned_payloads_received_no_value` checks
+that no value reached the scrutinee's payload at a pinned tag, which a missing width-rule edge would
+leave. It reads the scrutinee's value side, not its resolved type: a written variant domain carries
+every tag it lists, and at a use whose argument carries no value at one of them, that tag's arm is
+pinned.
 
 Unreachable arms remain in the tree. Their tag projections select no rows at that use;
 pruning the arms would also change the declared input type of an enclosing function.
