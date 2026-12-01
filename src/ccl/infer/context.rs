@@ -623,9 +623,10 @@ fn iterations_interact(
 
 /// What an unordered loop's refusal says of a source whose positions are keys of type `key`.
 fn keys_detail(solver: &mut Solver, key: &Type) -> String {
+    let key = crate::ccl::ccl_utils::strip_refinements_in(solver, key);
     format!(
         "keys of type `{}`, which have no order",
-        crate::ccl::chl_print::chl_type(&crate::ccl::ccl_utils::strip_refinements_in(solver, key))
+        crate::ccl::chl_print::chl_type_in_run(solver, &key)
     )
 }
 
@@ -636,12 +637,13 @@ pub(super) fn positions_detail(solver: &mut Solver, positions: &Type) -> String 
         Type::Variant(..) => {
             "the positions of a concatenation, which puts neither part first".to_string()
         }
-        other => format!(
-            "positions of type `{}`, which have no order",
-            crate::ccl::chl_print::chl_type(&crate::ccl::ccl_utils::strip_refinements_in(
-                solver, other
-            ))
-        ),
+        other => {
+            let ty = crate::ccl::ccl_utils::strip_refinements_in(solver, other);
+            format!(
+                "positions of type `{}`, which have no order",
+                crate::ccl::chl_print::chl_type_in_run(solver, &ty)
+            )
+        }
     }
 }
 
@@ -1055,7 +1057,7 @@ impl InferCtx {
                 }
                 Some(LocatedInferError::new(
                     InferError::ExceptionHoldsAFunction {
-                        ty: crate::ccl::chl_print::chl_type(&ty),
+                        ty: crate::ccl::chl_print::chl_type_in_run(&mut self.solver, &ty),
                     },
                     *site,
                 ))
@@ -1105,7 +1107,7 @@ impl InferCtx {
             for c in &uncompiled {
                 errors.push(LocatedInferError::new(
                     InferError::ExceptionHoldsAFunction {
-                        ty: crate::ccl::chl_print::chl_type(c),
+                        ty: crate::ccl::chl_print::chl_type_in_run(&mut self.solver, c),
                     },
                     t.node,
                 ));
@@ -1128,8 +1130,11 @@ impl InferCtx {
             if let Some(top) = raises_anything {
                 errors.push(LocatedInferError::new(
                     InferError::ExceptAroundEveryRaise {
-                        clause: crate::ccl::chl_print::chl_type(&t.clauses[0]),
-                        top: Capability::Every(top).to_string(),
+                        clause: crate::ccl::chl_print::chl_type_in_run(
+                            &mut self.solver,
+                            &t.clauses[0],
+                        ),
+                        top: Capability::Every(top).rendered(&mut self.solver),
                         variable: false,
                     },
                     t.node,
@@ -1175,12 +1180,12 @@ impl InferCtx {
             for (catches, _) in t.clauses.iter().zip(&hits).filter(|(_, n)| **n == 0) {
                 let error = match &raising_variable {
                     Some(variable) => InferError::ExceptAroundEveryRaise {
-                        clause: crate::ccl::chl_print::chl_type(catches),
+                        clause: crate::ccl::chl_print::chl_type_in_run(&mut self.solver, catches),
                         top: variable.item.rendered(&mut self.solver),
                         variable: true,
                     },
                     None => InferError::ExceptCatchesNothing {
-                        ty: crate::ccl::chl_print::chl_type(catches),
+                        ty: crate::ccl::chl_print::chl_type_in_run(&mut self.solver, catches),
                     },
                 };
                 errors.push(LocatedInferError::new(error, t.node));
@@ -1668,7 +1673,7 @@ impl InferCtx {
             Capability::Causes(Effect::Raise(raised)) => match raised.resolved(&mut self.solver) {
                 Some(ty) => format!(
                     "an exception of type `{}` may escape its body",
-                    crate::ccl::chl_print::chl_type(&ty)
+                    crate::ccl::chl_print::chl_type_in_run(&mut self.solver, &ty)
                 ),
                 None => "an exception may escape its body".to_string(),
             },

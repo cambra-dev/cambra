@@ -1634,8 +1634,14 @@ fn attempt_run(
             .map(|p| {
                 LocatedInferError::new(
                     InferError::ExceptTakesPart {
-                        clause: crate::ccl::chl_print::chl_type(&p.clause),
-                        raised: crate::ccl::chl_print::chl_type(&p.raised),
+                        clause: crate::ccl::chl_print::chl_type_in_run(
+                            &mut sub_ctx.solver,
+                            &p.clause,
+                        ),
+                        raised: crate::ccl::chl_print::chl_type_in_run(
+                            &mut sub_ctx.solver,
+                            &p.raised,
+                        ),
                     },
                     p.node,
                 )
@@ -1937,7 +1943,7 @@ fn attempt_run(
                 Some(
                     LocatedInferError::new(
                         InferError::ExceptionEscapes {
-                            ty: crate::ccl::chl_print::chl_type(&ty),
+                            ty: crate::ccl::chl_print::chl_type_in_run(&mut sub_ctx.solver, &ty),
                         },
                         at,
                     )

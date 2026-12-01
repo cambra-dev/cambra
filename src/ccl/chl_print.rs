@@ -46,6 +46,11 @@ pub fn chl_type(ty: &Type) -> String {
     Writer::default().ty(ty)
 }
 
+/// Write a type whose variables belong to an active inference run.
+pub(crate) fn chl_type_in_run(solver: &mut crate::ccl::infer::solver::Solver, ty: &Type) -> String {
+    Writer::default().ty_with(&crate::ccl::ty::RenderCtx::new(solver), ty)
+}
+
 /// Types written for one message. Each inference variable is numbered `‹?1›`, `‹?2›`, … in
 /// the order the message first writes it, so one variable reads the same in every type
 /// the message writes.
