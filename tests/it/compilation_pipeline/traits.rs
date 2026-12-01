@@ -2750,7 +2750,7 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
     );
 }
 
-/// A trait's signature states a borrowed parameter as a `def` does, `Mut(V, Txn)` or
+/// A trait's signature states a borrowed parameter as a `def` does, `Mut(V)` or
 /// `Feed(V)`: the caller lends its place as the argument, and an instance's function
 /// writes it, called directly, through a requirement, or through a requirement that lends
 /// the module's own variable (`docs/chl-spec.md`, "Declaring a trait").
@@ -2758,52 +2758,52 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[timeout(Duration::from_secs(10))]
 #[case::a_direct_call(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction
+            def take(t: T, s: Mut(Int), n: Int) => Int
         instance Take(Box):
             def take(t, s, n):
-                with begin():
-                    s := s - n
+                s := s - n
                 n
-        summon(Take(Box))::take(Box::new(1), &stock, 3)
+        with begin():
+            summon(Take(Box))::take(Box::new(1), &stock, 3)
         await_final(stock)
     "},
     7
 )]
 #[case::through_a_requirement(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction
+            def take(t: T, s: Mut(Int), n: Int) => Int
         instance Take(Box):
             def take(t, s, n):
-                with begin():
-                    s := s - n
+                s := s - n
                 n
-        def generic(T, a: T, st: Mut(Int, Txn), n: Int) requires t: Take(T):
+        def generic(T, a: T, st: Mut(Int), n: Int) requires t: Take(T):
             t::take(a, &st, n)
-        generic(Box::new(1), &stock, 3)
+        with begin():
+            generic(Box::new(1), &stock, 3)
         await_final(stock)
     "},
     7
 )]
 #[case::a_requirement_passing_the_module_s_variable(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction
+            def take(t: T, s: Mut(Int), n: Int) => Int
         instance Take(Box):
             def take(t, s, n):
-                with begin():
-                    s := s - n
+                s := s - n
                 n
         def generic(T, a: T, n: Int) requires t: Take(T):
             t::take(a, &stock, n)
-        generic(Box::new(1), 3)
+        with begin():
+            generic(Box::new(1), 3)
         await_final(stock)
     "},
     7
@@ -2826,31 +2826,31 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
 #[case::a_single_transactional_parameter(
     indoc! {"
         type Amount = Int
-        stock: Mut(Amount, Txn) := Amount::new(10)
+        stock: Cell(Amount) := Amount::new(10)
         trait Bump(T):
-            def bump(s: Mut(T, Txn)) => Int causes RunTransaction
+            def bump(s: Mut(T)) => Int
         instance Bump(Amount):
             def bump(s):
-                with begin():
-                    s := Amount::new(s.extract() + 1)
+                s := Amount::new(s.extract() + 1)
                 0
-        summon(Bump(Amount))::bump(&stock)
+        with begin():
+            summon(Bump(Amount))::bump(&stock)
         await_final(stock).extract()
     "},
     11
 )]
 #[case::an_instance_restating_the_parameter(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction
+            def take(t: T, s: Mut(Int), n: Int) => Int
         instance Take(Box):
-            def take(t, s: Mut(Int, Txn), n):
-                with begin():
-                    s := s - n
+            def take(t, s: Mut(Int), n):
+                s := s - n
                 n
-        summon(Take(Box))::take(Box::new(1), &stock, 3)
+        with begin():
+            summon(Take(Box))::take(Box::new(1), &stock, 3)
         await_final(stock)
     "},
     7
@@ -2907,12 +2907,11 @@ fn a_trait_signature_refuses_history_types_beyond_parameters(#[case] code: &str)
 fn an_instance_restating_a_parameter_states_its_history() {
     check_compile_error(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
             type Box = Int
             trait Take(T):
-                def take(t: T, s: Mut(Int, Txn), n: Int) => Int
+                def take(t: T, s: Mut(Int), n: Int) => Int
             instance Take(Box):
-                def take(t, s: Mut(Int), n):
+                def take(t, s: Mut(String), n):
                     n
             1
         "},

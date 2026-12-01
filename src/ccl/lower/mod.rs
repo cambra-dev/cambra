@@ -578,17 +578,8 @@ pub struct LoweringContext {
     /// a reference inserted by an outer substitution.
     next_synthetic_id: usize,
 
-    /// Names declared **transactional** via a `Mut(V, Txn)` annotation. Reading or writing
-    /// one requires `Transaction`, which only a `with begin():` block's body supplies;
-    /// inference refuses an access, direct or through a call, that no block encloses.
-    ///
-    /// Base-name keyed, and used *only* at lowering time: it decides that a `:=` to one
-    /// is a write (a `MutWrite` marker), in a block or in a function body that captures it,
-    /// and which names `await_final` takes. Downstream mutable variable *identity* — which mutable variables
-    /// `transact_phase` folds — is instead the `Mut(_, Txn)` type on the
-    /// α-unique binding (see [`crate::ccl::transact_phase::collect_txn_mut_vars`]),
-    /// so this set is no longer handed to the phase.
-    pub(super) transactional_vars: HashSet<String>,
+    /// Root cell names before alpha-renaming. Nested bindings shadow these names.
+    pub(super) root_cells: HashSet<String>,
     /// The names a statement the parser could not read binds ([`ChlStmt::Error`]), values and
     /// modules alike, whose declarations lowering cannot see: a check that asks what one was
     /// declared as fails as a [`LoweringError::ParseHole`] rather than refusing it.
@@ -613,7 +604,7 @@ pub struct LoweringContext {
     /// phase knows the name.
     ///
     /// **Block-scoped**, snapshotted and restored around each block the way
-    /// [`transactional_vars`](Self::transactional_vars) is, and keyed by surface
+    /// [`root_cells`](Self::root_cells) is, and keyed by surface
     /// spelling because lowering precedes uniquify. A block declares its aliases
     /// before it lowers, so each entry records its statement, and a use sees the
     /// innermost declaration whose statement ends before it.
@@ -714,12 +705,9 @@ pub struct LoweringContext {
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —
-    /// currently bind each name. The `transactional_vars` set is keyed by base
-    /// name, so a local variable merely *spelled* like a mutable variable would wrongly
-    /// trip the out-of-block read gate (`for x in xs: … x …`); a name
-    /// with a positive shadow depth is a genuine local, not the mutable variable, so the
-    /// gate skips it. Mirrors `uniquify`'s env stack — push a binder's spelling
-    /// on entering its body scope, pop on exit (see [`LoweringContext::with_shadowed`]).
+    /// currently bind each name. A name with positive shadow depth denotes a local binding where
+    /// it would otherwise name a root cell. The depth changes on entry to and exit from
+    /// each binder's body (see [`LoweringContext::with_shadowed`]).
     pub(super) shadow_depth: HashMap<String, usize>,
 
     /// Unannotated function parameters at the shadow depth of their own binder. A write may
@@ -1298,41 +1286,20 @@ impl LoweringContext {
         format!("{prefix}_{id}")
     }
 
-    /// Snapshot the transactional registry on entering a nested binding scope
-    /// (a function/lambda body or a nested statement block).
-    ///
-    /// Within the scope a `Mut(V, Txn)` introduction adds to the set;
-    /// [`restore_transactional`] reverts it on exit, giving the name-keyed set
-    /// the lexical-scope discipline it otherwise lacks — mirroring how `uniquify`
-    /// threads its env stack so a shadowed name reverts to its outer meaning. A
-    /// `Mut(V, Txn)` local declared inside a `def` body would otherwise leak into
-    /// the transactional set and falsely gate a like-spelled outer local. Needed
-    /// because the set is keyed by pre-uniquify base name (a pre-inference
-    /// tracker: the `with begin():` block structure it gates is erased by
-    /// lowering, so unlike induction mutability it cannot be deferred to the
-    /// post-inference `Type::History` check).
-    ///
-    /// [`restore_transactional`]: Self::restore_transactional
-    pub(super) fn snapshot_transactional(&self) -> HashSet<String> {
-        self.transactional_vars.clone()
+    pub(super) fn snapshot_cells(&self) -> HashSet<String> {
+        self.root_cells.clone()
     }
 
-    /// Restore the transactional registry to a [`snapshot_transactional`]
-    /// checkpoint, discarding any introductions made in the scope.
-    ///
-    /// [`snapshot_transactional`]: Self::snapshot_transactional
-    pub(super) fn restore_transactional(&mut self, snapshot: HashSet<String>) {
-        self.transactional_vars = snapshot;
+    pub(super) fn restore_cells(&mut self, snapshot: HashSet<String>) {
+        self.root_cells = snapshot;
     }
 
-    /// Declare `name` transactional (introduced by a `Mut(V, Txn)` annotation).
-    pub(super) fn register_transactional(&mut self, name: impl Into<String>) {
-        self.transactional_vars.insert(name.into());
+    pub(super) fn register_cell(&mut self, name: impl Into<String>) {
+        self.root_cells.insert(name.into());
     }
 
-    /// Whether `name` was declared transactional via a `Mut(V, Txn)` annotation.
-    pub(super) fn is_transactional_mut_var(&self, name: &str) -> bool {
-        self.transactional_vars.contains(name)
+    pub(super) fn is_root_cell(&self, name: &str) -> bool {
+        self.root_cells.contains(name) && !self.is_shadowed(name)
     }
 
     /// Snapshot the type-alias table so a block's declarations can be undone on
@@ -1501,7 +1468,7 @@ impl LoweringContext {
     /// name is popped before returning, including when `f` short-circuits with an
     /// error, so the map stays scope-accurate. Used at every binder-introduction
     /// site (loop targets, comprehension generators, lambda/`def` params) so a
-    /// local spelled like a transactional mutable variable shadows it inside its body.
+    /// local spelled like a root cell shadows it inside its body.
     pub(super) fn with_shadowed<T>(
         &mut self,
         binders: impl IntoIterator<Item = String>,
@@ -1524,7 +1491,7 @@ impl LoweringContext {
     }
 
     /// Whether `name` is currently shadowed by an enclosing local binder — so a
-    /// reference to it denotes that local, not a like-named transactional mutable variable.
+    /// reference to it denotes that local, not a like-named root cell.
     pub(super) fn is_shadowed(&self, name: &str) -> bool {
         self.shadow_depth.get(name).is_some_and(|&depth| depth > 0)
     }

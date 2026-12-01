@@ -2,6 +2,26 @@
 
 use crate::ccl::{Duplicate, Expr, Ids, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
+/// The binders of the root cells `expr` declares: its declarations whose storage is
+/// [`crate::ccl::StorageKind::Cell`]. A cell's identity is its α-unique binder, so a local
+/// spelled like one is not one. A borrowed parameter has no storage of its own; on the
+/// inlined tree its writes name the caller's cell instead.
+pub fn root_cells(expr: &Expr) -> std::collections::HashSet<Name> {
+    fn go(expr: &Expr, out: &mut std::collections::HashSet<Name>) {
+        if let TypedExprNode::MutDecl {
+            binding, storage, ..
+        } = &expr.node
+            && storage.is_cell()
+        {
+            out.insert(binding.name.clone());
+        }
+        expr.walk_children(|c| go(c, out));
+    }
+    let mut out = std::collections::HashSet::new();
+    go(expr, &mut out);
+    out
+}
+
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter
 /// the body writes, feeds or passes on with `&`, or from a place annotation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,8 +38,8 @@ pub enum ParameterMode {
 pub enum PlaceKind {
     /// An induction `Mut(V)`.
     Mutable,
-    /// A transactional `Mut(V, Txn)`.
-    Transactional,
+    /// A root cell.
+    Cell,
     /// A `Feed(T)`.
     Deferred,
 }
@@ -27,14 +47,12 @@ pub enum PlaceKind {
 impl PlaceKind {
     /// Whether one call may hold this place at most once: its writes overwrite.
     pub fn is_exclusive(self) -> bool {
-        matches!(self, Self::Mutable | Self::Transactional)
+        matches!(self, Self::Mutable | Self::Cell)
     }
 
-    /// Whether a function may write this place through a capture: commit time orders
-    /// transactional writes, and contributions to a Feed need no order. An induction
-    /// variable's writes need their position in its history.
+    /// Whether this binding class admits captured writes.
     pub fn allows_captured_writes(self) -> bool {
-        matches!(self, Self::Transactional | Self::Deferred)
+        matches!(self, Self::Cell | Self::Deferred)
     }
 }
 
@@ -62,7 +80,7 @@ pub struct Place {
     pub root: Name,
     pub occurrence: Occurrence,
     pub path: Vec<Projection>,
-    /// Type of the root of a typed projected loan, whose type is that of its leaf.
+    /// Type of the root when the loan selects a field or lends a cell's content.
     pub root_ty: Option<Box<Type>>,
 }
 
@@ -133,7 +151,7 @@ impl Place {
                 ids.of_copy(self.occurrence.id()),
                 TypedExprNode::Var(self.root.clone()),
             )
-            .with_ty(ty.clone());
+            .with_ty(self.root_ty.as_deref().unwrap_or(ty).clone());
         }
         let _g = crate::ccl::provenance::enter(
             self.occurrence.id(),

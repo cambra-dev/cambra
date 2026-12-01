@@ -824,7 +824,7 @@ where
             .boxed();
         let call_args = call_arg_list.clone().map(PostfixOp::Call).boxed();
         // A subscript index is a comma-separated list: a single element is
-        // the index itself (`xs[0]`); several become a tuple (`Mut(Int, Txn)`
+        // the index itself (`xs[0]`); several become a tuple (`Cell(Int, Inventory)`
         // — the multi-argument type-annotation form), matching Python's
         // `a[i, j]` tuple-index convention.
         let subscript = bracketed_expr
@@ -3147,7 +3147,7 @@ enum AssignTail {
     /// `:= value` — a bare mutable assignment (`MutAssign` with no annotation).
     MutPlain(Spanned<Expr>),
     /// `: ty := value` / `<: ty := value` — an annotated mutable assignment
-    /// (`MutAssign` carrying the annotation, e.g. `Mut(V, Txn)`).
+    /// (`MutAssign` carrying the annotation, e.g. `Cell(V)`).
     MutAnnotated(TypeAnnotation, Spanned<Expr>),
     Aug(AugOp, Spanned<Expr>),
     Define(Spanned<Expr>),
@@ -5527,7 +5527,7 @@ mod tests {
     fn mutable_assignment_annotated() {
         // `x: Mut(Int) := 0` — the annotation still rides `:=` (carrying the
         // value type / domain), it's just no longer required to signal
-        // mutability. (Two-arg `Mut(Int, Txn)` is a transactional/top-PR form.)
+        // mutability.
         let m = parse_m("x: Mut(Int) := 0\n");
         assert!(matches!(
             m.body[0].node,

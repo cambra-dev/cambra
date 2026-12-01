@@ -18,7 +18,8 @@ first: forall (A, T <: {A, ..}) T => A = head
 reqs, resps = serve(8080, 'GET', "/count")
 
 @LoadFrom(previous)
-total: Mut(Int, Txn)
+initial_total: Int
+total: Cell(Int) := initial_total
 
 events: Feed(_)
 events << `seen(1)

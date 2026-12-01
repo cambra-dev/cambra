@@ -4,7 +4,7 @@
 //!
 //! A transaction is lowered exactly like an induction mutation loop
 //! (`ExprStmt(For{target, iter, block}, continuation)`); the *only* structural
-//! difference is that its `MutWrite`s target `Mut(V, Txn)` stores, which
+//! difference is that its `MutWrite`s target cells, which
 //! `transact_phase` recognizes (by the mutable variable's registered base name) and routes
 //! to the commit engine rather than the induction store. A standalone
 //! transaction is one commit over a synthesized singleton source. Writes and
@@ -153,7 +153,7 @@ fn lower_tx_block(
 }
 
 /// Build the block's statement chain right-to-left. Assignments to
-/// transactional mutable variables become `MutWrite` markers (reads stay bare `Var`
+/// root cells become `MutWrite` markers (reads stay bare `Var`
 /// snapshots); `if cond:` guards and `match` dispatch become `Case` (an `if`
 /// without an `else` carries the deny branch); other assignments are
 /// per-iteration `Let`s.
@@ -184,6 +184,7 @@ fn lower_tx_block_scoped(
     valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(stmts)?;
     // Multiple `if` guards, `elif` chains, `else` branches and `match` arms are all
     // supported: `transact_phase`'s path walk scopes each write to its own
     // control-flow path, rejoins each key with a carry-forward `Case`, and commits
@@ -208,7 +209,7 @@ fn lower_tx_block_scoped(
     };
     for (_, stmt) in contributing {
         chain = match &stmt.node {
-            // `balance := value` — the transactional mutable variable write. `:=` is the
+            // `balance := value` — the root cell write. `:=` is the
             // sole variable-write operator; `write_or_let` gates it (a write to a
             // mutable variable commits; a `:=` to anything else is a
             // per-transaction local `let`).
@@ -268,7 +269,7 @@ fn lower_tx_block_scoped(
                 refuse_nested_sink(target, value, stmt.span)?;
                 let assignment = AssignmentBindings::of(target, *transparency, stmt.span, ctx)?;
                 for name in assignment.names() {
-                    if !ctx.is_shadowed(&name) && ctx.is_transactional_mut_var(&name) {
+                    if ctx.is_root_cell(&name) {
                         return Err(LoweringError::unsupported(
                             stmt.span,
                             format!(
@@ -428,7 +429,7 @@ fn lower_tx_tail(
 /// name shadowed by an inner binder is a genuine local → a per-transaction
 /// `Let`). Mutability carries no lowering registry, so the target is *not*
 /// classified here: `transact_phase` reads the `Mut(…)` type and routes each
-/// write — a transactional mutable variable joins the atomic commit decision; an
+/// write — a root cell joins the atomic commit decision; an
 /// induction accumulator is lifted onto the enclosing loop as its own recurrence
 /// (the two run on independent domains). A write to something that is not a
 /// mutable variable is refused where inference emits the write, not here.

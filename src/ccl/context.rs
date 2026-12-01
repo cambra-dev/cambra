@@ -1213,8 +1213,8 @@ impl GlobalContext {
     /// discarding the previous compilation's lowering state.
     ///
     /// A fresh context rather than a reused one because everything else
-    /// `LoweringContext` accumulates (synthetic-name counter, transactional
-    /// variables, mutable-parameter functions) is per-pass, and carrying it into
+    /// `LoweringContext` accumulates (synthetic-name counter, root
+    /// cells, mutable-parameter functions) is per-pass, and carrying it into
     /// a second pass would let one version's declarations leak into the next.
     fn seed_lowering(&mut self) {
         self.lowering = self.sources_and_sinks.seed_lowering_context();
@@ -2026,14 +2026,13 @@ fn invalid_tree(ir: &Expr, boundary: &str, errs: &impl std::fmt::Debug) -> ! {
 ///   a read, a write, or a `Begin` once inlined.
 fn check_transact_rejections(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
     blame: &Blame<'_>,
 ) -> Result<(), Vec<CompileError>> {
     let reject = |error: Located<String>| blame.unsupported(error, Some(expr));
-    transact_phase::check_no_induction_only_transactions(expr, txn_mut_vars).map_err(reject)?;
-    transact_phase::check_no_guarded_induction_write_in_block(expr, txn_mut_vars)
-        .map_err(reject)?;
-    transact_phase::check_no_induction_write_reading_past_a_write(expr, txn_mut_vars)
+    transact_phase::check_no_induction_only_transactions(expr, root_cells).map_err(reject)?;
+    transact_phase::check_no_guarded_induction_write_in_block(expr, root_cells).map_err(reject)?;
+    transact_phase::check_no_induction_write_reading_past_a_write(expr, root_cells)
         .map_err(reject)?;
     transact_phase::check_await_final_linearity(expr).map_err(reject)
 }
@@ -2398,6 +2397,7 @@ fn recover_rejected_runs(tree: &mut Expr, runs: &RunSites, rejected: &HashSet<Sp
                     binding,
                     init,
                     body,
+                    ..
                 } => {
                     let mut binding = binding.duplicate();
                     binding.ty = Type::Hole;
@@ -3451,7 +3451,7 @@ fn run_passes(
         .map_err(|error| blame.channelize(error, ctx.lowering_ctx()))?;
 
     // Transactional slice of the unified phase: rewrite every `with begin():`
-    // writer of a `Mut(_, Txn)` mutable variable into a `get_prev_txn`-guarded `LetRec`
+    // writer of a root cell into a `get_prev_txn`-guarded `LetRec`
     // (histories + commit records over the commit domain), which
     // `planning::plan_loops` destructures into the `Transact{…, Txn}` node
     // op-conversion compiles to the commit engine — unifying the transaction and
@@ -3459,27 +3459,27 @@ fn run_passes(
     // `mut_elim` so the induction phase never sees a transaction loop. See
     // src/ccl/design/mutability.md.
     //
-    // Being a transactional variable is the `Mut(_, Txn)` type; identity is the α-unique
+    // A root cell is a declaration whose storage is `Cell`; its identity is its α-unique
     // binder `Name`. Both are read off the *inlined, typed* tree — so a
     // cross-function writer's mutable variables (its `transfer(a, b)` writes already
     // beta-reduced to name `a`/`b`) are seen, and an unrelated local merely spelled
     // like a mutable variable is not (its binder is a distinct `Name`). This replaces the
     // lowering-time base-name registry.
-    let txn_mut_vars = transact_phase::collect_txn_mut_vars(&expr);
+    let root_cells = crate::ccl::place::root_cells(&expr);
     // Before the user-facing checks: after exception elimination, a write following a
     // statement that may raise sits under the arm where it did not, which
     // `check_no_guarded_induction_write_in_block` would report as a branch the user wrote.
-    transact_phase::refuse_uncompiled_aborting_blocks(&expr, &txn_mut_vars)
-        .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &txn_mut_vars))
+    transact_phase::refuse_uncompiled_aborting_blocks(&expr, &root_cells)
+        .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &root_cells))
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     // A transactional writer reaching a `with begin():` block via a function call
     // is a nested transaction — the callee's inlined `For` would otherwise be
     // silently absorbed into the outer block's read-your-writes env, dropping its
     // commit. Reject it before the phase strips the sites.
-    check_transact_rejections(&expr, &txn_mut_vars, &blame)?;
+    check_transact_rejections(&expr, &root_cells, &blame)?;
     transact_phase::refuse_valued_blocks_under_lambdas(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
-    transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &txn_mut_vars)
+    transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &root_cells)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
@@ -3493,7 +3493,7 @@ fn run_passes(
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
         mut_elim::prepare_mutable_writes(&mut expr);
-        transact_phase::run(expr, &txn_mut_vars)
+        transact_phase::run(expr, &root_cells)
     })
     .map_err(|error| blame.unsupported(error, None))?;
     settle(
@@ -4454,7 +4454,7 @@ Error: lowering error
         "#}, "x", 1)]
     #[case::used_after_await_final(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a + x
@@ -4465,7 +4465,7 @@ Error: lowering error
     )]
     #[case::used_after_await_final_with_caret_operators(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a ^+ x

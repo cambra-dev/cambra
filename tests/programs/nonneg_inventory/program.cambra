@@ -5,7 +5,7 @@
 # the guard must make this program ill-typed, not make the store go negative
 # at runtime.
 
-inventory: Mut(Map(String, {Int where _ >= 0}), Txn) := ["tee": 5]
+inventory: Cell(Map(String, {Int where _ >= 0})) := ["tee": 5]
 
 def reserve(sku: String, qty: Int) => Bool requires Transaction:
     assert qty > 0

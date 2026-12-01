@@ -2486,7 +2486,7 @@ Incompatible annotations are reported as `AnnotationMismatch`; filling does not 
 
 An annotation on `:=` must be an exact history annotation. `check_mut_decl_annotation` rejects a
 plain value annotation `𝑥 : 𝑉 := 𝑒` and a bounded history annotation `𝑥 <: Mut(𝑉) := 𝑒`.
-`mut_param_history_type` also rejects a bounded borrowed parameter.
+`mut_parameter_type` also rejects a bounded borrowed parameter.
 
 The binder denotes the read/write place, whose value and domain are invariant. A bound on that
 place is not a bound only on future stored values. Distributing the marker into
@@ -5243,9 +5243,9 @@ them:
 | `Source` | `ObserveWorld` |
 | `Reading` | `ObserveWorld` |
 | a sink binding's `Defer` (`lower::SINK_BINDING`) | `AffectWorld` |
-| the declaration of a transactional variable 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteTxn(𝑥)` |
+| the declaration of a root cell 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteTxn(𝑥)` |
 | an exported function appending to the private feed 𝑓 | `Append(𝑓)` |
-| a value read of a transactional variable 𝑥 | `ReadTxn(𝑥)` and `Transaction` |
+| a value read of a root cell 𝑥 | `ReadTxn(𝑥)` and `Transaction` |
 | a value read of an induction variable 𝑥 | `Read(𝑥)` |
 | a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadTxn(𝑎)` and `WriteTxn(𝑎)` when 𝑎 is transactional |
 | a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
@@ -5262,7 +5262,7 @@ names (`CapabilityVar::in_scope`). A function type's variable is minted outside 
 body's variables inside it, so what names a variable the body binds, its parameters included, stays
 out of the function's type. A node's variable is minted at the node, so a `MutDecl` or `let` node's
 variable does not hold what names its own binder. The root scope binds each run-owned variable, a
-public feed or a declared transactional variable, before emission mints anything
+public feed or a declared root cell, before emission mints anything
 (`InferCtx::enter_run_owned`): it is in every telescope, and no scope ends its history. A copy of a
 capability variable stands where a copy of an `InferVar` minted beside it does
 (`FreshenCache::copied_telescope`). A borrowed parameter is an ordinary binder of its function: its
@@ -5270,12 +5270,12 @@ function's type does not name it, a function nested in the body does, and the ca
 capability for the place it lends (`emit::borrowed_arguments`). A `MutDecl` binder is declared, not
 a parameter (`Typing::declare_mutable`). What a read, a write or a written clause records of a
 variable is read off its binding while its binder's code is emitted (`InferCtx::places`).
-`InferCtx::record_capability` records a read or a write of a transactional variable, a declared one
-or a `Mut(V, Txn)` parameter, as `ReadTxn(𝑥)` or `WriteTxn(𝑥)` (`InferCtx::of_family`), which belong
-to the run, so no scope discharges them; a `Mut(V)` parameter's is `Read(𝑥)` or `Write(𝑥)`. Lowering
-refuses a transactional variable declared in a function body, so every declared transactional binder
-is bound at the module's top level. A written `Read(𝑥)` or `Write(𝑥)` naming a transactional
-variable is refused (`InferError::ClauseNamesNoVariable`).
+`InferCtx::record_capability` records `ReadTxn(𝑥)` or `WriteTxn(𝑥)` for a cell
+(`InferCtx::of_family`). A cell belongs to its run, so the capabilities outlive their lexical
+scope. A `Mut(V)` parameter records `Read(𝑥)` or `Write(𝑥)`. Lowering
+refuses a cell declared in a function body, so every declared transactional binder
+is bound at the module's top level. A written `Read(𝑥)` or `Write(𝑥)` naming a root
+cell is refused (`InferError::ClauseNamesNoVariable`).
 
 **A capability names the place variable it acts on.** A place never travels: a binding, a
 product or a projection of one reads its value, and a function reaches a caller's place only
@@ -5438,7 +5438,7 @@ type, since the target's capability variables are minted outside the scopes the 
 so hold nothing naming their variables. That telescope is the root's
 for the run's state, which binds only run-owned variables, and the one the function stands in for a
 `Mut` or `Feed` parameter. A `Transaction` the top level requires is supplied by nothing, since only a block's
-body supplies one, so each read or write of a transactional variable that no block encloses,
+body supplies one, so each read or write of a root cell that no block encloses,
 directly or through a call, is refused at the node it entered the top level at
 (`InferError::TransactionOutsideBlock`). A block whose body causes nothing does nothing, and is
 refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
@@ -5579,7 +5579,7 @@ type can be a parameter's, a result's, a `let`'s or a mutable variable's declara
 predicate requires is required where the type is written, and a bound on its root's variable
 refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a child of its lambda,
 and its variable reaches the function's type beside the body's, since each call supplies what the
-parameter types read (`Typing::function_body`). A predicate's read of a transactional variable
+parameter types read (`Typing::function_body`). A predicate's read of a root cell
 records `Transaction` and no `ReadTxn`: the type is one per version, a transaction supplies the
 version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
 "Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type

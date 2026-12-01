@@ -1547,8 +1547,8 @@ mod tests {
 
         let source = if transactions {
             indoc::indoc! {"
-                a: Mut(Int, Txn) := 0
-                b: Mut(Int, Txn) := 0
+                a: Cell(Int) := 0
+                b: Cell(Int) := 0
                 for x in [1, 2, 3]:
                     with begin():
                         a := a + x
@@ -1729,7 +1729,7 @@ mod tests {
             initial := 0
             for x in [1, 2, 3, 4]:
                 initial += x
-            total: Mut(Int, Txn) := initial
+            total: Cell(Int) := initial
             for r in [1, 2]:
                 with begin():
                     total := total - r
@@ -1758,7 +1758,7 @@ mod tests {
             .join(",");
         let source = formatdoc! {"
             xs = [{values}]
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in xs:
                 with begin():
                     t := t + max([x * k for k in [1, 2, 3]])

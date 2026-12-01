@@ -612,7 +612,7 @@ fn refused(#[case] code: &str, #[case] needle: &str) {
 // block's site cannot carry yet.
 #[case::a_loop_of_blocks_an_exception_escapes(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         r = try:
                 for x in [1, 2]:
@@ -646,7 +646,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     check_sink(
         indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             try:
                 with begin():
                     pool := pool - 5
@@ -1019,7 +1019,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_scalar(
         &format!("{defs}{code}\nawait_final(pool)"),
@@ -1116,7 +1116,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_scalar(&format!("{defs}{code}"), Value::Int(expected));
 }
@@ -1158,14 +1158,14 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         except Int as e:
             out << 0 - e
     out
-"}, "sends output and mentions no transactional variable is not compiled yet")]
+"}, "sends output and mentions no root cell is not compiled yet")]
 fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
     let defs = indoc! {"
         def check(v):
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
     "};
     check_compile_error(&format!("{defs}{code}"), needle);
 }
@@ -1180,7 +1180,7 @@ fn escaping_a_reading_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1208,7 +1208,7 @@ fn escaping_a_block_sends_no_output() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = try:
@@ -1256,7 +1256,7 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
             if v > 15:
                 raise v
             v
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out = test_sink()
     "};
     check_sink(&format!("{defs}{code}"), expected);
@@ -1267,7 +1267,7 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
 fn a_clause_inside_a_block_feeds() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 30]:
                 with begin():
@@ -1292,7 +1292,7 @@ fn a_try_ends_a_block_in_value_position() {
                 if v > 15:
                     raise v
                 v
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20, 5]:
                 got = with begin():

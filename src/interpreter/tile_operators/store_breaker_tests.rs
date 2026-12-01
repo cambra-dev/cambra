@@ -201,7 +201,7 @@ fn a_morsel_whose_positions_have_not_arrived_steps_nothing() {
 /// and then 20, writer 1 takes 5. Consuming writer 0 first commits 10 and 20 before 5.
 const TWO_WRITERS: &str = indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [10, 20]:
         with begin():
             pool := pool - r

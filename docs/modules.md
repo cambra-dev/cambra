@@ -945,7 +945,7 @@ and a node's spans in a std module's file do not ship.
 ## Worked example: two storefronts and an audit log
 
 The example uses private Feed declarations, exported collection reads, an input function that
-writes a transactional variable, and complete HTTP response comprehensions. The deployment supplies
+writes a root cell, and complete HTTP response comprehensions. The deployment supplies
 its order-body decoder as a function parameter; HTTP transport supplies UTF-8 Strings
 ([chl-spec.md, "7.3 Sources"](chl-spec.md#73-sources)).
 
@@ -971,7 +971,7 @@ pub Event = {app: String, event: String}
 import std::http
 import audit_api use Event
 
-log: Mut(List(Event), Txn) := []
+log: Cell(List(Event)) := []
 
 pub def receive(events):
     for e in events:
@@ -1003,7 +1003,7 @@ items: Map(String, catalog::Item) = [
     "tee": (catalog::price=25, catalog::cost=11),
     "mug": (catalog::price=12, catalog::cost=5),
 ]
-stock: Mut(Map(String, Int), Txn) := ["tee": 500, "mug": 200]
+stock: Cell(Map(String, Int)) := ["tee": 500, "mug": 200]
 _events: Feed(Event)
 pub events = _events
 
@@ -1101,7 +1101,7 @@ the [Implementation stack](#implementation-stack).
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
   part of the inferred type, so a use that fails it is rejected at the use.
 - **Refinements over mutable state.** A refinement whose predicate reads a mutable variable,
-  `{String where _ in stock.keys()}` over `stock: Mut(Map(String, Int), Txn)`, names a key set that
+  `{String where _ in stock.keys()}` over `stock: Cell(Map(String, Int))`, names a key set that
   changes with each commit. The compiler cannot name a mutable map's key set in a type today, in one
   file or several. Needed for a per-run type such as `InStock` ([chl-spec.md, "9.7 Importing
   asserts a shareable module"](chl-spec.md#97-importing-asserts-a-shareable-module)).

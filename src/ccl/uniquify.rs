@@ -405,6 +405,7 @@ impl Uniquifier {
                 binding,
                 init: e,
                 body,
+                ..
             } => {
                 self.expr(e);
                 self.binding_tys(binding);

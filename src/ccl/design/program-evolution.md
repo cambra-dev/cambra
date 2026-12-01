@@ -879,12 +879,12 @@ held for `x`, read once when the replacement takes over ([chl-spec, "8.8
 
 ```python
 # v1
-qty: Mut(Map(String, Int), Txn) := Map::empty
+qty: Cell(Map(String, Int)) := Map::empty
 
 # v2
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k: q * 10000 for k, q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 `x` is a name the predecessor declared, so the version being compiled need not declare it. Renaming
