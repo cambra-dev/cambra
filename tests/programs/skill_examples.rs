@@ -11,10 +11,11 @@ use std::{collections::BTreeSet, fs, path::Path, path::PathBuf};
 use super::common::{expect_scalar, expect_scalar_file, expect_stdin_file};
 use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_port};
 
-/// Run `test` on a thread with a 16 MB stack. Compiling an example recurses deeper than a debug
-/// build's 2 MB test thread holds: several passes, `ccl_utils::reduce_application` and exception
-/// elimination's `elim` among them, recurse without `stacker::maybe_grow`. The `cambra` binary
-/// compiles on its 8 MB main thread and does not overflow.
+/// Run `test` on a thread with a 16 MB stack. Compiling `inventory_service.cambra` recurses deeper
+/// than a debug build's 2 MB test thread holds: exception elimination's `elim` recurses without
+/// `stacker::maybe_grow`. An overflow aborts the whole test binary, so every example compiled in
+/// process runs here. The `cambra` binary compiles on its 8 MB main thread and does not overflow.
+/// The overflow is a compiler defect.
 fn on_large_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
@@ -46,7 +47,7 @@ fn sales_report() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/.claude/skills/cambra-coding/examples/sales_report.cambra"
             )),
-            r#"(by_customer: Function [ "ada" -> 1215, "bo" -> 1500 ], largest: 1500)"#,
+            r#"(by_customer: Function [ "ada" -> 1215, "bo" -> 1500, "cy" -> 0 ], largest: 1500)"#,
         );
     });
 }

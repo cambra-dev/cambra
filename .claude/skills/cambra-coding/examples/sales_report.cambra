@@ -3,7 +3,7 @@
 # Shows: records, variant tags, `map`, an `Option` lookup, a nominal type with a method, a refined
 # parameter, a join, `groupby` and a generator.
 #
-# Result: (by_customer: Function [ "ada" -> 1215, "bo" -> 1500 ], largest: 1500)
+# Result: (by_customer: Function [ "ada" -> 1215, "bo" -> 1500, "cy" -> 0 ], largest: 1500)
 
 # A record value is `(field=value)`. Braces are type syntax only: `{name: String}` is the type of
 # `(name="ada")`. A tag (`gold) is a variant arm; it needs no declaration.
@@ -45,27 +45,26 @@ def unit_price(sku: String) => Cents:
         case Option::none:
             Cents::new(0)
 
-def discount(tier) => {Int where 0 <= _ and _ <= 100}:
+# A `match` on a tag takes one arm per tag. `10` is proven in range where it is written, so the call
+# of `percent_off` is accepted; `price.percent_off(150)` would be rejected.
+def tier_price(tier, price: Cents) => Cents:
     match tier:
-        case `gold: 10
-        case `basic: 0
+        case `gold: price.percent_off(10)
+        case `basic: price
 
 # A comprehension is the query language: two `for` clauses with an equality guard compile to a
-# hash join. Order 9 matches no customer and drops out. The result is a bag: nothing about it is
-# ordered, so no code may depend on which line comes first.
+# hash join, and any other guard filters. Order 9 matches no customer and drops out. The result is a
+# bag: nothing about it is ordered, so no code may depend on which line comes first.
 lines = [
-    (name=c.name, total=unit_price(o.sku).percent_off(discount(c.tier)).extract() * o.qty)
+    (name=c.name, total=tier_price(c.tier, unit_price(o.sku)).extract() * o.qty)
     for c in customers
     for o in orders
     if c.id == o.customer
 ]
 
-# A guard filters. cy's only line is unpriced, so cy drops out here.
-paid = [l for l in lines if l.total > 0]
-
 # `groupby(c, key)` maps each key to its group. A comprehension over it keeps the keys, so this is a
-# map from name to that customer's revenue, not a list.
-by_customer = [sum([l.total for l in g]) for g in groupby(paid, \l -> l.name)]
+# map from name to that customer's revenue, not a list. cy's only line is unpriced, so cy maps to 0.
+by_customer = [sum([l.total for l in g]) for g in groupby(lines, \l -> l.name)]
 
 # A `def` containing `yield` is a generator: its result is the bag of what it yields. Today the body
 # must be one top-level `for`.

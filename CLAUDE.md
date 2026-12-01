@@ -310,7 +310,7 @@ update the example and its comments in the same change. Also update the skill wh
   "The model" and `references/reload.md` state them for authors, and the example comments quote
   inferred contracts.
 - add, rename or remove a builtin, a std module or a library function (`SURFACE_BUILTINS` in
-  `chl-parser/src/builtins.rs`, `stdlib/`, sources and sinks such as `http_serve`) — the skill
+  `chl-parser/src/builtins.rs`, `stdlib/`, sources and sinks such as `std::http`) — the skill
   tells authors what exists, and `references/python-habits.md` lists what is missing;
 - change the grammar, a keyword, or a lowering refusal's wording — the habits table quotes each
   diagnostic, and the skill's rows go stale silently.
@@ -318,8 +318,9 @@ update the example and its comments in the same change. Also update the skill wh
 The skill is user-facing: agents read it to write CHL, and its readers can't see the compiler's
 source. When you change it:
 - **State the language, not this compiler's defects.** A known compiler bug, a crash, a hang, a
-  slow compile, or the shape that works around one does not go in the skill or its examples. Track
-  it as an issue in the vault, and fix the compiler. An example that hits one is replaced, not
+  slow compile, or the shape that works around one does not go in the skill or its examples. Pin
+  it with a test and fix the compiler: `#[should_panic]` on the failure, or `#[ignore]` where a
+  run would abort the test binary or slow the suite. An example that hits one is replaced, not
   annotated.
 - **Say what is missing plainly.** Name a feature that doesn't exist and what to write instead.
   Don't promise a `[Planned]` design or describe one as if it worked.

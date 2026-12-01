@@ -9,9 +9,9 @@ import pricing use Money
 # A parameter takes its value from each `run` statement's keyword arguments.
 param fee: Int
 
-# A public mutable variable is always `Txn`. Other modules read and write it as `run_name::balance`
-# inside a `with begin():` block. An induction variable (`x := …` without `Txn`) cannot be public.
-pub balance: Mut(Int, Txn) := 0
+# A mutable variable or a feed is never `pub`: state stays private to its module, and other modules
+# reach it through the functions the module exports.
+balance: Mut(Int, Txn) := 0
 
 for amount in [100, 250]:
     with begin():
@@ -19,8 +19,15 @@ for amount in [100, 250]:
 
 # A public function over private state is how a module limits what others may do to it. This one
 # writes `balance`, so it requires `Transaction` and runs inside its caller's block. The interface
-# `cambra check ledger.cambra` prints states its contract:
-#   pub refund: Int => Int requires Transaction, ReadTxn(balance) causes WriteTxn(balance)
+# `cambra check ledger.cambra` prints states its contract, with the module's private state written
+# `Module::*`:
+#   pub refund: Int => Int requires Transaction, ReadTxn(Module::*) causes WriteTxn(Module::*)
 pub def refund(n: Int):
     balance -= n
     n
+
+# `await_final(x)` is the value of `x` once every block that may write it has finished, the callers'
+# blocks included. It is the only read of a final `Txn` value, it stands outside every block, and
+# nothing names `x` after it.
+pub def closing():
+    await_final(balance)

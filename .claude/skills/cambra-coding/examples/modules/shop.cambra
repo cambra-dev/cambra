@@ -14,6 +14,6 @@ for r in [10]:
     with begin():
         eu::refund(r)
 
-# `await_final(x)` is the value of `x` once every block that may write it has finished. It is the
-# only read of a final `Txn` value, it stands outside every block, and nothing names `x` after it.
-await_final(eu::balance) + await_final(us::balance)
+# Each run answers from its own state: `eu::closing()` reads `eu`'s `balance`, after the refund
+# above.
+eu::closing() + us::closing()

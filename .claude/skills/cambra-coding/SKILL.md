@@ -48,10 +48,17 @@ implemented, or syntax copied from a program that does not compile.
   runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
   read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
-- **Output is a feed.** `out: Feed(_)` then `out << v`. An HTTP reply is `resps << v` in the loop
-  over that route's requests. A `<<` inside a block is sent only if the block commits
-  ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
-- **A program's value is its last expression.** A program with any sink, `http_serve` included,
+- **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
+  so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if the
+  block commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
+- **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
+  `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
+  ([Places and values](../../../docs/chl-spec.md#places-and-values)).
+- **An HTTP route is one run of `std::http`.**
+  `run std::http(port="8080", method="POST", path="/echo") as route` takes string constants.
+  `route::requests` holds the request bodies. Feed each reply to a feed in the loop over them, and
+  pass that feed to `route::respond(…)` ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
+- **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
 - **A function's type states its capabilities.** `requires` lists what a call takes from where it
@@ -64,7 +71,8 @@ implemented, or syntax copied from a program that does not compile.
   ([6.9 Capabilities](../../../docs/chl-spec.md#69-capabilities)).
 - **A file is a module.** `import` brings in a shareable module's `pub` members; `run` starts a
   module that holds state or serves routes, once per `run` statement. A module whose top level
-  writes `Txn` state is run, never imported ([9. Modules](../../../docs/chl-spec.md#9-modules)).
+  writes `Txn` state is run, never imported. A `Mut` or `Feed` declaration is never `pub`: a module
+  exports functions over its state ([9. Modules](../../../docs/chl-spec.md#9-modules)).
 
 ## Read an example before writing
 
@@ -76,7 +84,7 @@ each one, so they compile on main. Read the one closest to the task first:
 | [sales_report.cambra](examples/sales_report.cambra) | records, tags, `map` and `Option` lookup, a nominal type with a method, a refinement, a join, `groupby`, a generator |
 | [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's block and the contract inferred for it, `raise`/`try`, a block's value as the reply |
 | [command_stream.cambra](examples/command_stream.cambra) | `stdin()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
-| [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, `pub` state and the contract of a function over it, `await_final` across runs |
+| [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, private state behind `pub` functions and the contract of one, `await_final` |
 
 [references/python-habits.md](references/python-habits.md) maps each Python habit to its CHL form
 and the diagnostic main prints for it; look a diagnostic up there. Hot reload, `@LoadFrom` and the
