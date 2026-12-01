@@ -2006,6 +2006,7 @@ fn close_requirements(
                     let mut positions = order.positions.clone();
                     close_type(solver, &mut positions, memo, read);
                     return r.closed(
+                        solver,
                         positions,
                         crate::ccl::capabilities::Capabilities::none(),
                         satisfied,
@@ -2021,6 +2022,7 @@ fn close_requirements(
                 let mut positions = order.positions.clone();
                 close_type(solver, &mut positions, memo, read);
                 let done = r.closed(
+                    solver,
                     positions,
                     crate::ccl::capabilities::Capabilities::known(capabilities),
                     satisfied,
@@ -5645,6 +5647,7 @@ mod tests {
         let int = Type::Base(BaseType::Int);
         let string = Type::Base(BaseType::String);
         let r = Requirement::orderable_if_required_by(
+            solver,
             int.clone(),
             Capabilities::none(),
             NodeId::PLACEHOLDER,
@@ -5683,6 +5686,7 @@ mod tests {
         let solver = &mut Solver::new();
         let ty = crate::ccl::infer::solver::fresh_var(solver, 0);
         let mut item = Capability::Requires(Requirement::orderable_if_required_by(
+            solver,
             ty.clone(),
             Capabilities::none(),
             NodeId::PLACEHOLDER,

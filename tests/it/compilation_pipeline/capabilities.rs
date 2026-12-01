@@ -59,6 +59,16 @@ fn raising_a_function_with_an_ordering_requirement_reports_an_error() {
     assert!(errors.contains("holds a function"), "{errors}");
 }
 
+#[test]
+fn a_trait_function_with_a_conditional_requirement_prints_its_clause() {
+    let interface = interface_of(indoc! {"
+        pub trait Each(C):
+            Writes <: Effect
+            def each(P, c: C, xs: P |=> Int) => Int requires OrderableIfRequiredBy(P, Writes) causes Writes
+    "});
+    assert!(interface.contains("OrderableIfRequiredBy"), "{interface}");
+}
+
 /// The errors checking `code` as a module reports, rendered.
 fn errors_of(code: &str) -> String {
     match check_program(&mut GlobalContext::default(), &program(code, &[])) {
