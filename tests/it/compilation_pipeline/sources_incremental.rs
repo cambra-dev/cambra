@@ -2020,6 +2020,17 @@ fn a_constant_arm_waits_for_its_constant_after_a_filtered_batch(#[case] code: &s
     );
 }
 
+/// Both readers drain the first item before the source adds another to the same group.
+#[test]
+fn a_shared_streamed_group_accepts_another_item_after_release() {
+    let code = indoc! {r"
+        xs = groupby(source1(), \x -> x // 10)
+        sum([sum(g) for g in xs]) + sum([sum(g) for g in xs])
+    "};
+    let tile = run_in_batches(code, &[(&[(0, 5)], 0), (&[(1, 6)], 1)]);
+    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![22])));
+}
+
 /// A group arriving below one already held: a groupby over a stream opens groups in
 /// whatever order their keys first appear, so what it holds is not a prefix of its groups,
 /// and a release naming everything below the last one held would release a group before

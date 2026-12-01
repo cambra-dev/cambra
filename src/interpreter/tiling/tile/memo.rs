@@ -133,9 +133,13 @@ impl Tile {
         }
 
         if let Some(nested) = NestedAppend::prepare(self, &incoming, projection, tiling) {
-            self.merge(incoming);
-            // merge already compacts earlier statements. Readers projecting below a
-            // newly closed ancestor still need the child statement recorded by settle.
+            if self.can_concatenate_finished_rows(&incoming, projection) {
+                self.append_keys(incoming, true);
+            } else if self.append_nested_items(&mut incoming).is_none() {
+                self.merge_part(incoming, true);
+            }
+            self.drop_covered_completion();
+            // A read below a newly closed ancestor still needs the child statement from settle.
             return unreleased(nested.settle(self, tiling));
         }
 
@@ -150,6 +154,71 @@ impl Tile {
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
         guard_minus(&arrived.union(&self.statements_guard(0)), &known)
+    }
+
+    /// Insert new leaf items under their physical parent rows. A repeated parent can
+    /// retain just its completion statement after a reader releases its last item.
+    fn append_nested_items(&mut self, incoming: &mut Tile) -> Option<()> {
+        let (
+            Self::DataFunction {
+                domain: parents,
+                codomain: items,
+                domain_predicate: known,
+                deleted,
+                keys_follow_beneath: follow,
+                ..
+            },
+            Self::DataFunction {
+                domain: added_parents,
+                codomain: added_items,
+                domain_predicate: stated,
+                deleted: added_deleted,
+                keys_follow_beneath: added_follow,
+                ..
+            },
+        ) = (self, incoming)
+        else {
+            return None;
+        };
+        if parents.is_empty()
+            || follow != added_follow
+            || !deleted.is_empty()
+            || !added_deleted.is_empty()
+        {
+            return None;
+        }
+        if items.dense_item_runs(parents.len())?
+            != added_items.dense_item_runs(added_parents.len())?
+        {
+            return None;
+        }
+        items.append_item_runs(parents, added_items, added_parents)?;
+        *known = known.union(stated);
+        Some(())
+    }
+
+    /// Whole rows whose UInt keys are disjoint from the cache can be concatenated.
+    /// Check the physical keys too: an earlier partial delivery may already hold a row.
+    fn can_concatenate_finished_rows(&self, incoming: &Tile, projection: &Projection) -> bool {
+        let (
+            Self::DataFunction {
+                domain: ColumnValue::UInts(held),
+                ..
+            },
+            Self::DataFunction {
+                domain: ColumnValue::UInts(added),
+                ..
+            },
+            Projection::Keys { level, keys },
+        ) = (self, incoming, projection)
+        else {
+            return false;
+        };
+        level.index() == 0
+            && !added.is_empty()
+            && matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
+            && added.iter().all(|&key| keys.contains(&Value::UInt(key)))
+            && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
     }
 
     /// Previously held facts relevant to this delivery or a row end it can establish.
@@ -438,15 +507,58 @@ impl Tile {
         let existing = fields.get_mut(name)?;
         let addition = added_fields.get_mut(name)?;
         let arrived = existing.memo_item_delta(parents, addition, added_parents, closed_parents)?;
+        existing.append_item_runs(parents, addition, added_parents)?;
+        let TileGuard::Record(mut fields) = tiling.values_at(CurryLevel::new(1)).empty_guard()
+        else {
+            unreachable!()
+        };
+        fields.insert(
+            name.clone(),
+            TileGuard::Function(FunctionGuard::Domain(arrived)),
+        );
+        Some(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+            TileGuard::Record(fields),
+        ))))
+    }
+
+    /// Dense, insert-only leaves can share the same physical append under a projected
+    /// record field or directly under a collection.
+    fn dense_item_runs(&self, parent_count: usize) -> Option<KeysFollow> {
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            row_starts,
+            deleted,
+            keys_follow_beneath,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        (row_starts.len() == parent_count
+            && deleted.is_empty()
+            && codomain.holds_plain_values(domain.len())
+            && !codomain.has_absent_fields())
+        .then_some(*keys_follow_beneath)
+    }
+
+    /// Append each incoming run to its existing parent, preserving the cached parent order.
+    /// A missing parent leaves both tiles untouched so the caller can align whole rows.
+    fn append_item_runs(
+        &mut self,
+        parents: &ColumnValue,
+        addition: &mut Tile,
+        added_parents: &ColumnValue,
+    ) -> Option<()> {
         let Tile::DataFunction {
             domain,
             codomain,
             row_starts,
             domain_predicate,
             ..
-        } = existing
+        } = self
         else {
-            unreachable!()
+            return None;
         };
         let Tile::DataFunction {
             domain: keys,
@@ -456,8 +568,12 @@ impl Tile {
             ..
         } = addition
         else {
-            unreachable!()
+            return None;
         };
+        if added_parents.is_empty() {
+            *domain_predicate = domain_predicate.union(stated);
+            return Some(());
+        }
         if parents == added_parents && domain.is_empty() {
             // The previous items have been released. The new columns already have
             // exactly the cache's row order, including empty runs.
@@ -475,8 +591,8 @@ impl Tile {
                 }
             }
         } else {
-            // Resolve every parent before changing any column: a new parent needs
-            // the record merge to align its sibling fields as well.
+            // Resolve every parent before changing either tile. A new parent needs
+            // whole-row alignment, including any sibling record fields.
             let mut incoming: HashMap<_, _> = (0..added_parents.len())
                 .map(|r| {
                     (
@@ -509,18 +625,9 @@ impl Tile {
             }
         }
         *domain_predicate = domain_predicate.union(stated);
-        let TileGuard::Record(mut fields) = tiling.values_at(CurryLevel::new(1)).empty_guard()
-        else {
-            unreachable!()
-        };
-        fields.insert(
-            name.clone(),
-            TileGuard::Function(FunctionGuard::Domain(arrived)),
-        );
-        Some(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Record(fields),
-        ))))
+        Some(())
     }
+
     /// Compute the delta of a dense, single-assignment item column before inserting it.
     fn memo_item_delta(
         &self,
@@ -529,41 +636,24 @@ impl Tile {
         added_parents: &ColumnValue,
         closed_parents: &Predicate,
     ) -> Option<Predicate> {
+        if self.dense_item_runs(parents.len())? != addition.dense_item_runs(added_parents.len())? {
+            return None;
+        }
         let Tile::DataFunction {
-            row_starts,
             domain,
-            codomain,
             domain_predicate: known,
-            keys_follow_beneath,
-            deleted,
             ..
         } = self
         else {
             return None;
         };
         let Tile::DataFunction {
-            row_starts: added_starts,
-            domain: keys,
-            codomain: values,
             domain_predicate: stated,
-            keys_follow_beneath: new_follow,
             ..
         } = addition
         else {
             return None;
         };
-        if !codomain.holds_plain_values(domain.len())
-            || !values.holds_plain_values(keys.len())
-            || codomain.has_absent_fields()
-            || values.has_absent_fields()
-            || !deleted.is_empty()
-            || keys_follow_beneath != new_follow
-        {
-            return None;
-        }
-        if row_starts.len() != parents.len() || added_starts.len() != added_parents.len() {
-            return None;
-        }
         // Items are single-assignment. Only a completion statement can also name
         // previously appended items (including a peer's items awaiting input release).
         let paths = |column: &ColumnValue| {
@@ -1052,6 +1142,104 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
+    }
+
+    #[test]
+    fn concatenating_disjoint_finished_nested_rows_matches_merging_them() {
+        let ty = keyed(keyed(integer()));
+        let mut actual = ty.empty_tile();
+        let mut reference = ty.empty_tile();
+        for key in [7, 2, 4] {
+            let keys = Predicate::point(Value::UInt(key));
+            let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys.clone());
+            let row = Tile::data_function(
+                ColumnValue::UInts(vec![key]),
+                Box::new(ints(&[1, 3], &[11, 33])),
+                keys,
+                BitSet::new(),
+            );
+            assert!(actual.can_concatenate_finished_rows(&row, &projection));
+            let delta = actual.append_unreleased(row.clone(), &projection, &ty);
+            // Everything takes the ordinary key-matching merge for the same delivery.
+            let expected = reference.append_unreleased(row.clone(), &Projection::Everything, &ty);
+            assert_eq!(delta, expected);
+            assert_eq!(actual, reference);
+            assert!(!actual.can_concatenate_finished_rows(&row, &projection));
+        }
+    }
+
+    #[test]
+    fn nested_items_append_to_their_existing_parent_runs() {
+        let groups = |parents: &[u64], starts: &[usize], keys: &[u64], values: &[i64]| {
+            Tile::data_function(
+                ColumnValue::UInts(parents.to_vec()),
+                Box::new(Tile::grouped(
+                    starts.to_vec(),
+                    ColumnValue::UInts(keys.to_vec()),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let ty = keyed(keyed(integer()));
+        let mut cache = ty.empty_tile();
+        let append =
+            |cache: &mut Tile, batch| cache.append_unreleased(batch, &Projection::Everything, &ty);
+        let close = |mut batch: Tile, parent| {
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut batch
+            else {
+                unreachable!()
+            };
+            *domain_predicate = Predicate::point(Value::UInt(parent));
+            batch
+        };
+        let check_rows = |cache: &Tile, expected: Tile| {
+            for depth in [0, 1] {
+                let level = CurryLevel::new(depth);
+                assert_eq!(cache.paths_at(level), expected.paths_at(level));
+            }
+            assert_eq!(cache.deepest_values(), expected.deepest_values());
+        };
+        append(&mut cache, groups(&[7, 9], &[0, 1], &[2, 2], &[72, 92]));
+        append(&mut cache, groups(&[7], &[0], &[4], &[74]));
+        append(&mut cache, groups(&[9, 7], &[0, 1], &[1, 1], &[91, 71]));
+        check_rows(
+            &cache,
+            groups(&[7, 9], &[0, 3], &[2, 4, 1, 2, 1], &[72, 74, 71, 92, 91]),
+        );
+
+        // A mixed delivery must reach the fallback with both tiles intact.
+        let mut mixed = groups(&[7, 11], &[0, 1], &[5, 5], &[75, 115]);
+        let before = cache.clone();
+        let original = mixed.clone();
+        assert!(cache.append_nested_items(&mut mixed).is_none());
+        assert_eq!(cache, before);
+        assert_eq!(mixed, original);
+        append(&mut cache, mixed);
+
+        // A closure without items and an item delivered with its closure both settle the parent.
+        let close_seven = close(groups(&[], &[], &[], &[]), 7);
+        assert!(!append(&mut cache, close_seven.clone()).is_empty());
+        assert!(append(&mut cache, close_seven).is_empty());
+        assert!(!append(&mut cache, close(groups(&[9], &[0], &[5], &[95]), 9)).is_empty());
+        assert_eq!(
+            cache.level_statement(),
+            Predicate::from_column_value(&ColumnValue::UInts(vec![7, 9]))
+        );
+        check_rows(
+            &cache,
+            groups(
+                &[7, 9, 11],
+                &[0, 4, 7],
+                &[2, 4, 1, 5, 2, 1, 5, 5],
+                &[72, 74, 71, 75, 92, 91, 95, 115],
+            ),
+        );
     }
 
     #[test]
