@@ -677,8 +677,9 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
    - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
-     answer's own keys where the package is larger than a morsel. Another delta of outermost keys
-     is cut at the memo's cached keys (`MemoProducer::morsels`).
+     answer's own keys where the package is larger than a morsel. Otherwise, a delta naming finite
+     runs of outermost unsigned positions is cut from those runs alone, into at most 64 packages.
+     Other deltas stay whole.
    - A package of one field of some rows is pushed as one package, uncut.
    - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
      completes a row pushes the row's end, and a closure-only delivery can complete several

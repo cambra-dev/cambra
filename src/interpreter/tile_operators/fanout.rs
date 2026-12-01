@@ -1715,7 +1715,7 @@ impl MemoProducer {
 enum MemoCut {
     Single,
     InputKeys(ColumnValue),
-    CachedKeys,
+    Positions,
 }
 
 impl MemoProducer {
@@ -1749,7 +1749,7 @@ impl MemoProducer {
             Some(pushes) if !partial => match flat_answer_keys(&input, &guard, &released) {
                 Some(keys) if keys.len() > pushes.morsel_rows() => MemoCut::InputKeys(keys.clone()),
                 Some(_) => MemoCut::Single,
-                None => MemoCut::CachedKeys,
+                None => MemoCut::Positions,
             },
             _ => MemoCut::Single,
         };
@@ -1805,10 +1805,12 @@ impl MemoProducer {
                 rows,
                 self.tiling(),
             ),
-            MemoCut::CachedKeys if matches!(new, TileGuard::Function(FunctionGuard::Domain(_))) => {
-                self.morsels(new, rows)
+            // The interval width may far exceed the live row count. Bound speculative cuts
+            // without reacquiring the cache to enumerate keys another worker may be appending.
+            MemoCut::Positions => {
+                crate::interpreter::dispatcher::cut_positions(new, rows, Some(64))
             }
-            MemoCut::Single | MemoCut::CachedKeys => vec![new.clone()],
+            MemoCut::Single => vec![new.clone()],
         });
     }
 }
