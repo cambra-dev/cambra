@@ -658,7 +658,7 @@ pub fn constrain_subtype_in(
     scope: &dyn ScopeEnv,
 ) -> Result<(), ConstrainError> {
     cache.extruded.clear();
-    constrain_go(solver, lhs, rhs, &Subst::id(), &Subst::id(), cache, scope)
+    solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), &Subst::id(), cache, scope))
 }
 
 /// [`constrain_subtype_in`] with `rhs` read under `rhs_subst`: an argument against its
@@ -672,7 +672,7 @@ pub fn constrain_subtype_discharged_in(
     scope: &dyn ScopeEnv,
 ) -> Result<(), ConstrainError> {
     cache.extruded.clear();
-    constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope)
+    solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope))
 }
 
 /// `domain`, the domain of a function binding the parameter list `from`, with its parameters
@@ -773,8 +773,10 @@ pub fn constrain_subtype_under_in(
     // reference comparison below is name equality rather than two unrelated names.
     let instantiation = witness_instantiation(rhs, lhs, rhs_binders);
     cache.extruded.clear();
-    cache.under(lhs_binders, rhs_binders, |cache| {
-        constrain_go(solver, lhs, rhs, &Subst::id(), &instantiation, cache, scope)
+    solver.write(|solver| {
+        cache.under(lhs_binders, rhs_binders, |cache| {
+            constrain_go(solver, lhs, rhs, &Subst::id(), &instantiation, cache, scope)
+        })
     })
 }
 
