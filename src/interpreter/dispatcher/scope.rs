@@ -626,11 +626,9 @@ impl LocalSteps {
     }
 
     fn chains_drained(&self, dispatcher: &Dispatcher) -> bool {
-        self.chains.iter().all(|&PipelineId(p)| {
-            !dispatcher.may_claim_from(p)
-                && !dispatcher.ready_to_finish(p)
-                && dispatcher.states[p].phase.load() != Phase::Finishing
-        })
+        self.chains
+            .iter()
+            .all(|&PipelineId(p)| dispatcher.body_chain_drained(p))
     }
 
     fn try_queue_step(&self, dispatcher: &Dispatcher, ready: &Arc<ScopeReady>) -> bool {

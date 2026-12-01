@@ -2718,17 +2718,19 @@ impl CommitProducer {
         );
         stale || committed || after != before || state.writer_terminal[writer] != terminal_before
     }
-    /// Whether writer `input`'s request over `guard` is done: its input has released all of
-    /// `guard`. The drive releases an item once its decision commits, the positions it decides
-    /// absent when it reads source news, and the whole source once it is exhausted
-    /// (`TransactDriverProducer::advance`).
-    pub(crate) fn request_complete(&self, input: InputId, guard: &TileGuard) -> bool {
-        let mut state_guard = self
+    /// The proposal stream has stated its end and the drive has released the whole
+    /// source. A stale proposal retains its source item until its retry commits.
+    pub(crate) fn writer_finished_input(&self, writer: usize) -> bool {
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-        guard_minus(guard, &self.input_released_in_state(state, input)).is_empty()
+        let done = state.writer_terminal[writer]
+            && self
+                .input_released_in_state(&state, self.writer_input(writer))
+                .is_universal();
+        debug_assert!(!done || state.stale[writer].is_none());
+        done
     }
 
     /// The item of writer `writer`'s last attempted decision, where that decision went stale and
@@ -10913,6 +10915,7 @@ mod tests {
                 .get_mut()
                 .expect("the store's state is not poisoned")
                 .writer_terminal[0] = false;
+            assert!(!commit.writer_finished_input(0));
             commit.begin_attempt();
         }
         assert!(
@@ -10935,6 +10938,12 @@ mod tests {
                 .expect("a cyclic fan-out")
                 .is_terminal(),
             "the completion reads the terminal stream"
+        );
+        assert!(
+            cell.write()
+                .as_transaction_store_mut()
+                .unwrap()
+                .writer_finished_input(0)
         );
         assert!(progressed, "a writer's stream turning terminal is progress");
     }

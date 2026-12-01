@@ -144,12 +144,14 @@ pub(crate) struct FollowersHold(u64);
 pub(crate) struct HoldGroup(usize);
 
 /// Where a pipeline is in the run. It is `Finishing` from the claim, or the
-/// [`Dispatcher::begin_finish`], that moves it there until [`Dispatcher::finish`].
+/// [`Dispatcher::begin_finish`], until its owner calls [`Dispatcher::finish`].
+/// That call owns final delivery while `Publishing` and marks it `Finished` once it lands.
 #[derive(PartialEq)]
 #[repr(u8)]
 enum Phase {
     Running,
     Finishing,
+    Publishing,
     Finished,
 }
 
@@ -174,7 +176,8 @@ impl AtomicPhase {
         match self.0.load(Ordering::Acquire) {
             0 => Phase::Running,
             1 => Phase::Finishing,
-            2 => Phase::Finished,
+            2 => Phase::Publishing,
+            3 => Phase::Finished,
             other => unreachable!("an atomic phase holds a phase, not {other}"),
         }
     }
@@ -404,6 +407,12 @@ impl PipelineState {
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
         }
+    }
+
+    /// An open queue owes only its packages. Closing also creates a final publication
+    /// obligation, discharged after the last notifications land.
+    fn finish_published(&self, reserved: usize) -> bool {
+        reserved & CLOSED == 0 || self.phase.load() == Phase::Finished
     }
 
     /// Reservations include every claimable package. Read acknowledgements first so the
@@ -700,7 +709,8 @@ impl Dispatcher {
     }
 
     /// Whether every pipeline of `pipelines` has consumed every package queued for it, and every
-    /// pipeline it reads is quiescent too: no package of theirs is outstanding. Package claims land their pushes before acknowledging.
+    /// pipeline it reads has drained too. Packages land their pushes before acknowledging. A
+    /// closed pipeline must also have landed its finish's pushes.
     ///
     /// One check reads each pipeline it reaches once, however many paths of reads reach it.
     fn quiescent(&self, pipelines: impl IntoIterator<Item = usize>) -> bool {
@@ -735,7 +745,8 @@ impl Dispatcher {
         // read.
         let state = &self.states[pipeline];
         let acknowledged = state.acknowledged.load(Ordering::SeqCst);
-        found[pipeline] = acknowledged == state.queue.reserved.load(Ordering::SeqCst) & !CLOSED;
+        let reserved = state.queue.reserved.load(Ordering::SeqCst);
+        found[pipeline] = acknowledged == reserved & !CLOSED && state.finish_published(reserved);
         found[pipeline]
     }
 
@@ -1392,6 +1403,18 @@ impl Dispatcher {
         !queue.in_flight.is_empty() || (!queue.ready.is_empty() && self.takes_from(p))
     }
 
+    /// A held follower can have queued input that only a release will make runnable.
+    /// Once the last package is acknowledged, a closed chain still owes its final push.
+    fn body_chain_drained(&self, p: usize) -> bool {
+        if self.may_claim_from(p) {
+            return false;
+        }
+        let state = &self.states[p];
+        let acknowledged = state.acknowledged.load(Ordering::Acquire);
+        let reserved = state.queue.reserved.load(Ordering::Acquire);
+        acknowledged != reserved & !CLOSED || state.finish_published(reserved)
+    }
+
     /// Whether a new package can start on an ordered pipeline. A retained scope request
     /// occupies its pipeline across several steps, even if another request is queued.
     fn may_start_ordered_package(&self, pipeline: PipelineId) -> bool {
@@ -1558,9 +1581,13 @@ impl Dispatcher {
         if pending.is_empty() {
             return;
         }
-        self.ensure(self.states[p].phase.load() != Phase::Finished, || {
-            format!("pipeline {p} lands its pushes before it finishes")
-        });
+        self.ensure(
+            matches!(
+                self.states[p].phase.load(),
+                Phase::Running | Phase::Finishing
+            ),
+            || format!("pipeline {p} lands its pushes before it finishes"),
+        );
         self.land_in(p, &pending, pushes.to.as_ref());
         self.advance();
     }
@@ -1620,16 +1647,15 @@ impl Dispatcher {
         if self.has_failed() {
             return;
         }
-        let finished = self.states[p]
-            .phase
-            .moved(Phase::Finishing, Phase::Finished);
-        self.ensure(finished, || {
+        let phase = &self.states[p].phase;
+        self.ensure(phase.moved(Phase::Finishing, Phase::Publishing), || {
             format!("pipeline {p} finishes once it has begun to finish")
         });
         // Recorded before the reader's queue is closed, which lets the reader finish.
         #[cfg(test)]
         self.record(Event::Finish(PipelineId(p)));
         self.land_in(p, &pending, pushes.to.as_ref());
+        phase.0.store(Phase::Finished as u8, Ordering::Release);
         for &reader in &self.infos[p].readers {
             self.count_toward_close(reader);
         }
@@ -1652,7 +1678,7 @@ impl Dispatcher {
             if !queue.in_flight.is_empty() {
                 in_flight.push((pipeline, "a claimed package"));
             }
-            if state.phase.load() == Phase::Finishing {
+            if matches!(state.phase.load(), Phase::Finishing | Phase::Publishing) {
                 in_flight.push((pipeline, "its claimed finish"));
             }
         }
@@ -1850,6 +1876,20 @@ enum Push {
 }
 
 impl Pushes<'_> {
+    /// Complete a breaker package. A follower can observe the body's last acknowledgement,
+    /// so all pending output must land and a previous release decision must expire first.
+    fn acknowledge(self, package: WorkPackage) {
+        let dispatcher = self.dispatcher;
+        assert_eq!(self.pipeline, package.pipeline.0);
+        if !self.pending.is_empty() {
+            dispatcher.land(self);
+        }
+        if let Some(hold) = dispatcher.infos[package.pipeline.0].hold {
+            dispatcher.hold_followers(hold);
+        }
+        dispatcher.acknowledge(package);
+    }
+
     /// Push `region` to `reader` alone, through its usual notification path once the breaker has
     /// released its borrow. The breaker's other readers keep their own frontier.
     pub(crate) fn push_to(&mut self, reader: SharedConsumer, region: Projection) {
@@ -2811,13 +2851,7 @@ fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPac
             pushes.push_final(producer);
         }
     });
-    if !pushes.pending.is_empty() {
-        dispatcher.land(pushes);
-    }
-    if let Some(hold) = dispatcher.infos[package.pipeline.0].hold {
-        dispatcher.hold_followers(hold);
-    }
-    dispatcher.acknowledge(package);
+    pushes.acknowledge(package);
 }
 
 /// Finish `pipeline`, after checking what a finish rests on.
@@ -2893,19 +2927,23 @@ mod tests {
                     unreachable!()
                 };
                 assert!(
-                    dispatcher.infos[self.reader.0]
-                        .reads
-                        .iter()
-                        .all(|&p| dispatcher.states[p].phase.load() == Phase::Finished)
+                    !dispatcher.quiescent(dispatcher.infos[self.reader.0].reads.iter().copied())
+                );
+                assert!(
+                    dispatcher.claim_of(PipelineId(3)).is_none(),
+                    "the follower must wait for this publication"
                 );
                 assert!(!dispatcher.only_arrivals_remain(self.reader));
                 landing.queue(self.reader, &keys_between(0, 0));
             }
         }
 
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1);
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1], vec![1]], 1);
         let reader = PipelineId(2);
         dispatcher.take_arrivals(reader);
+        let follower = PipelineId(3);
+        dispatcher.follow(follower, PipelineId(1));
+        dispatcher.queue_for(follower, &keys_between(1, 1));
         for p in [PipelineId(0), PipelineId(1)] {
             dispatcher.close(p);
             dispatcher.begin_finish(p);
@@ -2918,10 +2956,16 @@ mod tests {
         assert!(dispatcher.only_arrivals_remain(reader));
         dispatcher.close(reader);
         let package = dispatcher
-            .claim_of(reader)
+            .claim_of(follower)
             .expect("the last push is claimable");
-        assert!(!dispatcher.ready_to_finish(reader.0));
+        assert_eq!(package.guard, keys_between(1, 1));
         dispatcher.acknowledge(package);
+        let last = dispatcher
+            .claim_of(reader)
+            .expect("the final publication landed");
+        assert_eq!(last.guard, keys_between(0, 0));
+        assert!(!dispatcher.ready_to_finish(reader.0));
+        dispatcher.acknowledge(last);
         assert!(dispatcher.ready_to_finish(reader.0));
     }
 
@@ -2953,13 +2997,19 @@ mod tests {
     /// against the hold as it stands; a released hold is not released twice.
     #[test]
     fn a_release_fails_after_a_hold_taken_since_it_read_the_hold() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
         let (body, step) = (PipelineId(0), PipelineId(1));
         let group = dispatcher.add_hold_group([body, step]);
         let held = || dispatcher.followers_hold(group).0 & 1 == 1;
         dispatcher.hold_followers(group);
         let read = dispatcher.followers_hold(group);
-        dispatcher.hold_followers(group);
+        // Even a package with no downstream rows can settle an obligation. Its
+        // acknowledgement invalidates the release decision from the previous observation.
+        dispatcher.queue_for(body, &keys_between(0, 0));
+        let active = dispatcher.claim_of(body).expect("body package");
+        dispatcher.pushes(body).acknowledge(active);
+        assert_eq!(dispatcher.outstanding(body), 0);
         assert!(!dispatcher.release_followers_if(group, read));
         assert!(held(), "a failed release releases nothing");
         let read = dispatcher.followers_hold(group);
@@ -2995,6 +3045,11 @@ mod tests {
                 assert!(!dispatcher.release_followers_if(group, FollowersHold(stale.0)));
             }
         });
+        assert!(dispatcher.release_followers_if(group, dispatcher.followers_hold(group)));
+        // In the opposite ordering, a new hold after a successful release also
+        // protects work that had already been queued.
+        dispatcher.hold_followers(group);
+        assert!(dispatcher.claim_of(follower).is_none());
         assert!(dispatcher.release_followers_if(group, dispatcher.followers_hold(group)));
         let package = dispatcher
             .claim_of(follower)
