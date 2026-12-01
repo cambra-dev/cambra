@@ -1032,43 +1032,30 @@ fn bind_sources_ahead(
 /// Borrow operands and `await_final` operands retain their place identity.
 /// Ordinary variable occurrences and quoted value terms become named reads.
 fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
-    fn walk(
-        e: &mut Expr,
-        muts: &Muts,
-        reads: &mut Vec<(Name, Name)>,
-        memo: &crate::ccl::ccl_utils::PredMemo,
-    ) -> bool {
-        if matches!(e.node, TypedExprNode::Borrow(_))
+    let retains_place = |e: &Expr| {
+        matches!(e.node, TypedExprNode::Borrow(_))
             || matches!(&e.node, TypedExprNode::Apply { function, .. }
                 if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)))
-        {
+    };
+    let memo = crate::ccl::ccl_utils::PredMemo::new();
+    crate::ccl::ccl_utils::walk_nodes_mut(e, &memo, &|e| !retains_place(e), &mut |e| {
+        let TypedExprNode::Var(name) = &mut e.node else {
+            return false;
+        };
+        if !muts.contains(name) {
             return false;
         }
-        let mut changed = false;
-        if let TypedExprNode::Var(name) = &mut e.node
-            && muts.contains(name)
-        {
-            let temp = match reads.iter().find(|(variable, _)| variable == name) {
-                Some((_, temp)) => temp.clone(),
-                None => {
-                    let temp = Name::anf_temp();
-                    reads.push((name.clone(), temp.clone()));
-                    temp
-                }
-            };
-            *name = temp;
-            changed = true;
-        }
-        e.walk_children_mut(|child| changed |= walk(child, muts, reads, memo));
-        e.walk_type_slots_mut(|ty| {
-            changed |=
-                crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
-                    walk(term, muts, reads, memo)
-                });
-        });
-        changed
-    }
-    walk(e, muts, reads, &crate::ccl::ccl_utils::PredMemo::new());
+        let temp = match reads.iter().find(|(variable, _)| variable == name) {
+            Some((_, temp)) => temp.clone(),
+            None => {
+                let temp = Name::anf_temp();
+                reads.push((name.clone(), temp.clone()));
+                temp
+            }
+        };
+        *name = temp;
+        true
+    });
 }
 
 /// Replace each `await_final` of a mutable variable in `muts` within `e` by a reference to

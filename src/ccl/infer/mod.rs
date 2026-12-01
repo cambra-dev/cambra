@@ -956,6 +956,7 @@ pub(crate) fn run_with_params(
     let RunFailure {
         mut errors,
         mut recovered,
+        ..
     } = match run_once(expr, sources, instances, params, reported, public, marks) {
         Ok(typed) => {
             return RunOutcome {
@@ -1193,6 +1194,8 @@ fn holds_stand_in(expr: &Expr) -> bool {
 
 /// Why one run of inference ([`run_once`]) failed.
 struct RunFailure {
+    /// Whether coalesce has settled the tree's capabilities.
+    coalesced: bool,
     /// What it reports.
     errors: Vec<LocatedInferError>,
     /// The expression of each statement a run that starts over leaves out: one emission
@@ -1337,7 +1340,11 @@ fn failed_after_coalesce(expr: &Expr, errors: Vec<LocatedInferError>) -> RunFail
     let nodes = errors.iter().map(|e| e.node_id).collect();
     let mut recovered = Vec::new();
     go(expr, None, &nodes, &mut recovered);
-    RunFailure { errors, recovered }
+    RunFailure {
+        errors,
+        recovered,
+        coalesced: true,
+    }
 }
 
 /// The last statements, with a value other than `unit`, of each `with begin():` block that ends a
@@ -1403,7 +1410,10 @@ fn values_ending_function_blocks(expr: &TypedExpr) -> Vec<NodeId> {
     out
 }
 
-/// One run of inference over `expr`, as [`run_with_params`] describes.
+/// One run of inference over `expr`, as [`run_with_params`] describes. A run that fails before
+/// coalesce settles its tree's capabilities as coalesce does
+/// ([`solve::settle_capabilities`]), so no capability variable leaves it either way, which
+/// debug builds check as the run ends (`solve::assert_capabilities_settled`).
 fn run_once(
     expr: &mut Expr,
     sources: &HashMap<String, Type>,
@@ -1413,7 +1423,27 @@ fn run_once(
     public: &HashSet<Name>,
     marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
 ) -> Result<Inferred, RunFailure> {
+    let result = attempt_run(expr, sources, instances, params, reported, public, marks);
+    if result.as_ref().is_err_and(|failure| !failure.coalesced) {
+        solve::settle_capabilities(expr);
+    }
+    #[cfg(debug_assertions)]
+    solve::assert_capabilities_settled(expr);
+    result
+}
+
+/// [`run_once`] up to settling a failed run's capabilities.
+fn attempt_run(
+    expr: &mut Expr,
+    sources: &HashMap<String, Type>,
+    instances: &Rc<solver::traits::InstanceTable>,
+    params: &[ModuleCheckParam],
+    reported: &HashSet<Name>,
+    public: &HashSet<Name>,
+    marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
+) -> Result<Inferred, RunFailure> {
     let failed = |errors| RunFailure {
+        coalesced: false,
         errors,
         recovered: Vec::new(),
     };
@@ -1694,6 +1724,11 @@ fn run_once(
         Rc::clone(instances),
         std::mem::take(&mut sub_ctx.use_capabilities),
     );
+    let failed = |errors| RunFailure {
+        coalesced: true,
+        errors,
+        recovered: Vec::new(),
+    };
     sub_ctx.name_varying_binders(&mut errors);
     sub_ctx.name_other_feed_places(&mut errors);
     // The mutability rules on resolved types read the tree coalesce left, which is
