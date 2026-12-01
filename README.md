@@ -96,6 +96,7 @@ Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain
 subtyping question structural matching leaves open by running a query against z3 as a subprocess,
 so without it the test suite fails. `./ci.sh solver` reports whether it is there; CI installs the
 release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Set `CAMBRA_Z3` to a path or command name to run a solver binary other than `z3` on `PATH`.
 
 ```bash
 cargo build          # build

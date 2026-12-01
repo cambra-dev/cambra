@@ -50,6 +50,7 @@ mod program_teardown;
 mod programs;
 mod reserve_port;
 mod scope_walk_allocations;
+mod solver_preflight;
 mod std_root;
 mod subtype_transitivity_fuzz;
 mod test_layout;

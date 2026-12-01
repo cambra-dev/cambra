@@ -87,10 +87,12 @@ ci_formal() {
 # dozens of unrelated test failures reporting an OS error that never names z3 —
 # so this gate says it once, up front, instead. The `lake` precedent skips;
 # this one cannot, because a missing solver does not make a gate a no-op, it
-# makes the suite red.
+# makes the suite red. `CAMBRA_Z3` names the solver binary, as it does for
+# `solver_binary` in that file.
 ci_solver() {
-  if ! command -v z3 >/dev/null 2>&1; then
-    echo "ci_solver: no \`z3\` on PATH — refinement subtyping runs queries against it," >&2
+  local solver="${CAMBRA_Z3:-z3}"
+  if ! command -v "$solver" >/dev/null 2>&1; then
+    echo "ci_solver: no \`$solver\` (CAMBRA_Z3, default z3) — refinement subtyping runs queries against it," >&2
     echo "  so the test suite fails with Process { message: \"No such file or directory\" }." >&2
     echo "  Install it from https://github.com/Z3Prover/z3/releases and put it on PATH;" >&2
     echo "  .github/workflows/ci.yml pins the release CI installs." >&2

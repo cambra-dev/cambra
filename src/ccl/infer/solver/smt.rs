@@ -72,6 +72,55 @@ use crate::ccl::{
 /// [`SmtError`] report, so a machine without it on PATH is told what is missing.
 pub const SOLVER_BINARY: &str = "z3";
 
+/// The environment variable that names the solver binary, as a path or as a command looked up
+/// on PATH. Unset, the solver is [`SOLVER_BINARY`].
+pub const SOLVER_ENV: &str = "CAMBRA_Z3";
+
+/// The solver binary every query spawns: [`SOLVER_ENV`] when set, else [`SOLVER_BINARY`].
+/// `with_solver` and [`solver_preflight`] both read it here, so the probe tests the binary the
+/// queries run.
+pub fn solver_binary() -> std::ffi::OsString {
+    std::env::var_os(SOLVER_ENV).unwrap_or_else(|| SOLVER_BINARY.into())
+}
+
+/// Starts [`solver_binary`] once with `-version`, and answers the report to print when it does
+/// not start or exits with a failure status.
+///
+/// The standard library's refinements need the solver to type-check, so every program needs it
+/// to compile. A command that compiles a program runs this first, which reports a missing
+/// solver as itself rather than as the type error a failed query becomes.
+pub fn solver_preflight() -> Result<(), String> {
+    let binary = solver_binary();
+    let cause = match std::process::Command::new(&binary)
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Ok(status) => format!("it exited with {status}"),
+        Err(err) => err.to_string(),
+    };
+    let named_by = if std::env::var_os(SOLVER_ENV).is_some() {
+        format!(", named by {SOLVER_ENV},")
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "Cambra needs z3 to compile any program: the type checker runs refinement queries \
+         against it.\n`{}`{named_by} could not be started: {cause}.\n{SOLVER_INSTALL}",
+        binary.to_string_lossy()
+    ))
+}
+
+/// How to install the solver, printed by every report of a solver that could not be started.
+pub const SOLVER_INSTALL: &str = "Install z3 and put it on PATH, or set CAMBRA_Z3 to its path:\n  \
+     macOS:          brew install z3\n  \
+     Debian/Ubuntu:  apt install z3\n  \
+     other:          https://github.com/Z3Prover/z3/releases\n\
+     CI tests against z3 4.16.0 (.github/actions/rust/action.yml).";
+
 #[derive(Debug, Clone)]
 pub enum SmtError {
     /// A type or term outside the encoded fragment. Translation stops at the
@@ -1640,7 +1689,12 @@ thread_local! {
 fn with_solver<T>(f: impl FnOnce(&mut Context) -> Result<T, SmtError>) -> Result<T, SmtError> {
     SOLVER.with_borrow_mut(|slot| {
         if matches!(slot, Slot::Unstarted) {
-            *slot = match ContextBuilder::new().with_z3_defaults().build() {
+            // `solver` replaces the program `with_z3_defaults` names and keeps its arguments.
+            let built = ContextBuilder::new()
+                .with_z3_defaults()
+                .solver(solver_binary())
+                .build();
+            *slot = match built {
                 Ok(ctx) => Slot::Ready(Box::new(ctx)),
                 Err(err) => Slot::Poisoned(SmtError::Process {
                     message: err.to_string(),

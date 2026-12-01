@@ -598,6 +598,15 @@ enum Mode {
     DumpSnapshot,
 }
 
+/// Exits with the report of [`solver_preflight`](crate::ccl::infer::solver::smt::solver_preflight)
+/// when the solver does not start. Each command that compiles a program calls it first.
+fn require_solver() {
+    if let Err(report) = crate::ccl::infer::solver::smt::solver_preflight() {
+        eprintln!("error: {report}");
+        std::process::exit(1);
+    }
+}
+
 /// Runs a given Cambra file, specified as the first command-line argument.
 pub fn main() {
     env_logger::init();
@@ -631,6 +640,7 @@ pub fn main() {
             eprintln!("error: {e}");
             std::process::exit(1);
         });
+        require_solver();
         match crate::ccl::context::check_program(&mut GlobalContext::default(), &loaded) {
             Ok(interface) => print!("{interface}"),
             Err(failed) => {
@@ -698,6 +708,7 @@ pub fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     });
+    require_solver();
 
     match mode {
         Mode::DumpSnapshot => {
