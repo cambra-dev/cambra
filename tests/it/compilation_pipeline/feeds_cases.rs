@@ -538,13 +538,6 @@ def emit(out: Feed(Int)):
 r = (a=1)
 emit(&r.a)
 "#}, "cannot borrow `r`: it is a value")]
-#[case::a_part_of_a_place_is_not_lent_yet(indoc! {r#"
-def bump(c: Mut(Int)):
-    c += 1
-s := (a=1)
-bump(&s.a)
-s.a
-"#}, "this `&` lends part of `s`; lending a projected part of a place is planned")]
 #[case::a_call_result_cannot_be_borrowed(indoc! {r#"
 def emit(out: Feed(Int)):
     out << 1

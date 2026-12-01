@@ -3361,6 +3361,11 @@ impl TypedExpr {
             TypedExprNode::LetType { ty, .. } => ty.walk_types(&mut f),
             TypedExprNode::Run { types, .. } => types.iter().for_each(|(_, _, ty)| f(ty)),
             TypedExprNode::Try { handlers, .. } => handlers.iter().for_each(|h| f(&h.catches)),
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+                if let Some(ty) = &place.root_ty {
+                    f(ty);
+                }
+            }
             _ => {}
         }
         if let TypedExprNode::TraitFn {
@@ -3458,6 +3463,11 @@ impl TypedExpr {
             TypedExprNode::Run { types, .. } => types.iter_mut().for_each(|(_, _, ty)| f(ty)),
             TypedExprNode::Try { handlers, .. } => {
                 handlers.iter_mut().for_each(|h| f(&mut h.catches));
+            }
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+                if let Some(ty) = &mut place.root_ty {
+                    f(ty);
+                }
             }
             _ => {}
         }
@@ -3978,6 +3988,14 @@ mod tests {
         let mut cast = TypedExpr::cast(TypedExpr::lit(Lit::Unit), marker("cast_target"));
         cast.ty = marker("node_ty");
         assert_eq!(reached(&cast), vec!["cast_target", "node_ty"]);
+
+        let mut place = Place::whole("r", Occurrence::mint());
+        place.root_ty = Some(Box::new(marker("loan_root")));
+        let mut loan = TypedExpr::borrow(place);
+        loan.ty = marker("loan_type");
+        assert_eq!(reached(&loan), vec!["loan_root", "loan_type"]);
+        loan.walk_type_slots_mut(|ty| *ty = marker("rewritten"));
+        assert_eq!(reached(&loan), vec!["rewritten", "rewritten"]);
 
         // A `Transact` carries its sequencing domain beyond its own type, and that
         // domain holds the iterated source's refinements — the predicates

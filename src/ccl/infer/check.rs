@@ -1049,10 +1049,22 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     let recorded_ty = expr.ty.clone();
     let ty = match &mut expr.node {
         TypedExprNode::Borrow(place) => {
-            for key in place.indices_mut() {
-                ctx.subexpr(key)?;
+            if place.is_whole() {
+                ctx.subexpr(&mut place.read_term(&recorded_ty, crate::ccl::Ids::Kept))?
+            } else {
+                let root_ty = place
+                    .root_ty
+                    .as_deref()
+                    .expect("typed projected loan")
+                    .clone();
+                let mut root = Expr::preserve(
+                    place.occurrence.id(),
+                    TypedExprNode::Var(place.root.clone()),
+                )
+                .with_ty(root_ty);
+                let root_ty = ctx.subexpr(&mut root)?;
+                super::emit::projected_loan_type(place, &root_ty, ctx)?
             }
-            ctx.subexpr(&mut place.whole_term(recorded_ty.clone()))?
         }
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")

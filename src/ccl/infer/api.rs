@@ -23,7 +23,7 @@ use crate::ccl::provenance::NodeId;
 use crate::ccl::subst::{JoinSite, Subst};
 use crate::ccl::symbolic::symbolic;
 use crate::ccl::{
-    Expr, FieldKey, HistoryKind, InferVarId, Name, Type, TypedBinding, TypedExprNode,
+    Duplicate, Expr, FieldKey, HistoryKind, InferVarId, Name, Type, TypedBinding, TypedExprNode,
 };
 use crate::util::ScopeStack;
 
@@ -834,9 +834,6 @@ pub enum PlaceDefect {
     BorrowMissing,
     /// A `&` lends a value variable, or a path from one: only a place can be lent.
     BorrowsAValue,
-    /// A `&` lends a path from a place variable, `&s.a`, which is planned
-    /// (`docs/chl-spec.md`, "Places and values").
-    BorrowsPartOfAPlace,
 }
 
 impl InferError {
@@ -2378,11 +2375,6 @@ impl std::fmt::Debug for InferError {
                         f,
                         "cannot borrow {place}: it is a value, and `&` lends a Mut or Feed place"
                     ),
-                    PlaceDefect::BorrowsPartOfAPlace => write!(
-                        f,
-                        "this `&` lends part of {place}; lending a projected part of a place is \
-                         planned and not supported yet, so a borrow lends a whole place variable"
-                    ),
                     PlaceDefect::FeedTargetNotAPlace => write!(
                         f,
                         "{place} is not a Feed place: a feed target is a declared Feed or a \
@@ -3684,17 +3676,26 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
     debug_assert_no_mut_var_let(expr);
     let mut errors = Vec::new();
     let mut places = HashMap::new();
-    fn collect_places(expr: &Expr, places: &mut HashMap<Name, crate::ccl::place::PlaceKind>) {
+    fn collect_places(
+        expr: &Expr,
+        places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
+        indexed: &mut bool,
+    ) {
         expr.walk_binders(|binding| {
             if let Some(place) = binding.ty.as_place() {
                 places.insert(binding.name.clone(), place.kind);
             }
         });
-        expr.walk_children(|child| collect_places(child, places));
+        if let TypedExprNode::Borrow(place) = &expr.node {
+            *indexed |= place.indices().next().is_some();
+        }
+        expr.walk_children(|child| collect_places(child, places, indexed));
     }
-    collect_places(expr, &mut places);
+    let mut indexed = false;
+    collect_places(expr, &mut places, &mut indexed);
     check_places_go(expr, false, &mut errors);
-    exclusive_borrows(expr, &places, &mut errors);
+    let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
+    exclusive_borrows(expr, &places, &mut errors, &mut scope, indexed);
     captured_induction_writes(expr, &places, &mut errors);
     // A function returning a mutable variable carries it at the lambda, its binding and each
     // use, so a nested `Mut` is reported once per value.
@@ -3967,13 +3968,30 @@ fn exclusive_borrows(
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
+    scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+    indexed: bool,
 ) {
-    fn parts(argument: &Expr) -> Vec<&Expr> {
+    fn parts<'a>(
+        argument: &'a Expr,
+        scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+        indexed: bool,
+        pushed: &mut usize,
+    ) -> Vec<&'a Expr> {
         match &argument.node {
             TypedExprNode::Arguments(components) | TypedExprNode::Tuple(components) => {
                 components.iter().collect()
             }
-            TypedExprNode::Let { body, .. } => parts(body),
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                if indexed {
+                    scope.push_let(binding, bound_expr);
+                    *pushed += 1;
+                }
+                parts(body, scope, indexed, pushed)
+            }
             _ => vec![argument],
         }
     }
@@ -3990,7 +4008,8 @@ fn exclusive_borrows(
         ty.walk_children(|t| reached(t, out));
     }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
-        let parts = parts(argument);
+        let mut pushed = 0;
+        let parts = parts(argument, scope, indexed, &mut pushed);
         let mut borrowed: Vec<&crate::ccl::place::Place> = Vec::new();
         let mut twice = |name: &Name| {
             errors.push(LocatedInferError::new(
@@ -4007,7 +4026,10 @@ fn exclusive_borrows(
                     .get(&place.root)
                     .is_some_and(|kind| kind.is_exclusive())
             {
-                if borrowed.iter().any(|earlier| earlier.may_overlap(place)) {
+                if borrowed
+                    .iter()
+                    .any(|earlier| loans_overlap(earlier, place, scope))
+                {
                     twice(&place.root);
                 } else {
                     borrowed.push(place);
@@ -4031,8 +4053,99 @@ fn exclusive_borrows(
                 twice(&place.root);
             }
         }
+        for _ in 0..pushed {
+            scope.pop();
+        }
     }
-    expr.walk_children(|c| exclusive_borrows(c, places, errors));
+    if !indexed {
+        expr.walk_children(|c| exclusive_borrows(c, places, errors, scope, indexed));
+        return;
+    }
+    use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+    for_each_scoped_item(expr, &mut |item| {
+        let ScopedItem::Child {
+            expr: child,
+            binders,
+        } = item
+        else {
+            return;
+        };
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &expr.node
+            && binders.shadows(&binding.name)
+        {
+            scope.under_let(binding, bound_expr, |scope| {
+                exclusive_borrows(child, places, errors, scope, indexed);
+            });
+            return;
+        }
+        let mut pushed = 0;
+        if let TypedExprNode::For { position, iter, .. } = &expr.node
+            && binders.shadows(position)
+            && let Some(ty) = iter.ty.domain()
+        {
+            scope.push(position, ty);
+            pushed += 1;
+        }
+        expr.walk_binders(|binding| {
+            if binders.shadows(&binding.name) {
+                scope.push(&binding.name, binding.ty.clone());
+                pushed += 1;
+            }
+        });
+        let mut facts = Vec::new();
+        if let TypedExprNode::Case { branches, .. } = &expr.node
+            && let Some(branch) = branches.iter().find(|b| std::ptr::eq(&b.body, child))
+        {
+            facts.push(branch.guard.clone_preserving_ids());
+        }
+        scope.assuming(facts, |scope| {
+            exclusive_borrows(child, places, errors, scope, indexed);
+        });
+        for _ in 0..pushed {
+            scope.pop();
+        }
+    });
+}
+
+/// A structural overlap is possible exactly when its shared index terms can all be equal.
+fn loans_overlap(
+    a: &crate::ccl::place::Place,
+    b: &crate::ccl::place::Place,
+    scope: &dyn crate::ccl::infer::solver::smt::ScopeEnv,
+) -> bool {
+    use crate::ccl::infer::solver::smt::{WithFacts, refuted};
+    let Some(keys) = a.overlap_keys(b) else {
+        return false;
+    };
+    if keys.is_empty() {
+        return true;
+    }
+    let equalities: Vec<_> = keys
+        .into_iter()
+        .map(|(a, b)| {
+            Expr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(a.clone_preserving_ids()),
+                op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                right: Box::new(b.clone_preserving_ids()),
+            })
+            .with_ty(Type::Base(crate::ccl::BaseType::Bool))
+        })
+        .collect();
+    // Failure to encode or prove a contradiction is not a disjointness proof.
+    !matches!(
+        refuted(
+            &mut crate::ccl::infer::solver::Solver::new(),
+            &WithFacts {
+                inner: scope,
+                facts: &equalities
+            }
+        ),
+        Ok(true)
+    )
 }
 
 // ---------------------------------------------------------------------------

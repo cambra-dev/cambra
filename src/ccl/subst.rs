@@ -118,7 +118,8 @@ pub type Binder = Name;
 pub enum Mapping {
     /// `binder ↦ other binder` — a correspondence between frames. Invertible.
     Rename(Binder),
-    /// `binder ↦ term` — plug a term in for the binder. No inverse.
+    /// `binder ↦ argument` — discharge a binder to a value term or a lent place. No inverse.
+    /// A place argument reads as a value in `Var` positions and prefixes a path in place positions.
     ///
     /// The payload is shared: it is a template, never a tree node, and is cloned afresh at
     /// every read ([`Mapping::as_expr`] / [`as_expr_preserving`](Mapping::as_expr_preserving)),
@@ -278,7 +279,10 @@ impl Mapping {
         let out = match self {
             // A renamed occurrence retains its type, including inside predicates.
             Mapping::Rename(to) => TypedExpr::var(to.clone()).with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => (**t).copied(ids),
+            Mapping::Discharge(t) => match &t.node {
+                TypedExprNode::Borrow(place) => place.read_term(&t.ty, ids),
+                _ => (**t).copied(ids),
+            },
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -295,7 +299,12 @@ impl Mapping {
             // See [`as_expr`]: the rename keeps the occurrence's type.
             Mapping::Rename(to) => TypedExpr::preserve(node_id, TypedExprNode::Var(to.clone()))
                 .with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => t.copied_at(node_id, ids),
+            Mapping::Discharge(t) => match &t.node {
+                TypedExprNode::Borrow(place) => {
+                    place.read_term(&t.ty, ids).copied_at(node_id, Ids::Kept)
+                }
+                _ => t.copied_at(node_id, ids),
+            },
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -2219,10 +2228,10 @@ impl Subst {
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
             MutWrite { place, value } => MutWrite {
-                place: self.apply_place(vars, place),
+                place: self.apply_place_indices(vars, place),
                 value: Box::new(self.apply_expr_in(vars, value)),
             },
-            Borrow(place) => Borrow(self.apply_place(vars, place)),
+            Borrow(place) => Borrow(self.apply_place_indices(vars, place)),
 
             Lambda { params, body } => {
                 // Domain refinements ride each param's *type* (a
@@ -2335,6 +2344,13 @@ impl Subst {
         .with_ty(e.ty.clone());
         out.user_annotation = e.user_annotation.clone();
         self.apply_type_slots(vars, &mut out);
+        match &mut out.node {
+            MutWrite { place, .. } | Borrow(place) => {
+                self.retarget_place(place);
+                out.absorb_children_capabilities_in(vars);
+            }
+            _ => {}
+        }
         out
     }
 
@@ -2357,15 +2373,16 @@ impl Subst {
         }
     }
 
-    fn apply_place(
+    fn apply_place_indices(
         &self,
         vars: &mut dyn Vars,
         place: &crate::ccl::place::Place,
     ) -> crate::ccl::place::Place {
         use crate::ccl::place::{Place, Projection};
         Place {
-            root: self.place_target(&place.root),
+            root: place.root.clone(),
             occurrence: place.occurrence.copied(self.ids),
+            root_ty: place.root_ty.clone(),
             path: place
                 .path
                 .iter()
@@ -2379,6 +2396,18 @@ impl Subst {
                     }
                 })
                 .collect(),
+        }
+    }
+
+    /// Apply the root mapping after rewriting the original path's indices. The
+    /// substituted prefix is already spelled in the destination scope.
+    fn retarget_place(&self, place: &mut crate::ccl::place::Place) {
+        if let Some(Mapping::Discharge(term)) = self.binders.get(&place.root)
+            && let TypedExprNode::Borrow(prefix) = &term.node
+        {
+            place.prefix_with(prefix, self.ids);
+        } else if let Some(to) = self.retarget(&place.root) {
+            place.root = to;
         }
     }
 
@@ -2417,10 +2446,9 @@ impl Subst {
     }
 
     /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
-    /// mapped to a variable, as a parameter to its argument, is renamed to it, as a `Feed`
-    /// target is; one mapped to a term is replaced by its value, as `mut_elim` replaces an
-    /// induction variable by what it holds, so nothing remains for the capability to name and
-    /// the substitution discharges it.
+    /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
+    /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
+    /// what it holds.
     fn apply_capabilities(
         &self,
         capabilities: &crate::ccl::capabilities::Capabilities,
@@ -2430,6 +2458,12 @@ impl Subst {
         }
         capabilities.mapped(&|name: &Name| match self.binders.get(name) {
             None => Some(name.clone()),
+            Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
+                let TypedExprNode::Borrow(place) = &term.node else {
+                    unreachable!()
+                };
+                Some(place.root.clone())
+            }
             Some(mapping) => mapping.var_target(),
         })
     }
@@ -2588,7 +2622,7 @@ impl Subst {
         if let Some(component) = self.discharged_component(e) {
             *e = Mapping::Discharge(Rc::new(component))
                 .as_expr_preserving(e.node_id, &e.ty, self.ids);
-            e.absorb_children_capabilities();
+            e.absorb_children_capabilities_in(vars);
             return;
         }
         // A mapped `Var` is replaced wholesale (the replacement carries its
@@ -2677,6 +2711,7 @@ impl Subst {
                     *name = to;
                 }
             }
+            ScopedItemMut::PlaceRef(place) => self.retarget_place(place),
             // A mutable variable key is a field label, not a variable occurrence:
             // nothing a term substitution acts on.
             ScopedItemMut::KeyRef(_) => {}
@@ -5098,7 +5133,7 @@ impl<'a> PiWalk<'a> {
             // place node's write target, which names a mutable variable. A
             // `KeyRef` names a record field. Neither of the latter two is a Pi
             // binder reference.
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
         });
         self.shadowed.truncate(base);
     }

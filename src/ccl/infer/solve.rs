@@ -2948,6 +2948,15 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             for key in place.indices_mut() {
                 coalesce_node(solver, key, level, ctx);
             }
+            if let Some(root_ty) = &mut place.root_ty {
+                resolve_binder_slot(
+                    solver,
+                    root_ty,
+                    || format!("borrow of `{}`", place.root),
+                    level,
+                    ctx,
+                );
+            }
         }
         TypedExprNode::Lambda { params, body } => {
             // Before the body reads the parameters. In a walk whose types are dropped, an

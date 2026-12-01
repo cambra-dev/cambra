@@ -566,6 +566,8 @@ pub enum ScopedItemMut<'a> {
     /// Yielded before any `Scope`, since a node's own occurrences are resolved
     /// in the node's own scope, not under a binder it introduces.
     VarRef(&'a mut Name),
+    /// A place use, after its index children. A substitution may prefix its path.
+    PlaceRef(&'a mut Place),
     /// A variable-key label occurrence — see [`ScopedItem::KeyRef`]. Every
     /// occurrence of a key is yielded (the `keys` entry and each writer
     /// footprint mention), so a consumer that rewrites one can keep them in
@@ -575,7 +577,8 @@ pub enum ScopedItemMut<'a> {
 
 /// In-place counterpart of [`for_each_scoped_item`]: visit `e`'s own name
 /// occurrences and each of its direct children mutably, the children grouped
-/// into the scopes that cover them.
+/// into the scopes that cover them. A place use follows its index children so
+/// a substitution can prefix the already-transported path without traversing the prefix.
 ///
 /// Derived from [`for_each_scoped_item`], so the scoping rules stay stated once.
 /// A `&mut` walk cannot hold borrows into the node it is mutating, so the binder
@@ -607,6 +610,12 @@ where
             }
             f(ScopedItemMut::Child(c));
         });
+        match &mut e.node {
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. } => {
+                f(ScopedItemMut::PlaceRef(place));
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -670,13 +679,8 @@ where
     use TypedExprNode as N;
     match &mut e.node {
         N::Var(n) => f(ScopedItemMut::VarRef(n)),
-        N::Borrow(place) => f(ScopedItemMut::VarRef(&mut place.root)),
-        N::Feed { name, .. }
-        | N::Define { name, .. }
-        | N::MutWrite {
-            place: Place { root: name, .. },
-            ..
-        } => {
+        N::Borrow(_) | N::MutWrite { .. } => {}
+        N::Feed { name, .. } | N::Define { name, .. } => {
             f(ScopedItemMut::VarRef(name));
         }
         N::Begin { .. } => {
@@ -1218,7 +1222,9 @@ mod tests {
             for_each_scoped_item_mut(&mut e, &mut |item| match item {
                 ScopedItemMut::Scope(names) => scope = names.to_vec(),
                 ScopedItemMut::Child(_) => actual.push(scope.clone()),
-                ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+                ScopedItemMut::VarRef(_)
+                | ScopedItemMut::KeyRef(_)
+                | ScopedItemMut::PlaceRef(_) => {}
             });
             assert_eq!(
                 expected,
@@ -1270,6 +1276,7 @@ mod tests {
             let mut e = e;
             for_each_scoped_item_mut(&mut e, &mut |item| match item {
                 ScopedItemMut::VarRef(n) => actual.push(("var", n.clone())),
+                ScopedItemMut::PlaceRef(place) => actual.push(("var", place.root.clone())),
                 ScopedItemMut::KeyRef(n) => actual.push(("key", n.clone())),
                 ScopedItemMut::Scope(_) | ScopedItemMut::Child(_) => {}
             });

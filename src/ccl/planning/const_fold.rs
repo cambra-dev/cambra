@@ -153,7 +153,9 @@ fn fold(expr: &mut Expr, consts: &mut Consts) {
                     }
                 }
                 ScopedItemMut::Child(child) => fold(child, consts),
-                ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+                ScopedItemMut::VarRef(_)
+                | ScopedItemMut::KeyRef(_)
+                | ScopedItemMut::PlaceRef(_) => {}
             });
         }
         consts.0.truncate(base);

@@ -62,6 +62,8 @@ pub struct Place {
     pub root: Name,
     pub occurrence: Occurrence,
     pub path: Vec<Projection>,
+    /// Type of the root of a typed projected loan, whose type is that of its leaf.
+    pub root_ty: Option<Box<Type>>,
 }
 
 impl Duplicate for Projection {
@@ -82,6 +84,7 @@ impl Duplicate for Place {
             root: self.root.clone(),
             occurrence: self.occurrence.copied(ids),
             path: self.path.copied(ids),
+            root_ty: self.root_ty.clone(),
         }
     }
 }
@@ -92,6 +95,7 @@ impl Place {
             root: root.into(),
             occurrence,
             path: Vec::new(),
+            root_ty: None,
         }
     }
 
@@ -99,27 +103,78 @@ impl Place {
         self.path.is_empty()
     }
 
-    /// Whether the two paths may denote overlapping storage. Different field projections
-    /// are disjoint. A computed key supplies no disjointness proof by itself.
-    pub(crate) fn may_overlap(&self, other: &Self) -> bool {
-        self.root == other.root
-            && !self.path.iter().zip(&other.path).any(|(a, b)| {
-                matches!(
-                    (a, b),
-                    (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
-                        if !same_field(a, b)
-                )
-            })
+    /// Equalities between index terms required for the paths to overlap. Distinct roots
+    /// or distinct fields at the same depth rule out overlap structurally. A prefix
+    /// overlaps its descendants when all shared indices coincide.
+    pub(crate) fn overlap_keys<'a>(&'a self, other: &'a Self) -> Option<Vec<(&'a Expr, &'a Expr)>> {
+        if self.root != other.root {
+            return None;
+        }
+        let mut equalities = Vec::new();
+        for (a, b) in self.path.iter().zip(&other.path) {
+            match (a, b) {
+                (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
+                    if !same_field(a, b) =>
+                {
+                    return None;
+                }
+                (Projection::Index(a), Projection::Index(b)) => equalities.push((&**a, &**b)),
+                _ => {}
+            }
+        }
+        Some(equalities)
     }
 
-    /// A whole-place loan is consumed as a reference to the lent declaration. The
-    /// occurrence becomes the variable term; it retains its source identity.
-    pub(crate) fn whole_term(&self, ty: Type) -> Expr {
-        assert!(
-            self.is_whole(),
-            "a projected place is not a variable reference"
+    /// A whole-place loan is a reference to the lent declaration. A projected loan
+    /// is read by applying its projections to the root's current value.
+    pub(crate) fn read_term(&self, ty: &Type, ids: Ids) -> Expr {
+        if self.is_whole() {
+            return Expr::preserve(
+                ids.of_copy(self.occurrence.id()),
+                TypedExprNode::Var(self.root.clone()),
+            )
+            .with_ty(ty.clone());
+        }
+        let _g = crate::ccl::provenance::enter(
+            self.occurrence.id(),
+            "place.read",
+            crate::ccl::provenance::Nature::Expansion,
         );
-        Expr::preserve(self.occurrence.id(), TypedExprNode::Var(self.root.clone())).with_ty(ty)
+        let root_ty = self
+            .root_ty
+            .as_deref()
+            .expect("a typed projected loan carries its root type");
+        let mut read = Expr::var(&self.root).with_ty(root_ty.clone());
+        for step in &self.path {
+            let content = read.ty.read_value_type();
+            read = match step {
+                Projection::Field { key, .. } => {
+                    let field = product_field(content, key)
+                        .expect("inference checked the projected field")
+                        .clone();
+                    let projection = Expr::new(TypedExprNode::Proj(key.clone()))
+                        .with_ty(Type::fun(content.clone(), field.clone()));
+                    Expr::apply(read, projection).with_ty(field)
+                }
+                Projection::Index(key) => {
+                    let Type::Fun { codomain, .. } = content.peel_refinements() else {
+                        unreachable!("a lent index has an explicit domain");
+                    };
+                    let field = (**codomain).clone();
+                    Expr::apply((**key).copied(ids), read).with_ty(field)
+                }
+            };
+        }
+        read
+    }
+
+    /// Prefix the place lent by the caller to a path from the callee's parameter.
+    pub(crate) fn prefix_with(&mut self, prefix: &Place, ids: Ids) {
+        self.root = prefix.root.clone();
+        self.root_ty = prefix.root_ty.clone();
+        let mut path = prefix.path.copied(ids);
+        path.append(&mut self.path);
+        self.path = path;
     }
 
     pub fn indices(&self) -> impl Iterator<Item = &Expr> {
@@ -258,8 +313,16 @@ mod tests {
             }],
             ..root.duplicate()
         };
-        assert!(with(ProjKey::Index(0)).may_overlap(&with(ProjKey::Field("_0".into()))));
-        assert!(!with(ProjKey::Index(1)).may_overlap(&with(ProjKey::Field("_0".into()))));
+        assert!(
+            with(ProjKey::Index(0))
+                .overlap_keys(&with(ProjKey::Field("_0".into())))
+                .is_some()
+        );
+        assert!(
+            !with(ProjKey::Index(1))
+                .overlap_keys(&with(ProjKey::Field("_0".into())))
+                .is_some()
+        );
     }
 
     #[test]
@@ -282,11 +345,11 @@ mod tests {
             ..whole.duplicate()
         };
         let other = Place::whole("other", Occurrence::mint());
-        assert!(whole.may_overlap(&nested));
-        assert!(left.may_overlap(&nested));
-        assert!(nested.may_overlap(&left));
-        assert!(!left.may_overlap(&right));
-        assert!(!left.may_overlap(&other));
+        assert!(whole.overlap_keys(&nested).is_some());
+        assert!(left.overlap_keys(&nested).is_some());
+        assert!(nested.overlap_keys(&left).is_some());
+        assert!(!left.overlap_keys(&right).is_some());
+        assert!(!left.overlap_keys(&other).is_some());
     }
 
     #[test]

@@ -466,15 +466,17 @@ projection carries an ordinary index expression. The index expressions are child
 order. The root is a reference to a declaration, not an expression that reads its value.
 
 `Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
-`ParameterMode` records whether the parameter borrows. Inference checks projected writes against the content type along their path
-([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)). It accepts whole-place
-borrows and refuses projected borrows. Dependent application
-substitutes the root reference at its occurrence; the borrow marker is not a value term.
+`ParameterMode` records whether the parameter borrows. Inference checks projected writes and
+loans along the path ([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)).
+The loan carries the root history's type and has the history type of its selected content.
+Dependent application reads the selected value; the borrow marker is not a value term.
 
 After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place
 reached twice in one call, and a function writing a captured induction variable. A borrow
 cannot outlive its call (`InferCtx::escaping_results`). Beta reduction consumes the marker when
-substituting the lent place for the parameter. No `Borrow` reaches channelization or planning.
+substituting the lent place for the parameter. A substitution of a place argument composes
+the actual path with every path from the formal, supplies pure projected reads for value
+occurrences, and retargets root-level capabilities. No `Borrow` reaches channelization or planning.
 
 ### The program's outputs are a trailing `Record`
 

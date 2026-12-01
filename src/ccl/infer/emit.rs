@@ -555,7 +555,7 @@ fn emit_node_inner(
             // between two mutable variables writes `a`'s current value into `b`.
             // The key is an ordinary value position, like the written value: a mutable
             // variable mentioned there reads rather than lending its place along.
-            let target = emit_write_path(&mut place.path, mut_val, &place.root, ctx)?;
+            let target = emit_place_path(&mut place.path, mut_val, &place.root, true, ctx)?;
             let value_ty = emit_value_read(value, ctx)?;
             ctx.note_handed_out(name, &value_ty, false);
             ctx.require_contribution(name, &value_ty, &target, &|| {
@@ -1567,7 +1567,7 @@ pub(super) fn emit_apply<C: Typing>(
     let borrowed_term;
     let argument_term = match &argument.node {
         TypedExprNode::Borrow(place) => {
-            borrowed_term = place.whole_term(argument.ty.clone());
+            borrowed_term = place.read_term(&argument.ty, crate::ccl::Ids::Kept);
             &borrowed_term
         }
         _ => argument,
@@ -1633,36 +1633,43 @@ fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), 
     ))
 }
 
-/// `&𝑝` lends the place `𝑝` names. A place is a place variable, a declared `Mut` or `Feed` or a
-/// parameter that borrows, or a path from one, `s.items` or `xs[i]`, and lowering lends nothing
-/// else (`lower::exprs::lower_call_arg`). A value is never lent, and lending a path from a place
-/// is planned (`docs/chl-spec.md`, "Places and values"), so a borrow lends a whole place variable.
+/// A loan has the history domain of its root and the content type selected by its path.
 fn emit_borrow(
-    place: &crate::ccl::place::Place,
+    place: &mut crate::ccl::place::Place,
     ctx: &mut InferCtx,
 ) -> Result<Type, LocatedInferError> {
     let root = &place.root;
-    let refuse = |defect| {
-        Err(LocatedInferError::new(
-            InferError::Place {
-                name: root.source_spelling().unwrap_or_default().to_string(),
-                defect,
-            },
-            place.occurrence.id(),
-        ))
-    };
-    if !place.is_whole() {
-        return refuse(if ctx.binds_place(root) {
-            crate::ccl::infer::PlaceDefect::BorrowsPartOfAPlace
-        } else {
-            crate::ccl::infer::PlaceDefect::BorrowsAValue
-        });
-    }
     let ty = ctx.instantiate_binding(root)?;
     if !ty.is_place() && !(matches!(ty, Type::Infer(_)) && ctx.binds_place(root)) {
-        return refuse(crate::ccl::infer::PlaceDefect::BorrowsAValue);
+        return Err(LocatedInferError::new(
+            InferError::Place {
+                name: root.source_spelling().unwrap_or_default().to_string(),
+                defect: crate::ccl::infer::PlaceDefect::BorrowsAValue,
+            },
+            place.occurrence.id(),
+        ));
     }
-    Ok(ty)
+    if place.is_whole() {
+        return Ok(ty);
+    }
+    let borrowed = projected_loan_type(place, &ty, ctx)?;
+    place.root_ty = Some(Box::new(ty));
+    Ok(borrowed)
+}
+
+pub(super) fn projected_loan_type<C: Typing>(
+    place: &mut crate::ccl::place::Place,
+    root_ty: &Type,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    let Some((domain, content, crate::ccl::HistoryKind::Overwrite)) = root_ty.history_parts()
+    else {
+        return Err(ctx.raise(InferError::Unsupported(
+            "a projected loan requires a mutable variable with a known content type".to_string(),
+        )));
+    };
+    let selected = emit_place_path(&mut place.path, content, &place.root, false, ctx)?;
+    Ok(Type::mutable(domain.clone(), selected))
 }
 
 /// Check a call's borrows against its parameters, one argument per parameter: the argument
@@ -1831,13 +1838,14 @@ fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
     }
 }
 
-/// Walk the path against the place's content type. A field replacement preserves
-/// the types of its siblings, and a terminal index may introduce an entry.
-fn emit_write_path(
+/// Check the selected content type of a writable path. Each enclosing value must
+/// permit replacement of the selected part. Only a terminal write may insert a map entry.
+fn emit_place_path<C: Typing>(
     path: &mut [crate::ccl::place::Projection],
     content: &Type,
     root: &Name,
-    ctx: &mut InferCtx,
+    insert_terminal: bool,
+    ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     use crate::ccl::place::Projection;
     let Some((step, rest)) = path.split_first_mut() else {
@@ -1850,7 +1858,7 @@ fn emit_write_path(
         };
         return Err(LocatedInferError::new(
             InferError::Unsupported(
-                "a projected write must preserve the containing value's refinement".to_string(),
+                "a projected access must preserve the containing value's refinement".to_string(),
             ),
             at,
         ));
@@ -1860,14 +1868,14 @@ fn emit_write_path(
             if matches!(content, Type::Infer(_) | Type::Hole) {
                 return Err(LocatedInferError::new(
                     InferError::Unsupported(format!(
-                        "projected write to `{root}` needs the product's type at this point — annotate its introduction"
+                        "projected access to `{root}` needs the product's type at this point — annotate its introduction"
                     )),
                     occurrence.id(),
                 ));
             }
             if matches!(content, Type::DepTuple(..)) {
                 return Err(LocatedInferError::new(
-                    InferError::Unsupported("a projected write must preserve the containing product's refinement or dependent field types".to_string()),
+                    InferError::Unsupported("a projected access must preserve the containing product's refinement or dependent field types".to_string()),
                     occurrence.id(),
                 ));
             }
@@ -1881,27 +1889,27 @@ fn emit_write_path(
                     occurrence.id(),
                 )
             })?;
-            emit_write_path(rest, &field, root, ctx)
+            emit_place_path(rest, &field, root, insert_terminal, ctx)
         }
         Projection::Index(key) => {
             let key_ty = emit_value_read(key, ctx)?;
-            if !rest.is_empty() && content.sum().is_some() {
+            if (!insert_terminal || !rest.is_empty()) && content.sum().is_some() {
                 return Err(LocatedInferError::new(
-                    InferError::Unsupported("writing through a map entry needs a proof that the key is present in this map".to_string()),
+                    InferError::Unsupported("a path through a map entry needs a proof that the key is present in this map".to_string()),
                     key.node_id(),
                 ));
             }
             let child = keyed_write_type(content, &key_ty, root, ctx)?;
-            emit_write_path(rest, &child, root, ctx)
+            emit_place_path(rest, &child, root, insert_terminal, ctx)
         }
     }
 }
 
-fn keyed_write_type(
+fn keyed_write_type<C: Typing>(
     collection: &Type,
     key_ty: &Type,
     label: &Name,
-    ctx: &mut InferCtx,
+    ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let (keys, binder, value) = keyed_access_types(ctx.solver(), collection)
         .ok_or_else(|| {
