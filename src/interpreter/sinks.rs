@@ -155,13 +155,6 @@ impl SinkConsumer {
 
     /// Whether a run over this sink handed it the terminal tile, which a durable run's sink record
     /// keeps ([`DurableRun::start`](crate::interpreter::durability::DurableRun::start)).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests start a durable run until the CLI does"
-        )
-    )]
     pub(crate) fn handed_terminal(&self) -> Arc<AtomicBool> {
         self.handed_terminal.clone()
     }

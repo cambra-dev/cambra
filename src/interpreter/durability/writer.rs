@@ -119,6 +119,7 @@ impl WriterThread {
 
     /// Wait until the log has committed or refused every batch written so far. Answers
     /// [`StoreError::Stopped`] where the thread has stopped.
+    #[cfg(test)]
     pub(crate) fn wait_until_committed(&self) -> Result<(), StoreError> {
         let mut queue = self.shared.queue();
         while !queue.stopped

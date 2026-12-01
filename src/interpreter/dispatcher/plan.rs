@@ -181,6 +181,106 @@ fn run_into(
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
 ) -> Result<Vec<Planned>, Refused> {
+    run_observed(program, morsel_rows, workers, main, |_, _| {
+        Ok(Box::new(Idle(on_idle)))
+    })
+}
+
+/// [`run_program_into`] as a durable run over `store`, which holds the checkpoints of the program
+/// whose text digests to `text`: the run restores the graph from the store's records and goes on
+/// from there, and writes each breaker's record as its operations end
+/// (`crate::interpreter::durability`). The run steps after each package or finish the coordinator
+/// runs and at each drained boundary (`DurableRun::step`).
+///
+/// # Errors
+///
+/// Where the store refuses the run (another program, a fence) or a write during it, and where the
+/// run itself is refused.
+pub(crate) fn run_program_durably(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+    main: Arc<dyn DataSink>,
+    store: Arc<dyn crate::interpreter::durability::CheckpointStore>,
+    text: u64,
+    on_idle: &mut dyn FnMut(),
+) -> Result<Vec<Planned>, Refused> {
+    let failed = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let result = run_observed(
+        program,
+        morsel_rows,
+        default_workers(),
+        main,
+        |roots, handed| {
+            let durable_run =
+                crate::interpreter::durability::DurableRun::start(store, text, roots, handed)
+                    .map_err(|refused| {
+                        Refused(format!("the checkpoint store refuses the run: {refused}"))
+                    })?;
+            Ok(Box::new(Durable {
+                durable_run,
+                roots: roots.to_vec(),
+                on_idle,
+                failed: failed.clone(),
+            }))
+        },
+    );
+    if let Some(failed) = failed.borrow_mut().take() {
+        return Err(Refused(format!("the durable run stopped: {failed}")));
+    }
+    result
+}
+
+/// [`run_program_durably`]'s observer: it steps the durability after each step and at each drained
+/// boundary, and ends the run at the first drained boundary after the store refuses a write. The
+/// gates hold every release from that refusal on, so the run makes nothing durable it should not.
+struct Durable<'a> {
+    durable_run: crate::interpreter::durability::DurableRun,
+    roots: Vec<ProducerSlot>,
+    on_idle: &'a mut dyn FnMut(),
+    failed: std::rc::Rc<std::cell::RefCell<Option<crate::interpreter::durability::StoreError>>>,
+}
+
+impl Durable<'_> {
+    fn step(&mut self) {
+        if self.failed.borrow().is_some() {
+            return;
+        }
+        if let Err(refused) = self.durable_run.step(&self.roots) {
+            *self.failed.borrow_mut() = Some(refused);
+        }
+    }
+}
+
+impl RunObserver for Durable<'_> {
+    fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+        self.step();
+        if self.failed.borrow().is_some() {
+            return ControlFlow::Break(());
+        }
+        if !changed {
+            (self.on_idle)();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn stepped(&mut self) {
+        self.step();
+    }
+}
+
+/// Run the outputs of `program` with `workers` workers, observed by what `observe` makes of the
+/// run's roots and of each root's handed flag
+/// ([`DurableRun::start`](crate::interpreter::durability::DurableRun::start) takes both).
+fn run_observed<'o>(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+    workers: usize,
+    main: Arc<dyn DataSink>,
+    observe: impl FnOnce(
+        &[ProducerSlot],
+        Vec<Option<Arc<AtomicBool>>>,
+    ) -> Result<Box<dyn RunObserver + 'o>, Refused>,
+) -> Result<Vec<Planned>, Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
     let mut taken = None;
@@ -211,11 +311,20 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let roots: Vec<ProducerSlot> = targets.iter().map(|(slot, ..)| slot.clone()).collect();
+    let handed = targets
+        .iter()
+        .map(|(.., entry)| match entry {
+            TargetEntry::Main(_, handed) => Some(handed.clone()),
+            TargetEntry::Sink(consumer) => Some(consumer.handed_terminal()),
+        })
+        .collect();
+    let result = observe(&roots, handed).and_then(|mut observer| {
+        run_targets(&targets, morsel_rows, workers, &mut *observer).and_then(|ended| match ended {
+            Ended::Done(planned) => Ok(planned),
+            Ended::Paused(_) => Err(Refused("the run stopped at a drained boundary".to_owned())),
+        })
+    });
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();

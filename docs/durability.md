@@ -1043,8 +1043,11 @@ it, and for a fan-out's release upstream, the latest release through every slot 
 latest publication that released a slot. At each step the run passes on to each holder the releases
 whose tokens resolve to durable LSNs, which is when the holder reclaims. Recovery releases each
 holder through the replayed releases of breakers and roots alone. A non-breaker's release from state
-it built on a pull, such as a row its input deleted, has no record; in the recovery test a later
-release of a breaker or a root covers it.
+it built on a pull has no record: a row its input deleted, a field of a pair a `Zip` emitted, or a
+`Converse` group by value. A recovered holder can therefore keep a region its gate passed on before
+the crash, until a later release covers it. A `Converse` releases such a region again at its first
+release after a pull that reads it. The module documentation of `src/interpreter/durability/mod.rs`
+names a run where no breaker's or root's release covers a `Converse` release.
 
 A store and the breakers beneath it, down to the next store, form a group whose records share one
 batch. A breaker that several paths reach joins the group of the innermost store that encloses all
@@ -1190,6 +1193,22 @@ function's loop (`src/ccl/transact_phase.rs`). A constructor's tag encodes its d
 fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
 the same text. A breaker's only identity across compilations is its position in a walk of the
 graph.
+
+The command-line test (`tests/it/durable_cli.rs`) runs each process through
+`cambra --durable=STORE`. `CAMBRA_ABORT_AFTER_STEPS` aborts a run after that many abort points. An
+abort point is a package acknowledged or a pipeline finished on any thread of the run (`abort_point`
+in `src/interpreter/durability/`), so an abort lands between any two of a worker's packages,
+including inside a loop over a literal list. The recovery test above runs only programs over a live
+source and crashes only at the coordinator's crash points. For eleven programs over loops, nested
+loops, transactions, comprehensions, `groupby` and variants, at one and at four workers, the test
+aborts a fresh store at each of abort points 1 to 15 and recovers it in a new process. A run that
+ends before its abort point finishes, and the test checks its answer instead. Five of the programs
+also crash two and three times in a row, each recovering process crashing again, before the final
+recovery. The processes over one store print the answer at least once, and every answer they print
+equals the uncrashed run's: a process that crashes after handing the answer and before recording it
+makes the recovering process hand it again. Since the count spans every thread, every early abort
+point aborts each program at one worker and at four. An ignored variant aborts at every abort point
+until a run finishes.
 
 ### Sinks persist their release
 

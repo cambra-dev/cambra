@@ -44,11 +44,18 @@
 //! it through non-breakers that have read nothing. A non-breaker can also release a region from
 //! state it built on a pull, which recovery does not rebuild: the rows its input deleted
 //! (`DroppedRows`), a field of a pair a `Zip` emitted, or a `Converse` group by value. No record
-//! holds such a release. In every case of the recovery test, a breaker's or a root's release covers
-//! it, and the test checks that each recovered holder has released what its gate had passed on.
-//! Conjecture: a consumer releases ranges of keys, which cover the rows a non-breaker released on
-//! its own. A holder a run creates after its start, as a nested loop at several workers subscribes
-//! readers, is gated when a step first reaches it.
+//! holds such a release, so a recovered holder can keep a region its gate passed on before the
+//! crash. `sum([1 for g in groupby(source1(), \x -> x // 2)])`, crashed after its second step
+//! over a store that makes each step's batch durable, is such a run: the holder beneath the
+//! `Converse` passed on source positions 0 through 2, and the recovered holder has released none
+//! of them. Each release of a `Converse` releases every held input row under a group its consumer
+//! has released, so the recovered `Converse` releases the region again at its first release after
+//! a pull that reads it. Conjecture, from one run outside the test suite: that run answers as one
+//! run and releases every source position. For `DroppedRows` and `Zip`, no argument shows that a
+//! breaker's or a root's release covers the region. In each of their cases in the recovery test one
+//! does, and the test checks that each recovered holder has released what its gate had passed on.
+//! A holder a run creates after its start, as a nested loop at several workers subscribes readers,
+//! is gated when a step first reaches it.
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
@@ -135,7 +142,11 @@
 //! drive reclaims an emitted row, and releases its source, only once a durable checkpoint of the
 //! store holds the decision that row fed. The recovery test crashes loops, nested loops and
 //! transactions over a lagging store, and with each prefix of the batches not yet durable kept
-//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`).
+//! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`). That test runs
+//! only programs over a live source, and crashes only where the coordinator steps the run. The
+//! command-line test (`tests/it/durable_cli.rs`) aborts a `cambra --durable` process at any abort
+//! point ([`abort_point`]), including inside a loop over a literal list, and recovers it in a new
+//! process.
 //!
 //! A copy takes the breaker exclusively, so no operation on it runs between the copy of its
 //! releases and of its state. A group's copy runs under the store's borrow and takes each member
@@ -155,7 +166,7 @@
 //!   durable slowly grows what each holder keeps instead of slowing the source.
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
-//!   release does.
+//!   release does: for a `Converse`, its first release after a pull that reads the region.
 //! - An operation on a breaker that the run has dropped since it deferred its copy leaves its
 //!   token unresolved, so a gate holding a release that rests on it holds it for good.
 //! - A copy encodes each breaker that something touched since its last copy, and each group member
@@ -175,15 +186,7 @@
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
 
-// Only tests start a durable run: no command line or server opens a store yet.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only tests start a durable run until the runtime opens a store"
-    )
-)]
-
+pub(crate) mod abort_point;
 mod capture;
 mod gate;
 mod publication;
@@ -200,20 +203,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) use capture::{Capture, Operation, Recovery, as_issued, begin, current, recovering};
 pub(crate) use gate::ReleaseGate;
 pub(crate) use publication::PublicationGate;
+pub(crate) use redb_log::RedbLog;
 #[cfg(test)]
 pub(crate) use store::MemoryStore;
 pub(crate) use store::{CheckpointKey, CheckpointStore, StoreError};
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "only tests start a durable run until the runtime opens a store"
-    )
-)]
 pub(crate) use writer::WriterThread;
 #[cfg(test)]
 pub(crate) use {
-    redb_log::{RedbLog, TempFile},
+    redb_log::TempFile,
     store::Fence,
     writer::{Log, MemoryLog},
 };
@@ -371,6 +368,13 @@ impl DurableRun {
                     .map(|bytes| decode("a sink record", &bytes))
             })
             .collect();
+        log::info!(
+            "durable run starts from {} of {} breaker records and {} of {} sink records",
+            breakers.iter().flatten().count(),
+            breakers.len(),
+            roots_written.iter().flatten().count(),
+            roots_written.len()
+        );
         assert!(
             records.is_empty(),
             "every record is of a breaker or a root of the graph: {:?}",
@@ -425,11 +429,24 @@ impl DurableRun {
             at += 1;
         });
         walk_roots(roots, &mut |breaker| breaker.recovered());
-        for ((root, record), handed) in roots.iter().zip(&roots_written).zip(&handed) {
+        for (root_at, ((root, record), handed)) in
+            roots.iter().zip(&roots_written).zip(&handed).enumerate()
+        {
             let Some(record) = record else {
                 continue;
             };
             if let Some(handed) = handed {
+                // `tests/it/durable_cli.rs` matches "an earlier run already handed its answer" in
+                // this line to tell a recovered run that prints nothing from one that drops the
+                // answer.
+                log::info!(
+                    "durable run recovers root {root_at}, whose output {}",
+                    if record.handed_terminal {
+                        "an earlier run already handed its answer"
+                    } else {
+                        "no earlier run handed its answer"
+                    }
+                );
                 handed.store(record.handed_terminal, Ordering::SeqCst);
             }
             if !record.released.is_empty() {
