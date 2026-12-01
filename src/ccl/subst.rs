@@ -2457,14 +2457,14 @@ impl Subst {
             return capabilities.clone();
         }
         capabilities.mapped(&|name: &Name| match self.binders.get(name) {
-            None => Some(name.clone()),
+            None => Some(name.clone().into()),
             Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
                 let TypedExprNode::Borrow(place) = &term.node else {
                     unreachable!()
                 };
-                Some(place.root.clone())
+                Some(place.footprint())
             }
-            Some(mapping) => mapping.var_target(),
+            Some(mapping) => mapping.var_target().map(Into::into),
         })
     }
 

@@ -1670,6 +1670,70 @@ fn a_specialization_has_its_uses_effects() {
     );
 }
 
+#[test]
+fn footprint_inference_preserves_writes_and_loans() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(p: Mut(Int)):
+            p := 9
+        with begin():
+            stock.a := 7
+            update(&stock.b)
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let inferred = compile_to(&loaded, Phase::Infer).expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1);
+    assert!(clauses[0].contains("WriteCell(stock.a)"), "{clauses:?}");
+    assert!(clauses[0].contains("WriteCell(stock.b)"), "{clauses:?}");
+    assert!(clauses[0].contains("ReadCell(stock.b)"), "{clauses:?}");
+    assert!(!clauses[0].contains("WriteCell(stock)"), "{clauses:?}");
+}
+
+#[test]
+fn footprint_inference_preserves_literal_and_unknown_keys() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        store: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        def update(k: Int, v: Int):
+            store[k] := v
+        with begin():
+            store[1] := 5
+            update(2, 7)
+        await_final(store)
+    "#};
+    fn writes(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::MutWrite { .. }) {
+            out.push(e.own_capabilities.to_string());
+        }
+        e.walk_children(|c| writes(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    writes(&inferred, &mut clauses);
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[1])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[*])")),
+        "{clauses:?}"
+    );
+}
+
 /// A read of a mutable variable is its mention's own capability, so it stays with the mention
 /// wherever a pass moves it (`src/ccl/design/type-inference.md`, "Capabilities on every
 /// expression").

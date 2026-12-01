@@ -3583,6 +3583,83 @@ fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
     check_compile_error(code, expected);
 }
 
+/// A transaction's disjoint captured write and explicit loan share one root
+/// but reach distinct fields. Whole-cell storage still commits both writes.
+#[rstest]
+#[case::direct(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a := 7
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::forwarded(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int)):
+        set_a(7)
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::callback(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int), callback):
+        callback(7)
+        other := 9
+    with begin():
+        update(&stock.b, set_a)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_root_bound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only WriteCell(stock):
+        stock.a := n
+    with begin():
+        update(7)
+        stock.b := 9
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::nested_lent_region(indoc! {r#"
+    stock: Cell({a: Int, pair: {b: Int, c: Int}}) := (a=1, pair=(b=2, c=3))
+    def update(other: Mut({b: Int, c: Int})):
+        stock.a := 7
+        other.b := 9
+    with begin():
+        update(&stock.pair)
+    final = await_final(stock)
+    final.a * 10 + final.pair.b
+"#})]
+fn footprint_disjoint_capture(#[case] code: &str) {
+    check_scalar(code, Value::Int(79));
+}
+
+#[test]
+fn footprint_overlapping_capture_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(other: Mut(Int)):
+            stock.a := 7
+            other := 9
+        with begin():
+            update(&stock.a)
+        await_final(stock)
+    "#},
+        "reached twice",
+    );
+}
+
 /// Each run owns a separate cell. A function crossing a module boundary can lend
 /// its private cell's content to an ordinary Mut helper in the caller's transaction.
 #[test]

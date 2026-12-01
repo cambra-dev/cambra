@@ -3898,17 +3898,14 @@ fn exclusive_borrows(
             _ => vec![argument],
         }
     }
-    /// The variables the functions nested in `ty` require or cause something of.
-    fn reached(ty: &Type, out: &mut Vec<Name>) {
-        if let Some(capabilities) = function_capabilities(ty) {
-            out.extend(
-                capabilities
-                    .set()
-                    .items()
-                    .filter_map(|c| c.variable().cloned()),
-            );
+    /// Whether a function nested in this value can access the lent region.
+    fn reaches(ty: &Type, region: &crate::ccl::place::Footprint) -> bool {
+        if function_capabilities(ty).is_some_and(|c| c.accesses(region)) {
+            return true;
         }
-        ty.walk_children(|t| reached(t, out));
+        let mut found = false;
+        ty.walk_children(|child| found |= reaches(child, region));
+        found
     }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
         let mut pushed = 0;
@@ -3941,7 +3938,7 @@ fn exclusive_borrows(
         }
         if let Some(capabilities) = function_capabilities(&function.ty) {
             for place in &borrowed {
-                if capabilities.names(&place.root) {
+                if capabilities.accesses(&place.footprint()) {
                     twice(&place.root);
                 }
             }
@@ -3950,9 +3947,7 @@ fn exclusive_borrows(
             .iter()
             .filter(|p| !matches!(p.node, TypedExprNode::Borrow(_)))
         {
-            let mut names = Vec::new();
-            reached(&part.ty, &mut names);
-            if let Some(place) = borrowed.iter().find(|b| names.contains(&b.root)) {
+            if let Some(place) = borrowed.iter().find(|b| reaches(&part.ty, &b.footprint())) {
                 twice(&place.root);
             }
         }
@@ -4080,7 +4075,9 @@ mod tests {
         let unit = || Expr::lit(Lit::Unit).with_ty(Type::Base(BaseType::Unit));
         let history = Type::history(Type::Txn, int.clone(), HistoryKind::Overwrite);
         let mut effects = CapabilitySet::default();
-        effects.causes.insert(Effect::WriteTxn(counter.clone()));
+        effects
+            .causes
+            .insert(Effect::WriteTxn(counter.clone().into()));
         let mut callback = Expr::lambda(
             Name::fresh("amount"),
             Occurrence::mint(),

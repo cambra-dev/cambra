@@ -224,6 +224,9 @@ fn hash_capabilities(
     set.requires.len().hash(state);
     for r in &set.requires {
         r.requirement().trait_.hash(state);
+        if !r.path().is_empty() {
+            r.path().hash(state);
+        }
         for x in &r.requirement().terms {
             hash_name_ref(x, env, free, state);
         }
@@ -233,6 +236,11 @@ fn hash_capabilities(
         std::mem::discriminant(e).hash(state);
         if let Some(x) = e.variable() {
             hash_name_ref(x, env, free, state);
+        }
+        if let Some(region) = e.footprint()
+            && !region.path.is_empty()
+        {
+            region.path.hash(state);
         }
     }
 }

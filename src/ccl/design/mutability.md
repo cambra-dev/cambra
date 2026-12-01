@@ -326,8 +326,11 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   `mut_elim::desugar_projected_writes` rebuilds the value from the root and the path. It binds
   each containing value once, projects the unaffected fields, and reconstructs the product.
   An index replacement uses `insert`; an intermediate index reads the existing entry first.
-  The history phases receive whole-value writes. A transaction consequently writes the
-  whole root and reads it to preserve the unchanged parts.
+  The write capability names the logical access region: its root and path, as a field or
+  literal entry, with a wildcard for an unrecognized key. The history phases still receive
+  whole-value writes. The commit planner projects the footprint onto its roots and obtains a
+  snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
+  validation set.
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
