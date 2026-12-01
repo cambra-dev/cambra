@@ -374,10 +374,12 @@ Four records are authoritative:
 - **Queue history.** A queue holds its ready packages and those in flight, and counts the packages
   reserved and acknowledged. It keeps no region history and refuses no package as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
-- **Release.** `Breaker::input_released` names what the breaker has released of its input. A
-  breaker releases what its input stated complete. In a debug build, a pipeline's finish fails
-  unless that release covers every guard the pipeline acknowledged (`finish_pipeline`): a region
-  acknowledged and not released holds cells that never arrived.
+- **Release.** `Breaker::input_taken` names what the breaker has taken of its input: what it
+  has released, and what it holds to release later. A sink holds an answer's guard until the answer
+  is durable (`SinkBreaker`). A breaker takes what its input stated complete. In a
+  debug build, a pipeline's finish fails unless what the breaker has taken covers every guard the
+  pipeline acknowledged (`finish_pipeline`): a region acknowledged and not taken holds cells that
+  never arrived.
 
 The dispatcher keeps no completion per dependency and no region of work waiting for inputs. A
 position that cannot be decided yet waits in its scope ([Waiting for input

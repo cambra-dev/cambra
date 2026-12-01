@@ -4318,7 +4318,7 @@ mod filter_projection_tests {
     fn releasing_the_stated_region_releases_the_rejected_rows() {
         let values: Vec<i64> = (0..ROWS as i64).map(|i| 10 * i).collect();
         let (mut filter, _, _) = keep_even_positions();
-        let (input, _, input_released) = ProjectionSpy::new(
+        let (input, _, input_taken) = ProjectionSpy::new(
             ints_by_position(&values, true),
             filter.input.tiling().clone(),
         );
@@ -4339,9 +4339,7 @@ mod filter_projection_tests {
         filter.release(kept.to_guard());
         let everything = || keys_between(0, ROWS - 1);
         assert_eq!(
-            *input_released
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
+            *input_taken.read().unwrap_or_else(PoisonError::into_inner),
             [everything()]
         );
         assert_eq!(

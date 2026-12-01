@@ -1161,7 +1161,7 @@ mod tests {
         fast.read_to_string(&mut wire).unwrap();
         assert!(wire.ends_with("fast"), "{wire}");
         assert!(sink.pending.lock().unwrap().contains_key(&0));
-        assert_eq!(breaker.input_released(InputId::ONLY).whole_keys(), key(1));
+        assert_eq!(breaker.input_taken(InputId::ONLY).whole_keys(), key(1));
 
         *held.write().unwrap() = rows(payload, key(0).union(&key(1)));
         breaker.consume_in_pipeline(InputId::ONLY, package(key(0)));

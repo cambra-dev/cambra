@@ -1115,6 +1115,28 @@ the program is a sink for its requests and an observation point for its replies,
 release a request until the reply's entry is durable
 ([A call made outside the program](#a-call-made-outside-the-program)).
 
+The sink breaker (`SinkBreaker`) releases its producer only at answers that are
+durable, and the sink's record holds that release with whether the output was handed its terminal
+answer. An answer is durable once the sink's `process` returns, unless the sink batches its writes.
+So a sink, and a `main` output that hands each package's answer, release what an answer states at
+the consume that hands it. A `main` output that hands its merged answer once, at its finish,
+releases at the finish: its consumes merge their answers and release nothing, and the finish
+releases everything inside the operation whose record it writes after the hand. Until the finish,
+the holders beneath keep every row of the output while the merged answer holds a copy.
+
+A sink that batches its writes makes a tile durable later than `process` returns, for example at
+an `fsync` or at an upload's confirmation. It reports how many of the tiles it was handed are
+durable, counted from the first (`DataSink::durable_through`). The count runs across the breakers
+of successive runs over the sink. The breaker numbers its tiles in the order it calls `process`, on
+from the count it reads at its first call. It holds each tile's guard until the count reaches the
+tile. Each consume releases the guards of every tile the count has reached. A tile made durable
+after the last consume is released at the breaker's finish. The finish blocks until every tile is
+durable (`DataSink::flush`) and releases the rest. A `main` output records its terminal answer
+handed only once the sink has flushed that tile. A sink is handed its terminal tile once the run
+ends (`SinkConsumer::complete`), as an operation on the root, and records it the same way. A run
+whose sink record holds the flag hands that output nothing more. A flush that fails panics: its tiles stay
+unreleased, and a recovered run hands them again.
+
 Recovery starts each sink from its latest persisted release, which is what
 [recovery catch-up](#recovery-catch-up) compares against the sink's recovery set. Under the release
 model, a term upstream computes a released position only where another consumer still asks for it

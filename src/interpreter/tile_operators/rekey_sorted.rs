@@ -440,7 +440,7 @@ impl Breaker for RekeySortedProducer {
         self.input.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_taken(&self, _: InputId) -> TileGuard {
         self.input.obsolete_guard().clone()
     }
 

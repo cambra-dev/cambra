@@ -561,7 +561,7 @@ impl Body {
     pub(super) fn take_rows_from_outer(&mut self, input: Tiling) {
         let mut released = None;
         self.reach(self.driver, &mut |breaker, at| {
-            released = Some(breaker.input_released(at));
+            released = Some(breaker.input_taken(at));
         });
         let released = released.expect("a nested loop has a drive");
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1224,7 +1224,7 @@ impl InductionStoreProducer {
             // part is read again whole, for its end.
             let mut released = false;
             self.reach_local(reader, &mut |breaker, input| {
-                released = guard_covers(&breaker.input_released(input), &row)
+                released = guard_covers(&breaker.input_taken(input), &row)
             });
             if released {
                 continue;
@@ -1345,7 +1345,7 @@ mod tests {
         let input = store.input_tiling(InputId::ONLY);
         let region = input.universal_guard();
         assert!(!store.terminal());
-        assert!(store.input_released(InputId::ONLY).is_empty());
+        assert!(store.input_taken(InputId::ONLY).is_empty());
         store.keep_undecided(&region, false);
         let (entry, placement) = Entry::unplaced(input);
         let body = store.body_mut();
@@ -1405,7 +1405,7 @@ mod tests {
             })
             .expect("nested row loop");
         let mut store = induction(&child);
-        let covers = store.input_released(InputId::ONLY);
+        let covers = store.input_taken(InputId::ONLY);
         assert!(
             !covers.is_empty(),
             "the first parent row has already stepped"
@@ -1826,7 +1826,7 @@ mod tests {
         assert!(compiled.snapshot().is_terminal());
         assert!(
             induction(&compiled.scope)
-                .input_released(InputId::ONLY)
+                .input_taken(InputId::ONLY)
                 .is_universal(),
             "a terminal body whose every decision is stepped is released whole"
         );

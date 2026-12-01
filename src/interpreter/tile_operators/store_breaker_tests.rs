@@ -191,7 +191,7 @@ fn a_morsel_whose_positions_have_not_arrived_steps_nothing() {
     compiled.breaker(|store| {
         store.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
         assert!(
-            !guard_minus(&keys_between(0, 0), &store.input_released(InputId::ONLY)).is_empty(),
+            !guard_minus(&keys_between(0, 0), &store.input_taken(InputId::ONLY)).is_empty(),
             "the morsel stays unreleased"
         );
     });

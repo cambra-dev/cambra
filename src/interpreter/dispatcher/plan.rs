@@ -3726,7 +3726,7 @@ fn notify_unreleased(
     reach(pipeline, &mut |breaker, input| {
         pending = unreleased(
             announced,
-            &breaker.input_released(input),
+            &breaker.input_taken(input),
             &breaker.input_tiling(input),
         );
     });
@@ -3755,7 +3755,7 @@ fn drive_live(
         if info.reads.is_empty() && !live.iter().any(|at| at.pipeline.0 == pipeline) {
             let mut input = None;
             reach(PipelineId(pipeline), &mut |breaker, at| {
-                input = Some((breaker.input_tiling(at), breaker.input_released(at)));
+                input = Some((breaker.input_tiling(at), breaker.input_taken(at)));
             });
             let (input, released) = input.expect("a reach calls the breaker it reaches");
             dispatcher.start_source(PipelineId(pipeline), &input, &released);
@@ -4247,7 +4247,7 @@ mod tests {
         assert!(dispatcher.states[seed.0].phase.load() == Phase::Finished);
         assert!(
             transaction_scope::transaction(&store)
-                .input_released(input)
+                .input_taken(input)
                 .is_universal()
         );
     }

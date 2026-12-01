@@ -1031,10 +1031,10 @@ terminal output and signals completion after every pipeline finishes.
 
 A pipeline breaker is the end of a pipeline: it consumes the pipeline's work packages into state of
 its own. `Breaker` (`src/interpreter/tile_operators/mod.rs`) is what the dispatcher drives:
-`consume_impl`, `input_tiling`, `input_released`, `inputs`, `as_producer` and `finish`. A breaker
+`consume_impl`, `input_tiling`, `input_taken`, `inputs`, `as_producer` and `finish`. A breaker
 consumes one input per pipeline it is the breaker of: `inputs` answers how many, one but for a
 transaction store, which consumes one per writer. `consume_impl`, `input_tiling` and
-`input_released` name the input (`InputId`). A breaker that other pipelines read is also a producer,
+`input_taken` name the input (`InputId`). A breaker that other pipelines read is also a producer,
 which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
 adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`,
 the placement of the entry at an input, which a planner sets to that input's pipeline. Its
@@ -1044,6 +1044,11 @@ run (`src/interpreter/durability/`) is their only caller. Its `as_producer` answ
 driver's push after each consume and `Breaker`'s default `finish` push through that producer.
 A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
+
+`Breaker::input_taken` answers the guard a breaker has taken of an input: what it has released, and
+what it holds to release later. Only a sink's breaker holds such a region. It holds an answer's
+guard until it has handed the answer and the hand is durable
+([Sinks persist their release](../../docs/durability.md#sinks-persist-their-release)).
 
 | Call | What it does |
 |---|---|

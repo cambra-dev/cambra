@@ -3519,7 +3519,7 @@ mod projection_tests {
     struct Logs {
         input_pulled: GuardLog,
         function_pulled: GuardLog,
-        input_released: GuardLog,
+        input_taken: GuardLog,
         function_released: GuardLog,
     }
 
@@ -3530,7 +3530,7 @@ mod projection_tests {
         values_are_keys: bool,
         level: CurryLevel,
     ) -> (MapResultProducer, Logs) {
-        let (input, input_pulled, input_released) = ProjectionSpy::new(input.0, input.1);
+        let (input, input_pulled, input_taken) = ProjectionSpy::new(input.0, input.1);
         let (function, function_pulled, function_released) =
             ProjectionSpy::new(function.0, function.1);
         (
@@ -3545,7 +3545,7 @@ mod projection_tests {
             Logs {
                 input_pulled,
                 function_pulled,
-                input_released,
+                input_taken,
                 function_released,
             },
         )
@@ -3604,7 +3604,7 @@ mod projection_tests {
         map.release(keys_between(0, 3));
         assert_eq!(
             *logs
-                .input_released
+                .input_taken
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
             [keys_between(0, 3)]

@@ -73,10 +73,12 @@
 //!
 //! A checkpoint record holds, per breaker, the state [`Checkpointed::checkpoint`] encodes and
 //! the guard it released to each input it visits, and, per root, the guard its sink released
-//! and whether the run handed the output its terminal answer. Nothing else crosses. The first run's
-//! plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every other
-//! producer's `obsolete_guard`, every fan-out's slot guards and the releases each source records
-//! per reader.
+//! and whether the run handed the output its terminal answer. A sink's breaker releases only the
+//! tiles the sink has made durable (`SinkBreaker`, `docs/durability.md`, "Sinks persist their
+//! release"), so a sink's record covers no row that is not durable. Nothing else crosses. The first
+//! run's plan rebuilds the dispatcher and every queue. The releases the start issues rebuild every
+//! other producer's `obsolete_guard`, every fan-out's slot guards and the releases each source
+//! records per reader.
 //!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
@@ -219,7 +221,7 @@ struct BreakerRecord {
 struct SinkRecord {
     /// The guard the root's sink released.
     released: TileGuard,
-    /// Whether a run handed the root's `main` output its terminal answer.
+    /// Whether a run handed the root's output, a `main` output or a sink, its terminal answer.
     handed_terminal: bool,
 }
 
@@ -241,7 +243,10 @@ pub(crate) struct DurableRun {
 impl DurableRun {
     /// Open `store` for `program`, a digest of the program's text, and install its records into
     /// the graph beneath `roots`, compiled from that text and not yet run. Then gate every data
-    /// holder a release can reach ([`visit_holders`]).
+    /// holder a release can reach ([`visit_holders`]). `handed` holds, per root, the flag of
+    /// whether a run handed the root's output its terminal answer: a `main` output's
+    /// (`SinkBreaker::main`) or a sink's (`SinkConsumer::handed_terminal`). The start sets each
+    /// from the sink's record.
     ///
     /// The first pass installs every recorded breaker's state. The second releases each input of
     /// a recorded breaker at the guard the breaker had released to it, and the third releases each
@@ -928,6 +933,148 @@ mod tests {
             memo_reclaimed(&root),
             first_row(),
             "a durable record passes the release on to the memo"
+        );
+    }
+
+    /// A sink that counts the answers it is handed.
+    #[derive(Default)]
+    struct Counting(std::sync::atomic::AtomicUsize);
+
+    impl crate::interpreter::DataSink for Counting {
+        fn process(&self, _: &crate::interpreter::Tile) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A `main` output that hands its answer at its finish records no release before the hand,
+    /// so its consumes make nothing durable that would let the memo reclaim a row. The finish's
+    /// record holds the whole release with the hand, and a run started from it hands nothing.
+    #[test]
+    fn a_main_output_records_its_release_with_its_hand() {
+        use crate::interpreter::tile_operators::{Breaker as _, SinkBreaker};
+        let finish = |mut breaker: SinkBreaker| {
+            let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
+            breaker.finish(
+                InputId::ONLY,
+                &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            );
+        };
+        let root = memo_root();
+        let store = Arc::new(MemoryStore::default());
+        let handed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut durable_run = DurableRun::start(
+            store.clone(),
+            0,
+            std::slice::from_ref(&root),
+            vec![Some(handed.clone())],
+        )
+        .expect("an empty store opens");
+        let sink = Arc::new(Counting::default());
+        let mut breaker = SinkBreaker::main(root.clone(), sink.clone(), handed.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, first_row());
+        let step = |durable_run: &mut DurableRun| {
+            store.flush();
+            durable_run
+                .step(std::slice::from_ref(&root))
+                .expect("the store takes every write");
+        };
+        step(&mut durable_run);
+        assert!(
+            memo_reclaimed(&root).is_empty(),
+            "a consume records no release of a row it has not handed"
+        );
+        let rest = {
+            let slot = root.read().expect("no test panics");
+            let tiling = slot
+                .as_ref()
+                .expect("the root holds its producer")
+                .tiling()
+                .clone();
+            crate::interpreter::tile_operators::guard_minus(&tiling.universal_guard(), &first_row())
+        };
+        breaker.consume_in_pipeline(InputId::ONLY, rest);
+        finish(breaker);
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        step(&mut durable_run);
+        assert!(
+            memo_reclaimed(&root).subsumes(&first_row()),
+            "the finish's record holds the release"
+        );
+        drop(durable_run);
+
+        let recovered = memo_root();
+        let handed_again = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _durable_run = DurableRun::start(
+            Arc::new(store.crashed()),
+            0,
+            std::slice::from_ref(&recovered),
+            vec![Some(handed_again.clone())],
+        )
+        .expect("the store opens again");
+        assert!(handed_again.load(std::sync::atomic::Ordering::SeqCst));
+        let sink = Arc::new(Counting::default());
+        finish(SinkBreaker::main(recovered, sink.clone(), handed_again));
+        assert_eq!(
+            sink.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a run after the recorded hand hands nothing"
+        );
+    }
+
+    /// A sink's completion hands its terminal tile as an operation on the root, so the root's
+    /// record holds the hand with the release, and a run started from it hands the sink nothing.
+    #[test]
+    fn a_sink_records_its_terminal_tile_with_its_release() {
+        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        let consumer = |sink: Arc<Counting>| {
+            let (mut done, _signalled) = DoneNotifier::create(1);
+            let (consumer, slot) = SinkConsumer::new(sink, done.remove(0));
+            let producer = memo_root()
+                .write()
+                .expect("no test panics")
+                .take()
+                .expect("the root holds its producer");
+            *slot.write().expect("no test panics") = Some(producer);
+            (consumer, slot)
+        };
+        let store = Arc::new(MemoryStore::default());
+        let sink = Arc::new(Counting::default());
+        let (first, root) = consumer(sink.clone());
+        let mut durable_run = DurableRun::start(
+            store.clone(),
+            0,
+            std::slice::from_ref(&root),
+            vec![Some(first.handed_terminal())],
+        )
+        .expect("an empty store opens");
+        first.complete();
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        store.flush();
+        durable_run
+            .step(std::slice::from_ref(&root))
+            .expect("the store takes every write");
+        drop(durable_run);
+
+        let sink = Arc::new(Counting::default());
+        let (recovered, root) = consumer(sink.clone());
+        let _durable_run = DurableRun::start(
+            Arc::new(store.crashed()),
+            0,
+            std::slice::from_ref(&root),
+            vec![Some(recovered.handed_terminal())],
+        )
+        .expect("the store opens again");
+        assert!(
+            recovered
+                .handed_terminal()
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the sink's record holds the hand"
+        );
+        recovered.complete();
+        assert_eq!(
+            sink.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a run after the recorded hand hands the sink nothing"
         );
     }
 

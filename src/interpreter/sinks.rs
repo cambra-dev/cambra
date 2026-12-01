@@ -89,6 +89,10 @@ pub struct SinkConsumer {
     done: DoneNotifier,
     /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
     completed: AtomicBool,
+    /// Whether a run over this sink handed it the terminal tile, in this process or, restored from
+    /// the sink's record, in an earlier one (`crate::interpreter::durability`). A recovered run
+    /// whose record holds it hands the sink nothing more.
+    handed_terminal: Arc<AtomicBool>,
     /// The sink's pipeline in a dispatched run, and the tiling of the producer it pulls,
     /// which a push names regions of ([`place`](Self::place)).
     // shared-state-ok: the planner writes the placement before a run and `notify` reads it; what
@@ -106,13 +110,18 @@ impl SinkConsumer {
                 sink,
                 done,
                 completed: AtomicBool::new(false),
+                handed_terminal: Arc::default(),
                 placed: RwLock::new(None),
             },
             producer,
         )
     }
 
-    /// Reconcile terminal output and signal completion after all sink pipelines finish.
+    /// Reconcile terminal output and signal completion after all sink pipelines finish. The hand
+    /// is an operation on the root, so a durable run's sink record holds the release with whether
+    /// the sink has its terminal tile. The sink makes the tile durable ([`DataSink::flush`])
+    /// before the flag is set, so the record never claims a hand the sink does not hold. A run
+    /// whose record holds the flag hands nothing and only signals `done`.
     pub(crate) fn complete(&self) {
         if self.completed.swap(true, Ordering::AcqRel) {
             return;
@@ -122,18 +131,39 @@ impl SinkConsumer {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let producer = slot.as_mut().expect("a compiled sink holds its producer");
+        let operation = crate::interpreter::durability::begin(&**producer);
         // A producer released whole answers nothing more, and the run's finish states what it
         // handed complete ([`pull_at_finish`]).
         let tile = pull_at_finish(&mut **producer);
         let release = sink_release(self.sink.as_ref(), &tile);
-        let tile = live_rows(tile);
-        self.sink.process(&tile);
+        if !self.handed_terminal.load(Ordering::SeqCst) {
+            let tile = live_rows(tile);
+            assert!(
+                tile.is_terminal(),
+                "a finished sink reconciles a terminal tile"
+            );
+            self.sink.process(&tile);
+            self.sink.flush();
+            self.handed_terminal.store(true, Ordering::SeqCst);
+        }
         producer.release(release);
-        assert!(
-            tile.is_terminal(),
-            "a finished sink reconciles a terminal tile"
-        );
+        if let Some(operation) = operation {
+            operation.end_root(&**producer);
+        }
         self.done.signal();
+    }
+
+    /// Whether a run over this sink handed it the terminal tile, which a durable run's sink record
+    /// keeps ([`DurableRun::start`](crate::interpreter::durability::DurableRun::start)).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests start a durable run until the CLI does"
+        )
+    )]
+    pub(crate) fn handed_terminal(&self) -> Arc<AtomicBool> {
+        self.handed_terminal.clone()
     }
 
     /// The slot holding the producer this consumer pulls, which a dispatched run walks.

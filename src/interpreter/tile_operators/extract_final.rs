@@ -354,7 +354,7 @@ impl Breaker for ExtractFinalProducer {
         self.source.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_taken(&self, _: InputId) -> TileGuard {
         self.source.obsolete_guard().clone()
     }
 

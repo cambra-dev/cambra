@@ -2815,7 +2815,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         fn input_tiling(&self, _: InputId) -> Tiling {
             Tiling::cells(Extent::Base(crate::interpreter::BaseType::Unit))
         }
-        fn input_released(&self, _: InputId) -> TileGuard {
+        fn input_taken(&self, _: InputId) -> TileGuard {
             TileGuard::Scalar(if self.work.borrow().is_none() {
                 Predicate::True
             } else {
@@ -2972,16 +2972,16 @@ pub(super) fn end_operation(
 ///
 /// When the pipeline has begun to finish already, its queue is not closed or not empty, a package
 /// claimed for it is in flight, or a pipeline it reads has not finished. In a debug build, also
-/// when its breaker's input has not released every guard the pipeline acknowledged
-/// ([`Breaker::input_released`]), and where the guard algebra has no exact difference of the
-/// acknowledged guards and the guard the input released ([`guard_minus`]).
+/// when its breaker has not taken every guard the pipeline acknowledged
+/// ([`Breaker::input_taken`]), and where the guard algebra has no exact difference of the
+/// acknowledged guards and the guard the breaker has taken ([`guard_minus`]).
 pub fn finish_pipeline(dispatcher: &Dispatcher, breakers: &[BreakerHandle], pipeline: PipelineId) {
     dispatcher.begin_finish(pipeline);
     finish_with(dispatcher, &mut handles(breakers), pipeline);
 }
 
-/// Finish `pipeline`, which has begun: in a debug build check that its breaker's input has
-/// released every guard the pipeline acknowledged ([`Breaker::input_released`]), push what it
+/// Finish `pipeline`, which has begun: in a debug build check that its breaker has taken every
+/// guard the pipeline acknowledged ([`Breaker::input_taken`]), push what it
 /// completed and no consume pushed, through the breaker's [`finish`][Breaker::finish], then mark
 /// it finished.
 ///
@@ -3001,7 +3001,7 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
     reach(pipeline, &mut |breaker, input| {
         #[cfg(debug_assertions)]
         {
-            let released = breaker.input_released(input);
+            let released = breaker.input_taken(input);
             let left = consumed
                 .as_ref()
                 .and_then(|consumed| unreleased(consumed, &released, &breaker.input_tiling(input)));

@@ -4847,6 +4847,242 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
     Some(pending.unwrap_or_default())
 }
 
+/// A sink that batches its writes in front of `recipient`: it hands the recipient a tile only
+/// once the tile is durable, and lags its count of durable tiles one tile behind `process`, so
+/// each consume's hand stays not durable until the next. A flush makes every tile durable. A
+/// crash loses the tiles not yet durable: the recovered process builds a new sink over the same
+/// recipient.
+///
+/// Each count it answers checks that the root has released no key of a tile not yet durable
+/// (`DataSink::durable_through`).
+struct LagsDurable {
+    recipient: std::sync::Arc<dyn crate::interpreter::DataSink>,
+    /// The `main` output's root, whose release the sink checks.
+    root: std::sync::OnceLock<crate::interpreter::sinks::ProducerSlot>,
+    // shared-state-ok: the test sink's own buffer, which only the breaker that hands to it reaches.
+    state: std::sync::Mutex<LagsState>,
+}
+
+#[derive(Default)]
+struct LagsState {
+    /// The tiles handed and not yet durable, in hand order.
+    buffered: std::collections::VecDeque<crate::interpreter::Tile>,
+    /// How many tiles are durable.
+    durable: u64,
+}
+
+impl LagsDurable {
+    fn new(recipient: std::sync::Arc<dyn crate::interpreter::DataSink>) -> Self {
+        Self {
+            recipient,
+            root: std::sync::OnceLock::new(),
+            state: std::sync::Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LagsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Make every tile durable but the last `behind`, and hand them to the recipient.
+    fn make_durable(&self, state: &mut LagsState, behind: usize) {
+        while state.buffered.len() > behind {
+            let tile = state
+                .buffered
+                .pop_front()
+                .expect("a buffered tile is there");
+            self.recipient.process(&tile);
+            state.durable += 1;
+        }
+    }
+
+    /// Check that the root has released no key of a tile not yet durable. The breaker's finish
+    /// holds the root exclusively while it hands, and the check skips that hand.
+    fn check_released(&self, state: &LagsState) {
+        let Some(root) = self.root.get() else {
+            return;
+        };
+        let Ok(root) = root.try_read() else {
+            return;
+        };
+        let released = root
+            .as_ref()
+            .expect("the root holds its producer")
+            .obsolete_guard()
+            .clone();
+        for tile in &state.buffered {
+            let crate::interpreter::Tile::DataFunction { domain, .. } = tile else {
+                continue;
+            };
+            for at in 0..domain.len() {
+                let key = domain.index_at(at);
+                let guard = crate::interpreter::TileGuard::Function(
+                    crate::interpreter::FunctionGuard::Domain(
+                        crate::interpreter::Predicate::point(key.clone()),
+                    ),
+                );
+                assert!(
+                    !released.subsumes(&guard),
+                    "the root releases key {key:?} before the sink makes it durable: {released:?}"
+                );
+            }
+        }
+    }
+}
+
+impl crate::interpreter::DataSink for LagsDurable {
+    fn process(&self, tile: &crate::interpreter::Tile) {
+        let mut state = self.state();
+        self.check_released(&state);
+        state.buffered.push_back(tile.clone());
+        self.make_durable(&mut state, 1);
+    }
+
+    fn durable_through(&self) -> Option<u64> {
+        let state = self.state();
+        self.check_released(&state);
+        Some(state.durable)
+    }
+
+    fn flush(&self) {
+        let mut state = self.state();
+        self.make_durable(&mut state, 0);
+    }
+}
+
+/// A `main` output over a sink that makes its tiles durable one tile after `process` returns
+/// ([`LagsDurable`]) loses no row across a crash at any crash point, and the root releases no key
+/// before the sink makes it durable. The run crashes as
+/// [`a_run_recovered_from_a_checkpoint_answers_as_one_run`]'s does, over a lagging store, and the
+/// recovered process hands to a new sink in front of the same recipient.
+#[rstest_log::rstest]
+fn a_batching_sink_loses_no_row_across_a_crash(#[values(1, 4)] workers: usize) {
+    let source = "[x * 10 for x in source1()]";
+    let mut step = 1;
+    while batching_sink_recovers(source, workers, step) {
+        step += 1;
+    }
+    assert!(step > 1, "a run takes a step");
+}
+
+/// Run `source` over [`two_batches`] into a [`LagsDurable`] sink, crash after crash point `step`,
+/// recover in another process over the same source and recipient, and check that the recipient
+/// holds every row. Answers whether the run reached the crash point.
+fn batching_sink_recovers(source: &str, workers: usize, step: usize) -> bool {
+    use crate::interpreter::dispatcher::Ended;
+    let expected = "[u0 -> 10, u1 -> 20, u2 -> 30, u3 -> 40, u4 -> 50]";
+    let main = std::sync::Arc::new(MainAnswers::default());
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst {
+            answers: main.clone(),
+            ..KeepsFirst::default()
+        });
+    let batches = two_batches();
+    let sink = |recipient: &std::sync::Arc<dyn crate::interpreter::DataSink>| {
+        std::sync::Arc::new(LagsDurable::new(recipient.clone()))
+    };
+    let first = sink(&recipient);
+    let first_sink: std::sync::Arc<dyn crate::interpreter::DataSink> = first.clone();
+    let (_ctx, feed, slot, targets) =
+        compiled_over_source1(source, &batches[0].0, batches[0].1.clone(), &first_sink);
+    first
+        .root
+        .set(slot.clone())
+        .unwrap_or_else(|_| unreachable!("a sink checks one root"));
+    let mut observer = Persisting::start(
+        source,
+        vec![slot],
+        TestStore::new(Durable::Lagging(LAG)),
+        targets.main_handed_terminal(),
+        Some(Crash::after(step)),
+    );
+    let run = |observer: &mut Persisting| match targets
+        .run_with_workers(1, workers, observer)
+        .unwrap_or_else(|refused| panic!("{refused}"))
+    {
+        Ended::Paused(_) => true,
+        Ended::Done(_) => false,
+    };
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(run(&mut observer), "the first delivery's run pauses");
+        let mut written = feed.write().unwrap_or_else(PoisonError::into_inner);
+        written.add_data(&batches[1].0);
+        written.set_yield_predicate(batches[1].1.clone());
+        drop(written);
+        let mut pauses = 0;
+        while run(&mut observer) {
+            pauses += 1;
+            assert!(pauses < RUNS_TO_END, "the last delivery's run ends");
+        }
+    }));
+    match crashed {
+        Ok(()) => {
+            let value = main.kept.value().expect("the `main` output's value");
+            assert_eq!(rendered_in_key_order(&value), expected);
+            return false;
+        }
+        Err(payload) if payload.is::<Crashed>() => {}
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+    let store = observer
+        .crashed
+        .take()
+        .expect("a crash leaves the store it crashed over");
+    drop((observer, targets, _ctx, feed, first, first_sink));
+
+    // The recovered source holds every row, as a topic does: the source's own release is not
+    // what this test checks.
+    let all: Vec<(Value, Value)> = batches
+        .iter()
+        .flat_map(|(entries, _)| entries.iter().cloned())
+        .collect();
+    let second = sink(&recipient);
+    let second_sink: std::sync::Arc<dyn crate::interpreter::DataSink> = second.clone();
+    let (_ctx, _feed, slot, targets) = compiled_over_source1(
+        source,
+        &all,
+        crate::interpreter::Predicate::True,
+        &second_sink,
+    );
+    second
+        .root
+        .set(slot.clone())
+        .unwrap_or_else(|_| unreachable!("a sink checks one root"));
+    let mut observer = Persisting::start(
+        source,
+        vec![slot],
+        store,
+        targets.main_handed_terminal(),
+        None,
+    );
+    let mut pauses = 0;
+    while !matches!(
+        targets
+            .run_with_workers(1, workers, &mut observer)
+            .unwrap_or_else(|refused| panic!("{refused}")),
+        Ended::Done(_)
+    ) {
+        pauses += 1;
+        assert!(
+            pauses < RUNS_TO_END,
+            "the recovered run ends, crash after {step}"
+        );
+    }
+    observer.settle();
+    assert_eq!(
+        second.state().buffered.len(),
+        0,
+        "the finish makes every tile durable"
+    );
+    let value = main.kept.value().expect("the `main` output's value");
+    assert_eq!(
+        rendered_in_key_order(&value),
+        expected,
+        "every row reaches the recipient, crash after {step} at {workers} workers"
+    );
+    true
+}
+
 /// [`one_key_batches`] with a last delivery that adds no key and calls the source complete.
 fn one_key_batches_then_empty(batches: u64) -> Vec<Batch> {
     let mut all = one_key_batches(batches);

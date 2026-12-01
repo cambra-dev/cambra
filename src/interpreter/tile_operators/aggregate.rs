@@ -302,7 +302,7 @@ impl Breaker for AggregateProducer {
         self.input.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_taken(&self, _: InputId) -> TileGuard {
         self.input.obsolete_guard().clone()
     }
 
@@ -539,7 +539,7 @@ impl Breaker for ExtractAggregateProducer {
         self.input.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_taken(&self, _: InputId) -> TileGuard {
         self.input.obsolete_guard().clone()
     }
 
@@ -1510,7 +1510,7 @@ impl Breaker for MapAggregateProducer {
         self.input.tiling().clone()
     }
 
-    fn input_released(&self, _: InputId) -> TileGuard {
+    fn input_taken(&self, _: InputId) -> TileGuard {
         self.input.obsolete_guard().clone()
     }
 

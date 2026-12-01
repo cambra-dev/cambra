@@ -343,6 +343,27 @@ pub trait DataSink: Send + Sync {
     fn consumes_whole_rows(&self) -> bool {
         false
     }
+
+    /// How many of the tiles handed to [`process`](Self::process) are durable, counted from the
+    /// first, for a sink that batches its writes and makes them durable later, for example at an
+    /// `fsync` or at an upload's confirmation. The count never decreases. `None` states that a
+    /// tile is durable once `process` returns, as for every sink that does not batch.
+    ///
+    /// A sink answers `Some` at every call or at none. The count covers every tile handed to the
+    /// sink, across the breakers of successive runs. While a breaker runs, it is the only caller
+    /// of `process`.
+    ///
+    /// The sink breaker (`SinkBreaker`) releases a tile's guard only once the tile is durable
+    /// (`docs/durability.md`, "Sinks persist their release"). It numbers its tiles in the order it
+    /// calls `process`, on from the count it reads at its first call.
+    fn durable_through(&self) -> Option<u64> {
+        None
+    }
+
+    /// Block until every tile handed to [`process`](Self::process) so far is durable. A write
+    /// that cannot be made durable panics: its tiles stay unreleased, and a recovered run hands
+    /// them again.
+    fn flush(&self) {}
 }
 
 /// The field names that lead through nested records to a leaf of a source's values.

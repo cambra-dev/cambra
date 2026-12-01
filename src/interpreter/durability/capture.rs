@@ -229,8 +229,8 @@ enum Of {
         identity: Identity,
         handle: Option<Weak<crate::interpreter::dispatcher::BreakerCell<dyn BreakingProducer>>>,
     },
-    /// A sink, by the root it pulls, and whether the run handed its `main` output the terminal
-    /// answer.
+    /// A sink, by the root it pulls, and whether a run handed its output, a `main` output or a
+    /// sink, the terminal answer.
     Sink { handed: Option<Arc<AtomicBool>> },
 }
 
@@ -852,7 +852,7 @@ mod tests {
             self.tiling().clone()
         }
 
-        fn input_released(&self, _: InputId) -> TileGuard {
+        fn input_taken(&self, _: InputId) -> TileGuard {
             self.tiling().universal_guard()
         }
 
