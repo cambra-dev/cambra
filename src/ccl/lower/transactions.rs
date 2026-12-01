@@ -212,18 +212,26 @@ fn lower_tx_block_scoped(
             // sole variable-write operator; `write_or_let` gates it (a write to a
             // mutable variable commits; a `:=` to anything else is a
             // per-transaction local `let`).
-            // `store[k] := value` — the keyed write, a write to one key of a
-            // transactional collection. Never a local `let`: a subscript binds nothing,
-            // so `write_or_let`'s fallback does not apply and the target must already
+            // A projected write is never a local `let`: the target binds nothing,
+            // so `write_or_let`'s fallback does not apply and the root must already
             // be a mutable variable.
-            ChlStmt::MutAssign { target, value, .. }
-                if matches!(target.node, AssignTarget::Subscript { .. }) =>
-            {
-                let AssignTarget::Subscript { target, index } = &target.node else {
+            ChlStmt::MutAssign {
+                target,
+                value,
+                annotation,
+            } if matches!(target.node, AssignTarget::Projected(_)) => {
+                let AssignTarget::Projected(path) = &target.node else {
                     unreachable!("guarded by the match arm above")
                 };
-                let write =
-                    lower_keyed_write(target, index, value, &[], outer_bindings, stmt.span, ctx)?;
+                let write = lower_projected_write(
+                    path,
+                    annotation.as_ref(),
+                    value,
+                    &[],
+                    outer_bindings,
+                    stmt.span,
+                    ctx,
+                )?;
                 ctx.tag_machinery(Expr::expr_stmt(write, chain), stmt.span, "lower.stmt_seq")
             }
             ChlStmt::MutAssign { target, value, .. } => {
@@ -233,10 +241,15 @@ fn lower_tx_block_scoped(
             }
             // `balance += value` — the compound-write shorthand, likewise a write.
             ChlStmt::AugAssign { target, op, value } => {
-                let name = mut_target_name(target, "augmented assignment", ctx)?;
                 let rhs = lower_assigned_value(value, &[], outer_bindings, ctx)?;
-                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-                write_or_let(name, target.span, val, chain, stmt.span, ctx)?
+                if let AssignTarget::Projected(path) = &target.node {
+                    let write = lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?;
+                    ctx.tag_machinery(Expr::expr_stmt(write, chain), stmt.span, "lower.stmt_seq")
+                } else {
+                    let name = mut_target_name(target, "augmented assignment", ctx)?;
+                    let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                    write_or_let(name, target.span, val, chain, stmt.span, ctx)?
+                }
             }
             ChlStmt::Assign { target, value, .. } if type_alias_decl(target, value).is_some() => {
                 lower_type_alias_decl(target, stmt.span, chain, ctx)

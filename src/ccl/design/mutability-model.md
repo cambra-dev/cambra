@@ -269,7 +269,7 @@ This design adds:
 ```python
 def tally(counts: Mut(Map(Sku, Int)), order: Order):
     for line in order.lines:
-        counts[line.sku] += line.qty      # writes one entry, in place
+        counts[line.sku]! += line.qty      # writes one entry, in place
 
 def swap(a: Mut(Int), b: Mut(Int)):
     t = a                                 # a snapshot of a's value
@@ -476,7 +476,7 @@ for req in adds:
     with begin():
         match resolve(parse_pin(req.token)):
             case Option::some(s):
-                s->cart->items[req.sku] += req.qty
+                s->cart->items[req.sku]! += req.qty
             case Option::none:
                 pass                                      # unknown session: no write
 ```

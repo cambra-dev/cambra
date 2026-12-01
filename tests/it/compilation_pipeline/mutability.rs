@@ -15,6 +15,266 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[rstest]
+#[case::nested_record(indoc! {r#"
+    r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+    saved = r
+    r.a.x := 7
+    r.a.x += 2
+    r.b := 4
+    saved.a.x * 1000 + r.a.x * 100 + r.a.y * 10 + r.b
+"#}, 1924)]
+#[case::tuple(indoc! {r#"
+    p: Mut({Int, {x: Int, y: Int}}) := (1, (x=2, y=3))
+    p.1.x := 9
+    p.0 += 4
+    p.0 + p.1.x + p.1.y
+"#}, 17)]
+#[case::loop_write(indoc! {r#"
+    r: Mut({a: Int, b: Int}) := (a=0, b=9)
+    for i in [1, 2, 3]:
+        r.a += i
+    r.a * 10 + r.b
+"#}, 69)]
+#[case::borrowed_root(indoc! {r#"
+    def bump(r: Mut({a: Int, b: Int}), n: Int):
+        r.a += n
+    r: Mut({a: Int, b: Int}) := (a=2, b=5)
+    bump(&r, 3)
+    r.a * 10 + r.b
+"#}, 55)]
+#[case::indexed_compound(indoc! {r#"
+    r: Mut(Array(2, Int)) := [4, 5]
+    r[int_to_uint(0)]! += 3
+    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 75)]
+#[case::key_evaluated_once(indoc! {r#"
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Int)) := [4, 5]
+    r[int_to_uint(pick(&calls))]! += 3
+    calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 175)]
+#[case::inferred_field_types(indoc! {r#"
+    r: Mut({a: _, b: _}) := (a=0, b=5)
+    r.a := 7
+    r.a * 10 + r.b
+"#}, 75)]
+#[case::total_collection_entry(indoc! {r#"
+    r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]
+    r[int_to_uint(0)]!.x := 7
+    r[int_to_uint(0)]!.x * 10 + r[int_to_uint(0)]!.y
+"#}, 72)]
+#[case::transaction(indoc! {r#"
+    r: Mut({a: {x: Int, y: Int}, b: Int}, Txn) := (a=(x=1, y=2), b=3)
+    for i in [1, 2, 3]:
+        with begin():
+            r.a.x += i
+    result = await_final(r)
+    result.a.x * 100 + result.a.y * 10 + result.b
+"#}, 723)]
+#[case::map_field(indoc! {r#"
+    r: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1)])))
+    with begin():
+        r.b["y"] := 7
+    result = await_final(r)
+    result.a + sum(result.b)
+"#}, 13)]
+fn projected_writes(#[case] program: &str, #[case] expected: i64) {
+    check_scalar(program, Value::Int(expected));
+}
+
+/// An index returns an `Option`, so a write reads its entry where the path continues past an
+/// index and at the last index of a compound write, and writes it `!` there; the last index of
+/// `:=` makes the key present and takes none (`docs/chl-spec.md`, "Projected writes").
+#[rstest]
+#[case::path_past_an_index(
+    "r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]\nr[int_to_uint(0)].x := 7\nr[int_to_uint(0)]!.x",
+    "written with `!` after the index"
+)]
+#[case::compound_without_proof(
+    "r: Mut(Array(2, Int)) := [4, 5]\nr[int_to_uint(0)] += 3\nr[int_to_uint(0)]!",
+    "its last index is written with `!`"
+)]
+#[case::assign_with_proof(
+    "r: Mut(Array(2, Int)) := [4, 5]\nr[int_to_uint(0)]! := 3\nr[int_to_uint(0)]!",
+    "its last index takes no `!`"
+)]
+fn an_index_spells_its_presence_by_the_statement(#[case] program: &str, #[case] needle: &str) {
+    expect_compile_error(program, needle);
+}
+
+/// Two parts of one statement that neither part's value orders cannot share a place one of
+/// them writes (`docs/chl-spec.md`, "Ordering within a statement"). A compound write reads
+/// its target beside its right-hand side, as the write it abbreviates does, and evaluates its
+/// indices beside both.
+#[rstest]
+#[case::compound_write(indoc! {r#"
+    def bump(c: Mut({a: Int, b: Int})) => Int:
+        c.a += 10
+        c.b += 100
+        1
+    r: Mut({a: Int, b: Int}) := (a=1, b=2)
+    r.a += bump(&r)
+    r.a
+"#})]
+#[case::compound_write_whole(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    x += bump(&x)
+    x
+"#})]
+#[case::spelled_out_compound_write(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    x := x + bump(&x)
+    x
+"#})]
+#[case::tuple_elements(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    t = (x, bump(&x))
+    t.0
+"#})]
+#[case::tuple_elements_reversed(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    t = (bump(&x), x)
+    t.0
+"#})]
+#[case::argument_beside_a_sibling_call(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 1
+        0
+    def first(value, unused):
+        value
+    x: Mut(Int) := 7
+    first(x, bump(&x))
+"#})]
+#[case::two_calls(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    y = bump(&x) + bump(&x)
+    y
+"#})]
+#[case::read_also_an_argument(indoc! {r#"
+    def keep(v: Int, c: Mut(Int)) => Int:
+        c += 10
+        v
+    x: Mut(Int) := 1
+    y = x + keep(x, &x)
+    y
+"#})]
+#[case::branch_beside_an_operand(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    x: Mut(Int) := 1
+    y = (bump(&x) if x > 0 else 0) + x
+    y
+"#})]
+#[case::index_beside_value(indoc! {r#"
+    def step(c: Mut(Int)) => Int:
+        c += 1
+        0
+    x: Mut(Int) := 1
+    m: Mut(Map(Int, Int)) := box(map([(0, 1)]))
+    m[step(&x)] := x
+    x
+"#})]
+#[case::index_beside_compound_value(indoc! {r#"
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Int)) := [4, 5]
+    r[int_to_uint(pick(&calls))]! += calls
+    calls
+"#})]
+fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
+    expect_place_error(program, "nothing orders them");
+}
+
+/// A part of a statement runs after every part whose value it uses, and the right operand of
+/// `and` or `or` and a selected branch after the condition, so these share a written place.
+#[rstest]
+#[case::write_after_its_value(indoc! {r#"
+    x := bump(&x)
+    x
+"#}, 1)]
+#[case::call_after_its_arguments(indoc! {r#"
+    y = keep(x, &x)
+    x * 10 + y
+"#}, 111)]
+#[case::and_after_its_left_operand(indoc! {r#"
+    b = bump(&x) > 0 and x > 10
+    x * 10 + (1 if b else 0)
+"#}, 111)]
+#[case::branch_after_its_condition(indoc! {r#"
+    y = bump(&x) if x > 0 else 0
+    x * 10 + y
+"#}, 111)]
+fn ordered_parts_of_a_statement_share_a_written_place(
+    #[case] statements: &str,
+    #[case] expected: i64,
+) {
+    let program = format!(
+        "{}{statements}",
+        indoc! {r#"
+            def bump(c: Mut(Int)) => Int:
+                c += 10
+                1
+            def keep(v: Int, c: Mut(Int)) => Int:
+                c += 10
+                v
+            x: Mut(Int) := 1
+        "#}
+    );
+    check_scalar(&program, Value::Int(expected));
+}
+
+#[rstest]
+#[case::missing_field(indoc! {r#"
+    r: Mut({a: Int}) := (a=0)
+    r.b := 5
+    r.a
+"#}, "field")]
+#[case::wrong_value(indoc! {r#"
+    r: Mut({a: Int}) := (a=0)
+    r.a := "bad"
+    r.a
+"#}, "write to mutable variable")]
+#[case::immutable(indoc! {r#"
+    r = (a=0)
+    r.a := 5
+    r.a
+"#}, "not a mutable variable")]
+#[case::outside_array_domain(indoc! {r#"
+    r: Mut(Array(2, Int)) := [1, 2]
+    r[int_to_uint(3)] := 7
+    r
+"#}, "keyed write key")]
+#[case::partial_map_entry(indoc! {r#"
+    r: Mut(Map(Int, {x: Int})) := box(map([(1, (x=2))]))
+    r[1]!.x := 3
+    r
+"#}, "proof that the key is present")]
+fn projected_writes_reject_invalid_targets(#[case] program: &str, #[case] message: &str) {
+    expect_place_error(program, message);
+}
+
+#[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
     indoc::indoc! {r#"
@@ -3181,40 +3441,6 @@ n
     )
 }
 
-/// A read and a write in one statement: the tuple's first element reads `x`
-/// before the call beside it writes through it, so the element is the seed.
-#[test]
-fn read_write_ordering() {
-    check_scalar(
-        indoc! {r#"
-def g(c: Mut(Int)):
-    c += 100
-    c + 0
-x := 1
-t = (x, g(&x))
-t.0 * 1000 + t.1
-"#},
-        Value::Int(1101),
-    )
-}
-
-/// The same two operands the other way round: the call writes before the
-/// element reading `x` is reached, so that element is the written value.
-#[test]
-fn read_write_ordering_reversed() {
-    check_scalar(
-        indoc! {r#"
-def g(c: Mut(Int)):
-    c += 100
-    c + 0
-x := 1
-t = (g(&x), x)
-t.0 * 1000 + t.1
-"#},
-        Value::Int(101101),
-    )
-}
-
 #[test]
 fn fun_arg_mut_ref_plus() {
     check_scalar(
@@ -3802,8 +4028,9 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
             c += n
             n
         t := 0
-        x = add(&t, 4) + add(&t, 1)
-        t + x
+        s := 0
+        x = add(&t, 4) + add(&s, 1)
+        t + s + x
     "},
     10
 )]
@@ -3813,7 +4040,8 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
             c += n
             n
         def both(c: Mut(Int)):
-            add(&c, 1) + add(&c, 2)
+            a = add(&c, 1)
+            a + add(&c, 2)
         t := 0
         x = both(&t)
         t + x
@@ -3826,10 +4054,10 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
             c += n
             n
         t := 1
-        x = t + add(&t, 4)
+        x = add(&t, t + 4)
         t + x
     "},
-    10
+    11
 )]
 #[case::an_expression_in_a_loop_body(
     indoc! {"
@@ -3849,4 +4077,15 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
 )]
 fn a_mut_parameter_writes_whatever_the_result(#[case] code: &str, #[case] value: i64) {
     check_scalar(code, Value::Int(value));
+}
+
+/// A compound write reads the entry it replaces, so a partial map needs its key present, as a
+/// path continuing past the index does; a loop over such a map used to panic the compiler.
+#[rstest]
+#[case::in_a_loop(
+    "counts: Mut(Map(String, Int)) := empty_map()\nfor w in [\"a\", \"b\"]:\n    counts[w]! += 1\nlen(counts)"
+)]
+#[case::at_top_level("m: Mut(Map(Int, Int)) := empty_map()\nm[0]! += 7\nlen(m)")]
+fn a_compound_write_to_a_partial_map_entry_needs_its_key_present(#[case] program: &str) {
+    expect_compile_error(program, "needs a proof that the key is present in this map");
 }

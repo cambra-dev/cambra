@@ -466,16 +466,19 @@ projection carries an ordinary index expression. The index expressions are child
 order. The root is a reference to a declaration, not an expression that reads its value.
 
 `Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
-`ParameterMode` records whether the parameter borrows. Inference accepts whole-place borrows
-and whole-place or single-index writes. It refuses a projected borrow. Dependent application
-substitutes the root reference at its occurrence; the borrow marker is not a value term.
+`ParameterMode` records whether the parameter borrows. Inference checks projected writes against the
+content type along their path
+([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)). It accepts
+whole-place borrows and refuses projected borrows. Dependent application substitutes the root
+reference at its occurrence; the borrow marker is not a value term.
 
 After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place
-reached twice in one call (`exclusive_borrows`), and a function writing a captured induction
-variable (`captured_induction_writes`). A borrowed parameter is an ordinary binder of its
-function, so a function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta
-reduction consumes the marker when substituting the lent place for the parameter. No `Borrow`
-reaches channelization or planning.
+reached twice in one call (`exclusive_borrows`), two unordered parts of one statement sharing a
+place one writes (`unordered_accesses`), and a function writing a captured induction variable
+(`captured_induction_writes`). A borrowed parameter is an ordinary binder of its function, so a
+function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta reduction
+consumes the marker when substituting the lent place for the parameter. No `Borrow` reaches
+channelization or planning.
 
 ### The program's outputs are a trailing `Record`
 

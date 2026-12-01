@@ -448,10 +448,7 @@ impl Refusals {
                     self.target(target);
                 }
             }
-            AssignTarget::Subscript { target, index } => {
-                self.expr(target);
-                self.expr(index);
-            }
+            AssignTarget::Projected(path) => self.expr(path),
             AssignTarget::Qualified(q) => {
                 let spelled = spell(&q.qualifier, &q.name.node);
                 if names_a_method(&q.qualifier) {

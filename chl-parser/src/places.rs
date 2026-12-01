@@ -324,10 +324,7 @@ impl Walk {
     fn target(&mut self, target: &Spanned<AssignTarget>) {
         match &target.node {
             AssignTarget::Tuple(parts) => parts.iter().for_each(|p| self.target(p)),
-            AssignTarget::Subscript { target, index } => {
-                self.expr(target);
-                self.expr(index);
-            }
+            AssignTarget::Projected(path) => self.expr(path),
             AssignTarget::Name(_) | AssignTarget::Qualified(_) | AssignTarget::Constructor(_) => {}
         }
     }
@@ -548,7 +545,7 @@ fn target_spelling(target: &AssignTarget) -> SmolStr {
             SmolStr::new(format!("({})", parts.join(", ")))
         }
         AssignTarget::Qualified(q) => qualified(&q.qualifier, &q.name),
-        AssignTarget::Subscript { .. } | AssignTarget::Constructor(_) => SmolStr::new_static("_"),
+        AssignTarget::Projected(_) | AssignTarget::Constructor(_) => SmolStr::new_static("_"),
     }
 }
 

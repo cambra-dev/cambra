@@ -16,5 +16,8 @@ use super::common::expect_compile_error;
 
 #[test]
 fn ledger_balance_currently_blocked_at_indexed_response() {
-    expect_compile_error(include_str!("program.cambra"), "`m[k]` is a keyed write");
+    expect_compile_error(
+        include_str!("program.cambra"),
+        "a projected target writes a place",
+    );
 }

@@ -2600,6 +2600,7 @@ impl Subst {
                     }
                 })
                 .collect(),
+            reads_entry: place.reads_entry,
         }
     }
 
