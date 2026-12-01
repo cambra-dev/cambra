@@ -1640,7 +1640,8 @@ pub(super) fn emit_apply<C: Typing>(
         .user_annotation
         .as_ref()
         .and_then(Type::fun_kind)
-        .cloned();
+        .cloned()
+        .or_else(|| ctx.kind_by_use());
     // A trait function's failure names the function, which a loop's source calls without
     // spelling it (`docs/chl-spec.md`, "4.6 `for` — iteration"), and a tuple's projection
     // names itself, since a tuple pattern applies one the program never wrote.
@@ -2573,7 +2574,7 @@ pub(super) fn emit_copair<C: Typing>(
         let ty = emit_value_read(e, ctx)?;
         // Each operand is a collection (function); its codomain joins into the
         // shared `cod_var`, its domain becomes the variant tag for operand `i`.
-        let (dom, cod) = ctx.as_function(&ty, &|| "an operand of `++`".to_string())?;
+        let (dom, cod) = ctx.as_collection(&ty, &|| "an operand of `++`".to_string())?;
         // The codomain left this element's Σ behind, so the edge carries it.
         let binders = ty.sum_binders();
         ctx.require_sub_under(&cod, &binders, &cod_var, &[], &|| {

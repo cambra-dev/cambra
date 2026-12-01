@@ -50,8 +50,8 @@ pub struct TypeInferenceContext {
     /// The program's trait instances, which lowering builds.
     pub(crate) instances: Rc<InstanceTable>,
 
-    /// What lowering marks each marked node as: an expression statement or a sink binding
-    /// ([`crate::ccl::lower::marked_nodes`]).
+    /// What lowering marks each marked node as: an expression statement, a sink binding, or a
+    /// call's or a proven lookup's application ([`crate::ccl::lower::marked_nodes`]).
     pub(crate) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
 
     /// The binders of the root's public members, which the linked program's inference holds

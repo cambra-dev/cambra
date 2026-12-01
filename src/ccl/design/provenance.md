@@ -734,7 +734,8 @@ projection. At the output boundary, the fold retains only entries for `output_id
 not create an entry for an output whose attribution is unknown.
 
 `SourceAttribution::rewritten` is mandatory. `RewriteTag::direct_image()` represents a lowered
-expression root with `{via: Lower, nature: Source, label: "lower.image"}`.
+expression root with `{via: Lower, nature: Source, label: "lower.image"}`. A call's root and a
+proven lookup's carry `"lower.call"` and `"lower.lookup"` instead (`tag_source`).
 A preserved ID can carry that tag through later panes. A new phase row must not use
 `Nature::Source`; `attribute` debug-asserts the restriction. Wire encoding is owned by
 [The inspector consumers](#the-inspector-consumers-srcinspector_model), not the fold.
@@ -852,7 +853,7 @@ Lowering uses these tags:
 
 | Helper | Nature | Label |
 |---|---|---|
-| `tag_source` | `Source` | `"lower.image"` |
+| `tag_source` | `Source` | `"lower.image"`; `"lower.call"` for a call's root and `"lower.lookup"` for a proven lookup's, which inference reads ([4.6 Data vs compute functions](type-inference.md#46-data-vs-compute-functions)) |
 | `tag_image` | `Machinery` | `"lower.image"` |
 | `tag_machinery` | `Machinery` | The supplied rule label. |
 

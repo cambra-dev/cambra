@@ -689,6 +689,33 @@ fn a_contract_writes_a_parameter_with_no_kind_by_name() {
     );
 }
 
+/// A contract writes each parameter's kind as its use decides it: one a call applies is a
+/// compute function, and one a proven lookup reads is a collection
+/// (`src/ccl/design/type-inference.md`, "4.6 Data vs compute functions").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_contract_writes_a_parameters_kind_as_its_use_decides() {
+    let program = program(
+        indoc! {"
+            pub def first(g) => Int:
+                g[0]!
+            pub def apply(f) => Int:
+                f(0)
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub first: ({Int where _ == 0} |=> Int) => Int
+            pub apply: forall (R <: Context, E <: Effect) ({Int where _ == 0} => Int requires R causes E) => Int requires R causes E
+        "}
+    );
+}
+
 /// A contract writes the module's own types by name, and another module's qualified by
 /// it.
 #[rstest]
