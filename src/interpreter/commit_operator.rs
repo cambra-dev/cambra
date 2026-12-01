@@ -2327,7 +2327,7 @@ impl CommitOperator {
         }
     }
 
-    /// Wire writer `k`'s input. Call after the operator is boxed, so the writer
+    /// Wire writer `k`'s input. Call after the operator is shared, so the writer
     /// can be built around a slot of the operator's store output (the cycle).
     pub fn writer_input_setter(
         &self,

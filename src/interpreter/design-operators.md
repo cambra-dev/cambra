@@ -1283,9 +1283,9 @@ identities with `record_sink`; the walk adds each recorded sink and its output e
 
 `compile_program` walks newly constructed operators before subscribing them. Subscription runs on
 the thread that compiles or reloads the program, and a dispatched run constructs no producer.
-Subscription retains late-wired inputs in their `CycleSlot`. Store inputs taken during
-subscription are visible only to the earlier walk. Reused operators that were already subscribed expose only the inputs they still hold. The
-implementation is in `operator_graph.rs`.
+A store subscribes to its seeds by reference and clones the shared writer or loop-body input
+from its `CycleSlot`. The graph walk can still visit those inputs after subscription, including
+when reload reuses the store. The implementation is in `operator_graph.rs`.
 
 `visit_inputs` is required on every operator. The graph walk and the default `TileOperator::inspect`
 implementation both read it; an omitted input can remove an edge or subtree from both. Its callback
