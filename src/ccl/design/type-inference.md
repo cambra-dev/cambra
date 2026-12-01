@@ -5218,7 +5218,6 @@ version, and the type grants no access to the variable (`src/ccl/design/mutabili
 stands at a position of the variable's history, as a read in the body does. A comprehension's
 filter is not a written type: it runs, so its read is a read.
 
-
 Once the walk ends, coalesce gives every node's slots the set its variables resolve to, the nodes of
 each term a type holds included: a refinement's predicate, a projection's sum, a family's arguments
 (`settle_capabilities` in `solve.rs`). A run that fails before coalesce settles its tree the same

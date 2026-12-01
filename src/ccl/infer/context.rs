@@ -2427,7 +2427,11 @@ impl InferCtx {
             .filter_map(|node| self.statement_owners.get(&node).copied())
             .filter(|statement| seen.insert(*statement))
             .collect();
-        super::RunFailure { errors, recovered }
+        super::RunFailure {
+            errors,
+            recovered,
+            coalesced: false,
+        }
     }
 
     /// Restore the node whose rule is running, on both exit paths.
