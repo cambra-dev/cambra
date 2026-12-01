@@ -142,11 +142,11 @@ impl TileProducer for Scripted {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&mut self, _guard: TileGuard) {}
+    fn release_impl(&self, _guard: TileGuard) {}
 }
 
 impl Breaker for Scripted {
-    fn consume_impl(&mut self, _: InputId, guard: TileGuard) {
+    fn consume_impl(&self, _: InputId, guard: TileGuard) {
         self.input.get(guard);
         if let Some(released) = &self.releases {
             self.input.release(released.clone());
@@ -417,13 +417,16 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
 #[test]
 fn loop_steps_are_held_independently_in_one_dispatcher() {
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0], vec![1]], 1);
+    let [first, second] = [2, 3].map(|step| dispatcher.add_hold_group([PipelineId(step)]));
     for (step, body) in [(2, 0), (3, 1)] {
         dispatcher.order(PipelineId(step));
         dispatcher.follow(PipelineId(step), PipelineId(body));
         dispatcher.notify(PipelineId(body), &keys_between(0, 0));
         dispatcher.queue_for(PipelineId(step), &keys_between(0, 0));
     }
-    dispatcher.hold_followers([PipelineId(2), PipelineId(3)], true);
+    for group in [first, second] {
+        dispatcher.hold_followers(group);
+    }
     for body in [0, 1] {
         let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(body))) else {
             panic!("each loop's body is claimable while its step is held");
@@ -433,7 +436,7 @@ fn loop_steps_are_held_independently_in_one_dispatcher() {
     }
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
 
-    dispatcher.hold_followers([PipelineId(3)], false);
+    assert!(dispatcher.release_followers_if(second, dispatcher.followers_hold(second)));
     let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(2))) else {
         panic!("the second loop's step is released");
     };
@@ -441,7 +444,7 @@ fn loop_steps_are_held_independently_in_one_dispatcher() {
     dispatcher.acknowledge(package);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
 
-    dispatcher.hold_followers([PipelineId(2)], false);
+    assert!(dispatcher.release_followers_if(first, dispatcher.followers_hold(first)));
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("the first loop's step is released");
     };
@@ -605,7 +608,7 @@ impl TileProducer for Positions {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&mut self, _guard: TileGuard) {}
+    fn release_impl(&self, _guard: TileGuard) {}
 }
 
 /// Finish source pipeline 0 after it consumed row 0 of a `Positions` input whole and the input
@@ -885,10 +888,8 @@ fn an_extraction_over_a_memo_extracts_at_every_morsel_size() {
 
 /// A source over a finite range of positions starts with morsels of `rows` positions, the last
 /// one partial when `rows` does not divide the range; each is consumed once, and the input is
-/// pulled once at each. The memo releases the input twice at each morsel: at what the answer
-/// states, then at the morsel's keys the cache states complete, and a repeated release reaches
-/// the input. The last morsel releases the input whole, so both its releases reach it as the
-/// universal guard.
+/// pulled and released once at each. The last morsel releases the input whole, so its release
+/// reaches the input as the universal guard.
 #[test]
 fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
     let source = source(SPARSE);
@@ -914,19 +915,18 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
         "one pull per morsel"
     );
     let (_, before) = morsels.split_last().expect("three morsels");
-    let released_twice: Vec<_> = before
+    let released: Vec<_> = before
         .iter()
         .cloned()
         .chain([ints().universal_guard()])
-        .flat_map(|morsel| [morsel.clone(), morsel])
         .collect();
     assert_eq!(
         source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .released,
-        released_twice,
-        "two releases per morsel"
+        released,
+        "one release per morsel"
     );
 }
 

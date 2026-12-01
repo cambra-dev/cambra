@@ -1372,6 +1372,17 @@ fn within_paths(stated: &Predicate, keys: &Predicate, level: usize, depth: usize
 }
 
 impl TileGuard {
+    /// The enclosing collection rows returned by a pull of part of their values.
+    pub(crate) fn enclosing_read(&self) -> Option<Self> {
+        if !Projection::may_name_inner_level(self) {
+            return None;
+        }
+        let asked = Projection::of(self).ok()?;
+        asked
+            .names_part_of_values()
+            .then(|| asked.rows().collection_guard())
+    }
+
     /// The projection this guard names, for a producer that restates the outermost keys only
     /// ([`Restates::Outermost`]), or a panic naming `producer` and the guard.
     pub fn projection(&self, producer: &str) -> Projection {
@@ -2716,19 +2727,19 @@ mod tests {
         const ROWS: u64 = 16;
         const MORSEL: u64 = 4;
         let values: Vec<i64> = (0..ROWS as i64).collect();
-        let (mut spy, _, _) =
-            ProjectionSpy::new(ints_by_position(&values, true), ints_tiling(ROWS));
+        let (spy, _, _) = ProjectionSpy::new(ints_by_position(&values, true), ints_tiling(ROWS));
         for first in (0..ROWS).step_by(MORSEL as usize) {
             let morsel = keys_between(first, first + MORSEL - 1);
             assert_eq!(int_entries(&spy.get(morsel.clone())).len(), MORSEL as usize);
             spy.release(morsel);
-            let Some(Tile::DataFunction { domain, .. }) = &*spy
+            let history = spy
                 .base
                 .last_output
                 .read()
-                .unwrap_or_else(PoisonError::into_inner)
-            else {
-                panic!("a pull records the collection it answered")
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(history.len(), 1);
+            let Tile::DataFunction { domain, .. } = &history[0].tile else {
+                panic!("expected a collection")
             };
             assert_eq!(
                 domain.len(),

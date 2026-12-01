@@ -36,14 +36,18 @@ use crate::interpreter::{
 };
 
 pub(crate) mod loop_scope;
+pub use loop_scope::{Offered, Offers};
 mod plan;
 mod scope;
 pub(crate) mod transaction_scope;
+mod workers;
 
 pub use plan::{
     Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,
-    run_program_polling,
+    run_program_polling, run_program_with_workers,
 };
+#[cfg(test)]
+pub(crate) use plan::{default_workers, run_program_polling_with_workers};
 
 /// A pipeline, by its index in the [`Dispatcher`].
 #[derive(Clone, Copy)]
@@ -84,6 +88,14 @@ pub enum Next {
 /// The count of the dispatcher's changes that can make a claim succeed, as a claim observed it.
 #[cfg_attr(test, derive(Debug))]
 pub struct Generation(u64);
+
+/// A scope body's follower hold, read before a publication pass ([`Dispatcher::followers_hold`]).
+pub(crate) struct FollowersHold(u64);
+
+/// One scope body's follower hold: its inner pipelines and step, which a hold stops from taking
+/// a package while the round's pushes settle ([`Dispatcher::add_hold_group`]).
+#[derive(Clone, Copy)]
+pub(crate) struct HoldGroup(usize);
 
 /// Where a pipeline is in the run. It is `Finishing` from the claim, or the
 /// [`Dispatcher::begin_finish`], that moves it there until [`Dispatcher::finish`].
@@ -174,33 +186,65 @@ impl Queue {
         self.append_locked(&mut state, morsels)
     }
 
-    /// Move the oldest ready package to in-flight while its dependencies permit the claim.
-    fn claim(
+    /// A partial value can pull and release its whole enclosing row. Claims must be
+    /// disjoint at the granularity of that read, including when checking which waiter to wake.
+    fn reads_overlap(left: &TileGuard, right: &TileGuard) -> bool {
+        let left_rows = left.enclosing_read();
+        let right_rows = right.enclosing_read();
+        !left_rows
+            .as_ref()
+            .unwrap_or(left)
+            .intersect(right_rows.as_ref().unwrap_or(right))
+            .is_empty()
+    }
+
+    /// Move the oldest ready package to in-flight while its dependencies permit the claim and it
+    /// names no region a package in flight names.
+    fn claim<R>(
         &self,
         pipeline: usize,
         ordered: bool,
-        can_claim: impl FnOnce() -> bool,
-    ) -> Option<WorkPackage> {
+        reserve: impl FnOnce() -> Option<R>,
+    ) -> Option<(WorkPackage, R)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // A pipeline can be notified of a region again before its package for the region is
+        // acknowledged, as a reader keyed by one row is at each push of what it reads. Two
+        // packages naming one region would read it at once, and the first to finish releases what
+        // the other still reads, so the later one waits, and the packages behind it with it.
+        let overlaps = |state: &QueueState| {
+            state.ready.front().is_some_and(|(_, next)| {
+                state
+                    .in_flight
+                    .values()
+                    .any(|running| Self::reads_overlap(next, running))
+            })
+        };
         // An append publishes prerequisite work before queuing this package. Inspect dependencies
         // after observing it under the lock; the check reads counters and takes no queue lock.
-        if state.ready.is_empty() || (ordered && !state.in_flight.is_empty()) || !can_claim() {
+        if state.ready.is_empty() || (ordered && !state.in_flight.is_empty()) || overlaps(&state) {
             return None;
         }
+        let reservation = reserve()?;
         let (index, guard) = state.ready.pop_front()?;
         state.in_flight.insert(index, guard.clone());
-        Some(WorkPackage {
-            pipeline: PipelineId(pipeline),
-            guard,
-            index,
-        })
+        Some((
+            WorkPackage {
+                pipeline: PipelineId(pipeline),
+                guard,
+                index,
+            },
+            reservation,
+        ))
     }
 
-    /// Remove a matching claim. Monotonic indices distinguish repeated reads of the same guard.
-    fn acknowledge(&self, package: &WorkPackage, on_ack: impl FnOnce()) -> bool {
+    /// Remove a matching claim, and answer whether it was one: `None` where no claim matches, and
+    /// otherwise whether the package at the head of the queue met the removed one, which
+    /// [`claim`](Self::claim) holds back while they overlap. Monotonic indices distinguish
+    /// repeated reads of the same guard.
+    fn acknowledge(&self, package: &WorkPackage, on_ack: impl FnOnce()) -> Option<bool> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.in_flight.get(&package.index) != Some(&package.guard) {
-            return false;
+            return None;
         }
         #[cfg(debug_assertions)]
         {
@@ -211,7 +255,11 @@ impl Queue {
         }
         on_ack();
         state.in_flight.remove(&package.index);
-        true
+        let freed_head = state
+            .ready
+            .front()
+            .is_some_and(|(_, next)| Self::reads_overlap(next, &package.guard));
+        Some(freed_head)
     }
 
     /// Reserve `count` indices while the queue is open, and answer the first; `None` once it is
@@ -282,12 +330,18 @@ struct PipelineInfo {
     /// The pipelines it reads whose pushes the planner walked, each with whether the walk reached
     /// this pipeline's entry ([`plan_route`](Dispatcher::plan_route)).
     walked: Vec<(usize, bool)>,
+    /// The follower hold of the scope body it is in, inner pipeline or step
+    /// ([`add_hold_group`](Dispatcher::add_hold_group)); `None` outside a body.
+    hold: Option<HoldGroup>,
 }
 
 /// A pipeline's queue, progress counters, and published regions, completion and input waits for one run.
 struct PipelineState {
     queue: Queue,
     phase: AtomicPhase,
+    /// One count per settlement recording or landing a push. The low bit seals admission when
+    /// the breaker finishes. A scope request may still publish while waiting for its body.
+    settlements: AtomicUsize,
     /// How many of the pipelines it reads have not finished, plus one for the close of its
     /// arrivals where it takes arrivals and reads pipelines ([`Dispatcher::take_arrivals`]).
     /// Whichever brings it to zero closes the queue.
@@ -299,8 +353,6 @@ struct PipelineState {
     pushed: Mutex<Option<TileGuard>>,
     /// How many of the pipeline's packages have been acknowledged.
     acknowledged: AtomicUsize,
-    /// Whether this pipeline waits for its loop's round to settle before following its reads.
-    followers_held: AtomicBool,
 }
 
 impl PipelineState {
@@ -308,10 +360,10 @@ impl PipelineState {
         Self {
             queue: Queue::new(),
             phase: AtomicPhase::new(Phase::Running),
+            settlements: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(reads),
             pushed: Mutex::new(None),
             acknowledged: AtomicUsize::new(0),
-            followers_held: AtomicBool::new(false),
         }
     }
 
@@ -326,6 +378,14 @@ impl PipelineState {
 #[cfg(test)]
 type TransitionHook = Box<dyn FnOnce() + Send>;
 
+#[cfg(test)]
+type StepProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
+#[cfg(test)]
+thread_local! {
+    // Test runs copy their own probe into the dispatcher before starting workers.
+    static STEP_PROBE: std::cell::RefCell<Option<StepProbe>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The graph of pipelines, the work packages queued for each pipeline, and what each has consumed.
 pub struct Dispatcher {
     /// The held rows a cut of a work package targets, where its shape supports cutting.
@@ -334,10 +394,17 @@ pub struct Dispatcher {
     infos: Vec<PipelineInfo>,
     /// What each pipeline has done, which the workers change.
     states: Vec<PipelineState>,
+    /// Per scope body ([`HoldGroup`]), whether its pipelines wait for the round to settle before
+    /// following their reads, in the low bit, and how many holds it has taken, in the bits above:
+    /// a release that read the count before a later hold fails
+    /// ([`release_followers_if`](Self::release_followers_if)).
+    holds: Vec<AtomicU64>,
     /// How many pipelines have not finished. The finish that brings it to zero ends the run.
     unfinished: AtomicUsize,
     /// Set by [`Dispatcher::fail`], and by every refusal before it panics ([`Dispatcher::ensure`]).
     failed: AtomicBool,
+    /// Set by [`Dispatcher::stop_claims`]: every claim answers [`Next::Done`].
+    stopped: AtomicBool,
     /// Advances at every change that can make a claim succeed or end the run: an append, a close,
     /// an acknowledgement that frees an ordered pipeline's next package, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
@@ -355,6 +422,8 @@ pub struct Dispatcher {
     /// Whether `events` records; off, no test-only lock orders the acknowledgements.
     #[cfg(test)]
     recording: bool,
+    #[cfg(test)]
+    scope_step_probe: Option<StepProbe>,
     #[cfg(test)]
     transition_hooks: [OnceLock<Mutex<Option<TransitionHook>>>; 2],
     /// How many pipelines quiescence checks have read the counts of.
@@ -426,6 +495,7 @@ impl Dispatcher {
                 input: None,
                 ingress: None,
                 walked: Vec::new(),
+                hold: None,
             })
             .collect();
         let states = infos
@@ -437,7 +507,9 @@ impl Dispatcher {
             unfinished: AtomicUsize::new(infos.len()),
             infos,
             states,
+            holds: Vec::new(),
             failed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             sleepers: AtomicUsize::new(0),
             sleep: Mutex::new(()),
@@ -446,6 +518,8 @@ impl Dispatcher {
             events: Mutex::new(Vec::new()),
             #[cfg(test)]
             recording: true,
+            #[cfg(test)]
+            scope_step_probe: STEP_PROBE.with_borrow(Clone::clone),
             #[cfg(test)]
             transition_hooks: std::array::from_fn(|_| OnceLock::new()),
             #[cfg(test)]
@@ -470,6 +544,10 @@ impl Dispatcher {
                     .len()
                 && state.phase.load() == Phase::Running),
             "a graph is composed before it executes"
+        );
+        assert!(
+            graph.holds.is_empty(),
+            "a body's hold is added once it is appended to the run's dispatcher"
         );
         let offset = self.infos.len();
         for info in &mut graph.infos {
@@ -519,9 +597,35 @@ impl Dispatcher {
             input: None,
             ingress: None,
             walked: Vec::new(),
+            hold: None,
         });
         *self.unfinished.get_mut() += 1;
         PipelineId(pipeline)
+    }
+
+    /// Add one follower hold over `pipelines`, a scope body's inner pipelines and step, before
+    /// execution starts: [`hold_followers`](Self::hold_followers) stops every one of them from
+    /// taking a package that follows its reads, and a release lets every one go.
+    ///
+    /// # Panics
+    ///
+    /// When a pipeline is in another hold already.
+    pub(crate) fn add_hold_group(
+        &mut self,
+        pipelines: impl IntoIterator<Item = PipelineId>,
+    ) -> HoldGroup {
+        let group = HoldGroup(self.holds.len());
+        self.holds.push(AtomicU64::new(0));
+        for pipeline in pipelines {
+            let hold = &mut self.infos[pipeline.0].hold;
+            assert!(
+                hold.is_none(),
+                "pipeline {} is in one scope body's hold",
+                pipeline.0
+            );
+            *hold = Some(group);
+        }
+        group
     }
 
     /// Accept pushes at this entry only from the configured input graph.
@@ -533,9 +637,15 @@ impl Dispatcher {
         self.infos[pipeline.0].ingress = Some(from);
     }
 
+    /// The count of the dispatcher's changes so far ([`Generation`]): an equal count read twice
+    /// says nothing was queued, consumed or finished between.
+    pub(crate) fn changes(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Whether every pipeline of `pipelines` has consumed every package queued for it, and every
     /// pipeline it reads is quiescent too: no package of theirs is outstanding. A breaker that
-    /// pushes only what `push_held` asks of it, as `MapAggregate`, can be quiescent before its
+    /// pushes only what `try_push_held` asks of it, as `MapAggregate`, can be quiescent before its
     /// readers took what it completed, which is why a loop's round holds its followers until its
     /// pushes settle ([`hold_followers`](Self::hold_followers)).
     ///
@@ -663,16 +773,18 @@ impl Dispatcher {
 
     fn mark_arrivals(&mut self, pipeline: PipelineId) {
         let p = pipeline.0;
+        let state = &self.states[p];
+        // Composed scope graphs may already contain their initial queued inputs.
+        // This newly configured entry must itself have received nothing yet.
         assert!(
-            self.states.iter().all(|pipeline| {
-                pipeline.queue.reserved() == 0
-                    && !pipeline
-                        .queue
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .arrivals_closed
-            }),
+            state.queue.reserved() == 0
+                && !state
+                    .queue
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .arrivals_closed
+                && state.phase.load() == Phase::Running,
             "pipeline {p} takes arrivals before any notify or close"
         );
         let info = &mut self.infos[p];
@@ -705,7 +817,7 @@ impl Dispatcher {
 
     /// Whether the end of `pipeline`'s arrivals is the last feed its queue waits for: every
     /// pipeline it reads has finished and landed its final pushes. A scope that closes its intake
-    /// after its reads checks this on each admission ([`Body::intake`](loop_scope::Body)).
+    /// after its reads checks this on each admission ([`Body::intake`](loop_scope::Body::intake)).
     fn only_arrivals_remain(&self, pipeline: PipelineId) -> bool {
         debug_assert!(
             self.infos[pipeline.0].arrivals,
@@ -740,33 +852,59 @@ impl Dispatcher {
     }
 
     /// Whether a claim may take `pipeline`'s packages: once every pipeline it follows
-    /// ([`follow`](Self::follow)) is quiescent ([`quiescent`](Self::quiescent)).
+    /// ([`follow`](Self::follow)) is quiescent ([`quiescent`](Self::quiescent)) and its followers
+    /// are not held.
+    ///
+    /// Quiescence is read before the hold. A worker holds a body's followers before it
+    /// acknowledges the body's package (`WorkerPool::consume`), so a quiescence that sees the
+    /// acknowledgement also sees the hold. Read the other way round, a hold taken between the two
+    /// reads goes unseen.
     fn takes_from(&self, pipeline: usize) -> bool {
-        let follows = &self.infos[pipeline].follows;
-        follows.is_empty()
-            || (!self.states[pipeline].followers_held.load(Ordering::SeqCst)
-                && self.quiescent(follows.iter().copied()))
+        let info = &self.infos[pipeline];
+        info.follows.is_empty()
+            || (self.quiescent(info.follows.iter().copied())
+                && info
+                    .hold
+                    .is_none_or(|group| self.holds[group.0].load(Ordering::SeqCst) & 1 == 0))
     }
 
-    /// The serial coordinator changes these holds between claims, after settling held pushes.
+    /// Claimants release these holds after settling held pushes.
     /// A hold does not revoke a claim or wait for a worker already consuming a package.
     ///
-    /// Hold the given pipelines that follow others ([`follow`](Self::follow)) from taking a
-    /// package, or release them. A loop's round holds them while the pipelines they follow push
-    /// what they complete. A breaker that pushes only what `push_held` asks it to, as `MapAggregate`,
-    /// is quiescent before its readers have taken what it completed. See
+    /// Hold the pipelines of `group`, a scope body's, from taking a package that follows its
+    /// reads ([`follow`](Self::follow)). A loop's round holds them while the pipelines they follow
+    /// push what they complete. A breaker that pushes only what `try_push_held` asks it to, as
+    /// `MapAggregate`, is quiescent before its readers have taken what it completed. Each hold is
+    /// counted, so a release that read the hold before this one fails
+    /// ([`release_followers_if`](Self::release_followers_if)). See
     /// `src/interpreter/design-dispatcher.md`, "A loop in rounds".
-    pub(crate) fn hold_followers(
-        &self,
-        pipelines: impl IntoIterator<Item = PipelineId>,
-        held: bool,
-    ) {
-        for pipeline in pipelines {
-            self.state(pipeline)
-                .followers_held
-                .store(held, Ordering::SeqCst);
-        }
+    pub(crate) fn hold_followers(&self, group: HoldGroup) {
+        let _ = self.holds[group.0].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |hold| {
+            Some((((hold >> 1) + 1) << 1) | 1)
+        });
         self.advance();
+    }
+
+    /// `group`'s follower hold as it stands, for a later
+    /// [`release_followers_if`](Self::release_followers_if).
+    pub(crate) fn followers_hold(&self, group: HoldGroup) -> FollowersHold {
+        FollowersHold(self.holds[group.0].load(Ordering::SeqCst))
+    }
+
+    /// Release `group` where its hold is still `read`: held, and held by no hold taken since. A
+    /// worker that consumes a package of a loop's or transaction writer's body holds the body
+    /// again before it acknowledges the package, so a release decided before that consume
+    /// published fails, and the round's step waits for the next publication. Whether it released
+    /// the group. One compare-and-swap of the group's hold releases every pipeline of it at once.
+    pub(crate) fn release_followers_if(&self, group: HoldGroup, read: FollowersHold) -> bool {
+        if read.0 & 1 == 0 {
+            return false;
+        }
+        let released = self.holds[group.0]
+            .compare_exchange(read.0, read.0 & !1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        self.advance();
+        released
     }
 
     /// Record that `pipeline` consumes a breaker input of `input`'s tiling.
@@ -1059,12 +1197,20 @@ impl Dispatcher {
     /// The package at the front of `pipeline`'s queue, recorded as claimed, where a claim may take
     /// one after observing its dependencies' progress. An ordered pipeline has at most one package
     /// in flight.
-    fn claim_from(&self, pipeline: usize) -> Option<WorkPackage> {
+    fn claim_from<R>(
+        &self,
+        pipeline: usize,
+        reserve: impl FnOnce() -> Option<R>,
+    ) -> Option<(WorkPackage, R)> {
         let state = &self.states[pipeline];
         state
             .queue
             .claim(pipeline, self.infos[pipeline].ordered, || {
-                self.takes_from(pipeline)
+                if self.takes_from(pipeline) {
+                    reserve()
+                } else {
+                    None
+                }
             })
     }
 
@@ -1084,11 +1230,19 @@ impl Dispatcher {
     }
 
     /// Claim the finish only from a closed queue's final reservation count.
-    fn try_begin_finish(&self, pipeline: usize) -> bool {
-        self.ready_to_finish(pipeline)
-            && self.states[pipeline]
-                .phase
-                .moved(Phase::Running, Phase::Finishing)
+    fn try_begin_finish<R>(
+        &self,
+        pipeline: usize,
+        reserve: impl FnOnce() -> Option<R>,
+    ) -> Option<R> {
+        if !self.ready_to_finish(pipeline) {
+            return None;
+        }
+        let reservation = reserve()?;
+        self.states[pipeline]
+            .phase
+            .moved(Phase::Running, Phase::Finishing)
+            .then_some(reservation)
     }
 
     /// What to do next, without blocking. A claim takes the package at the front of `preferred`'s
@@ -1099,32 +1253,51 @@ impl Dispatcher {
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
     /// [`Next::Failed`].
     pub fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
+        self.try_claim_with(preferred, &|_| true, &|_| Some(())).0
+    }
+
+    /// A successful reservation stays with its claim. A losing finish drops its reservation
+    /// before the scan tries another pipeline.
+    fn try_claim_with<R: Default>(
+        &self,
+        preferred: Option<PipelineId>,
+        admits: &dyn Fn(PipelineId) -> bool,
+        reserve: &dyn Fn(PipelineId) -> Option<R>,
+    ) -> (Next, R) {
         // Read before the scan: a change the scan misses advances the generation past this one,
         // so a wait on it returns at once.
         let generation = self.generation.load(Ordering::SeqCst);
         if self.failed.load(Ordering::SeqCst) {
-            return Next::Failed;
+            return (Next::Failed, R::default());
+        }
+        if self.stopped.load(Ordering::SeqCst) {
+            return (Next::Done, R::default());
         }
         let count = self.infos.len();
         if let Some(preferred) = preferred {
             self.state(preferred);
         }
-        let mut scan = preferred.map(|p| p.0).into_iter().chain(0..count);
-        if let Some(package) = scan.find_map(|p| self.claim_from(p)) {
-            return Next::Package(package);
+        let scan = preferred.map(|p| p.0).into_iter().chain(0..count);
+        if let Some((package, reservation)) = scan
+            .filter(|&p| admits(PipelineId(p)))
+            .find_map(|p| self.claim_from(p, || reserve(PipelineId(p))))
+        {
+            return (Next::Package(package), reservation);
         }
-        for p in 0..count {
-            let begun = self.try_begin_finish(p);
-            if begun {
-                return Next::Finish {
-                    pipeline: PipelineId(p),
-                };
+        for p in (0..count).filter(|&p| admits(PipelineId(p))) {
+            if let Some(reservation) = self.try_begin_finish(p, || reserve(PipelineId(p))) {
+                return (
+                    Next::Finish {
+                        pipeline: PipelineId(p),
+                    },
+                    reservation,
+                );
             }
         }
         if self.unfinished.load(Ordering::Acquire) == 0 {
-            return Next::Done;
+            return (Next::Done, R::default());
         }
-        Next::Wait(Generation(generation))
+        (Next::Wait(Generation(generation)), R::default())
     }
 
     /// What to do next, blocking while there is nothing to: [`try_claim`](Self::try_claim) and
@@ -1136,6 +1309,79 @@ impl Dispatcher {
                 next => return next,
             }
         }
+    }
+
+    /// Whether a package of a pipeline `takes` admits is in flight, or claimable now: a claimant
+    /// restricted to those pipelines may still change the run. Read before
+    /// [`changed_since`](Self::changed_since), it misses no package: one that becomes claimable
+    /// after it advances the generation. A package held back because its region meets one in
+    /// flight becomes claimable at that package's acknowledgement, which advances the generation
+    /// ([`acknowledge`](Self::acknowledge)).
+    pub(crate) fn may_claim_where(&self, takes: &dyn Fn(PipelineId) -> bool) -> bool {
+        (0..self.infos.len())
+            .filter(|&p| takes(PipelineId(p)))
+            .any(|p| self.may_claim_from(p))
+    }
+
+    fn may_claim_from(&self, p: usize) -> bool {
+        if self.states[p].outstanding() == 0 {
+            return false;
+        }
+        let queue = self.states[p]
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A follower with only queued work may be waiting for its body's publication.
+        !queue.in_flight.is_empty() || (!queue.ready.is_empty() && self.takes_from(p))
+    }
+
+    /// Whether a new package can start on an ordered pipeline. A retained scope request
+    /// occupies its pipeline across several steps, even if another request is queued.
+    fn may_start_ordered_package(&self, pipeline: PipelineId) -> bool {
+        let p = pipeline.0;
+        debug_assert!(self.infos[p].ordered);
+        if self.outstanding(pipeline) == 0 {
+            return false;
+        }
+        let queue = self.states[p]
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.in_flight.is_empty() && !queue.ready.is_empty() && self.takes_from(p)
+    }
+
+    /// A worker registers activity before claiming a finish. A request already
+    /// finishing can be waiting for its body and needs another settlement pass.
+    pub(crate) fn may_finish_where(&self, finishes: &dyn Fn(PipelineId) -> bool) -> bool {
+        (0..self.infos.len())
+            .filter(|&p| finishes(PipelineId(p)))
+            .any(|p| self.ready_to_finish(p))
+    }
+
+    /// Whether the generation has advanced past `generation`: something changed that can make a
+    /// claim succeed.
+    pub(crate) fn changed_since(&self, generation: &Generation) -> bool {
+        self.changes() != generation.0
+    }
+
+    /// Wake every thread asleep in [`wait`](Self::wait), as a change that can make a claim succeed
+    /// does: a claimant that waited for a package in flight learns that it was acknowledged.
+    pub(crate) fn wake_claimants(&self) {
+        self.advance();
+    }
+
+    /// Whether the run has failed ([`fail`](Self::fail)).
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// End the run's claims at a drained boundary: every claim from now answers [`Next::Done`],
+    /// and every waiter wakes, so a worker of the pool stops before the run returns.
+    pub(crate) fn stop_claims(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.advance();
     }
 
     /// Block until the generation has advanced past `generation`, or the run has failed. A change
@@ -1172,7 +1418,7 @@ impl Dispatcher {
         let p = package.pipeline.0;
         let state = self.state(package.pipeline);
         let mut acknowledged = 0;
-        let held = state.queue.acknowledge(&package, || {
+        let freed_head = state.queue.acknowledge(&package, || {
             // Record consumption before unlocking the next ordered claim or publishing finish.
             #[cfg(test)]
             self.record(Event::Consume {
@@ -1191,12 +1437,14 @@ impl Dispatcher {
                 package.guard
             ),
         };
-        self.ensure(held, refused);
-        // An acknowledgement frees an ordered pipeline's next package, may let the pipeline
-        // finish or a pipeline that follows it claim, and returns credit to a limited source's
-        // notify.
+        self.ensure(freed_head.is_some(), refused);
+        // An acknowledgement frees an ordered pipeline's next package or a package that waited
+        // on the acknowledged one's region, may let the pipeline finish or a pipeline that follows
+        // it claim, and returns credit to a limited source's notify. A claimant asleep on the
+        // generation wakes only where it advances.
         if self.infos[p].ordered
             || self.infos[p].limit != usize::MAX
+            || freed_head == Some(true)
             || acknowledged == state.queue.reserved()
         {
             self.advance();
@@ -1212,7 +1460,7 @@ impl Dispatcher {
     pub fn begin_finish(&self, pipeline: PipelineId) {
         let p = pipeline.0;
         self.state(pipeline);
-        self.ensure(self.try_begin_finish(p), || {
+        self.ensure(self.try_begin_finish(p, || Some(())).is_some(), || {
             format!("pipeline {p} finishes once, after its queue is closed and consumed and its hold is released")
         });
     }
@@ -1291,7 +1539,18 @@ impl Dispatcher {
     ///
     /// When the pipeline is not finishing, which a second finish of it finds, or a reader has
     /// begun to finish.
-    pub fn finish(&self, mut pushes: Pushes<'_>) {
+    pub fn finish(&self, pushes: Pushes<'_>) {
+        self.seal_settlements(PipelineId(pushes.pipeline));
+        self.finish_sealed(pushes);
+    }
+
+    fn seal_settlements(&self, pipeline: PipelineId) {
+        self.states[pipeline.0]
+            .settlements
+            .fetch_or(SEALED, Ordering::AcqRel);
+    }
+
+    fn finish_sealed(&self, mut pushes: Pushes<'_>) {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1301,6 +1560,17 @@ impl Dispatcher {
         let pending = std::mem::take(&mut pushes.pending);
         if self.failed.load(Ordering::SeqCst) {
             return;
+        }
+        loop {
+            // Read the generation first so the last landing cannot wake us before we start waiting.
+            let generation = Generation(self.changes());
+            if self.states[p].settlements.load(Ordering::Acquire) == SEALED {
+                break;
+            }
+            self.wait(generation);
+            if self.failed.load(Ordering::SeqCst) {
+                return;
+            }
         }
         let finished = self.states[p]
             .phase
@@ -1369,13 +1639,14 @@ impl Dispatcher {
     /// recorded as claimed. Unlike a claim, it never begins a finish.
     #[cfg(test)]
     pub(crate) fn pop(&self) -> Option<WorkPackage> {
-        (0..self.infos.len()).find_map(|p| self.claim_from(p))
+        (0..self.infos.len()).find_map(|p| self.claim_of(PipelineId(p)))
     }
 
     /// The package at the front of `pipeline`'s queue, claimed, where a claim may take one.
     #[cfg(test)]
     pub(crate) fn claim_of(&self, pipeline: PipelineId) -> Option<WorkPackage> {
-        self.claim_from(pipeline.0)
+        self.claim_from(pipeline.0, || Some(()))
+            .map(|(package, ())| package)
     }
 
     /// Finish `pipeline` as a claim does, with `push` in place of the breaker: begin the finish,
@@ -1653,6 +1924,9 @@ impl Drop for Pushes<'_> {
 pub struct Landing<'d> {
     target: Target<'d>,
     from: usize,
+    /// Per shared consumer this landing has notified, by address, the region it passed on
+    /// ([`unjoined`](Self::unjoined)).
+    joined: Vec<(usize, Projection)>,
 }
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
@@ -1701,7 +1975,33 @@ impl Landing<'_> {
     }
 
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
-        Landing { target, from }
+        Landing {
+            target,
+            from,
+            joined: Vec::new(),
+        }
+    }
+
+    /// The part of `region` that the shared consumer at address `join` has not passed on in this
+    /// landing, recorded as passed on; `None` where that part is empty. A push that fans out and
+    /// meets again at one shared consumer reaches it once per path, and a reader reads its
+    /// package only once the landing has ended, so a region repeated within one landing names
+    /// nothing new. A landing that queues nothing passes every region on: a planner's probe or
+    /// route walk reads every path.
+    pub(crate) fn unjoined(&mut self, join: usize, region: &Projection) -> Option<Projection> {
+        if !self.is_delivery() {
+            return Some(region.clone());
+        }
+        let Some((_, passed)) = self.joined.iter_mut().find(|(at, _)| *at == join) else {
+            self.joined.push((join, region.clone()));
+            return Some(region.clone());
+        };
+        let new = region.minus(passed);
+        if new == Projection::Nothing {
+            return None;
+        }
+        *passed = passed.union(region);
+        Some(new)
     }
 
     /// A landing that records where `from`'s push arrives, and queues nothing.
@@ -1854,60 +2154,6 @@ pub struct Entry {
 // shared-state-ok: the drive and the entry in front of its source both hold it, the planner
 // writes it before the run, and what crosses it is a scope's intake and a tiling, never a tile.
 pub type CompletionTarget = Arc<RwLock<Option<(Offers, Tiling)>>>;
-
-/// What a scope's input has offered it and the scope has not queued yet: a scope queues a request
-/// only where it can run ([`Body::queue_offered`](loop_scope::Body::queue_offered)), and holds
-/// the rest here.
-#[derive(Default)]
-pub struct Offered {
-    /// The region of the scope's input offered and not queued yet.
-    pub region: Option<TileGuard>,
-    /// Whether the scope's pipeline closes once everything offered is queued.
-    pub closing: bool,
-    /// Whether the scope's pipeline has closed: a later ask to close it again asks nothing.
-    pub closed: bool,
-    /// Whether the scope's pipeline closes once every pipeline it reads has finished, which an
-    /// admission checks ([`Body::intake`](loop_scope::Body)) and turns into `closing`.
-    after_reads: bool,
-    /// Per inner pipeline, what pushes from outside the body brought it since the last round or
-    /// attempt began ([`Entry::wake`]): the next round or attempt queues it there, so the pipeline
-    /// reads what grew.
-    pub grown: Vec<(PipelineId, TileGuard)>,
-    /// Positions the next request must revisit. Fresh input remains in `region`.
-    retry: Option<Retry>,
-    /// A wake that the next decision to park must observe.
-    woken: bool,
-}
-
-struct Retry {
-    guard: TileGuard,
-    /// A wake made these positions eligible. The next request takes the guard when it starts.
-    ready: bool,
-}
-
-impl Offered {
-    fn wake(&mut self) {
-        if let Some(retry) = &mut self.retry
-            && !retry.ready
-        {
-            retry.ready = true;
-        } else {
-            self.woken = true;
-        }
-    }
-
-    fn ready_retry(&self) -> Option<&TileGuard> {
-        self.retry
-            .as_ref()
-            .filter(|retry| retry.ready)
-            .map(|retry| &retry.guard)
-    }
-}
-
-/// A scope's [`Offered`], shared with the entry in front of its drive's source.
-// shared-state-ok: the scope and the entry in front of its drive's source both hold it; what
-// crosses it is a guard of the scope's input, never a tile.
-pub type Offers = Arc<Mutex<Offered>>;
 
 /// The pipeline an [`Entry`] queues for, which a planner sets once it has put the entry's breaker
 /// in one: `None` before, as in a run that only pulls, where the entry queues nothing.
@@ -2139,7 +2385,7 @@ fn seed(input: &Tiling, rows: usize) -> Vec<TileGuard> {
     seed_within(input, &input.universal_guard(), rows)
 }
 
-/// `region`, a guard of `input`, cut as [`seed`] cuts the whole input: every `rows` of the
+/// `region`, a guard of `input`, cut into morsels: every `rows` of the
 /// positions both the range and `region` hold, where `input` states a finite range of positions
 /// and `region` names runs of them, and whole otherwise. Only the positions `region` holds are
 /// counted, so a region of a few positions of a large range is cut in as many steps.
@@ -2328,21 +2574,21 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         return work();
     }
     struct Command<F, R> {
-        work: Option<F>,
-        result: Option<R>,
+        work: std::cell::RefCell<Option<F>>,
+        result: std::cell::RefCell<Option<R>>,
     }
     impl<F: FnOnce() -> R, R> Breaker for Command<F, R> {
         fn as_producer(&self) -> Option<&dyn BreakingProducer> {
             None
         }
-        fn consume_impl(&mut self, _: InputId, _: TileGuard) {
-            self.result = Some(self.work.take().expect("one command")());
+        fn consume_impl(&self, _: InputId, _: TileGuard) {
+            *self.result.borrow_mut() = Some(self.work.borrow_mut().take().expect("one command")());
         }
         fn input_tiling(&self, _: InputId) -> Tiling {
             Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Unit))
         }
         fn input_released(&self, _: InputId) -> TileGuard {
-            TileGuard::Scalar(if self.work.is_none() {
+            TileGuard::Scalar(if self.work.borrow().is_none() {
                 Predicate::True
             } else {
                 Predicate::False
@@ -2350,8 +2596,8 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         }
     }
     let mut command = Command {
-        work: Some(work),
-        result: None,
+        work: std::cell::RefCell::new(Some(work)),
+        result: std::cell::RefCell::new(None),
     };
     let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
     in_a_run(|| {
@@ -2359,7 +2605,10 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
             call(&mut command, InputId::ONLY)
         })
     });
-    command.result.expect("the dispatcher consumes the command")
+    command
+        .result
+        .into_inner()
+        .expect("the dispatcher consumes the command")
 }
 
 /// Evaluate a component query inside one dispatched unit command, for protocol fixtures.
@@ -2485,36 +2734,80 @@ fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPac
     dispatcher.acknowledge(package);
 }
 
-/// Have the selected pipelines push what their breakers hold and no push named before. A run after a pause
-/// or a reload starts over breakers an earlier run consumed into, and has no finish before its
-/// sources close, so its start is where its readers learn what the breakers already hold; each
-/// round of an induction run, which no finish ends either, does the same. Whether any pipeline
-/// pushed: a scope releases its body's follower hold only after a pass that pushed nothing. See
-/// `src/interpreter/design-dispatcher.md`, "A loop in rounds".
-fn push_held(
+const SEALED: usize = 1;
+const ONE_SETTLEMENT: usize = 2;
+
+/// Keeps a pipeline's readers open from the recording of a settlement push through its landing.
+struct Settlement<'d> {
+    dispatcher: &'d Dispatcher,
+    count: &'d AtomicUsize,
+}
+
+impl<'d> Settlement<'d> {
+    fn claim(dispatcher: &'d Dispatcher, pipeline: PipelineId) -> Option<Self> {
+        let count = &dispatcher.states[pipeline.0].settlements;
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & SEALED == 0).then_some(state + ONE_SETTLEMENT)
+            })
+            .ok()?;
+        Some(Self { dispatcher, count })
+    }
+}
+
+impl Drop for Settlement<'_> {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(ONE_SETTLEMENT, Ordering::AcqRel) == SEALED + ONE_SETTLEMENT {
+            self.dispatcher.advance();
+        }
+    }
+}
+
+enum Publication {
+    Busy,
+    Published,
+    Settled,
+}
+
+/// Only a complete pass that published nothing can release a body's follower hold.
+fn try_push_held(
     dispatcher: &Dispatcher,
-    reach: &mut Reach<'_>,
     pipelines: impl IntoIterator<Item = PipelineId>,
-) -> bool {
+    mut reach: impl FnMut(PipelineId, &mut Call<'_>) -> bool,
+) -> Publication {
     let mut published = false;
     for pipeline in pipelines {
         if dispatcher.states[pipeline.0].phase.load() == Phase::Finished {
             continue;
         }
         let mut landed = None;
-        reach(pipeline, &mut |breaker, _| {
-            if let Some(producer) = breaker.as_producer() {
+        let reached = reach(pipeline, &mut |breaker, _| {
+            if let Some(producer) = breaker.as_producer()
+                && let Some(settlement) = Settlement::claim(dispatcher, pipeline)
+            {
                 let mut pushes = dispatcher.pushes(pipeline);
                 pushes.push_final(producer);
-                landed = Some(pushes);
+                landed = Some((pushes, settlement));
             }
         });
-        if let Some(pushes) = landed {
+        if !reached {
+            return if published {
+                Publication::Published
+            } else {
+                Publication::Busy
+            };
+        }
+        if let Some((pushes, settlement)) = landed {
             published |= !pushes.pending.is_empty();
             dispatcher.land(pushes);
+            drop(settlement);
         }
     }
-    published
+    if published {
+        Publication::Published
+    } else {
+        Publication::Settled
+    }
 }
 
 /// Finish `pipeline`, after checking what a finish rests on.
@@ -2564,6 +2857,9 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
+        // Seal under the same breaker borrow used to record a settlement. Earlier settlements
+        // may still be landing downstream and must be free to reacquire this store to do so.
+        dispatcher.seal_settlements(pipeline);
         breaker.finish(input, &mut pushes);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
@@ -2573,11 +2869,206 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
         });
         finished = Some(pushes);
     });
-    dispatcher.finish(finished.expect("a reach calls the breaker it reaches"));
+    dispatcher.finish_sealed(finished.expect("a reach calls the breaker it reaches"));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finish_waits_for_a_recorded_settlement_push_to_land() {
+        use crate::interpreter::tile_operators::MemoProducer;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ProjectionSpy, ints_by_position, push_to,
+        };
+        use crate::interpreter::{BaseType, Extent};
+        use std::time::{Duration, Instant};
+
+        let ints = Tiling::data_function(
+            Extent::uint_range(8),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let (input, _, _) = ProjectionSpy::new(ints_by_position(&[1, 2, 3], true), ints.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &ints);
+        memo.begin_run();
+        memo.consume_in_pipeline(InputId::ONLY, ints.universal_guard());
+        push_to(&mut memo, &[1]);
+        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let source = PipelineId(0);
+        let reader = PipelineId(1);
+        dispatcher.close(source);
+        dispatcher.begin_finish(source);
+
+        thread::scope(|threads| {
+            let published = try_push_held(&dispatcher, [source], |pipeline, call| {
+                call(&mut *handle.write().unwrap(), InputId::ONLY);
+                // Settlement has recorded the region and released the breaker. Pause here, before
+                // land, until the finisher either parks or (on the broken path) closes the reader.
+                threads.spawn(|| {
+                    finish_with(
+                        &dispatcher,
+                        &mut handles(std::slice::from_ref(&handle)),
+                        source,
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while dispatcher.waiting() == 0
+                    && dispatcher.state(pipeline).phase.load() != Phase::Finished
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the finisher must reach the landing wait"
+                    );
+                    thread::yield_now();
+                }
+                assert!(dispatcher.state(pipeline).phase.load() == Phase::Finishing);
+                assert!(
+                    handle.try_write().is_ok(),
+                    "the waiting finisher released the breaker"
+                );
+                true
+            });
+            assert!(matches!(published, Publication::Published));
+        });
+
+        assert!(dispatcher.state(source).phase.load() == Phase::Finished);
+        let package = dispatcher
+            .claim_of(reader)
+            .expect("the recorded push reaches the reader");
+        dispatcher.acknowledge(package);
+        assert!(
+            dispatcher.ready_to_finish(reader.0),
+            "the reader received exactly one package and closed"
+        );
+    }
+
+    /// A fan-out may also have a subscriber outside the pipeline graph. It can record an
+    /// announcement under the same lock its reader uses to read a previously announced row.
+    #[test]
+    fn settlement_leaves_the_breaker_available_to_a_fan_out_subscriber() {
+        use crate::interpreter::SubscribeContext;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ProjectionSpyOp, first_breaker, ints_by_position, keys_between,
+        };
+        use crate::interpreter::tile_operators::{FanOut, Memo};
+        use std::sync::mpsc;
+
+        let ints = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Scalar(Extent::Base(BaseType::Int)),
+        );
+        let input = ProjectionSpyOp::new(ints_by_position(&[11, 21], true), ints.clone()).0;
+        let fan = FanOut::new(Arc::new(Memo::new(Arc::new(input))));
+        let mut cx = SubscribeContext::new();
+        let (entry, placement) = Entry::unplaced(ints.clone());
+        let reader = PipelineId(1);
+        placement.set(Some(reader));
+        let planned = fan
+            .slot()
+            .subscribe(ints.universal_guard(), Box::new(entry), &mut cx);
+        let breaker = first_breaker(&*planned).expect("the fan-out reads the memo");
+
+        let observations = Arc::new(Mutex::new(0));
+        let (entered, at_notification) = mpsc::channel();
+        let subscriber = {
+            let observations = observations.clone();
+            fan.slot().subscribe(
+                ints.universal_guard(),
+                Box::new(move || {
+                    entered.send(()).unwrap();
+                    *observations.lock().unwrap() += 1;
+                }),
+                &mut cx,
+            )
+        };
+        let source = PipelineId(0);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+        let publish = || {
+            try_push_held(&dispatcher, [source], |_, call| {
+                call(&mut *breaker.write().unwrap(), InputId::ONLY);
+                true
+            })
+        };
+        breaker.write().unwrap().begin_run();
+        let first = keys_between(0, 0);
+        breaker
+            .write()
+            .unwrap()
+            .consume_in_pipeline(InputId::ONLY, first.clone());
+        assert!(matches!(publish(), Publication::Published));
+        at_notification.recv().unwrap();
+        breaker
+            .write()
+            .unwrap()
+            .consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
+
+        // The subscriber is reading its first observation while the next notification arrives.
+        // Probe the breaker before the real pull so a lock-order regression fails without hanging.
+        let observed = observations.lock().unwrap();
+        assert_eq!(*observed, 1);
+        thread::scope(|threads| {
+            let sending = threads.spawn(publish);
+            at_notification
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let available = breaker.try_read().is_ok();
+            let snapshot = available.then(|| subscriber.get(first.clone()));
+            drop(observed);
+            assert!(matches!(sending.join().unwrap(), Publication::Published));
+            let snapshot = snapshot
+                .expect("a settlement subscriber can read the memo while recording a notification");
+            assert_eq!(
+                crate::interpreter::tile_operators::test_helpers::int_entries(&snapshot),
+                [(0, 11)]
+            );
+        });
+        assert_eq!(*observations.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_read_counts_as_finished_for_intake_only_after_its_last_push_lands() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        struct LastPush {
+            reader: PipelineId,
+        }
+        impl Consumer for LastPush {
+            fn notify(&self, _: &Projection, landing: &mut Landing<'_>) {
+                let Target::Queue { dispatcher, .. } = &landing.target else {
+                    unreachable!()
+                };
+                assert!(
+                    dispatcher.infos[self.reader.0]
+                        .reads
+                        .iter()
+                        .all(|&p| dispatcher.states[p].phase.load() == Phase::Finished)
+                );
+                assert!(!dispatcher.only_arrivals_remain(self.reader));
+                landing.queue(self.reader, &keys_between(0, 0));
+            }
+        }
+
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1);
+        let reader = PipelineId(2);
+        dispatcher.take_arrivals(reader);
+        for p in [PipelineId(0), PipelineId(1)] {
+            dispatcher.close(p);
+            dispatcher.begin_finish(p);
+        }
+        dispatcher.finish(dispatcher.pushes(PipelineId(0)));
+        let mut pushes = dispatcher.pushes(PipelineId(1));
+        pushes.push(&keys_between(0, 0), |guard, _| vec![guard.clone()]);
+        pushes.to = Some(Arc::new(LastPush { reader }));
+        dispatcher.finish(pushes);
+        assert!(dispatcher.only_arrivals_remain(reader));
+        dispatcher.close(reader);
+        let package = dispatcher
+            .claim_of(reader)
+            .expect("the last push is claimable");
+        assert!(!dispatcher.ready_to_finish(reader.0));
+        dispatcher.acknowledge(package);
+        assert!(dispatcher.ready_to_finish(reader.0));
+    }
+
     /// A chain of diamonds: each layer's two pipelines read the one below, and the pipeline
     /// above reads both. A path of reads to the bottom doubles at each layer, and a quiescence
     /// check of the top reads each pipeline once.
@@ -2599,6 +3090,61 @@ mod tests {
             dispatcher.quiescence_reads.load(Ordering::Relaxed),
             pipelines
         );
+    }
+
+    /// A release decided against the hold read before a publication pass fails where a hold was
+    /// taken since, as a worker's after a claim of the body, and leaves the body held. It succeeds
+    /// against the hold as it stands; a released hold is not released twice.
+    #[test]
+    fn a_release_fails_after_a_hold_taken_since_it_read_the_hold() {
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let (body, step) = (PipelineId(0), PipelineId(1));
+        let group = dispatcher.add_hold_group([body, step]);
+        let held = || dispatcher.followers_hold(group).0 & 1 == 1;
+        dispatcher.hold_followers(group);
+        let read = dispatcher.followers_hold(group);
+        dispatcher.hold_followers(group);
+        assert!(!dispatcher.release_followers_if(group, read));
+        assert!(held(), "a failed release releases nothing");
+        let read = dispatcher.followers_hold(group);
+        assert!(dispatcher.release_followers_if(group, read));
+        assert!(!held());
+        let read = dispatcher.followers_hold(group);
+        assert!(!dispatcher.release_followers_if(group, read));
+    }
+
+    #[test]
+    fn a_stale_body_release_never_exposes_a_queued_follower_to_another_worker() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use std::sync::Barrier;
+
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], usize::MAX);
+        let (source, follower, step) = (PipelineId(0), PipelineId(1), PipelineId(2));
+        dispatcher.follow(follower, source);
+        let group = dispatcher.add_hold_group([follower, step]);
+        dispatcher.hold_followers(group);
+        let stale = dispatcher.followers_hold(group);
+        dispatcher.hold_followers(group);
+        dispatcher.queue_for(follower, &keys_between(0, 0));
+        let start = Barrier::new(2);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for _ in 0..1024 {
+                    assert!(dispatcher.claim_of(follower).is_none());
+                }
+            });
+            start.wait();
+            for _ in 0..1024 {
+                assert!(!dispatcher.release_followers_if(group, FollowersHold(stale.0)));
+            }
+        });
+        assert!(dispatcher.release_followers_if(group, dispatcher.followers_hold(group)));
+        let package = dispatcher
+            .claim_of(follower)
+            .expect("the same queued follower becomes claimable");
+        dispatcher.acknowledge(package);
+        assert!(dispatcher.claim_of(follower).is_none());
     }
 
     /// The placements a planning pass sets are cleared when a probe in the pass unwinds.
@@ -2686,7 +3232,7 @@ mod tests {
                 self.tiling().empty_tile()
             }
 
-            fn release_impl(&mut self, _obsolete_guard: TileGuard) {}
+            fn release_impl(&self, _obsolete_guard: TileGuard) {}
         }
 
         fn two_inputs(walk: Walk) -> TwoInputs {
@@ -2776,6 +3322,122 @@ mod tests {
             closed_runs(&runs, uint_position, unbounded),
             expected.map(|run| vec![run])
         );
+    }
+
+    #[test]
+    fn nested_items_wait_for_a_pull_that_returns_the_same_row() {
+        use crate::interpreter::CurryLevel;
+        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        let source = PipelineId(0);
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let history = Tiling::data_function(Extent::uint_range(4), scalar.clone());
+        let input = Tiling::data_function(
+            Extent::uint_range(2),
+            Tiling::Record([("name".into(), scalar), ("history".into(), history)].into()),
+        );
+        let item = |row, index| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                Predicate::point(Value::UInt(row)),
+                Projection::of_field(
+                    "history",
+                    Projection::admitting(Predicate::point(Value::UInt(index))),
+                ),
+            )
+            .guard(&input)
+        };
+        for region in [item(0, 2), item(1, 2), item(0, 3)] {
+            dispatcher.notify(source, &region);
+        }
+        let first = dispatcher.claim_of(source).expect("row zero");
+        let other = dispatcher.claim_of(source).expect("row one is independent");
+        assert!(
+            dispatcher.claim_of(source).is_none(),
+            "items 2 and 3 both pull row zero"
+        );
+        let before = dispatcher.changes();
+        dispatcher.acknowledge(first);
+        assert_ne!(
+            dispatcher.changes(),
+            before,
+            "releasing row zero wakes its waiting claimant"
+        );
+        let last = dispatcher.claim_of(source).expect("row zero was released");
+        assert_eq!(last.guard, item(0, 3));
+        dispatcher.acknowledge(last);
+        dispatcher.acknowledge(other);
+    }
+
+    /// A package whose region meets one in flight waits for that package's acknowledgement, and the
+    /// packages behind it wait with it; a package disjoint from every one in flight claims at once.
+    #[test]
+    fn a_package_waits_for_an_overlapping_one_in_flight() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
+        let source = PipelineId(0);
+        dispatcher.notify(source, &keys_between(0, 9));
+        let first = dispatcher
+            .claim_of(source)
+            .expect("the first package claims");
+        dispatcher.notify(source, &keys_between(20, 29));
+        let disjoint = dispatcher
+            .claim_of(source)
+            .expect("a package disjoint from the one in flight claims");
+        assert_eq!(disjoint.guard, keys_between(20, 29));
+        dispatcher.notify(source, &keys_between(5, 14));
+        dispatcher.notify(source, &keys_between(40, 49));
+        assert!(
+            dispatcher.claim_of(source).is_none(),
+            "a package meeting one in flight waits, and the package behind it waits with it"
+        );
+        dispatcher.acknowledge(first);
+        let overlapping = dispatcher
+            .claim_of(source)
+            .expect("the acknowledgement frees the overlapping package");
+        assert_eq!(overlapping.guard, keys_between(5, 14));
+        for package in [disjoint, overlapping] {
+            dispatcher.acknowledge(package);
+        }
+    }
+
+    /// The acknowledgement that frees a package waiting on an overlapping one wakes a claimant
+    /// asleep on the pipeline, with no other change to the dispatcher. The claimant is asleep in
+    /// [`Dispatcher::wait`] before the acknowledgement, and must return within a bounded wait.
+    #[test]
+    fn acknowledging_an_overlap_wakes_a_sleeping_claimant() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        use std::time::{Duration, Instant};
+        let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
+        let source = PipelineId(0);
+        dispatcher.notify(source, &keys_between(0, 9));
+        let first = dispatcher
+            .claim_of(source)
+            .expect("the first package claims");
+        dispatcher.notify(source, &keys_between(5, 14));
+        let (claimed, woke) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let next = dispatcher.claim(None);
+                claimed.send(next).expect("the test waits for the claim");
+            });
+            // The claimant finds only the overlapping package and sleeps.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while dispatcher.sleepers.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "the claimant never slept");
+                thread::sleep(Duration::from_millis(1));
+            }
+            dispatcher.acknowledge(first);
+            let next = woke.recv_timeout(Duration::from_secs(5));
+            if next.is_err() {
+                // Release the claimant so the scope can end, then report the missed wake.
+                dispatcher.fail();
+            }
+            let Ok(Next::Package(package)) = next else {
+                panic!("the acknowledgement left the claimant asleep: {next:?}")
+            };
+            assert_eq!(package.guard, keys_between(5, 14));
+            dispatcher.acknowledge(package);
+        });
     }
 
     #[test]
