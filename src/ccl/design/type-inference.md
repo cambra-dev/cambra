@@ -2948,9 +2948,10 @@ lifted type use that representation.
 Coalescing closes the result using the resolved body and definition. Nested lets close from inside
 outward. Coalescing does not resolve a `let`'s own result variable, nor an effect statement's or a
 mutable introduction's type, which is its body's own: each takes its body's coalesced type, and
-resolving the variable would compact the whole spine below it, quadratic in the spine's length. A
-conflict on that variable is one on the body's variable, which every upper bound on it reaches when
-it is recorded, so it is reported at the body. If lambda elimination rewrites a definition held by
+resolving the variable would compact the whole spine below it, quadratic in the spine's length. An
+upper bound on the `let`'s variable is constrained against its one lower bound, the body's type
+under the discharge, when it is recorded (`Typing::close_let_type`). A conflict is reported at the
+body. If lambda elimination rewrites a definition held by
 the result type, its let rebuild must discharge the rewritten definition again. The post-pass check
 likewise reconstructs from the tree it receives, not from a pre-transformation held term.
 
