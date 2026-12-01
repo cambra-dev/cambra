@@ -1,8 +1,8 @@
 # Mutability end to end
 
-> **Superseded.** This walkthrough tours [mutability.md](../src/ccl/design/mutability.md), which
-> [mutability-model.md](../src/ccl/design/mutability-model.md) replaces and which is under review.
-> It describes the current implementation, not the proposed model.
+> **Superseded.** This walkthrough follows [mutability.md](../src/ccl/design/mutability.md). Its
+> proposed replacement, [mutability-model.md](../src/ccl/design/mutability-model.md), is under
+> review.
 
 A walkthrough of how `:=`, `for`-loop accumulation, `with begin():` transactions, and
 `<<` feeds become pure dataflow. Written for people who work on Cambra but have not
