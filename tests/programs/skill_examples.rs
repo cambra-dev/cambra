@@ -15,7 +15,8 @@ use super::serving::{compile_sink, exchange, http_get, http_post, reserve_test_p
 /// than a debug build's 2 MB test thread holds: exception elimination's `elim` recurses without
 /// `stacker::maybe_grow`. An overflow aborts the whole test binary, so every example compiled in
 /// process runs here. The `cambra` binary compiles on its 8 MB main thread and does not overflow.
-/// The overflow is a compiler defect.
+/// The overflow is a compiler defect, pinned by the ignored test
+/// [`inventory_service_compiles_on_a_test_thread`]. This helper goes when that test passes.
 pub(super) fn on_large_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
@@ -57,14 +58,28 @@ fn inventory_service() {
     on_large_stack(inventory_exchange);
 }
 
-fn inventory_exchange() {
-    let port = reserve_test_port();
-    let source = include_str!(concat!(
+/// `inventory_service.cambra`, serving on `port` instead of 8080.
+fn inventory_source(port: u16) -> String {
+    include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/.claude/skills/cambra-coding/examples/inventory_service.cambra"
     ))
-    .replace("\"8080\"", &format!("\"{port}\""));
-    let mut ctx = compile_sink(&source);
+    .replace("\"8080\"", &format!("\"{port}\""))
+}
+
+/// `inventory_service.cambra` compiled on the test's own thread, whose stack is 2 MB, where
+/// [`inventory_service`] compiles it on 16 MB. The compile overflows that stack, and an overflow
+/// aborts the test binary, so nothing runs this test by default.
+/// `cargo test --lib inventory_service_compiles_on_a_test_thread -- --ignored` runs it alone.
+#[test]
+#[ignore = "overflows the 2 MB test stack, which aborts the whole test binary"]
+fn inventory_service_compiles_on_a_test_thread() {
+    compile_sink(&inventory_source(reserve_test_port()));
+}
+
+fn inventory_exchange() {
+    let port = reserve_test_port();
+    let mut ctx = compile_sink(&inventory_source(port));
 
     let replies = exchange(&mut ctx, move || {
         [
