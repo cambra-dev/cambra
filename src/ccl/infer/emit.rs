@@ -4451,9 +4451,10 @@ fn resolve_method<C: Typing>(
     let Some(receiver_ty) = receiver_ty else {
         return Err(ctx.raise(unresolved(None)));
     };
-    let decl = match nominal_head(ctx.solver(), &read_through(&receiver_ty)) {
+    let receiver = ctx.read_value_type(&receiver_ty);
+    let decl = match nominal_head(ctx.solver(), &receiver) {
         Head::Nominal(decl) => decl,
-        Head::Unknown => return ctx.defer_method(function, &receiver_ty),
+        Head::Unknown => return ctx.defer_method(function, &receiver),
         Head::Other(ty) => return Err(ctx.raise(unresolved(Some(ty)))),
         Head::Two(a, b) => {
             return Err(ctx.raise(InferError::AmbiguousReceiver {
@@ -4486,7 +4487,9 @@ fn resolve_method<C: Typing>(
             args: *args,
         }));
     }
+    let site = function.site.take();
     *function = chosen.function;
+    function.site = site;
     Ok(())
 }
 

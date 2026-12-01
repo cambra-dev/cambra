@@ -405,14 +405,14 @@ fn places_and_values(#[case] code: &str, #[case] expected: i64) {
     saved := emit
     0
 "#}, "this writes to `saved` a function causing `Append(out)`, but a place's value type")]
-#[case::a_borrowed_method_reports_its_unsupported_mode(indoc! {r#"
+#[case::a_value_method_cannot_borrow_its_receiver(indoc! {r#"
     type Counter = Int
     impl Counter:
         def plus(self, amount):
             self.extract() + amount
     counter := Counter::new(7)
     &counter.plus(0)
-"#}, "borrowed method parameters are not implemented")]
+"#}, "Type mismatch")]
 #[case::a_helper_cannot_store_a_borrowed_writer(indoc! {r#"
     def save(callback, slot: Mut(Int => {})):
         slot := callback

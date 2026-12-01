@@ -15,6 +15,202 @@ use super::helpers::{
 };
 use super::modules::{compile_errors, program, report_count};
 
+#[rstest]
+#[case::whole_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, 3)]
+#[case::inferred_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self, n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, 3)]
+#[case::projected_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    r: Mut({c: Counter, tag: Int}) := (c=Counter::new(2), tag=7)
+    &r.c.inc(3)
+    r.c.extract() * 10 + r.tag
+"#}, 57)]
+#[case::forwarded_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+        def twice(self):
+            &self.inc(2)
+            &self.inc(3)
+    c: Mut(Counter) := Counter::new(1)
+    &c.twice()
+    c.extract()
+"#}, 6)]
+#[case::qualified_call(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter), n: Int):
+        self := Counter::new(self.extract() + n)
+    c: Mut(Counter) := Counter::new(2)
+    Counter::inc(&c, 3)
+    c.extract()
+"#}, 5)]
+#[case::generic_receiver(indoc! {r#"
+    type Box(T):
+        boxed(T)
+    impl Box(T):
+        def replace(self: Mut(Box(T)), v: T):
+            self := Box::boxed(v)
+    b: Mut(Box(Int)) := Box::boxed(2)
+    &b.replace(9)
+    match b:
+        case Box::boxed(v):
+            v
+"#}, 9)]
+#[case::borrowed_argument(indoc! {r#"
+    type Counter = Int
+    def Counter::add_to(self, total: Mut(Int)):
+        total += self.extract()
+    total := 1
+    Counter::new(2).add_to(&total)
+    Counter::add_to(Counter::new(4), &total)
+    total
+"#}, 7)]
+#[case::disjoint_receiver_and_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def transfer(self: Mut(Counter), total: Mut(Int)):
+            total += self.extract()
+            self := Counter::new(0)
+    r: Mut({c: Counter, total: Int}) := (c=Counter::new(2), total=5)
+    &r.c.transfer(&r.total)
+    r.c.extract() * 10 + r.total
+"#}, 7)]
+#[case::inferred_forwarding_parameter(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def bump(x):
+        before = Counter::extract(x)
+        &x.inc()
+        before
+    c: Mut(Counter) := Counter::new(2)
+    old = bump(&c)
+    old * 10 + c.extract()
+"#}, 23)]
+#[case::indexed_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Counter)) := [Counter::new(4), Counter::new(5)]
+    &r[int_to_uint(pick(&calls))].inc()
+    calls * 100 + r[int_to_uint(0)]!.extract() * 10 + r[int_to_uint(1)]!.extract()
+"#}, 155)]
+#[case::transaction(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter, Txn), n: Int):
+            self := Counter::new(self.extract() + n)
+    c: Mut(Counter, Txn) := Counter::new(2)
+    with begin():
+        &c.inc(3)
+    await_final(c).extract()
+"#}, 5)]
+#[case::feed_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def emit(self, dst: Feed(Int)):
+            dst << self.extract()
+    dst: Feed(Int)
+    Counter::new(2).emit(&dst)
+    Counter::new(5).emit(&dst)
+    sum(dst)
+"#}, 7)]
+fn borrowed_methods(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::missing_marker(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    c: Mut(Counter) := Counter::new(1)
+    c.inc()
+    c
+"#}, "parameter that borrows")]
+#[case::immutable_receiver(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    c = Counter::new(1)
+    &c.inc()
+    c
+"#}, "cannot borrow")]
+#[case::overlapping_receiver_and_argument(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def combine(self: Mut(Counter), other: Mut(Counter)):
+            self := Counter::new(self.extract() + other.extract())
+            other := Counter::new(0)
+    c: Mut(Counter) := Counter::new(2)
+    &c.combine(&c)
+    c
+"#}, "reached twice")]
+#[case::wrong_receiver_type(indoc! {r#"
+    type Counter = Int
+    type Price = Int
+    def Counter::inc(self: Mut(Price)):
+        self := Price::new(1)
+    1
+"#}, "self: Mut(Counter)")]
+#[case::unspecified_nominal_receiver(indoc! {r#"
+    type Counter = Int
+    impl Counter:
+        def inc(self: Mut(Counter)):
+            self := Counter::new(self.extract() + 1)
+    def bump(x):
+        &x.inc()
+    c: Mut(Counter) := Counter::new(2)
+    bump(&c)
+    c
+"#}, "annotate the receiver with a nominal type")]
+#[case::module_state_capture(indoc! {r#"
+    type Counter = Int
+    stock: Mut(Int, Txn) := 0
+    def bump(v: Mut(Int, Txn)):
+        v += 1
+    def Counter::bad(self):
+        bump(&stock)
+    1
+"#}, "mutable variable of its module")]
+#[case::module_feed_capture(indoc! {r#"
+    type Counter = Int
+    dst: Feed(Int)
+    def emit(f: Feed(Int)):
+        f << 1
+    def Counter::bad(self):
+        emit(&dst)
+    1
+"#}, "feed of its module")]
+fn borrowed_methods_refuse_invalid_calls(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
+}
+
 /// A `Value::Union` at the constructor `tag` carrying `inner`.
 fn ctor(tag: &str, inner: Value) -> Value {
     Value::Union {
@@ -1881,17 +2077,6 @@ fn method_errors_name_what_is_wrong() {
                 1
             "#},
             "a `def` in `impl Price:` belongs to `Price`",
-        ),
-        (
-            indoc! {r#"
-                type Price = Int
-
-                def Price::add(self, total: Mut(Int)) => Int:
-                    1
-
-                1
-            "#},
-            "an associated function with a borrowed parameter is not supported yet",
         ),
         (
             indoc! {r#"
