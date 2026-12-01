@@ -1686,3 +1686,30 @@ fn equal_chains_of_projections_give_equal_programs() {
         "the read, the constant, the product"
     );
 }
+
+#[test]
+fn projecting_nested_fields_keeps_record_and_union_blocks_aligned() {
+    let program = ScalarProgram {
+        instrs: vec![
+            Instr::Input { path: Vec::new() },
+            Instr::Record(vec![("value".into(), 0)]),
+            Instr::Wrap {
+                tag: tag("some"),
+                payload: 0,
+            },
+            Instr::Record(vec![("inner".into(), 1), ("sibling".into(), 2)]),
+            Instr::Project {
+                record: 3,
+                name: "inner".into(),
+            },
+            Instr::Project {
+                record: 4,
+                name: "value".into(),
+            },
+        ],
+    };
+    assert!(program.constructors_build_only_the_result());
+    assert!(program.operands_have_views(&int()));
+    let input = ramp(2 * BLOCK_ROWS + 3);
+    assert_eq!(program.eval(&input), input);
+}

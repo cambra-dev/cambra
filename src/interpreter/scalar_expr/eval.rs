@@ -6,7 +6,7 @@ use std::mem::take as take_buffers;
 use smol_str::SmolStr;
 
 use super::case::{Captured, CaseBuffers, PAYLOAD};
-use super::{Instr, ScalarProgram};
+use super::{Instr, ScalarProgram, Slot};
 use crate::ccl::TagMap;
 use crate::interpreter::RowIndex;
 use crate::interpreter::{
@@ -49,9 +49,11 @@ pub(super) struct Buffers {
     /// The empty column of each slot's type ([`ScalarProgram::empties`]). Empty until the first
     /// evaluation, which finds them from its input's columns.
     empties: Vec<ColumnValue>,
-    /// The scratch column of each operation, `None` until its first block. Inputs, constants,
-    /// constructors, and the last instruction never write a slot.
+    /// Scratch columns, written by operations and by constructors read through a projection.
+    /// A slot starts empty. The result is appended directly.
     slots: Vec<Option<ColumnValue>>,
+    /// Slots holding projected records. Empty for programs without any such constructor.
+    projected_records: Vec<bool>,
     /// The buffers of the `Case` in each slot. A slot holding no `Case` keeps the empty default.
     cases: Vec<RefCell<CaseBuffers>>,
 }
@@ -66,6 +68,15 @@ impl Buffers {
         }
         self.empties = program.empties(input, captures);
         self.slots = vec![None; program.instrs.len()];
+        self.projected_records.clear();
+        for instr in &program.instrs {
+            if let Instr::Project { record, .. } = instr
+                && program.instrs[*record as usize].is_constructor()
+            {
+                self.projected_records.resize(program.instrs.len(), false);
+                self.projected_records[*record as usize] = true;
+            }
+        }
         self.cases = (0..program.instrs.len())
             .map(|_| RefCell::default())
             .collect();
@@ -121,6 +132,26 @@ struct Scratch<'a> {
 }
 
 impl Scratch<'_> {
+    /// A projected field and the current block's offset within its column.
+    fn projected(
+        &self,
+        program: &ScalarProgram,
+        record: Slot,
+        name: &SmolStr,
+    ) -> (&ColumnValue, usize) {
+        let (column, start) = match &program.instrs[record as usize] {
+            Instr::Input { path } => (field(self.input, path), self.start),
+            Instr::Project { record, name } => self.projected(program, *record, name),
+            _ => (
+                self.buffers.slots[record as usize]
+                    .as_ref()
+                    .expect("the record block is built before projection"),
+                0,
+            ),
+        };
+        (field(column, std::slice::from_ref(name)), start)
+    }
+
     /// The block of instruction `slot` as a view.
     fn view<'s>(&'s self, program: &'s ScalarProgram, slot: usize) -> ColumnView<'s> {
         match &program.instrs[slot] {
@@ -133,6 +164,13 @@ impl Scratch<'_> {
                 .unwrap_or_else(|| panic!("the input at {path:?} is a column of a base type"))
                 .range(self.start..self.start + self.len),
             Instr::Const(value) => const_view(value, self.len),
+            Instr::Project { record, name } => {
+                let (column, start) = self.projected(program, *record, name);
+                column
+                    .view()
+                    .expect("the projected column has a view")
+                    .range(start..start + self.len)
+            }
             Instr::Bin(..) | Instr::Un(..) | Instr::Case { .. } => self.buffers.slots[slot]
                 .as_ref()
                 .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
@@ -150,7 +188,21 @@ impl Scratch<'_> {
     fn append(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
         let rows = self.start..self.start + self.len;
         match &program.instrs[slot] {
-            instr if instr.is_constructor() => self.run(program, slot, out),
+            instr if instr.is_constructor() => {
+                if let Some(column) = &self.buffers.slots[slot] {
+                    out.append(column.clone());
+                } else {
+                    self.run(program, slot, out);
+                }
+            }
+            Instr::Project { record, name } => {
+                let (column, start) = self.projected(program, *record, name);
+                if let Some(view) = column.view() {
+                    out.extend_from_view(view.range(start..start + self.len));
+                } else {
+                    out.append(column.slice(start..start + self.len));
+                }
+            }
             Instr::Input { path } if self.captures.selected(path).is_some() => {
                 out.extend_from_view(self.view(program, slot))
             }
@@ -178,9 +230,15 @@ impl Scratch<'_> {
     /// Evaluate an operation into its scratch buffer. Other instructions have no scratch output.
     fn run_into_slot(&mut self, program: &ScalarProgram, slot: usize) {
         let instr = &program.instrs[slot];
-        if let Instr::Case {
-            constructs: false, ..
-        } = instr
+        let materialize = self.buffers.projected_records.get(slot) == Some(&true);
+        if materialize
+            || matches!(
+                instr,
+                Instr::Case {
+                    constructs: false,
+                    ..
+                }
+            )
         {
             let mut column = match self.buffers.slots[slot].take() {
                 Some(mut column) => {
@@ -189,7 +247,11 @@ impl Scratch<'_> {
                 }
                 None => self.buffers.empties[slot].clone(),
             };
-            self.case_block(program, slot, &mut column);
+            if matches!(instr, Instr::Case { .. }) {
+                self.case_block(program, slot, &mut column);
+            } else {
+                self.run(program, slot, &mut column);
+            }
             self.buffers.slots[slot] = Some(column);
             return;
         }
@@ -213,6 +275,7 @@ impl Scratch<'_> {
             Instr::Bin(op, a, _) => binop_result_column(*op, &self.view(program, *a as usize)),
             Instr::Input { .. }
             | Instr::Const(_)
+            | Instr::Project { .. }
             | Instr::Record(_)
             | Instr::Wrap { .. }
             | Instr::Case { .. } => unreachable!("only an operation writes a slot"),
@@ -220,7 +283,7 @@ impl Scratch<'_> {
     }
 
     /// Append an operation or constructor's current block to `out`, which must have its result
-    /// type. Nested constructors are built recursively because they have no scratch columns.
+    /// type. A nested constructor builds into that output unless a projection saved its block.
     fn run(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
         match &program.instrs[slot] {
             Instr::Un(op, a) => apply_unaryop_views(*op, &self.view(program, *a as usize), out),
@@ -243,6 +306,7 @@ impl Scratch<'_> {
                 }
             }
             Instr::Wrap { tag, payload } => {
+                let start = out.len();
                 let ColumnValue::Union(arms) = out else {
                     panic!("a wrap is appended to a union column, got {out:?}")
                 };
@@ -250,14 +314,16 @@ impl Scratch<'_> {
                     .get_mut(tag)
                     .unwrap_or_else(|| panic!("the result has an arm for the tag {tag}"));
                 // A union's rows are numbered across the whole column, and every row of the
-                // result carries this one arm, so the block's rows are its positions in the input.
-                arm.extend_rows(self.start..self.start + self.len, |values| {
+                // result carries this one arm, starting after the rows already in the output.
+                arm.extend_rows(start..start + self.len, |values| {
                     self.append(program, *payload as usize, values)
                 });
             }
             Instr::Case { .. } => self.append_case_block(program, slot, out),
             // An arm's body may answer with a value it reads: `else x`.
-            Instr::Input { .. } | Instr::Const(_) => self.append(program, slot, out),
+            Instr::Input { .. } | Instr::Const(_) | Instr::Project { .. } => {
+                self.append(program, slot, out)
+            }
         }
     }
 
@@ -309,6 +375,13 @@ impl Scratch<'_> {
                     None => Captured::Column(column, self.start),
                 }
             }
+            Instr::Project { record, name } => {
+                let (column, start) = self.projected(program, *record, name);
+                match column.view() {
+                    Some(view) => Captured::View(view.range(start..start + self.len)),
+                    None => Captured::Column(column, start),
+                }
+            }
             Instr::Bin(..)
             | Instr::Un(..)
             | Instr::Case {
@@ -316,6 +389,9 @@ impl Scratch<'_> {
             } => Captured::View(self.view(program, slot)),
             // `case_block` numbers a union's rows from the block's first, as `Captured::Owned`
             // reads them.
+            Instr::Record(_) | Instr::Case { .. } if self.buffers.slots[slot].is_some() => {
+                Captured::Column(self.buffers.slots[slot].as_ref().unwrap(), 0)
+            }
             Instr::Case { .. } => {
                 let mut column = self.buffers.empties[slot].clone();
                 self.case_block(program, slot, &mut column);
@@ -418,6 +494,9 @@ impl ScalarProgram {
                         .view()
                         .expect("an operand is a column of a base type");
                     binop_result_column(*op, &operand)
+                }
+                Instr::Project { record, name } => {
+                    field(&empties[*record as usize], std::slice::from_ref(name)).clone()
                 }
                 Instr::Record(fields) => ColumnValue::Records(
                     fields

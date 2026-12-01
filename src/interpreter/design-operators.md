@@ -1272,14 +1272,14 @@ defines slot 𝑖, and operands refer only to earlier slots. The last instructio
 | `Const(value)` | One value of type `Unit`, `Int`, `UInt`, `String`, or `Bool`, repeated over the input rows |
 | `Bin(op, a, b)` | Binary operation on slots `a` and `b` |
 | `Un(op, a)` | Unary operation on slot `a` |
+| `Project { record, name }` | Field of a computed record block, including tuples by their runtime field name |
 | `Record(fields)` | Record column with a slot per field, sorted by field name |
 | `Wrap { tag, payload }` | Union column whose one arm, `tag`, holds every row, with its payloads in slot `payload` |
 | `Case { case, captures, constructs, shape }` | A conditional applied to the slots `captures` ([Conditional programs](#conditional-programs)) |
 
-`Record`, `Wrap` and a `Case` that constructs are the constructors. Operations consume columns of
-`Int`, `UInt`, `String` and `Bool`, never a constructor or a `Unit` or union column
-(`ScalarProgram::operands_have_views`). A constructor is the last instruction or a field, payload or
-capture of a later constructor or `Case`, so constructors build only the result
+`Record`, `Wrap` and a `Case` that constructs are the constructors. Binary and unary instructions
+consume scalar views of `Int`, `UInt`, `String` and `Bool` (`ScalarProgram::operands_have_views`). A constructor is the last instruction or supplies a field, payload, capture or record read by
+a later instruction
 (`ScalarProgram::constructors_build_only_the_result`). A variant constant is
 recognized as the `Wrap` of its payload.
 
@@ -1304,7 +1304,9 @@ recognition, output probes, and comparisons decided while parsing discard their 
 instructions; field-name sorting makes record instruction order deterministic. `ScalarProgram`
 equality compares these instruction sequences, not semantic equivalence.
 
-`fuse_prefix` accepts input projections, but a projection of a computed product ends recognition.
+`fuse_prefix` extends the path for an input projection. A computed product can feed a `Project`
+instruction. The evaluator materializes that product once per block in scratch storage and reads
+the projected field there. It still evaluates the product's other fields.
 Its eligible forms, operation-count threshold, and operator-conversion boundaries are specified in
 [Element-wise chains](../ccl/design/optimization.md#element-wise-chains).
 
@@ -1313,8 +1315,8 @@ Its eligible forms, operation-count threshold, and operator-conversion boundarie
 column. Each intermediate operation writes
 a scratch column that is cleared and reused for the next block. The last instruction appends
 directly to the output: an operation runs its kernel, and a constructor appends each field's or its
-payload's block, recursively for nested constructors. A `Wrap` numbers the block's rows by their
-input positions (`UnionArm::extend_rows`). A `Unit` or union input has no view, so a constructor
+payload's block, recursively for nested constructors. A `Wrap` numbers the block's rows after the rows already in its
+output (`UnionArm::extend_rows`). A `Unit` or union input has no view, so a constructor
 copies its block (`ColumnValue::slice`), and a `Unit` constant adds rows to a `Units` column.
 Output capacity for all input rows is reserved before evaluation, except in a union column, whose
 arms grow block by block. Intermediate columns hold at most one block each rather than one column

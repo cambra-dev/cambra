@@ -731,7 +731,9 @@ or is a record constant, is the record column of its base fields, copied or repe
 block. A `Unit` field is a `Units` column, and a union field read from the input is copied. The
 `Zip` path yields a record of tiles where the fused map yields a column of records, which is the
 tiling `Tiling::from_extent` gives a record of base values. A projection reads either layout
-(`selects_a_tile`). `Converse` inverts only a column. A `groupby` keyed by a product that fuses,
+(`selects_a_tile`). In a fused chain, a projection can borrow a field of an intermediate
+record or tuple, including one built by a conditional. The whole product is evaluated once per
+block. `Converse` inverts only a column. A `groupby` keyed by a product that fuses,
 such as `(e.a, e.b)` or `(e, e)`, groups by the fused column. A key that keeps its `Zip`, such as
 `(e.a, sum(xs))`, is a record of tiles, on which `Converse` panics.
 

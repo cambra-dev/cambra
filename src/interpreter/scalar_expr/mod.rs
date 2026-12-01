@@ -31,8 +31,8 @@ type Slot = u32;
 enum Instr {
     /// The column at `path` inside the map's input value; an empty path is the value itself. In a
     /// conditional's arm the input is its captures, so the column may be anything a capture holds.
-    /// A column other than of `Int`, `UInt`, `String` or `Bool` has no view, so no operation reads
-    /// one ([`ScalarProgram::operands_have_views`]), and a constructor copies its rows.
+    /// Arithmetic, comparison and Boolean instructions can read only columns with scalar views
+    /// ([`ScalarProgram::operands_have_views`]). A constructor can copy other columns.
     Input {
         path: Vec<SmolStr>,
     },
@@ -41,11 +41,16 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// Borrow a field from a computed record's block.
+    Project {
+        record: Slot,
+        name: SmolStr,
+    },
     /// A column of records, one field per slot named, sorted by field name. A tuple's fields are
     /// `_0`, `_1`, …, which sort as strings: `_10` before `_2`.
     ///
-    /// A constructor: no operation reads it, and it is the last instruction or a field or payload
-    /// of a later constructor ([`ScalarProgram::constructors_build_only_the_result`]).
+    /// A constructor: arithmetic cannot read it directly. It can supply a projection or be a field
+    /// or payload of a later constructor ([`ScalarProgram::constructors_build_only_the_result`]).
     Record(Vec<(SmolStr, Slot)>),
     /// A union column whose every row carries `tag`, with the payload in `payload`. The column
     /// holds only that arm, since an absent arm reads as an empty one
@@ -113,8 +118,8 @@ impl ScalarProgram {
     }
 
     /// Check that constructors are used only to build the result, never as operation operands:
-    /// each is the last instruction or a field, payload or capture of a later constructor or
-    /// `Case`. The last instruction must be an operation or a constructor, not a borrowed input or
+    /// each is the last instruction or a field, payload, capture or record read by a later
+    /// instruction. The last instruction must be an operation or a constructor, not a borrowed input or
     /// constant. The programs of a `Case`'s arms are checked the same way, except that an arm's
     /// body may answer with an input or a constant.
     fn constructors_build_only_the_result(&self) -> bool {
@@ -144,6 +149,7 @@ impl ScalarProgram {
                 captures: fields, ..
             } => fields.iter().any(|(_, field)| *field as usize == slot),
             Instr::Wrap { payload, .. } => *payload as usize == slot,
+            Instr::Project { record, .. } => *record as usize == slot,
             _ => false,
         };
         arms_are_placed
@@ -200,6 +206,12 @@ impl ScalarProgram {
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
                 }
+                Instr::Project { record, name } => {
+                    let ColumnValue::Records(fields) = shapes.get(*record as usize)? else {
+                        return None;
+                    };
+                    fields.get(name)?.clone()
+                }
                 Instr::Record(fields) => ColumnValue::Records(captures_of(fields, &shapes)?),
                 Instr::Wrap { tag, payload } => {
                     ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
@@ -253,6 +265,7 @@ impl std::fmt::Display for Instr {
             Instr::Input { path } => write!(f, "_.{}", path.join(".")),
             Instr::Const(value) => write!(f, "{value}"),
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
+            Instr::Project { record, name } => write!(f, "s{record}.{name}"),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))
             }

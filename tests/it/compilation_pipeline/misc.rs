@@ -373,3 +373,51 @@ fn an_opaque_binding_no_type_names_is_still_inlined() {
         Value::Int(2),
     );
 }
+
+#[rstest]
+#[case::record(
+    "[((qty=x+1, price=x*2) if x>0 else (qty=0-x, price=x+3)).qty+10 for x in [2,-1,4]]",
+    ".qty;",
+    &[13, 11, 15],
+)]
+#[case::tuple(
+    "[((x+1, x*2) if x>0 else (0-x, x+3)).0+10 for x in [2,-1,4]]",
+    "._0;",
+    &[13, 11, 15],
+)]
+#[case::product(
+    "[(a=x+1, b=x*2).a+3 for x in [2,-1,4]]",
+    ".a;",
+    &[6, 3, 8],
+)]
+fn a_computed_product_and_its_projection_fuse(
+    #[case] code: &str,
+    #[case] field: &str,
+    #[case] expected: &[i64],
+) {
+    let loaded = LoadedProgram::test(code);
+    let mut ctx = GlobalContext::default();
+    let mut compiled =
+        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let main = compiled.main_mut().unwrap();
+    let plan = pretty_tile_operator(main.op.as_ref());
+    let scalar = plan
+        .lines()
+        .filter(|line| line.contains("Constant Scalar("))
+        .collect::<Vec<_>>();
+    assert_eq!(scalar.len(), 1, "{plan}");
+    assert!(
+        scalar[0].contains(field) && scalar[0].contains("+(s"),
+        "{plan}"
+    );
+    let mut producer = main.producer.take().unwrap();
+    ctx.scheduler().check_for_notifications();
+    let result = producer.get(producer.tiling().universal_guard());
+    assert_eq!(result, make_int_list(expected));
+}
+
+#[test]
+#[should_panic(expected = "attempt to divide by zero")]
+fn projecting_a_computed_product_still_evaluates_other_fields() {
+    run_pipeline("[(a=x+1, b=10 // x).a for x in [2,0,4]]");
+}

@@ -114,7 +114,11 @@ impl Parser<'_> {
         // A union an arm passes through from the input is copied as its column holds it, which may
         // carry record fields its extent does not name, so `merge_into` could not combine it
         // with a union another arm builds.
-        if constructs && arms.iter().any(|arm| passes_a_union_through(&arm.result)) {
+        if constructs
+            && arms
+                .iter()
+                .any(|arm| passes_a_union_through(&arm.result, &self.instrs))
+        {
             return None;
         }
         let mut results = Vec::with_capacity(arms.len());
@@ -495,6 +499,10 @@ impl Parser<'_> {
                 Instr::Bin(*op, a, b)
             }
             Instr::Un(op, a) => Instr::Un(*op, copy(*a, instrs, captures)),
+            Instr::Project { record, name } => Instr::Project {
+                record: copy(*record, instrs, captures),
+                name: name.clone(),
+            },
             Instr::Record(fields) => Instr::Record(
                 fields
                     .iter()
@@ -527,8 +535,8 @@ impl Parser<'_> {
     }
 }
 
-/// Whether `v` holds a union read from the input, which an output copies as its column holds it.
-fn passes_a_union_through(v: &Val) -> bool {
+/// Whether `v` may copy a union column with more fields than its extent names.
+fn passes_a_union_through(v: &Val, instrs: &[Instr]) -> bool {
     fn holds_a_union(extent: &Extent) -> bool {
         match extent {
             Extent::Union(_) => true,
@@ -538,9 +546,14 @@ fn passes_a_union_through(v: &Val) -> bool {
     }
     match v {
         Val::Read(_, extent) => holds_a_union(extent),
-        Val::Tuple(items) => items.iter().any(passes_a_union_through),
-        Val::Record(fields) => fields.iter().any(|(_, v)| passes_a_union_through(v)),
-        Val::Wrap(_, payload, _) => passes_a_union_through(payload),
+        Val::Built(slot, extent) if matches!(instrs[*slot as usize], Instr::Project { .. }) => {
+            holds_a_union(extent)
+        }
+        Val::Tuple(items) => items.iter().any(|v| passes_a_union_through(v, instrs)),
+        Val::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| passes_a_union_through(v, instrs)),
+        Val::Wrap(_, payload, _) => passes_a_union_through(payload, instrs),
         Val::Slot(..) | Val::Const(..) | Val::Built(..) => false,
     }
 }

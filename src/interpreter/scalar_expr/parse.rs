@@ -34,7 +34,7 @@ enum Val {
     /// The payload of a variant at `tag`, with the extent of the whole union: what a
     /// `variant_wrap` builds, or a variant constant. Only [`Parser::output`] reads it.
     Wrap(FieldKey, Box<Val>, Extent),
-    /// A `Case` that constructs, with its extent. Only [`Parser::output`] reads it.
+    /// A computed column without a scalar view, with its extent.
     Built(Slot, Extent),
 }
 
@@ -322,19 +322,25 @@ impl Parser<'_> {
         Some(joined.map_or(Comparison::Decided(equals), Comparison::Computed))
     }
 
-    /// Extend an input field path. Projections of computed products are not recognized here;
-    /// any such projection left after simplification ends the prefix.
-    fn project(v: Val, key: &ProjKey) -> Option<Val> {
-        let Val::Read(mut path, extent) = v else {
-            return None;
-        };
+    /// Extend a borrowed input path, or read a field of a computed product's block.
+    fn project(&mut self, value: Val, key: &ProjKey) -> Option<Val> {
         let name = match key {
             ProjKey::Index(i) => tuple_field(*i),
             ProjKey::Field(name) => name.runtime_key(),
         };
+        if let Val::Read(mut path, extent) = value {
+            let field = extent.record_fields()?.get(&name)?.clone();
+            path.push(name);
+            return Some(Val::Read(path, field));
+        }
+        let (record, extent) = self.output(&value)?;
         let field = extent.record_fields()?.get(&name)?.clone();
-        path.push(name);
-        Some(Val::Read(path, field))
+        let slot = self.emit(Instr::Project { record, name });
+        Some(if has_view(&field) {
+            Val::Slot(slot, field)
+        } else {
+            Val::Built(slot, field)
+        })
     }
 
     /// Read `e` as a function applied to `cur`.
@@ -351,7 +357,7 @@ impl Parser<'_> {
         match &e.node {
             TypedExprNode::Compose(elts) => elts.iter().try_fold(cur, |cur, e| self.step(e, cur)),
             TypedExprNode::Builtin(Builtin::Id) => Some(cur),
-            TypedExprNode::Proj(key) => Self::project(cur, key),
+            TypedExprNode::Proj(key) => self.project(cur, key),
             TypedExprNode::Builtin(Builtin::BinOp(op)) => {
                 let Val::Tuple(items) = &cur else { return None };
                 let [a, b] = items.as_slice() else {
