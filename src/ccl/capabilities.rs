@@ -2089,7 +2089,6 @@ pub(crate) struct CapabilityRun {
     /// Each edge out of a `try` body: a definition's own, and each use's copy.
     try_edges: Vec<TryEdge>,
     /// What [`partly_caught`] has answered, so each is reported once.
-    partly_reported: HashSet<(NodeId, String, String)>,
     /// Whether the exceptions' types are settled ([`exceptions_settled`]).
     settled: bool,
 }
@@ -2112,7 +2111,7 @@ pub(crate) fn partly_caught(solver: &mut Solver) -> Vec<PartlyCaught> {
             };
             let clause = catch.clauses[i].clone();
             let key = (catch.node, clause.to_string(), ty.to_string());
-            if solver.capability_run_mut().partly_reported.insert(key) {
+            if solver.partly_reported.insert(key) {
                 out.push(PartlyCaught {
                     node: catch.node,
                     clause,
@@ -3679,6 +3678,43 @@ mod tests {
 
     /// Context requirements order by supplier, so a `requires` clause lists the transaction,
     /// then the run's input, then the reads; and a term argument is written in parentheses.
+    #[test]
+    fn widening_a_barrier_unsettles_a_catch_read_before() {
+        use crate::ccl::infer_var::{BarrierVar, Bound};
+        let solver = &mut Solver::new();
+        let int = crate::ccl::Type::Base(crate::ccl::BaseType::Int);
+        let string = crate::ccl::Type::Base(crate::ccl::BaseType::String);
+        let barrier = BarrierVar::fresh(
+            solver,
+            Rc::from(Vec::<Name>::new()),
+            vec![Bound::conc(int.clone())],
+            vec![],
+        );
+        let scope = Telescope::empty();
+        let source = CapabilityVar::fresh(solver, 0, &scope);
+        let catch = Rc::new(Catch::new(NodeId::PLACEHOLDER, vec![int.clone()]));
+        let filter = || Filter {
+            catches: Some(Rc::clone(&catch)),
+            ..Filter::default()
+        };
+        let downstream = CapabilityVar::fresh(solver, 0, &scope);
+        downstream.flows_from(solver, &source, filter());
+        let raised = LocatedCapability {
+            item: Capability::Causes(Effect::Raise(Raised::at(
+                NodeId::PLACEHOLDER,
+                crate::ccl::Type::BarrierVar(Rc::clone(&barrier)),
+            ))),
+            at: None,
+        };
+        source.record(solver, raised.clone());
+        assert!(!downstream.resolved(solver).contains(&raised));
+        barrier.lowers_mut(solver).push(Bound::conc(string));
+        let fresh = CapabilityVar::fresh(solver, 0, &scope);
+        fresh.flows_from(solver, &source, filter());
+        assert!(fresh.resolved(solver).contains(&raised));
+        assert_eq!(downstream.resolved(solver), fresh.resolved(solver));
+    }
+
     #[test]
     fn a_union_names_and_renames_its_known_part() {
         let solver = &mut Solver::new();

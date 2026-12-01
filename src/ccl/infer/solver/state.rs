@@ -186,6 +186,8 @@ pub struct Solver {
     capabilities: VarTable<Capabilities>,
     /// What the run records about capabilities beyond each variable's state.
     capability_run: CapabilityRun,
+    pub(crate) partly_reported:
+        std::collections::HashSet<(crate::ccl::provenance::NodeId, String, String)>,
     /// How many facts the run has recorded, by what holds them ([`Revisions`]).
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
@@ -374,6 +376,7 @@ impl Solver {
             barriers: Table::default(),
             capabilities: Table::default(),
             capability_run: CapabilityRun::default(),
+            partly_reported: Default::default(),
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
             derivations: Default::default(),
