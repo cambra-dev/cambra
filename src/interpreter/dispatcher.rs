@@ -1180,7 +1180,7 @@ impl Dispatcher {
         if info.limit != usize::MAX && self.state(pipeline).outstanding() >= info.limit {
             return Admission::Full;
         }
-        let morsels = cut_positions(guard, self.morsel_rows);
+        let morsels = cut_positions(guard, self.morsel_rows, None);
         debug_assert!(
             partition_gap(guard, &morsels).is_none(),
             "the morsels of a notified guard partition it: {}",
@@ -2554,7 +2554,7 @@ fn seed_within(input: &Tiling, region: &TileGuard, rows: usize) -> Vec<TileGuard
         }
         _ => return vec![region.clone()],
     };
-    let morsels = cut_before(keys, &cuts_every(runs, rows), &domain);
+    let morsels = cut_before(keys, &cuts_every(runs, rows as u128), &domain);
     #[cfg(test)]
     MORSELS_SEEDED.with(|seeded| seeded.set(seeded.get() + morsels.len()));
     morsels
@@ -2586,22 +2586,33 @@ fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
     both
 }
 
-/// `guard` cut every `rows` positions, where it names finite runs of positions (`Value::UInt`
-/// keys of its outermost level), and whole otherwise: the morsels a source's arrived region is
-/// queued as ([`Dispatcher::notify`]).
-fn cut_positions(guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-    let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(runs))) = guard
+/// Split finite outer UInt intervals by position. A publisher that cannot estimate how many
+/// positions hold data can bound the number of packages created for a sparse region.
+pub(super) fn cut_positions(
+    guard: &TileGuard,
+    rows: usize,
+    max_pieces: Option<usize>,
+) -> Vec<TileGuard> {
+    let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
     else {
         return vec![guard.clone()];
     };
-    match closed_runs(runs, uint_position, None) {
-        Some(runs) => cut_before(
-            region,
-            &cuts_every(runs, rows),
-            &Extent::Base(crate::interpreter::BaseType::UInt),
-        ),
-        None => vec![guard.clone()],
+    let Some(runs) = closed_runs(held, uint_position, None) else {
+        return vec![guard.clone()];
+    };
+    let mut stride = rows as u128;
+    if let Some(limit) = max_pieces {
+        let positions: u128 = runs
+            .iter()
+            .map(|&(first, last)| (last + 1).saturating_sub(first))
+            .sum();
+        stride = stride.max(positions.div_ceil(limit as u128));
     }
+    cut_before(
+        region,
+        &cuts_every(runs, stride),
+        &Extent::Base(crate::interpreter::BaseType::UInt),
+    )
 }
 
 /// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads
@@ -2640,11 +2651,10 @@ fn uint_position(value: &Value) -> Option<u128> {
 
 /// The positions to cut `runs` before, every `rows` positions counted across them: the runs are
 /// closed `(first, last)` pairs in ascending order, and the first position of all is no cut.
-fn cuts_every(runs: Vec<(u128, u128)>, rows: usize) -> Vec<Value> {
+fn cuts_every(runs: Vec<(u128, u128)>, rows: u128) -> Vec<Value> {
     // Positions are counted in `u128`: a range covering every `u64` holds 2^64 of them.
     let mut cuts = Vec::new();
     let mut seen: u128 = 0;
-    let rows = rows as u128;
     for (first, last) in runs {
         if last < first {
             continue;
@@ -3233,6 +3243,21 @@ mod tests {
             closed_runs(&runs, uint_position, unbounded),
             expected.map(|run| vec![run])
         );
+    }
+
+    #[test]
+    fn bounded_cuts_preserve_gaps_and_limit_packages_across_the_full_uint_range() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let region = keys_between(2, 4).union(&keys_between(100, 103));
+        let pieces = cut_positions(&region, 4, Some(64));
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(partition_gap(&region, &pieces), None);
+        assert_eq!(pieces[1], keys_between(101, 103));
+
+        let region = keys_between(0, u64::MAX);
+        let pieces = cut_positions(&region, 1, Some(64));
+        assert_eq!(pieces.len(), 64);
+        assert_eq!(partition_gap(&region, &pieces), None);
     }
 
     /// A package whose region meets one in flight waits for that package's acknowledgement, and the
