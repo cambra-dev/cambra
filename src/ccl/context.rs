@@ -2398,6 +2398,7 @@ fn recover_rejected_runs(tree: &mut Expr, runs: &RunSites, rejected: &HashSet<Sp
                     binding,
                     init,
                     body,
+                    ..
                 } => {
                     let mut binding = binding.duplicate();
                     binding.ty = Type::Hole;

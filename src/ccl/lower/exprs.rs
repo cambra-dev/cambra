@@ -272,12 +272,12 @@ pub(super) fn lower_call(
             if ctx.unreadable.contains(name) && !ctx.is_transactional_mut_var(name) {
                 return Err(LoweringError::parse_hole(arg.span));
             }
-            if !ctx.is_transactional_mut_var(name) || ctx.is_shadowed(name) {
+            if !ctx.is_root_cell(name) || ctx.is_shadowed(name) {
                 return Err(LoweringError::unsupported(
                     arg.span,
                     format!(
-                        "`{name}` is not a transactional mutable variable, so it has no commit history to \
-                         await. `await_final` applies to a `{name}: Mut(V, Txn) := …` mutable variable; an \
+                        "`{name}` is not a transactional mutable variable declared as a root cell, so it has no commit history to \
+                         await. `await_final` applies to a `{name}: Cell(V) := …` declaration; an \
                          induction accumulator's final value is read by naming it after its loop"
                     ),
                 ));

@@ -1696,8 +1696,8 @@ Recursion through self-reference is **[Planned]**; for now each
 function must be definable without referring to its own name.
 
 A function writes a caller's place through a borrowed parameter, supplied with `&`. Its body
-infers borrowing, and a place annotation asserts it. It cannot write a captured induction Mut.
-A function may capture its module's transactional state, currently spelled `Mut(V, Txn)`, and
+infers borrowing, and a place annotation asserts it. It cannot write a captured Mut.
+A function may capture its module's root cells, declared with `Cell(V)`, and
 write it in a transaction. It may also capture and contribute to a Feed in its declaring scope.
 Borrowed parameters retain their call lifetime in both cases.
 
@@ -1761,7 +1761,7 @@ executes, so it can be the source of an unbounded stream (e.g. when
 |---|---|
 | `target = value` | Evaluate `value`, bind it to `target` as an **immutable** binding for the rest of the enclosing scope. Never mutates. |
 | `target: T = value` | Same, additionally checking that `value` has type `T`. |
-| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable place. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
+| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable place. It is `:=`, not any annotation, that makes a variable mutable; root cells are always introduced this way (`x: Cell(V) := …`). |
 | `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target names an existing mutable place; a `+=` to an immutable binding is a type error. |
 | `target <<= value` | Gives the feed `target` the value `value` (§4.4). |
 
@@ -2425,8 +2425,8 @@ marked one carries its status per "How to read this document".)
   same type iff they have the same tags with the same payload types; the arms
   are a set, so their written order does not matter.
 - `{T where p(_)}` — refinement type (§6.4), where `_` refers to the value being refined.
-- `Mut(V)` / `Mut(V, Txn)` — mutable-variable / transactional-variable
-  type (§6.2, §8).
+- `Mut(V)` — local mutable variable or borrowed content; `Cell(V)` — run-owned
+  transactional storage (§6.2, §8). `Mut(V, Txn)` is the legacy transactional spelling.
 - `Map(K, V)` — finite-map type. The entry list `[k: v, …]`
   ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)) parses as the list of
   entry pairs that `map([…])` re-keys.
@@ -2620,9 +2620,9 @@ a strict subtype of `Int`, so there is something to discard. What makes
 the forms coincide is the *value* knowing nothing beyond what the
 annotation says.
 
-A mutable introduction takes only the **exact** form, and only a
-`Mut(…)`: `x: Mut(V) := e` and `x: Mut(V, Txn) := e`. A `:=` binder's
-type *is* a `Mut(V, D)`, and both of the other spellings would have to
+A mutable introduction takes only the **exact** form: `x: Mut(V) := e`
+for local storage and `x: Cell(V) := e` for transactional storage. A local
+`:=` binder's type *is* a `Mut(V)`, and both of the other spellings would have to
 be reinterpreted to mean anything:
 
 - `x: V := e` names the value type, not the binder's. The binder is at
@@ -2662,25 +2662,26 @@ written, so a `def` parameter takes `c: Mut(V)` and not `c <: Mut(V)`.
 
 (2026-06-29 §4.)
 
-Whether a value is mutable / feedable / transactional is a property of its
-**type**, expressed as a wrapper: `Mut(V)`, `Feed(V)`, `Mut(V, Txn)`.
-Wrappers appear in function and module parameter signatures. Writable references cannot be
-stored inside data structures; their value reads can.
+A place has a type distinct from its content value. `Mut(V)` and `Feed(V)` appear
+at declarations and parameters that borrow. `Cell(V)` declares run-owned
+transactional storage; a cell is not a parameter type or a value that can be
+stored in another value. Its content is lent as a `Mut(V)` inside a transaction.
 
-`Mut(V)`, `Mut(V, Txn)` and `Feed(V)` are **implemented**. Mutation and
-transactions are specified in §8, feeds in §3.7, and the two supporting
-rules below hold. `Feed(V)` is written at a binder: a declaration, a
-or an explicitly annotated parameter
-([Declaring a feed](#declaring-a-feed)).
+These forms are **implemented** for the default realm. Mutation and
+transactions are specified in §8, feeds in §3.7. Existing `Mut(V, Txn)`
+declarations and explicitly transactional borrowing parameters remain accepted
+during migration. The legacy pairing can lend a history across transactions;
+`Cell(V)` lends only its current content. `Txn` remains the internal domain of
+cell histories, separate from the storage class.
 
 Two supporting rules (implemented):
 
-- **Impure types are annotated at binders.** The wrapper must be written
-  at the binding that introduces it — a bare `def add_one(x): x += 1` is
-  rejected without `x: Mut(_)`.
+- **The storage kind is declared, not inferred from its uses.** A plain
+  `:=` introduces a local Mut; run-owned storage is explicitly `Cell(V)`.
+  A borrowed parameter introduces no storage.
 - **`_` means "infer the rest."** A partial-inference type hole:
-  `def add_one(x: Mut(_)): …` infers `Mut(Int)`; likewise `Mut(_, Txn)`,
-  `List(_)`.
+  `def add_one(x: Mut(_)): …` infers `Mut(Int)`; likewise `Cell(_)`
+  and `List(_)`.
 
 For ergonomics, an initialising `:=` alone marks a variable mutable
 (`total := 0`). Parameter borrowing infers from writes and explicit forwarding; a
@@ -3248,7 +3249,7 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   - **A join of two values of one type joins argument by argument.** A covariant argument joins
     and a contravariant one meets. An argument invariant because its parameter appears at both
     polarities joins where the parameter is read and meets where it is written, so
-    `Cell::cell(1, f) if c else Cell::cell(2, g)`, for `type Cell(T): cell(T, T => T)`, has a type
+    `Transform::cell(1, f) if c else Transform::cell(2, g)`, for `type Transform(T): cell(T, T => T)`, has a type
     both arms have: what it holds reads as `Int`. An argument invariant because its parameter
     appears at an equality position, as `K` in `index(FullMap(K, Int))`, has no join unless the
     two arguments agree, as two collections over different domains have none.
@@ -5242,12 +5243,12 @@ A variable is mutable **by the operator that introduces it**. `:=` both
 introduces and writes a mutable variable; plain `=` is an immutable
 binding and *never* mutates (§4.3). The annotation is optional — it is
 `:=`, not the annotation, that makes a variable mutable — but a written
-one is a `Mut(…)`, exactly, because that is the binder's type (§6.1).
+one is a `Mut(…)` or `Cell(…)`, exactly, because that is the binder's type (§6.1).
 
 ```python
 cnt := 0                       # loop accumulator; value type and domain inferred
 cnt: Mut(Int) := 0             # value type spelled exactly, so `cnt` is `Int`, not `Int@0`
-balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit order
+balance: Cell(Int) := 0        # run-owned cell over the default realm's commit order
 ```
 
 - `:=` — the write operator, for the first introduction (`cnt := 0`) and
@@ -5256,14 +5257,13 @@ balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit 
   or `+=` applied to a name that is *not* mutable is a **type error**, not
   a silent rebind — this is the rule that makes "declare it with `:=`" a
   real discipline.
-- `Mut(V)` / `Mut(V, D)` — the optional mutability annotation (§6.2), and
-  the only shape one can take: a bare `cnt: Int := 0` is rejected, since
-  the binder's type is `Mut(Int, D)` (§6.1). `V`
-  is the value type; `D` is the sequencing domain, inferred as the writing
-  loop's domain when omitted or written `_`. **`Txn` is never inferred** —
-  sharing a variable across concurrent writers or endpoints is a semantic
-  commitment the program must spell, so a transactional mutable variable is always
-  introduced `balance: Mut(V, Txn) := …`.
+- `Mut(V)` — the optional local mutability annotation (§6.2). A bare
+  `cnt: Int := 0` is rejected, since the binder is mutable, not an Int value.
+  The local sequencing domain is inferred.
+- `Cell(V)` — run-owned shared storage, declared explicitly at a module's
+  top level. Reads, writes and borrows of its content require a transaction.
+  A local accumulator cannot acquire a cell's commit domain by passing it to
+  a function. The legacy syntax `Cell(V)` replaces is `Mut(V, Txn)`.
 - `Mut(…)` is also legal as a function **parameter** annotation —
   a borrowed parameter, so a callee can write the caller's variable
   (§6.2). It carries a **downward-only, no-aliasing** discipline: a `Mut`
@@ -5321,7 +5321,7 @@ for req in incr_reqs:
 - `begin()` is the transaction marker. **All writes in one block commit
   atomically** — the whole block's writes become visible together or not
   at all. There is no partially-visible commit.
-- Writes to a `Txn`-domain mutable variable are legal **only** inside a `with
+- Writes to and content loans of a cell are legal **only** inside a `with
   begin():` block, or in a function the block calls, which requires
   `Transaction` for them and gets it from the block (§8.7); a write that no
   block encloses is rejected (§8.3). A call inside a block of a function
@@ -5411,7 +5411,7 @@ for req in withdraw_reqs:
   `def total(xs): s := 0; for x in xs: s += x; s` returns the sum, and
   `def available(): stock` reads `stock`, transactional, so it requires
   `Transaction` and `ReadTxn(stock)`.
-- **A `Txn` mutable variable is read only inside a `with begin():` block,** or in a function
+- **A cell's content is read only inside a `with begin():` block,** or in a function
   the block calls, which requires `Transaction` for it
   ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)).
   A bare read that no block encloses is an error, and stays one: the block is what pins a
@@ -5490,8 +5490,8 @@ callbacks << emit           # error: `callbacks` would hold a function causing `
 Mutable borrows are exclusive during one call. Deferred borrows are shared and unordered: a function
 may receive `&out` twice and contribute through both parameters. A borrowed place cannot escape
 through a returned or stored callback. A function in a Feed's declaring module may
-capture it and contribute. Captured induction Mut writers are rejected; captured transactional
-state, currently spelled `Mut(V, Txn)`, supports writes in transactions. Place declarations cannot
+capture it and contribute. Captured Mut writers are rejected; captured transactional
+state, declared with `Cell(V)`, supports writes in transactions. Place declarations cannot
 be public. A module exports a Feed read explicitly, `pub values = out`, and other modules contribute
 through functions that capture the private place.
 
@@ -5612,8 +5612,9 @@ Consequences a program may rely on:
 
 ### 8.6 `await_final`
 
-`await_final(x)` is a builtin call on a transactional mutable variable
-`x: Mut(V, Txn)`, an expression of type `V`: the mutable variable's **final
+`await_final(x)` is a builtin call on a directly named root cell
+`x: Cell(V)` (or its legacy declaration), not a borrowed parameter. It is an
+expression of type `V`: the cell's **final
 committed value**, once every block that writes `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
 the trailing induction read (§8.3) and the completion event of the ordering
@@ -5621,7 +5622,7 @@ model (§8.5) — the one read that waits for a `Txn` mutable variable's
 completeness rather than sampling its frontier.
 
 ```python
-pool: Mut(Int, Txn) := 100
+pool: Cell(Int) := 100
 for r in reqs:
     with begin():
         pool -= r
@@ -5688,7 +5689,7 @@ or every transaction denies, the await is `x`'s initializer.
 (2026-06-29 §6; the north-star `txn_kv` program is the worked example.)
 
 A transaction is passed *implicitly by block scope*: `with begin():` establishes it, and
-`Mut(…, Txn)` mutable variables are the shared state. It is a contextual requirement, so a
+`Cell(…)` declarations are the shared state. It is a contextual requirement, so a
 transaction reaches a called function without a `Mut` parameter:
 
 - `def put(…) requires Transaction:` — the function declares it needs a

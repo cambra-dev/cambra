@@ -384,6 +384,7 @@ fn append_outputs_at_tail(
             }
         }
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -391,6 +392,7 @@ fn append_outputs_at_tail(
             let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
             Expr {
                 node: TypedExprNode::MutDecl {
+                    storage,
                     binding,
                     init,
                     body: Box::new(new_body),
@@ -454,6 +456,10 @@ pub(super) fn lower_stmts_inner(
         !stmts.is_empty(),
         "lower_stmts_inner: empty nested block (parser invariant violated)"
     );
+
+    if !is_top_level {
+        refuse_nested_cells(stmts)?;
+    }
 
     // Filter `pass` before selecting the result; an all-pass value block has no result.
     let Some((last_ix, last)) = contributing_stmts(stmts).next_back() else {
@@ -1029,15 +1035,11 @@ pub(super) fn lower_middle_stmt(
                 }
             }
             // Otherwise this is an *introduction*. Resolve the optional
-            // annotation to `(value type, transactional?)`:
-            //   (none)                → induction accumulator, value type inferred
-            //   `x: Mut(V) := e`      → induction accumulator at value type `V`
-            //   `x: Mut(V, Txn) := e` → transactional mutable variable at value type `V`
-            //
-            // Those are the only forms: an annotation on a `:=` binder is exact and
-            // is a `Mut(…)` (`check_mut_decl_annotation`).
-            let (value_ty, is_txn) = match annotation {
-                None => (Type::Hole, false),
+            // annotation to its content type and storage kind. An unannotated
+            // declaration or `Mut(V)` introduces local storage; `Cell(V)` (or
+            // legacy `Mut(V, Txn)`) declares run-owned storage.
+            let (value_ty, storage) = match annotation {
+                None => (Type::Hole, crate::ccl::StorageKind::Induction),
                 Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
             };
             // Stamp the binding `Mut(V, D)` (so inference binds `x` at `Mut` and
@@ -1048,7 +1050,7 @@ pub(super) fn lower_middle_stmt(
             // registry — its mutability is this `Mut` type, checked
             // post-inference; its domain is the loop it accumulates over, which
             // the unified phase resolves. See src/ccl/design/mutability.md.
-            if is_txn && !is_top_level {
+            if storage.is_cell() && !is_top_level {
                 return Err(LoweringError::unsupported(
                     stmt.span,
                     format!(
@@ -1056,15 +1058,15 @@ pub(super) fn lower_middle_stmt(
                     ),
                 ));
             }
-            let domain = if is_txn {
-                ctx.register_transactional(name.clone());
+            let domain = if storage.is_cell() {
+                ctx.register_cell(name.clone());
                 Type::Txn
             } else {
                 Type::Hole
             };
             let mut_ty = Type::mutable(domain, value_ty);
             let occurrence = ctx.occurrence_at(target.span);
-            let decl = Expr::mut_decl(name, occurrence, mut_ty, val, body)
+            let decl = Expr::storage_decl(storage, name, occurrence, mut_ty, val, body)
                 .declared_at(ctx.places.site(target.span));
             Ok(ctx.tag_image(decl, stmt.span))
         }
@@ -1545,11 +1547,11 @@ fn stand_in_for_failed(
                     Some(annotation) => {
                         check_mut_decl_annotation(&name, annotation, stmt.span, ctx)
                     }
-                    None => Ok((Type::Hole, false)),
+                    None => Ok((Type::Hole, crate::ccl::StorageKind::Induction)),
                 };
-                if let Ok((value_ty, is_txn)) = declared {
-                    let domain = if is_txn {
-                        ctx.register_transactional(name.clone());
+                if let Ok((value_ty, storage)) = declared {
+                    let domain = if storage.is_cell() {
+                        ctx.register_cell(name.clone());
                         Type::Txn
                     } else {
                         Type::Hole
@@ -1557,7 +1559,8 @@ fn stand_in_for_failed(
                     let failed = ctx.tag_image(Expr::error(), value.span);
                     let occurrence = ctx.occurrence_at(target.span);
                     return ctx.tag_image(
-                        Expr::mut_decl(
+                        Expr::storage_decl(
+                            storage,
                             name,
                             occurrence,
                             Type::mutable(domain, value_ty),
@@ -2117,10 +2120,30 @@ pub(super) fn check_mut_decl_annotation(
     ann: &TypeAnnotation,
     span: Span,
     ctx: &mut LoweringContext,
-) -> Result<(Type, bool), LoweringError> {
+) -> Result<(Type, crate::ccl::StorageKind), LoweringError> {
+    use crate::ccl::StorageKind;
+    if let Some(value) = cell_annotation_value(&ann.ty, ctx) {
+        let value = value?;
+        if ann.mode != AnnotationMode::Exact {
+            return Err(LoweringError::unsupported(
+                span,
+                format!(
+                    "a Cell declaration has an exact type; write `{name}: Cell({value}) := init`"
+                ),
+            ));
+        }
+        return Ok((value, StorageKind::Cell));
+    }
     let parts = mut_annotation_parts(&ann.ty, ctx).transpose()?;
     if let (AnnotationMode::Exact, Some(parts)) = (ann.mode, parts.clone()) {
-        return Ok(parts);
+        return Ok((
+            parts.0,
+            if parts.1 {
+                StorageKind::LegacyTransactional
+            } else {
+                StorageKind::Induction
+            },
+        ));
     }
     // Not accepted. Render what was written — lowering a non-`Mut` annotation
     // here so an annotation that is not a type at all reports *that* instead.
@@ -2208,7 +2231,51 @@ pub(super) fn mut_annotation_parts(
     }
 }
 
-/// Pre-register every `x: Mut(V, Txn) := e` transactional-variable introduction
+/// The new cell syntax names run-owned storage, not a parameter or value type.
+fn cell_annotation_value(
+    annotation: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Option<Result<Type, LoweringError>> {
+    if !is_cell_type(annotation) {
+        return None;
+    }
+    let ChlExpr::Call { args, .. } = &annotation.node else {
+        unreachable!()
+    };
+    Some(match args.as_slice() {
+        [value] => place_value_type(value, ctx),
+        _ => Err(LoweringError::unsupported(
+            annotation.span,
+            "`Cell` currently takes one content type: `Cell(V)` (the default realm)",
+        )),
+    })
+}
+
+pub(super) fn is_cell_type(ty: &Spanned<ChlExpr>) -> bool {
+    matches!(&ty.node, ChlExpr::Call { func, .. }
+        if matches!(&func.node, ChlExpr::Name(head) if head.as_str() == "Cell"))
+}
+
+/// Reject a root-cell declaration in a nested statement block before a special-purpose
+/// block lowerer can mistake the annotated introduction for a local binding or write.
+pub(super) fn refuse_nested_cells(stmts: &[Spanned<ChlStmt>]) -> Result<(), LoweringError> {
+    for stmt in stmts {
+        if let ChlStmt::MutAssign {
+            annotation: Some(annotation),
+            ..
+        } = &stmt.node
+            && is_cell_type(&annotation.ty)
+        {
+            return Err(LoweringError::unsupported(
+                stmt.span,
+                "a Cell belongs to the run and must be declared at a module's top level",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-register every `x: Cell(V) := e` (or legacy `Mut(V, Txn)`) root declaration
 /// (and every `def` with a borrowed `Mut` parameter) in `stmts` with the lowering
 /// context.
 ///
@@ -2286,11 +2353,13 @@ pub(super) fn pre_register_txn_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut Lower
                 // A malformed `Mut(…)` annotation (`Err`) surfaces its real error
                 // when the `MutAssign` itself is lowered; not registering it here
                 // is harmless.
-                if matches!(
-                    mut_annotation_parts(&annotation.ty, ctx),
-                    Some(Ok((_, true)))
-                ) {
-                    ctx.register_transactional(id.as_str());
+                if is_cell_type(&annotation.ty)
+                    || matches!(
+                        mut_annotation_parts(&annotation.ty, ctx),
+                        Some(Ok((_, true)))
+                    )
+                {
+                    ctx.register_cell(id.as_str());
                 }
             }
             _ => {}
@@ -2380,6 +2449,10 @@ pub(super) fn feed_declaration(
             let annotation = Annotation::new(ty?, ctx.occurrence_at(annotation.ty.span));
             Ok((name, ctx.occurrence_at(target.span), channel, annotation))
         }
+        None if is_cell_type(&annotation.ty) => Err(LoweringError::unsupported(
+            span,
+            format!("`{name}` is a Cell and needs its initial value: `{name}: Cell(V) := init`"),
+        )),
         None if mut_annotation_parts(&annotation.ty, ctx).is_some() => {
             Err(LoweringError::unsupported(
                 span,
@@ -4966,6 +5039,7 @@ pub const RESERVED_TYPE_NAMES: &[&str] = &[
     "List",
     "Map",
     "Mut",
+    "Cell",
     "Set",
     "Txn",
 ];
@@ -6125,6 +6199,10 @@ fn lower_type_application(
         }
         // A binder or a trait signature's parameter states a `Mut(…)` (`mut_annotation_parts`,
         // `lower::traits::signature_input`), and no other type position spells one.
+        "Cell" => Err(LoweringError::unsupported(
+            span,
+            "`Cell(V)` is only the type of a run-owned declaration: `x: Cell(V) := init`",
+        )),
         "Mut" => Err(LoweringError::unsupported(
             span,
             "a `Mut(…)` type is written only as the whole type of a declaration or a parameter",

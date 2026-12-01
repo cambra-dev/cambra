@@ -4844,6 +4844,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                 binding,
                 init,
                 body,
+                ..
             } => Some((binding, init.as_ref(), body.as_ref())),
             _ => None,
         };

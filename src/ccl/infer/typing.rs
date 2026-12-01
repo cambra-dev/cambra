@@ -512,6 +512,8 @@ pub(super) trait Typing {
     /// mutable variable. Check records nothing.
     fn record_transactional_access(&mut self, _name: &Name) {}
 
+    fn record_cell_borrow(&mut self, _name: &Name) {}
+
     /// Record what reading the mutable variable `name` as a value requires, on the node under
     /// emission, the variable's mention: a position in its history, `Read(name)`, and
     /// `Transaction` too for a transactional one. Check records nothing.
@@ -528,7 +530,13 @@ pub(super) trait Typing {
 
     /// Record that `name`, just bound at `ty`, is a mutable variable its scope declares
     /// rather than a parameter, whose history would be its argument's.
-    fn declare_mutable(&mut self, _name: &Name, _ty: &Type) {}
+    fn declare_mutable(
+        &mut self,
+        _name: &Name,
+        _ty: &Type,
+        _storage: Option<crate::ccl::StorageKind>,
+    ) {
+    }
 
     /// Run `f` as the expression of the statement `node`, whose value is discarded. Emit
     /// collects what the expression causes, the enclosing function's own variables included,

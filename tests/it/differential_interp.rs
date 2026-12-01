@@ -1057,6 +1057,20 @@ fn a_terminal_read_of_a_transactional_store() {
     "#});
 }
 
+#[test]
+fn a_terminal_read_of_a_root_cell() {
+    agree(indoc! {r#"
+        pool: Cell({a: Int, b: Int}) := (a=100, b=2)
+        for r in [10, 20, 30]:
+            with begin():
+                pool.a -= r
+                pool.b += 1
+        out = test_sink()
+        final = await_final(pool)
+        out << final.a + final.b
+    "#});
+}
+
 /// A loop whose body overwrites an accumulator with a value that reads neither the
 /// accumulator nor the loop item. The decision is a constant, so the snapshot scaffold and
 /// the source term are both gone by recognition and the writer's extent is all that is left

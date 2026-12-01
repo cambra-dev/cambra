@@ -322,10 +322,11 @@ fn emit_node_inner(
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
 
@@ -1649,6 +1650,7 @@ fn emit_borrow(
             place.occurrence.id(),
         ));
     }
+    ctx.record_cell_borrow(root);
     if place.is_whole() {
         return Ok(ty);
     }
@@ -1709,6 +1711,12 @@ fn borrowed_arguments<C: Typing>(
                     .as_place()
                     .or_else(|| param.and_then(Type::as_place));
                 if let Some(borrowed) = borrowed {
+                    if borrowed.kind == crate::ccl::place::PlaceKind::Transactional
+                        && !param
+                            .is_some_and(|ty| matches!(ty.history_parts(), Some((Type::Txn, _, _))))
+                    {
+                        ctx.record_transactional_access(name);
+                    }
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
                         | crate::ccl::place::PlaceKind::Transactional => {
@@ -2692,7 +2700,7 @@ pub(super) fn emit_let<C: Typing>(
     let declares_feed = matches!(bound_expr.node, TypedExprNode::Defer);
     let body_ty = ctx.scoped_let(binding, defined.then_some(&*bound_expr), scheme, |ctx| {
         if declares_feed {
-            ctx.declare_mutable(&binding.name, &binding.ty);
+            ctx.declare_mutable(&binding.name, &binding.ty, None);
         }
         ctx.subexpr_reading(body, reads)
     })?;
@@ -3428,6 +3436,7 @@ pub(super) fn emit_letrec<C: Typing>(
 /// The node's own type is its body's: a mutable variable introduction scopes a mutable variable
 /// over `body` and yields whatever `body` yields, exactly as a `let` does.
 pub(super) fn emit_mut_decl<C: Typing>(
+    storage: crate::ccl::StorageKind,
     binding: &mut TypedBinding,
     init: &mut Expr,
     body: &mut Expr,
@@ -3492,7 +3501,7 @@ pub(super) fn emit_mut_decl<C: Typing>(
     // object with one writer set, so there is nothing to generalize and
     // specializing it would duplicate the mutable variable.
     let body_ty = ctx.scoped_mut(&binding.name, &history, |ctx| {
-        ctx.declare_mutable(&binding.name, &history);
+        ctx.declare_mutable(&binding.name, &history, Some(storage));
         emit_value_read(body, ctx)
     })?;
     // The body type is returned as-is, *not* through `close_let_type`. A `let`'s

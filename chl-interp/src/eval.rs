@@ -1279,11 +1279,12 @@ fn runs_any(body: &[Spanned<Stmt>], pred: impl Fn(&Stmt) -> bool) -> bool {
     found
 }
 
-/// Whether an annotation sequences its mutable variable by `Txn`: `Mut(V, Txn)`.
+/// Whether the declaration introduces a cell sequenced by the commit order.
 fn is_txn_annotation(annotation: &TypeAnnotation) -> bool {
     matches!(&annotation.ty.node, Expr::Call { func, args }
-        if matches!(&func.node, Expr::Name(n) if n == "Mut")
-            && args.iter().any(|a| matches!(&a.node, Expr::Name(n) if n == "Txn")))
+        if matches!(&func.node, Expr::Name(n) if n == "Cell")
+            || (matches!(&func.node, Expr::Name(n) if n == "Mut")
+            && args.iter().any(|a| matches!(&a.node, Expr::Name(n) if n == "Txn"))))
 }
 
 fn is_place_annotation(annotation: &TypeAnnotation) -> bool {

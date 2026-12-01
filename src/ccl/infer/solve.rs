@@ -3046,6 +3046,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             binding,
             init,
             body,
+            ..
         } => {
             coalesce_node(solver, init, level + 1, ctx);
             let name = binding.name.clone();
@@ -6237,7 +6238,13 @@ mod tests {
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
-        let mut e = TypedExpr::mut_decl(
+        let storage = if matches!(history.history_parts(), Some((Type::Txn, _, _))) {
+            crate::ccl::StorageKind::Cell
+        } else {
+            crate::ccl::StorageKind::Induction
+        };
+        let mut e = TypedExpr::storage_decl(
+            storage,
             "x",
             crate::ccl::Occurrence::mint(),
             history,

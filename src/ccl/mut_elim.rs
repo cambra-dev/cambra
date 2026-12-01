@@ -1243,6 +1243,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         binding,
         init,
         body,
+        ..
     } = expr.node
     {
         expr.node = TypedExprNode::Let {
@@ -1362,11 +1363,13 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
             body: rest,
         } => Expr::let_in_preserving(id, binding, *bound_expr, end_with(*rest, end, ty)),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body: rest,
         } => Expr {
             node: TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(end_with(*rest, end, ty)),
@@ -3113,6 +3116,7 @@ fn collect_writes_in(
         binding,
         init,
         body,
+        ..
     } = &expr.node
     {
         collect_writes_in(init, None, declared, introduced, out);
@@ -3243,6 +3247,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
         // instead leaves the whole introduction in *effect* position, where a statement
         // walk meets a `MutDecl` as an `ExprStmt`'s effect and has no arm for it.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -3255,6 +3260,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
                     binding,
                     init,
                     body: Box::new(spliced),
+                    storage,
                 },
             )
             .with_ty(ty)
@@ -3676,6 +3682,7 @@ impl<'a> WriterWalk<'a> {
                 binding: b,
                 init,
                 body,
+                ..
             } => {
                 let seed = Subst::discharge_env_in_place(*init, &self.env, crate::ccl::Ids::Fresh);
                 self.named_at.insert(b.name.clone(), b.occurrence.id());

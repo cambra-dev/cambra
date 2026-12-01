@@ -42,6 +42,7 @@ fn single_binder_nodes(value: i64, annotation: Option<Type>) -> [TypedExpr; 3] {
             body: body(),
         }),
         TypedExpr::new(TypedExprNode::MutDecl {
+            storage: cambra::ccl::StorageKind::Induction,
             binding: b(),
             init: e(),
             body: body(),
@@ -131,4 +132,23 @@ fn child_walkers_visit_the_expression_outside_the_binder_first() {
         assert_eq!(children, [(true, false), (false, true)], "{kind}");
         assert_eq!(children_mut, children, "{kind}");
     }
+}
+
+#[test]
+fn storage_kind_is_part_of_declaration_identity() {
+    use cambra::ccl::{StorageKind, transact_phase::collect_txn_mut_vars};
+    let [_, mut local, _] = single_binder_nodes(1, None);
+    let TypedExprNode::MutDecl { binding, .. } = &mut local.node else {
+        unreachable!()
+    };
+    binding.ty = Type::mutable(Type::Txn, Type::Hole);
+    let mut cell = local.clone_preserving_ids();
+    let TypedExprNode::MutDecl { storage, .. } = &mut cell.node else {
+        unreachable!()
+    };
+    *storage = StorageKind::Cell;
+    assert!(!eq_term_modulo_ty_slots(&local, &cell));
+    assert_ne!(content_hash(&local), content_hash(&cell));
+    assert!(collect_txn_mut_vars(&local).is_empty());
+    assert_eq!(collect_txn_mut_vars(&cell).len(), 1);
 }
