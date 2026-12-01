@@ -130,7 +130,7 @@ pub fn simplify(mut expr: Expr) -> Expr {
     // within a node and split the sharing across the tree.
     loop {
         let memo = PredMemo::new();
-        if !simplify_once(&mut expr, &memo).0 {
+        if !simplify_once(&mut expr, &memo, false).0 {
             break;
         }
     }
@@ -147,7 +147,7 @@ pub fn simplify(mut expr: Expr) -> Expr {
 ///   Passing it to [`apply_simplification_rules`] lets the discard-rule guard
 ///   read it in O(1) instead of re-scanning the whole subtree at every node —
 ///   the re-scan was O(n²) over the long compose chains planning emits.
-fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
+fn simplify_once(expr: &mut Expr, memo: &PredMemo, in_join_leg: bool) -> (bool, bool) {
     let mut changed = false;
     // A refinement's predicate is itself an immutable `Expr`; simplify *every*
     // predicate reachable from this node's type, rebuilding each as a fresh
@@ -176,14 +176,14 @@ fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
             // predicate simplify has nothing to say about stays pointer-shared with
             // every other occurrence — including ones in nodes this walk never
             // reaches.
-            simplify_once(pred, memo).0
+            simplify_once(pred, memo, false).0
         });
     });
     changed |= slot_changed;
-    let (children_changed, children_have_iteration) = recurse_simplify(expr, memo);
+    let (children_changed, children_have_iteration) = recurse_simplify(expr, memo, in_join_leg);
     changed |= children_changed;
     let contains_iteration = children_have_iteration || is_iteration(expr);
-    changed |= apply_simplification_rules(expr, contains_iteration);
+    changed |= apply_simplification_rules(expr, contains_iteration, in_join_leg);
     (changed, contains_iteration)
 }
 
@@ -192,9 +192,11 @@ fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
 /// Returns `(changed, contains_iteration)`: whether any child was modified,
 /// and whether any child's subtree contains an `iterate` source (OR-ed up so
 /// the parent need not re-scan its descendants).
-fn recurse_simplify(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
+fn recurse_simplify(expr: &mut Expr, memo: &PredMemo, in_join_leg: bool) -> (bool, bool) {
+    // Join conversion uses tag projections in its legs to establish disjointness.
+    let in_join_leg = in_join_leg || matches!(expr.node, TypedExprNode::DisjointJoin(_));
     let (changed, has_iteration) = expr.fold_children_mut((false, false), |(c, it), e| {
-        let (child_changed, child_has_iteration) = simplify_once(e, memo);
+        let (child_changed, child_has_iteration) = simplify_once(e, memo, in_join_leg);
         (c | child_changed, it | child_has_iteration)
     });
     // NB: simplify is **type-preserving** — no rule changes what a node's type says — so a
@@ -240,7 +242,11 @@ fn take(expr: &mut Expr) -> Expr {
 /// the curry rather than splitting it.
 ///
 /// Returns `true` if any rule fired.
-fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool {
+fn apply_simplification_rules(
+    expr: &mut Expr,
+    contains_iteration: bool,
+    in_join_leg: bool,
+) -> bool {
     let mut changed = false;
     // Always-safe rules: none drops or relocates an `iterate` source, so each fires whether or
     // not the subtree holds one. Each preserves the subtree's iteration set, which keeps
@@ -249,6 +255,13 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // `try_map_domain_of_iteration` does for the steps after its source.
     changed |= ruled_keeping_iteration("simplify.compose_identity", expr, try_compose_identity);
     changed |= ruled_keeping_iteration("simplify.flatten_compose", expr, try_flatten_compose);
+    if !in_join_leg {
+        changed |= ruled_keeping_iteration(
+            "simplify.known_variant_projection",
+            expr,
+            try_known_variant_projection,
+        );
+    }
     changed |= ruled_keeping_iteration("simplify.partial_lookup", expr, try_partial_lookup);
     changed |= ruled_keeping_iteration(
         "simplify.compose_constant_function",
@@ -750,6 +763,39 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
             } else {
                 vec![left]
             }
+        },
+    )
+}
+
+/// A matching projection returns the scalar payload on every key the wrap received.
+fn try_known_variant_projection(expr: &mut Expr) -> bool {
+    try_pairwise_in_compose(
+        expr,
+        |left, right| {
+            let (
+                TypedExprNode::Builtin(Builtin::VariantWrap(wrapped)),
+                TypedExprNode::Builtin(Builtin::VariantProject(projected)),
+            ) = (&left.node, &right.node)
+            else {
+                return false;
+            };
+            // A wrap can trim surplus fields from a record or union payload. Restrict
+            // this identity to base values, whose layout the wrap cannot change.
+            wrapped == projected
+                && left.ty.domain().is_some_and(|payload| {
+                    matches!(payload.peel_refinements(), Type::Base(_))
+                        && right.ty.codomain().as_ref() == Some(&payload)
+                })
+        },
+        |left, right, mint_kind| {
+            let ty = Type::Fun {
+                binder: crate::ccl::FunBinder::None,
+                fun_kind: mint_kind.clone(),
+                domain: Box::new(left.ty.domain().expect("a typed wrap")),
+                codomain: Box::new(right.ty.codomain().expect("a typed projection")),
+                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            };
+            vec![Expr::builtin(Builtin::Id).with_ty(ty)]
         },
     )
 }
@@ -2861,6 +2907,32 @@ mod tests {
         let pair = zip_pair(identity.clone(), identity, &FunKind::Compute);
         let term = map_domain_of(iteration_then(vec![pair]), positions());
         assert_eq!(simplify(term), iteration());
+    }
+
+    #[test]
+    fn known_variant_projection_preserves_tag_restrictions_and_product_layouts() {
+        let some = FieldKey::Index(0);
+        let none = FieldKey::Index(1);
+        let payload = int_ty();
+        let unit = Type::Base(BaseType::Unit);
+        let union = Type::variant(vec![
+            (some.clone(), payload.clone()),
+            (none.clone(), unit.clone()),
+        ]);
+        let wrap = Expr::builtin(Builtin::VariantWrap(some.clone()))
+            .with_ty(fun_ty(payload.clone(), union.clone()));
+        let wrong =
+            Expr::builtin(Builtin::VariantProject(none)).with_ty(fun_ty(union.clone(), unit));
+        let term = typed_compose2(wrap, wrong);
+        assert_eq!(simplify(term.clone()), term);
+
+        let product = Type::Tuple(vec![payload]);
+        let union = Type::variant(vec![(some.clone(), product.clone())]);
+        let wrap = Expr::builtin(Builtin::VariantWrap(some.clone()))
+            .with_ty(fun_ty(product.clone(), union.clone()));
+        let project = Expr::builtin(Builtin::VariantProject(some)).with_ty(fun_ty(union, product));
+        let term = typed_compose2(wrap, project);
+        assert_eq!(simplify(term.clone()), term);
     }
 
     /// A `restrict` filter is protected *transitively*: it is always applied

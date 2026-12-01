@@ -431,3 +431,53 @@ fn a_computed_product_and_its_projection_fuse(
 fn projecting_a_computed_product_still_evaluates_other_fields() {
     run_pipeline("[(a=x+1, b=10 // x).a for x in [2,0,4]]");
 }
+
+#[rstest]
+#[case::bang("[Option::some(x)! + 1 for x in [2,-1,4]]", &[3, 0, 5], true)]
+#[case::method("[Option::some(x).value() + 1 for x in [2,-1,4]]", &[3, 0, 5], true)]
+#[case::bare("[Option::some(x)! for x in [2,-1,4]]", &[2, -1, 4], false)]
+fn a_known_variant_projection_skips_the_union(
+    #[case] code: &str,
+    #[case] expected: &[i64],
+    #[case] fuses: bool,
+) {
+    let loaded = LoadedProgram::test(code);
+    let mut ctx = GlobalContext::default();
+    let mut compiled =
+        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let main = compiled.main_mut().unwrap();
+    let plan = pretty_tile_operator(main.op.as_ref());
+    assert!(
+        !plan.contains("VariantWrap") && !plan.contains("VariantProject"),
+        "{plan}"
+    );
+    if fuses {
+        assert!(plan.contains("Constant Scalar("), "{plan}");
+    }
+    let mut producer = main.producer.take().unwrap();
+    ctx.scheduler().check_for_notifications();
+    let result = producer.get(producer.tiling().universal_guard());
+    assert_eq!(result, make_int_list(expected));
+}
+
+#[test]
+#[should_panic(expected = "attempt to divide by zero")]
+fn a_known_variant_projection_still_evaluates_its_payload() {
+    run_pipeline("[Option::some(10 // x)! + 1 for x in [2,0,4]]");
+}
+
+#[test]
+fn matching_a_known_variant_retains_the_joins_tag_gates() {
+    check_tile(
+        indoc! {r#"
+            def f(x: Int):
+                match Option::some(x+1):
+                    case Option::some(v):
+                        v * 2
+                    case Option::none:
+                        0
+            [f(x) for x in [2,-1,4]]
+        "#},
+        make_int_list(&[6, 0, 10]),
+    );
+}
