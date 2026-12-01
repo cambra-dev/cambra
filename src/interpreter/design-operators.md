@@ -889,6 +889,14 @@ Repeated notifications are delivered; the dispatcher deduplicates queued regions
 wakeup queue participates in execution. A notification that reenters a consumer is a cycle error.
 Stores close cycles by publishing snapshots through their fan-out.
 
+`notify` takes `&self`, and a delivery takes no lock on the consumer it notifies. A consumer that
+records state, as `Arrivals` and a sink's placement do, holds its own lock only for that read or
+write and releases it before it notifies another consumer. A landing therefore holds no lock while
+it passes from one consumer to the next, and two threads can notify one consumer at once. Re-entry
+is detected per thread: `notify_shared` marks a `SharedConsumer` as being notified on the current
+thread, and a notification that reaches a marked consumer calls `Landing::reentered` instead of
+notifying it.
+
 Direct reads schedule no continuation. Dispatcher packages and loop rounds advance execution.
 `release` declares which values a reader no longer needs; it does not announce new input.
 
@@ -1273,14 +1281,15 @@ once in depth-first postorder. A visited-id set terminates shared paths and cycl
 without ids, including test doubles, are neither emitted nor traversed. Conversion records sink
 identities with `record_sink`; the walk adds each recorded sink and its output edge.
 
-`compile_program` walks newly constructed operators before subscribing them. Subscription takes
-`CycleSlot` contents and store inputs, so a later walk cannot recover those edges. Reused operators
-that were already subscribed expose only the inputs they still hold. The implementation is in
-`operator_graph.rs`.
+`compile_program` walks newly constructed operators before subscribing them. Subscription runs on
+the thread that compiles or reloads the program, and a dispatched run constructs no producer.
+A store subscribes to its seeds by reference and clones the shared writer or loop-body input
+from its `CycleSlot`. The graph walk can still visit those inputs after subscription, including
+when reload reuses the store. The implementation is in `operator_graph.rs`.
 
 `visit_inputs` is required on every operator. The graph walk and the default `TileOperator::inspect`
 implementation both read it; an omitted input can remove an edge or subtree from both. Its callback
-borrows each target only for the call, permitting inputs held behind `RefCell`, including fan inputs
+borrows each target only for the call, permitting inputs held behind a lock, including fan inputs
 and `CycleSlot` contents. `inspect_annotation` supplies non-input metadata such as a constant's
 value or variant tag.
 
@@ -1291,9 +1300,9 @@ an inputless operator has in-degree zero and a sink has out-degree zero.
 
 | Edge property | Meaning |
 |---|---|
-| `Value` | Exclusively owned input, held in a `Box`. These edges form an ownership forest. |
+| `Value` | Input owned by one consumer in the operator graph. These edges form a forest. |
 | `Share` | A fan slot's reference to its fan input. Several slots may name the same input. |
-| `Value { deferred: true }` | Input wired through a `CycleSlot` after its consumer was constructed. Ownership remains exclusive. |
+| `Value { deferred: true }` | Input wired through a `CycleSlot` after its consumer was constructed. The consumer retains the wired operator in the slot. |
 | Role | Named field, vector position, or store key. These remain distinct even when their display labels match. |
 
 `OperatorGraph::walk_starts` derives the ownership roots: recorded nodes targeted by no `Value`
@@ -1311,10 +1320,9 @@ This is separate from the value-edge forest:
 `Share` denotes shared ownership whether or not that edge participates in a cycle.
 
 `CycleSlot` holds an operator during construction, not runtime values. Its clones share one cell.
-The caller fills it once, the graph walk borrows it through `peek`, and subscription consumes it
-through `take`. An empty `take` cannot distinguish a never-filled slot from an already-taken one;
-the subscribing caller must reject either case when it requires an input. Each setter closure is
-`FnOnce`, but separate setters can be obtained; a debug assertion rejects filling an occupied cell.
+The caller fills it once, the graph walk borrows it through `peek`, and each subscription clones
+the wired `Arc` through `get`. A required input must be wired before subscription. Each setter
+closure is `FnOnce`. Filling the cell twice through different setters panics in every build.
 
 A data source is not a graph node. `IterateExtent` enumerates its domain and registers its source
 handle with `SourceRegistry`; `MapResultWithSource` reads values at supplied keys. A source lookup descends from an

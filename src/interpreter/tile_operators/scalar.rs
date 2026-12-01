@@ -1,6 +1,8 @@
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
+#[cfg(test)]
+use std::sync::PoisonError;
 
 use super::*;
 use crate::ccl::{FieldKey, TagMap};
@@ -118,14 +120,19 @@ impl TileOperator for Constant {
     fn visit_inputs(&self, _visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
 
     fn subscribe(
-        &mut self,
+        self: Arc<Self>,
         _intent_guard: TileGuard,
         _consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         Box::new(ConstantProducer {
-            base: ProducerBase::new(ConstantProducer::alloc_id(), self.tiling(), &self.base, cx),
-            tile: self.tile.clone(),
+            base: ProducerBase::new(
+                ConstantProducer::alloc_id(),
+                self.tiling(),
+                self.clone(),
+                cx,
+            ),
+            operator: self.clone(),
         })
     }
 
@@ -141,12 +148,12 @@ impl TileOperator for Constant {
 
 struct ConstantProducer {
     base: ProducerBase,
-    tile: Tile,
+    operator: Arc<Constant>,
 }
 
 impl TileProducer for ConstantProducer {
     fn state_info(&self) -> ProducerStateInfo {
-        ProducerStateInfo::holding(self.tile.cell_count())
+        ProducerStateInfo::holding(self.operator.tile.cell_count())
     }
 
     impl_producer_base!();
@@ -174,13 +181,13 @@ impl TileProducer for ConstantProducer {
         // every guard into `obsolete_guard`, and returning released rows is what `get`'s
         // post-condition forbids.
         let mut tile = if self.tiling().is_data_function() {
-            let mut tile = self.tile.clone();
+            let mut tile = self.operator.tile.clone();
             tile.remove_guarded(self.obsolete_guard().clone());
             tile
         } else if self.obsolete_guard().is_universal() {
             self.tiling().empty_tile()
         } else {
-            self.tile.clone()
+            self.operator.tile.clone()
         };
         tile.restrict_to(&projection, self.tiling());
         tile
@@ -207,7 +214,7 @@ impl TileProducer for ConstantProducer {
 /// the union retains arm tiles and the collection can grow before it is complete.
 pub struct VariantWrap {
     /// The payload operator feeding `variants[tag]`.
-    input: Box<dyn TileOperator>,
+    input: Arc<dyn TileOperator>,
     /// The tag being constructed.
     tag: FieldKey,
     /// Per-variant extents of the full union; `input` feeds the `tag` arm.
@@ -225,7 +232,7 @@ impl VariantWrap {
     /// levels. The enclosing levels keep their keys. Scalar payloads form a union column;
     /// a collection payload remains a tile inside its arm.
     pub fn new_at(
-        input: Box<dyn TileOperator>,
+        input: Arc<dyn TileOperator>,
         tag: FieldKey,
         variant_extents: TagMap<Extent>,
         level: CurryLevel,
@@ -329,14 +336,14 @@ impl TileOperator for VariantWrap {
     }
 
     fn subscribe(
-        &mut self,
+        self: Arc<Self>,
         _intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         // A payload stream is pulled at the projection; a collection payload is one union column.
         let keeps_keys = self.tiling().is_data_function();
-        let input = self.input.subscribe(
+        let input = self.input.clone().subscribe(
             self.input.tiling().universal_guard(),
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
@@ -345,7 +352,7 @@ impl TileOperator for VariantWrap {
             base: ProducerBase::new(
                 VariantWrapProducer::alloc_id(),
                 self.tiling(),
-                &self.base,
+                self.clone(),
                 cx,
             ),
             level: self.level,
@@ -571,7 +578,7 @@ fn onto_wrapped_arm(
 pub struct VariantProject {
     /// The scrutinee operator, producing a `Scalar(Union)` tile or a
     /// `DataFunction { D ⇒ Scalar(Union) }` tile.
-    input: Box<dyn TileOperator>,
+    input: Arc<dyn TileOperator>,
     /// The tag to project.
     tag: FieldKey,
     /// The `tag` arm's declared payload extent — the output codomain, kept
@@ -604,7 +611,7 @@ impl VariantProject {
     /// width-subtype of what the `match` was written for simply never produces the
     /// tag, and the projection is empty; the operator still needs a codomain
     /// extent to describe that empty result, and only the type knows it.
-    pub fn new(input: Box<dyn TileOperator>, tag: FieldKey, payload_extent: Extent) -> Self {
+    pub fn new(input: Arc<dyn TileOperator>, tag: FieldKey, payload_extent: Extent) -> Self {
         // The scrutinee is a union, either bare or as the values of a function of any
         // arity. The output keeps that arity and narrows only the codomain, so a union
         // per innermost element projects per innermost element.
@@ -671,14 +678,14 @@ impl TileOperator for VariantProject {
     }
 
     fn subscribe(
-        &mut self,
+        self: Arc<Self>,
         _intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         // A union stream is pulled at the projection; a bare union has no keys of its own.
         let keeps_keys = self.input.tiling().is_data_function();
-        let input = self.input.subscribe(
+        let input = self.input.clone().subscribe(
             self.input.tiling().universal_guard(),
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
@@ -687,7 +694,7 @@ impl TileOperator for VariantProject {
             base: ProducerBase::new(
                 VariantProjectProducer::alloc_id(),
                 self.tiling(),
-                &self.base,
+                self.clone(),
                 cx,
             ),
             input,
@@ -994,7 +1001,7 @@ fn scrutinee_of(values: Tile) -> Scrutinee {
 pub struct VariantIs {
     /// The scrutinee operator, producing a union (a column or arm tiles), bare or under
     /// any number of collection levels.
-    input: Box<dyn TileOperator>,
+    input: Arc<dyn TileOperator>,
     /// The tag to test for.
     tag: FieldKey,
     /// Identity and the output tiling — the scrutinee's, with `Bool` in place of the union:
@@ -1007,7 +1014,7 @@ impl VariantIs {
     /// scrutinee's shape with `Bool` in place of the union: a test answers every position, so
     /// it keeps every key, and a scalar scrutinee gets a scalar answer. [`VariantProject`]
     /// differs on a collection payload, which it hands out with the payload's own keys.
-    pub fn new(input: Box<dyn TileOperator>, tag: FieldKey) -> Self {
+    pub fn new(input: Arc<dyn TileOperator>, tag: FieldKey) -> Self {
         let tiling = input.tiling();
         assert!(
             matches!(
@@ -1039,7 +1046,7 @@ impl TileOperator for VariantIs {
     }
 
     fn subscribe(
-        &mut self,
+        self: Arc<Self>,
         intent_guard: TileGuard,
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
@@ -1047,7 +1054,7 @@ impl TileOperator for VariantIs {
         // The scrutinee is pulled at the projection, so a region of its keys is a region of the
         // result's.
         let keeps_keys = self.input.tiling().is_data_function();
-        let input = self.input.subscribe(
+        let input = self.input.clone().subscribe(
             intent_guard,
             consumer_keeping_keys_if(keeps_keys, consumer),
             cx,
@@ -1056,7 +1063,7 @@ impl TileOperator for VariantIs {
             base: ProducerBase::new(
                 VariantIsProducer::alloc_id(),
                 &self.base.tiling,
-                &self.base,
+                self.clone(),
                 cx,
             ),
             input,
@@ -1217,8 +1224,8 @@ mod nested_projection_tests {
     fn a_variant_wrap_beneath_two_levels_answers_a_projection_of_paths() {
         assert_conforms_beneath(|| {
             let (tile, tiling) = two_levels_of_ints();
-            Box::new(VariantWrap::new_at(
-                Box::new(ProjectionSpyOp::new(tile, tiling).0),
+            Arc::new(VariantWrap::new_at(
+                Arc::new(ProjectionSpyOp::new(tile, tiling).0),
                 FieldKey::Index(0),
                 TagMap::from_arms(vec![(FieldKey::Index(0), Extent::Base(BaseType::Int))]),
                 CurryLevel::new(2),
@@ -1232,12 +1239,12 @@ mod nested_projection_tests {
             let (tile, tiling) = two_levels_of_ints();
             let level = CurryLevel::new(1);
             let payload_extent = tiling.values_at(level).extent();
-            let mut op = VariantWrap::new_at(
-                Box::new(ProjectionSpyOp::new(tile, tiling).0),
+            let op = Arc::new(VariantWrap::new_at(
+                Arc::new(ProjectionSpyOp::new(tile, tiling).0),
                 FieldKey::Index(0),
                 TagMap::from_arms(vec![(FieldKey::Index(0), payload_extent)]),
                 level,
-            );
+            ));
             let intent = op.tiling().universal_guard();
             op.subscribe(intent, Box::new(|| {}), &mut SubscribeContext::new())
         };
@@ -1269,7 +1276,7 @@ mod tests {
             &self.tiling
         }
         fn subscribe(
-            &mut self,
+            self: Arc<Self>,
             _intent_guard: TileGuard,
             _consumer: Box<dyn Consumer>,
             _cx: &mut SubscribeContext,
@@ -1315,9 +1322,15 @@ mod tests {
     #[test]
     fn variant_project_commit_arm() {
         let scrut = Box::new(commit_abort_scrutinee());
-        let mut op = VariantProject::new(scrut, FieldKey::Index(0), Extent::Base(BaseType::Int));
+        let op = Arc::new(VariantProject::new(
+            Arc::new(*scrut),
+            FieldKey::Index(0),
+            Extent::Base(BaseType::Int),
+        ));
         let mut cx = SubscribeContext::new();
-        let mut producer = op.subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let mut producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
         let Tile::DataFunction {
@@ -1335,9 +1348,15 @@ mod tests {
     #[test]
     fn variant_project_abort_arm() {
         let scrut = Box::new(commit_abort_scrutinee());
-        let mut op = VariantProject::new(scrut, FieldKey::Index(1), Extent::Base(BaseType::Unit));
+        let op = Arc::new(VariantProject::new(
+            Arc::new(*scrut),
+            FieldKey::Index(1),
+            Extent::Base(BaseType::Unit),
+        ));
         let mut cx = SubscribeContext::new();
-        let mut producer = op.subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let mut producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
         let Tile::DataFunction {
@@ -1378,9 +1397,15 @@ mod tests {
             ])),
         );
 
-        let mut op = VariantProject::new(Box::new(scrutinee), commit, Extent::Base(BaseType::Int));
+        let op = Arc::new(VariantProject::new(
+            Arc::new(scrutinee),
+            commit,
+            Extent::Base(BaseType::Int),
+        ));
         let mut cx = SubscribeContext::new();
-        let mut producer = op.subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let mut producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
 
         let Tile::DataFunction {
@@ -1423,21 +1448,26 @@ mod tests {
             )
         };
 
-        let arm0: Box<dyn TileOperator> = Box::new(VariantProject::new(
-            Box::new(scrutinee()),
+        let arm0: Arc<dyn TileOperator> = Arc::new(VariantProject::new(
+            Arc::new(scrutinee()),
             FieldKey::Index(0),
             Extent::Base(BaseType::Int),
         ));
-        let arm1: Box<dyn TileOperator> = Box::new(VariantProject::new(
-            Box::new(scrutinee()),
+        let arm1: Arc<dyn TileOperator> = Arc::new(VariantProject::new(
+            Arc::new(scrutinee()),
             FieldKey::Index(1),
             Extent::Base(BaseType::Int),
         ));
 
-        let mut union = UnionOperator::new_flat(vec![arm0, arm1], Extent::Base(BaseType::Int));
+        let union = Arc::new(UnionOperator::new_flat(
+            vec![arm0, arm1],
+            Extent::Base(BaseType::Int),
+        ));
         let mut cx = SubscribeContext::new();
         let mut producer =
-            union.subscribe(union.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+            union
+                .clone()
+                .subscribe(union.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
 
         let Tile::DataFunction {
@@ -1485,7 +1515,7 @@ mod tests {
 
         // ``VariantProject(`commit)`` keeps the *actual* keys 10 and 12.
         let vp = VariantProject::new(
-            Box::new(FixedOp {
+            Arc::new(FixedOp {
                 tile: union_stream_tile.clone(),
                 tiling: union_stream_tiling.clone(),
             }),
@@ -1514,20 +1544,22 @@ mod tests {
 
         // ⟨outer, x.decision ≫ variant_project(`commit)⟩ — the Zip joins
         // the full outer collection with the tag-restricted payload on shared keys.
-        let ops: Vec<Box<dyn TileOperator>> = vec![
-            Box::new(FixedOp {
+        let ops: Vec<Arc<dyn TileOperator>> = vec![
+            Arc::new(FixedOp {
                 tile: outer_tile,
                 tiling: outer_tiling,
             }),
-            Box::new(vp),
+            Arc::new(vp),
         ];
-        let mut fan = Zip::new_at(
+        let fan = Arc::new(Zip::new_at(
             (0..2).map(crate::interpreter::tuple_field).collect(),
             ops,
             CurryLevel::new(1),
-        );
+        ));
         let mut cx = SubscribeContext::new();
-        let mut producer = fan.subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let mut producer =
+            fan.clone()
+                .subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
 
         let Tile::DataFunction {
@@ -1600,7 +1632,10 @@ mod tests {
         producer.release(prefix.clone());
 
         assert_eq!(
-            released.borrow().as_slice(),
+            released
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_slice(),
             &[prefix],
             "a domain release must reach the scrutinee unchanged"
         );
@@ -1638,18 +1673,20 @@ mod tests {
         let some = FieldKey::Name("some".into());
         let extents = some_of_a_collection();
         let payload_tiling = Tiling::from_extent(extents.get(&some).unwrap());
-        let mut op = VariantWrap::new_at(
-            Box::new(FixedOp {
+        let op = Arc::new(VariantWrap::new_at(
+            Arc::new(FixedOp {
                 tile: growing_collection(),
                 tiling: payload_tiling,
             }),
             some.clone(),
             extents,
             CurryLevel::OUTERMOST,
-        );
+        ));
         assert!(matches!(op.tiling(), Tiling::Union(_)), "{}", op.tiling());
         let mut cx = SubscribeContext::new();
-        let producer = op.subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         let tile = producer.get(producer.tiling().universal_guard());
         let Some((tag, arm, slot)) = tile.union_arm_at(0) else {
             panic!("the wrapped value's one row carries a tag: {tile:?}");
@@ -1687,13 +1724,15 @@ mod tests {
                 },
             ),
         ]));
-        let mut op = VariantProject::new(
-            Box::new(FixedOp { tile, tiling }),
+        let op = Arc::new(VariantProject::new(
+            Arc::new(FixedOp { tile, tiling }),
             some.clone(),
             extents.get(&some).unwrap().clone(),
-        );
+        ));
         let mut cx = SubscribeContext::new();
-        let producer = op.subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let producer =
+            op.clone()
+                .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
         assert_eq!(
             producer.get(producer.tiling().universal_guard()),
             growing_collection()
@@ -1743,7 +1782,10 @@ mod tests {
         producer.release(prefix.clone());
 
         assert_eq!(
-            released.borrow().as_slice(),
+            released
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_slice(),
             &[prefix],
             "a domain release must reach the payload unchanged, not be swallowed \
              as a whole-input read would"
@@ -1770,7 +1812,7 @@ mod projection_tests {
         );
         ConstantProducer {
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            tile,
+            operator: Arc::new(Constant::collection(tile, tiling)),
         }
     }
 
@@ -1829,7 +1871,7 @@ mod projection_tests {
         let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
         let mut seven = ConstantProducer {
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            tile: Tile::Scalar(ColumnValue::Ints(vec![7])),
+            operator: Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int))),
         };
         assert_eq!(
             seven.read_in_pipeline(tiling.universal_guard()),
@@ -2049,7 +2091,10 @@ mod variant_projection_tests {
         let (mut wrap, pulled) = wrapped_payloads();
         let morsel = wrap.read_in_pipeline(keys_between(2, 4));
         assert_eq!(keys(&morsel), ColumnValue::UInts(vec![2, 3, 4]));
-        assert_eq!(*pulled.borrow(), [keys_between(2, 4)]);
+        assert_eq!(
+            *pulled.read().unwrap_or_else(PoisonError::into_inner),
+            [keys_between(2, 4)]
+        );
     }
 
     #[test]
@@ -2120,7 +2165,10 @@ mod variant_projection_tests {
         };
         assert_eq!(*domain, ColumnValue::UInts(vec![2, 4]));
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![20, 40])));
-        assert_eq!(*pulled.borrow(), [keys_between(2, 5)]);
+        assert_eq!(
+            *pulled.read().unwrap_or_else(PoisonError::into_inner),
+            [keys_between(2, 5)]
+        );
     }
 
     /// The tags partition the stream, so the arms of one `match` pulled at one morsel hold
@@ -2187,7 +2235,10 @@ mod variant_projection_tests {
             panic!("a collection")
         };
         assert_eq!(*domain, ColumnValue::UInts(vec![2, 4]));
-        assert_eq!(*pulled.borrow(), [bare_tiling.universal_guard()]);
+        assert_eq!(
+            *pulled.read().unwrap_or_else(PoisonError::into_inner),
+            [bare_tiling.universal_guard()]
+        );
         assert_conforms(|| Box::new(make().0), keys_between(1, 4));
 
         // The consumer releases a morsel. The scrutinee has no keys to take the release, and a
@@ -2204,7 +2255,10 @@ mod variant_projection_tests {
             "no released position"
         );
         assert!(
-            released.borrow().is_empty(),
+            released
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
             "a morsel's release names no key of a bare union"
         );
         // With the morsel released above, these two releases name every position, though no one
@@ -2213,7 +2267,10 @@ mod variant_projection_tests {
         commits.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4))),
         )));
-        assert_eq!(*released.borrow(), [bare_tiling.universal_guard()]);
+        assert_eq!(
+            *released.read().unwrap_or_else(PoisonError::into_inner),
+            [bare_tiling.universal_guard()]
+        );
     }
 
     /// `variant_is(commit)` over the decision stream: the gate a `match` arm is filtered by.
@@ -2254,9 +2311,13 @@ mod variant_projection_tests {
         assert_eq!(answers.len(), ROWS as usize);
         is_commit.release(out.universal_guard());
         assert!(
-            released.borrow().iter().any(TileGuard::is_universal),
+            released
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(TileGuard::is_universal),
             "the scrutinee is released whole: {:?}",
-            released.borrow()
+            released.read().unwrap_or_else(PoisonError::into_inner)
         );
     }
 
@@ -2275,7 +2336,10 @@ mod variant_projection_tests {
             **codomain,
             Tile::Scalar(ColumnValue::Bools(vec![true, false, true, false]))
         );
-        assert_eq!(*pulled.borrow(), [keys_between(2, 5)]);
+        assert_eq!(
+            *pulled.read().unwrap_or_else(PoisonError::into_inner),
+            [keys_between(2, 5)]
+        );
     }
 
     #[test]
@@ -2290,7 +2354,12 @@ mod variant_projection_tests {
         let (is_commit, pulled) = is_commit();
         let nothing = is_commit.tiling().empty_guard();
         assert_eq!(is_commit.get(nothing), is_commit.tiling().empty_tile());
-        assert!(pulled.borrow().is_empty());
+        assert!(
+            pulled
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2298,7 +2367,12 @@ mod variant_projection_tests {
         let (commits, pulled) = commit_arm();
         let nothing = commits.tiling().empty_guard();
         assert_eq!(commits.get(nothing), commits.tiling().empty_tile());
-        assert!(pulled.borrow().is_empty());
+        assert!(
+            pulled
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2306,6 +2380,11 @@ mod variant_projection_tests {
         let (wrap, pulled) = wrapped_payloads();
         let nothing = wrap.tiling().empty_guard();
         assert_eq!(wrap.get(nothing), wrap.tiling().empty_tile());
-        assert!(pulled.borrow().is_empty());
+        assert!(
+            pulled
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }
