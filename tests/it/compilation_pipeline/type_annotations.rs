@@ -900,6 +900,49 @@ fn a_refined_divisor_entailed_by_the_argument() {
     )
 }
 
+/// A refined result passed to a refined parameter, as a comprehension's element. `discount`'s
+/// result type is `off`'s parameter type, so the call is admitted.
+#[test]
+fn a_refined_result_passed_to_a_refined_parameter() {
+    check_scalar(
+        indoc! {r#"
+            def off(p: Int, pct: {Int where 0 <= _ and _ <= 100}) => Int:
+                p * (100 - pct) // 100
+            def discount(t: Int) => {Int where 0 <= _ and _ <= 100}:
+                if t > 5:
+                    10
+                else:
+                    0
+            sum([off(100, discount(c)) for c in [1, 9]])
+        "#},
+        Value::Int(190),
+    )
+}
+
+/// The call of [`a_refined_result_passed_to_a_refined_parameter`] in a comprehension's guard.
+/// `inline` meets the argument at the type `Int`, which does not entail the parameter's
+/// refinement, and panics rather than substitute it. Once the guard compiles as the element
+/// does, this returns `10` and the `should_panic` comes off.
+#[test]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "This needs a `restrict` lift, not a substitution")]
+fn a_refined_result_passed_to_a_refined_parameter_in_a_guard() {
+    check_scalar(
+        indoc! {r#"
+            def off(p: Int, pct: {Int where 0 <= _ and _ <= 100}) => Int:
+                p * (100 - pct) // 100
+            def discount(t: Int) => {Int where 0 <= _ and _ <= 100}:
+                if t > 5:
+                    10
+                else:
+                    0
+            sum([c for c in [1, 9] if off(100, discount(c)) > 0])
+        "#},
+        Value::Int(10),
+    )
+}
+
 /// A `let` bound to a call carries no refinement to compose with: `//` records no
 /// sum, so `x` is a bare `Int` and `x ^+ 2` refines over it rather than over a
 /// term naming `t`.
