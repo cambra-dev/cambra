@@ -2319,10 +2319,36 @@ fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
     let Value::Function(rows) = &whole else {
         panic!("sink rows")
     };
-    let Value::Function(entries) = rows[0].output.clone() else {
-        panic!("a map")
+    let [row] = rows.as_slice() else {
+        panic!("expected one sink row, got {rows:?}")
     };
-    assert_eq!(entries.len(), 6, "one entry per distinct key: {whole:?}");
+    // source1 yields 0, 7, 1, 8, 2, 9. Each inner list preserves source2's positions.
+    let expected: Vec<_> = [0, 1, 2, 7, 8, 9]
+        .into_iter()
+        .map(|k| {
+            let items: Vec<_> = [0, 7, 1, 8, 2]
+                .into_iter()
+                .enumerate()
+                .map(|(position, y)| (position as u64, y + k))
+                .collect();
+            (k, items)
+        })
+        .collect();
+    let map = row.output.clone().in_key_order();
+    let actual: Vec<_> = map
+        .as_function()
+        .iter()
+        .map(|binding| {
+            let items: Vec<_> = binding
+                .output
+                .as_function()
+                .iter()
+                .map(|item| (item.input.as_uint(), item.output.as_int()))
+                .collect();
+            (binding.input.as_int(), items)
+        })
+        .collect();
+    assert_eq!(actual, expected);
     for dop in [1, 2, 4] {
         for _ in 0..10 {
             assert_eq!(run(dop, 1), whole, "{dop} workers, one-row morsels");
