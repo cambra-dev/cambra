@@ -2373,6 +2373,7 @@ pub type CapabilityVar = SolverVar<Capabilities>;
 
 impl Solved for Capabilities {
     type Id = CapabilityVarId;
+    /// A capability variable carries nothing besides what every solver variable has.
     type Fixed = ();
     fn next_id() -> CapabilityVarId {
         CapabilityVarId(CAPABILITY_VAR_COUNTER.fetch_add(1, Ordering::Relaxed))
@@ -2388,7 +2389,6 @@ impl Solved for Capabilities {
 /// What a run has recorded on a [`CapabilityVar`].
 #[derive(Default)]
 pub(crate) struct CapabilityState {
-    level: Level,
     own: BTreeSet<LocatedCapability>,
     incoming: Vec<(Rc<CapabilityVar>, Filter)>,
     /// [`CapabilityVar::resolved`]'s answer, at the revision it was computed at
@@ -2549,12 +2549,10 @@ impl CapabilityVar {
     pub fn fresh(solver: &mut Solver, level: Level, telescope: &Telescope) -> Rc<CapabilityVar> {
         CapabilityVar::mint(
             solver,
+            level,
             telescope.clone(),
             (),
-            CapabilityState {
-                level,
-                ..CapabilityState::default()
-            },
+            CapabilityState::default(),
         )
     }
 
@@ -2738,20 +2736,6 @@ impl CapabilityVar {
             {
                 *used_at = Some(at);
             }
-        }
-    }
-
-    pub fn level(&self, solver: &Solver) -> Level {
-        self.state(solver).level
-    }
-
-    /// Lower this variable's level to `level`, when a type at a shallower level comes to
-    /// hold it: it is no longer local to the scope it was minted in, so an instantiation
-    /// of that scope's scheme shares it rather than copying it.
-    pub fn lower_level(&self, solver: &mut Solver, level: Level) {
-        let state = self.state_mut(solver);
-        if level < state.level {
-            state.level = level;
         }
     }
 
@@ -4074,11 +4058,11 @@ mod tests {
 
     #[test]
     fn widening_a_barrier_unsettles_a_catch_read_before() {
-        use crate::ccl::infer_var::{BarrierVar, Bound};
+        use crate::ccl::infer_var::{Bound, test_barrier};
         let solver = &mut Solver::new();
         let int = crate::ccl::Type::Base(crate::ccl::BaseType::Int);
         let string = crate::ccl::Type::Base(crate::ccl::BaseType::String);
-        let barrier = BarrierVar::fresh(
+        let barrier = test_barrier(
             solver,
             Rc::from(Vec::<Name>::new()),
             vec![Bound::conc(int.clone())],
@@ -4096,13 +4080,16 @@ mod tests {
         let raised = LocatedCapability {
             item: Capability::Causes(Effect::Raise(Raised::at(
                 NodeId::PLACEHOLDER,
-                crate::ccl::Type::BarrierVar(Rc::clone(&barrier)),
+                crate::ccl::Type::Infer(Rc::clone(&barrier)),
             ))),
             at: None,
         };
         source.record(solver, raised.clone());
         assert!(!downstream.resolved(solver).contains(&raised));
-        barrier.lowers_mut(solver).push(Bound::conc(string));
+        barrier
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(string));
         let fresh = CapabilityVar::fresh(solver, 0, &scope);
         fresh.flows_from(solver, &source, filter());
         assert!(fresh.resolved(solver).contains(&raised));
