@@ -2796,8 +2796,10 @@ mod map_aggregate_projection_tests {
             .collect()
     }
 
-    #[test]
-    fn a_sole_member_accepts_a_late_scalar_while_its_collection_grows() {
+    #[rstest_log::rstest]
+    fn a_sole_member_accepts_a_late_scalar_while_its_collection_grows(
+        #[values(false, true)] tagged: bool,
+    ) {
         let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
         let element = Tiling::Record(
             [
@@ -2809,8 +2811,14 @@ mod map_aggregate_projection_tests {
             ]
             .into(),
         );
+        let element = if tagged {
+            Tiling::Union(crate::ccl::TagMap::from_positional(vec![element]))
+        } else {
+            element
+        };
         let record = |keys: Vec<u64>, items: Vec<i64>, code: Vec<i64>| {
-            Tile::record(
+            let missing = code.is_empty();
+            let mut record = Tile::record(
                 [
                     (
                         "history".into(),
@@ -2824,7 +2832,22 @@ mod map_aggregate_projection_tests {
                     ("code".into(), Tile::Scalar(ColumnValue::Ints(code))),
                 ]
                 .into(),
-            )
+            );
+            if let Tile::Record { absent, .. } = &mut record
+                && missing
+            {
+                absent.insert("code".into(), [0].into_iter().collect());
+            }
+            if tagged {
+                Tile::Union(crate::ccl::TagMap::from_positional(vec![
+                    crate::interpreter::UnionArmTile {
+                        rows: vec![0],
+                        tile: record,
+                    },
+                ]))
+            } else {
+                record
+            }
         };
         let output = Tiling::data_function(
             Extent::uint_range(2),
@@ -2860,6 +2883,8 @@ mod map_aggregate_projection_tests {
             &release,
         );
         let answer = state.build(&stated, &Projection::Everything, &output);
+        assert!(answer.check_from(&output));
+        assert!(validate_tile(&answer));
         let Tile::Aggregation { accumulator, .. } = answer.deepest_values() else {
             panic!("expected one Sole group")
         };
@@ -4764,8 +4789,18 @@ impl GroupAccumulator {
                     );
                 }
             }
+            (Tile::Union(held), Tile::Union(added)) => {
+                for (tag, arm) in added {
+                    let prior = held.get_mut(&tag).expect("same member variant shape");
+                    assert_eq!(prior.rows, arm.rows, "a held Sole member keeps its tag");
+                    if !arm.rows.is_empty() {
+                        Self::extend_member(&mut prior.tile, arm.tile);
+                    }
+                }
+            }
             (held, value) if value.holds_a_level() => held.merge(value),
             (held, value) if held.rows() == 0 && value.rows() != 0 => *held = value,
+            (held, value) if value.rows() != 0 => debug_assert_eq!(*held, value),
             _ => {}
         }
     }
