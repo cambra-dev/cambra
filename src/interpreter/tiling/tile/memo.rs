@@ -133,7 +133,12 @@ impl Tile {
         }
 
         if let Some(nested) = NestedAppend::prepare(self, &incoming, projection, tiling) {
-            self.merge(incoming);
+            if self.can_concatenate_finished_rows(&incoming, projection) {
+                self.append_keys(incoming, true);
+                self.drop_covered_completion();
+            } else {
+                self.merge(incoming);
+            }
             // merge already compacts earlier statements. Readers projecting below a
             // newly closed ancestor still need the child statement recorded by settle.
             return unreleased(nested.settle(self, tiling));
@@ -150,6 +155,30 @@ impl Tile {
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
         guard_minus(&arrived.union(&self.statements_guard(0)), &known)
+    }
+
+    /// Whole rows whose UInt keys are disjoint from the cache can be concatenated.
+    /// Check the physical keys too: an earlier partial delivery may already hold a row.
+    fn can_concatenate_finished_rows(&self, incoming: &Tile, projection: &Projection) -> bool {
+        let (
+            Self::DataFunction {
+                domain: ColumnValue::UInts(held),
+                ..
+            },
+            Self::DataFunction {
+                domain: ColumnValue::UInts(added),
+                ..
+            },
+            Projection::Keys { level, keys },
+        ) = (self, incoming, projection)
+        else {
+            return false;
+        };
+        level.index() == 0
+            && !added.is_empty()
+            && matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
+            && added.iter().all(|&key| keys.contains(&Value::UInt(key)))
+            && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
     }
 
     /// Previously held facts relevant to this delivery or a row end it can establish.
@@ -1052,6 +1081,30 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
+    }
+
+    #[test]
+    fn concatenating_disjoint_finished_nested_rows_matches_merging_them() {
+        let ty = keyed(keyed(integer()));
+        let mut actual = ty.empty_tile();
+        let mut reference = ty.empty_tile();
+        for key in [7, 2, 4] {
+            let keys = Predicate::point(Value::UInt(key));
+            let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys.clone());
+            let row = Tile::data_function(
+                ColumnValue::UInts(vec![key]),
+                Box::new(ints(&[1, 3], &[11, 33])),
+                keys,
+                BitSet::new(),
+            );
+            assert!(actual.can_concatenate_finished_rows(&row, &projection));
+            let delta = actual.append_unreleased(row.clone(), &projection, &ty);
+            // Everything takes the ordinary key-matching merge for the same delivery.
+            let expected = reference.append_unreleased(row.clone(), &Projection::Everything, &ty);
+            assert_eq!(delta, expected);
+            assert_eq!(actual, reference);
+            assert!(!actual.can_concatenate_finished_rows(&row, &projection));
+        }
     }
 
     #[test]
