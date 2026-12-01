@@ -1273,6 +1273,7 @@ defines slot 𝑖, and operands refer only to earlier slots. The last instructio
 | `Bin(op, a, b)` | Binary operation on slots `a` and `b` |
 | `Un(op, a)` | Unary operation on slot `a` |
 | `Materialize(instr)` | Build a constructor into its scratch slot for later instructions to borrow |
+| `TagTest { input, tags }` | One Boolean per input union row, true for the listed tags |
 | `Project { record, name }` | Field of a computed record block, including tuples by their runtime field name |
 | `Record(fields)` | Record column with a slot per field, sorted by field name |
 | `Wrap { tag, payload }` | Union column whose one arm, `tag`, holds every row, with its payloads in slot `payload` |

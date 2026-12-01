@@ -7,7 +7,7 @@ use smol_str::SmolStr;
 
 use super::case::{Captured, CaseBuffers, PAYLOAD};
 use super::{Instr, ScalarProgram, Slot};
-use crate::ccl::TagMap;
+use crate::ccl::{FieldKey, TagMap};
 use crate::interpreter::RowIndex;
 use crate::interpreter::{
     ColumnValue, ColumnView, UnionArm, Value, apply_binop_views, apply_unaryop_views,
@@ -163,11 +163,13 @@ impl Scratch<'_> {
                     .expect("the projected column has a view")
                     .range(start..start + self.len)
             }
-            Instr::Bin(..) | Instr::Un(..) | Instr::Case { .. } => self.buffers.slots[slot]
-                .as_ref()
-                .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
-                .view()
-                .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type")),
+            Instr::Bin(..) | Instr::Un(..) | Instr::TagTest { .. } | Instr::Case { .. } => {
+                self.buffers.slots[slot]
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
+                    .view()
+                    .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type"))
+            }
             Instr::Record(_) | Instr::Wrap { .. } | Instr::Materialize(_) => {
                 unreachable!("no arithmetic instruction views a record constructor s{slot}")
             }
@@ -241,7 +243,10 @@ impl Scratch<'_> {
             self.buffers.slots[slot] = Some(column);
             return;
         }
-        if !matches!(instr, Instr::Bin(..) | Instr::Un(..)) {
+        if !matches!(
+            instr,
+            Instr::Bin(..) | Instr::Un(..) | Instr::TagTest { .. }
+        ) {
             return;
         }
         let mut column = self.slot_column(program, slot, instr);
@@ -259,6 +264,7 @@ impl Scratch<'_> {
         match instr {
             Instr::Un(op, a) => unaryop_result_column(*op, &self.view(program, *a as usize)),
             Instr::Bin(op, a, _) => binop_result_column(*op, &self.view(program, *a as usize)),
+            Instr::TagTest { .. } => ColumnValue::Bools(Vec::new()),
             Instr::Input { .. }
             | Instr::Const(_)
             | Instr::Project { .. }
@@ -281,6 +287,7 @@ impl Scratch<'_> {
                 );
                 apply_binop_views(*op, &a, &b, out);
             }
+            Instr::TagTest { input, tags } => self.tag_test(program, *input, tags, out),
             Instr::Record(fields) => {
                 let ColumnValue::Records(columns) = out else {
                     panic!("a record is appended to a record column, got {out:?}")
@@ -311,6 +318,38 @@ impl Scratch<'_> {
             // An arm's body may answer with a value it reads: `else x`.
             Instr::Input { .. } | Instr::Const(_) | Instr::Project { .. } => {
                 self.append(program, slot, out)
+            }
+        }
+    }
+
+    /// Append the tag test for this block without reading any payload columns.
+    fn tag_test(
+        &self,
+        program: &ScalarProgram,
+        input: Slot,
+        tags: &[FieldKey],
+        out: &mut ColumnValue,
+    ) {
+        let Instr::Input { path } = &program.instrs[input as usize] else {
+            unreachable!("a tag test reads a borrowed union input");
+        };
+        let ColumnValue::Union(arms) = field(self.input, path) else {
+            unreachable!("a tag test reads a union");
+        };
+        let ColumnValue::Bools(out) = out else {
+            unreachable!("a tag test yields a Boolean column");
+        };
+        let offset = out.len();
+        let end = self.start + self.len;
+        out.resize(offset + self.len, false);
+        for tag in tags {
+            if let Some(arm) = arms.get(tag) {
+                let rows = arm.rows();
+                let first = rows.partition_point(|&row| row < self.start);
+                let last = rows.partition_point(|&row| row < end);
+                for &row in &rows[first..last] {
+                    out[offset + (row - self.start)] = true;
+                }
             }
         }
     }
@@ -372,6 +411,7 @@ impl Scratch<'_> {
             }
             Instr::Bin(..)
             | Instr::Un(..)
+            | Instr::TagTest { .. }
             | Instr::Case {
                 constructs: false, ..
             } => Captured::View(self.view(program, slot)),
@@ -481,6 +521,7 @@ impl ScalarProgram {
                         .expect("an operand is a column of a base type");
                     binop_result_column(*op, &operand)
                 }
+                Instr::TagTest { .. } => ColumnValue::Bools(Vec::new()),
                 Instr::Project { record, name } => {
                     field(&empties[*record as usize], std::slice::from_ref(name)).clone()
                 }

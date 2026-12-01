@@ -1716,3 +1716,26 @@ fn projecting_nested_fields_keeps_record_and_union_blocks_aligned() {
     let input = ramp(2 * BLOCK_ROWS + 3);
     assert_eq!(program.eval(&input), input);
 }
+
+#[test]
+fn a_tag_test_reads_multiple_arms_across_blocks() {
+    let n = 2 * BLOCK_ROWS + 3;
+    let tags: Vec<_> = (0..n).map(|row| row % 3).collect();
+    let input = ColumnValue::positional_union(
+        &tags,
+        (0..3)
+            .map(|tag| ColumnValue::Units(tags.iter().filter(|&&t| t == tag).count()))
+            .collect(),
+    );
+    let program = ScalarProgram {
+        instrs: vec![
+            Instr::Input { path: Vec::new() },
+            Instr::TagTest {
+                input: 0,
+                tags: vec![FieldKey::Index(0), FieldKey::Index(2), FieldKey::Index(3)],
+            },
+        ],
+    };
+    let expected = ColumnValue::Bools(tags.iter().map(|&tag| tag != 1).collect());
+    assert_eq!(program.eval(&input), expected);
+}

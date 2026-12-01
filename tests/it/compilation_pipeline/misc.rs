@@ -431,3 +431,51 @@ fn a_computed_product_and_its_projection_fuse(
 fn projecting_a_computed_product_still_evaluates_other_fields() {
     run_pipeline("[(a=x+1, b=10 // x).a for x in [2,0,4]]");
 }
+
+#[rstest]
+#[case::bare(
+    "[o.is_none() for o in [Option::some(2), Option::none, Option::some(4)]]",
+    None
+)]
+#[case::nested(
+    "[(empty=r.inner.o.is_none(), id=r.id) for r in [(inner=(o=Option::some(2)),id=4),(inner=(o=Option::none),id=2),(inner=(o=Option::some(4)),id=3)]]",
+    Some("empty")
+)]
+fn an_input_variant_tag_test_fuses(#[case] code: &str, #[case] field: Option<&str>) {
+    use cambra::interpreter::ColumnValue;
+
+    let loaded = LoadedProgram::test(code);
+    let mut ctx = GlobalContext::default();
+    let mut compiled =
+        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let main = compiled.main_mut().unwrap();
+    let plan = pretty_tile_operator(main.op.as_ref());
+    assert_eq!(plan.matches("Constant Scalar(").count(), 1, "{plan}");
+    assert!(
+        plan.contains("tag_test(") && !plan.contains("VariantProject"),
+        "{plan}"
+    );
+
+    let mut producer = main.producer.take().unwrap();
+    ctx.scheduler().check_for_notifications();
+    let Tile::DataFunction {
+        domain, codomain, ..
+    } = producer.get(producer.tiling().universal_guard())
+    else {
+        panic!("a tag test returns a list");
+    };
+    assert_eq!(domain, ColumnValue::UInts(vec![0, 1, 2]));
+    let Tile::Scalar(values) = *codomain else {
+        panic!("a fused tag test returns a column");
+    };
+    let result = if let Some(name) = field {
+        let ColumnValue::Records(fields) = &values else {
+            panic!("a record result")
+        };
+        assert_eq!(fields["id"], ColumnValue::Ints(vec![4, 2, 3]));
+        &fields[name]
+    } else {
+        &values
+    };
+    assert_eq!(result, &ColumnValue::Bools(vec![false, true, false]));
+}

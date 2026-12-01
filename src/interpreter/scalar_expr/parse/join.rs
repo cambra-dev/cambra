@@ -1,7 +1,7 @@
 //! Recognize a conditional, a `DisjointJoin`, as a `Case` applying a [`CaseFn`]. The arms' gates
 //! are proved to split the rows, and each arm is outlined into programs of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smol_str::SmolStr;
 
@@ -9,7 +9,7 @@ use super::super::case::{CaseArm, CaseFn, CaseGate, PAYLOAD, Shape};
 use super::super::split::{Formulas, Node, gates_split_the_rows};
 use super::super::{Instr, ScalarProgram, Slot};
 use super::{Parser, Val, is_plain};
-use crate::ccl::{Builtin, Expr, FieldKey, TypedExprNode};
+use crate::ccl::{Builtin, Expr, FieldKey, Lit, Name, TypedExprNode};
 use crate::interpreter::{
     BaseType, BinOpKind as InterpreterBinOp, ColumnValue, Extent, LogicKind, UnaryOpKind, Value,
 };
@@ -64,6 +64,87 @@ enum Capture {
 }
 
 impl Parser<'_> {
+    /// Recognize a lowered method that returns its bound join, with an optional binding
+    /// that reads the scrutinee through a field path.
+    pub(super) fn tag_test_let(&mut self, e: &Expr, cur: Val) -> Option<Val> {
+        if let Some(operands) = returned_join(e) {
+            return self.tag_test(operands, &cur, None);
+        }
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+            ..
+        } = &e.node
+        else {
+            return None;
+        };
+        let operands = returned_join(body)?;
+        let steps = flattened(bound_expr);
+        if !matches!(cur, Val::Read(..))
+            || steps.is_empty()
+            || !steps
+                .iter()
+                .all(|e| matches!(e.node, TypedExprNode::Proj(_)))
+        {
+            return None;
+        }
+        let scrutinee = steps
+            .into_iter()
+            .try_fold(cur, |cur, e| self.step(e, cur))?;
+        self.tag_test(operands, &scrutinee, Some(&binding.name))
+    }
+
+    /// One Boolean per row of a union read from the input. Each leg must do only
+    /// a tag projection followed by a Boolean constant. The distinct tags must cover
+    /// the union's extent, so bypassing the legs preserves every input key.
+    pub(super) fn tag_test(
+        &mut self,
+        operands: &[Expr],
+        cur: &Val,
+        bound_scrutinee: Option<&Name>,
+    ) -> Option<Val> {
+        let Val::Read(path, Extent::Union(arms)) = cur else {
+            return None;
+        };
+        let mut seen = HashSet::new();
+        let mut tags = Vec::new();
+        for operand in operands {
+            let elements = flattened(operand);
+            let (gate, body) = match (elements.as_slice(), bound_scrutinee) {
+                ([gate, body], None) => (gate, body),
+                ([scrutinee, gate, body], Some(bound)) if matches!(&scrutinee.node, TypedExprNode::Var(name) if name == bound) => {
+                    (gate, body)
+                }
+                _ => return None,
+            };
+            let TypedExprNode::Builtin(Builtin::VariantProject(tag)) = &gate.node else {
+                return None;
+            };
+            let TypedExprNode::Apply { argument, function } = &body.node else {
+                return None;
+            };
+            let TypedExprNode::Lit(Lit::Bool(answer)) = argument.node else {
+                return None;
+            };
+            if !matches!(function.node, TypedExprNode::Builtin(Builtin::Const)) || !seen.insert(tag)
+            {
+                return None;
+            }
+            if answer {
+                tags.push(tag.clone());
+            }
+        }
+        if seen.is_empty() || !arms.keys().all(|tag| seen.contains(tag)) {
+            return None;
+        }
+        let input = self.input(path);
+        let slot = self.emit(Instr::TagTest { input, tags });
+        // The join contains both a projection and a constant step.
+        self.ops += 2;
+        Some(Val::Slot(slot, Extent::Base(BaseType::Bool)))
+    }
+
     /// `e`, a `DisjointJoin` of `operands`, applied to `cur`: one `Case` whose arms are the
     /// operands, each outlined into its own programs over the values it reads. See
     /// `src/ccl/design/optimization.md`, "A conditional in an element-wise chain".
@@ -502,6 +583,10 @@ impl Parser<'_> {
                 Instr::Bin(*op, a, b)
             }
             Instr::Un(op, a) => Instr::Un(*op, copy(*a, instrs, captures)),
+            Instr::TagTest { input, tags } => Instr::TagTest {
+                input: copy(*input, instrs, captures),
+                tags: tags.clone(),
+            },
             Instr::Project { record, name } => Instr::Project {
                 record: copy(*record, instrs, captures),
                 name: name.clone(),
@@ -535,6 +620,27 @@ impl Parser<'_> {
         let new = (instrs.len() - 1) as Slot;
         copied.insert(slot, new);
         new
+    }
+}
+
+/// The operands of a join returned directly from its binding.
+fn returned_join(e: &Expr) -> Option<&[Expr]> {
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+        ..
+    } = &e.node
+    else {
+        return None;
+    };
+    if matches!(&body.node, TypedExprNode::Var(name) if *name == binding.name)
+        && e.ty == bound_expr.ty
+        && let TypedExprNode::DisjointJoin(operands) = &bound_expr.node
+    {
+        Some(operands)
+    } else {
+        None
     }
 }
 

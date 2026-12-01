@@ -390,7 +390,10 @@ impl Parser<'_> {
                 let payload = Self::payload_at(cur, arms.get(tag)?)?;
                 Some(Val::Wrap(tag.clone(), Box::new(payload), extent))
             }
-            TypedExprNode::DisjointJoin(operands) => self.join(e, operands, cur),
+            TypedExprNode::DisjointJoin(operands) => self
+                .tag_test(operands, &cur, None)
+                .or_else(|| self.join(e, operands, cur)),
+            TypedExprNode::Let { .. } => self.tag_test_let(e, cur),
             TypedExprNode::Apply { argument, function } => match &function.node {
                 // `𝑐 ▷ const` for a closed value: the same value at every position. A variant
                 // value names only its own arm, so a value holding one takes its extent from the

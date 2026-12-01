@@ -41,6 +41,11 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// Test membership in `tags` for each row of a borrowed union input.
+    TagTest {
+        input: Slot,
+        tags: Vec<FieldKey>,
+    },
     /// Evaluate a constructor into a scratch slot so later instructions can borrow its block.
     Materialize(Box<Instr>),
     /// Borrow a field from a computed record's block.
@@ -238,6 +243,14 @@ impl ScalarProgram {
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
                 }
+                Instr::TagTest { input, .. } => {
+                    if !matches!(self.instrs.get(*input as usize)?, Instr::Input { .. })
+                        || !matches!(shapes.get(*input as usize)?, ColumnValue::Union(_))
+                    {
+                        return None;
+                    }
+                    ColumnValue::Bools(Vec::new())
+                }
                 Instr::Project { record, name } => {
                     let ColumnValue::Records(fields) = shapes.get(*record as usize)? else {
                         return None;
@@ -299,6 +312,13 @@ impl std::fmt::Display for Instr {
             Instr::Const(value) => write!(f, "{value}"),
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
             Instr::Project { record, name } => write!(f, "s{record}.{name}"),
+            Instr::TagTest { input, tags } => {
+                write!(f, "tag_test(s{input}")?;
+                for tag in tags {
+                    write!(f, ", `{tag}")?;
+                }
+                f.write_str(")")
+            }
             Instr::Materialize(instr) => write!(f, "materialize {instr}"),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))

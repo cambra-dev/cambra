@@ -712,9 +712,9 @@ A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the o
 holds every row. An absent arm reads as an empty one, so the program builds no other arm. A union
 with an arm that holds a collection is a union of tiles, not a column, so its wrap and its
 constants stay operators. The union's extent comes from the node's codomain
-(`OpConversionContext::extent_of`), since the payload names only its own arm. No operation reads a
-union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
-reads a union from the input.
+(`OpConversionContext::extent_of`), since the payload names only its own arm. A standalone
+`variant_project`, standalone `variant_is`, or comparison of union inputs still ends the
+prefix. A tagged conditional can read an input union as described below.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows
@@ -789,6 +789,11 @@ element-wise, since a row in no arm leaves the output and a row in two arms is a
 - Gates of the second and third forms split the rows when they read one `𝑠`, name distinct tags,
   and name every tag of `𝑠`'s extent.
 - A join that mixes the two kinds of gate is not fused.
+
+When all legs project distinct tags of the same input union and return Boolean literals, and
+their tags cover the union's extent, fusion emits a `TagTest`. This includes the lowered
+`Option::is_none()` over an input or a field path. The instruction reads the row positions of
+the tags that answer true and leaves the input keys in place. The join and its gates stay in CCL.
 
 A `𝑠` built in the chain carries one known tag, so the arm naming it holds every row and the
 others hold none: the join reads as that arm alone, and the program builds no `Case`. Each arm's
