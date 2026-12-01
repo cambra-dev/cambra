@@ -15,6 +15,107 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[rstest]
+#[case::nested_record(indoc! {r#"
+    r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+    saved = r
+    r.a.x := 7
+    r.a.x += 2
+    r.b := 4
+    saved.a.x * 1000 + r.a.x * 100 + r.a.y * 10 + r.b
+"#}, 1924)]
+#[case::tuple(indoc! {r#"
+    p: Mut({Int, {x: Int, y: Int}}) := (1, (x=2, y=3))
+    p.1.x := 9
+    p.0 += 4
+    p.0 + p.1.x + p.1.y
+"#}, 17)]
+#[case::loop_write(indoc! {r#"
+    r: Mut({a: Int, b: Int}) := (a=0, b=9)
+    for i in [1, 2, 3]:
+        r.a += i
+    r.a * 10 + r.b
+"#}, 69)]
+#[case::borrowed_root(indoc! {r#"
+    def bump(r: Mut({a: Int, b: Int}), n: Int):
+        r.a += n
+    r: Mut({a: Int, b: Int}) := (a=2, b=5)
+    bump(&r, 3)
+    r.a * 10 + r.b
+"#}, 55)]
+#[case::indexed_compound(indoc! {r#"
+    r: Mut(Array(2, Int)) := [4, 5]
+    r[int_to_uint(0)] += 3
+    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 75)]
+#[case::key_evaluated_once(indoc! {r#"
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Int)) := [4, 5]
+    r[int_to_uint(pick(&calls))] += calls
+    calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 155)]
+#[case::inferred_field_types(indoc! {r#"
+    r: Mut({a: _, b: _}) := (a=0, b=5)
+    r.a := 7
+    r.a * 10 + r.b
+"#}, 75)]
+#[case::total_collection_entry(indoc! {r#"
+    r: Mut(Array(2, {x: Int, y: Int})) := [(x=1,y=2), (x=3,y=4)]
+    r[int_to_uint(0)].x := 7
+    r[int_to_uint(0)]!.x * 10 + r[int_to_uint(0)]!.y
+"#}, 72)]
+#[case::transaction(indoc! {r#"
+    r: Mut({a: {x: Int, y: Int}, b: Int}, Txn) := (a=(x=1, y=2), b=3)
+    for i in [1, 2, 3]:
+        with begin():
+            r.a.x += i
+    result = await_final(r)
+    result.a.x * 100 + result.a.y * 10 + result.b
+"#}, 723)]
+#[case::map_field(indoc! {r#"
+    r: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1)])))
+    with begin():
+        r.b["y"] := 7
+    result = await_final(r)
+    result.a + sum(result.b)
+"#}, 13)]
+fn projected_writes(#[case] program: &str, #[case] expected: i64) {
+    check_scalar(program, Value::Int(expected));
+}
+
+#[rstest]
+#[case::missing_field(indoc! {r#"
+    r: Mut({a: Int}) := (a=0)
+    r.b := 5
+    r.a
+"#}, "field")]
+#[case::wrong_value(indoc! {r#"
+    r: Mut({a: Int}) := (a=0)
+    r.a := "bad"
+    r.a
+"#}, "write to mutable variable")]
+#[case::immutable(indoc! {r#"
+    r = (a=0)
+    r.a := 5
+    r.a
+"#}, "not a mutable variable")]
+#[case::outside_array_domain(indoc! {r#"
+    r: Mut(Array(2, Int)) := [1, 2]
+    r[int_to_uint(3)] := 7
+    r
+"#}, "keyed write key")]
+#[case::partial_map_entry(indoc! {r#"
+    r: Mut(Map(Int, {x: Int})) := box(map([(1, (x=2))]))
+    r[1].x := 3
+    r
+"#}, "proof that the key is present")]
+fn projected_writes_reject_invalid_targets(#[case] program: &str, #[case] message: &str) {
+    expect_place_error(program, message);
+}
+
+#[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
     indoc::indoc! {r#"

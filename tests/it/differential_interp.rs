@@ -1270,6 +1270,33 @@ fn a_function_writing_through_a_mut_parameter() {
     "#});
 }
 
+#[test]
+fn projected_writes_preserve_siblings_and_snapshots() {
+    agree(indoc! {r#"
+        r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+        saved = r
+        r.a.x := 5
+        r.a.x += 2
+        r.b := 4
+        out = test_sink()
+        out << (saved, r)
+    "#});
+}
+
+#[test]
+fn projected_writes_evaluate_the_key_once_before_the_rhs() {
+    agree(indoc! {r#"
+        def pick(c: Mut(Int)):
+            c += 1
+            0
+        calls: Mut(Int) := 0
+        r: Mut(Map(Int, Int)) := box(map([(0, 4), (1, 5)]))
+        r[pick(&calls)] := calls
+        out = test_sink()
+        out << (calls, sum(r))
+    "#});
+}
+
 /// A function captures the values of free names at its definition (`docs/chl-spec.md`, "4.1
 /// `def` — function definition"), so a later write to a captured mutable variable does not
 /// reach it. The compiler reads the variable's latest value instead. Pinned at both answers.

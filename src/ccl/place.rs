@@ -107,7 +107,7 @@ impl Place {
                 matches!(
                     (a, b),
                     (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
-                        if a != b
+                        if !same_field(a, b)
                 )
             })
     }
@@ -134,6 +134,36 @@ impl Place {
             Projection::Index(key) => Some(key.as_mut()),
             Projection::Field { .. } => None,
         })
+    }
+}
+
+/// The field of a non-dependent product. A position and its tuple field label
+/// denote the same component.
+pub(crate) fn product_field<'a>(ty: &'a Type, key: &ProjKey) -> Option<&'a Type> {
+    let index = product_field_index(ty, key)?;
+    match ty.peel_refinements() {
+        Type::Tuple(fields) => fields.get(index),
+        Type::Record(fields) => fields.get(index).map(|(_, t)| t),
+        _ => None,
+    }
+}
+
+fn tuple_field_index(key: &ProjKey) -> Option<usize> {
+    match key {
+        ProjKey::Index(i) => Some(*i),
+        ProjKey::Field(name) => name.name().strip_prefix('_')?.parse::<usize>().ok(),
+    }
+}
+
+fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
+    a == b || matches!((tuple_field_index(a), tuple_field_index(b)), (Some(a),Some(b)) if a == b)
+}
+
+pub(crate) fn product_field_index(ty: &Type, key: &ProjKey) -> Option<usize> {
+    match (ty.peel_refinements(), key) {
+        (Type::Tuple(fields), key) => tuple_field_index(key).filter(|i| *i < fields.len()),
+        (Type::Record(fields), ProjKey::Field(name)) => fields.iter().position(|(n, _)| n == name),
+        _ => None,
     }
 }
 
@@ -218,6 +248,20 @@ pub(crate) fn resolve_borrow_bindings(expr: &mut Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tuple_position_and_its_field_label_overlap() {
+        let root = Place::whole("tuple", Occurrence::mint());
+        let with = |key| Place {
+            path: vec![Projection::Field {
+                key,
+                occurrence: Occurrence::mint(),
+            }],
+            ..root.duplicate()
+        };
+        assert!(with(ProjKey::Index(0)).may_overlap(&with(ProjKey::Field("_0".into()))));
+        assert!(!with(ProjKey::Index(1)).may_overlap(&with(ProjKey::Field("_0".into()))));
+    }
+
     #[test]
     fn field_paths_overlap_at_ancestors_but_not_siblings() {
         let whole = Place::whole("r", Occurrence::mint());

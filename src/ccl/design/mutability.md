@@ -309,15 +309,19 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   a mutable variable (a borrowed `Mut` parameter aside), which is what makes
   "is this binder mutable?" a question about the node rather than about a type that
   happened to survive inference.
-- `MutWrite { place, value }` — writes a place and yields `Unit`. The root must have type
-  `Mut(𝑉, 𝐷)`. An empty path writes the whole variable and requires `value ⊑ 𝑉`. A write
-  to a value variable is a type error. `x += e` lowers to a write of `x + e` at the root `x`.
-  A single index projection denotes a keyed write `m[k] := v`. The key is checked against the
-  collection's key type and the value against its codomain. The key need not already be present.
-  Dependent codomain writes are refused. The key check peels the domain's entire refinement
-  set, including any predicate other than membership. `mut_elim::desugar_keyed_writes` rewrites
-  a keyed write to `m := insert(m, k, v)` before the history phases. No projected write reaches
-  those phases.
+- `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
+  `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
+  type. A product field uses the product's field type. A terminal map index checks the declared
+  key type; it may insert a missing entry. An index into an exact-domain collection requires a
+  key in that domain. The compiler refuses an intermediate index in a partial map, dependent
+  codomains, and projected writes through refined or dependent containers that it cannot
+  check. Product shape must be known where the write is emitted.
+
+  `mut_elim::desugar_projected_writes` rebuilds the value from the root and the path. It binds
+  each containing value once, projects the unaffected fields, and reconstructs the product.
+  An index replacement uses `insert`; an intermediate index reads the existing entry first.
+  The history phases receive whole-value writes. A transaction consequently writes the
+  whole root and reads it to preserve the unchanged parts.
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a

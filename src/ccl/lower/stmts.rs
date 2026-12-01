@@ -637,8 +637,11 @@ pub(super) fn lower_final_stmt(
         // mutable variable. (A plain `=` is an immutable binding and reaches the
         // "must end in a value" error below, never this arm.)
         ChlStmt::AugAssign { target, op, value } => {
-            let name = mut_target_name(target, "augmented assignment", ctx)?;
             let rhs = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
+            if let AssignTarget::Projected(path) = &target.node {
+                return lower_projected_aug_write(path, *op, rhs, last.span, ctx);
+            }
+            let name = mut_target_name(target, "augmented assignment", ctx)?;
             let val = lower_aug_binop(&name, *op, rhs, last.span, ctx)?;
             let occurrence = ctx.occurrence_at(target.span);
             Ok(ctx.tag_image(Expr::mut_write(name, occurrence, val), last.span))
@@ -665,22 +668,19 @@ pub(super) fn lower_final_stmt(
             let occurrence = ctx.occurrence_at(target.span);
             Ok(ctx.tag_image(Expr::mut_write(name, occurrence, val), last.span))
         }
-        // A keyed write as the final statement, the `m[k] := v` sibling of the bare write
-        // above. It needs no in-scope guard: a subscript declares nothing, so the form is a
-        // write wherever it appears, and there is no introduction to fall through to the
-        // "must end in a value" error. `Unit`-valued like any write, so a program ending in
-        // one has value `unit`.
+        // A projected write declares nothing. It needs no in-scope guard and always
+        // produces `Unit`, like a whole-place write.
         ChlStmt::MutAssign {
             target,
-            annotation: None,
+            annotation,
             value,
-        } if matches!(target.node, AssignTarget::Subscript { .. }) => {
-            let AssignTarget::Subscript { target, index } = &target.node else {
+        } if matches!(target.node, AssignTarget::Projected(_)) => {
+            let AssignTarget::Projected(path) = &target.node else {
                 unreachable!("guarded by the match arm above")
             };
-            lower_keyed_write(
-                target,
-                index,
+            lower_projected_write(
+                path,
+                annotation.as_ref(),
                 value,
                 preceding,
                 outer_bindings,
@@ -978,21 +978,13 @@ pub(super) fn lower_middle_stmt(
             target,
             annotation,
             value,
-        } if matches!(target.node, AssignTarget::Subscript { .. }) => {
-            if annotation.is_some() {
-                return Err(LoweringError::unsupported(
-                    stmt.span,
-                    "a keyed write `m[k] := …` takes no annotation: it writes one key \
-                     of an existing collection, and the type belongs on the \
-                     collection's introduction",
-                ));
-            }
-            let AssignTarget::Subscript { target, index } = &target.node else {
+        } if matches!(target.node, AssignTarget::Projected(_)) => {
+            let AssignTarget::Projected(path) = &target.node else {
                 unreachable!("guarded by the match arm above")
             };
-            let write = lower_keyed_write(
-                target,
-                index,
+            let write = lower_projected_write(
+                path,
+                annotation.as_ref(),
                 value,
                 preceding,
                 outer_bindings,
@@ -1082,12 +1074,15 @@ pub(super) fn lower_middle_stmt(
         // (in a loop) or a shadowing advance (outside one). Only simple name
         // targets are supported; tuple-destructuring `(a, b) += …` is Unsupported.
         ChlStmt::AugAssign { target, op, value } => {
-            let name = mut_target_name(target, "augmented assignment", ctx)?;
-            // A bare mutable write, whose target-is-a-mutable check runs post-inference.
             let rhs = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
-            let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-            let occurrence = ctx.occurrence_at(target.span);
-            let write = ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span);
+            let write = if let AssignTarget::Projected(path) = &target.node {
+                lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?
+            } else {
+                let name = mut_target_name(target, "augmented assignment", ctx)?;
+                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                let occurrence = ctx.occurrence_at(target.span);
+                ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span)
+            };
             Ok(ctx.tag_image(Expr::expr_stmt(write, body), stmt.span))
         }
         // `x <<= e` — defer-define statement, distinct from AugAssign.
@@ -1990,14 +1985,12 @@ pub(super) fn extract_name_target(
             target.span,
             format!("{context}: only simple name targets are supported"),
         )),
-        // A keyed write is a write to one key of a mutable collection, so it has
-        // meaning only for `:=`, which `lower_mut_assign` handles before reaching
-        // here. Every other statement form binds, and a subscript names no binder.
-        AssignTarget::Subscript { .. } => Err(LoweringError::unsupported(
+        // A projected target names a place, not a binder. Only mutable assignment
+        // and compound assignment accept it.
+        AssignTarget::Projected(_) => Err(LoweringError::unsupported(
             target.span,
             format!(
-                "{context}: `m[k]` is a keyed write and only `:=` performs one \
-                 (write it as `m[k] := …`)"
+                "{context}: a projected target writes a place, not a binding; for example, `m[k]` is a keyed write (write it as `m[k] := …`)"
             ),
         )),
         // Another module's public mutable variable is written only where a block's statements
@@ -2036,60 +2029,35 @@ pub(super) fn mut_target_name(
     }
 }
 
-/// The mutable variable a write targets, for either spelling: `x := v` names it
-/// directly, `m[k] := v` names it as the subscript's collection.
+/// The local root of a write target, whether whole or projected.
 ///
-/// Distinct from [`name_target_as_name`], which asks whether a target *binds* a simple
-/// name — a keyed write binds nothing, so the two questions have different answers on
-/// the same target and a single accessor would conflate them.
+/// Distinct from [`name_target_as_name`]: a projected target writes the root but
+/// binds no name.
 pub(super) fn write_target_name(target: &Spanned<AssignTarget>) -> Option<&str> {
     match &target.node {
         AssignTarget::Name(id) => Some(id.as_str()),
-        AssignTarget::Subscript { target, .. } => match &target.node {
-            ChlExpr::Name(id) => Some(id.as_str()),
-            _ => None,
-        },
+        AssignTarget::Projected(path) => path.node.place_root_name(),
         AssignTarget::Tuple(_) | AssignTarget::Constructor(_) | AssignTarget::Qualified(_) => None,
     }
 }
 
-/// Lower a **keyed write** `m[k] := v` to a keyed [`TypedExprNode::MutWrite`].
-///
-/// Always a write, never an introduction: writing one key of a collection presumes the
-/// collection, so there is no spelling of `:=` at a subscript that declares one. That is
-/// why this takes no annotation — an unbound `m` surfaces as an unbound variable from
-/// inference, where every other use of a name does.
-///
-/// The **value** is an assignment's right-hand side like any other, so it carries
-/// `preceding`/`outer_bindings` through [`lower_assigned_value`]: a block in that position
-/// reads the scope to tell a write from an introduction, and lowering it with an empty one
-/// silently turns an inner `n := n + 1` into a branch-local binding
-/// ([`super::lower_expr`] states the invariant). The **key** is an ordinary expression, not
-/// an assigned value, so it takes no scope.
-pub(super) fn lower_keyed_write(
-    target: &Spanned<ChlExpr>,
-    index: &Spanned<ChlExpr>,
+/// A projected write never introduces a variable.
+pub(super) fn lower_projected_write(
+    path: &Spanned<ChlExpr>,
+    annotation: Option<&TypeAnnotation>,
     value: &Spanned<ChlExpr>,
     preceding: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    // Only a bare name resolves to a mutable variable today. A path (`a.b[k] := v`)
-    // parses, so say what is missing rather than failing on the shape.
-    let ChlExpr::Name(_) = &target.node else {
+    if annotation.is_some() {
         return Err(LoweringError::unsupported(
-            target.span,
-            "a keyed write's collection must be a variable; writing through a path \
-             (`a.b[k] := …`) is not supported",
+            span,
+            "a projected write takes no annotation: the type belongs on the place's introduction",
         ));
-    };
-    let mut place = lower_place(target, ctx)?;
-    place
-        .path
-        .push(crate::ccl::place::Projection::Index(Box::new(lower_expr(
-            index, ctx,
-        )?)));
+    }
+    let place = lower_write_place(path, ctx)?;
     let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
     Ok(ctx.tag_image(Expr::mut_write_place(place, val), span))
 }
@@ -5028,7 +4996,7 @@ pub(super) fn reserved_name(name: &str) -> Option<&'static str> {
 ///
 /// `Item = {price: Int}` declares an alias and `item = …` binds a value; the case
 /// of the name is the whole discriminator (`docs/chl-spec.md`, "6.7 Type-alias
-/// statements"). A tuple or subscript target names no single type and so is never
+/// statements"). A tuple or projected target names no single type and so is never
 /// an alias.
 pub(super) fn type_alias_decl<'a>(
     target: &'a Spanned<AssignTarget>,

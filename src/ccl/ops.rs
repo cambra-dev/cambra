@@ -896,7 +896,7 @@ pub enum Builtin {
     ///
     /// This is what a keyed write `m[k] := v` denotes; the mutable variable's history stays
     /// `Txn ⇒ Map(𝐾, 𝑉)` under the overwrite law and the value written is the whole
-    /// collection ([`crate::ccl::mut_elim::desugar_keyed_writes`]).
+    /// collection ([`crate::ccl::mut_elim::desugar_projected_writes`]).
     ///
     /// The result's key domain is the argument's with `𝐾`'s key adjoined — the same domain
     /// where the key was already present, which is the read-modify-write shape. Both are
@@ -904,7 +904,7 @@ pub enum Builtin {
     /// type above names neither: an abstract map ranges over every key domain over `𝐾`
     /// (`src/ccl/design/collections.md`).
     ///
-    /// Minted by [`crate::ccl::mut_elim::desugar_keyed_writes`] *after* inference,
+    /// Minted by [`crate::ccl::mut_elim::desugar_projected_writes`] *after* inference,
     /// so it carries no scheme in [`crate::ccl::infer::OperatorSchemes`]; its type is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// validates it directly, as [`Self::BeginTxn`]'s is.

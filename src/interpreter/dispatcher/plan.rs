@@ -1715,26 +1715,35 @@ pub(super) fn plan_edges(
     (dispatcher, planned, starts)
 }
 
-/// The fields of `input`, a record of values, that `named` names none of, as a guard of `input`:
-/// empty for any other tiling. `named` unions the regions arrivals, pushes and ranges bring, each a
-/// projection's guard ([`probe`]).
-///
-/// # Panics
-///
-/// Where `input` is a record and `named` names no projection, which the guard algebra's union of
-/// projections of fields never makes.
+/// The fields of a record of values that no push, arrival or range names. Recurse through nested
+/// products: an arrival naming one subfield does not supply the constant-valued siblings.
+/// Within a collection, the named region determines which positions arrive; this rule adds
+/// no positions to it.
 fn unnamed_fields(input: &Tiling, named: TileGuard) -> TileGuard {
-    let Tiling::Record(fields) = input else {
+    fn remaining(tiling: &Tiling, named: &Projection) -> Projection {
+        let Tiling::Record(fields) = tiling else {
+            return Projection::Nothing;
+        };
+        let fields = fields
+            .iter()
+            .map(|(name, field)| {
+                let named = named.field(name);
+                let projection = if named == Projection::Nothing {
+                    Projection::Everything
+                } else {
+                    remaining(field, &named)
+                };
+                (name.clone(), projection)
+            })
+            .collect();
+        Projection::fields(fields, Projection::Nothing)
+    }
+    if !matches!(input, Tiling::Record(_)) {
         return input.empty_guard();
-    };
+    }
     let named = Projection::of(&named)
         .unwrap_or_else(|why| panic!("what reaches a record's entry is a projection: {why}"));
-    let unnamed: std::collections::BTreeMap<_, _> = fields
-        .keys()
-        .filter(|name| named.field(name) == Projection::Nothing)
-        .map(|name| (name.clone(), Projection::Everything))
-        .collect();
-    Projection::fields(unnamed, Projection::Nothing).guard(input)
+    remaining(input, &named).guard(input)
 }
 
 /// The regular start region of each reader, before cutting it into morsels.
@@ -3643,6 +3652,28 @@ fn drive_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_names_the_unreached_fields_inside_a_nested_product() {
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let inner = Tiling::Record(
+            [("x".into(), scalar.clone()), ("y".into(), scalar.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let input = Tiling::Record(
+            [("a".into(), inner), ("b".into(), scalar)]
+                .into_iter()
+                .collect(),
+        );
+        let pushed = Projection::of_field("a", Projection::of_field("y", Projection::Everything))
+            .union(&Projection::of_field("b", Projection::Everything));
+        let expected = Projection::of_field("a", Projection::of_field("x", Projection::Everything));
+        assert_eq!(
+            unnamed_fields(&input, pushed.guard(&input)),
+            expected.guard(&input)
+        );
+    }
 
     #[test]
     fn overlapping_startup_arrivals_preserve_each_readers_regular_morsels() {

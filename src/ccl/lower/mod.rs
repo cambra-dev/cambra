@@ -2359,9 +2359,7 @@ mod tests {
     }
 
     /// Constructs that CHL deliberately doesn't support, rejected at parse time
-    /// because they aren't in the grammar: bare `yield`, decorators, `for/else`,
-    /// and an attribute assignment target (`AssignTarget` admits names, tuple
-    /// patterns, and a subscript, but no attribute).
+    /// Bare `yield`, decorators and `for/else` are not in the grammar.
     #[test]
     fn parser_rejects_constructs_outside_chl_grammar() {
         let cases: &[&str] = &[
@@ -2385,11 +2383,6 @@ mod tests {
                     else:
                         pass
                 bad"#},
-            // Attribute augmented-assignment target.
-            indoc::indoc! {r#"
-                x = 0
-                x.field += 1
-                x"#},
         ];
         for code in cases {
             let result = super::test_helpers::parse_module_result(code);
@@ -2400,16 +2393,13 @@ mod tests {
         }
     }
 
-    /// A subscript target parses, so the statement forms that cannot perform a keyed
-    /// write reject it at **lowering** rather than at parse time. `:=` is the only
-    /// one that can: `=` binds, and `+=` would need to read `m[k]!` first, and lowering
-    /// has no keyed read-modify-write.
+    /// Projected targets write places and do not bind values.
     #[test]
-    fn a_subscript_target_is_rejected_by_every_form_but_mut_assign() {
+    fn a_projected_target_is_not_a_binding() {
         for code in [
             indoc::indoc! {r#"
-            x = [1]
-            x[0] += 1
+            x = (a=0)
+            x.a = 1
             x"#},
             indoc::indoc! {r#"
             x = [1]

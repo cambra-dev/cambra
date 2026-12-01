@@ -345,8 +345,8 @@ pass_stmt       ::= "pass"
 assign_stmt     ::= assign_target "=" expression
 ann_assign_stmt ::= assign_target ":" expression "=" expression
 decl_stmt       ::= assign_target ":" expression
-mut_assign_stmt ::= assign_target [ ":" expression ] ":=" expression
-aug_assign_stmt ::= assign_target aug_op expression
+mut_assign_stmt ::= mut_target [ ":" expression ] ":=" expression
+aug_assign_stmt ::= mut_target aug_op expression
 define_stmt     ::= assign_target "<<=" expression
 expr_stmt       ::= expression
 
@@ -354,13 +354,15 @@ expr_stmt       ::= expression
 -- The block's DEDENT ends the statement, so no NEWLINE follows it.
 block_assign_stmt ::= assign_target "=" block_value
                    |  assign_target ":" expression "=" block_value
-                   |  assign_target [ ":" expression ] ":=" block_value
-                   |  assign_target aug_op block_value
+                   |  mut_target [ ":" expression ] ":=" block_value
+                   |  mut_target aug_op block_value
                    |  assign_target "<<=" block_value
 
 block_value     ::= if_stmt | match_stmt | try_stmt | with_stmt
 
 aug_op          ::= "+=" | "-=" | "*=" | "//="
+mut_target      ::= assign_target | place_path
+place_path      ::= ident ( "." ( ident | integer ) | "[" expression "]" )+
 
 assign_target   ::= target_atom
                  |  target_atom ( "," target_atom )+ [ "," ]
@@ -416,13 +418,10 @@ valid). Every binding LHS is therefore a static pattern: which names a
 statement introduces is decidable from the syntax alone, without any
 runtime evaluation.
 
-`mut_assign_stmt` is the `:=` **mutation** statement (§4.3, §8.1),
-introducing or writing a mutable variable, in bare (`x := e`) or annotated
-(`x: T := e`) form; the annotation is the same position as
-`ann_assign_stmt`, with `:=` in place of `=` selecting mutation. `+=` and
-friends (`aug_assign_stmt`) are compound mutations and require a mutable
-target — the mutability check is semantic (§8.1), not grammatical, so the
-production is shared with pre-`:=` code shapes.
+`mut_assign_stmt` introduces or writes a mutable variable. A name target may carry an annotation
+(`x: T := e`). A projected target names an existing place and takes no annotation.
+`aug_assign_stmt` reads and writes the selected place without introducing a variable.
+[Mutation is explicit](#81-mutation-is-explicit-the--operator) states the path rules.
 
 `with_stmt` is a transaction block (§8.2). Its context expression is any
 `expression` in the grammar, but lowering accepts only `begin()`. The optional `ident "="`
@@ -435,7 +434,7 @@ prefix names the block's transaction, which a program uses only before `::` (§8
 
 > **Direction.** Planned statement forms, not in today's grammar: `rec x = e` recursive bindings
 > (**[Decided]**, §4.3), and out-of-line collection definition through a subscript target,
-> `c[i] = v` (**[Tentative]**, §6.3 — this would relax the no-subscript-target rule above). A
+> `c[i] = v` (**[Tentative]**, §6.3 — this would extend the binding-target forms above). A
 > `type` declaration, a `def` whose name is qualified by a type (`def Price::discounted(…)`), and
 > `@RenamedFrom` on either a `type` or one of its constructors are **[Decided]**, with their grammar
 > in [6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided).
@@ -1762,8 +1761,8 @@ executes, so it can be the source of an unbounded stream (e.g. when
 |---|---|
 | `target = value` | Evaluate `value`, bind it to `target` as an **immutable** binding for the rest of the enclosing scope. Never mutates. |
 | `target: T = value` | Same, additionally checking that `value` has type `T`. |
-| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable variable. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
-| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target **must** be a mutable variable (one introduced with `:=`); a `+=` to an immutable binding is a type error, not a silent rebind. |
+| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable place. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
+| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target names an existing mutable place; a `+=` to an immutable binding is a type error. |
 | `target <<= value` | Gives the feed `target` the value `value` (§4.4). |
 
 `target` is an `AssignTarget` (§2.2). Tuple destructuring:
@@ -5257,6 +5256,32 @@ balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit 
   immutable binding and writing through it (`b += 1`) is the type error
   §8.1 already gives. To seed a *new* mutable from one, use `:=`
   (`b := a`); no annotation is required.
+
+#### Projected writes
+
+A write to a path from a mutable variable replaces that part of the value and preserves its
+siblings. A field projection names a record field or a tuple component. An index projection
+names a collection entry. A projected target never introduces a variable.
+
+```python
+cart: Mut({items: Map(String, Int), count: Int}, Txn) := (items=box(map([("tea", 1)])), count=0)
+with begin():
+    cart.items["tea"] := 2
+    cart.count += 1
+```
+
+- A terminal index of a partial map may introduce an entry. Its key must inhabit the declared
+  key type, including refinements. An exact-domain collection accepts only keys in its domain.
+- A projection through an existing entry, and a compound write to an entry, require presence.
+  A compound write reads the selected value before evaluating its right-hand side.
+- Index expressions are evaluated once, in path order, before the right-hand side. The
+  replacement preserves the containing value's other parts.
+- **[Interim]** The compiler accepts field paths through non-dependent products and index
+  paths through exact-domain collections. A terminal index may write a partial map. It cannot
+  yet prove the presence of an intermediate index in a partial map, reestablish a refinement
+  of a containing value, or write a key-dependent codomain. The product's shape must be known
+  at the write; an annotation may leave the field types to inference. Projected borrows remain
+  unimplemented.
 
 A name needs `:=` exactly when its history spans iterations or
 transactions; a value computed once and never rewritten stays a plain `=`.

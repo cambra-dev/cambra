@@ -466,8 +466,9 @@ projection carries an ordinary index expression. The index expressions are child
 order. The root is a reference to a declaration, not an expression that reads its value.
 
 `Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
-`ParameterMode` records whether the parameter borrows. Inference accepts whole-place borrows
-and whole-place or single-index writes. It refuses a projected borrow. Dependent application
+`ParameterMode` records whether the parameter borrows. Inference checks projected writes against the content type along their path
+([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)). It accepts whole-place
+borrows and refuses projected borrows. Dependent application
 substitutes the root reference at its occurrence; the borrow marker is not a value term.
 
 After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place

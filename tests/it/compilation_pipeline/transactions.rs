@@ -4753,17 +4753,10 @@ fn a_counter_over_an_induction_map_at_an_absent_key() {
     assert_eq!(map_entries_int(&value), vec![(1, 10), (3, 2)]);
 }
 
-/// A keyed write whose key is a mutable variable, `log[n] := 5` after `n := n + 1` in the same
-/// block, does not compile: the transact phase leaves `insert`'s key typed `Mut(Int, Txn)` where
-/// it passes the value `n`, so the post-transact type check refuses the key's value where the
-/// variable's type stands. A `Map(Int, String)` panics the same way, and a key that is the loop item
-/// compiles (`a_keyed_write_commits_a_computed_value_at_a_computed_key`). Each transaction writes
-/// the key it has just counted to, so every commit order gives the same map.
+/// A key read after a write in the same transaction uses the updated value of the key variable.
+/// Each transaction writes the key it has just counted to, so every commit order gives the
+/// same map.
 #[test]
-#[should_panic(
-    expected = "post-transact produced an invalid tree: [Type mismatch for type of (__txp.1, n, 5): \
-                expected Mut(Int, Txn), found Int]"
-)]
 fn a_keyed_write_at_a_mutable_variable_key() {
     let value = final_mut_var_value(indoc! {r#"
         n: Mut(Int, Txn) := 0

@@ -3492,9 +3492,8 @@ fn run_passes(
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
         mut_elim::view_values_at_value_type(&mut expr);
-        // `m[k] := v` becomes the whole-value write it denotes, `m := insert(m, k, v)`, so
-        // every phase below sees one kind of `MutWrite` and none of them needs a key.
-        mut_elim::desugar_keyed_writes(&mut expr);
+        // Rebuild projected writes as whole-value updates before the history phases.
+        mut_elim::desugar_projected_writes(&mut expr);
         transact_phase::run(expr, &txn_mut_vars)
     })
     .map_err(|error| blame.unsupported(error, None))?;
