@@ -1909,14 +1909,21 @@ pub(super) fn close_outputs(
 
 /// What a closing pass remembers: each pending value it has read, by allocation
 /// ([`crate::ccl::capabilities::Capabilities::set_reading`]), and each ordering requirement it
-/// has closed or is closing, by identity. A requirement's capabilities can hold the
+/// has closed by allocation or is closing by proof identity. Views of one requirement can
+/// carry different operands after substitution. A requirement's capabilities can hold the
 /// requirement itself, a loop's body requiring what the loop does, so one met while it is
 /// being closed is closed with the answer decided for it and no capabilities: rendering a
 /// requirement writes only the effects it reads, and its answer is decided.
 #[derive(Default)]
 pub(super) struct ReadSets {
     read: crate::ccl::capabilities::ReadValues,
-    closed: HashMap<u32, crate::ccl::capabilities::Requirement>,
+    closed: HashMap<
+        *const crate::ccl::capabilities::OrderableIfRequiredBy,
+        (
+            Rc<crate::ccl::capabilities::OrderableIfRequiredBy>,
+            crate::ccl::capabilities::Requirement,
+        ),
+    >,
     closing: HashMap<u32, bool>,
 }
 
@@ -1989,7 +1996,8 @@ fn close_requirements(
         .map(|r| match r.ordering() {
             Some(order) if order.decided.is_none() => {
                 closed = true;
-                if let Some(done) = read.closed.get(&order.id) {
+                let key = Rc::as_ptr(order);
+                if let Some((_, done)) = read.closed.get(&key) {
                     return done.clone();
                 }
                 if let Some(&satisfied) = read.closing.get(&order.id) {
@@ -2018,7 +2026,7 @@ fn close_requirements(
                     satisfied,
                 );
                 read.closing.remove(&order.id);
-                read.closed.insert(order.id, done.clone());
+                read.closed.insert(key, (Rc::clone(order), done.clone()));
                 done
             }
             _ => r.clone(),
@@ -5591,6 +5599,46 @@ mod clone_probe {
 #[cfg(test)]
 mod tests {
     use crate::ccl::infer::solver::Solver;
+    #[test]
+    fn closing_two_views_of_one_requirement_preserves_their_operands() {
+        use crate::ccl::capabilities::{Capabilities, CapabilitySet, Requirement};
+        use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::provenance::NodeId;
+        use crate::ccl::{BaseType, Type};
+        let solver = &mut Solver::new();
+        let int = Type::Base(BaseType::Int);
+        let string = Type::Base(BaseType::String);
+        let r = Requirement::orderable_if_required_by(
+            int.clone(),
+            Capabilities::none(),
+            NodeId::PLACEHOLDER,
+            NodeId::PLACEHOLDER,
+            None,
+            Vec::new(),
+        );
+        let other = r.with_ordering(string.clone(), Capabilities::none());
+        let mut read = super::ReadSets::default();
+        let memo = PredMemo::replacing();
+        for (r, expected) in [(r, int), (other, string)] {
+            let set = CapabilitySet {
+                requires: [r].into(),
+                ..Default::default()
+            };
+            let (closed, _) = super::close_requirements(solver, set, &memo, &mut read);
+            assert_eq!(
+                closed
+                    .requires
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .ordering()
+                    .unwrap()
+                    .positions,
+                expected
+            );
+        }
+    }
+
     #[test]
     fn closing_a_requirement_closes_both_ordering_operands() {
         use crate::ccl::capabilities::{Capabilities, Capability, Requirement};
