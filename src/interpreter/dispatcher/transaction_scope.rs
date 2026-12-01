@@ -291,7 +291,8 @@ impl CommitProducer {
             phase.drain(self.writer_body(writer), dispatcher);
             return (None, RoundWork::default());
         };
-        if self.request_complete(self.writer_input(writer), &guard) {
+        let waiting = self.unreleased_input(self.writer_input(writer), &guard);
+        if waiting.is_empty() {
             debug_assert!(
                 !self.holds_stale_item(writer),
                 "writer {writer}'s request completes with no stale decision in flight: the drive \
@@ -305,8 +306,6 @@ impl CommitProducer {
         if caught_up {
             #[cfg(test)]
             STALLS.with(|stalls| stalls.set(stalls.get() + 1));
-            let input = self.writer_input(writer);
-            let waiting = guard_minus(&guard, &self.input_released(input));
             // A stale decision's item stays among the positions waiting for inputs. The store
             // releases an item of the drive's source only at its decision's commit
             // (`commit_ready`), and the request's guard holds every item its attempts decided. A
@@ -335,6 +334,10 @@ impl CommitProducer {
             matches!(phase, WriterPhase::Inactive),
             "a writer finishes after its requests settle"
         );
+        if self.writer_finished_input(writer) {
+            phase.drain(self.writer_body(writer), dispatcher);
+            return RoundWork::default();
+        }
         let whole = self
             .input_tiling(self.writer_input(writer))
             .universal_guard();

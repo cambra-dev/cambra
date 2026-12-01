@@ -368,15 +368,7 @@ impl WorkerPool {
                 }
             });
         }
-        if !pushes.pending.is_empty() {
-            dispatcher.land(pushes);
-        }
-        // Before the acknowledgement that can leave the body quiescent: the round's step waits
-        // until each running claim has landed its pushes.
-        if let Some(body) = dispatcher.infos[pipeline.0].hold {
-            dispatcher.hold_followers(body);
-        }
-        dispatcher.acknowledge(package);
+        pushes.acknowledge(package);
         self.admit_readers(dispatcher, pipeline);
     }
 

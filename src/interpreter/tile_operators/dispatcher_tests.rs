@@ -1812,6 +1812,11 @@ fn an_appended_graph_keeps_queued_work_and_follows_its_own_dependencies() {
     assert_eq!(source.guard, guard);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     dispatcher.acknowledge(source);
+    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
+        panic!("the closed body owes its final publication before the follower runs")
+    };
+    assert_eq!(pipeline, PipelineId(1));
+    dispatcher.finish(dispatcher.pushes(pipeline));
 
     let Next::Package(reader) = dispatcher.try_claim(None) else {
         panic!("the appended reader follows the appended source")
@@ -1820,13 +1825,11 @@ fn an_appended_graph_keeps_queued_work_and_follows_its_own_dependencies() {
     assert_eq!(reader.guard, guard);
     dispatcher.acknowledge(reader);
 
-    for expected in [1, 2] {
-        let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-            panic!("the appended source and reader finish in dependency order")
-        };
-        assert_eq!(pipeline, PipelineId(expected));
-        dispatcher.finish(dispatcher.pushes(pipeline));
-    }
+    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
+        panic!("the follower finishes after consuming its package")
+    };
+    assert_eq!(pipeline, PipelineId(2));
+    dispatcher.finish(dispatcher.pushes(pipeline));
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     dispatcher.close(PipelineId(0));
     let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
@@ -1892,6 +1895,11 @@ fn an_added_step_pipeline_waits_for_its_body() {
         "the step waits while its body has a package in flight"
     );
     dispatcher.acknowledge(body);
+    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
+        panic!("the closed body owes its final publication before the follower runs")
+    };
+    assert_eq!(pipeline, PipelineId(1));
+    dispatcher.finish(dispatcher.pushes(pipeline));
 
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("the step becomes claimable once its body is quiescent")
@@ -1899,13 +1907,11 @@ fn an_added_step_pipeline_waits_for_its_body() {
     assert_eq!(package.pipeline, step);
     assert_eq!(package.guard, guard);
     dispatcher.acknowledge(package);
-    for expected in [PipelineId(1), step] {
-        let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-            panic!("the body and then the step finish")
-        };
-        assert_eq!(pipeline, expected);
-        dispatcher.finish(dispatcher.pushes(pipeline));
-    }
+    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
+        panic!("the follower finishes after consuming its package")
+    };
+    assert_eq!(pipeline, PipelineId(2));
+    dispatcher.finish(dispatcher.pushes(pipeline));
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     dispatcher.close(PipelineId(0));
     let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {

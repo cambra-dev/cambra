@@ -415,6 +415,11 @@ commits, and only then does the drive release the item from its source. A parent
 acknowledged once its source region is released, which means every decision for it committed, or
 once its attempts stall, with the positions it has not decided waiting for inputs.
 
+At intake close, the writer needs one final attempt if its drive still owes input or the
+store has yet to observe the end of its proposal stream. When the drive has released the whole
+source and the store has observed that end, the writer can drain the body immediately.
+An empty proposal stream can still close the store.
+
 A stale proposal releases nothing, so its item stays in the drive's window and in its source, and
 the request queues another attempt. That attempt publishes the store before its pipelines run, so
 the drive reads a frontier past the commit that made the proposal stale and emits the item again.
@@ -470,7 +475,11 @@ position first runs the body, publishes held output, and then steps the store. T
 cannot pass that step. A nested request remains outstanding until its row finishes, so the outer
 step cannot pass an unfinished inner row. Other independent work remains claimable.
 
-Each scope checks its body’s direct chains for queued work, active packages and finishes.
+A loop opens a closing round only while some position in the request remains unreleased
+and the round can advance it. The loop and writer both compute that region by subtracting
+the input release from the request. A request can end without producing a row.
+
+Each scope checks its body’s direct chains for runnable work, active packages and finishes.
 Once they drain, it releases the followers if the hold version still matches.
 The step also waits for the body’s upstream dependencies and any nested request.
 A connected group chooses one eligible step at a time. A nested loop publishes through its own scope
@@ -483,7 +492,9 @@ before queuing the new body's work.
 
 Any claimant can settle a body and queue its next step. It tries the schedule lock and store, then
 checks the dispatcher queues for the body’s direct chains. A running claim or a runnable body
-package keeps the followers on hold.
+package keeps the followers on hold. Both execution paths land a body package's pending output
+and invalidate an earlier follower-release decision before acknowledging that package. A
+closure-only delivery counts even when it queues no downstream row.
 
 Scopes connected by reads, follows, containment or a shared store belong to one settlement group.
 A claimant admits ready requests across the group and lets its runnable body packages drain.
@@ -498,8 +509,9 @@ publish its seed before then, once the pipelines its loop reads have consumed wh
 (`InductionStoreProducer::initialize_seed_if`). The last feeder checks this during admission.
 A seed updates the carry snapshot. Its first downstream position arrives when a round decides it.
 A scope check retries admission if the feeder found the scope busy. A position package emits only
-the next covered position. A nested row also has a closing round, including when it has no
-positions. A flat delivery that establishes absence or source completion can require a closing
+the next covered position. A nested row needs a closing round while part of the request remains unreleased, including
+an empty row whose end the body has yet to consume. A repeated request for a fully released
+row has no closing work. A flat delivery that establishes absence or source completion can require a closing
 round without emitting a position.
 
 An ordinary scope drive queues an offered request only once every pipeline its pipeline reads is quiescent
@@ -703,6 +715,11 @@ Each body claim lands its output and re-holds its own followers before acknowled
 package. The coordinator and the workers use the same ownership rule. The scope reads the
 hold version before checking the body queues. If another claim re-holds the body during that
 check, the version changes and the release fails (`Dispatcher::release_followers_if`).
+A follower can claim queued work once its hold is open and every upstream package it follows
+has acknowledged. If an upstream queue has closed, its finish must also have delivered its
+last notifications. Open queues can receive more work in a later round. The hold version
+records a concurrent body claim even when that claim produced no rows. The dispatcher
+therefore needs no copy of the regions the store has already released.
 
 ### Waiting and stalls
 
