@@ -66,6 +66,7 @@ use crate::ccl::Label;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
@@ -717,7 +718,10 @@ fn fold_cross_domain_loops(
 /// read (written by a different, completed loop → its final value broadcast).
 fn loop_induction_writes(body: &Expr, txn_mut_vars: &HashSet<Name>) -> HashSet<Name> {
     fn go(e: &Expr, txn_mut_vars: &HashSet<Name>, out: &mut HashSet<Name>) {
-        if let TypedExprNode::MutWrite { name, .. } = &e.node
+        if let TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } = &e.node
             && !txn_mut_vars.contains(name)
         {
             out.insert(name.clone());
@@ -731,7 +735,10 @@ fn loop_induction_writes(body: &Expr, txn_mut_vars: &HashSet<Name>) -> HashSet<N
 
 /// Whether the subtree holds a `MutWrite` to a name in `names`.
 fn writes_any(e: &Expr, names: &HashSet<Name>) -> bool {
-    if let TypedExprNode::MutWrite { name, .. } = &e.node
+    if let TypedExprNode::MutWrite {
+        place: Place { root: name, .. },
+        ..
+    } = &e.node
         && names.contains(name)
     {
         return true;
@@ -2927,7 +2934,7 @@ fn partition_spine(
         site,
     } = expr;
     match node {
-        TypedExprNode::ExprStmt { expr: effect, body } if matches!(&effect.node, TypedExprNode::MutWrite { name, .. } if !txn_mut_vars.contains(name)) =>
+        TypedExprNode::ExprStmt { expr: effect, body } if matches!(&effect.node, TypedExprNode::MutWrite { place: Place { root: name, .. }, .. } if !txn_mut_vars.contains(name)) =>
         {
             lifted.push(Subst::discharge_env_in_place(
                 *effect,
@@ -3186,17 +3193,12 @@ fn induction_write_reading_past_a_write(
                 spine = body;
             }
             TypedExprNode::ExprStmt { expr: effect, body } => {
-                if let TypedExprNode::MutWrite {
-                    name_occurrence: _,
-                    name,
-                    key,
-                    value,
-                } = &effect.node
-                    && !txn_mut_vars.contains(name)
+                if let TypedExprNode::MutWrite { place, value } = &effect.node
+                    && !txn_mut_vars.contains(&place.root)
                 {
                     let mut free = free_names_in_value(value);
-                    if let Some(k) = key {
-                        free.extend(free_names_in_value(k));
+                    for key in place.indices() {
+                        free.extend(free_names_in_value(key));
                     }
                     if let Some(var) = free.iter().find_map(|n| invalidated.get(n)) {
                         return Some(var.clone());
@@ -3225,7 +3227,11 @@ fn induction_write_reading_past_a_write(
 
 /// Every mutable variable `expr` writes, a write under a guard included.
 fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
-    if let TypedExprNode::MutWrite { name, .. } = &expr.node {
+    if let TypedExprNode::MutWrite {
+        place: Place { root: name, .. },
+        ..
+    } = &expr.node
+    {
         out.insert(name.clone());
     }
     expr.walk_children(|c| collect_write_targets(c, out));
@@ -3288,7 +3294,11 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
     fn go(e: &Expr, awaited: &mut HashSet<Name>) -> Result<(), Located<String>> {
         match &e.node {
             TypedExprNode::Var(var) if awaited.contains(var) => return Err(used_up(var, e)),
-            TypedExprNode::MutWrite { name, .. } if awaited.contains(name) => {
+            TypedExprNode::Borrow(Place { root: name, .. })
+            | TypedExprNode::MutWrite {
+                place: Place { root: name, .. },
+                ..
+            } if awaited.contains(name) => {
                 return Err(used_up(name, e));
             }
             // The await itself. Its operand is a place, not a read, so the `Var` is
@@ -3413,7 +3423,11 @@ fn check_store_acyclicity(
                 ..
             } => Some((&binding.name, &**bound_expr)),
             TypedExprNode::MutDecl { binding, init, .. } => Some((&binding.name, &**init)),
-            TypedExprNode::MutWrite { name, value, .. } => Some((name, &**value)),
+            TypedExprNode::MutWrite {
+                place: Place { root: name, .. },
+                value,
+                ..
+            } => Some((name, &**value)),
             _ => None,
         };
         if let Some((name, value)) = bound {
@@ -3556,7 +3570,10 @@ fn guarded_non_txn_write(
     in_case: bool,
 ) -> Option<Name> {
     match &block.node {
-        TypedExprNode::MutWrite { name, .. } if in_case && !txn_mut_vars.contains(name) => {
+        TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } if in_case && !txn_mut_vars.contains(name) => {
             return Some(name.clone());
         }
         // Both `Case` forms: an `if` arm and a `match` arm are equally
@@ -3584,7 +3601,10 @@ fn guarded_non_txn_write(
 /// The first `MutWrite` target in a block that is *not* a transactional mutable variable,
 /// in first-occurrence order — the induction accumulator to name in the error above.
 fn first_non_txn_write(block: &Expr, txn_mut_vars: &HashSet<Name>) -> Option<Name> {
-    if let TypedExprNode::MutWrite { name, .. } = &block.node
+    if let TypedExprNode::MutWrite {
+        place: Place { root: name, .. },
+        ..
+    } = &block.node
         && !txn_mut_vars.contains(name)
     {
         return Some(name.clone());

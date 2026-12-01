@@ -330,17 +330,20 @@ impl Uniquifier {
                 self.expr(value);
             }
 
-            TypedExprNode::MutWrite {
-                name_occurrence: _,
-                name,
-                key,
-                value,
-            } => {
-                if let Some(m) = self.resolve(name) {
-                    *name = m;
+            TypedExprNode::Borrow(place) => {
+                if let Some(m) = self.resolve(&place.root) {
+                    place.root = m;
                 }
-                if let Some(k) = key {
-                    self.expr(k);
+                for key in place.indices_mut() {
+                    self.expr(key);
+                }
+            }
+            TypedExprNode::MutWrite { place, value } => {
+                if let Some(m) = self.resolve(&place.root) {
+                    place.root = m;
+                }
+                for key in place.indices_mut() {
+                    self.expr(key);
                 }
                 self.expr(value);
             }

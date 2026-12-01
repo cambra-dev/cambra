@@ -782,30 +782,44 @@ pub(super) fn lower_call_arg(
     let Some(place) = borrowed_place(arg) else {
         return lower_expr(arg, ctx);
     };
-    // A place is a place variable or a path from one; a call or an operation yields a value,
-    // never a place (`docs/chl-spec.md`, "Places and values").
-    if !is_path(&place.node) {
-        return Err(LoweringError::unsupported(
-            place.span,
-            "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, \
-             and a call or an operation yields a value",
-        ));
-    }
-    let place_expr = match &place.node {
-        ChlExpr::Name(id) => ctx.tag_image(Expr::var(id.as_str().to_string()), place.span),
-        _ => lower_expr(&place, ctx)?,
-    };
-    Ok(ctx.tag_image(Expr::borrow(place_expr), arg.span))
+    let place = lower_place(&place, ctx)?;
+    Ok(ctx.tag_image(Expr::borrow(place), arg.span))
 }
 
-/// Whether `expr` is a name or a path from one, `s.items` or `xs[i]`.
-fn is_path(expr: &ChlExpr) -> bool {
-    match expr {
-        ChlExpr::Name(_) => true,
-        ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => {
-            is_path(&target.node)
+/// Lower a name and its syntactic projections as a place, without lowering the
+/// projections as applications of value functions.
+pub(super) fn lower_place(
+    expr: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    use crate::ccl::place::{Place, Projection};
+    match &expr.node {
+        ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
+        ChlExpr::Attribute {
+            target,
+            attr,
+            attr_span,
+            attr_qualifier,
+        } => {
+            let mut place = lower_place(target, ctx)?;
+            place.path.push(Projection::Field {
+                key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
+                occurrence: ctx.occurrence_at(*attr_span),
+            });
+            Ok(place)
         }
-        _ => false,
+        ChlExpr::Subscript { target, index, .. } => {
+            let mut place = lower_place(target, ctx)?;
+            place
+                .path
+                .push(Projection::Index(Box::new(lower_expr(index, ctx)?)));
+            Ok(place)
+        }
+        _ => Err(LoweringError::unsupported(
+            expr.span,
+            "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, \
+             and a call or an operation yields a value",
+        )),
     }
 }
 

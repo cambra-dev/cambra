@@ -11,6 +11,7 @@
 //! The public entry point is [`symbolic`].
 
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
 use crate::ccl::ty::RenderCtx;
 use crate::ccl::{
     ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Expr, Lit, LogicKind, Type,
@@ -388,12 +389,23 @@ fn fmt(expr: &Expr, min_prec: Precedence, opts: &SymbolicOpts) -> String {
 }
 
 /// Returns `(self_prec, rendered_text)` without outer parentheses.
+fn fmt_place(place: &Place, opts: &SymbolicOpts) -> String {
+    use crate::ccl::place::Projection;
+    let mut target = place.root.to_string();
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => target.push_str(&format!(".{key}")),
+            Projection::Index(key) => {
+                target.push_str(&format!("[{}]", fmt(key, Precedence::Lowest, opts)))
+            }
+        }
+    }
+    target
+}
+
 fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
     let res = match &expr.node {
-        TypedExprNode::Borrow(place) => (
-            Precedence::Unary,
-            format!("&{}", fmt(place, Precedence::Atom, opts)),
-        ),
+        TypedExprNode::Borrow(place) => (Precedence::Unary, format!("&{}", fmt_place(place, opts))),
         // Surface form: the element, then each generator followed by its
         // guards, which is CHL's own spelling. The comprehension phase turns
         // this into the `cast`/`λ`/`▷` encoding, so a tree that still carries
@@ -793,23 +805,13 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
 
         // Mutable-variable write: `x := e` — distinct from let-binding `=`
         // (the name references its introduction; it is not a fresh binder).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => (
-            Precedence::Lowest,
-            match key {
-                Some(k) => format!(
-                    "{}[{}] := {}",
-                    name,
-                    fmt(k, Precedence::Lowest, opts),
-                    fmt(value, Precedence::Lowest, opts)
-                ),
-                None => format!("{} := {}", name, fmt(value, Precedence::Lowest, opts)),
-            },
-        ),
+        TypedExprNode::MutWrite { place, value } => {
+            let target = fmt_place(place, opts);
+            (
+                Precedence::Lowest,
+                format!("{target} := {}", fmt(value, Precedence::Lowest, opts)),
+            )
+        }
 
         TypedExprNode::Source(name, keys) if keys.is_empty() => {
             (Precedence::Atom, format!("source({name})"))

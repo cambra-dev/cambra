@@ -132,7 +132,10 @@ records whether a source parameter receives a value or a temporary borrow. Lower
 borrow from writes, contributions or forwarding with `&`; an explicit place annotation also
 asserts borrowing. A caller cannot change a value parameter's mode by passing `&x`.
 
-Write targets preserve their place identity without an expression read. `await_final` also names
+`Borrow` and `MutWrite` carry the same `Place` representation: a declaration name and occurrence,
+followed by field and index projections. Its root is a reference to the declaration without
+an expression read. Each index expression is evaluated as a value; it does not infer a borrow
+of a parameter it names. `await_final` also names
 its place directly because it reduces a complete mutable history. Every source function result
 reads a value, including a bare final place name. No tail walk rejects that read as an escape.
 
@@ -306,20 +309,15 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   a mutable variable (a borrowed `Mut` parameter aside), which is what makes
   "is this binder mutable?" a question about the node rather than about a type that
   happened to survive inference.
-- `MutWrite { name, key, value }` — one write to a variable. Value `Unit`. Its target must be
-  `Mut`-typed: inference peels the target's `Mut(𝑉, 𝐷)` and requires `value ⊑ 𝑉`; a write whose
-  target is not `Mut` is a **type error**, never a shadowing rebind (`x += e` on a plain `x` is
-  rejected, not silently turned into `x = x + e`). `x += e` lowers to `MutWrite(x, x + e)`, the
-  embedded read being the in-context read.  `key` is `Some` for a **keyed write** `m[k] := v` — a
-  write to one key of a mutable collection — and `None` for a write of the whole variable. Its rule
-  is application on the left of the assignment: the key is checked against the collection's key type
-  and the value against the codomain that key names, a dependent codomain being discharged to the
-  key term.  So when writing, `m[k]` denotes the same type as proven lookup `m[k]!`, but without
-  requiring the presence proof.  Peeling takes the domain's whole refinement set, membership
-  predicate and any other alike, so a domain refinement that is not about presence is not enforced
-  at a write either.  `mut_elim::desugar_keyed_writes` then rewrites it to the whole-value write it
-  denotes, `m := insert(m, k, v)`, so every phase below sees one kind of `MutWrite` and none of them
-  needs a key.
+- `MutWrite { place, value }` — writes a place and yields `Unit`. The root must have type
+  `Mut(𝑉, 𝐷)`. An empty path writes the whole variable and requires `value ⊑ 𝑉`. A write
+  to a value variable is a type error. `x += e` lowers to a write of `x + e` at the root `x`.
+  A single index projection denotes a keyed write `m[k] := v`. The key is checked against the
+  collection's key type and the value against its codomain. The key need not already be present.
+  Dependent codomain writes are refused. The key check peels the domain's entire refinement
+  set, including any predicate other than membership. `mut_elim::desugar_keyed_writes` rewrites
+  a keyed write to `m := insert(m, k, v)` before the history phases. No projected write reaches
+  those phases.
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
