@@ -90,6 +90,7 @@
 //! binding structure, matching `walk_children`.
 
 use super::{Generator, Label, Name, Type, TypedBinding, TypedExpr, TypedExprNode};
+use crate::ccl::place::Place;
 
 /// The binders a node puts in scope over one of its children.
 ///
@@ -356,7 +357,13 @@ where
                 open(f, left);
                 open(f, right);
             }
-            N::UnaryOp(_, inner) | N::Borrow(inner) => open(f, inner),
+            N::UnaryOp(_, inner) => open(f, inner),
+            N::Borrow(place) => {
+                f(ScopedItem::VarRef(&place.root));
+                for key in place.indices() {
+                    open(f, key);
+                }
+            }
             N::Aggregate { input, .. } => open(f, input),
             N::VariantCtor { payload, .. } | N::NominalCtor { payload, .. } => open(f, payload),
             N::Method { candidates, .. } => {
@@ -420,15 +427,10 @@ where
 
             // As above, plus the key: a keyed write's key is an ordinary expression
             // evaluated in the enclosing scope, so its free variables are uses too.
-            N::MutWrite {
-                name_occurrence: _,
-                name,
-                key,
-                value,
-            } => {
-                f(ScopedItem::VarRef(name));
-                if let Some(k) = key {
-                    open(f, k);
+            N::MutWrite { place, value } => {
+                f(ScopedItem::VarRef(&place.root));
+                for key in place.indices() {
+                    open(f, key);
                 }
                 open(f, value);
             }
@@ -668,7 +670,13 @@ where
     use TypedExprNode as N;
     match &mut e.node {
         N::Var(n) => f(ScopedItemMut::VarRef(n)),
-        N::Feed { name, .. } | N::Define { name, .. } | N::MutWrite { name, .. } => {
+        N::Borrow(place) => f(ScopedItemMut::VarRef(&mut place.root)),
+        N::Feed { name, .. }
+        | N::Define { name, .. }
+        | N::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             f(ScopedItemMut::VarRef(name));
         }
         N::Begin { .. } => {
@@ -706,7 +714,6 @@ where
         | N::Cast { .. }
         | N::BinOp { .. }
         | N::UnaryOp(..)
-        | N::Borrow(_)
         | N::Aggregate { .. }
         | N::VariantCtor { .. }
         | N::NominalCtor { .. }
@@ -779,7 +786,7 @@ mod tests {
                 var("r"),
             ),
             node(N::UnaryOp(crate::ccl::UnaryOpKind::Neg, Box::new(var("u")))),
-            TypedExpr::borrow(var("borrowed")),
+            TypedExpr::borrow(Place::whole("borrowed", Occurrence::mint())),
             TypedExpr::lambda("p", Occurrence::mint(), Type::Hole, var("p")),
             node(N::Aggregate {
                 input: Box::new(var("agg")),
@@ -878,9 +885,7 @@ mod tests {
                 value: Box::new(var("dv")),
             }),
             node(N::MutWrite {
-                name_occurrence: Occurrence::mint(),
-                name: Name::raw("m"),
-                key: None,
+                place: Place::whole(Name::raw("m"), Occurrence::mint()),
                 value: Box::new(var("mv")),
             }),
             node(N::Proj(ProjKey::Index(0))),

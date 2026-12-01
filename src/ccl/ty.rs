@@ -6956,6 +6956,25 @@ fn cmp_pattern_heads(
     }
 }
 
+fn cmp_places_modulo_ty_slots(
+    a: &crate::ccl::place::Place,
+    b: &crate::ccl::place::Place,
+    pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) -> std::cmp::Ordering {
+    use crate::ccl::place::Projection::{Field, Index};
+    use std::cmp::Ordering::{Greater, Less};
+    cmp_paired_refs(pairs, &a.root, &b.root)
+        .then_with(|| a.path.len().cmp(&b.path.len()))
+        .then_with(|| {
+            first_unequal(a.path.iter().zip(&b.path).map(|(x, y)| match (x, y) {
+                (Field { key: x, .. }, Field { key: y, .. }) => x.cmp(y),
+                (Index(x), Index(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+                (Field { .. }, Index(_)) => Less,
+                (Index(_), Field { .. }) => Greater,
+            }))
+        })
+}
+
 /// Recursive worker for [`cmp_term_modulo_ty_slots`].
 fn cmp_term_modulo_ty_slots_go(
     a: &TypedExpr,
@@ -6967,7 +6986,7 @@ fn cmp_term_modulo_ty_slots_go(
     match (&a.node, &b.node) {
         (N::Lit(x), N::Lit(y)) => x.cmp(y),
         (N::Var(x), N::Var(y)) => cmp_paired_refs(pairs, x, y),
-        (N::Borrow(x), N::Borrow(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+        (N::Borrow(x), N::Borrow(y)) => cmp_places_modulo_ty_slots(x, y, pairs),
         (N::Builtin(x), N::Builtin(y)) => cmp_builtins(x, y),
         (
             N::TraitFn {
@@ -7116,21 +7135,14 @@ fn cmp_term_modulo_ty_slots_go(
         }),
         (
             N::MutWrite {
-                name_occurrence: _,
-                name: n1,
-                key: k1,
+                place: p1,
                 value: v1,
             },
             N::MutWrite {
-                name_occurrence: _,
-                name: n2,
-                key: k2,
+                place: p2,
                 value: v2,
             },
-            // The written name is a *use* of the binder the introduction made, so it
-            // resolves through the pairing exactly as a `Feed`/`Define` name does.
-        ) => cmp_paired_refs(pairs, n1, n2)
-            .then_with(|| cmp_optional_terms(k1.as_deref(), k2.as_deref(), pairs))
+        ) => cmp_places_modulo_ty_slots(p1, p2, pairs)
             .then_with(|| cmp_term_modulo_ty_slots_go(v1, v2, pairs)),
         (
             N::Begin {

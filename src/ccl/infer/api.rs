@@ -3991,7 +3991,7 @@ fn exclusive_borrows(
     }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
         let parts = parts(argument);
-        let mut borrowed: Vec<&Name> = Vec::new();
+        let mut borrowed: Vec<&crate::ccl::place::Place> = Vec::new();
         let mut twice = |name: &Name| {
             errors.push(LocatedInferError::new(
                 InferError::Place {
@@ -4003,20 +4003,21 @@ fn exclusive_borrows(
         };
         for part in &parts {
             if let TypedExprNode::Borrow(place) = &part.node
-                && let TypedExprNode::Var(name) = &place.node
-                && places.get(name).is_some_and(|kind| kind.is_exclusive())
+                && places
+                    .get(&place.root)
+                    .is_some_and(|kind| kind.is_exclusive())
             {
-                if borrowed.contains(&name) {
-                    twice(name);
+                if borrowed.iter().any(|earlier| earlier.may_overlap(place)) {
+                    twice(&place.root);
                 } else {
-                    borrowed.push(name);
+                    borrowed.push(place);
                 }
             }
         }
         if let Some(capabilities) = function_capabilities(&function.ty) {
-            for name in &borrowed {
-                if capabilities.names(name) {
-                    twice(name);
+            for place in &borrowed {
+                if capabilities.names(&place.root) {
+                    twice(&place.root);
                 }
             }
         }
@@ -4026,8 +4027,8 @@ fn exclusive_borrows(
         {
             let mut names = Vec::new();
             reached(&part.ty, &mut names);
-            if let Some(name) = borrowed.iter().find(|b| names.contains(b)) {
-                twice(name);
+            if let Some(place) = borrowed.iter().find(|b| names.contains(&b.root)) {
+                twice(&place.root);
             }
         }
     }
@@ -4078,7 +4079,11 @@ mod tests {
             history.clone(),
             callback,
         );
-        let loan = Expr::borrow(Expr::var(&counter).with_ty(history.clone()));
+        let loan = Expr::borrow(crate::ccl::place::Place::whole(
+            &counter,
+            Occurrence::mint(),
+        ))
+        .with_ty(history.clone());
         let call = Expr::apply(loan, maker).with_ty(result);
         let body = Expr::expr_stmt(call, unit());
         let program = Expr::mut_decl(

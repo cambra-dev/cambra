@@ -531,12 +531,9 @@ fn emit_node_inner(
         // Instantiation is a no-op for the monomorphic accumulator bindings
         // lowering produces (a polymorphic init would under-constrain the
         // write and surface as `UnresolvedInfer`).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => {
+        TypedExprNode::MutWrite { place, value } => {
+            use crate::ccl::place::Projection;
+            let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
             ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
             ctx.record_transactional_access(name);
@@ -559,9 +556,10 @@ fn emit_node_inner(
             // between two mutable variables writes `a`'s current value into `b`.
             // The key is an ordinary value position, like the written value: a mutable
             // variable mentioned there reads rather than lending its place along.
-            let key_ty = match key {
-                Some(k) => Some(emit_value_read(k, ctx)?),
-                None => None,
+            let key_ty = match place.path.as_mut_slice() {
+                [Projection::Index(key)] => Some(emit_value_read(key, ctx)?),
+                [] => None,
+                _ => unreachable!("lowering emits only whole or single-index writes"),
             };
             let value_ty = emit_value_read(value, ctx)?;
             ctx.note_handed_out(name, &value_ty, false);
@@ -574,7 +572,7 @@ fn emit_node_inner(
             // value variable, and a positive-position read intersects refinement sets.
             // Across the values one write takes — a write in a loop, once per iteration —
             // the edge joins over the binders it crosses (`require_contribution`).
-            match key {
+            match key_ty {
                 None => ctx.require_contribution(name, &value_ty, mut_val, &|| {
                     format!("write to mutable variable `{write_label}`")
                 })?,
@@ -1579,8 +1577,12 @@ pub(super) fn emit_apply<C: Typing>(
         _ => "this call".to_string(),
     };
     // A borrow's place is what a dependent codomain reads.
+    let borrowed_term;
     let argument_term = match &argument.node {
-        TypedExprNode::Borrow(place) => &**place,
+        TypedExprNode::Borrow(place) => {
+            borrowed_term = place.whole_term(argument.ty.clone());
+            &borrowed_term
+        }
         _ => argument,
     };
     let applied = ctx.apply(
@@ -1648,52 +1650,32 @@ fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), 
 /// parameter that borrows, or a path from one, `s.items` or `xs[i]`, and lowering lends nothing
 /// else (`lower::exprs::lower_call_arg`). A value is never lent, and lending a path from a place
 /// is planned (`docs/chl-spec.md`, "Places and values"), so a borrow lends a whole place variable.
-fn emit_borrow<C: Typing>(place: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
-    let Some(root) = path_root(place) else {
-        // Recovery can leave an error placeholder under a borrow's path.
-        return ctx.subexpr(place);
-    };
-    let node = place.node_id();
+fn emit_borrow(
+    place: &crate::ccl::place::Place,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
+    let root = &place.root;
     let refuse = |defect| {
         Err(LocatedInferError::new(
             InferError::Place {
                 name: root.source_spelling().unwrap_or_default().to_string(),
                 defect,
             },
-            node,
+            place.occurrence.id(),
         ))
     };
-    if !matches!(place.node, TypedExprNode::Var(_)) {
-        return refuse(if ctx.binds_place(&root) {
+    if !place.is_whole() {
+        return refuse(if ctx.binds_place(root) {
             crate::ccl::infer::PlaceDefect::BorrowsPartOfAPlace
         } else {
             crate::ccl::infer::PlaceDefect::BorrowsAValue
         });
     }
-    let ty = ctx.subexpr(place)?;
-    // A parameter that borrows has no place type yet where its body is emitted.
-    if !ty.is_place() && !(matches!(ty, Type::Infer(_)) && ctx.binds_place(&root)) {
+    let ty = ctx.instantiate_binding(root)?;
+    if !ty.is_place() && !(matches!(ty, Type::Infer(_)) && ctx.binds_place(root)) {
         return refuse(crate::ccl::infer::PlaceDefect::BorrowsAValue);
     }
     Ok(ty)
-}
-
-/// The variable the path `e` starts from: `e` itself, the target of a projection `𝑟.𝑓`, or
-/// the collection of a lookup `𝑥𝑠[𝑘]`, which lowers to the collection applied to the key or,
-/// checked, to `lookup?` applied to the pair.
-fn path_root(e: &Expr) -> Option<Name> {
-    match &e.node {
-        TypedExprNode::Var(name) => Some(name.clone()),
-        TypedExprNode::Apply { function, argument } => match &function.node {
-            TypedExprNode::Proj(_) => path_root(argument),
-            TypedExprNode::Builtin(crate::ccl::Builtin::LookupChecked) => match &argument.node {
-                TypedExprNode::Tuple(pair) => path_root(pair.first()?),
-                _ => None,
-            },
-            _ => path_root(function),
-        },
-        _ => None,
-    }
 }
 
 /// Check a call's borrows against its parameters, one argument per parameter: the argument
@@ -1723,14 +1705,12 @@ fn borrowed_arguments<C: Typing>(
         let param = params.as_ref().and_then(|ps| ps.get(j));
         match &part.node {
             TypedExprNode::Borrow(place) => {
-                let TypedExprNode::Var(name) = &place.node else {
-                    continue;
-                };
+                let name = &place.root;
                 // A declared place's type is known where it is borrowed. One still unknown
                 // here is a borrowed parameter forwarded before inference settles its kind,
                 // and a parameter's reads and writes are its caller's, so the forwarding call
                 // records none.
-                let borrowed = place
+                let borrowed = part
                     .ty
                     .as_place()
                     .or_else(|| param.and_then(Type::as_place));
@@ -3305,9 +3285,7 @@ fn scoped_group<C: Typing, R>(
 fn feed_places(defer: &Name, body: &Expr) -> Vec<NodeId> {
     fn lends(defer: &Name, argument: &Expr) -> bool {
         match &argument.node {
-            TypedExprNode::Borrow(place) => {
-                matches!(&place.node, TypedExprNode::Var(name) if name == defer)
-            }
+            TypedExprNode::Borrow(place) => &place.root == defer,
             TypedExprNode::Tuple(parts) => parts.iter().any(|part| lends(defer, part)),
             TypedExprNode::Let { body, .. } => lends(defer, body),
             _ => false,

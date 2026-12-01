@@ -2943,8 +2943,11 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             coalesce_node(solver, left, level, ctx);
             coalesce_node(solver, right, level, ctx);
         }
-        TypedExprNode::UnaryOp(_, inner) | TypedExprNode::Borrow(inner) => {
-            coalesce_node(solver, inner, level, ctx)
+        TypedExprNode::UnaryOp(_, inner) => coalesce_node(solver, inner, level, ctx),
+        TypedExprNode::Borrow(place) => {
+            for key in place.indices_mut() {
+                coalesce_node(solver, key, level, ctx);
+            }
         }
         TypedExprNode::Lambda { params, body } => {
             // Before the body reads the parameters. In a walk whose types are dropped, an
@@ -3289,8 +3292,8 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // survives inference silently: the pre-desugar wall tolerates residual `Infer`
         // (`collect_type_errors`, [`Strictness`]), so it surfaces only once a later phase
         // reads the slot and puts the type somewhere reachable.
-        TypedExprNode::MutWrite { key, value, .. } => {
-            if let Some(key) = key {
+        TypedExprNode::MutWrite { place, value } => {
+            for key in place.indices_mut() {
                 coalesce_node(solver, key, level, ctx);
             }
             coalesce_node(solver, value, level, ctx);

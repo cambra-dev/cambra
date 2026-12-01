@@ -1048,7 +1048,12 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     // `emit_lambda`), taken before the walk borrows the node.
     let recorded_ty = expr.ty.clone();
     let ty = match &mut expr.node {
-        TypedExprNode::Borrow(place) => ctx.subexpr(place)?,
+        TypedExprNode::Borrow(place) => {
+            for key in place.indices_mut() {
+                ctx.subexpr(key)?;
+            }
+            ctx.subexpr(&mut place.whole_term(recorded_ty.clone()))?
+        }
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")
         }
@@ -1250,8 +1255,8 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
         // A write checks its value subtree and, for a keyed write, its key: both are
         // ordinary value positions, and the key's type reaches no other slot.
-        TypedExprNode::MutWrite { key, value, .. } => {
-            if let Some(key) = key {
+        TypedExprNode::MutWrite { place, value } => {
+            for key in place.indices_mut() {
                 ctx.subexpr(key)?;
             }
             ctx.subexpr(value)?;

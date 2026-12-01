@@ -2829,8 +2829,8 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 bound.pop();
                 bound.pop();
             }
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(key) = key {
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices() {
                     rec(key, bound, out);
                 }
                 rec(value, bound, out);
@@ -4234,9 +4234,7 @@ mod tests {
     #[should_panic(expected = "a For/MutWrite/Begin reached channelize")]
     fn marker_in_statement_effect_panics() {
         let write = Expr::new(TypedExprNode::MutWrite {
-            name_occurrence: Occurrence::mint(),
-            name: Name::raw("x"),
-            key: None,
+            place: crate::ccl::place::Place::whole(Name::raw("x"), Occurrence::mint()),
             value: Box::new(lit(1)),
         });
         let _ = run(Expr::expr_stmt(write, lit(0)));

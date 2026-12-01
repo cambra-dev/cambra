@@ -10,6 +10,7 @@ use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
+use crate::ccl::place::Place;
 use crate::ccl::ty::RenderCtx;
 use smol_str::SmolStr;
 use std::{
@@ -766,7 +767,10 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
     let own = expr.own_capabilities.set_in(vars);
     // A construct with an effect of its own has it.
     let stated = match &expr.node {
-        N::MutWrite { name, .. } => {
+        N::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } => {
             own.causes.contains(&Effect::Write(name.clone()))
                 || own.causes.contains(&Effect::WriteTxn(name.clone()))
         }

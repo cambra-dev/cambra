@@ -326,7 +326,9 @@ impl ChildKind {
             OccurrenceOf::Binder(_) => ChildKind::Binder,
             OccurrenceOf::Annotation(_) => ChildKind::Annotation,
             OccurrenceOf::Use(_) => ChildKind::Use,
-            OccurrenceOf::Label(_) | OccurrenceOf::Tag { .. } => ChildKind::Label,
+            OccurrenceOf::Label(_) | OccurrenceOf::Tag { .. } | OccurrenceOf::Projection(_) => {
+                ChildKind::Label
+            }
             OccurrenceOf::Head(_) => ChildKind::Head,
         }
     }
@@ -662,6 +664,7 @@ fn occurrence_entry(
             format!("Label({})", entry.label),
             entry.value.ty.to_string(),
         ),
+        OccurrenceOf::Projection(key) => (format!("Projection({key})"), Type::Hole.to_string()),
         OccurrenceOf::Tag { tag, payload } => (format!("Label({tag})"), payload.ty.to_string()),
         OccurrenceOf::Head(pattern) => {
             let head = match &pattern.head {
