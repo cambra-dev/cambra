@@ -258,6 +258,8 @@ impl ScopePipeline {
 /// A scope's settlement: its body's members, fixed when the plan attaches the body.
 struct LocalSteps {
     scope: Arc<Scope>,
+    /// The body's offers, which a check updates once it has released the body's store.
+    offers: Offers,
     request: PipelineId,
     step: PipelineId,
     chains: Vec<PipelineId>,
@@ -351,6 +353,7 @@ impl ScopeSteps {
                 connected.push(scope.with_body(|body| {
                     LocalSteps {
                         scope: scope.clone(),
+                        offers: body.offers.clone(),
                         request: body.attached().pipeline,
                         step: body.attached().step,
                         chains: body
@@ -669,6 +672,27 @@ impl LocalSteps {
         };
         let admitted = self.scope.admit(dispatcher, &mut store);
         let body = self.scope.body_in(&mut store);
+        let redelivered = match body.redelivery_waits() {
+            true => body.ready_redelivered(dispatcher),
+            false => Vec::new(),
+        };
+        if !redelivered.is_empty() {
+            // A round's packages are queued once the scope has released its store
+            // (`RoundWork::queue`), and the body's step waits until they are removed.
+            drop(store);
+            let queued: Vec<(usize, PipelineId)> = redelivered
+                .iter()
+                .map(|(at, reader, _)| (*at, *reader))
+                .collect();
+            for (_, reader, row) in redelivered {
+                dispatcher.queue_for(reader, &row);
+            }
+            self.offers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_redelivered(&queued);
+            return true;
+        }
         if !publishing || dispatcher.outstanding(self.step) != 0 {
             return admitted;
         }

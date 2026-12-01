@@ -778,6 +778,21 @@ impl Dispatcher {
         self.advance();
     }
 
+    /// Whether `reader` reads `read`, directly or through the pipelines it reads.
+    pub(super) fn reads_through(&self, reader: PipelineId, read: PipelineId) -> bool {
+        let mut seen = vec![false; self.infos.len()];
+        let mut stack = self.infos[reader.0].reads.clone();
+        while let Some(p) = stack.pop() {
+            if p == read.0 {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[p], true) {
+                stack.extend(&self.infos[p].reads);
+            }
+        }
+        false
+    }
+
     /// Whether `pipeline` is a source, one that reads no pipeline.
     pub(crate) fn is_source(&self, pipeline: PipelineId) -> bool {
         self.infos[pipeline.0].reads.is_empty()
@@ -2097,6 +2112,9 @@ enum Target<'d> {
     /// Records each entry the push reaches, for a planner that reads a pusher's routes
     /// ([`Landing::route`]).
     Route { routes: Vec<Route> },
+    /// Offers each region that reaches the entry in front of a nested loop drive's source to that
+    /// loop's scope, as a delivery does, and queues and wakes nothing ([`Landing::offer`]).
+    Offer,
 }
 
 /// A region that reached an [`Entry`] during planning or startup.
@@ -2118,13 +2136,27 @@ impl Landing<'_> {
                         .is_none_or(|from| from.contains(&self.from))
             }
             Target::Startup(dispatcher, _) => dispatcher.infos[pipeline.0].ingress.is_none(),
-            Target::Probe(_) | Target::Route { .. } => true,
+            Target::Probe(_) | Target::Route { .. } | Target::Offer => true,
         }
     }
 
     /// Whether consumers should process this notification as an actual delivery.
     pub(crate) fn is_delivery(&self) -> bool {
         matches!(self.target, Target::Queue { .. } | Target::Startup(..))
+    }
+
+    /// Whether a region that reaches the entry in front of a nested loop drive's source is offered
+    /// to that loop's scope: a delivery's, or an [`offer`](Self::offer)'s.
+    fn offers_to_scope(&self) -> bool {
+        self.records_delivery()
+    }
+
+    /// Whether a consumer that pairs or gates its inputs records the region as delivered and cuts
+    /// what it passes on by its record: a delivery's, and an [`offer`](Self::offer)'s. An offer
+    /// replays what holders pushed before, so a scope it reaches sees only what each gate's inputs
+    /// have all delivered. A probe and a route walk state what is decided and are cut by nothing.
+    pub(crate) fn records_delivery(&self) -> bool {
+        self.is_delivery() || matches!(self.target, Target::Offer)
     }
 
     fn new(target: Target<'_>, from: usize) -> Landing<'_> {
@@ -2211,11 +2243,17 @@ impl Landing<'_> {
         Landing::new(Target::Route { routes: Vec::new() }, usize::MAX)
     }
 
+    /// A landing that offers a nested loop's scope the rows its drive's source states, which the
+    /// source pushed before (`Body::offer_stated_rows`). It queues no package and wakes no scope.
+    fn offer() -> Landing<'static> {
+        Landing::new(Target::Offer, usize::MAX)
+    }
+
     /// Arrivals recorded by a probe or during startup.
     pub(crate) fn arrivals(self) -> Vec<Arrival> {
         match self.target {
             Target::Probe(arrivals) | Target::Startup(_, arrivals) => arrivals,
-            Target::Queue { .. } | Target::Route { .. } => {
+            Target::Queue { .. } | Target::Route { .. } | Target::Offer => {
                 panic!("only probe and startup landings record arrivals")
             }
         }
@@ -2257,6 +2295,7 @@ impl Landing<'_> {
                 routes.push(Route { pipeline: reader });
                 return;
             }
+            Target::Offer => return,
         };
         let (from, r) = (self.from, reader.0);
         let guard = &dispatcher.rows_named(r, guard);
@@ -2295,7 +2334,7 @@ impl Landing<'_> {
             Target::Queue { dispatcher, .. } | Target::Startup(dispatcher, _) => {
                 dispatcher.ensure(false, || message)
             }
-            Target::Probe(_) | Target::Route { .. } => {
+            Target::Probe(_) | Target::Route { .. } | Target::Offer => {
                 panic!("{message}")
             }
         }
@@ -2490,7 +2529,7 @@ impl Consumer for Entry {
             return;
         }
         // In front of a drive's source, a push offers its keys to the scope the drive runs in.
-        if landing.is_delivery()
+        if landing.offers_to_scope()
             && let Some((offers, input)) = &*self
                 .completes
                 .read()
@@ -2500,7 +2539,7 @@ impl Consumer for Entry {
             let mut offered = offers.lock().unwrap_or_else(PoisonError::into_inner);
             offered.offer(guard);
         }
-        if landing.is_delivery()
+        if landing.offers_to_scope()
             && let Some(inline) = &self.inline
         {
             inline.notify(region, landing);
