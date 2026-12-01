@@ -5614,7 +5614,9 @@ written too, with no item and neither clause open, since a written type's clause
 bound of the items over each clause without a hole (`InferCtx::normalize_capabilities`). A stated
 `Raise(𝑇)` bounds by subtyping, since `Raise` is covariant: an upper bound admits a `Raise(𝑆)` with
 𝑆 a subtype of a 𝑇 it states (`Upper::admits`), checked once inference is done and the types
-resolve. `uniquify` resolves the variables a clause names in the scope the clause is written in, and
+resolve. Where the bound states one raise over variables, a `Raise(𝑆)` arriving at the variable
+draws `𝑆 <: 𝑇` (`raise_meets_bound`), as an obligation draws an edge when a contribution reaches
+its operand, so the check does not depend on whether `𝑆` or what else reaches `𝑇` arrived first. `uniquify` resolves the variables a clause names in the scope the clause is written in, and
 `Typing::check_written` refuses one that names no variable of the kind its item takes
 (`InferError::ClauseNamesNoVariable`). The Check mode reads no capabilities, and normalizes a
 written clause to none.

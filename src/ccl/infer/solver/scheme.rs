@@ -1079,6 +1079,21 @@ impl Copied for Capabilities {
                 .into_iter()
                 .map(|r| freshen_requirement(solver, lim, &r, target, cache))
                 .collect();
+            // A raise the bound admits is at the use's types, as the copy's own raises are.
+            upper.set.causes = upper
+                .set
+                .causes
+                .into_iter()
+                .map(|e| match e {
+                    crate::ccl::capabilities::Effect::Raise(raised) => {
+                        let ty = freshen_above(solver, lim, &raised.ty, target, cache);
+                        crate::ccl::capabilities::Effect::Raise(
+                            raised.instantiated(ty, cache.use_at),
+                        )
+                    }
+                    other => other,
+                })
+                .collect();
             for param in std::mem::take(&mut upper.set.params) {
                 if !param.except.is_empty() {
                     let every = crate::ccl::capabilities::Every::of_direction(param.of_causes)

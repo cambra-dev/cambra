@@ -2817,11 +2817,64 @@ fn note_try_steps(solver: &mut Solver, chain: &Chain) {
 
 /// `entry`, arrived at `target`, held there and pushed on along the edges out of it. An entry
 /// already held carries nothing new, which also ends a cycle.
+/// A raise arriving at `var` is below the raise `var`'s bound states over variables: `Raise` is
+/// covariant, so `Raise(𝑆)` within a stated `Raise(𝑇)` is `𝑆 <: 𝑇`, drawn as the raise arrives, as
+/// an obligation draws an edge when a contribution reaches its operand
+/// (`src/ccl/design/type-inference.md`, "Written clauses"). The bound's check then reads `𝑇` with
+/// `𝑆` below it, whichever arrived first. Only where one stated raise holds a variable and no
+/// other stated raise takes `𝑆`: with several, which one `𝑆` is below is not decided here, and the
+/// check reads each as it resolves.
+fn raise_meets_bound(solver: &mut Solver, var: &CapabilityVar, item: &Capability) {
+    let Capability::Causes(Effect::Raise(raised)) = item else {
+        return;
+    };
+    let holds_var =
+        |t: &crate::ccl::Type| t.holds_type(&|t| matches!(t, crate::ccl::Type::Infer(_)));
+    for upper in var.uppers(solver).iter().filter(|u| u.of_causes) {
+        let stated: Vec<&Raised> = upper
+            .set
+            .causes
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Raise(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let (open, closed): (Vec<&Raised>, Vec<&Raised>) =
+            stated.into_iter().partition(|r| holds_var(&r.ty));
+        let [target] = open.as_slice() else {
+            continue;
+        };
+        let sub = |solver: &mut Solver, below: &crate::ccl::Type, above: &crate::ccl::Type| {
+            crate::ccl::infer::solver::constrain::constrain_subtype_in(
+                solver,
+                below,
+                above,
+                &mut crate::ccl::infer::solver::constrain::ConstrainCache::new()
+                    .without_capabilities(),
+                &crate::ccl::infer::solver::smt::NoScope,
+            )
+            .is_ok()
+        };
+        // A raise a stated raise without variables takes is no constraint on the other.
+        if !closed.is_empty()
+            && (holds_var(&raised.ty) || closed.iter().any(|c| sub(solver, &raised.ty, &c.ty)))
+        {
+            continue;
+        }
+        // A raise the bound cannot take is the check's to report.
+        let _ = sub(solver, &raised.ty, &target.ty);
+    }
+}
+
 fn push_into(solver: &mut Solver, target: &Rc<CapabilityVar>, entry: Pushed) {
     let mut work = vec![(Rc::clone(target), entry)];
     while let Some((target, entry)) = work.pop() {
         if !target.state_mut(solver).record_pushed(entry.clone()) {
             continue;
+        }
+        if let Pushed::Item(arrived, _) = &entry {
+            raise_meets_bound(solver, &target, &arrived.item);
         }
         for (after, chain) in target.out_edges(solver) {
             if let Some(arrived) = entry.across(solver, &chain, &after) {
@@ -3283,6 +3336,7 @@ impl CapabilityVar {
             "a capability enters only a variable whose telescope binds its named place"
         );
         if self.state_mut(solver).own.insert(capability.clone()) {
+            raise_meets_bound(solver, self, &capability.item);
             self.push_own(solver, Pushed::Item(capability, Rc::from(Vec::new())));
         }
     }
