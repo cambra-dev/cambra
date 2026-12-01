@@ -2333,6 +2333,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zip_releases_a_deleted_variant_item_under_its_logical_record_row() {
+        use crate::{ccl::TagMap, interpreter::UnionArmTile};
+        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let items = Tiling::data_function(Extent::uint_range(16), int.clone());
+        let variant = Tiling::Union(TagMap::from_positional(vec![items]));
+        let record = Tiling::Record([("id".into(), int), ("variant".into(), variant)].into());
+        let input = Tiling::data_function(Extent::uint_range(16), record.clone());
+        let output = Tiling::data_function(
+            Extent::uint_range(16),
+            Tiling::Record([("a".into(), record.clone()), ("b".into(), record)].into()),
+        );
+        let mut missing = BitSet::new();
+        missing.insert(0);
+        let mut deleted = BitSet::new();
+        deleted.insert(0);
+        let tile = Tile::data_function(
+            ColumnValue::UInts(vec![7, 8]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
+                    (
+                        "variant".into(),
+                        Tile::Union(TagMap::from_positional(vec![UnionArmTile {
+                            rows: vec![0],
+                            tile: Tile::data_function(
+                                ColumnValue::UInts(vec![3]),
+                                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                                Predicate::False,
+                                deleted,
+                            ),
+                        }])),
+                    ),
+                ]
+                .into(),
+                absent: [("variant".into(), missing)].into(),
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert!(validate_tile(&tile));
+        let path = Predicate::qualified(
+            Predicate::point(Value::UInt(8)),
+            Predicate::point(Value::UInt(3)),
+        );
+        let expected = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("id".into(), TileGuard::Scalar(Predicate::False)),
+                (
+                    "variant".into(),
+                    TileGuard::Union(TagMap::from_positional(vec![TileGuard::Function(
+                        FunctionGuard::Domain(path),
+                    )])),
+                ),
+            ]
+            .into(),
+        ))));
+        assert_eq!(tile.deleted_keys_guard(), Some(expected.clone()));
+        let (a, log) = ReleaseSpy::new(tile.clone(), input.clone());
+        let (b, _) = ReleaseSpy::new(tile, input.clone());
+        let mut zip = ZipProducer {
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output),
+            names: vec!["a".into(), "b".into()],
+            inputs: vec![Box::new(a), Box::new(b)],
+        };
+        zip.read_in_pipeline(output.universal_guard());
+        zip.release(output.empty_guard());
+        let released = log
+            .read()
+            .unwrap()
+            .iter()
+            .fold(input.empty_guard(), |all, g| all.union(g));
+        assert_eq!(released, expected);
+    }
+
     // ── ZipProducer: asymmetric per-branch presence ────────────────────────
 
     #[test]

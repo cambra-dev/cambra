@@ -152,7 +152,7 @@ pub enum Tile {
     Scalar(ColumnValue),
     /// A record of tiles, one per field, standing over the same rows.
     ///
-    /// `absent` records absent scalar, accumulator, and store fields by row; each affected column
+    /// `absent` records absent scalar, accumulator, store, and tagged fields by row; each affected column
     /// holds the remaining cells in row order. Sibling collections may keep those rows open.
     /// A field without an `absent` entry has a cell at every row, or at none before arrival.
     /// See `src/interpreter/design-operators.md`, "The release contract".
@@ -3279,12 +3279,23 @@ impl Tile {
                 }
                 (!arms.is_empty()).then(|| TileGuard::flatten_or(arms))
             }
-            // Only a scalar field holds no cell at a row, and a scalar holds no deleted row, so
-            // every field that names one stands at every row the record does.
-            Tile::Record { fields, .. } => {
+            Tile::Record { fields, absent } => {
                 let named: HashMap<&SmolStr, TileGuard> = fields
                     .iter()
-                    .filter_map(|(name, field)| Some((name, field.deleted_guard_under(row_paths)?)))
+                    .filter_map(|(name, field)| {
+                        let guard = if let Some(missing) = absent.get(name) {
+                            let paths: Vec<_> = row_paths
+                                .iter()
+                                .enumerate()
+                                .filter(|(row, _)| !missing.contains(*row))
+                                .map(|(_, path)| path.clone())
+                                .collect();
+                            field.deleted_guard_under(&paths)
+                        } else {
+                            field.deleted_guard_under(row_paths)
+                        };
+                        Some((name, guard?))
+                    })
                     .collect();
                 (!named.is_empty()).then(|| {
                     TileGuard::Record(

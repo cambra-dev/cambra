@@ -2718,6 +2718,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_rebuilt_reader_acknowledges_only_its_inherited_variant_arm_on_startup() {
+        let tiling = Tiling::Union(crate::ccl::TagMap::from_positional(vec![
+            positions(),
+            positions(),
+        ]));
+        let guard = TileGuard::Union(crate::ccl::TagMap::from_positional(vec![
+            released_through(4),
+            positions().empty_guard(),
+        ]));
+        let want = Projection::of(&guard).unwrap();
+        let (op, _, _) = test_helpers::ProjectionSpyOp::new(tiling.empty_tile(), tiling.clone());
+        let fan = FanOut::new(Arc::new(op));
+        let mut cx = SubscribeContext::new();
+        let old = a_reader();
+        let (first, _) = read_recorded(&fan, &tiling, old, None, &Arrivals::new(), &mut cx);
+        first.release(guard.clone());
+        fan.reopen();
+        drop(first);
+        let arrivals = Arrivals::new();
+        let (replacement, _) =
+            read_recorded(&fan, &tiling, a_reader(), Some(old), &arrivals, &mut cx);
+        fan.settle_handover();
+        let (consumer, pending) = replacement
+            .inherited_completion()
+            .expect("startup has work without a new row");
+        assert_eq!(pending, want);
+        crate::interpreter::dispatcher::notify_for_test(&*consumer, &pending);
+        assert_eq!(arrivals.take(), want);
+        replacement.release(guard);
+        assert!(replacement.inherited_completion().is_none());
+    }
+
     /// A slot that died before the handover retires with what the fan-out reclaimed since, and
     /// its replacement starts there. Its reader never received those rows, so the replacement
     /// announces only what the dead slot released itself.

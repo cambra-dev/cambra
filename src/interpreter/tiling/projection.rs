@@ -179,11 +179,25 @@ impl Projection {
                     Self::Nothing,
                 )
             }
-            TileGuard::Record(_) => within_of_cells(guard, CurryLevel::new(depth - 1), |part| {
-                Some(Self::released_keys_at(part, tiling, 0))
-            })
-            .expect("released record keys lie within their enclosing rows"),
-            TileGuard::Scalar(_) | TileGuard::Aggregation(_) | TileGuard::Union(_) => Self::Nothing,
+            TileGuard::Union(arms) if depth == 0 => {
+                let Tiling::Union(types) = tiling else {
+                    unreachable!("variant release without variant tiling")
+                };
+                Self::of_arms(arms.map(|tag, arm| {
+                    Self::released_keys_at(
+                        arm,
+                        types.get(tag).expect("guard arm belongs to its tiling"),
+                        0,
+                    )
+                }))
+            }
+            TileGuard::Union(_) | TileGuard::Record(_) => {
+                within_of_cells(guard, CurryLevel::new(depth - 1), |part| {
+                    Some(Self::released_keys_at(part, tiling, 0))
+                })
+                .expect("released keys lie within their enclosing rows")
+            }
+            TileGuard::Scalar(_) | TileGuard::Aggregation(_) => Self::Nothing,
         }
     }
 
@@ -1536,6 +1550,25 @@ impl Tile {
     /// only where it names a key of the tiling's domain. A union's domain carries its tags, so a
     /// statement of the arms past them names no key.
     pub fn within_over(&self, projection: &Projection, tiling: &Tiling) -> Result<(), String> {
+        if let (Projection::Arms(parts), Tile::Union(arms), Tiling::Union(types)) =
+            (projection, self, tiling)
+        {
+            for (tag, arm) in arms.iter() {
+                let part = parts
+                    .get(tag)
+                    .expect("a projection covers the union's tags");
+                if *part == Projection::Nothing && !arm.rows.is_empty() {
+                    return Err(format!(
+                        "the answer holds rows of the unrequested arm {tag:?}"
+                    ));
+                }
+                arm.tile.within_over(
+                    part,
+                    types.get(tag).expect("tile arm belongs to its tiling"),
+                )?;
+            }
+            return Ok(());
+        }
         if projection.names_part_of_values() || matches!(projection, Projection::Or(_)) {
             return self.within_part(projection, tiling);
         }
@@ -2373,6 +2406,31 @@ mod tests {
         };
         assert!(fields["b"].is_empty(), "{guard:?}");
         assert_eq!(Projection::of(&guard), Ok(projection));
+    }
+
+    #[test]
+    fn inherited_variant_keys_keep_their_tag_and_enclosing_row() {
+        let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
+        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tagged = Tiling::Union(TagMap::from_positional(vec![
+            collection(scalar.clone()),
+            scalar,
+        ]));
+        let arm = Projection::of_arms(TagMap::from_positional(vec![
+            Projection::admitting(key(3)),
+            Projection::Nothing,
+        ]));
+        for (tiling, want) in [
+            (tagged.clone(), arm.clone()),
+            (
+                collection(tagged),
+                Projection::within(CurryLevel::OUTERMOST, key(7), arm),
+            ),
+        ] {
+            let guard = want.guard(&tiling);
+            assert!(guard.check_from(&tiling));
+            assert_eq!(Projection::keys_named_whole(&guard, &tiling), want);
+        }
     }
 
     #[test]
