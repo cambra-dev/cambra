@@ -138,14 +138,16 @@ built on them). Each copy they make follows it, a substitution derived from anot
 the memos of their results key on it. An instantiation of a family keeps the IDs of the template it
 copies: `NominalDecl::instantiate` opens, substitutes and closes the declaration's types with
 `Ids::Kept`, and `generalize::substitute_go` discharges a family parameter's instance with them, as
-`subst::discharge_binders` discharges a family's arguments into its body. A rewrite whose result
-only reaches a message or a check keeps them too: the respelling of an error raised in a dropped
+`subst::discharge_binders` discharges a family's arguments into its body. The following
+rewrites for messages or checks keep them too: the respelling of an error raised in a dropped
 definition (`typecheck_discarded_definition`), and the rename that gives a slot's predicate its
 binder for a check (`check_slot_predicates`). So does a family application delivered to a trait
 obligation in the frame of the variable it reaches (`notify_lower`'s holder edge,
 `deliver_in_frame`, `TraitObligation::redeliver` and `link_watches`), and so do the reductions that
 compute a term's normal form (`ccl_utils::normal_form`), which mint no node a tree holds. Every
-other substitution and conversion duplicates.
+other substitution and conversion duplicates. This includes the generalization performed by
+`generalizes` and the channelize run in `check_predicate_defers`. Both discard the resulting tree;
+no copied node reaches the output.
 
 `copied_at(id, ids)` copies a subtree with the supplied root ID and copies its children as `ids`
 states. Substitution uses it to retain a replaced variable occurrence's identity while copying the

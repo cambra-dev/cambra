@@ -2347,11 +2347,9 @@ impl Subst {
     /// recursively substituted by other entries: `{a ↦ b, b ↦ 0}` maps a to b.
     /// Sequential single-key substitution would have different semantics.
     ///
-    /// Occurrence roots retain IDs and replacement interiors freshen. The
-    /// typedness and capture assertions remain active in release builds.
+    /// Occurrence roots retain IDs; replacement interiors are copied as `ids` states.
+    /// The typedness and capture assertions remain active in release builds.
     /// See `src/ccl/design/provenance.md`, "Duplication", for placement identities.
-    ///
-    /// The terms it puts in place are copied as `ids` says.
     pub fn discharge_env_in_place(
         mut e: TypedExpr,
         env: &HashMap<Name, TypedExpr>,

@@ -547,8 +547,9 @@ the binder's resolved `ty` is the type at which references are bound. See
 `NodeId` tracks provenance, not expression equality: `TypedExpr` comparison ignores it. `duplicate`
 freshens node identities, while `clone_preserving_ids` and `preserve` carry an existing identity
 through a rebuild (`Duplicate`, `src/ccl/expr.rs`). A substitution's in-place replacement keeps the
-occurrence root and freshens copied interiors. Passes that rebuild nodes must decide which
-identities survive so the lowering projection can still attribute diagnostics; see
+occurrence root and copies the replacement's interior as the substitution's `Ids` states. Passes
+that rebuild nodes must decide which identities survive so the lowering projection can still
+attribute diagnostics; see
 [provenance](provenance.md).
 
 ### Type vocabulary
