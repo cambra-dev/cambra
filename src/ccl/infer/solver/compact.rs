@@ -3145,9 +3145,8 @@ type MemoKey = (InferVarId, bool, Vec<FunBinder>, bool, bool);
 /// the position ([`fallback_allowed`]).
 type ComponentKey = (InferVarId, bool, bool);
 
-/// How many rounds [`compact_go`] walks one cyclic component of the bound graph before it
-/// panics. A round merges each member's value into the members its bounds reach, and merging
-/// a value again changes nothing, so a component settles once every value has gone round it.
+/// How many additional rounds a cyclic component may take after allowing one round per member.
+/// A contribution may need to cross one back edge per round.
 pub(super) const COMPONENT_ROUNDS: usize = 64;
 
 /// A memoized [`compact_go`] result, with the index its key was entered at, which says whether
@@ -3174,7 +3173,7 @@ struct CompactState {
     /// The variables being expanded and the cyclic components of the bound graph not yet
     /// finished ([`ComponentWalk`]). A back edge along a bound chain reads the variable's value
     /// in its component's last round.
-    components: ComponentWalk<ComponentKey, CompactType>,
+    components: ComponentWalk<ComponentKey, CompactType, (Vec<FunBinder>, bool, Subst)>,
     /// What each variable compacted to, for one reached again under a substitution that acts
     /// on none of the names below it ([`consulted_below`]). Without it a variable is walked
     /// once per path that reaches it, and a bound graph shares variables freely: constraining
@@ -4390,13 +4389,22 @@ fn compact_go_inner(
             // read along a chain, which the position's opposite-side reading is not part of:
             // a key of its own, expanded below the position.
             let key = (uid, pol, memo_key.3);
+            let context = (
+                memo_key.2.clone(),
+                pos.invariant,
+                if memoizable {
+                    Subst::id()
+                } else {
+                    subst_acc.clone()
+                },
+            );
             let spurious = pos.parents.is_some_and(|p| p.contains(uid));
             if spurious && st.components.expanding(&key) {
                 // A cycle along one bound chain, with no structural intermediary, reads the
                 // variable's value in its component's last round ([`ComponentWalk`]).
                 return st
                     .components
-                    .back_edge(&key)
+                    .back_edge(&key, &context)
                     .unwrap_or_else(CompactType::empty);
             }
             if !spurious
@@ -4418,7 +4426,7 @@ fn compact_go_inner(
                 return CompactType::from_var(placeholder);
             }
             let (bound, index, complete) = loop {
-                st.components.enter(key);
+                st.components.enter(key, &context);
                 let bound = expand_variable(solver, state, pol, subst_acc, pos, st);
                 // A value read by key is uniform, the merge of its bounds' values, each carried
                 // unchanged; one read under a substitution is not ([`ComponentWalk::exit`]).
@@ -4431,7 +4439,7 @@ fn compact_go_inner(
                     Exit::Rerun => {}
                     Exit::Unsettled => panic!(
                         "compaction's values round a cycle of bounds did not settle in \
-                         {COMPONENT_ROUNDS} rounds"
+                         the allowed rounds"
                     ),
                 }
             };
