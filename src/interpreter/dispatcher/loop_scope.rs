@@ -31,20 +31,18 @@ pub(crate) struct InductionRun {
 /// A loop's request and round state, which its request and step handlers advance one at a time
 /// under the scope's own cell (`Scope::Loop` in `scope.rs`).
 #[derive(Default)]
-pub(super) struct LoopSchedule {
-    phase: LoopPhase,
-    request: Option<Request>,
-    /// The position round a request ended with undecided: the next request runs it again first,
-    /// since the drive has emitted its position already ([`complete_round`](InductionStoreProducer::complete_round)).
-    rerun: Option<TileGuard>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum LoopPhase {
+pub(super) enum LoopSchedule {
     /// No request has begun: the first opens the store.
     #[default]
     New,
-    Running,
+    BetweenRounds {
+        /// An emitted position left undecided. The next request retries it first.
+        rerun: Option<TileGuard>,
+    },
+    InRound {
+        request: Request,
+        kind: Round,
+    },
     /// The loop's finish has begun: the body's sources and the step's arrivals are closed.
     Draining,
     /// The step has finished, and with it the loop's pipeline.
@@ -59,7 +57,7 @@ impl LoopSchedule {
         dispatcher: &Dispatcher,
         package: WorkPackage,
     ) {
-        let (done, work) = induction(store).begin_shared(self, dispatcher, package);
+        let (done, work) = induction(store).begin_shared(self, package);
         work.queue(dispatcher);
         induction(store).hold_followers(dispatcher);
         Self::complete(store, dispatcher, done);
@@ -72,16 +70,16 @@ impl LoopSchedule {
         dispatcher: &Dispatcher,
         package: WorkPackage,
     ) {
-        {
+        let (request, outcome) = {
             let mut store = induction(store);
             #[cfg(test)]
             if let Some(probe) = &dispatcher.scope_step_probe {
                 probe(package.pipeline);
             }
-            store.complete_round(self);
-        }
+            store.complete_round(self)
+        };
         dispatcher.acknowledge(package);
-        let (done, work) = induction(store).queue_package_round(self);
+        let (done, work) = induction(store).queue_package_round(self, request, outcome);
         work.queue(dispatcher);
         induction(store).hold_followers(dispatcher);
         Self::complete(store, dispatcher, done);
@@ -98,18 +96,31 @@ impl LoopSchedule {
 
     /// Whether a request is open, whose claim is in flight until its last round steps.
     pub(super) fn has_request(&self) -> bool {
-        self.request.is_some()
+        matches!(self, Self::InRound { .. })
     }
 
     /// The guard of the open round's step package.
     pub(super) fn step_guard(&self) -> Option<&TileGuard> {
-        self.request.as_ref()?.round.as_ref()
+        match self {
+            Self::InRound {
+                kind: Round::Position(guard),
+                ..
+            } => Some(guard),
+            Self::InRound {
+                kind: Round::Closing,
+                request,
+            } => Some(&request.covers),
+            _ => None,
+        }
     }
 
     /// Whether the body's held output is published and its follower hold settled: from the first
     /// request until the step finishes, between requests too, so a nested loop's woken retry runs.
     pub(super) fn publishing(&self) -> bool {
-        matches!(self.phase, LoopPhase::Running | LoopPhase::Draining)
+        matches!(
+            self,
+            Self::BetweenRounds { .. } | Self::InRound { .. } | Self::Draining
+        )
     }
 
     /// The loop's pipeline, once its finish has begun and its step has finished.
@@ -118,11 +129,11 @@ impl LoopSchedule {
         body: &Body,
         dispatcher: &Dispatcher,
     ) -> Option<PipelineId> {
-        if self.phase != LoopPhase::Draining {
+        if !matches!(self, Self::Draining) {
             return None;
         }
         let pipeline = body.finished_pipeline(dispatcher)?;
-        self.phase = LoopPhase::Finished;
+        *self = Self::Finished;
         Some(pipeline)
     }
 }
@@ -184,23 +195,61 @@ impl RoundWork {
 /// the rest here.
 #[derive(Default)]
 pub struct Offered {
-    /// The region of the scope's input offered and not queued yet.
-    pub region: Option<TileGuard>,
-    /// Whether the scope's pipeline closes once everything offered is queued.
-    pub closing: bool,
-    /// Whether the scope's pipeline has closed: a later ask to close it again asks nothing.
-    pub closed: bool,
-    /// Whether the scope's pipeline closes once every pipeline it reads has finished, which an
-    /// admission checks ([`Body::intake`](loop_scope::Body)) and turns into `closing`.
-    after_reads: bool,
+    intake: ScopeInput,
     /// Per inner pipeline, what pushes from outside the body brought it since the last round or
     /// attempt began ([`Entry::wake`]): the next round or attempt queues it there, so the pipeline
     /// reads what grew.
     pub grown: Vec<(PipelineId, TileGuard)>,
-    /// Positions the next request must revisit. Fresh input remains in `region`.
+    /// Positions the next request must revisit. Fresh input stays in the intake.
     retry: Option<Retry>,
     /// A wake that the next decision to park must observe.
     woken: bool,
+}
+
+/// Ordinary requests consume each offered region. A parent-fed loop retains delivery evidence
+/// because the parent can give it the same row again in a closing round.
+enum ScopeInput {
+    Ordinary {
+        pending: Option<TileGuard>,
+        close: IntakeClose,
+    },
+    Parent(Box<ParentRows>),
+}
+
+impl Default for ScopeInput {
+    fn default() -> Self {
+        Self::Ordinary {
+            pending: None,
+            close: IntakeClose::Open,
+        }
+    }
+}
+
+struct ParentRows {
+    input: Tiling,
+    held: Option<TileGuard>,
+    delivered: Option<TileGuard>,
+}
+
+impl ParentRows {
+    /// The held rows the drive's source has delivered, and the rest: a row is ready where the
+    /// source delivered it, and where what is left of it, closed over the scope's input, names no
+    /// position, as a closing round gives a row's remainder past the positions its domain has.
+    /// `None` where no row is held or the source has delivered nothing.
+    fn ready(&self) -> Option<(TileGuard, TileGuard)> {
+        let held = self.held.as_ref()?;
+        let rest = guard_minus(held, self.delivered.as_ref()?).closed_over(&self.input);
+        Some((guard_minus(held, &rest), rest))
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum IntakeClose {
+    #[default]
+    Open,
+    AfterReads,
+    Requested,
+    Closed,
 }
 
 struct Retry {
@@ -210,6 +259,30 @@ struct Retry {
 }
 
 impl Offered {
+    pub(super) fn has_work(&self) -> bool {
+        matches!(
+            self.intake,
+            ScopeInput::Ordinary {
+                pending: Some(_),
+                ..
+            } | ScopeInput::Ordinary {
+                close: IntakeClose::Requested,
+                ..
+            }
+        ) || self.ready_retry().is_some()
+    }
+
+    pub(super) fn offer(&mut self, guard: TileGuard) {
+        let region = match &mut self.intake {
+            ScopeInput::Ordinary { pending, .. } => pending,
+            ScopeInput::Parent(rows) => &mut rows.delivered,
+        };
+        *region = Some(match region.take() {
+            Some(before) => before.union(&guard),
+            None => guard,
+        });
+    }
+
     pub(super) fn wake(&mut self) {
         if let Some(retry) = &mut self.retry
             && !retry.ready
@@ -234,12 +307,11 @@ impl Offered {
 pub type Offers = Arc<Mutex<Offered>>;
 
 /// A scope's inner pipelines: a loop's body ([`InductionRun`]), or a transaction writer's
-/// ([`WriterRun`](super::transaction_scope::WriterRun)). Planning builds them as a graph of their
+/// ([`TransactionRun`](super::transaction_scope::TransactionRun)). Planning builds them as a graph of their
 /// own, which execution appends to the run's shared dispatcher between the scope's own pipeline
 /// and its step (`Execution::attach_body` in `plan.rs`).
 pub(super) struct Body {
-    /// The planned graph, until execution appends it.
-    graph: Option<Dispatcher>,
+    layout: BodyLayout,
     pub(super) members: Vec<Member>,
     /// Each inner pipeline's entries, by local id. While the body runs, every entry is placed at
     /// its pipeline's global id except a source's, which stays unplaced so the source's pushes
@@ -251,21 +323,16 @@ pub(super) struct Body {
     /// The one inner pipeline whose breaker answers `TileProducer::next_position`: a loop's drive,
     /// a writer's transaction driver.
     pub(super) driver: PipelineId,
-    /// Where the body sits in the run's shared dispatcher, once appended.
-    attached: Option<Attached>,
-    /// Whether the inner pipelines' entries are placed at their global ids and the pipelines
-    /// run, which they do from the first request on. Only an attached body activates.
-    active: bool,
     /// What the scope's input offered and the scope has not queued yet: the pushes of the drive's
     /// source, its live arrivals and its start ([`queue_offered`](Self::queue_offered)).
-    offers: Offers,
-    /// Whether the scope is a nested loop's, whose rows the loop around it gives it: what its
-    /// drive's source offers then releases those rows ([`hold_row`](Self::hold_row)) rather than
-    /// being queued itself.
-    rows_from_outer: bool,
-    /// The rows the loop around a nested loop gave it, waiting for its drive's source to deliver
-    /// them.
-    held: Option<TileGuard>,
+    pub(super) offers: Offers,
+}
+
+enum BodyLayout {
+    Planned(Box<Dispatcher>),
+    /// The dispatcher has taken the local graph and is attaching its nested scopes and step.
+    Attaching,
+    Attached(Attached),
 }
 
 /// Where a body sits in the run's shared dispatcher.
@@ -289,43 +356,52 @@ impl Body {
         driver: PipelineId,
     ) -> Self {
         Self {
-            graph: Some(graph),
+            layout: BodyLayout::Planned(Box::new(graph)),
             members,
             placements,
             planned,
             driver,
-            attached: None,
-            active: false,
             offers: Offers::default(),
-            rows_from_outer: false,
-            held: None,
         }
     }
 
     /// The planned graph, for execution to append to the run's dispatcher.
     pub(super) fn take_graph(&mut self) -> Dispatcher {
-        self.graph.take().expect("a body's graph is appended once")
+        let BodyLayout::Planned(graph) = std::mem::replace(&mut self.layout, BodyLayout::Attaching)
+        else {
+            panic!("a body's graph is appended once")
+        };
+        *graph
     }
 
-    /// Record where execution appended the graph: after the scope's pipeline `pipeline`, from
-    /// global id `base`, with the step `step`.
+    /// Install the body entries before a live poll can wake the scope. Source entries
+    /// keep their completion targets and all entries can wake the body.
     pub(super) fn attach(
         &mut self,
+        dispatcher: &Dispatcher,
         pipeline: PipelineId,
         base: usize,
         step: PipelineId,
         hold: HoldGroup,
     ) {
         debug_assert!(
-            self.graph.is_none() && self.attached.is_none(),
+            matches!(self.layout, BodyLayout::Attaching),
             "a body's graph is taken, then attached, once"
         );
-        self.attached = Some(Attached {
+        self.layout = BodyLayout::Attached(Attached {
             pipeline,
             base,
             step,
             hold,
         });
+        for (local, placements) in self.placements.iter().enumerate() {
+            let pipeline = self.global(PipelineId(local));
+            for placement in placements {
+                placement.set((!dispatcher.is_source(pipeline)).then_some(pipeline));
+                placement.set_scope(Some(self.offers.clone()));
+            }
+        }
+        dispatcher.hold_followers(hold);
     }
 
     /// Where the body sits in the run's dispatcher.
@@ -334,24 +410,25 @@ impl Body {
     ///
     /// Before [`attach`](Self::attach): a body is reached through the handlers attaching installs.
     pub(super) fn attached(&self) -> &Attached {
-        self.attached
-            .as_ref()
+        self.attachment()
             .expect("a body is reached once it is attached")
     }
 
-    pub(super) fn is_active(&self) -> bool {
-        self.active
+    fn attachment(&self) -> Option<&Attached> {
+        match &self.layout {
+            BodyLayout::Attached(attached) => Some(attached),
+            _ => None,
+        }
     }
 
-    /// The global id of the inner pipeline `local`; its local id before the body is attached,
-    /// while planning probes the body graph alone.
+    /// The global id of an attached body's inner pipeline.
     pub(super) fn global(&self, local: PipelineId) -> PipelineId {
-        PipelineId(self.attached.as_ref().map_or(0, |attached| attached.base) + local.0)
+        PipelineId(self.attached().base + local.0)
     }
 
     /// The global ids of the inner pipelines, none before the body is attached.
     pub(super) fn pipelines(&self) -> Vec<PipelineId> {
-        match &self.attached {
+        match self.attachment() {
             Some(attached) => (attached.base..attached.base + self.members.len())
                 .map(PipelineId)
                 .collect(),
@@ -359,28 +436,8 @@ impl Body {
         }
     }
 
-    /// Place each inner pipeline's entries at its global id, except a source's. Whether this call
-    /// activated the body: it does so once.
-    pub(super) fn activate(&mut self, dispatcher: &Dispatcher) -> bool {
-        if self.active {
-            return false;
-        }
-        self.active = true;
-        for (local, placements) in self.placements.iter().enumerate() {
-            let pipeline = self.global(PipelineId(local));
-            for placement in placements {
-                placement.set((!dispatcher.is_source(pipeline)).then_some(pipeline));
-                placement.set_scope(Some(self.offers.clone()));
-            }
-        }
-        true
-    }
-
     /// Hold back the pipelines that follow the inner pipelines and the step, once the body runs.
     pub(super) fn hold_followers(&self, dispatcher: &Dispatcher) {
-        if !self.active {
-            return;
-        }
         dispatcher.hold_followers(self.attached().hold);
     }
 
@@ -411,7 +468,7 @@ impl Body {
     /// The scope pipeline once its step has finished. The step reads every inner pipeline and
     /// takes arrivals its scope closes at the finish, so it finishes after all of them.
     pub(super) fn finished_pipeline(&self, dispatcher: &Dispatcher) -> Option<PipelineId> {
-        let attached = self.attached.as_ref()?;
+        let attached = self.attachment()?;
         (dispatcher.states[attached.step.0].phase.load() == Phase::Finished)
             .then_some(attached.pipeline)
     }
@@ -435,10 +492,7 @@ impl Body {
     /// Add `guard`, a region of the scope's input, to what is offered and not queued yet.
     pub(super) fn offer(&self, guard: &TileGuard) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        offered.region = Some(match offered.region.take() {
-            Some(before) => before.union(guard),
-            None => guard.clone(),
-        });
+        offered.offer(guard.clone());
     }
 
     /// Whether a nested loop among the inner pipelines has work the round waits for: a request
@@ -468,56 +522,55 @@ impl Body {
     }
 
     fn has_ready_row_or_retry(&self) -> bool {
-        self.ready_rows()
-            .is_some_and(|(ready, _)| !ready.is_empty())
-            || self
-                .offers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ready_retry()
-                .is_some()
-    }
-
-    /// For a nested loop, the rows it holds that its drive's source has delivered, and the rest:
-    /// a row is ready where the source delivered it, and where what is left of it, closed over the
-    /// scope's input, names no position, as a closing round gives a row's remainder past the
-    /// positions its domain has. `None` where it holds no row or its source has offered nothing.
-    fn ready_rows(&self) -> Option<(TileGuard, TileGuard)> {
-        let input = self.driver_target().and_then(|target| {
-            let target = target.read().unwrap_or_else(PoisonError::into_inner);
-            target.as_ref().map(|(_, input)| input.clone())
-        });
-        let held = self.held.as_ref()?;
         let offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        let delivered = offered.region.as_ref()?;
-        let rest = guard_minus(held, delivered);
-        let rest = match input {
-            Some(input) => rest.closed_over(&input),
-            None => rest,
+        let ready_row = match &offered.intake {
+            ScopeInput::Parent(rows) => rows.ready().is_some_and(|(ready, _)| !ready.is_empty()),
+            ScopeInput::Ordinary { .. } => false,
         };
-        Some((guard_minus(held, &rest), rest))
+        ready_row || offered.ready_retry().is_some()
     }
 
-    /// Take the rows the loop around this nested loop gives it: they are queued once the drive's
-    /// source has offered each whole ([`queue_offered`](Self::queue_offered)).
+    /// Keep a parent row until the drive's source has delivered it.
     pub(super) fn hold_row(&mut self, guard: &TileGuard) {
-        self.rows_from_outer = true;
-        self.held = Some(match self.held.take() {
+        let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
+        let ScopeInput::Parent(rows) = &mut offered.intake else {
+            unreachable!("only a nested scope accepts a parent row")
+        };
+        rows.held = Some(match rows.held.take() {
             Some(before) => before.union(guard),
             None => guard.clone(),
         });
     }
 
-    /// Mark this scope a nested loop's, whose rows come from the loop around it.
-    pub(super) fn take_rows_from_outer(&mut self) {
-        self.rows_from_outer = true;
+    fn takes_parent_rows(&self) -> bool {
+        let offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(offered.intake, ScopeInput::Parent(_))
+    }
+
+    pub(super) fn take_rows_from_outer(&mut self, input: Tiling) {
+        let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
+        let ScopeInput::Ordinary {
+            pending: delivered, ..
+        } = &mut offered.intake
+        else {
+            unreachable!("a nested scope is attached once")
+        };
+        offered.intake = ScopeInput::Parent(Box::new(ParentRows {
+            input,
+            held: None,
+            delivered: delivered.take(),
+        }));
     }
 
     /// Close the scope's pipeline once every pipeline it reads has finished and everything
     /// offered to it is queued.
     pub(super) fn close_after_reads(&self) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        offered.after_reads |= !offered.closed;
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && *close == IntakeClose::Open
+        {
+            *close = IntakeClose::AfterReads;
+        }
     }
 
     /// The scope's intake, with a close after reads turned into a close once every read has
@@ -525,9 +578,11 @@ impl Body {
     /// admission that misses the last count finds it on any later admission.
     fn intake(&self, dispatcher: &Dispatcher) -> std::sync::MutexGuard<'_, Offered> {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        if offered.after_reads && dispatcher.only_arrivals_remain(self.attached().pipeline) {
-            offered.after_reads = false;
-            offered.closing |= !offered.closed;
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && *close == IntakeClose::AfterReads
+            && dispatcher.only_arrivals_remain(self.attached().pipeline)
+        {
+            *close = IntakeClose::Requested;
         }
         offered
     }
@@ -535,45 +590,52 @@ impl Body {
     /// Close the scope's pipeline once everything offered to it is queued.
     pub(super) fn close_offers(&self) {
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
-        offered.closing |= !offered.closed;
+        if let ScopeInput::Ordinary { close, .. } = &mut offered.intake
+            && matches!(close, IntakeClose::Open | IntakeClose::AfterReads)
+        {
+            *close = IntakeClose::Requested;
+        }
     }
 
     /// Queue what was offered on the scope's pipeline, and close the pipeline once asked, where
     /// `ready` says a request can run: a writer's attempt reads its store, which must be open.
     /// Whether it queued or closed anything.
     pub(super) fn queue_offered(&mut self, dispatcher: &Dispatcher, ready: bool) -> bool {
-        let Some(pipeline) = self.attached.as_ref().map(|attached| attached.pipeline) else {
+        let Some(pipeline) = self.attachment().map(|attached| attached.pipeline) else {
             return false;
         };
-        // The ordinary drive reads through upstream pipelines that workers may still be consuming.
-        if !self.rows_from_outer
-            && (!ready || !dispatcher.quiescent(dispatcher.infos[pipeline.0].reads.iter().copied()))
-        {
-            return false;
-        }
-        // A parent-fed loop admits a retry even when no new parent row is ready. Its
-        // offered region records delivered rows and must survive the request for a later round.
-        let mut region = if self.rows_from_outer {
-            self.ready_rows().and_then(|(ready, rest)| {
+        // An offer comes from a push that also queues packages to the pipelines the drive pulls
+        // its source through, which a worker may still be consuming: a request begun before
+        // they have consumed them finds no position and closes over positions the drive will
+        // emit. So the offer waits until every pipeline the scope's pipeline reads is quiescent.
+        let reads_ready = dispatcher.quiescent(dispatcher.infos[pipeline.0].reads.iter().copied());
+        let mut offered = self.intake(dispatcher);
+        // A parent-fed loop queues the rows its drive's source has delivered, and a ready retry
+        // with them or alone. Its intake never closes the pipeline.
+        let idle = dispatcher.outstanding(pipeline) == 0;
+        let can_close = idle && offered.retry.is_none();
+        let mut region = match &mut offered.intake {
+            ScopeInput::Parent(rows) => rows.ready().and_then(|(ready, rest)| {
                 if ready.is_empty() {
                     return None;
                 }
-                self.held = (!rest.is_empty()).then_some(rest);
+                rows.held = (!rest.is_empty()).then_some(rest);
                 Some(ready)
-            })
-        } else {
-            None
+            }),
+            ScopeInput::Ordinary { pending, close } => {
+                if !ready || !reads_ready {
+                    return false;
+                }
+                // A request can park positions even after its last input arrived.
+                if *close == IntakeClose::Requested && pending.is_none() && can_close {
+                    *close = IntakeClose::Closed;
+                    drop(offered);
+                    dispatcher.close(pipeline);
+                    return true;
+                }
+                pending.take()
+            }
         };
-        let mut offered = self.intake(dispatcher);
-        if !self.rows_from_outer {
-            region = offered.region.take();
-        }
-        let idle = dispatcher.outstanding(pipeline) == 0;
-        let closing = !self.rows_from_outer
-            && offered.closing
-            && idle
-            && region.is_none()
-            && offered.retry.is_none();
         // An ordinary request already queued on this ordered pipeline takes the retry when it
         // begins. Enqueueing a separate package behind it would revisit the same positions twice.
         if idle && let Some(retry) = offered.ready_retry() {
@@ -582,25 +644,17 @@ impl Body {
                 None => retry.clone(),
             });
         }
-        if region.is_none() && !closing {
-            return false;
-        }
-        offered.closing &= !closing;
-        offered.closed |= closing;
         drop(offered);
         if let Some(region) = region {
             dispatcher.queue_for(pipeline, &region);
+            return true;
         }
-        if closing {
-            dispatcher.close(pipeline);
-        }
-        true
+        false
     }
 
     /// Whether anything offered is not queued yet.
     pub(super) fn has_offers(&self, dispatcher: &Dispatcher) -> bool {
-        let offered = self.intake(dispatcher);
-        offered.region.is_some() || offered.ready_retry().is_some() || offered.closing
+        self.intake(dispatcher).has_work()
     }
 
     /// Clear every inner pipeline's entries.
@@ -609,7 +663,6 @@ impl Body {
             placement.set(None);
             placement.set_scope(None);
         }
-        self.active = false;
     }
 
     /// Queue with `work` what pushes from outside the body brought its pipelines since the last
@@ -674,21 +727,29 @@ impl Drop for Body {
     }
 }
 
-struct Request {
+pub(super) struct Request {
+    /// Whether the request has read the drive's source for newly delivered positions.
     read: bool,
-    emitted: bool,
-    closing: bool,
-    /// The last round's position is one the store could not decide: what the body read there is
-    /// not final yet. The request ends with that position unreleased, and a push from a pipeline
-    /// the scope reads brings the next request, which runs it again.
-    undecided: bool,
     /// The positions the request runs: its package's, and those an earlier request left waiting
     /// for inputs.
     covers: TileGuard,
-    /// Whether positions waited at the start of this request.
+    /// Whether positions waited for inputs when the request began ([`Body::take_waited`]).
     waited: bool,
-    round: Option<TileGuard>,
     package: WorkPackage,
+}
+
+/// The position or closing round whose body is running or whose step is queued.
+pub(super) enum Round {
+    Position(TileGuard),
+    Closing,
+}
+
+/// Why a request is selecting another round or completing.
+pub(super) enum RoundOutcome {
+    Start,
+    PositionComplete,
+    Park,
+    End,
 }
 
 impl InductionRun {
@@ -750,12 +811,6 @@ impl InductionStoreProducer {
         self.run().body.global(local)
     }
 
-    fn activate(&mut self, dispatcher: &Dispatcher) {
-        if self.run_mut().body.activate(dispatcher) {
-            self.hold_followers(dispatcher);
-        }
-    }
-
     pub(super) fn hold_followers(&mut self, dispatcher: &Dispatcher) {
         self.run_mut().body.hold_followers(dispatcher);
     }
@@ -764,12 +819,10 @@ impl InductionStoreProducer {
     pub(super) fn begin_shared(
         &mut self,
         schedule: &mut LoopSchedule,
-        dispatcher: &Dispatcher,
         package: WorkPackage,
     ) -> (Option<WorkPackage>, RoundWork) {
-        self.activate(dispatcher);
-        self.begin_package(schedule, package);
-        self.queue_package_round(schedule)
+        let request = self.begin_package(schedule, package);
+        self.queue_package_round(schedule, request, RoundOutcome::Start)
     }
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
@@ -780,25 +833,16 @@ impl InductionStoreProducer {
         dispatcher: &Dispatcher,
     ) {
         assert!(
-            !schedule.has_request()
-                && matches!(schedule.phase, LoopPhase::New | LoopPhase::Running),
+            matches!(
+                schedule,
+                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+            ),
             "a scope finishes after completing its requests"
         );
-        self.activate(dispatcher);
-        schedule.phase = LoopPhase::Draining;
+        *schedule = LoopSchedule::Draining;
         let body = &self.run().body;
         body.close_sources(dispatcher);
         dispatcher.close(body.attached().step);
-    }
-
-    /// Place local entries for a planning probe; attached execution keeps global entries live.
-    fn placed<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
-        if self.run().body.is_active() {
-            return run(self);
-        }
-        let placements = self.run().body.placements.clone();
-        let _placed = Placed::new(&placements);
-        run(self)
     }
 
     fn reach_local(&self, pipeline: PipelineId, call: &mut Call<'_>) {
@@ -894,7 +938,8 @@ impl InductionStoreProducer {
         regions: &[Projection],
     ) -> Vec<Route> {
         let drive = self.drive();
-        self.placed(|_| routes_to(consumer, regions, drive.0))
+        let _placed = Placed::new(&self.run().body.placements);
+        routes_to(consumer, regions, drive.0)
     }
 
     /// Where a push of `region` from the range in front of `consumer` lands at the drive's entry,
@@ -906,7 +951,8 @@ impl InductionStoreProducer {
         region: &Projection,
     ) -> Vec<Arrival> {
         let drive = self.drive();
-        self.placed(|_| probe(consumer, drive, region, drive.0))
+        let _placed = Placed::new(&self.run().body.placements);
+        probe(consumer, drive, region, drive.0)
     }
 
     /// Have the drive read what its source holds, emitting nothing: a consume at no position. A
@@ -964,10 +1010,12 @@ impl InductionStoreProducer {
             .collect()
     }
 
-    fn begin_package(&mut self, schedule: &mut LoopSchedule, package: WorkPackage) {
+    fn begin_package(&mut self, schedule: &mut LoopSchedule, package: WorkPackage) -> Request {
         assert!(
-            !schedule.has_request()
-                && matches!(schedule.phase, LoopPhase::New | LoopPhase::Running),
+            matches!(
+                schedule,
+                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+            ),
             "a loop completes one request before starting another"
         );
         let waited = self.run().body.take_waited();
@@ -975,33 +1023,29 @@ impl InductionStoreProducer {
             Some(waited) => package.guard.union(waited),
             None => package.guard.clone(),
         };
-        if schedule.phase == LoopPhase::New {
+        if matches!(schedule, LoopSchedule::New) {
             // The drive reads before the opening step, so the step emits no position outside
             // a round. Each emitted position must run the body before the next store step.
             self.read_source();
             let none = self.input_tiling(InputId::ONLY).empty_guard();
             self.consume_impl(InputId::ONLY, none);
-            schedule.phase = LoopPhase::Running;
+            *schedule = LoopSchedule::BetweenRounds { rerun: None };
         }
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
         if rows {
-            self.placed(|scope| scope.read_source());
+            self.read_source();
         }
         // The store takes first what the body has decided since positions began to wait, so the
         // drive emits the next position past the ones now decided.
         if let Some(waited) = &waited {
-            self.placed(|scope| scope.step_round(waited));
+            self.step_round(waited);
         }
-        schedule.request = Some(Request {
+        Request {
             read: rows,
-            emitted: false,
-            closing: false,
-            undecided: false,
             covers,
             waited: waited.is_some(),
-            round: None,
             package,
-        });
+        }
     }
 
     /// Keep `waiting`, the positions a request leaves undecided, waiting for inputs: a push that
@@ -1018,12 +1062,13 @@ impl InductionStoreProducer {
     /// already waiting when the request began need a retry there.
     fn keep_undecided(&mut self, covers: &TileGuard, waited: bool) {
         let undecided = guard_minus(covers, &self.input_released(InputId::ONLY));
-        let done =
-            if !matches!(self.tiling(), Tiling::Store { .. }) && self.run().body.rows_from_outer {
-                !waited
-            } else {
-                self.terminal()
-            };
+        let done = if !matches!(self.tiling(), Tiling::Store { .. })
+            && self.run().body.takes_parent_rows()
+        {
+            !waited
+        } else {
+            self.terminal()
+        };
         match undecided.is_empty() || done {
             true => self.run().body.set_waiting(None, None),
             false => self.wait_for_inputs(undecided),
@@ -1035,102 +1080,107 @@ impl InductionStoreProducer {
     pub(super) fn queue_package_round(
         &mut self,
         schedule: &mut LoopSchedule,
+        mut request: Request,
+        outcome: RoundOutcome,
     ) -> (Option<WorkPackage>, RoundWork) {
+        match outcome {
+            RoundOutcome::Start | RoundOutcome::PositionComplete => {}
+            RoundOutcome::Park => {
+                let waiting = guard_minus(&request.covers, &self.input_released(InputId::ONLY));
+                self.wait_for_inputs(waiting);
+                return (Some(request.package), RoundWork::default());
+            }
+            RoundOutcome::End => {
+                self.keep_undecided(&request.covers, request.waited);
+                return (Some(request.package), RoundWork::default());
+            }
+        }
         let rows = !matches!(self.tiling(), Tiling::Store { .. });
-        let mut request = schedule
-            .request
-            .take()
-            .expect("a loop has a pending request");
-        assert!(
-            request.round.is_none(),
-            "the body and store step complete before the next round"
-        );
-        if request.undecided {
-            let waiting = guard_minus(&request.covers, &self.input_released(InputId::ONLY));
-            self.wait_for_inputs(waiting);
-            return (Some(request.package), RoundWork::default());
-        }
-        if request.closing {
-            self.keep_undecided(&request.covers, request.waited);
-            return (Some(request.package), RoundWork::default());
-        }
         // A round an earlier request left undecided runs again first: what it read has grown.
-        if let Some(guard) = schedule.rerun.take()
-            && !guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty()
-        {
-            let mut work = self.placed(|store| store.round_on(&guard));
-            self.run().body.queue_grown(&mut work);
-            request.emitted = true;
-            request.round = Some(guard);
-            schedule.request = Some(request);
-            return (None, work);
-        }
-        loop {
-            if !self.terminal()
-                && let Some(position) = self.next_round_position()
-                && request.covers.covers_path(&position)
-            {
-                let guard = Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY));
-                let mut work = self.placed(|store| store.round_on(&guard));
-                self.run().body.queue_grown(&mut work);
-                request.emitted = true;
-                request.round = Some(guard);
-                schedule.request = Some(request);
-                return (None, work);
+        let LoopSchedule::BetweenRounds { rerun } = schedule else {
+            unreachable!("a loop selects its next round between rounds");
+        };
+        let mut position_guard = rerun
+            .take()
+            .filter(|guard| !guard_minus(guard, &self.input_released(InputId::ONLY)).is_empty());
+        while position_guard.is_none() && !self.terminal() {
+            if let Some(position) = self.next_round_position() {
+                if request.covers.covers_path(&position) {
+                    position_guard = Some(
+                        Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY)),
+                    );
+                }
+                break;
             }
             // A flat scope reads newly delivered source positions at most once per request,
             // after exhausting the positions the drive buffered before this request.
-            if request.read || self.terminal() || self.next_round_position().is_some() {
+            if request.read {
                 break;
             }
-            self.placed(|scope| scope.read_source());
+            self.read_source();
             request.read = true;
         }
+        if let Some(guard) = position_guard {
+            let mut work = self.round_on(&guard);
+            self.run().body.queue_grown(&mut work);
+            *schedule = LoopSchedule::InRound {
+                request,
+                kind: Round::Position(guard),
+            };
+            return (None, work);
+        }
         let closing = rows
-            || (!request.emitted
+            || (matches!(outcome, RoundOutcome::Start)
                 && !self.terminal()
                 && !guard_minus(&request.covers, &self.input_released(InputId::ONLY)).is_empty());
         if !closing {
             self.keep_undecided(&request.covers, request.waited);
             return (Some(request.package), RoundWork::default());
         }
-        let mut work = self.placed(|scope| {
-            // A row's last position does not state the row's end. Render the drive once more
-            // at no position so the closing round can release the row whole, including an
-            // empty row. A flat request closes only positions the source emitted none of.
-            if rows {
-                scope.read_source();
-            }
-            scope.round_on(&request.covers)
-        });
+        // Render the drive once more at no position so the closing round can release the
+        // whole row, including an empty row. A flat request closes only un-emitted positions.
+        if rows {
+            self.read_source();
+        }
+        let mut work = self.round_on(&request.covers);
         // What grew since the last round is read in this one too: a closing round runs its rows'
         // readers, a nested loop's among them, and a reader that has not read what grew would
         // offer the nested loop none of the positions it brings.
         self.run().body.queue_grown(&mut work);
-        request.closing = true;
-        request.round = Some(request.covers.clone());
-        schedule.request = Some(request);
+        *schedule = LoopSchedule::InRound {
+            request,
+            kind: Round::Closing,
+        };
         (None, work)
     }
 
     /// Step the queued round after its body and held pushes settle.
-    pub(super) fn complete_round(&mut self, schedule: &mut LoopSchedule) {
-        let (guard, closing) = schedule
-            .request
-            .as_mut()
-            .and_then(|request| Some((request.round.take()?, request.closing)))
-            .expect("a loop steps one queued round");
-        self.placed(|scope| scope.step_round(&guard));
-        // A position round the store did not decide stays unreleased: running it again before
-        // what the body read changes would decide nothing again.
-        if !closing && !guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty() {
-            schedule
-                .request
-                .as_mut()
-                .expect("a loop steps one queued round")
-                .undecided = true;
-            schedule.rerun = Some(guard);
-        }
+    pub(super) fn complete_round(
+        &mut self,
+        schedule: &mut LoopSchedule,
+    ) -> (Request, RoundOutcome) {
+        let LoopSchedule::InRound { request, kind } =
+            std::mem::replace(schedule, LoopSchedule::BetweenRounds { rerun: None })
+        else {
+            unreachable!("a loop steps one queued round");
+        };
+        let outcome = match kind {
+            Round::Position(guard) => {
+                self.step_round(&guard);
+                if guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty() {
+                    RoundOutcome::PositionComplete
+                } else {
+                    // Retry the exact position when a later request wakes its wider coverage.
+                    *schedule = LoopSchedule::BetweenRounds { rerun: Some(guard) };
+                    RoundOutcome::Park
+                }
+            }
+            Round::Closing => {
+                self.step_round(&request.covers);
+                RoundOutcome::End
+            }
+        };
+        (request, outcome)
     }
 
     /// The body's work for one position or closing row, before the store steps it.
@@ -1281,16 +1331,86 @@ mod tests {
         assert_eq!(retry.guard, region);
     }
 
+    #[test]
+    fn a_closing_round_can_take_a_delivered_parent_row_again() {
+        let compiled = Compiled::of(SUM);
+        let mut scope = induction(&compiled.scope);
+        let input = scope.input_tiling(InputId::ONLY);
+        let body = scope.body_mut();
+        let row = keys_between(0, 0);
+        body.offer(&row);
+        body.take_rows_from_outer(input);
+        body.close_offers();
+        assert!(
+            !body.has_offers(&compiled.dispatcher),
+            "the parent owns this intake's close"
+        );
+        assert!(!body.queue_offered(&compiled.dispatcher, true));
+        for _ in 0..2 {
+            body.hold_row(&row);
+            assert!(body.queue_offered(&compiled.dispatcher, true));
+            assert!(!body.queue_offered(&compiled.dispatcher, true));
+            let request = compiled.dispatcher.claim_of(PipelineId(0)).unwrap();
+            assert_eq!(request.guard, row);
+            compiled.dispatcher.acknowledge(request);
+        }
+    }
+
+    #[test]
+    fn a_parent_between_requests_releases_its_hold_for_a_woken_child() {
+        let compiled = Compiled::of(indoc! {"
+            out = test_sink()
+            total := 0
+            for x in [1, 2, 3]:
+                for y in [1, 2]:
+                    total += x * y
+            out << total
+        "});
+        compiled.consume(keys_between(0, 0));
+        let dispatcher = &compiled.dispatcher;
+        let (hold, child) = {
+            let mut parent = induction(&compiled.scope);
+            let body = parent.body_mut();
+            let child = body
+                .members
+                .iter()
+                .find_map(|member| match member {
+                    Member::Scope(child) => Some(child.clone()),
+                    Member::Chain(_) => None,
+                })
+                .unwrap();
+            (body.attached().hold, child)
+        };
+        let child_request = {
+            let mut child = induction(&child);
+            let body = child.body_mut();
+            body.set_waiting(Some(keys_between(0, 0)), None);
+            body.offers.lock().unwrap().wake();
+            body.attached().pipeline
+        };
+        dispatcher.hold_followers(hold);
+        for _ in 0..dispatcher.infos.len() {
+            compiled.steps.poll(dispatcher);
+            if let Some(package) = dispatcher.claim_of(child_request) {
+                assert_eq!(dispatcher.outstanding(PipelineId(0)), 0);
+                dispatcher.acknowledge(package);
+                return;
+            }
+        }
+        panic!("a ready child retry runs before the parent's next request");
+    }
+
     #[rstest_log::rstest]
     #[case::ordinary(false)]
     #[case::parent_row(true)]
     fn a_wake_before_parking_and_one_after_admission_queue_one_retry(#[case] parent_row: bool) {
         let compiled = Compiled::of(SUM);
         let mut scope = induction(&compiled.scope);
-        let (entry, placement) = Entry::unplaced(scope.input_tiling(InputId::ONLY));
+        let input = scope.input_tiling(InputId::ONLY);
+        let (entry, placement) = Entry::unplaced(input.clone());
         let body = scope.body_mut();
         if parent_row {
-            body.take_rows_from_outer();
+            body.take_rows_from_outer(input);
         }
         placement.set_scope(Some(body.offers.clone()));
         let waiting = keys_between(0, 0);
@@ -1324,9 +1444,10 @@ mod tests {
             .claim_of(feeder)
             .expect("upstream package in flight");
         let mut scope = induction(&compiled.scope);
-        let (entry, placement) = Entry::unplaced(scope.input_tiling(InputId::ONLY));
+        let input = scope.input_tiling(InputId::ONLY);
+        let (entry, placement) = Entry::unplaced(input.clone());
         let body = scope.body_mut();
-        body.take_rows_from_outer();
+        body.take_rows_from_outer(input);
         body.set_waiting(Some(waiting.clone()), Some(&placement));
         entry.wake(&Projection::Everything);
         assert!(body.queue_offered(dispatcher, true));
@@ -1382,9 +1503,7 @@ mod tests {
             .claim_of(PipelineId(0))
             .expect("ordinary request");
         assert_eq!(request.guard, fresh);
-        let mut schedule = LoopSchedule::default();
-        scope.begin_package(&mut schedule, request);
-        let active = schedule.request.as_ref().unwrap();
+        let active = scope.begin_package(&mut LoopSchedule::default(), request);
         assert!(active.waited);
         assert_eq!(active.covers, fresh.union(&waiting));
         assert_eq!(compiled.dispatcher.outstanding(PipelineId(0)), 1);
@@ -1537,6 +1656,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_flat_request_closes_only_if_it_has_run_no_position() {
+        let request = PipelineId(0);
+        let fresh = Compiled::of(SUM);
+        // The drive starts at 0, outside this request. It still owes one close for 2.
+        fresh.dispatcher.notify(request, &keys_between(2, 2));
+        assert_eq!(fresh.tick(), Some(request));
+        let Scope::Loop { schedule, .. } = fresh.execution.request_scope(request) else {
+            unreachable!()
+        };
+        assert!(matches!(
+            &*schedule.lock().unwrap(),
+            LoopSchedule::InRound {
+                kind: Round::Closing,
+                ..
+            }
+        ));
+        fresh.run_one_round();
+        assert_eq!(fresh.dispatcher.outstanding(request), 0);
+
+        let advanced = Compiled::of(SUM);
+        // After 0, the drive is at 1. Position 2 is still undecided, but this
+        // request already ran a position and must finish without a closing round.
+        let disjoint = keys_between(0, 0).union(&keys_between(2, 2));
+        advanced.dispatcher.queue_for(request, &disjoint);
+        advanced.run_one_round();
+        assert_eq!(advanced.value(), Value::Int(1));
+        assert_eq!(advanced.dispatcher.outstanding(request), 0);
+    }
+
+    #[test]
+    fn a_woken_loop_retries_its_emitted_position_before_the_next_one() {
+        let compiled = Compiled::of(GUARDED_SUM);
+        let dispatcher = &compiled.dispatcher;
+        let pipeline = PipelineId(0);
+        let mut store = induction(&compiled.scope);
+        let mut schedule = LoopSchedule::default();
+        let coverage = keys_between(0, 2);
+        let first = keys_between(0, 0);
+        dispatcher.notify(pipeline, &coverage);
+        let request = dispatcher.claim_of(pipeline).unwrap();
+        let (_, work) = store.begin_shared(&mut schedule, request);
+        work.queue(dispatcher);
+        assert_eq!(schedule.step_guard(), Some(&first));
+
+        // Only the drive has run. Its next position is 1, but the body's decision for 0
+        // is still absent when the store steps it.
+        let local_driver = store.drive();
+        let driver = store.pipeline(local_driver);
+        let package = dispatcher
+            .claim_of(driver)
+            .expect("the drive has a package");
+        store.reach_local(local_driver, &mut |breaker, input| {
+            breaker.consume_in_pipeline(input, package.guard.clone());
+        });
+        dispatcher.acknowledge(package);
+        assert_eq!(store.next_round_position(), Some(vec![Value::UInt(1)]));
+        let (request, outcome) = store.complete_round(&mut schedule);
+        assert!(matches!(outcome, RoundOutcome::Park));
+        let (done, work) = store.queue_package_round(&mut schedule, request, outcome);
+        work.queue(dispatcher);
+        dispatcher.acknowledge(done.unwrap());
+        assert!(!schedule.has_request());
+
+        let body = store.body_mut();
+        body.offers.lock().unwrap().wake();
+        assert!(body.queue_offered(dispatcher, true));
+        let retry = dispatcher.claim_of(pipeline).unwrap();
+        let (_, work) = store.begin_shared(&mut schedule, retry);
+        work.queue(dispatcher);
+        assert_eq!(schedule.step_guard(), Some(&first));
+    }
+
     /// A morsel of one position is one round, which decides the position; the round of the last
     /// position leaves the store terminal, holding the expected writes, and its body released.
     #[test]
@@ -1619,12 +1811,7 @@ mod tests {
         struct OfferRows(Offers);
         impl Consumer for OfferRows {
             fn notify(&self, _: &Projection, _: &mut Landing<'_>) {
-                let mut offered = self.0.lock().unwrap();
-                let rows = keys_between(0, 2);
-                offered.region = Some(match offered.region.take() {
-                    Some(before) => before.union(&rows),
-                    None => rows,
-                });
+                self.0.lock().unwrap().offer(keys_between(0, 2));
             }
         }
         let request = PipelineId(0);
@@ -1651,6 +1838,26 @@ mod tests {
                 Some(workers::WorkerBreaker::Chain(handle.clone()))
             });
         let dispatcher = &compiled.dispatcher;
+        let entries = {
+            let store = induction(&compiled.scope);
+            let body = &store.run().body;
+            for (local, entries) in body.placements.iter().enumerate() {
+                let pipeline = body.global(PipelineId(local));
+                for entry in entries {
+                    assert_eq!(
+                        entry.get(),
+                        (!dispatcher.is_source(pipeline)).then_some(pipeline)
+                    );
+                    assert!(Arc::ptr_eq(&entry.scope().unwrap(), &body.offers));
+                }
+            }
+            body.placements
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(!entries.is_empty());
         assert!(dispatcher.infos[feeder.0].ordered);
         dispatcher.notify(feeder, &tiling.universal_guard());
         dispatcher.close(feeder);
@@ -1666,7 +1873,11 @@ mod tests {
             completed.expect("the worker drains the scope without a coordinator finish claim");
         });
         assert!(dispatcher.states[request.0].phase.load() == Phase::Finished);
-        assert!(!induction(&compiled.scope).body_mut().is_active());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.get().is_none() && entry.scope().is_none())
+        );
         assert_eq!(compiled.value(), Value::Int(expected));
     }
 
@@ -1816,8 +2027,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "the body and store step complete before the next round")]
-    fn a_request_cannot_queue_the_next_round_before_stepping() {
+    #[should_panic(expected = "a loop completes one request before starting another")]
+    fn a_loop_cannot_begin_another_request_before_stepping() {
         let compiled = Compiled::of(SUM);
         let whole = induction(&compiled.scope)
             .input_tiling(InputId::ONLY)
@@ -1827,7 +2038,33 @@ mod tests {
         let Scope::Loop { schedule, .. } = compiled.execution.request_scope(PipelineId(0)) else {
             unreachable!("the test's scope is a loop")
         };
-        let _ = induction(&compiled.scope).queue_package_round(&mut schedule.lock().unwrap());
+        let _ = induction(&compiled.scope).begin_package(
+            &mut schedule.lock().unwrap(),
+            WorkPackage {
+                pipeline: PipelineId(0),
+                guard: whole,
+                index: 1,
+            },
+        );
+    }
+
+    #[test]
+    fn a_settled_loop_queues_one_step_until_the_coordinator_runs_it() {
+        let compiled = Compiled::of(SUM);
+        let whole = induction(&compiled.scope)
+            .input_tiling(InputId::ONLY)
+            .universal_guard();
+        compiled.dispatcher.notify(PipelineId(0), &whole);
+        let step = induction(&compiled.scope).body_mut().attached().step;
+        for _ in 0..32 {
+            if compiled.dispatcher.outstanding(step) != 0 {
+                break;
+            }
+            compiled.tick();
+        }
+        assert_eq!(compiled.dispatcher.outstanding(step), 1);
+        assert!(!compiled.steps.poll(&compiled.dispatcher));
+        assert_eq!(compiled.dispatcher.outstanding(step), 1);
     }
 
     /// A guarded loop's `Memo`s are inner pipelines, which each round queues the position for and

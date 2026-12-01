@@ -36,7 +36,7 @@ thread_local! {
 }
 
 pub(crate) struct TransactionRun {
-    pub(super) writers: Vec<WriterRun>,
+    pub(super) writers: Vec<Body>,
     /// Incremented whenever an attempt can change what another writer reads.
     pub(super) progress: u64,
 }
@@ -44,7 +44,7 @@ pub(crate) struct TransactionRun {
 impl TransactionRun {
     /// The planned driver is stable for the run even while another worker is pulling its fan-out.
     pub(crate) fn writer_driver(&self, writer: usize) -> &BreakerHandle {
-        let body = &self.writers[writer].body;
+        let body = &self.writers[writer];
         let loop_scope::Member::Chain(driver) = &body.members[body.driver.0] else {
             unreachable!("a transaction driver is a chain")
         };
@@ -58,17 +58,13 @@ impl TransactionRun {
             self.progress += 1;
             for (index, peer) in self.writers.iter().enumerate() {
                 if index != writer {
-                    peer.body.offer_waiting();
+                    peer.offer_waiting();
                 }
             }
         }
         // An overlapping attempt may have read the old snapshot. Retry it once at the new epoch.
         queued_at == self.progress
     }
-}
-
-pub(super) struct WriterRun {
-    pub(super) body: Body,
 }
 
 /// A writer's attempt state, which its request and step handlers advance one at a time under the
@@ -123,8 +119,7 @@ impl WriterPhase {
         work.queue(dispatcher);
         if self.open() {
             transaction(store)
-                .writer_run(writer)
-                .body
+                .writer_body(writer)
                 .hold_followers(dispatcher);
         }
         scope::complete_request(dispatcher, done, |pushes| {
@@ -154,63 +149,23 @@ impl WriterPhase {
     pub(super) fn open(&self) -> bool {
         matches!(self, WriterPhase::Attempt { .. } | WriterPhase::Draining)
     }
-}
 
-impl WriterRun {
-    pub(super) fn new(body: Body) -> Self {
-        Self { body }
-    }
-
-    /// Activate the body for an attempt queued at the store's progress epoch `queued_at`, and
-    /// answer the attempt's work, which is queued once the store is released.
-    fn queue(
-        &mut self,
-        phase: &mut WriterPhase,
-        dispatcher: &Dispatcher,
-        request: Option<WorkPackage>,
-        guard: TileGuard,
-        queued_at: u64,
-    ) -> RoundWork {
-        let mut work = RoundWork::default();
-        self.body.activate(dispatcher);
-        self.body.hold_followers(dispatcher);
-        // The request establishes readiness of the external source. Materialize any
-        // source pipelines inside this writer before advancing its driver; the
-        // driver may read a breaker carrying another transaction's reply.
-        for local in 0..self.body.members.len() {
-            let pipeline = self.body.global(PipelineId(local));
-            if local != self.body.driver.0 && dispatcher.is_source(pipeline) {
-                self.body.reach(PipelineId(local), &mut |breaker, input| {
-                    work.queue_round(pipeline, &breaker.input_tiling(input).universal_guard());
-                });
-            }
-        }
-        self.body.queue_grown(&mut work);
-        work.queue_round(self.body.global(self.body.driver), &guard);
-        *phase = WriterPhase::Attempt {
-            request,
-            guard,
-            queued_at,
-        };
-        work
-    }
-
-    pub(super) fn drain(&mut self, phase: &mut WriterPhase, dispatcher: &Dispatcher) {
-        *phase = WriterPhase::Draining;
-        self.body.close_sources(dispatcher);
-        dispatcher.close(self.body.attached().step);
+    pub(super) fn drain(&mut self, body: &Body, dispatcher: &Dispatcher) {
+        *self = Self::Draining;
+        body.close_sources(dispatcher);
+        dispatcher.close(body.attached().step);
     }
 
     pub(super) fn take_finish(
         &mut self,
-        phase: &mut WriterPhase,
+        body: &Body,
         dispatcher: &Dispatcher,
     ) -> Option<PipelineId> {
-        if !matches!(phase, WriterPhase::Draining) {
+        if !matches!(self, Self::Draining) {
             return None;
         }
-        let pipeline = self.body.finished_pipeline(dispatcher)?;
-        *phase = WriterPhase::Inactive;
+        let pipeline = body.finished_pipeline(dispatcher)?;
+        *self = Self::Inactive;
         Some(pipeline)
     }
 }
@@ -234,37 +189,66 @@ pub(super) fn transaction(store: &StoreCell) -> TransactionBorrow<'_> {
 }
 
 impl CommitProducer {
-    pub(super) fn writer_run(&self, writer: usize) -> &WriterRun {
+    pub(super) fn writer_body(&self, writer: usize) -> &Body {
         &self
             .run
             .as_ref()
             .expect("a transaction run is planned")
             .writers[writer]
     }
-    pub(super) fn writer_run_mut(&mut self, writer: usize) -> &mut WriterRun {
+    pub(super) fn writer_body_mut(&mut self, writer: usize) -> &mut Body {
         &mut self
             .run
             .as_mut()
             .expect("a transaction run is planned")
             .writers[writer]
     }
-    fn progress_epoch(&self) -> u64 {
-        self.run
-            .as_ref()
-            .expect("a transaction run is planned")
-            .progress
+    /// Publish the committed snapshot and capture its epoch for every attempt. A fresh
+    /// delivery takes parked positions here; retries keep their original coverage.
+    fn start_writer_attempt(
+        &mut self,
+        phase: &mut WriterPhase,
+        dispatcher: &Dispatcher,
+        writer: usize,
+        input: impl FnOnce(&Body) -> (Option<WorkPackage>, TileGuard),
+    ) -> RoundWork {
+        self.begin_attempt();
+        let run = self.run.as_mut().expect("a transaction run is planned");
+        let queued_at = run.progress;
+        let body = &mut run.writers[writer];
+        let (request, guard) = input(body);
+        let mut work = RoundWork::default();
+        body.hold_followers(dispatcher);
+        // The request establishes readiness of the external source. Materialize any
+        // source pipelines inside this writer before advancing its driver; the
+        // driver may read a breaker carrying another transaction's reply.
+        for local in 0..body.members.len() {
+            let pipeline = body.global(PipelineId(local));
+            if local != body.driver.0 && dispatcher.is_source(pipeline) {
+                body.reach(PipelineId(local), &mut |breaker, input| {
+                    work.queue_round(pipeline, &breaker.input_tiling(input).universal_guard());
+                });
+            }
+        }
+        body.queue_grown(&mut work);
+        work.queue_round(body.global(body.driver), &guard);
+        *phase = WriterPhase::Attempt {
+            request,
+            guard,
+            queued_at,
+        };
+        work
     }
+
     /// Queue the requests offered to writer `writer` on its pipeline, and close the pipeline once
     /// asked, where the store is open: an attempt reads the store, which exists once every seed
     /// key's value is final ([`Body::queue_offered`]). Whether it queued or closed anything.
     pub(super) fn queue_requests(&mut self, dispatcher: &Dispatcher, writer: usize) -> bool {
-        if !self.writer_run(writer).body.has_offers(dispatcher) {
+        if !self.writer_body(writer).has_offers(dispatcher) {
             return false;
         }
         let open = self.open_if_ready();
-        self.writer_run_mut(writer)
-            .body
-            .queue_offered(dispatcher, open)
+        self.writer_body_mut(writer).queue_offered(dispatcher, open)
     }
 
     pub(super) fn begin_request(
@@ -280,14 +264,13 @@ impl CommitProducer {
             "a writer completes its request before another starts"
         );
         self.begin_delivery(input);
-        self.begin_attempt();
-        let mark = self.progress_epoch();
-        let run = self.writer_run_mut(writer);
-        let guard = match run.body.take_waited() {
-            Some(waiting) => package.guard.union(&waiting),
-            None => package.guard.clone(),
-        };
-        run.queue(phase, dispatcher, Some(package), guard, mark)
+        self.start_writer_attempt(phase, dispatcher, writer, |body| {
+            let guard = match body.take_waited() {
+                Some(waiting) => package.guard.union(&waiting),
+                None => package.guard.clone(),
+            };
+            (Some(package), guard)
+        })
     }
     pub(super) fn finish_request(
         &mut self,
@@ -313,15 +296,10 @@ impl CommitProducer {
                     !caught_up,
                     "writer {writer}'s final retry made no progress on its stale item"
                 );
-                self.begin_attempt();
-                let mark = self.progress_epoch();
-                return (
-                    None,
-                    self.writer_run_mut(writer)
-                        .queue(phase, dispatcher, None, guard, mark),
-                );
+                let work = self.start_writer_attempt(phase, dispatcher, writer, |_| (None, guard));
+                return (None, work);
             }
-            self.writer_run_mut(writer).drain(phase, dispatcher);
+            phase.drain(self.writer_body(writer), dispatcher);
             return (None, RoundWork::default());
         };
         if self.request_complete(self.writer_input(writer), &guard) {
@@ -330,8 +308,7 @@ impl CommitProducer {
                 "writer {writer}'s request completes with no stale decision in flight: the drive \
                  releases an item from its source only once its decision commits"
             );
-            let run = self.writer_run_mut(writer);
-            run.body.set_waiting(None, None);
+            self.writer_body(writer).set_waiting(None, None);
             return (Some(package), RoundWork::default());
         }
         // The writer tried the current store and its body settled. The next relevant push,
@@ -352,18 +329,12 @@ impl CommitProducer {
                  {:?} lies outside the positions waiting, {waiting:?}",
                 self.stale_item(writer)
             );
-            let entry = self.writer_placements[writer].clone();
-            let run = self.writer_run_mut(writer);
-            run.body.set_waiting(Some(waiting), Some(&entry));
+            self.writer_body(writer)
+                .set_waiting(Some(waiting), Some(&self.writer_placements[writer]));
             return (Some(package), RoundWork::default());
         }
-        self.begin_attempt();
-        let mark = self.progress_epoch();
-        (
-            None,
-            self.writer_run_mut(writer)
-                .queue(phase, dispatcher, Some(package), guard, mark),
-        )
+        let work = self.start_writer_attempt(phase, dispatcher, writer, |_| (Some(package), guard));
+        (None, work)
     }
     pub(super) fn begin_transaction_finish(
         &mut self,
@@ -378,9 +349,6 @@ impl CommitProducer {
         let whole = self
             .input_tiling(self.writer_input(writer))
             .universal_guard();
-        self.begin_attempt();
-        let mark = self.progress_epoch();
-        let run = self.writer_run_mut(writer);
-        run.queue(phase, dispatcher, None, whole, mark)
+        self.start_writer_attempt(phase, dispatcher, writer, |_| (None, whole))
     }
 }

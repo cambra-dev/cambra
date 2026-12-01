@@ -68,13 +68,10 @@ impl Scope {
                 .as_induction_store_mut()
                 .expect("a loop store")
                 .body_mut(),
-            Self::Writer { writer, .. } => {
-                &mut store
-                    .as_transaction_store_mut()
-                    .expect("a transaction store")
-                    .writer_run_mut(*writer)
-                    .body
-            }
+            Self::Writer { writer, .. } => store
+                .as_transaction_store_mut()
+                .expect("a transaction store")
+                .writer_body_mut(*writer),
         }
     }
 
@@ -182,9 +179,10 @@ impl Scope {
                 phase,
             } => {
                 let mut phase = scope_state(phase);
-                transaction_scope::transaction(store)
-                    .writer_run_mut(*writer)
-                    .take_finish(&mut phase, dispatcher)
+                phase.take_finish(
+                    transaction_scope::transaction(store).writer_body(*writer),
+                    dispatcher,
+                )
             }
         };
         let Some(request) = finished else {
@@ -499,7 +497,7 @@ impl LocalSteps {
         }
         let admitted = self.scope.admit(dispatcher, &mut store);
         let body = self.scope.body_in(&mut store);
-        if !publishing || !body.is_active() || dispatcher.outstanding(self.step) != 0 {
+        if !publishing || dispatcher.outstanding(self.step) != 0 {
             return admitted;
         }
         let hold = body.attached().hold;
