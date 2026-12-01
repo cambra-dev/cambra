@@ -5440,6 +5440,26 @@ mod tests {
         sigma.apply_type_in(solver, &ty);
         assert_eq!(v.suspensions(solver).len(), 1);
     }
+    #[test]
+    fn a_write_nested_in_a_read_records_its_own_suspension() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let v = crate::ccl::infer_var::InferVar::fresh_over(solver, 0, &telescope, kind);
+        let sigma = Subst::rename(x, Name::raw("y"));
+        let ty = Type::Infer(Rc::clone(&v));
+        let written = solver.read(|solver| {
+            let read = sigma.apply_type_in(solver, &ty);
+            let written = solver.write(|solver| sigma.apply_type_in(solver, &ty));
+            assert_ne!(read, written);
+            assert_eq!(v.suspensions(solver).len(), 1);
+            assert_eq!(sigma.apply_type_in(solver, &ty), written);
+            written
+        });
+        assert_eq!(sigma.apply_type_in(solver, &ty), written);
+    }
+
     use crate::ccl::Occurrence;
     use crate::ccl::{BinOpKind, CompareKind, Lit, Refinement, TypedBinding};
 

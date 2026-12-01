@@ -2622,6 +2622,8 @@ recording a constraint. A read, a compaction or a materialization (`Solver::read
 suspensions it mints for the rest of the outermost read, so a walk that meets `𝛼[σ]` again reuses
 `𝛽`, which ends a walk through a cycle, and forgets them when it ends. A read then leaves nothing on
 `𝛼`, so what a later read or a freshening finds there does not depend on which reads came before.
+A constraint entered during a read opens a write scope (`Solver::write`), suspending the read's
+private map. It records its own suspensions on their variables.
 
 A substitution whose binder half names no binder in `𝛼`'s telescope, and which has no witness half,
 leaves `𝛼` unchanged. `𝛼` resolves to types naming its telescope's binders and nothing else

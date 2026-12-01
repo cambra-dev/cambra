@@ -476,6 +476,25 @@ impl Solver {
         out
     }
 
+    /// Draw an edge even when called by a read. The read's private suspensions are not
+    /// available to the write, which records its own suspensions on their variables.
+    pub(crate) fn write<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
+        if !self.is_reading() {
+            return f(self);
+        }
+        let reading = std::mem::take(&mut self.reading);
+        let suspensions = std::mem::take(&mut self.read_suspensions);
+        let result = f(self);
+        assert_eq!(self.reading, 0, "nested reads end before their write");
+        assert!(
+            self.read_suspensions.is_empty(),
+            "nested read suspensions are discarded"
+        );
+        self.reading = reading;
+        self.read_suspensions = suspensions;
+        result
+    }
+
     /// Whether a read is in progress ([`Self::read`]).
     pub(crate) fn is_reading(&self) -> bool {
         self.reading > 0
