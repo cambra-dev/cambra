@@ -4705,7 +4705,8 @@ fn for_each_gathered_bound<B>(
             continue;
         }
         let bounds = v.bounds(solver);
-        for b in bounds.lower().iter().chain(bounds.upper().iter()) {
+        // A mirror's bounds reached `v` along the edge's near end.
+        for b in (bounds.lower().iter().filter(|b| !b.mirror)).chain(bounds.upper().iter()) {
             match b.ty.lets_distributed().peel_refinements() {
                 Type::Infer(next) => stack.push(std::rc::Rc::clone(next)),
                 other => {

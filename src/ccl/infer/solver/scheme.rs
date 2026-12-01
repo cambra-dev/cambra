@@ -2156,6 +2156,7 @@ fn instance_bound(solver: &mut Solver, b: &Bound, renames: &crate::ccl::scope::R
         ty: instance_type(solver, &b.ty, renames),
         ty_subst: b.ty_subst.rename_names(renames, ids),
         rendered: Default::default(),
+        mirror: b.mirror,
     }
 }
 
@@ -2334,6 +2335,7 @@ impl Copied for Type {
                 ty: freshen_above(solver, lim, &b.ty, target, cache),
                 ty_subst: freshen_subst_payloads(solver, lim, &b.ty_subst, target, cache),
                 rendered: Default::default(),
+                mirror: b.mirror,
             })
             .collect();
         let new_ups: Vec<_> = ups
@@ -2344,6 +2346,7 @@ impl Copied for Type {
                 ty: freshen_above(solver, lim, &b.ty, target, cache),
                 ty_subst: freshen_subst_payloads(solver, lim, &b.ty_subst, target, cache),
                 rendered: Default::default(),
+                mirror: b.mirror,
             })
             .collect();
         // Every instantiation gets its own copy of the kinding constraints. A
@@ -2375,6 +2378,7 @@ impl Copied for Type {
                     ty: freshen_above(solver, lim, &g.bound.ty, target, cache),
                     ty_subst: freshen_subst_payloads(solver, lim, &g.bound.ty_subst, target, cache),
                     rendered: Default::default(),
+                    mirror: g.bound.mirror,
                 },
             })
             .collect();

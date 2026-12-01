@@ -2396,7 +2396,8 @@ impl TraitObligation {
                     continue;
                 }
                 let lowers = Rc::clone(v.bounds(solver).lower());
-                for bound in lowers.iter() {
+                // A mirror's values reached `v` along the edge's near end.
+                for bound in lowers.iter().filter(|b| !b.mirror) {
                     match &bound.ty {
                         Type::Infer(below) => {
                             let rendered = bound.render_subst(solver);
@@ -2608,10 +2609,12 @@ impl TraitObligation {
                 Type::Infer(var) => {
                     let watched = Type::Infer(Rc::clone(var));
                     self.watch(solver, &watched, slot);
-                    // What the variable already carries arrived before the watch.
+                    // What the variable already carries arrived before the watch. A mirror's
+                    // values arrived along the edge's near end.
                     let lower: Vec<(Type, crate::ccl::subst::Subst)> =
                         Rc::clone(var.bounds(solver).lower())
                             .iter()
+                            .filter(|b| !b.mirror)
                             .map(|b| (b.ty.clone(), b.render_subst(solver)))
                             .collect();
                     for (bound, into) in lower {
@@ -4147,7 +4150,8 @@ fn deliver_resolution(
     resolve: &impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
     let watches = var.watches(solver).to_vec();
-    if watches.is_empty() || !var.bounds(solver).lower().is_empty() {
+    // A mirror is no contribution: its values reached `var` along the edge's near end.
+    if watches.is_empty() || !var.bounds(solver).lower().iter().all(|b| b.mirror) {
         return Ok(());
     }
     let Some(resolved) = resolve(solver, &Type::Infer(Rc::clone(var))) else {
@@ -4976,8 +4980,10 @@ pub(super) fn link_watches(
             .filter(|b| matches!(b.ty.former(), Type::Nominal(..)))
             .map(|b| (b.ty.clone(), b.origin))
             .collect();
+        // A mirror's watches were linked along the edge's near end.
         let below: Vec<(Rc<InferVar>, crate::ccl::subst::Subst)> = lowers
             .iter()
+            .filter(|b| !b.mirror)
             .filter_map(|b| match &b.ty {
                 Type::Infer(v) if !v.is_barrier() => Some((Rc::clone(v), b.render_subst(solver))),
                 _ => None,

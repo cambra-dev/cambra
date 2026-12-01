@@ -2746,6 +2746,25 @@ fn constrain_go_impl(
                 #[cfg(test)]
                 bounds_probe::record();
                 let lows = Rc::clone(s.lower());
+                // **Both ends of an edge between two variables**: the far variable's lower
+                // bounds hold the near one, marked a mirror, so a reader at either end finds the
+                // edge. The closure below is this edge's, so no closure follows a mirror. Only
+                // between variables at one level, where which end holds the edge is the order
+                // the constraint was written in: across levels the deeper variable holds it, so
+                // no bound reaches into a scope generalization may quantify. An edge under a
+                // substitution is a fact about an instance, and stays on its near end
+                // (`src/ccl/design/type-inference.md`, "Bounds and constraint propagation").
+                if let Type::Infer(rv) = rhs
+                    && !rv.is_barrier()
+                    && rv.level(solver) == lv.level(solver)
+                    && sl.is_id()
+                    && sr.is_id()
+                {
+                    let mut far = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
+                        .with_origin(cache.origins.0);
+                    far.mirror = true;
+                    rv.bounds_mut(solver).lower_mut().push(far);
+                }
                 // **A function-shaped bound carries a kind, so it lands on this variable's.**
                 // Unconditional: a variable no function reaches keeps an unpinned kind
                 // nobody consults, so nothing here dispatches on what the variable will turn
@@ -2807,7 +2826,7 @@ fn constrain_go_impl(
                 let into = edge_into_holder(solver, sl, sr);
                 link_watches(solver, lv, rv, &into, cache)?;
             }
-            for low in lows.iter() {
+            for low in lows.iter().filter(|low| !low.mirror) {
                 let Some((tau_l, tau_u)) = bridge_holder_gap(solver, &low.self_subst, sl, Some(lv))
                 else {
                     continue;
@@ -3323,7 +3342,7 @@ fn record_guarded_upper(
         bounds.guarded_upper.push(entry.clone());
         Rc::clone(bounds.lower())
     };
-    for low in lows.iter() {
+    for low in lows.iter().filter(|low| !low.mirror) {
         close_guarded(solver, lv, low, &entry, cache, scope)?;
     }
     Ok(())
@@ -3797,6 +3816,7 @@ fn barrier_proxy(
         ty: extrude(solver, &b.ty, pol, target_level),
         ty_subst: b.ty_subst.clone(),
         rendered: Default::default(),
+        mirror: b.mirror,
     };
     let new_lows: Vec<_> = lows.iter().map(|b| extrude_bound(solver, b)).collect();
     let new_ups: Vec<_> = ups
@@ -4051,6 +4071,7 @@ impl Proxied for Rc<InferVar> {
                     ty: extrude(solver, &b.ty, true, level),
                     ty_subst: b.ty_subst.clone(),
                     rendered: Default::default(),
+                    mirror: b.mirror,
                 })
                 .collect();
             nvs.bounds_mut(solver).lower_mut().extend(new_lows);
@@ -4074,6 +4095,7 @@ impl Proxied for Rc<InferVar> {
                     ty: extrude(solver, &b.ty, false, level),
                     ty_subst: b.ty_subst.clone(),
                     rendered: Default::default(),
+                    mirror: b.mirror,
                 })
                 .collect();
             nvs.bounds_mut(solver).upper_mut().extend(new_ups);
@@ -4271,10 +4293,27 @@ fn lower_var_levels(solver: &mut Solver, ty: &Type, level: Level) {
     if let Type::Infer(v) = ty {
         // Lowered before its bounds are walked, which is what ends a cycle.
         v.lower_level(solver, level);
+        // A mirror names a variable whose own upper bound holds the edge, so lowering `v`
+        // leaves that variable where it is, holding the edge alone across the levels
+        // (`src/ccl/design/type-inference.md`, "Bounds and constraint propagation").
+        let deeper: std::collections::HashSet<crate::ccl::infer_var::InferVarId> =
+            (v.bounds(solver).lower().iter())
+                .filter(|b| b.mirror)
+                .filter_map(|b| match &b.ty {
+                    Type::Infer(u) if u.level(solver) > level => Some(u.uid),
+                    _ => None,
+                })
+                .collect();
+        if !deeper.is_empty() {
+            v.bounds_mut(solver).lower_mut().retain(|b| {
+                !(b.mirror && matches!(&b.ty, Type::Infer(u) if deeper.contains(&u.uid)))
+            });
+        }
         let bounds = v.bounds(solver);
         let reached: Vec<Type> = bounds
             .lower()
             .iter()
+            .filter(|b| !b.mirror)
             .chain(bounds.upper().iter())
             .chain(bounds.guarded_upper.iter().map(|g| &g.bound))
             .map(|b| b.ty.clone())
@@ -4398,6 +4437,7 @@ fn extrude_guarded(
                 ty: extrude(solver, &g.bound.ty, pol, target_level),
                 ty_subst: g.bound.ty_subst.clone(),
                 rendered: Default::default(),
+                mirror: g.bound.mirror,
             },
         })
         .collect()
@@ -6306,7 +6346,10 @@ mod tests {
             constrain_subtype(solver, &app, &v, &mut cache).expect("app <: V");
         }
 
-        let lows = Rc::clone(vv.bounds(solver).lower());
+        let lows: Vec<_> = (vv.bounds(solver).lower().iter())
+            .filter(|b| !b.mirror)
+            .cloned()
+            .collect();
         let rendered: Vec<String> = lows
             .iter()
             .map(|b| format!("{}", b.materialize(solver)))

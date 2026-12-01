@@ -667,10 +667,12 @@ fn type_capabilities(solver: &mut Solver, ty: &Type) -> Vec<LocatedCapability> {
     ) {
         if let Type::Infer(v) = ty.peel_refinements() {
             if seen.insert(Rc::as_ptr(v)) {
+                // A mirror's values reached `v` along the edge's near end.
                 let lowers: Vec<Type> = v
                     .bounds(solver)
                     .lower()
                     .iter()
+                    .filter(|b| !b.mirror)
                     .map(|b| b.ty.clone())
                     .collect();
                 for lower in lowers {
@@ -715,7 +717,12 @@ fn receives_a_value(solver: &mut Solver, ty: &Type) -> bool {
         if !seen.insert(Rc::as_ptr(v)) {
             continue;
         }
-        stack.extend(v.bounds(solver).lower().iter().map(|b| b.ty.clone()));
+        // A mirror's values reached `v` along the edge's near end.
+        stack.extend(
+            (v.bounds(solver).lower().iter())
+                .filter(|b| !b.mirror)
+                .map(|b| b.ty.clone()),
+        );
     }
     false
 }

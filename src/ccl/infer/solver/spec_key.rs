@@ -1036,6 +1036,11 @@ fn key_go(
                 ctx.walk.enter(visit_key, &context);
                 let mut acc = KeyView::default();
                 for b in bounds.iter() {
+                    // A mirror carries no content, as compaction reads it: the edge's near end
+                    // copied it here already.
+                    if b.mirror {
+                        continue;
+                    }
                     // A bound on an instance of this variable is the instance's, and the key
                     // reads it where compaction does: at the variable standing for the instance.
                     if !crate::ccl::infer::solver::compact::bound_is_own(
