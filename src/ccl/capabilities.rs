@@ -81,8 +81,10 @@ impl OrderableIfRequiredBy {
     /// requirement carries, or the one its run has made ([`Self::decide`]). `None` while it is
     /// not, when [`Requirement::is_satisfied`] answers from what its capabilities say so far.
     pub(crate) fn decision(&self, vars: &dyn Vars) -> Option<bool> {
-        self.decided
-            .or_else(|| vars.solver().ordering_state(self).decision)
+        self.decided.or_else(|| {
+            self.home?;
+            vars.solver().ordering_state(self).decision
+        })
     }
 
     /// Decide whether the requirement is satisfied: `InferCtx::check_loop_orders`, once
@@ -3767,6 +3769,19 @@ mod tests {
 
     /// Context requirements order by supplier, so a `requires` clause lists the transaction,
     /// then the run's input, then the reads; and a term argument is written in parentheses.
+    #[test]
+    fn a_written_ordering_requirement_has_no_run_decision() {
+        let requirement = Requirement::written_orderable_if_required_by(
+            crate::ccl::Type::Base(crate::ccl::BaseType::Int),
+            Capabilities::none(),
+        );
+        assert_eq!(
+            requirement.ordering().unwrap().decision(&Closed::default()),
+            None
+        );
+        assert!(requirement.is_satisfied(&mut Closed::default()));
+    }
+
     #[test]
     fn widening_a_barrier_unsettles_a_catch_read_before() {
         use crate::ccl::infer_var::{BarrierVar, Bound};
