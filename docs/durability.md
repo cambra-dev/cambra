@@ -1172,9 +1172,9 @@ it over a `RedbLog`, and the recovered process opens a copy of the file taken at
 transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
 readers released (`TileProducer::reader_released`), since a row it emitted again would carry another
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
-from the stores and drives. A constructor's tag encodes its declaration as the process's id, so a
-checkpoint decodes in the process that wrote it, and a breaker's only identity across compilations
-is its position in a walk of the graph.
+from the stores and drives. A constructor's tag encodes its declaration as a fingerprint of the
+declaration's content, so a checkpoint decodes in another process that compiled the same text. A
+breaker's only identity across compilations is its position in a walk of the graph.
 
 ### Sinks persist their release
 

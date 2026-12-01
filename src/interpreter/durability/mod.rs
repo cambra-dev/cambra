@@ -146,8 +146,6 @@
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
-//! - A constructor's tag encodes its declaration as this process's `DeclId`, so a record decodes
-//!   only in the process that wrote it.
 
 // Only tests start a durable run: no command line or server opens a store yet.
 #![cfg_attr(
