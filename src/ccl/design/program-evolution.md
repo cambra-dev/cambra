@@ -732,9 +732,12 @@ fan-out's input pushes only what it still holds, so no push names the keys a reb
 The operators above the slot are rebuilt too and hold no statement of those keys. The slot's
 consumer (`AnnounceInherited`) adds them, less the keys the reader has released, to each region a
 push delivers to the reader. The slot answers those keys with no rows, because its release guard
-covers them, so the reader states them complete and replays no row. A memo skips a package its
-input has released only where the memo already states it complete, so a memo rebuilt over the slot
-reads a package naming only inherited keys
+covers them, so the reader states them complete and replays no row. Whole keys of a collection
+inside a record retain their field and enclosing rows. Releasing a scalar cell alone leaves the
+row open
+(`a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record`).
+A memo skips a package its input has released only where the memo already states it complete, so
+a memo rebuilt over the slot reads a package naming only inherited keys
 (`a_rebuilt_direct_reader_states_positions_its_sibling_still_holds`). The reader then releases them,
 and the announcements stop. They repeat until then because a package that no claim took at a
 drained boundary is not carried into the next run's plan

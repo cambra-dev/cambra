@@ -629,6 +629,83 @@ fn a_rebuilt_direct_reader_states_positions_its_sibling_still_holds() {
     );
 }
 
+#[test]
+fn a_rebuilt_reader_releases_inherited_collection_keys_inside_a_shared_record() {
+    use cambra::interpreter::{Projection, Tiling};
+    let program = |factor: i64| {
+        formatdoc! {r#"
+            a = test_sink()
+            b = test_sink()
+            pair = (xs=nums(), ys=others())
+            for x in pair.xs:
+                a << x * {factor}
+            for y in pair.ys:
+                b << y
+        "#}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let others = int_source(&mut ctx, "others");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live = LiveProgram::start_text(&mut ctx, &program(2), &no_main).unwrap();
+    add_nums(&nums, 0, 1);
+    add_nums(&others, 0, 0);
+    run_to_drained(&mut live);
+    let writes = |sink: &TestSink| {
+        sink.written_so_far()
+            .unwrap()
+            .as_function()
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_int()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &program(3), &no_main)
+        .unwrap();
+    let records: Vec<_> = live
+        .held_operators(MAIN_BRANCH)
+        .unwrap()
+        .iter()
+        .filter_map(std::rc::Weak::upgrade)
+        .filter(|fan| matches!(fan.tiling(), Tiling::Record(fields) if fields.contains_key("xs")))
+        .collect();
+    let pending = || {
+        records
+            .iter()
+            .flat_map(|fan| fan.pending_inherited_keys())
+            .collect::<Vec<_>>()
+    };
+    let inherited = pending();
+    let prefix = Projection::admitting(Predicate::at_or_below(Value::UInt(1)));
+    assert!(
+        inherited.iter().any(|keys| keys.field("xs") == prefix),
+        "rebuilt field reader must inherit its released prefix: {inherited:?}"
+    );
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    assert!(!live.poll_finished());
+    add_nums(&nums, 2, 2);
+    run_to_drained(&mut live);
+    assert_eq!(writes(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(writes(&b), [(0, 1)]);
+    assert!(!live.poll_finished());
+    assert!(
+        pending()
+            .iter()
+            .all(|keys| keys.field("xs") == Projection::Nothing),
+        "the next delivery acknowledged the inherited keys"
+    );
+    nums.borrow_mut().set_yield_predicate(Predicate::True);
+    others.borrow_mut().set_yield_predicate(Predicate::True);
+    run_to_drained(&mut live);
+    assert!(live.poll_finished());
+    assert_eq!(by_position(&a), [(0, 2), (1, 4), (2, 9)]);
+    assert_eq!(by_position(&b), [(0, 1)]);
+}
+
 /// A replacement whose predecessor was held behind its sibling starts at its predecessor's
 /// release, and its sibling's replacement releasing further reclaims nothing it still reads.
 /// Each sink holds each position's value once, written by the version that decided it:

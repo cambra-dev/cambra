@@ -2247,6 +2247,12 @@ fn cell_program(name: &str) -> String {
 }
 
 #[test]
+fn nested_comprehension_finishes_its_row_shaped_root_loops() {
+    let source = cell_program("raise_in_nested_comp/int_lit");
+    assert_eq!(classify(&source), Outcome::Agrees);
+}
+
+#[test]
 fn nested_folds_keep_released_ancestors_released() {
     for cell in [
         "three_loop_feed_writing_every_loop/binder_in_nested_comp[i]",
