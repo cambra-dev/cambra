@@ -404,6 +404,29 @@ fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[c
     check_scalar(code, Value::Int(count));
 }
 
+/// The refused `box(map([]))` of [`a_re_keying_constructor_rejects_an_empty_literal`] as the
+/// initial value of a transactional variable that a loop writes. The program is wrong in the
+/// same way, and the compiler panics in the check after the transaction pass where the plain
+/// binding gets the diagnostic. Once this one gets it too, the `should_panic` comes off.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "post-transact produced an invalid tree")]
+fn a_transactional_variable_initialised_from_an_empty_literal() {
+    let reported = compile_panic(indoc! {r#"
+        m: Mut(Map(String, Int), Txn) := box(map([]))
+        for x in ["a"]:
+            with begin():
+                m[x] := 1
+        await_final(m)
+    "#});
+    assert!(
+        reported.starts_with("compilation failed"),
+        "a pass panicked: {reported}"
+    );
+}
+
 // A collection literal's elements are compile-time values, so an element written as a
 // scaled constant reaches op conversion only because planning folded it
 // (`src/ccl/planning/const_fold.rs`). The chain cases pin that one pass folds a whole
