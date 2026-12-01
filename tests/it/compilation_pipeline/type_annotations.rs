@@ -6,7 +6,9 @@ use bit_set::BitSet;
 use indoc::indoc;
 use rstest::rstest;
 
-use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
+use super::helpers::{
+    check_compile_error, check_scalar, check_sink, check_tile, compile_panic, make_int_list,
+};
 
 use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
 use cambra::ccl::lower::{LoweringContext, lower_stmts};
@@ -941,6 +943,49 @@ fn a_refined_result_passed_to_a_refined_parameter_in_a_guard() {
         "#},
         Value::Int(10),
     )
+}
+
+/// `clamp`'s body does not meet its result annotation, since an `if` refines neither branch by
+/// its condition. Under `sum` the program is refused for that.
+#[test]
+fn a_result_annotation_its_body_does_not_meet_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            def half(p: {Int where _ >= 0}) => Int:
+                p // 2
+            def clamp(t: Int) => {Int where _ >= 0}:
+                if t > 0:
+                    t
+                else:
+                    0
+            sum([c for c in [1, 9] if half(clamp(c)) > 0])
+        "#},
+        "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int",
+    )
+}
+
+/// The program of [`a_result_annotation_its_body_does_not_meet_is_refused`] with the
+/// comprehension as its result. Substitution panics before the mismatch is reported. Once the
+/// program is refused as its neighbour is, the `should_panic` comes off.
+#[test]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "substitution dropped the type of a replaced occurrence")]
+fn a_result_annotation_its_body_does_not_meet_under_a_collection_result() {
+    let reported = compile_panic(indoc! {r#"
+        def half(p: {Int where _ >= 0}) => Int:
+            p // 2
+        def clamp(t: Int) => {Int where _ >= 0}:
+            if t > 0:
+                t
+            else:
+                0
+        [c for c in [1, 9] if half(clamp(c)) > 0]
+    "#});
+    assert!(
+        reported.contains("Annotation mismatch"),
+        "a pass panicked: {reported}"
+    );
 }
 
 /// A `let` bound to a call carries no refinement to compose with: `//` records no
