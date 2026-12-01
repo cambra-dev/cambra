@@ -52,8 +52,6 @@ pub(super) struct Buffers {
     /// Scratch columns, written by operations and by constructors read through a projection.
     /// A slot starts empty. The result is appended directly.
     slots: Vec<Option<ColumnValue>>,
-    /// Slots holding projected records. Empty for programs without any such constructor.
-    projected_records: Vec<bool>,
     /// The buffers of the `Case` in each slot. A slot holding no `Case` keeps the empty default.
     cases: Vec<RefCell<CaseBuffers>>,
 }
@@ -68,15 +66,6 @@ impl Buffers {
         }
         self.empties = program.empties(input, captures);
         self.slots = vec![None; program.instrs.len()];
-        self.projected_records.clear();
-        for instr in &program.instrs {
-            if let Instr::Project { record, .. } = instr
-                && program.instrs[*record as usize].is_constructor()
-            {
-                self.projected_records.resize(program.instrs.len(), false);
-                self.projected_records[*record as usize] = true;
-            }
-        }
         self.cases = (0..program.instrs.len())
             .map(|_| RefCell::default())
             .collect();
@@ -132,6 +121,13 @@ struct Scratch<'a> {
 }
 
 impl Scratch<'_> {
+    /// A constructor's block saved by its explicit scratch destination.
+    fn saved_column(&self, slot: usize) -> &ColumnValue {
+        self.buffers.slots[slot]
+            .as_ref()
+            .expect("a materialized column is written before it is read")
+    }
+
     /// A projected field and the current block's offset within its column.
     fn projected(
         &self,
@@ -142,12 +138,8 @@ impl Scratch<'_> {
         let (column, start) = match &program.instrs[record as usize] {
             Instr::Input { path } => (field(self.input, path), self.start),
             Instr::Project { record, name } => self.projected(program, *record, name),
-            _ => (
-                self.buffers.slots[record as usize]
-                    .as_ref()
-                    .expect("the record block is built before projection"),
-                0,
-            ),
+            Instr::Materialize(_) => (self.saved_column(record as usize), 0),
+            _ => unreachable!("a projection reads an input, a projection or a materialized record"),
         };
         (field(column, std::slice::from_ref(name)), start)
     }
@@ -176,8 +168,8 @@ impl Scratch<'_> {
                 .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
                 .view()
                 .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type")),
-            Instr::Record(_) | Instr::Wrap { .. } => {
-                unreachable!("no instruction views the constructor s{slot}")
+            Instr::Record(_) | Instr::Wrap { .. } | Instr::Materialize(_) => {
+                unreachable!("no arithmetic instruction views a record constructor s{slot}")
             }
         }
     }
@@ -188,13 +180,8 @@ impl Scratch<'_> {
     fn append(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
         let rows = self.start..self.start + self.len;
         match &program.instrs[slot] {
-            instr if instr.is_constructor() => {
-                if let Some(column) = &self.buffers.slots[slot] {
-                    out.append(column.clone());
-                } else {
-                    self.run(program, slot, out);
-                }
-            }
+            Instr::Materialize(_) => out.append(self.saved_column(slot).clone()),
+            instr if instr.is_constructor() => self.run(program, slot, out),
             Instr::Project { record, name } => {
                 let (column, start) = self.projected(program, *record, name);
                 if let Some(view) = column.view() {
@@ -230,16 +217,15 @@ impl Scratch<'_> {
     /// Evaluate an operation into its scratch buffer. Other instructions have no scratch output.
     fn run_into_slot(&mut self, program: &ScalarProgram, slot: usize) {
         let instr = &program.instrs[slot];
-        let materialize = self.buffers.projected_records.get(slot) == Some(&true);
-        if materialize
-            || matches!(
-                instr,
-                Instr::Case {
+        let computation = instr.computation();
+        if matches!(
+            instr,
+            Instr::Materialize(_)
+                | Instr::Case {
                     constructs: false,
                     ..
                 }
-            )
-        {
+        ) {
             let mut column = match self.buffers.slots[slot].take() {
                 Some(mut column) => {
                     column.clear();
@@ -247,7 +233,7 @@ impl Scratch<'_> {
                 }
                 None => self.buffers.empties[slot].clone(),
             };
-            if matches!(instr, Instr::Case { .. }) {
+            if matches!(computation, Instr::Case { .. }) {
                 self.case_block(program, slot, &mut column);
             } else {
                 self.run(program, slot, &mut column);
@@ -276,6 +262,7 @@ impl Scratch<'_> {
             Instr::Input { .. }
             | Instr::Const(_)
             | Instr::Project { .. }
+            | Instr::Materialize(_)
             | Instr::Record(_)
             | Instr::Wrap { .. }
             | Instr::Case { .. } => unreachable!("only an operation writes a slot"),
@@ -285,7 +272,7 @@ impl Scratch<'_> {
     /// Append an operation or constructor's current block to `out`, which must have its result
     /// type. A nested constructor builds into that output unless a projection saved its block.
     fn run(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
-        match &program.instrs[slot] {
+        match program.instrs[slot].computation() {
             Instr::Un(op, a) => apply_unaryop_views(*op, &self.view(program, *a as usize), out),
             Instr::Bin(op, a, b) => {
                 let (a, b) = (
@@ -320,6 +307,7 @@ impl Scratch<'_> {
                 });
             }
             Instr::Case { .. } => self.append_case_block(program, slot, out),
+            Instr::Materialize(_) => unreachable!("a computation has no destination wrapper"),
             // An arm's body may answer with a value it reads: `else x`.
             Instr::Input { .. } | Instr::Const(_) | Instr::Project { .. } => {
                 self.append(program, slot, out)
@@ -330,7 +318,7 @@ impl Scratch<'_> {
     /// Write the current block of the `Case` in `slot`, its conditional applied to its captures,
     /// to `out`, an empty column of its type.
     fn case_block(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
-        let Instr::Case { case, captures, .. } = &program.instrs[slot] else {
+        let Instr::Case { case, captures, .. } = program.instrs[slot].computation() else {
             unreachable!("s{slot} is a `Case`")
         };
         let captured: Vec<(SmolStr, Captured)> = captures
@@ -389,9 +377,7 @@ impl Scratch<'_> {
             } => Captured::View(self.view(program, slot)),
             // `case_block` numbers a union's rows from the block's first, as `Captured::Owned`
             // reads them.
-            Instr::Record(_) | Instr::Case { .. } if self.buffers.slots[slot].is_some() => {
-                Captured::Column(self.buffers.slots[slot].as_ref().unwrap(), 0)
-            }
+            Instr::Materialize(_) => Captured::Column(self.saved_column(slot), 0),
             Instr::Case { .. } => {
                 let mut column = self.buffers.empties[slot].clone();
                 self.case_block(program, slot, &mut column);
@@ -477,7 +463,7 @@ impl ScalarProgram {
     fn empties(&self, input: &ColumnValue, captures: Captures) -> Vec<ColumnValue> {
         let mut empties: Vec<ColumnValue> = Vec::with_capacity(self.instrs.len());
         for instr in &self.instrs {
-            let empty = match instr {
+            let empty = match instr.computation() {
                 Instr::Input { path } => match captures.selected(path) {
                     Some(view) => view.empty_like(),
                     None => field(input, path).empty_like(),
@@ -509,6 +495,7 @@ impl ScalarProgram {
                     UnionArm::new(Vec::new(), empties[*payload as usize].clone()),
                 )])),
                 Instr::Case { shape, .. } => shape.0.clone(),
+                Instr::Materialize(_) => unreachable!("a computation has no destination wrapper"),
             };
             empties.push(empty);
         }

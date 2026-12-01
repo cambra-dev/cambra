@@ -1272,6 +1272,7 @@ defines slot 𝑖, and operands refer only to earlier slots. The last instructio
 | `Const(value)` | One value of type `Unit`, `Int`, `UInt`, `String`, or `Bool`, repeated over the input rows |
 | `Bin(op, a, b)` | Binary operation on slots `a` and `b` |
 | `Un(op, a)` | Unary operation on slot `a` |
+| `Materialize(instr)` | Build a constructor into its scratch slot for later instructions to borrow |
 | `Project { record, name }` | Field of a computed record block, including tuples by their runtime field name |
 | `Record(fields)` | Record column with a slot per field, sorted by field name |
 | `Wrap { tag, payload }` | Union column whose one arm, `tag`, holds every row, with its payloads in slot `payload` |
@@ -1305,8 +1306,9 @@ instructions; field-name sorting makes record instruction order deterministic. `
 equality compares these instruction sequences, not semantic equivalence.
 
 `fuse_prefix` extends the path for an input projection. A computed product can feed a `Project`
-instruction. The evaluator materializes that product once per block in scratch storage and reads
-the projected field there. It still evaluates the product's other fields.
+instruction. Recognition places a `Materialize` instruction at the constructor's slot, so the
+evaluator passes it a scratch destination and all projections borrow the same block. It still
+evaluates the product's other fields.
 Its eligible forms, operation-count threshold, and operator-conversion boundaries are specified in
 [Element-wise chains](../ccl/design/optimization.md#element-wise-chains).
 

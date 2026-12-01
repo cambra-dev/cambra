@@ -41,6 +41,8 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// Evaluate a constructor into a scratch slot so later instructions can borrow its block.
+    Materialize(Box<Instr>),
     /// Borrow a field from a computed record's block.
     Project {
         record: Slot,
@@ -76,6 +78,14 @@ enum Instr {
 }
 
 impl Instr {
+    /// The computation, regardless of where its result is written.
+    fn computation(&self) -> &Self {
+        match self {
+            Self::Materialize(inner) => inner,
+            instr => instr,
+        }
+    }
+
     /// Whether this instruction builds part of the result: a [`Instr::Record`], a [`Instr::Wrap`],
     /// or a [`Instr::Case`] that constructs.
     fn is_constructor(&self) -> bool {
@@ -101,6 +111,28 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
+    /// Give each projected constructor a scratch destination. One instruction still computes
+    /// the record, even when several projections read it.
+    fn materialize_projections(&mut self) {
+        for slot in 0..self.instrs.len() {
+            if let Instr::Project { record, .. } = self.instrs[slot]
+                && self.instrs[record as usize].is_constructor()
+            {
+                let instr = &mut self.instrs[record as usize];
+                let computation = std::mem::replace(instr, Instr::Const(Value::Unit));
+                *instr = Instr::Materialize(Box::new(computation));
+            }
+            if let Instr::Case { case, .. } = &mut self.instrs[slot] {
+                for arm in &mut case.arms {
+                    if let CaseGate::Holds { program, .. } = &mut arm.gate {
+                        program.materialize_projections();
+                    }
+                    arm.body.materialize_projections();
+                }
+            }
+        }
+    }
+
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each
     /// input path, once each.
     pub(crate) fn input_fields(&self) -> Vec<SmolStr> {
@@ -133,7 +165,7 @@ impl ScalarProgram {
     fn constructors_are_placed(&self) -> bool {
         let is_constructor = |slot: &Slot| self.instrs[*slot as usize].is_constructor();
         let last = self.instrs.len() - 1;
-        let arms_are_placed = self.instrs.iter().all(|instr| match instr {
+        let arms_are_placed = self.instrs.iter().all(|instr| match instr.computation() {
             Instr::Case { case, .. } => case.arms.iter().all(|arm| {
                 arm.body.constructors_are_placed()
                     && match &arm.gate {
@@ -143,7 +175,7 @@ impl ScalarProgram {
             }),
             _ => true,
         });
-        let builds = |later: &Instr, slot: usize| match later {
+        let builds = |later: &Instr, slot: usize| match later.computation() {
             Instr::Record(fields)
             | Instr::Case {
                 captures: fields, ..
@@ -186,7 +218,7 @@ impl ScalarProgram {
                 .collect::<Option<std::collections::HashMap<_, _>>>()
         };
         for instr in &self.instrs {
-            let shape = match instr {
+            let shape = match instr.computation() {
                 Instr::Input { path } => path
                     .iter()
                     .try_fold(input, |column, name| {
@@ -251,6 +283,7 @@ impl ScalarProgram {
                     }
                     shape.0.clone()
                 }
+                Instr::Materialize(_) => unreachable!("a computation has no destination wrapper"),
             };
             shapes.push(shape);
         }
@@ -266,6 +299,7 @@ impl std::fmt::Display for Instr {
             Instr::Const(value) => write!(f, "{value}"),
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
             Instr::Project { record, name } => write!(f, "s{record}.{name}"),
+            Instr::Materialize(instr) => write!(f, "materialize {instr}"),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))
             }

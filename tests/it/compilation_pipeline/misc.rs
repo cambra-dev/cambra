@@ -390,6 +390,16 @@ fn an_opaque_binding_no_type_names_is_still_inlined() {
     ".a;",
     &[6, 3, 8],
 )]
+#[case::shared_record(
+    "[q.qty + q.price for q in [(qty=x+1, price=x*2) if x>0 else (qty=0-x, price=x+3) for x in [2,-1,4]]]",
+    ".qty;",
+    &[7, 3, 13],
+)]
+#[case::inside_an_arm(
+    "[((a=x+1, b=x*2).a if x>0 else 0-x)+10 for x in [2,-1,4]]",
+    ".a;",
+    &[13, 11, 15],
+)]
 fn a_computed_product_and_its_projection_fuse(
     #[case] code: &str,
     #[case] field: &str,

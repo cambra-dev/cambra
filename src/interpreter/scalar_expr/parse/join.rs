@@ -481,6 +481,9 @@ impl Parser<'_> {
             self.copy(slot, available, own, captures, instrs, copied)
         };
         let instr = match &self.instrs[slot as usize] {
+            Instr::Materialize(_) => {
+                unreachable!("scratch destinations are assigned after outlining")
+            }
             Instr::Const(value) => Instr::Const(value.clone()),
             Instr::Input { path } if own.is_some_and(|own| path.first() == Some(own)) => {
                 let mut path = path.clone();

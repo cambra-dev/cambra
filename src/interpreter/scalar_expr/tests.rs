@@ -1697,7 +1697,10 @@ fn projecting_nested_fields_keeps_record_and_union_blocks_aligned() {
                 tag: tag("some"),
                 payload: 0,
             },
-            Instr::Record(vec![("inner".into(), 1), ("sibling".into(), 2)]),
+            Instr::Materialize(Box::new(Instr::Record(vec![
+                ("inner".into(), 1),
+                ("sibling".into(), 2),
+            ]))),
             Instr::Project {
                 record: 3,
                 name: "inner".into(),
