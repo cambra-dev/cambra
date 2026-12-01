@@ -1752,6 +1752,31 @@ fn borrowed_arguments<C: Typing>(
         let param = params.as_ref().and_then(|ps| ps.get(j));
         match &part.node {
             TypedExprNode::Borrow(place) => {
+                // A parameter typed as a value cannot take a place, and says so rather than
+                // failing the application as a type mismatch.
+                if param.is_some_and(|param| {
+                    !param.is_place()
+                        && !matches!(param.peel_refinements(), Type::Hole | Type::Infer(_))
+                }) {
+                    let Type::Fun { binder, .. } = fn_ty.peel_refinements() else {
+                        unreachable!("parameters come from a function type");
+                    };
+                    let parameter = match binder {
+                        FunBinder::Whole(name) => Some(name),
+                        FunBinder::Parameters(names) => names.get(j).and_then(Option::as_ref),
+                        FunBinder::None => None,
+                    };
+                    return Err(LocatedInferError::new(
+                        InferError::Place {
+                            name: parameter
+                                .and_then(|name| name.source_spelling())
+                                .unwrap_or_default()
+                                .to_string(),
+                            defect: crate::ccl::infer::PlaceDefect::ValueParameterBorrowed,
+                        },
+                        part.node_id(),
+                    ));
+                }
                 let name = &place.root;
                 // A declared place's type is known where it is borrowed. One still unknown
                 // here is a borrowed parameter forwarded before inference settles its kind,
@@ -4551,9 +4576,10 @@ fn resolve_method<C: Typing>(
     let Some(receiver_ty) = receiver_ty else {
         return Err(ctx.raise(unresolved(None)));
     };
-    let decl = match nominal_head(ctx.solver(), &read_through(&receiver_ty)) {
+    let receiver = ctx.read_value_type(&receiver_ty);
+    let decl = match nominal_head(ctx.solver(), &receiver) {
         Head::Nominal(decl) => decl,
-        Head::Unknown => return ctx.defer_method(function, &receiver_ty),
+        Head::Unknown => return ctx.defer_method(function, &receiver),
         Head::Other(ty) => return Err(ctx.raise(unresolved(Some(ty)))),
         Head::Two(a, b) => {
             return Err(ctx.raise(InferError::AmbiguousReceiver {
@@ -4586,7 +4612,9 @@ fn resolve_method<C: Typing>(
             args: *args,
         }));
     }
+    let site = function.site.take();
     *function = chosen.function;
+    function.site = site;
     Ok(())
 }
 
