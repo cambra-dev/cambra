@@ -58,6 +58,129 @@ pub struct PlaceType<'a> {
     pub value: &'a Type,
 }
 
+/// A region of a place named by a capability. Unlike a `Place`, it carries
+/// neither source occurrences nor mutable inference slots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Footprint {
+    pub root: Name,
+    pub path: Vec<FootprintStep>,
+}
+
+/// One step in an access region. An unknown index ranges over every entry;
+/// subsequent steps still restrict the region within each entry.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintStep {
+    Field(ProjKey),
+    Index(Option<crate::ccl::Lit>),
+}
+
+impl From<Name> for Footprint {
+    fn from(root: Name) -> Self {
+        Self {
+            root,
+            path: Vec::new(),
+        }
+    }
+}
+
+impl FootprintStep {
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => same_field(a, b),
+            (Self::Index(None), Self::Index(_)) => true,
+            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
+            _ => false,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => same_field(a, b),
+            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
+            (Self::Index(_), Self::Index(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Footprint {
+    /// Every part of `other` lies within this region.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.path.len() <= other.path.len()
+            && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
+    }
+
+    /// The regions may reach the same part. Prefixes overlap descendants;
+    /// unrecognized key expressions are never evidence of disjointness.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self
+                .path
+                .iter()
+                .zip(&other.path)
+                .all(|(a, b)| a.overlaps(b))
+    }
+
+    /// The common region, including a literal entry selected out of a wildcard.
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        if !self.overlaps(other) {
+            return None;
+        }
+        let path = (0..self.path.len().max(other.path.len()))
+            .map(|i| match (self.path.get(i), other.path.get(i)) {
+                (Some(a), Some(b)) if a.covers(b) => b.clone(),
+                (Some(a), Some(_)) => a.clone(),
+                (Some(a), None) | (None, Some(a)) => a.clone(),
+                (None, None) => unreachable!(),
+            })
+            .collect();
+        Some(Self {
+            root: self.root.clone(),
+            path,
+        })
+    }
+
+    /// A region relative to a parameter, restated at the argument lent to it.
+    pub fn under(&self, prefix: &Self) -> Self {
+        let mut path = prefix.path.clone();
+        path.extend(self.path.iter().cloned());
+        Self {
+            root: prefix.root.clone(),
+            path,
+        }
+    }
+
+    pub fn renamed(&self, root: Name) -> Self {
+        Self {
+            root,
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for Footprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.root)?;
+        for step in &self.path {
+            match step {
+                FootprintStep::Field(key) => write!(f, ".{key}")?,
+                FootprintStep::Index(Some(key)) => {
+                    use crate::ccl::Lit;
+                    match key {
+                        Lit::Int(n) => write!(f, "[{n}]")?,
+                        Lit::String(s) => write!(f, "[{s:?}]")?,
+                        Lit::Bool(b) => write!(f, "[{b}]")?,
+                        Lit::Unit => f.write_str("[unit]")?,
+                    }
+                }
+                FootprintStep::Index(None) => f.write_str("[*]")?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A step from a place to one of its parts.
 #[derive(Debug, PartialEq)]
 pub enum Projection {
@@ -109,6 +232,25 @@ impl Place {
             occurrence,
             path: Vec::new(),
             root_ty: None,
+        }
+    }
+
+    /// The access region known before inference resolves key expressions. Literal
+    /// keys and product fields are exact; another key ranges over the collection.
+    pub fn footprint(&self) -> Footprint {
+        Footprint {
+            root: self.root.clone(),
+            path: self
+                .path
+                .iter()
+                .map(|p| match p {
+                    Projection::Field { key, .. } => FootprintStep::Field(key.clone()),
+                    Projection::Index(key) => FootprintStep::Index(match &key.node {
+                        TypedExprNode::Lit(lit) => Some(lit.clone()),
+                        _ => None,
+                    }),
+                })
+                .collect(),
         }
     }
 

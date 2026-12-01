@@ -1499,8 +1499,10 @@ impl Cx {
                         .with_ty(unit_ty.clone())
                         .doing_of_its_own(&crate::ccl::capabilities::Capabilities::known(
                             crate::ccl::capabilities::CapabilitySet {
-                                causes: [crate::ccl::capabilities::Effect::Write(state.clone())]
-                                    .into(),
+                                causes: [crate::ccl::capabilities::Effect::Write(
+                                    state.clone().into(),
+                                )]
+                                .into(),
                                 ..Default::default()
                             },
                         ));

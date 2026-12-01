@@ -535,7 +535,7 @@ fn emit_node_inner(
         TypedExprNode::MutWrite { place, value } => {
             let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
-            ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
+            ctx.record_capability(Capability::Causes(Effect::Write(place.footprint())));
             ctx.record_transactional_access(name);
             // The written value flows into the mutable variable's *value* type, not
             // the `Mut` place itself — which is what a write means: it updates `V`.
@@ -1728,10 +1728,12 @@ fn borrowed_arguments<C: Typing>(
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
                         | crate::ccl::place::PlaceKind::Transactional => {
-                            ctx.record_capability(Capability::Requires(Requirement::read(
-                                name.clone(),
+                            ctx.record_capability(Capability::Requires(Requirement::read_region(
+                                place.footprint(),
                             )));
-                            ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
+                            ctx.record_capability(Capability::Causes(Effect::Write(
+                                place.footprint(),
+                            )));
                         }
                         crate::ccl::place::PlaceKind::Deferred => {
                             ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));

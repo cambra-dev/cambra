@@ -3901,13 +3901,18 @@ footprints and `await_final` dependencies even when the body makes no assignment
   one block's, while a function's clause holds those of every block it runs. A written clause
   counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x` for
   these rules whether or not its body does, and one whose clause holds a top writes every variable
-  the top holds.
+  the top holds. Inferred capabilities for projected writes and loans retain their field and
+  literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
+  overlap a captured write of `x.b`. A whole-root clause covers its subregions.
+  Ordinary value reads and the commit store still use whole roots; written path clauses and
+  path-sensitive commit scheduling remain unimplemented.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a
   `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadTxn(a)` and `WriteTxn(a)` for a
-  transactional `a`, and one passing `&a` to a `Feed` parameter causes `Append(a)`, whether or not
-  the callee reads or writes it. The callee's reads and writes of its own `Mut` or `Feed` parameter
+  transactional `a`. A projected loan names its lent region in those capabilities.
+  One passing `&a` to a `Feed` parameter causes `Append(a)`, whether or not the callee reads
+  or writes it. The callee's reads and writes of its own `Mut` or `Feed` parameter
   are not in its type, since the parameter's type states them.
 - **Nothing that leaves a scope names a variable whose history the scope ends.** A scope drops the
   capabilities of a variable `x` it binds only where nothing it hands outward names `x`: no function

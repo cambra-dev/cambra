@@ -1009,7 +1009,7 @@ impl Snapshot<'_> {
                 .with_ty(unit_ty.clone())
                 .doing_of_its_own(&crate::ccl::capabilities::Capabilities::known(
                     crate::ccl::capabilities::CapabilitySet {
-                        causes: [crate::ccl::capabilities::Effect::Write(snapshot)].into(),
+                        causes: [crate::ccl::capabilities::Effect::Write(snapshot.into())].into(),
                         ..Default::default()
                     },
                 ));
@@ -3634,24 +3634,21 @@ fn block_keys(
     );
     let mut keys: Vec<&Name> = txn_mut_vars.iter().collect();
     keys.sort();
+    let may_access = |query: Capability| {
+        set.items()
+            .any(|item| item.may_include(&mut Closed::default(), &query))
+    };
     let writes: Vec<Name> = keys
         .iter()
-        .filter(|k| {
-            set.states(
-                &mut Closed::default(),
-                &Capability::Causes(Effect::WriteTxn((**k).clone())),
-            )
-        })
+        .filter(|k| may_access(Capability::Causes(Effect::WriteTxn((**k).clone().into()))))
         .map(|k| (*k).clone())
         .collect();
     let read_by_block = free_reads(block);
     let reads = keys
         .iter()
         .filter(|k| {
-            set.states(
-                &mut Closed::default(),
-                &Capability::Requires(Requirement::read_txn((**k).clone())),
-            ) || (writes.contains(k) && read_by_block.contains(**k))
+            may_access(Capability::Requires(Requirement::read_txn((**k).clone())))
+                || (writes.contains(k) && read_by_block.contains(**k))
         })
         .map(|k| (*k).clone())
         .collect();
@@ -5134,7 +5131,10 @@ mod tests {
         sub.ty = int.clone();
         let mut write = Expr::mut_write(pool.clone(), Occurrence::mint(), sub).doing_of_its_own(
             &own(crate::ccl::capabilities::CapabilitySet {
-                causes: [crate::ccl::capabilities::Effect::WriteTxn(pool.clone())].into(),
+                causes: [crate::ccl::capabilities::Effect::WriteTxn(
+                    pool.clone().into(),
+                )]
+                .into(),
                 ..Default::default()
             }),
         );

@@ -10,7 +10,7 @@ use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
-use crate::ccl::place::Place;
+use crate::ccl::place::{Footprint, FootprintStep};
 use crate::ccl::ty::RenderCtx;
 use smol_str::SmolStr;
 use std::{
@@ -38,7 +38,11 @@ use crate::ccl::{
 /// A conditional requirement has a stable identity while its operands are inferred. Its
 /// instantiations have separate identities; renamed and rendered views share its proof state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Requirement(TraitRequirement, Option<Rc<OrderableIfRequiredBy>>);
+pub struct Requirement {
+    trait_requirement: TraitRequirement,
+    ordering: Option<Rc<OrderableIfRequiredBy>>,
+    path: Vec<FootprintStep>,
+}
 
 /// The operands and scope of one conditional ordering requirement. Its capability variable
 /// survives discharge of the body's outward capabilities.
@@ -186,8 +190,8 @@ impl Requirement {
             "a context requirement names a context trait, over no types, at one term argument \
              per term parameter"
         );
-        Requirement(
-            TraitRequirement {
+        Requirement {
+            trait_requirement: TraitRequirement {
                 trait_,
                 args: Vec::new(),
                 terms,
@@ -196,8 +200,9 @@ impl Requirement {
                 binders: Vec::new(),
                 at: None,
             },
-            None,
-        )
+            ordering: None,
+            path: Vec::new(),
+        }
     }
 
     /// A run's ordering requirement: `solver` holds its proof state ([`OrderingState`]).
@@ -251,8 +256,8 @@ impl Requirement {
         assumptions: Vec<Rc<TraitRequirement>>,
     ) -> Requirement {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        Requirement(
-            TraitRequirement {
+        Requirement {
+            trait_requirement: TraitRequirement {
                 trait_: Trait::orderable_if_required_by(),
                 args: Vec::new(),
                 terms: Vec::new(),
@@ -261,7 +266,7 @@ impl Requirement {
                 binders: Vec::new(),
                 at: None,
             },
-            Some(Rc::new(OrderableIfRequiredBy {
+            ordering: Some(Rc::new(OrderableIfRequiredBy {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
                 home,
                 positions,
@@ -273,15 +278,17 @@ impl Requirement {
                 at_use: false,
                 decided: None,
             })),
-        )
+            path: Vec::new(),
+        }
     }
 
     /// This ordering requirement as a use's copy, which a refusal reports at the use. The same
     /// requirement, with the same proof state: only where it is reported differs.
-    pub(crate) fn at_use(self) -> Requirement {
+    pub(crate) fn at_use(mut self) -> Requirement {
         let mut order = (**self.ordering().expect("an ordering requirement")).clone();
         order.at_use = true;
-        Self(self.0, Some(Rc::new(order)))
+        self.ordering = Some(Rc::new(order));
+        self
     }
 
     pub(crate) fn record(&self, solver: &mut Solver) {
@@ -295,12 +302,20 @@ impl Requirement {
     }
 
     pub fn ordering(&self) -> Option<&Rc<OrderableIfRequiredBy>> {
-        self.1.as_ref()
+        self.ordering.as_ref()
     }
 
     fn implied_by(&self, vars: &mut dyn Vars, other: &Requirement) -> bool {
         let (Some(required), Some(stated)) = (self.ordering(), other.ordering()) else {
-            return self == other;
+            return self == other
+                || match (self.footprint(), other.footprint()) {
+                    (Some(required), Some(stated))
+                        if self.trait_requirement.trait_ == other.trait_requirement.trait_ =>
+                    {
+                        stated.covers(&required)
+                    }
+                    _ => false,
+                };
         };
         let resolve = |vars: &mut dyn Vars, ty: &crate::ccl::Type| {
             vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
@@ -334,7 +349,10 @@ impl Requirement {
         order.positions = positions;
         order.capabilities = capabilities;
         order.decided = Some(satisfied);
-        Self(self.0.clone(), Some(Rc::new(order)))
+        Self {
+            ordering: Some(Rc::new(order)),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn with_ordering(
@@ -345,7 +363,11 @@ impl Requirement {
         let mut order = (**self.ordering().expect("an ordering requirement")).clone();
         order.positions = positions;
         order.capabilities = capabilities;
-        Self(self.0.clone(), Some(Rc::new(order)))
+        Self {
+            trait_requirement: self.trait_requirement.clone(),
+            ordering: Some(Rc::new(order)),
+            path: self.path.clone(),
+        }
     }
 
     /// Rewrite this view's ordering operands without changing its proof identity.
@@ -355,7 +377,10 @@ impl Requirement {
         };
         let mut order = (**order).clone();
         f(&mut order);
-        Self(self.0.clone(), Some(Rc::new(order)))
+        Self {
+            ordering: Some(Rc::new(order)),
+            ..self.clone()
+        }
     }
 
     #[expect(
@@ -363,7 +388,9 @@ impl Requirement {
         reason = "requirements hash conditional operands by stable identity"
     )]
     pub fn is_satisfied(&self, vars: &mut dyn Vars) -> bool {
-        let Some(r) = &self.1 else { return false };
+        let Some(r) = &self.ordering else {
+            return false;
+        };
         if let Some(decision) = r.decision(vars) {
             return decision;
         }
@@ -403,13 +430,40 @@ impl Requirement {
     /// The history of the transactional variable `x` binds, which the run supplies and a read
     /// of it reads.
     pub fn read_txn(x: Name) -> Requirement {
-        Requirement::of(Trait::read_txn(), vec![x])
+        Self::read_txn_region(x.into())
+    }
+
+    pub fn read_txn_region(region: Footprint) -> Requirement {
+        Self::read_region_of(Trait::read_txn(), region)
     }
 
     /// A position in the history of the induction variable `x` binds, which a read of it stands
     /// at.
     pub fn read(x: Name) -> Requirement {
-        Requirement::of(Trait::read(), vec![x])
+        Self::read_region(x.into())
+    }
+
+    pub fn read_region(region: Footprint) -> Requirement {
+        Self::read_region_of(Trait::read(), region)
+    }
+
+    fn read_region_of(trait_: Trait, region: Footprint) -> Requirement {
+        let mut requirement = Requirement::of(trait_, vec![region.root]);
+        requirement.path = region.path;
+        requirement
+    }
+
+    pub fn footprint(&self) -> Option<Footprint> {
+        (self.trait_requirement.trait_ == Trait::read()
+            || self.trait_requirement.trait_ == Trait::read_txn())
+        .then(|| Footprint {
+            root: self.trait_requirement.terms[0].clone(),
+            path: self.path.clone(),
+        })
+    }
+
+    pub fn path(&self) -> &[FootprintStep] {
+        &self.path
     }
 
     /// This requirement with `f` applied to each term argument.
@@ -423,12 +477,17 @@ impl Requirement {
             };
             return self.with_ordering(order.positions.clone(), capabilities);
         }
-        Requirement::of(self.0.trait_.clone(), self.0.terms.iter().map(f).collect())
+        let mut requirement = Requirement::of(
+            self.trait_requirement.trait_.clone(),
+            self.trait_requirement.terms.iter().map(f).collect(),
+        );
+        requirement.path = self.path.clone();
+        requirement
     }
 
     /// The declaration identifying this requirement. Conditional operands are on `ordering`.
     pub fn requirement(&self) -> &TraitRequirement {
-        &self.0
+        &self.trait_requirement
     }
 }
 
@@ -441,15 +500,25 @@ impl PartialOrd for Requirement {
 /// Context requirements compare by trait and terms; conditional requirements by identity.
 impl Ord for Requirement {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let key = |r: &Requirement| (r.0.trait_.supplied_by, r.0.trait_.clone());
+        let key = |r: &Requirement| {
+            (
+                r.trait_requirement.trait_.supplied_by,
+                r.trait_requirement.trait_.clone(),
+            )
+        };
         key(self)
             .cmp(&key(other))
-            .then_with(|| self.0.terms.cmp(&other.0.terms))
             .then_with(|| {
-                self.1
+                self.trait_requirement
+                    .terms
+                    .cmp(&other.trait_requirement.terms)
+            })
+            .then_with(|| self.path.cmp(&other.path))
+            .then_with(|| {
+                self.ordering
                     .as_ref()
                     .map(|r| r.id)
-                    .cmp(&other.1.as_ref().map(|r| r.id))
+                    .cmp(&other.ordering.as_ref().map(|r| r.id))
             })
     }
 }
@@ -458,10 +527,10 @@ impl Ord for Requirement {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Effect {
     /// A write to the induction variable the name binds.
-    Write(Name),
+    Write(Footprint),
     /// A write to the transactional variable the name binds, which belongs to the run, so no
     /// scope discharges it (`docs/chl-spec.md`, "Discharging requirements and effects").
-    WriteTxn(Name),
+    WriteTxn(Footprint),
     /// A contribution to the feed the name binds.
     Append(Name),
     /// A `with begin():` block's commit.
@@ -692,16 +761,24 @@ impl Effect {
     /// `ReadTxn(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
-            Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x) => Some(x),
+            Effect::Write(x) | Effect::WriteTxn(x) => Some(&x.root),
+            Effect::Append(x) => Some(x),
             Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => None,
+        }
+    }
+
+    pub fn footprint(&self) -> Option<&Footprint> {
+        match self {
+            Effect::Write(p) | Effect::WriteTxn(p) => Some(p),
+            _ => None,
         }
     }
 
     /// This naming `to` instead of the variable it names.
     fn naming(&self, to: Name) -> Effect {
         match self {
-            Effect::Write(_) => Effect::Write(to),
-            Effect::WriteTxn(_) => Effect::WriteTxn(to),
+            Effect::Write(p) => Effect::Write(p.renamed(to)),
+            Effect::WriteTxn(p) => Effect::WriteTxn(p.renamed(to)),
             Effect::Append(_) => Effect::Append(to),
             Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => {
                 unreachable!("an effect naming no variable is not renamed")
@@ -767,13 +844,11 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
     let own = expr.own_capabilities.set_in(vars);
     // A construct with an effect of its own has it.
     let stated = match &expr.node {
-        N::MutWrite {
-            place: Place { root: name, .. },
-            ..
-        } => {
-            own.causes.contains(&Effect::Write(name.clone()))
-                || own.causes.contains(&Effect::WriteTxn(name.clone()))
-        }
+        N::MutWrite { place, .. } => own.causes.iter().any(|effect| {
+            effect
+                .footprint()
+                .is_some_and(|access| access.root == place.root)
+        }),
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
         }
@@ -794,7 +869,7 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
         .map(|e| Capability::Causes(e.clone()))
         .collect();
     let held = |vars: &mut dyn Vars, item: Capability| {
-        total.tops.iter().any(|top| top.holds(vars, &item))
+        total.states(vars, &item)
             || (matches!(item, Capability::Causes(Effect::Raise(_)))
                 && taken_away(vars, &item, &raises))
     };
@@ -910,26 +985,19 @@ pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
 }
 
 impl Capabilities {
-    /// Whether a requirement or an effect this states names `name`. A variable is inference's,
-    /// which no term substitution reaches, and names nothing here.
+    /// Whether a known capability names `name`, including exclusions from tops.
     pub fn names(&self, name: &Name) -> bool {
-        let set = match self.repr() {
-            Repr::Children(children) => {
-                return children.parts.iter().any(|(part, _)| part.names(name));
-            }
-            Repr::Known(set) => set,
-            _ => return false,
-        };
-        set.requires
-            .iter()
-            .any(|r| r.requirement().terms.contains(name))
-            || set.causes.iter().any(|e| e.variable() == Some(name))
+        match self.repr() {
+            Repr::Children(children) => children.parts.iter().any(|(part, _)| part.names(name)),
+            _ => self
+                .known_set()
+                .is_some_and(|set| set.names().contains(&name)),
+        }
     }
 
-    /// This with each variable its requirements and effects name mapped by `map`: renamed where
-    /// it gives a name, and dropped, with what names it, where it gives none. A variable is
-    /// inference's, which no term substitution reaches, and is kept.
-    pub fn mapped(&self, map: &impl Fn(&Name) -> Option<Name>) -> Capabilities {
+    /// Restate a capability at the place substituted for its root. A plain name
+    /// is a whole-place prefix. An erased root drops what names it.
+    pub fn mapped(&self, map: &impl Fn(&Name) -> Option<Footprint>) -> Capabilities {
         let set = match self.repr() {
             Repr::Children(children) => {
                 return Capabilities(Rc::new(Repr::Children(
@@ -939,26 +1007,36 @@ impl Capabilities {
             Repr::Known(set) => set,
             _ => return self.clone(),
         };
-        let mapped = |names: &[Name]| names.iter().map(map).collect::<Option<Vec<Name>>>();
-        Capabilities::known(CapabilitySet {
-            requires: set
-                .requires
-                .iter()
-                .filter_map(|r| {
-                    let terms = mapped(&r.requirement().terms)?;
-                    Some(Requirement::of(r.requirement().trait_.clone(), terms))
-                })
-                .collect(),
-            causes: set
-                .causes
-                .iter()
-                .filter_map(|e| match e.variable() {
-                    None => Some(e.clone()),
-                    Some(x) => Some(e.naming(map(x)?)),
-                })
-                .collect(),
+        let mut mapped = CapabilitySet {
+            requires: BTreeSet::new(),
+            causes: BTreeSet::new(),
+            params: BTreeSet::new(),
+            tops: BTreeSet::new(),
             ..set.clone()
-        })
+        };
+        for item in set.items().filter_map(|item| item.mapped_place(map)) {
+            match item {
+                Capability::Requires(r) => {
+                    mapped.requires.insert(r);
+                }
+                Capability::Causes(e) => {
+                    mapped.causes.insert(e);
+                }
+                Capability::Param(p) => {
+                    mapped.params.insert(p);
+                }
+                Capability::Every(t) => {
+                    mapped.tops.insert(t);
+                }
+            }
+        }
+        Capabilities::known(mapped)
+    }
+
+    /// Whether a concrete read/write capability may reach the region. Tops and
+    /// clause parameters are handled conservatively at the root.
+    pub fn accesses(&self, region: &Footprint) -> bool {
+        self.set().items().any(|item| item.accesses(region))
     }
 }
 
@@ -1105,7 +1183,14 @@ impl CapabilitySet {
             Capability::Requires(r) => {
                 self.requires.contains(r) || self.requires.iter().any(|s| r.implied_by(vars, s))
             }
-            Capability::Causes(e) => self.causes.contains(e),
+            Capability::Causes(e) => {
+                self.causes.contains(e)
+                    || self
+                        .causes
+                        .iter()
+                        .any(|stated| Capability::Causes(stated.clone()).covers_access(item))
+            }
+
             Capability::Param(_) => self
                 .params
                 .iter()
@@ -1347,6 +1432,22 @@ impl CapabilitySet {
                 .collect(),
             tops: BTreeSet::new(),
         };
+        // Two overlapping access regions need not contain one another:
+        // e.g. m[*].a and m[1] meet at m[1].a.
+        for a in self.requires.iter().cloned().map(Capability::Requires) {
+            for b in other.requires.iter().cloned().map(Capability::Requires) {
+                if let Some(Capability::Requires(r)) = a.intersect_access(&b) {
+                    out.requires.insert(r);
+                }
+            }
+        }
+        for a in self.causes.iter().cloned().map(Capability::Causes) {
+            for b in other.causes.iter().cloned().map(Capability::Causes) {
+                if let Some(Capability::Causes(e)) = a.intersect_access(&b) {
+                    out.causes.insert(e);
+                }
+            }
+        }
         for a in &self.tops {
             for b in &other.tops {
                 if let Some(meet) = a.meet(solver, b) {
@@ -1565,6 +1666,10 @@ impl Every {
                         .as_ref()
                         .is_none_or(|o| item.variable().is_some_and(|x| o.holds_variable(x)))
                     && !taken_away(vars, item, &self.except)
+                    && !self
+                        .except
+                        .iter()
+                        .any(|excluded| excluded.overlaps_access(item))
             }
         }
     }
@@ -1574,6 +1679,15 @@ impl Every {
     pub fn overlaps_in(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         match item {
             Capability::Every(other) => self.meet(vars, other).is_some(),
+            item if item.footprint().is_some() => {
+                item.of_causes() == self.of_causes
+                    && self.family.is_none_or(|f| f.has(item))
+                    && self
+                        .owner
+                        .as_ref()
+                        .is_none_or(|o| item.variable().is_some_and(|x| o.holds_variable(x)))
+                    && !taken_away(vars, item, &self.except)
+            }
             item => self.holds(vars, item),
         }
     }
@@ -1655,6 +1769,11 @@ impl Every {
         };
         let mut except = kept(self, other);
         except.extend(kept(other, self));
+        for a in &self.except {
+            for b in &other.except {
+                except.extend(a.intersect_access(b));
+            }
+        }
         self.with_except(vars, except.into_iter().collect())
     }
 
@@ -1737,7 +1856,7 @@ pub fn except_text(vars: &mut dyn Vars, except: &BTreeSet<Capability>) -> String
 )]
 pub fn taken_away(vars: &mut dyn Vars, item: &Capability, except: &BTreeSet<Capability>) -> bool {
     except.iter().any(|e| match (e, item) {
-        (e, item) if e == item => true,
+        (e, item) if e == item || e.covers_access(item) => true,
         (Capability::Every(top), item) => top.holds(vars, item),
         // A clause variable holds itself less more than it takes away.
         (Capability::Param(p), Capability::Param(q)) => {
@@ -1938,6 +2057,129 @@ impl Capability {
         }
     }
 
+    fn mapped_place(&self, map: &impl Fn(&Name) -> Option<Footprint>) -> Option<Self> {
+        Some(match self {
+            Capability::Requires(r) => {
+                if let Some(region) = r.footprint() {
+                    Capability::Requires(Requirement::read_region_of(
+                        r.trait_requirement.trait_.clone(),
+                        region.under(&map(&region.root)?),
+                    ))
+                } else if let Some(order) = r.ordering() {
+                    Capability::Requires(
+                        r.with_ordering(order.positions.clone(), order.capabilities.mapped(map)),
+                    )
+                } else {
+                    let mut requirement = r.clone();
+                    requirement.trait_requirement.terms = r
+                        .requirement()
+                        .terms
+                        .iter()
+                        .map(|name| Some(map(name)?.root))
+                        .collect::<Option<Vec<_>>>()?;
+                    Capability::Requires(requirement)
+                }
+            }
+            Capability::Causes(Effect::Write(p)) => {
+                Capability::Causes(Effect::Write(p.under(&map(&p.root)?)))
+            }
+            Capability::Causes(Effect::WriteTxn(p)) => {
+                Capability::Causes(Effect::WriteTxn(p.under(&map(&p.root)?)))
+            }
+            Capability::Causes(e) => Capability::Causes(match e.variable() {
+                None => e.clone(),
+                Some(x) => e.naming(map(x)?.root),
+            }),
+            Capability::Every(top) => Capability::Every(Every {
+                except: top
+                    .except
+                    .iter()
+                    .filter_map(|item| item.mapped_place(map))
+                    .collect(),
+                ..top.clone()
+            }),
+            Capability::Param(p) => Capability::Param(ClauseParam {
+                except: p
+                    .except
+                    .iter()
+                    .filter_map(|item| item.mapped_place(map))
+                    .collect(),
+                ..p.clone()
+            }),
+        })
+    }
+
+    fn footprint(&self) -> Option<Footprint> {
+        match self {
+            Capability::Requires(r) => r.footprint(),
+            Capability::Causes(e) => e.footprint().cloned(),
+            _ => None,
+        }
+    }
+
+    fn same_access_family(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Capability::Requires(a), Capability::Requires(b)) => {
+                a.trait_requirement.trait_ == b.trait_requirement.trait_
+            }
+            (Capability::Causes(Effect::Write(_)), Capability::Causes(Effect::Write(_)))
+            | (Capability::Causes(Effect::WriteTxn(_)), Capability::Causes(Effect::WriteTxn(_))) => {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn covers_access(&self, other: &Self) -> bool {
+        self.same_access_family(other)
+            && match (self.footprint(), other.footprint()) {
+                (Some(a), Some(b)) => a.covers(&b),
+                _ => false,
+            }
+    }
+
+    fn overlaps_access(&self, other: &Self) -> bool {
+        self.same_access_family(other)
+            && match (self.footprint(), other.footprint()) {
+                (Some(a), Some(b)) => a.overlaps(&b),
+                _ => false,
+            }
+    }
+
+    fn intersect_access(&self, other: &Self) -> Option<Self> {
+        if !self.same_access_family(other) {
+            return None;
+        }
+        let region = self.footprint()?.intersection(&other.footprint()?)?;
+        Some(match self {
+            Capability::Requires(r) => Capability::Requires(Requirement::read_region_of(
+                r.trait_requirement.trait_.clone(),
+                region,
+            )),
+            Capability::Causes(Effect::Write(_)) => Capability::Causes(Effect::Write(region)),
+            Capability::Causes(Effect::WriteTxn(_)) => Capability::Causes(Effect::WriteTxn(region)),
+            _ => unreachable!("only read and write capabilities have regions"),
+        })
+    }
+
+    /// Whether this may read or overwrite the region, irrespective of access family.
+    pub fn accesses(&self, region: &Footprint) -> bool {
+        if let Some(access) = self.footprint() {
+            return access.overlaps(region);
+        }
+        match self {
+            Capability::Every(_) | Capability::Param(_) => [
+                Capability::Requires(Requirement::read_region(region.clone())),
+                Capability::Requires(Requirement::read_txn_region(region.clone())),
+                Capability::Causes(Effect::Write(region.clone())),
+                Capability::Causes(Effect::WriteTxn(region.clone())),
+            ]
+            .iter()
+            .any(|item| self.may_include(&mut Closed::default(), item)),
+            _ => self.variable() == Some(&region.root),
+        }
+    }
+
     /// Whether this may contain `item`, including what a top or clause parameter allows.
     pub fn may_include(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         match self {
@@ -1954,7 +2196,7 @@ impl Capability {
                 .overlaps_in(vars, item),
             concrete => match item {
                 Capability::Every(top) => top.holds(vars, concrete),
-                item => concrete == item,
+                item => concrete == item || concrete.overlaps_access(item),
             },
         }
     }
@@ -3343,7 +3585,7 @@ impl Requirement {
     /// This requirement as a clause writes it, reading the variables it holds through
     /// `solver`.
     pub(crate) fn rendered(&self, vars: &mut dyn Vars) -> String {
-        if let Some(r) = &self.1 {
+        if let Some(r) = &self.ordering {
             let mut set = r.capabilities.set_in(vars);
             set.requires.clear();
             set.named_requires.clear();
@@ -3357,9 +3599,17 @@ impl Requirement {
                 clause.strip_prefix(" causes ").unwrap_or("nothing")
             );
         }
-        let mut out = self.0.trait_.to_string();
-        if !self.0.terms.is_empty() {
-            let terms: Vec<String> = self.0.terms.iter().map(ToString::to_string).collect();
+        let mut out = self.trait_requirement.trait_.to_string();
+        if let Some(region) = self.footprint() {
+            return format!("{out}({region})");
+        }
+        if !self.trait_requirement.terms.is_empty() {
+            let terms: Vec<String> = self
+                .trait_requirement
+                .terms
+                .iter()
+                .map(ToString::to_string)
+                .collect();
             out.push_str(&format!("({})", terms.join(", ")));
         }
         out
@@ -3419,12 +3669,8 @@ impl Capability {
     pub fn variable(&self) -> Option<&Name> {
         match self {
             Capability::Requires(r) => r.requirement().terms.first(),
-            Capability::Causes(Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x)) => {
-                Some(x)
-            }
-            Capability::Causes(Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_))
-            | Capability::Param(_)
-            | Capability::Every(_) => None,
+            Capability::Causes(effect) => effect.variable(),
+            Capability::Param(_) | Capability::Every(_) => None,
         }
     }
 }
@@ -3449,10 +3695,7 @@ impl CapabilitySet {
         self.requires
             .iter()
             .filter_map(|r| r.requirement().terms.first())
-            .chain(self.causes.iter().filter_map(|e| match e {
-                Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x) => Some(x),
-                Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => None,
-            }))
+            .chain(self.causes.iter().filter_map(Effect::variable))
     }
 }
 
@@ -3492,8 +3735,8 @@ impl Written {
             .causes
             .iter()
             .map(|e| match e {
-                Effect::Write(x) => Effect::Write(f(x)),
-                Effect::WriteTxn(x) => Effect::WriteTxn(f(x)),
+                Effect::Write(x) => Effect::Write(x.renamed(f(&x.root))),
+                Effect::WriteTxn(x) => Effect::WriteTxn(x.renamed(f(&x.root))),
                 Effect::Append(x) => Effect::Append(f(x)),
                 Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => e.clone(),
             })
@@ -3517,8 +3760,12 @@ impl Written {
     /// These clauses with `f` applied to each variable what their `except` takes away names.
     fn map_except_names(mut self, mut f: impl FnMut(&Name) -> Name) -> Written {
         let mut item = |item: &Capability| match item {
-            Capability::Causes(Effect::Write(x)) => Capability::Causes(Effect::Write(f(x))),
-            Capability::Causes(Effect::WriteTxn(x)) => Capability::Causes(Effect::WriteTxn(f(x))),
+            Capability::Causes(Effect::Write(x)) => {
+                Capability::Causes(Effect::Write(x.renamed(f(&x.root))))
+            }
+            Capability::Causes(Effect::WriteTxn(x)) => {
+                Capability::Causes(Effect::WriteTxn(x.renamed(f(&x.root))))
+            }
             Capability::Causes(Effect::Append(x)) => Capability::Causes(Effect::Append(f(x))),
             Capability::Requires(r) => Capability::Requires(r.map_terms(&mut f)),
             item => item.clone(),
@@ -3734,7 +3981,7 @@ pub fn own_state_as_module(
     if let crate::ccl::Type::Fun { capabilities, .. } = ty {
         let set = capabilities.set_in(vars);
         let hidden = |item: &Capability| match item {
-            Capability::Causes(Effect::WriteTxn(x)) => own(x),
+            Capability::Causes(Effect::WriteTxn(x)) => own(&x.root),
             Capability::Requires(r) if r.requirement().trait_ == Trait::read_txn() => {
                 r.requirement().terms.first().is_some_and(own)
             }
@@ -3893,12 +4140,18 @@ mod tests {
         let var = Capabilities::var(CapabilityVar::fresh(solver, 0, &Telescope::empty()));
         let union = of_parts_in(solver, &[&var, &known]);
         assert!(union.names(&y));
-        let renamed = union.mapped(&|n| Some(if *n == y { Name::from("z") } else { n.clone() }));
+        let renamed = union.mapped(&|n| {
+            Some(if *n == y {
+                Name::from("z").into()
+            } else {
+                n.clone().into()
+            })
+        });
         assert!(
             renamed
                 .set_in(solver)
                 .causes
-                .contains(&Effect::Write(Name::from("z")))
+                .contains(&Effect::Write(Name::from("z").into()))
         );
         assert!(!renamed.names(&y));
     }
@@ -3917,7 +4170,7 @@ mod tests {
     }
 
     fn write(x: &str) -> Capability {
-        Capability::Causes(Effect::Write(Name::from(x)))
+        Capability::Causes(Effect::Write(Name::from(x).into()))
     }
 
     fn top(family: Family) -> Capability {
@@ -4077,7 +4330,15 @@ mod tests {
         let solver = &mut Solver::new();
         let r = run_ordering(solver);
         let order = r.ordering().unwrap();
-        let assumed = Rc::new(Requirement::transaction().0);
+        let assumed = Rc::new(TraitRequirement {
+            trait_: Trait::observe_world(),
+            args: Vec::new(),
+            terms: Vec::new(),
+            effect_assoc: Vec::new(),
+            assoc: Vec::new(),
+            binders: Vec::new(),
+            at: None,
+        });
         order.assume_more(solver, [Rc::clone(&assumed)]);
         let closed = r.closed(solver, order.positions.clone(), Capabilities::none(), true);
 
@@ -4108,6 +4369,105 @@ mod tests {
         let solver = &mut Solver::new();
         let r = run_ordering(solver);
         r.ordering().unwrap().decision(&Solver::new());
+    }
+
+    #[test]
+    fn footprint_coverage_and_overlap_are_distinct() {
+        use crate::ccl::{Lit, ProjKey, place::FootprintStep};
+        let root: Footprint = Name::from("cell").into();
+        let field = |n| Footprint {
+            root: root.root.clone(),
+            path: vec![FootprintStep::Field(ProjKey::Index(n))],
+        };
+        let a = field(0);
+        let b = field(1);
+        let key = |k| Footprint {
+            root: root.root.clone(),
+            path: vec![FootprintStep::Index(k)],
+        };
+        let any = key(None);
+        let first = key(Some(Lit::Int(1)));
+        let second = key(Some(Lit::Int(2)));
+        assert!(root.covers(&a));
+        assert!(!a.covers(&root));
+        assert!(!a.overlaps(&b));
+        assert!(a.overlaps(&root));
+        assert!(any.covers(&first));
+        assert!(!first.covers(&any));
+        assert!(!first.overlaps(&second));
+        assert!(first.overlaps(&any));
+        let mut all_fields = any;
+        all_fields
+            .path
+            .push(FootprintStep::Field(ProjKey::Index(0)));
+        let mut exact_field = first.clone();
+        exact_field
+            .path
+            .push(FootprintStep::Field(ProjKey::Index(0)));
+        assert_eq!(all_fields.intersection(&first), Some(exact_field));
+
+        let write = |p| Capability::Causes(Effect::WriteTxn(p));
+        let mut set = CapabilitySet::default();
+        set.causes.insert(Effect::WriteTxn(a.clone()));
+        assert!(set.states(&mut Closed::default(), &write(a.clone())));
+        assert!(!set.states(&mut Closed::default(), &write(root.clone())));
+        assert!(write(a.clone()).may_include(&mut Closed::default(), &write(root.clone())));
+        assert!(!write(a.clone()).may_include(&mut Closed::default(), &write(b.clone())));
+        let bound = Family::WriteTxn
+            .top()
+            .less(&mut Closed::default(), [write(a.clone())]);
+        assert!(!bound.holds(&mut Closed::default(), &write(root.clone())));
+        assert!(!bound.holds(&mut Closed::default(), &write(a)));
+        assert!(bound.holds(&mut Closed::default(), &write(b)));
+        assert!(bound.overlaps(&write(root)));
+    }
+
+    #[test]
+    fn footprint_is_part_of_capability_content_identity() {
+        use crate::ccl::{Expr, Lit, ProjKey, content_hash::content_hash, place::FootprintStep};
+        let root = Name::from("cell");
+        let effectful = |i| {
+            let region = Footprint {
+                root: root.clone(),
+                path: vec![FootprintStep::Field(ProjKey::Index(i))],
+            };
+            let mut set = CapabilitySet::default();
+            set.causes.insert(Effect::WriteTxn(region.clone()));
+            set.requires.insert(Requirement::read_txn_region(region));
+            Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set))
+        };
+        assert_ne!(content_hash(&effectful(0)), content_hash(&effectful(1)));
+    }
+
+    #[test]
+    fn footprint_mapping_composes_the_loan_path() {
+        use crate::ccl::{ProjKey, place::FootprintStep};
+        let param = Name::from("param");
+        let field = FootprintStep::Field(ProjKey::Index(0));
+        let region = Footprint {
+            root: param.clone(),
+            path: vec![field.clone()],
+        };
+        let prefix = Footprint {
+            root: Name::from("cell"),
+            path: vec![FootprintStep::Field(ProjKey::Index(1))],
+        };
+        let mut set = CapabilitySet::default();
+        set.requires
+            .insert(Requirement::read_region(region.clone()));
+        set.causes.insert(Effect::Write(region));
+        let c = Capabilities::known(set)
+            .mapped(&|_| Some(prefix.clone()))
+            .set();
+        let expected = Footprint {
+            root: prefix.root.clone(),
+            path: vec![prefix.path[0].clone(), field],
+        };
+        assert!(
+            c.requires
+                .contains(&Requirement::read_region(expected.clone()))
+        );
+        assert!(c.causes.contains(&Effect::Write(expected)));
     }
 
     /// `Effect` and `Context` hold every capability of their direction, a family's top every
@@ -4154,7 +4514,7 @@ mod tests {
         let var = |path: &[&str]| {
             Name::fresh_in("stock", Some(std::sync::Arc::new(Home::Run(run(path)))))
         };
-        let write = |x: Name| Capability::Causes(Effect::WriteTxn(x));
+        let write = |x: Name| Capability::Causes(Effect::WriteTxn(x.into()));
         let of = |path: &[&str]| Family::WriteTxn.owned_top(Owner::Home(Home::Run(run(path))));
         assert!(of(&["h"]).holds(solver, &write(var(&["h"]))));
         assert!(of(&["h"]).holds(solver, &write(var(&["h", "inv"]))));

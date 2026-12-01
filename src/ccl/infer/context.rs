@@ -657,7 +657,7 @@ fn interacting(
     // A write to a variable the iteration declares stays in it. `Effect` and `Write(*)` hold a
     // write to every variable, the accumulators outside the loop's too.
     var.resolved(solver).into_iter().find(|l| match &l.item {
-        Capability::Causes(Effect::Write(x)) => !declared.contains(x),
+        Capability::Causes(Effect::Write(x)) => !declared.contains(&x.root),
         // `Effect` and `Write(*)` hold a write to every variable, the accumulators outside the
         // loop's too, and `Raise(*)` an exception of every type.
         item => item.orders_a_loop(solver),
@@ -1385,7 +1385,7 @@ impl InferCtx {
             );
             // Declaring transactional state writes it; its capability outlives this scope.
             if run_owned {
-                self.record_capability(Capability::Causes(Effect::Write(name.clone())));
+                self.record_capability(Capability::Causes(Effect::Write(name.clone().into())));
             }
         }
     }
@@ -1880,7 +1880,9 @@ impl InferCtx {
                 Capability::Causes(Effect::WriteTxn(x))
             }
             Capability::Requires(r) if transactional && r.requirement().trait_ == Trait::read() => {
-                Capability::Requires(Requirement::read_txn(r.requirement().terms[0].clone()))
+                Capability::Requires(Requirement::read_txn_region(
+                    r.footprint().expect("a read names a region"),
+                ))
             }
             item => item,
         }
@@ -4853,7 +4855,7 @@ impl Typing for InferCtx {
                 except: body
                     .declared
                     .iter()
-                    .map(|x| Capability::Causes(Effect::Write(x.clone())))
+                    .map(|x| Capability::Causes(Effect::Write(x.clone().into())))
                     .collect(),
                 ..Filter::default()
             },

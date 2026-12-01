@@ -701,12 +701,12 @@ fn effect(
         }
         ("Append", [f]) if is_every(f) => Ok(Lowered::Every(Family::Append.top())),
         ("Raise", [t]) if is_every(t) => Ok(Lowered::Every(Family::Raise.top())),
-        ("Write", [x]) => Ok(Lowered::Capability(Effect::Write(variable(
-            x, "Write", ctx,
-        )?))),
-        ("WriteTxn", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(variable(
-            x, "WriteTxn", ctx,
-        )?))),
+        ("Write", [x]) => Ok(Lowered::Capability(Effect::Write(
+            variable(x, "Write", ctx)?.into(),
+        ))),
+        ("WriteTxn", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(
+            variable(x, "WriteTxn", ctx)?.into(),
+        ))),
         ("Append", [f]) => Ok(Lowered::Capability(Effect::Append(variable(
             f, "Append", ctx,
         )?))),
