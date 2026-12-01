@@ -2366,7 +2366,7 @@ impl Checkpointed for MemoProducer {
         checkpoint::same_decoded::<Tile>(&self.name(), a, b)
     }
 
-    fn apply_parts(&self, whole: &[u8], keyed: KeyedParts) {
+    fn apply_parts(&self, whole: &[u8], keyed: KeyedParts) -> Result<(), String> {
         let name = self.name();
         let collection = matches!(self.tiling(), Tiling::DataFunction { .. });
         let mut cache = self
@@ -2374,20 +2374,21 @@ impl Checkpointed for MemoProducer {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if !collection {
-            assert!(keyed.is_empty(), "{name} holds its whole cache as one part");
-            *cache = checkpoint::decode(&name, whole);
-            return;
+            checkpoint::whole_state_only(&name, &keyed)?;
+            *cache = checkpoint::try_decode(&name, whole)?;
+            return Ok(());
         }
-        let statements: Tile = checkpoint::decode(&name, whole);
+        let statements: Tile = checkpoint::try_decode(&name, whole)?;
         *cache = statements.clone();
         for (key, row) in keyed {
-            let key: Value = checkpoint::decode_key(&key);
+            let key: Value = checkpoint::try_decode_key(&key)?;
             cache.replace_part(
                 &key_guard(key),
-                checkpoint::decode(&name, &row),
+                checkpoint::try_decode(&name, &row)?,
                 &statements,
             );
         }
+        Ok(())
     }
 }
 
@@ -2889,7 +2890,9 @@ mod checkpoint_part_tests {
         memo.release(paths_guard(Predicate::qualified(point(1), point(0))));
         let (whole, keyed) = parts_of(&memo);
         let restored = memo_over();
-        restored.apply_parts(&whole, keyed);
+        restored
+            .apply_parts(&whole, keyed)
+            .expect("the parts decode");
         let cache = |memo: &MemoProducer| {
             let mut cache = memo.cached_tile.read().unwrap().clone();
             cache.compact();
@@ -2913,7 +2916,9 @@ mod checkpoint_part_tests {
         let (whole, mut keyed) = parts_of(&memo);
         keyed.reverse();
         let restored = memo_over();
-        restored.apply_parts(&whole, keyed);
+        restored
+            .apply_parts(&whole, keyed)
+            .expect("the parts decode");
         let answer = |memo: &MemoProducer| memo.get(tiling.universal_guard()).in_key_order();
         assert_eq!(answer(&restored), answer(&memo));
     }

@@ -99,14 +99,20 @@ impl RedbStorage {
             meta.insert(PROGRAM, program)?;
             meta.insert(FENCE, fence)?;
             meta.insert(FORMAT, KEY_FORMAT)?;
-            let records = transaction
-                .open_table(RECORDS)?
-                .iter()?
-                .map(|entry| {
-                    let (key, record) = entry?;
-                    Ok((decode(key.value()), record.value().to_vec()))
-                })
-                .collect::<Result<_, redb::StorageError>>()?;
+            let mut records = HashMap::new();
+            for entry in transaction.open_table(RECORDS)?.iter()? {
+                let (key, record) = entry?;
+                let Some(decoded) = decode(key.value()) else {
+                    return Ok(Err(StoreError::Mismatch(
+                        format!(
+                            "the store holds a record under no checkpoint key: {:?}",
+                            key.value()
+                        )
+                        .into(),
+                    )));
+                };
+                records.insert(decoded, record.value().to_vec());
+            }
             (Fence(fence), records)
         };
         transaction.commit()?;
@@ -137,7 +143,10 @@ impl RedbStorage {
                     let mut doomed = Vec::new();
                     for entry in table.range(first.as_slice()..past.as_slice())? {
                         let (key, _) = entry?;
-                        if removal.deletes(&decode(key.value())) {
+                        // The open refused a store with a record under no key.
+                        let decoded = decode(key.value())
+                            .expect("an opened store holds every record under a checkpoint key");
+                        if removal.deletes(&decoded) {
                             doomed.push(key.value().to_vec());
                         }
                     }
@@ -202,22 +211,13 @@ fn keyed_prefix(breaker: usize) -> Vec<u8> {
     bytes
 }
 
-/// The key `bytes` encodes ([`encode`]).
-///
-/// # Panics
-///
-/// Where `bytes` is not an encoding of a key: the storage writes only encoded keys.
-fn decode(bytes: &[u8]) -> CheckpointKey {
-    let malformed = || panic!("an encoded checkpoint key is a part's or a root's: {bytes:?}");
-    let Some((&tag, rest)) = bytes.split_first() else {
-        malformed()
-    };
-    let Some((number, rest)) = rest.split_first_chunk::<8>() else {
-        malformed()
-    };
-    let index = usize::try_from(u64::from_be_bytes(*number))
-        .expect("a checkpoint key's index fits a usize");
-    match (tag, rest.split_first()) {
+/// The key `bytes` encodes ([`encode`]), or `None` where `bytes` encodes no key: the storage
+/// writes only encoded keys, so the file is damaged.
+fn decode(bytes: &[u8]) -> Option<CheckpointKey> {
+    let (&tag, rest) = bytes.split_first()?;
+    let (number, rest) = rest.split_first_chunk::<8>()?;
+    let index = usize::try_from(u64::from_be_bytes(*number)).ok()?;
+    Some(match (tag, rest.split_first()) {
         (SINK, None) => CheckpointKey::Sink(index),
         (PART, Some((&WHOLE, []))) => CheckpointKey::whole(index),
         (PART, Some((&IDENTITY, []))) => CheckpointKey::Identity(index),
@@ -226,8 +226,8 @@ fn decode(bytes: &[u8]) -> CheckpointKey {
             breaker: index,
             part: Part::Key(key.to_vec()),
         },
-        _ => malformed(),
-    }
+        _ => return None,
+    })
 }
 
 impl CheckpointStorage for RedbStorage {
@@ -289,6 +289,24 @@ mod tests {
         Batch::of(vec![(CheckpointKey::whole(key), Some(vec![value]))])
     }
 
+    /// A record under bytes that encode no checkpoint key, as a damaged file holds, refuses the
+    /// open instead of panicking.
+    #[test]
+    fn a_record_under_no_key_refuses_the_open() {
+        let file = TempFile::new();
+        let storage = RedbStorage::create(&file.0).expect("the file opens");
+        storage.open(1).expect("an empty store opens");
+        let transaction = storage.begin().expect("a write begins");
+        transaction
+            .open_table(super::RECORDS)
+            .expect("the records table opens")
+            .insert([0xff_u8, 1].as_slice(), [7_u8].as_slice())
+            .expect("the record is written");
+        transaction.commit().expect("the write commits");
+        assert!(decode(&[0xff, 1]).is_none());
+        assert!(matches!(storage.open(1), Err(StoreError::Mismatch(_))));
+    }
+
     #[test]
     fn a_key_decodes_from_its_encoding() {
         for key in [
@@ -306,7 +324,7 @@ mod tests {
             CheckpointKey::Identity(2),
             CheckpointKey::Released(2),
         ] {
-            assert_eq!(decode(&encode(&key)), key);
+            assert_eq!(decode(&encode(&key)), Some(key));
         }
         assert_ne!(
             encode(&CheckpointKey::whole(3)),

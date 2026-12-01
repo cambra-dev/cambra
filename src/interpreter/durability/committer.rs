@@ -184,6 +184,7 @@ impl CheckpointCommitter {
     /// Wait until the storage has committed or refused every batch written so far. Answers
     /// [`StoreError::Stopped`] where the thread has stopped, and the refusal where a later open
     /// fenced the committer or the storage failed: the batches it refused never become durable.
+    #[cfg(test)]
     pub(crate) fn wait_until_committed(&self) -> Result<(), StoreError> {
         let mut queue = self.state.queue();
         queue.waiting += 1;
