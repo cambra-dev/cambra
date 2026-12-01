@@ -3,8 +3,8 @@
 //!
 //! The compiler's side of both differential suites, the hand-written cases
 //! (`tests/it/differential_interp.rs`) and the generated grid (`tests/it/generated_pairs.rs`), is
-//! a dispatched run ([`dispatch`]). [`run_compiled`] also dispatches the compilation-pipeline
-//! tests' `check_sink`.
+//! a dispatched run. [`run_dispatched`] runs at one morsel size, and [`dispatch`] compares two.
+//! [`run_compiled`] also dispatches the compilation-pipeline tests' `check_sink`.
 
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompiledProgram, GlobalContext, compile_program};
@@ -95,7 +95,7 @@ impl std::fmt::Display for Dispatched {
 
 /// Compile `source` for a dispatched run and run its pipelines at morsels of `rows`
 /// (`cambra::interpreter::dispatcher::run_program`), answering what sink `out` observed.
-fn run_dispatched(source: &str, rows: usize) -> Dispatched {
+pub fn run_dispatched(source: &str, rows: usize) -> Dispatched {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let consumer: Box<dyn Consumer> = Box::new(|| {});
