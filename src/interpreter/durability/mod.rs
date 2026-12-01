@@ -86,6 +86,12 @@
 //! start issues rebuild every other producer's `obsolete_guard`, every fan-out's slot guards and
 //! the releases each source records per reader.
 //!
+//! The replay rebuilds a reader's position on a fan-out from the slot's whole release, which can
+//! name a lower position than the run reached (`FanOutShared::recovered`). Only a reload's handover
+//! reads that position, and a durable run never reloads: `dispatcher::run_program_durably` runs one
+//! compiled program with no control port, and `cambra --durable` refuses `--control`. A build with
+//! debug assertions checks that nothing reads a position the replay rebuilt.
+//!
 //! A breaker recovered from an older checkpoint may have emitted output after it that its readers
 //! took and released. Recovery replays those releases. A breaker whose output is a function of its
 //! state and its replayed input renders that output again unchanged. A transaction drive's is not:
@@ -94,6 +100,29 @@
 //! releases which attempts its readers released
 //! ([`TileProducer::reader_released`](crate::interpreter::tile_operators::TileProducer::reader_released))
 //! and emits its next attempt past them.
+//!
+//! A reader whose record took less than its holder pushed it takes the rest again, from the
+//! holder: the reader's gate kept the holder from reclaiming it. A loop's round or a transaction
+//! writer's attempt queues it while the body's drive has not stepped since the restore
+//! ([`TileProducer::emitted_before_restore`](crate::interpreter::tile_operators::TileProducer::emitted_before_restore)).
+//! For each body pipeline whose input has not released what the pipeline it reads states, the
+//! round or attempt queues that region, where that pipeline's breaker holds it
+//! (`Body::deliver_again`). A reader whose input has released part of the region reads nothing of
+//! that part again. A reader's region waits until every pipeline it reads is quiescent, no other
+//! waiting region is for a pipeline upstream of it, and no nested loop upstream of it has work
+//! (`Body::ready_redelivered`). A reader that also reads a pipeline the same redelivery feeds would
+//! otherwise consume before that pipeline has consumed its region, read part of the region, and
+//! leave the position undecided. While a region waits, the body's step and a peer writer's
+//! decision wait too, and so does the release of the body's followers unless the region's reader
+//! reads one of them.
+//!
+//! A nested loop's scope queues a row once the drive's source has delivered it, and a push from
+//! before the restore reached a process that is gone. When a body is planned, each nested loop is
+//! offered the rows that the holders it reads state (`Body::offer_stated_rows`). A nested loop that
+//! has decided the round's whole row runs no request for it, and its store's push of the row also
+//! reached that process. The redelivery treats such a loop as a holder, and the readers behind it
+//! take the row again (`Body::deliver_again`). Only a round meets this case: a transaction
+//! writer's body holds no nested loop (`docs/durability.md`, "The implementation").
 //!
 //! A loop's or a transaction's open request is run state and is not written. A recovered run
 //! rebuilds it from the breakers. The store's pipeline queues the positions of its input the store
@@ -119,7 +148,6 @@
 //!
 //! - A breaker's key is its position in [`walk`], checked by its kind, tiling and input roles.
 //!   That holds only between two compilations of one text in one version.
-//! - `FanOutShared::released_position`, which a reload's handover reads, is not rebuilt.
 //! - A holder created after the run starts has no gate until a step reaches it, so a release in
 //!   between reclaims before a durable batch covers the breaker that issued it. A transaction store
 //!   created after the start publishes ungated until a step gates it the same way.
@@ -169,7 +197,7 @@ use std::sync::{Arc, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use capture::{Capture, Operation, as_issued, begin, current};
+pub(crate) use capture::{Capture, Operation, Recovery, as_issued, begin, current, recovering};
 pub(crate) use gate::ReleaseGate;
 pub(crate) use publication::PublicationGate;
 #[cfg(test)]
@@ -349,6 +377,8 @@ impl DurableRun {
             records.keys().collect::<Vec<_>>()
         );
         let mut breakers = breakers;
+        // A fan-out a replayed release reaches marks itself recovered (`FanOutShared::recovered`).
+        let recovery = Recovery::enter();
         let mut recovered: Vec<Option<Recovered>> = Vec::new();
         walk_roots(roots, &mut |breaker| {
             let record = breakers[recovered.len()].take().map(|(base, deltas)| {
@@ -408,6 +438,7 @@ impl DurableRun {
                 });
             }
         }
+        drop(recovery);
         // Each breaker's and root's capture starts from its record, or, with none, from what it
         // had issued and its state at the start, which recovery needs no record of.
         let shared = Arc::new(capture::Shared::new(store, fence));

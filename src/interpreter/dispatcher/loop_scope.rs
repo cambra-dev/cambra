@@ -198,6 +198,10 @@ pub struct Offered {
     pub grown: Vec<(PipelineId, TileGuard)>,
     /// Positions the next request must revisit. Fresh input stays in the intake.
     retry: Option<Retry>,
+    /// The regions [`Body::deliver_again`] gave inner readers, by global pipeline, that the scope
+    /// has not queued yet ([`Body::ready_redelivered`]). It is written under the scope's schedule
+    /// or phase lock only.
+    redelivered: Vec<(PipelineId, TileGuard)>,
     /// A wake that the next decision to park must observe.
     woken: bool,
 }
@@ -279,6 +283,30 @@ impl Offered {
         });
     }
 
+    /// Whether a region [`Body::deliver_again`] gave a reader is not queued yet.
+    pub(super) fn redelivery_waits(&self) -> bool {
+        !self.redelivered.is_empty()
+    }
+
+    /// Remove the redelivered regions at `queued`, the ascending indices and readers that
+    /// [`Body::ready_redelivered`] answered, once they are queued. The scope's schedule or phase
+    /// lock is held from that answer through this call, and every write of
+    /// [`redelivered`](Self::redelivered) takes it, so the indices still name those regions.
+    pub(super) fn remove_redelivered(&mut self, queued: &[(usize, PipelineId)]) {
+        debug_assert!(
+            queued.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "the queued indices ascend: {:?}",
+            queued.iter().map(|(at, _)| at).collect::<Vec<_>>()
+        );
+        for &(at, reader) in queued.iter().rev() {
+            let (removed, _) = self.redelivered.remove(at);
+            debug_assert_eq!(
+                removed.0, reader.0,
+                "the redelivered regions do not change between their answer and their removal"
+            );
+        }
+    }
+
     pub(super) fn wake(&mut self) {
         if let Some(retry) = &mut self.retry
             && !retry.ready
@@ -319,6 +347,8 @@ pub(super) struct Body {
     /// The one inner pipeline whose breaker answers `TileProducer::next_position`: a loop's drive,
     /// a writer's transaction driver.
     pub(super) driver: PipelineId,
+    /// The inner pipelines each inner pipeline reads, by local id.
+    reads: Vec<Vec<usize>>,
     /// What the scope's input offered and the scope has not queued yet: the pushes of the drive's
     /// source, its live arrivals and its start ([`queue_offered`](Self::queue_offered)).
     pub(super) offers: Offers,
@@ -350,6 +380,7 @@ impl Body {
         placements: Vec<Vec<Placement>>,
         planned: Vec<Planned>,
         driver: PipelineId,
+        reads: Vec<Vec<usize>>,
     ) -> Self {
         Self {
             layout: BodyLayout::Planned(Box::new(graph)),
@@ -357,6 +388,7 @@ impl Body {
             placements,
             planned,
             driver,
+            reads,
             offers: Offers::default(),
         }
     }
@@ -447,6 +479,7 @@ impl Body {
     ) -> bool {
         let step = self.attached().step;
         if dispatcher.outstanding(step) != 0
+            || self.redelivery_waits()
             || !dispatcher.quiescent(self.pipelines().into_iter().map(|id| id.0))
             || dispatcher.followers_hold(self.attached().hold).0 & 1 == 1
             || self.children_have_work(dispatcher, ready)
@@ -480,6 +513,240 @@ impl Body {
         reach_member(&self.members[local.0], call);
     }
 
+    /// Give each inner reader the region its holder states and the reader's input has not
+    /// released, where the driver has not stepped since a restore
+    /// ([`TileProducer::emitted_before_restore`]). The driver's consume of a row it emitted before
+    /// the restore pushes nothing new, and a holder's consume pushes only what it newly states, so
+    /// no push reaches a reader whose record took less than its holder's. The walk starts at the
+    /// driver and goes on through each reader whose input has released what it reads. A reader
+    /// given a region pushes on what it takes. `guard`, where given, is a region of the driver's
+    /// output that its rendering may not state yet: a loop round's position. The rule is the
+    /// [durability](crate::interpreter::durability) module's, on deliveries.
+    ///
+    /// The regions wait in [`Offered::redelivered`] until the scope queues them
+    /// ([`ready_redelivered`](Self::ready_redelivered)).
+    pub(super) fn deliver_again(&self, guard: Option<&TileGuard>) {
+        let mut given = Vec::new();
+        let count = self.members.len();
+        let drive = self.driver;
+        let mut reached = vec![false; count];
+        reached[drive.0] = true;
+        let mut holders = vec![drive];
+        while let Some(holder) = holders.pop() {
+            let readers: Vec<PipelineId> = (0..count)
+                .map(PipelineId)
+                .filter(|&reader| !reached[reader.0] && self.reads[reader.0].contains(&holder.0))
+                .collect();
+            if readers.is_empty() {
+                continue;
+            }
+            for (reader, row) in self.stated_to(holder, guard, &readers) {
+                if reached[reader.0] {
+                    continue;
+                }
+                reached[reader.0] = true;
+                // A nested loop that has not decided the round's whole row takes it from
+                // `round_on`, and its own drive reads its source again. One that has decided it
+                // runs no request for it and pushes nothing, and its store's push of the row
+                // reached a process before the restore, so it holds the row for its readers. Only
+                // a loop's round has nested loops to ask: a transaction writer's body holds none
+                // (`ScopeRuns::install_transaction`), and its attempt names no position.
+                if let Member::Scope(_) = &self.members[reader.0] {
+                    debug_assert!(
+                        guard.is_some(),
+                        "a body with a nested loop redelivers a round's position"
+                    );
+                    let mut decided = false;
+                    if let Some(guard) = guard {
+                        self.reach(reader, &mut |breaker, input| {
+                            debug_assert!(
+                                guard.check_from(&breaker.input_tiling(input)),
+                                "a round's position names rows of a nested loop's input: \
+                                 {guard:?}"
+                            );
+                            decided = guard_covers(&breaker.input_taken(input), guard)
+                        });
+                    }
+                    if decided {
+                        holders.push(reader);
+                    }
+                    continue;
+                }
+                let mut released = false;
+                self.reach(reader, &mut |breaker, input| {
+                    released = guard_covers(&breaker.input_taken(input), &row)
+                });
+                if released {
+                    // The reader holds what it reads, and a reader behind it may not.
+                    holders.push(reader);
+                } else {
+                    given.push((self.global(reader), row));
+                }
+            }
+        }
+        let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(
+            !offered.redelivery_waits(),
+            "the step before a round or an attempt waits until every redelivered region is queued"
+        );
+        offered.redelivered = given;
+    }
+
+    /// The regions [`deliver_again`](Self::deliver_again) gave readers that may be queued now,
+    /// with their indices in [`Offered::redelivered`]. A region may be queued once every pipeline
+    /// its reader reads is quiescent, no other waiting region is for a pipeline upstream of the
+    /// reader, and no nested loop upstream of the reader has work (`busy`, the pipelines of the
+    /// nested loops that have work). The caller queues the regions once it has released the store
+    /// (`src/interpreter/design-dispatcher.md`, "Bodies on workers") and then removes them
+    /// ([`Offered::remove_redelivered`]), so the body's step waits until every region is queued.
+    ///
+    /// A redelivered reader can also read a pipeline that the same redelivery feeds. In a body
+    /// where 10 reads 9, 11 reads 10, and 12 reads 9, 10 and 11, the walk from holder 9 gives
+    /// regions to 10 and 12. A push reaches a reader only after the pipeline that pushed has
+    /// consumed the region, so a round runs 10, 11 and 12 in that order. Packages queued together
+    /// run in any order, so 12 could consume before 11 has consumed its region, read part of it
+    /// from 11, and push only that part. The position would then stay undecided. A nested loop
+    /// takes its region in the round ([`RoundItem::Hold`]), and its request pipeline is quiescent
+    /// until its drive's source has delivered the region, so a reader behind it also waits for
+    /// its work.
+    pub(super) fn ready_redelivered(
+        &self,
+        dispatcher: &Dispatcher,
+        busy: &[PipelineId],
+    ) -> Vec<(usize, PipelineId, TileGuard)> {
+        let offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = &offered.redelivered;
+        #[cfg(debug_assertions)]
+        for &(reader, _) in waiting {
+            self.check_redelivered_reads(dispatcher, reader);
+        }
+        waiting
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(reader, _))| {
+                let behind = |pipeline: PipelineId| {
+                    pipeline.0 != reader.0 && dispatcher.reads_through(reader, pipeline)
+                };
+                !waiting.iter().any(|&(other, _)| behind(other))
+                    && !busy.iter().any(|&child| behind(child))
+                    && dispatcher.quiescent(dispatcher.infos[reader.0].reads.iter().copied())
+            })
+            .map(|(at, (reader, region))| (at, *reader, region.clone()))
+            .collect()
+    }
+
+    /// Check that a region waiting for `reader` can be queued: the scope's own pipeline has the
+    /// request's package outstanding until the request completes, so a reader that read it,
+    /// directly or through other pipelines, would never find its reads quiescent.
+    #[cfg(debug_assertions)]
+    fn check_redelivered_reads(&self, dispatcher: &Dispatcher, reader: PipelineId) {
+        let pipeline = self.attached().pipeline;
+        debug_assert!(
+            !dispatcher.reads_through(reader, pipeline),
+            "redelivered reader {} reads its scope's pipeline {}",
+            reader.0,
+            pipeline.0
+        );
+    }
+
+    /// Whether a redelivered region not queued yet keeps the body's followers held: its reader
+    /// reads no follower of the body's hold, directly or through other pipelines. A follower takes
+    /// no package while the hold stands, so a region behind one waits for the release, and
+    /// holding the followers for it would wait forever.
+    pub(super) fn redelivery_holds_followers(&self, dispatcher: &Dispatcher) -> bool {
+        let attached = self.attached();
+        let followers: Vec<PipelineId> = self
+            .pipelines()
+            .into_iter()
+            .chain([attached.step])
+            .filter(|pipeline| {
+                let info = &dispatcher.infos[pipeline.0];
+                !info.follows.is_empty() && info.hold.is_some_and(|hold| hold.0 == attached.hold.0)
+            })
+            .collect();
+        self.offers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redelivered
+            .iter()
+            .any(|&(reader, _)| {
+                !followers
+                    .iter()
+                    .any(|&follower| dispatcher.reads_through(reader, follower))
+            })
+    }
+
+    /// The pipelines of the nested loops among the inner pipelines that have work
+    /// ([`children_have_work`](Self::children_have_work)).
+    pub(super) fn busy_children(
+        &self,
+        dispatcher: &Dispatcher,
+        ready: &Arc<ScopeReady>,
+    ) -> Vec<PipelineId> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| match member {
+                Member::Scope(child) => self.child_has_work(dispatcher, ready, child),
+                Member::Chain(_) => false,
+            })
+            .map(|(local, _)| self.global(PipelineId(local)))
+            .collect()
+    }
+
+    /// Whether a region [`deliver_again`](Self::deliver_again) gave a reader is not queued yet.
+    pub(super) fn redelivery_waits(&self) -> bool {
+        self.offers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redelivery_waits()
+    }
+
+    /// What `holder` states, as each of `readers` reads it: where the holder's push of the region
+    /// its breaker states complete lands on each. The driver's region also names `guard`.
+    fn stated_to(
+        &self,
+        holder: PipelineId,
+        guard: Option<&TileGuard>,
+        readers: &[PipelineId],
+    ) -> Vec<(PipelineId, TileGuard)> {
+        let mut consumer = None;
+        let mut stated = None;
+        self.reach(holder, &mut |breaker, _| {
+            let producer = breaker.as_producer();
+            stated = producer.map(|producer| producer.complete());
+            consumer = producer.and_then(|producer| producer.base().downstream.clone());
+        });
+        let mut stated = stated.expect("a holder that pipelines read is a producer");
+        if holder.0 == self.driver.0
+            && let Some(guard) = guard
+        {
+            stated = stated.union(guard);
+        }
+        if stated.is_empty() {
+            return Vec::new();
+        }
+        let consumer = consumer.expect("a holder that pipelines read pushes to them");
+        let region = Projection::of(&stated)
+            .unwrap_or_else(|why| panic!("a holder states a projection of its keys: {why}"));
+        let mut landing = Landing::probe(self.global(holder));
+        crate::interpreter::notifications::notify_shared(&consumer, &region, &mut landing);
+        let arrivals = landing.arrivals();
+        let mut landed: Vec<(PipelineId, TileGuard)> = Vec::new();
+        for &reader in readers {
+            let global = self.global(reader).0;
+            let row = arrivals
+                .iter()
+                .filter(|arrival| arrival.pipeline.0 == global)
+                .map(|arrival| arrival.guard.clone())
+                .reduce(|left, right| left.union(&right));
+            if let Some(row) = row {
+                landed.push((reader, row));
+            }
+        }
+        landed
+    }
+
     /// Where the driver's source records its complete pushes ([`CompletionTarget`]).
     pub(super) fn driver_target(&self) -> Option<CompletionTarget> {
         let mut target = None;
@@ -506,21 +773,32 @@ impl Body {
     /// having work.
     fn children_have_work(&self, dispatcher: &Dispatcher, ready: &Arc<ScopeReady>) -> bool {
         self.members.iter().any(|member| match member {
-            Member::Scope(child) => match ready.borrow(child) {
-                Ok(mut child) => {
-                    let body = child
-                        .as_induction_store_mut()
-                        .expect("a nested loop")
-                        .body_mut();
-                    // Admission moves a held row into the request queue under this store.
-                    // It may have moved since the enclosing body's quiescence check.
-                    dispatcher.outstanding(body.attached().pipeline) != 0
-                        || body.has_ready_row_or_retry()
-                }
-                Err(()) => true,
-            },
+            Member::Scope(child) => self.child_has_work(dispatcher, ready, child),
             Member::Chain(_) => false,
         })
+    }
+
+    /// Whether the nested loop `child` has work: a request queued or open, a ready row, or a ready
+    /// retry. A child whose store another claimant holds counts as having work.
+    fn child_has_work(
+        &self,
+        dispatcher: &Dispatcher,
+        ready: &Arc<ScopeReady>,
+        child: &StoreCell,
+    ) -> bool {
+        match ready.borrow(child) {
+            Ok(mut child) => {
+                let body = child
+                    .as_induction_store_mut()
+                    .expect("a nested loop")
+                    .body_mut();
+                // Admission moves a held row into the request queue under this store.
+                // It may have moved since the enclosing body's quiescence check.
+                dispatcher.outstanding(body.attached().pipeline) != 0
+                    || body.has_ready_row_or_retry()
+            }
+            Err(()) => true,
+        }
     }
 
     fn has_ready_row_or_retry(&self) -> bool {
@@ -557,7 +835,8 @@ impl Body {
     /// released it, and no push delivers it again. A run restored from checkpoints
     /// (`docs/durability.md`, "Checkpoints") holds the drive's releases and no record of the pushes
     /// before them. After a crash inside a round of the loop around, that loop gives the round's
-    /// row again, and only this starting record makes the row ready.
+    /// row again, and this starting record, with the rows the holders state
+    /// ([`offer_stated_rows`](Self::offer_stated_rows)), makes the row ready.
     pub(super) fn take_rows_from_outer(&mut self, input: Tiling) {
         let mut released = None;
         self.reach(self.driver, &mut |breaker, at| {
@@ -584,6 +863,51 @@ impl Body {
             .unwrap_or_else(|why| panic!("a drive's release names rows of its source: {why}"));
         if let Some(delivered) = pushed_guard(&region, &input) {
             offered.offer(delivered);
+        }
+    }
+
+    /// Offer each nested loop among the inner pipelines the rows that the holders it reads state.
+    /// A holder pushed every row it states, earlier in this run or in a run before a restore
+    /// (`docs/durability.md`, "Checkpoints"), and a push to the entry in front of a nested drive's
+    /// source is what tells the nested scope that its source delivered a row
+    /// ([`ParentRows::ready`]). A push from before a restore reached a process that is gone, and
+    /// the drive's releases ([`take_rows_from_outer`](Self::take_rows_from_outer)) name only the
+    /// rows it decided, so without this offer a row the loop around gives again waits for a
+    /// delivery that never comes. The offer queues no package and wakes no scope
+    /// ([`Landing::offer`]).
+    pub(super) fn offer_stated_rows(&self) {
+        let count = self.members.len();
+        let holders: Vec<PipelineId> = (0..count)
+            .filter(|&scope| matches!(self.members[scope], Member::Scope(_)))
+            .flat_map(|scope| self.reads[scope].iter().copied())
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .map(PipelineId)
+            .collect();
+        for holder in holders {
+            let mut stated = None;
+            self.reach(holder, &mut |breaker, _| {
+                let producer = breaker
+                    .as_producer()
+                    .expect("a holder that pipelines read is a producer");
+                let consumer = producer
+                    .base()
+                    .downstream
+                    .clone()
+                    .expect("a holder that pipelines read pushes to them");
+                stated = Some((producer.complete(), consumer));
+            });
+            let (complete, consumer) = stated.expect("a holder reaches its breaker");
+            if complete.is_empty() {
+                continue;
+            }
+            let region = Projection::of(&complete)
+                .unwrap_or_else(|why| panic!("a holder states a projection of its keys: {why}"));
+            crate::interpreter::notifications::notify_shared(
+                &consumer,
+                &region,
+                &mut Landing::offer(),
+            );
         }
     }
 
@@ -714,6 +1038,15 @@ impl Body {
             .retry
             .take()
             .map(|retry| retry.guard)
+    }
+
+    /// Whether positions wait for inputs (`Offered::retry`), ready or not.
+    pub(super) fn waits_for_inputs(&self) -> bool {
+        self.offers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retry
+            .is_some()
     }
 
     /// A peer changed the transaction store. Retry any parked positions. An attempt already
@@ -852,6 +1185,15 @@ impl InductionStoreProducer {
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
     /// finishes once every inner pipeline has.
+    ///
+    /// # Panics
+    ///
+    /// Where a request is open, or a position waits for inputs: a round left undecided
+    /// (`LoopSchedule::BetweenRounds::rerun`) or a parked retry (`Offered::retry`). A root loop's
+    /// pipeline stays open while one of its positions waits ([`Body::queue_offered`]). A
+    /// nested loop's pipeline closes in the drain of the loop around it. A row the nested loop
+    /// leaves waiting leaves a position of that loop waiting, so that drain has not begun
+    /// (`src/interpreter/design-dispatcher.md`, "A loop in rounds").
     pub(super) fn begin_shared_finish(
         &mut self,
         schedule: &mut LoopSchedule,
@@ -860,9 +1202,14 @@ impl InductionStoreProducer {
         assert!(
             matches!(
                 schedule,
-                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+                LoopSchedule::New | LoopSchedule::BetweenRounds { rerun: None }
             ),
-            "a scope finishes after completing its requests"
+            "a loop finishes after completing its requests, with no round left undecided"
+        );
+        assert!(
+            !self.run().body.waits_for_inputs(),
+            "a loop finishes with no position waiting for inputs: its pipeline stays open while \
+             one waits"
         );
         *schedule = LoopSchedule::Draining;
         self.run().body.begin_drain(dispatcher);
@@ -897,19 +1244,23 @@ impl InductionStoreProducer {
         self.final_guard().is_universal()
     }
 
-    /// The path of the position the next round runs: the position the drive has emitted past the
-    /// store's decided path, where there is one, as in a run recovered from copies taken between
-    /// the drive's emit and the store's step; otherwise the next position the source delivers.
-    /// `None` once the source delivers no more.
-    fn next_round_position(&mut self) -> Option<Vec<Value>> {
+    /// The path of the position the next round runs, and whether the drive emitted it before a
+    /// restore: the position the drive has emitted past the store's decided path, where there is
+    /// one, as in a run recovered from copies taken between the drive's emit and the store's step;
+    /// otherwise the next position the source delivers. `None` once the source delivers no more.
+    fn next_round_position(&mut self) -> Option<(Vec<Value>, bool)> {
         let drive = self.drive();
         let decided = self.decided_through();
         let mut next = None;
         self.reach_local(drive, &mut |breaker, _| {
             next = breaker.as_producer().and_then(|producer| {
-                producer
-                    .emitted_undecided(decided.as_ref())
-                    .or_else(|| producer.next_position().flatten())
+                match producer.emitted_undecided(decided.as_ref()) {
+                    Some(emitted) => Some((emitted, true)),
+                    None => producer
+                        .next_position()
+                        .flatten()
+                        .map(|position| (position, false)),
+                }
             });
         });
         next
@@ -1131,12 +1482,14 @@ impl InductionStoreProducer {
         let mut position_guard = rerun
             .take()
             .filter(|guard| !self.unreleased_input(InputId::ONLY, guard).is_empty());
+        let mut emitted_before_restore = false;
         while position_guard.is_none() && !self.terminal() {
-            if let Some(position) = self.next_round_position() {
+            if let Some((position, emitted)) = self.next_round_position() {
                 if request.covers.covers_path(&position) {
                     position_guard = Some(
                         Projection::of_path(&position).guard(&self.input_tiling(InputId::ONLY)),
                     );
+                    emitted_before_restore = emitted;
                 }
                 break;
             }
@@ -1150,6 +1503,9 @@ impl InductionStoreProducer {
         }
         if let Some(guard) = position_guard {
             let mut work = self.round_on(&guard);
+            if emitted_before_restore {
+                self.run().body.deliver_again(Some(&guard));
+            }
             self.run().body.queue_grown(&mut work);
             *schedule = LoopSchedule::InRound {
                 request,
@@ -1192,6 +1548,10 @@ impl InductionStoreProducer {
         else {
             unreachable!("a loop steps one queued round");
         };
+        debug_assert!(
+            !self.run().body.redelivery_waits(),
+            "a round's step runs once every redelivered region is queued"
+        );
         let outcome = match kind {
             Round::Position(guard) => {
                 self.step_round(&guard);
@@ -1357,6 +1717,126 @@ mod tests {
             .claim_of(PipelineId(0))
             .expect("the root retries");
         assert_eq!(retry.guard, region);
+    }
+
+    /// A redelivered reader that also reads a pipeline the same redelivery feeds is queued only
+    /// once that pipeline has consumed its region ([`Body::ready_redelivered`]).
+    #[test]
+    fn a_redelivered_reader_waits_for_a_redelivered_pipeline_it_reads() {
+        let compiled = Compiled::of(indoc! {r"
+            out = test_sink()
+            total := 0
+            for i in [1, 2, 3, 4]:
+                total += sum([sum(g) for g in groupby([1, 2, 3, 4, 5, 6], \e -> e // i)])
+            out << total
+        "});
+        let dispatcher = &compiled.dispatcher;
+        let mut scope = induction(&compiled.scope);
+        let body = scope.body_mut();
+        // An inner reader with two reads, one of them upstream of the other.
+        let (upstream, downstream) = body
+            .pipelines()
+            .into_iter()
+            .find_map(|reader| {
+                let reads = &dispatcher.infos[reader.0].reads;
+                reads
+                    .iter()
+                    .find(|&&read| {
+                        reads.iter().any(|&other| {
+                            dispatcher.reads_through(PipelineId(other), PipelineId(read))
+                        })
+                    })
+                    .map(|&read| (PipelineId(read), reader))
+            })
+            .expect("the body has a reader that reads a pipeline upstream of another it reads");
+        let row = keys_between(0, 0);
+        body.offers.lock().unwrap().redelivered =
+            vec![(downstream, row.clone()), (upstream, row.clone())];
+        let queue = |body: &Body| {
+            let ready = body.ready_redelivered(dispatcher, &[]);
+            let queued: Vec<(usize, PipelineId)> =
+                ready.iter().map(|(at, reader, _)| (*at, *reader)).collect();
+            for (_, reader, row) in ready {
+                dispatcher.queue_for(reader, &row);
+            }
+            body.offers.lock().unwrap().remove_redelivered(&queued);
+            queued.len()
+        };
+
+        assert_eq!(queue(body), 1);
+        assert!(
+            body.redelivery_waits(),
+            "the step waits for the reader's region"
+        );
+        assert!(
+            dispatcher.claim_of(downstream).is_none(),
+            "the reader waits for the pipeline it reads"
+        );
+        let package = dispatcher
+            .claim_of(upstream)
+            .expect("the upstream region is queued");
+        assert_eq!(queue(body), 0, "its package is outstanding");
+        dispatcher.acknowledge(package);
+        assert_eq!(queue(body), 1);
+        assert!(!body.redelivery_waits());
+        assert_eq!(dispatcher.claim_of(downstream).map(|p| p.guard), Some(row));
+    }
+
+    /// A body's step waits while a redelivered region is not queued ([`Body::queue_step`]).
+    #[test]
+    fn a_step_waits_for_a_redelivered_region() {
+        let compiled = Compiled::of(SUM);
+        let dispatcher = &compiled.dispatcher;
+        let ready = Arc::new(ScopeReady::new(Arc::default()));
+        let mut scope = induction(&compiled.scope);
+        let body = scope.body_mut();
+        let hold = body.attached().hold;
+        assert!(dispatcher.release_followers_if(hold, dispatcher.followers_hold(hold)));
+        let reader = body.pipelines()[0];
+        let region = keys_between(0, 0);
+        body.offers.lock().unwrap().redelivered = vec![(reader, region.clone())];
+        assert!(!body.queue_step(dispatcher, &region, &ready));
+        body.offers
+            .lock()
+            .unwrap()
+            .remove_redelivered(&[(0, reader)]);
+        assert!(body.queue_step(dispatcher, &region, &ready));
+    }
+
+    /// A redelivered reader behind a nested loop that has work waits for it
+    /// ([`Body::ready_redelivered`]).
+    #[test]
+    fn a_redelivered_reader_waits_for_a_busy_nested_loop_it_reads() {
+        let compiled = Compiled::of(indoc! {"
+            out = test_sink()
+            total := 0
+            for x in [1, 2, 3]:
+                inner := 0
+                for y in [1, 2]:
+                    inner += x * y
+                total += inner
+            out << total
+        "});
+        let dispatcher = &compiled.dispatcher;
+        let mut scope = induction(&compiled.scope);
+        let body = scope.body_mut();
+        let child = body
+            .members
+            .iter()
+            .position(|member| matches!(member, Member::Scope(_)))
+            .map(|local| body.global(PipelineId(local)))
+            .expect("a nested loop");
+        let reader = body
+            .pipelines()
+            .into_iter()
+            .find(|&reader| dispatcher.reads_through(reader, child))
+            .expect("a pipeline reads the nested loop");
+        body.offers.lock().unwrap().redelivered = vec![(reader, keys_between(0, 0))];
+        assert!(body.ready_redelivered(dispatcher, &[child]).is_empty());
+        assert_eq!(body.ready_redelivered(dispatcher, &[]).len(), 1);
+        // The reader reads a follower of the nested loop, which runs only once the hold is
+        // released, so the waiting region does not keep the hold.
+        assert!(!body.redelivery_holds_followers(dispatcher));
     }
 
     #[test]
@@ -1582,6 +2062,52 @@ mod tests {
         assert!(scope.body_mut().take_waited().is_none());
     }
 
+    /// A loop's pipeline over a source started whole stays open while a position waits, so the
+    /// wake queues the retry there and the pipeline closes only after it.
+    #[test]
+    fn a_loop_started_whole_stays_open_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let dispatcher = &compiled.dispatcher;
+        let request = PipelineId(0);
+        let input = induction(&compiled.scope).input_tiling(InputId::ONLY);
+        compiled
+            .execution
+            .start_whole(dispatcher, request, &input, &input.empty_guard());
+        let package = dispatcher.claim_of(request).expect("the whole input");
+        let mut scope = induction(&compiled.scope);
+        let (entry, placement) = Entry::unplaced(input);
+        let body = scope.body_mut();
+        let waiting = keys_between(0, 0);
+        body.set_waiting(Some(waiting.clone()), Some(&placement));
+        dispatcher.acknowledge(package);
+        assert!(!body.queue_offered(dispatcher, true));
+        assert!(
+            !dispatcher.ready_to_finish(request.0),
+            "a loop's pipeline stays open while a position waits"
+        );
+        entry.wake(&Projection::Everything);
+        assert!(body.queue_offered(dispatcher, true));
+        let retry = dispatcher.claim_of(request).expect("the woken retry");
+        assert_eq!(retry.guard, waiting);
+        assert_eq!(body.take_waited(), Some(waiting));
+        body.set_waiting(None, None);
+        dispatcher.acknowledge(retry);
+        assert!(body.queue_offered(dispatcher, true), "the scope closes it");
+        assert!(dispatcher.ready_to_finish(request.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a loop finishes with no position waiting for inputs")]
+    fn a_loop_does_not_begin_its_finish_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let mut scope = induction(&compiled.scope);
+        scope.body_mut().set_waiting(Some(keys_between(0, 0)), None);
+        scope.begin_shared_finish(
+            &mut LoopSchedule::BetweenRounds { rerun: None },
+            &compiled.dispatcher,
+        );
+    }
+
     /// `total` summed over `[1, 2, 3]` and written to `out`: 6.
     const SUM: &str = indoc! {"
         out = test_sink()
@@ -1787,7 +2313,10 @@ mod tests {
             breaker.consume_in_pipeline(input, package.guard.clone());
         });
         dispatcher.acknowledge(package);
-        assert_eq!(store.next_round_position(), Some(vec![Value::UInt(1)]));
+        assert_eq!(
+            store.next_round_position(),
+            Some((vec![Value::UInt(1)], false))
+        );
         let (request, outcome) = store.complete_round(&mut schedule);
         assert!(matches!(outcome, RoundOutcome::Park));
         let (done, work) = store.queue_package_round(&mut schedule, request, outcome);

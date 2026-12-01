@@ -3903,6 +3903,12 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             total += x * y
     total
 "}, "90")]
+#[case::a_loop_summing_a_comprehension(indoc! {"
+    total := 0
+    for x in source1():
+        total += sum([x * y for y in [1, 2]])
+    total
+"}, "45")]
 #[case::a_nested_loop_over_the_source(indoc! {"
     total := 0
     for x in source1():

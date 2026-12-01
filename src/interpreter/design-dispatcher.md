@@ -535,6 +535,22 @@ A scope's pipeline that reads pipelines and no live source closes once those rea
 and the scope has queued what was offered (`Execution::close_on_reads`). Each read's finish counts
 down after its final pushes have landed, and the finish then asks its reading scopes to admit what
 was offered. An admission that misses the last count finds it on a later one (`Body::intake`).
+A loop's pipeline that reads no pipeline and no live source starts with its whole input and stays
+open (`Execution::start_whole`). Its scope closes it once no position waits, as it closes a live
+loop's pipeline. Other sources close when they start (`Dispatcher::start_source`).
+
+A loop begins its finish only between requests, with no round left undecided
+(`LoopSchedule::BetweenRounds` with no `rerun`) and no position waiting for inputs
+(`Offered::retry`). `InductionStoreProducer::begin_shared_finish` asserts it. A root loop's
+pipeline closes through its scope in each of the three ways above, and the scope closes it only
+while no position waits (`Body::queue_offered`). The pipeline is therefore still open when the wake
+queues their retry.
+
+A nested loop's pipeline reads pipelines of the loop around it and closes when they finish, in that
+loop's drain, whatever its own positions wait for. The rule holds for it through the loop around
+it. A nested loop's reader takes its store only once the store is terminal (`Dispatcher::order`).
+A row the nested loop leaves waiting therefore leaves the outer round's position undecided, so the
+outer loop's position waits too, and the outer loop does not begin its finish.
 
 The finish of a loop's pipeline closes its body's sources and its step's arrivals. The step reads
 every inner pipeline, so its queue closes after their final pushes have landed. The step's finish
@@ -769,6 +785,10 @@ No two threads wait on each other through these rules:
   store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
+- A recovered loop's first round reads the store of a nested loop in its body while it holds its
+  own store, to learn whether the nested loop has decided the round's row (`Body::deliver_again`).
+  No thread that holds a nested loop's store takes the store of the loop around it: a nested
+  store's pushes land through consumers, which take no store.
 
 A wait for a handle is therefore a wait on a thread that holds a handle further upstream and waits
 for nothing but handles further upstream still. The pipelines form a DAG, since a loop's cycle runs

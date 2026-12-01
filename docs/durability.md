@@ -1172,9 +1172,24 @@ it over a `RedbLog`, and the recovered process opens a copy of the file taken at
 transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
 readers released (`TileProducer::reader_released`), since a row it emitted again would carry another
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
-from the stores and drives. A constructor's tag encodes its declaration as a fingerprint of the
-declaration's content, so a checkpoint decodes in another process that compiled the same text. A
-breaker's only identity across compilations is its position in a walk of the graph.
+from the stores and drives. A body reader whose record took less of a row than the holder in front
+of it takes the row again: the first round or attempt after the restore queues each such reader the
+region its holder states, since the drive's re-emit reaches no reader behind a holder whose record
+took the row. A reader's region is queued only once every pipeline the reader reads is quiescent, no
+other waiting region is for a pipeline upstream of it, and no nested loop upstream of it has work. A
+reader that also reads a pipeline the same redelivery feeds therefore reads that pipeline's whole
+region. While a region waits, the body's step and a peer writer's decision wait too, and so does the
+release of the body's followers unless the region's reader reads one of them. A nested loop queues a
+row once its drive's source has delivered it. When a body is planned, each nested loop is offered
+the rows that the holders it reads state. A nested loop that has decided the round's whole row runs
+no request for it, so the redelivery gives the readers behind it the row its store states. A
+transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable write.
+Lowering refuses a `for` in a `with begin():` block. The transaction phase refuses a write that a
+call in the block reaches where the block cannot order it, which includes a write in a called
+function's loop (`src/ccl/transact_phase.rs`). A constructor's tag encodes its declaration as a
+fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
+the same text. A breaker's only identity across compilations is its position in a walk of the
+graph.
 
 ### Sinks persist their release
 

@@ -271,6 +271,17 @@ impl CommitProducer {
         }
         body.queue_grown(&mut work);
         work.queue_round(body.global(body.driver), &guard);
+        // The first attempt after a restore re-emits rows that readers behind a holder may not
+        // have taken (`Body::deliver_again`).
+        let mut restored = false;
+        body.reach(body.driver, &mut |breaker, _| {
+            restored = breaker
+                .as_producer()
+                .is_some_and(|producer| producer.emitted_before_restore());
+        });
+        if restored {
+            body.deliver_again(None);
+        }
         *phase = WriterPhase::Attempt {
             request,
             guard,
@@ -317,6 +328,10 @@ impl CommitProducer {
         dispatcher: &Dispatcher,
         writer: usize,
     ) -> (Option<WorkPackage>, RoundWork) {
+        debug_assert!(
+            !self.writer_body(writer).redelivery_waits(),
+            "an attempt's step runs once every redelivered region is queued"
+        );
         let progressed = self.complete_attempt(writer);
         let transaction = self.run.as_mut().expect("a transaction run is planned");
         let WriterPhase::Attempt {

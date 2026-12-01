@@ -294,6 +294,8 @@ impl ScopePipeline {
 /// A scope's settlement: its body's members, fixed when the plan attaches the body.
 struct LocalSteps {
     scope: Arc<Scope>,
+    /// The body's offers, read without taking its store.
+    offers: Offers,
     request: PipelineId,
     step: PipelineId,
     chains: Vec<PipelineId>,
@@ -387,6 +389,7 @@ impl ScopeSteps {
                 connected.push(scope.with_body(|body| {
                     LocalSteps {
                         scope: scope.clone(),
+                        offers: body.offers.clone(),
                         request: body.attached().pipeline,
                         step: body.attached().step,
                         chains: body
@@ -651,9 +654,16 @@ impl LocalSteps {
     // drivers and proposal pipelines consume the previous snapshot before advancing it.
     fn ready_for_decision(&self, dispatcher: &Dispatcher) -> bool {
         self.with_schedule(|_, _| {
+            // A reader whose redelivered region is not queued yet would read the snapshot the
+            // decision moves.
             if dispatcher.ready_to_finish(self.request.0)
                 || dispatcher.may_start_ordered_package(self.request)
                 || dispatcher.outstanding(self.step) != 0
+                || self
+                    .offers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .redelivery_waits()
             {
                 return false;
             }
@@ -705,12 +715,40 @@ impl LocalSteps {
         };
         let admitted = self.scope.admit(dispatcher, &mut store);
         let body = self.scope.body_in(&mut store);
+        // Borrowing every nested loop's store only while a region waits keeps a check with nothing
+        // redelivered from waiting on a child's store.
+        let redelivered = match body.redelivery_waits() {
+            true => body.ready_redelivered(dispatcher, &body.busy_children(dispatcher, ready)),
+            false => Vec::new(),
+        };
+        if !redelivered.is_empty() {
+            // A round's packages are queued once the scope has released its store
+            // (`RoundWork::queue`), and the body's step waits until they are removed.
+            drop(store);
+            let queued: Vec<(usize, PipelineId)> = redelivered
+                .iter()
+                .map(|(at, reader, _)| (*at, *reader))
+                .collect();
+            for (_, reader, row) in redelivered {
+                dispatcher.queue_for(reader, &row);
+            }
+            self.offers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_redelivered(&queued);
+            return true;
+        }
         if !publishing || dispatcher.outstanding(self.step) != 0 {
             return admitted;
         }
         let hold = body.attached().hold;
         let held = dispatcher.followers_hold(hold);
-        if (held.0 & 1 == 0 && guard.is_none()) || !self.chains_drained(dispatcher) {
+        // A redelivered region not queued yet is round work, which keeps the followers held,
+        // unless it waits for one of them.
+        if (held.0 & 1 == 0 && guard.is_none())
+            || !self.chains_drained(dispatcher)
+            || body.redelivery_holds_followers(dispatcher)
+        {
             return admitted;
         }
         // Each claim lands its output before acknowledging. A concurrent claim

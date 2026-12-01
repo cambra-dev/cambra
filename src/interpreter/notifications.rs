@@ -618,8 +618,9 @@ mod tests {
 /// it, so no announcement names a pair before both halves exist. `rows` admits paths of the
 /// level above the pairs; `partners` admits the constant's keys for a broadcast
 /// ([`Partners::ConstantKeys`]) and the pairs' own paths for a row-aligned pairing
-/// ([`Partners::Paths`]). Both grow only on a delivery ([`Landing::is_delivery`]): a planner's
-/// walk restates as though every partner had arrived, so the route it reads keeps keys.
+/// ([`Partners::Paths`]). Both grow only on a delivery or an offer
+/// ([`Landing::records_delivery`]): a planner's walk restates as though every partner had arrived,
+/// so the route it reads keeps keys.
 pub(crate) struct Delivered {
     rows: crate::interpreter::Predicate,
     partners: crate::interpreter::Predicate,
@@ -700,7 +701,7 @@ struct Pairing {
 /// ⋂ⱼ≠ᵢ 𝑅ⱼ. The arm that delivers a row last announces it. An arm no push reaches holds every
 /// row from the start
 /// ([`TileOperator::keys_arrive_by_push`](crate::interpreter::tile_operators::TileOperator::keys_arrive_by_push)).
-/// Each arm's record grows only on a delivery ([`Landing::is_delivery`]).
+/// Each arm's record grows only on a delivery or an offer ([`Landing::records_delivery`]).
 pub(crate) struct AlignedDelivered {
     arms: Vec<crate::interpreter::Predicate>,
     /// Only a zip pairing at the outer row level distinguishes individual field arrivals.
@@ -834,7 +835,7 @@ impl Consumer for Aligned {
             Some(field) => field.restated(r).rows(),
             None => r.clone(),
         };
-        if !landing.is_delivery() {
+        if !landing.records_delivery() {
             self.consumer.notify(&rows(region), landing);
             return;
         }
@@ -889,7 +890,7 @@ impl Consumer for Aligned {
 /// record on. A reader that computes from the whole record has nothing to read before then, and a
 /// delivery of one field is otherwise passed on once per field. `fields` names each field and
 /// whether it arrives by a push; one that does not holds its value from the start. Each field's
-/// record grows only on a delivery ([`Landing::is_delivery`]).
+/// record grows only on a delivery or an offer ([`Landing::records_delivery`]).
 pub(crate) fn whole_once_complete(
     fields: Vec<(smol_str::SmolStr, bool)>,
     consumer: Box<dyn Consumer>,
@@ -912,7 +913,7 @@ struct WholeOnceComplete {
 
 impl Consumer for WholeOnceComplete {
     fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
-        if !landing.is_delivery() {
+        if !landing.records_delivery() {
             self.consumer.notify(region, landing);
             return;
         }
@@ -964,7 +965,7 @@ impl Consumer for SelectingFieldBeneathKeys {
         let restated = self.restated(region);
         if restated == Projection::Nothing
             && *region != Projection::Nothing
-            && landing.is_delivery()
+            && landing.records_delivery()
         {
             return;
         }
@@ -1270,10 +1271,10 @@ impl Consumer for Pairing {
     /// [`pass_on`](Self::pass_on) says.
     fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
         // A delivery grows what has been delivered and is cut by it: a landing that queues
-        // packages, a breaker's push or a range's arrival ([`Landing::is_delivery`]). Any other
-        // landing states what is decided rather than what arrived, so it is cut by nothing and
-        // takes every pair it decides.
-        let delivery = landing.is_delivery();
+        // packages, a breaker's push or a range's arrival, and an offer
+        // ([`Landing::records_delivery`]). Any other landing states what is decided rather than
+        // what arrived, so it is cut by nothing and takes every pair it decides.
+        let delivery = landing.records_delivery();
         // The pairs are read and the delta recorded under one lock, so of two deliveries on
         // different threads the later one announces each pair they complete, and once. The lock
         // is released before the region is passed on.
@@ -1358,7 +1359,7 @@ impl Consumer for Pairing {
             }
             drop(delivered);
             let restated = Projection::any_of(restated);
-            if landing.is_delivery() && restated == Projection::Nothing {
+            if landing.records_delivery() && restated == Projection::Nothing {
                 return;
             }
             self.pass_on(&restated, landing);
@@ -1382,7 +1383,7 @@ impl Consumer for Pairing {
             let paths = crate::interpreter::tiling::beneath_keys(keys, &rows, level.index());
             let restated =
                 Projection::keys_at(CurryLevel::new(self.at.index() + level.index()), paths);
-            if landing.is_delivery() && restated == Projection::Nothing {
+            if landing.records_delivery() && restated == Projection::Nothing {
                 return;
             }
             self.pass_on(&restated, landing);
@@ -1401,7 +1402,7 @@ impl Consumer for Pairing {
             record(&mut delivered);
         }
         drop(delivered);
-        if landing.is_delivery() && pairs.is_false() {
+        if landing.records_delivery() && pairs.is_false() {
             return;
         }
         let restated = Projection::keys_at(self.at, pairs);

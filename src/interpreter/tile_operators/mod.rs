@@ -2693,6 +2693,13 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// Whether this producer is a drive restored from a checkpoint that has not stepped since:
+    /// the rows it renders were emitted before the restore, and a reader's record may hold less of
+    /// them than the record of the holder in front of it. `false` for any other producer.
+    fn emitted_before_restore(&self) -> bool {
+        false
+    }
+
     /// What one reader behind this producer's fan-out has just released, where
     /// [`release`](Self::release) receives only what every reader released. A producer whose
     /// rendering of a position depends on when it renders uses it to render no released position

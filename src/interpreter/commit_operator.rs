@@ -7354,6 +7354,13 @@ impl TileProducer for InductionDriverProducer {
             .map(|path| path.to_vec())
     }
 
+    fn emitted_before_restore(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restored_unemitted
+    }
+
     fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
         Some(self.decides.clone())
     }
@@ -8447,6 +8454,13 @@ impl TransactDriverProducer {
 }
 
 impl TileProducer for TransactDriverProducer {
+    fn emitted_before_restore(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restored_unemitted
+    }
+
     impl_producer_base!();
 
     fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {

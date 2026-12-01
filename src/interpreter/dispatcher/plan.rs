@@ -995,6 +995,19 @@ impl ScopeRuns {
     }
 
     fn install_transaction(&mut self, store: &StoreCell, writer: usize, body: Body) {
+        // A nested loop is the recurrence of a mutable write. Lowering refuses a `for` in a
+        // `with begin():` block (`src/ccl/lower/transactions.rs`), and the transaction phase
+        // refuses a write a call in the block reaches where the block cannot order it, such as in
+        // a called function's loop (`src/ccl/transact_phase.rs`). `Body::deliver_again` relies on
+        // it: an attempt names no position, so it cannot tell whether a nested loop in the
+        // writer's body has decided the attempt's row.
+        debug_assert!(
+            !body
+                .members
+                .iter()
+                .any(|member| matches!(member, Member::Scope(_))),
+            "a transaction writer's body holds no nested loop"
+        );
         let mut producer = transaction_scope::transaction(store);
         if producer.run.is_none() {
             self.transactions.push(store.clone());
@@ -1113,6 +1126,7 @@ impl Execution {
                 child.body_mut().take_rows_from_outer(input);
             }
         }
+        scope.with_body(|body| body.offer_stated_rows());
         let step = dispatcher.add_pipeline(body.clone());
         // A scope runs one request at a time, and its step one round or attempt at a time.
         dispatcher.order(pipeline);
@@ -1495,6 +1509,41 @@ impl Execution {
             .with_body(|body| body.close_after_reads());
     }
 
+    /// Start the source pipeline `pipeline` with its whole input less `released`. A loop scope's
+    /// pipeline stays open until no position waits for inputs, and its scope then closes it
+    /// ([`Body::queue_offered`](loop_scope::Body::queue_offered)): a wake queues a waiting
+    /// position's retry on that pipeline. Every other source closes at once
+    /// ([`Dispatcher::start_source`]).
+    pub(super) fn start_whole(
+        &self,
+        dispatcher: &Dispatcher,
+        pipeline: PipelineId,
+        input: &Tiling,
+        released: &TileGuard,
+    ) {
+        match self.handlers.get(pipeline.0) {
+            Some(Handler::Request(scope)) if matches!(**scope, Scope::Loop { .. }) => {
+                dispatcher.queue_whole(pipeline, input, released);
+                self.close_requests(pipeline);
+            }
+            _ => dispatcher.start_source(pipeline, input, released),
+        }
+    }
+
+    /// The pipeline ids of the loops whose positions wait for inputs (`Offered::retry`).
+    fn waiting_loops(&self) -> Vec<usize> {
+        self.handlers
+            .iter()
+            .enumerate()
+            .filter_map(|(at, handler)| match handler {
+                Handler::Request(scope) if matches!(**scope, Scope::Loop { .. }) => scope
+                    .with_body(|body| body.waits_for_inputs())
+                    .then_some(at),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Close the scope's pipeline `pipeline` once its scope has queued every request offered to
     /// it. Whether `pipeline` is a scope's.
     pub(super) fn close_requests(&self, pipeline: PipelineId) -> bool {
@@ -1525,7 +1574,12 @@ impl Execution {
                     input = Some(breaker.input_tiling(at))
                 });
                 let input = input.expect("a planned source has a breaker input");
-                dispatcher.start_source(PipelineId(pipeline), &input, &input.empty_guard());
+                self.start_whole(
+                    dispatcher,
+                    PipelineId(pipeline),
+                    &input,
+                    &input.empty_guard(),
+                );
             }
         }
         workers.start_scopes(dispatcher);
@@ -1540,7 +1594,10 @@ impl Execution {
                     }
                     assert!(
                         self.publication_pending(),
-                        "an acyclic run with no pending loop has a pipeline that may finish"
+                        "an acyclic run with no pending loop has a pipeline that may finish; \
+                         the pipelines of loops whose positions wait for inputs, which a run with \
+                         no live source never wakes: {:?}",
+                        self.waiting_loops()
                     );
                     if observer.drained(false).is_break() {
                         return false;
@@ -3180,7 +3237,7 @@ impl Planner {
             }),
             "run metadata does not retain its own store cell"
         );
-        let body = Body::new(inner, members, placements, planned, drive);
+        let body = Body::new(inner, members, placements, planned, drive, reads.clone());
         let run = loop_scope::InductionRun::new(body, reads);
         runs.install(&store, run);
         store
@@ -3232,6 +3289,7 @@ impl Planner {
             pipelines.placements.clone(),
             planned,
             driver,
+            pipelines.reads.clone(),
         )
     }
 }
@@ -3758,7 +3816,7 @@ fn drive_live(
                 input = Some((breaker.input_tiling(at), breaker.input_taken(at)));
             });
             let (input, released) = input.expect("a reach calls the breaker it reaches");
-            dispatcher.start_source(PipelineId(pipeline), &input, &released);
+            execution.start_whole(dispatcher, PipelineId(pipeline), &input, &released);
         }
     }
     let mut starting = true;

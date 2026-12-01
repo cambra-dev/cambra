@@ -96,6 +96,15 @@ pub(crate) struct FanOutShared {
     /// long as this fan-out does. What a program branch that holds this fan-out
     /// holds of each source is read off it ([`FanOut::source_producers`]).
     source_producers: Vec<String>,
+    /// Whether a durable run's recovery released a slot
+    /// ([`Recovery`](crate::interpreter::durability::Recovery)), in a build with debug assertions.
+    ///
+    /// The replay rebuilds each slot's release, and each reader's position from it
+    /// ([`ReaderHistory::position`]). That position can lie below the one the run had reached: a
+    /// release accumulated with holes above the drive's cursor is no prefix, and a universal
+    /// release over an unbounded domain names no position. Only a reload's handover reads the
+    /// position, and a durable run never reloads, so a recovered fan-out's position is never read.
+    recovered: bool,
 }
 
 /// The reader a fan-out slot serves across a reload: the node of the term whose conversion minted
@@ -736,6 +745,7 @@ impl FanOut {
             reentrancy,
 
             source_producers: Vec::new(),
+            recovered: false,
         }));
         Self {
             input,
@@ -929,6 +939,10 @@ impl FanOut {
     /// ([`ReaderHistory::position`]).
     pub fn released_position_of(&self, reader: SlotReader) -> Option<Position> {
         let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(
+            !shared.recovered,
+            "a reload reads no position a durable run's recovery rebuilt"
+        );
         shared
             .release_of(reader)
             .and_then(|(_, _, history)| history.position.clone())
@@ -1174,6 +1188,10 @@ impl TileOperator for FanOutSlot {
                 .reader
                 .as_ref()
                 .and_then(|(_, predecessor)| predecessor.and_then(|p| shared.release_of(p)));
+            debug_assert!(
+                previous.is_none() || !shared.recovered,
+                "a reload hands over no fan-out a durable run's recovery released"
+            );
             let inherited = previous.map(|(guard, _, _)| guard.clone());
             // A slot that starts at its predecessor's release rests on what that release rests
             // on. One that starts at what the fan-out reclaimed releases nothing past it.
@@ -1688,6 +1706,9 @@ impl TileProducer for FanOutProducer {
         // delivered data grows monotonically.  Replacing (instead of union-ing)
         // would forget previously-released ranges, causing FanOutSlot to
         // re-deliver data that a consumer has already released.
+        if cfg!(debug_assertions) && crate::interpreter::durability::recovering() {
+            shared.recovered = true;
+        }
         let slot = &mut shared.slots[index];
         let accumulated = slot.release.union(&obsolete_guard);
         trace!(
@@ -3704,6 +3725,52 @@ mod tests {
             "the universal release over an unbounded domain names no position, so the last one \
              stands"
         );
+    }
+
+    /// A durable run's recovery replays a reader's accumulated release in one call, and a release
+    /// with holes above its prefix names no position. The slot's release comes back whole and its
+    /// position does not (`FanOutShared::recovered`).
+    #[test]
+    fn a_recovered_slot_rebuilds_its_release_and_not_its_position() {
+        let mut sched = SubscribeContext::new();
+        let reader = a_reader();
+        let run = keyed_fan();
+        let read = read_by(&run, reader, None, &mut sched);
+        read.release(released_through(3));
+        read.release(released_points(&[5]));
+        let accumulated = run.released_by(reader).expect("the slot serves the reader");
+        let recovered = keyed_fan();
+        let replayed = read_by(&recovered, reader, None, &mut sched);
+        {
+            let _recovery = crate::interpreter::durability::Recovery::enter();
+            replayed.release(accumulated.clone());
+        }
+        assert_eq!(recovered.released_by(reader), Some(accumulated));
+        let position = |fan: &FanOut| {
+            let shared = fan.shared.read().unwrap_or_else(PoisonError::into_inner);
+            shared
+                .release_of(reader)
+                .and_then(|(_, _, history)| history.position.clone())
+                .map(Position::into_value)
+        };
+        assert_eq!(position(&run), Some(Value::UInt(3)));
+        assert_eq!(position(&recovered), None);
+    }
+
+    /// A reload reads no position a durable run's recovery rebuilt.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a reload reads no position a durable run's recovery rebuilt")]
+    fn a_recovered_slots_position_is_not_read() {
+        let mut sched = SubscribeContext::new();
+        let reader = a_reader();
+        let fan = keyed_fan();
+        let read = read_by(&fan, reader, None, &mut sched);
+        {
+            let _recovery = crate::interpreter::durability::Recovery::enter();
+            read.release(released_through(3));
+        }
+        let _ = fan.released_position_of(reader);
     }
 
     /// A slot that releases everything over a finite range of positions, after a partial
