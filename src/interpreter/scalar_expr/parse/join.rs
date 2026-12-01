@@ -589,6 +589,7 @@ fn is_project(e: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ccl::Duplicate;
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
     use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind};
@@ -687,7 +688,7 @@ mod tests {
             zip(vec![constant(0), id()]),
             binop(BinOpKind::Arithmetic(ArithmeticKind::Sub)),
         ]);
-        let not_over = Expr::compose(vec![over.clone(), Expr::builtin(Builtin::NotFn)]);
+        let not_over = Expr::compose(vec![over.duplicate(), Expr::builtin(Builtin::NotFn)]);
         let chain = vec![joined(
             vec![
                 filtered(over, divide, int_ty()),
@@ -742,9 +743,9 @@ mod tests {
         ]);
         let chain = vec![joined(
             vec![
-                filtered(never.clone(), divide, int_ty()),
+                filtered(never.duplicate(), divide, int_ty()),
                 filtered(
-                    and(over.clone(), negated(never.clone())),
+                    and(over.duplicate(), negated(never.duplicate())),
                     arith(ArithmeticKind::Sub, 1500),
                     int_ty(),
                 ),
@@ -779,7 +780,7 @@ mod tests {
         ]);
         let chain = vec![joined(
             vec![
-                filtered(over.clone(), arith(ArithmeticKind::Sub, 1000), int_ty()),
+                filtered(over.duplicate(), arith(ArithmeticKind::Sub, 1000), int_ty()),
                 filtered(negated(over), negate, int_ty()),
             ],
             int_ty(),
@@ -805,7 +806,7 @@ mod tests {
     #[test]
     fn a_conditional_building_variants_merges_their_tags() {
         let over = compare(CompareKind::Greater, 1);
-        let not_over = Expr::compose(vec![over.clone(), Expr::builtin(Builtin::NotFn)]);
+        let not_over = Expr::compose(vec![over.duplicate(), Expr::builtin(Builtin::NotFn)]);
         let chain = vec![joined(
             vec![
                 filtered(over, wrap("some"), option_type()),
@@ -905,7 +906,7 @@ mod tests {
         let over = compare(CompareKind::Greater, 5);
         let inner = joined(
             vec![
-                filtered(over.clone(), arith(ArithmeticKind::Mul, 2), int_ty()),
+                filtered(over.duplicate(), arith(ArithmeticKind::Mul, 2), int_ty()),
                 filtered(negated(over), arith(ArithmeticKind::Mul, 3), int_ty()),
             ],
             int_ty(),
@@ -1049,7 +1050,11 @@ mod tests {
         );
         let inner = joined(
             vec![
-                filtered(over_2000.clone(), arith(ArithmeticKind::Mul, 2), int_ty()),
+                filtered(
+                    over_2000.duplicate(),
+                    arith(ArithmeticKind::Mul, 2),
+                    int_ty(),
+                ),
                 filtered(negated(over_2000), arith(ArithmeticKind::Mul, 3), int_ty()),
             ],
             int_ty(),
@@ -1060,7 +1065,7 @@ mod tests {
         ]);
         let chain = vec![joined(
             vec![
-                filtered(over_1000.clone(), inner, int_ty()),
+                filtered(over_1000.duplicate(), inner, int_ty()),
                 filtered(negated(over_1000), negate, int_ty()),
             ],
             int_ty(),
@@ -1120,7 +1125,7 @@ mod tests {
         let chain = vec![joined(
             vec![
                 filtered(
-                    k_over_0.clone(),
+                    k_over_0.duplicate(),
                     Expr::compose(vec![Expr::proj_field("o"), matched]),
                     int_ty(),
                 ),
@@ -1172,12 +1177,12 @@ mod tests {
         let chain = vec![joined(
             vec![
                 filtered(
-                    over.clone(),
+                    over.duplicate(),
                     zip_record(vec![("a", id()), ("b", arith(ArithmeticKind::Mul, 2))]),
                     pair_ty.clone(),
                 ),
                 filtered(
-                    negated(over.clone()),
+                    negated(over.duplicate()),
                     zip_record(vec![("a", constant(0)), ("b", id())]),
                     pair_ty.clone(),
                 ),
@@ -1196,8 +1201,8 @@ mod tests {
         };
         let units = vec![joined(
             vec![
-                filtered(over.clone(), unit_const(), unit()),
-                filtered(negated(over.clone()), unit_const(), unit()),
+                filtered(over.duplicate(), unit_const(), unit()),
+                filtered(negated(over.duplicate()), unit_const(), unit()),
             ],
             unit(),
         )];
@@ -1221,7 +1226,7 @@ mod tests {
             .with_ty(Type::fun(a_ty.clone(), a_ty.clone()));
         let wider = vec![joined(
             vec![
-                filtered(a_over.clone(), id(), a_ty.clone()),
+                filtered(a_over.duplicate(), id(), a_ty.clone()),
                 filtered(negated(a_over), zero, a_ty.clone()),
             ],
             a_ty.clone(),
@@ -1421,8 +1426,12 @@ mod tests {
         };
         let chain = vec![joined(
             vec![
-                filtered(and(five.clone(), nine.clone()), constant(2), int_ty()),
-                filtered(and(five.clone(), negated(nine)), constant(1), int_ty()),
+                filtered(
+                    and(five.duplicate(), nine.duplicate()),
+                    constant(2),
+                    int_ty(),
+                ),
+                filtered(and(five.duplicate(), negated(nine)), constant(1), int_ty()),
                 filtered(negated(five), constant(0), int_ty()),
             ],
             int_ty(),
@@ -1456,9 +1465,9 @@ mod tests {
         };
         let chain = vec![joined(
             vec![
-                filtered(nine.clone(), constant(2), int_ty()),
+                filtered(nine.duplicate(), constant(2), int_ty()),
                 filtered(
-                    and(five.clone(), negated(nine.clone())),
+                    and(five.duplicate(), negated(nine.duplicate())),
                     constant(1),
                     int_ty(),
                 ),
@@ -1585,7 +1594,7 @@ mod tests {
             arith(ArithmeticKind::Add, 1),
             joined(
                 vec![
-                    filtered(over.clone(), arith(ArithmeticKind::Mul, 2), int_ty()),
+                    filtered(over.duplicate(), arith(ArithmeticKind::Mul, 2), int_ty()),
                     filtered(negated(over), constant(0), int_ty()),
                 ],
                 int_ty(),
@@ -1615,7 +1624,7 @@ mod tests {
         ]);
         let chain = vec![joined(
             vec![
-                filtered(over.clone(), wrap("some"), option_type()),
+                filtered(over.duplicate(), wrap("some"), option_type()),
                 filtered(negated(over), negate, option_type()),
             ],
             option_type(),
@@ -1644,7 +1653,7 @@ mod tests {
         let chain = vec![
             joined(
                 vec![
-                    filtered(over.clone(), wrap("some"), option_type()),
+                    filtered(over.duplicate(), wrap("some"), option_type()),
                     filtered(negated(over), none(), option_type()),
                 ],
                 option_type(),
@@ -1669,7 +1678,7 @@ mod tests {
         let inner = joined(
             vec![
                 filtered(
-                    over_1000.clone(),
+                    over_1000.duplicate(),
                     Expr::compose(vec![arith(ArithmeticKind::Mul, 2), wrap("some")]),
                     option_type(),
                 ),
@@ -1679,7 +1688,7 @@ mod tests {
         );
         let chain = vec![joined(
             vec![
-                filtered(over_2000.clone(), wrap("some"), option_type()),
+                filtered(over_2000.duplicate(), wrap("some"), option_type()),
                 filtered(negated(over_2000), inner, option_type()),
             ],
             option_type(),
@@ -1749,7 +1758,7 @@ mod tests {
         let over = compare(CompareKind::Greater, 1);
         let chain = vec![joined(
             vec![
-                filtered(over.clone(), word("big"), string_ty()),
+                filtered(over.duplicate(), word("big"), string_ty()),
                 filtered(negated(over), word("small"), string_ty()),
             ],
             string_ty(),
