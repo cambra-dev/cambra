@@ -3124,10 +3124,8 @@ impl Requirement {
             set.params.retain(|p| p.of_causes);
             set.tops.retain(|t| t.of_causes);
             let clause = clauses(vars, Vec::new(), &Capabilities::known(set));
-            let positions = r
-                .positions
-                .rendered_in(&RenderCtx::new(vars.solver_mut()))
-                .to_string();
+            let positions =
+                vars.solving(|solver| r.positions.rendered_in(&RenderCtx::new(solver)).to_string());
             return format!(
                 "OrderableIfRequiredBy({positions}, {})",
                 clause.strip_prefix(" causes ").unwrap_or("nothing")
@@ -3160,8 +3158,8 @@ impl Effect {
             Effect::AffectWorld => "AffectWorld".to_string(),
             Effect::Raise(raised) => format!(
                 "Raise({})",
-                crate::ccl::chl_print::Writer::default()
-                    .ty_with(&RenderCtx::new(vars.solver_mut()), &raised.ty)
+                vars.solving(|solver| crate::ccl::chl_print::Writer::default()
+                    .ty_with(&RenderCtx::new(solver), &raised.ty))
             ),
         }
     }

@@ -393,7 +393,9 @@ impl Printer<'_, '_> {
         // parenthesized where they follow.
         let closed = !family_bounds.is_empty()
             || !poly.requires.is_empty()
-            || !capabilities.to_string().is_empty();
+            || !self
+                .with_ctx(|ctx| ctx.clauses(Vec::new(), &capabilities))
+                .is_empty();
         let body = match &body {
             Type::Fun {
                 binder,
@@ -419,7 +421,11 @@ impl Printer<'_, '_> {
     fn component(&mut self, ty: &Type) -> String {
         let text = self.ty(ty);
         match ty {
-            Type::Fun { capabilities, .. } if !capabilities.to_string().is_empty() => {
+            Type::Fun { capabilities, .. }
+                if !self
+                    .with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities))
+                    .is_empty() =>
+            {
                 format!("({text})")
             }
             _ => text,
@@ -516,7 +522,7 @@ impl Printer<'_, '_> {
                 codomain,
                 capabilities,
             } => {
-                let capabilities = capabilities.to_string();
+                let capabilities = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
                 let fun = self.fun(binder, fun_kind, domain, codomain, !capabilities.is_empty());
                 format!("{fun}{capabilities}")
             }
