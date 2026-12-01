@@ -4,7 +4,7 @@
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
 //! dispatcher runs.
 
-use crate::interpreter::Projection;
+use crate::interpreter::{FunctionGuard, Projection, TileGuard};
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::{
@@ -125,9 +125,10 @@ impl SinkConsumer {
         // A producer released whole answers nothing more, and the run's finish states what it
         // handed complete ([`pull_at_finish`]).
         let tile = pull_at_finish(&mut **producer);
-        producer.release(tile.to_guard());
+        let release = sink_release(self.sink.as_ref(), &tile);
         let tile = live_rows(tile);
         self.sink.process(&tile);
+        producer.release(release);
         assert!(
             tile.is_terminal(),
             "a finished sink reconciles a terminal tile"
@@ -157,11 +158,26 @@ impl SinkConsumer {
     }
 }
 
+pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile) -> TileGuard {
+    if sink.consumes_whole_rows() {
+        TileGuard::Function(FunctionGuard::Domain(tile.complete_keys()))
+    } else {
+        tile.to_guard()
+    }
+}
+
 impl Consumer for SinkConsumer {
     /// Cache invalidation executes no sink; output delivery is scheduled by `notify`.
     fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
         let queued = match &*self.placed.read().unwrap_or_else(PoisonError::into_inner) {
-            Some((pipeline, input)) => pushed_guard(region, input).map(|guard| (*pipeline, guard)),
+            Some((pipeline, input)) => pushed_guard(region, input).map(|guard| {
+                let guard = if self.sink.consumes_whole_rows() {
+                    TileGuard::Function(FunctionGuard::Domain(guard.touched_keys()))
+                } else {
+                    guard
+                };
+                (*pipeline, guard)
+            }),
             None => None,
         };
         if let Some((pipeline, guard)) = queued {
@@ -182,9 +198,8 @@ impl Consumer for SinkConsumer {
 /// A filter and `Restrict` mark the keys they reject, and a union carries its arms' marks. Every
 /// sink reads each row it is handed. `Collected`, which `Run.main` reads, and the CLI's
 /// `PrintedMain` would therefore print a marked row. `TestSink` and the HTTP sink check in a
-/// debug build, as each tile is handed to them, that it marks no row. The caller releases the
-/// producer at `tile.to_guard()` before this: the guard names the marked keys, so the release
-/// covers them and the producer is released whole.
+/// debug build, as each tile is handed to them, that it marks no row. The release guard is computed before compaction
+/// so it includes keys known absent.
 pub(crate) fn live_rows(mut tile: Tile) -> Tile {
     let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
     tile.compact();

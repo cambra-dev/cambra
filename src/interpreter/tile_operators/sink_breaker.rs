@@ -153,9 +153,9 @@ impl Breaker for SinkBreaker {
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
         let tile = producer.get(guard);
-        producer.release(tile.to_guard());
-        drop(slot);
+        let release = crate::interpreter::sinks::sink_release(self.sink.as_ref(), &tile);
         self.deliver(tile);
+        producer.release(release);
     }
 
     fn finish(&mut self, _input: InputId, _: &mut Pushes<'_>) {

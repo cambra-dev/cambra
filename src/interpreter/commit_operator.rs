@@ -6003,7 +6003,15 @@ impl TileOperator for InductionDriver {
                 // arrival.
                 source_released_through: self.resumed_after.clone().map(one_component),
                 source_fully_released: false,
-                source_complete: Vec::new(),
+                // The predecessor settled this prefix before releasing it. The new reader can
+                // receive just the next position, with no statement about those earlier keys.
+                source_complete: self
+                    .resumed_after
+                    .iter()
+                    .map(|position| {
+                        Predicate::at_or_below_in(position.value().clone(), &self.positions)
+                    })
+                    .collect(),
                 source_absent: Predicate::False,
                 reseeded: None,
                 rendered,

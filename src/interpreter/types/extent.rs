@@ -338,8 +338,13 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Dispatch any not-yet-sent responses contained in `tile`.
+    /// Deliver the live rows of a package.
     fn process(&self, tile: &Tile);
+
+    /// Read and consume complete outer rows, retaining all fields of unfinished rows.
+    fn consumes_whole_rows(&self) -> bool {
+        false
+    }
 }
 
 /// The field names that lead through nested records to a leaf of a source's values.

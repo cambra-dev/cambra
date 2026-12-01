@@ -8,13 +8,12 @@
 #
 # Run it, then `curl -X POST -d pen localhost:8080/reserve`.
 
-# One run of `std::http` serves one route. Its three arguments are string constants, and runs that
-# share a port share a listener. `route::requests` is a live source whose elements are request
-# bodies (`String`), and `route::respond(replies)` takes the replies, a collection of `String`.
-# There are no status codes, headers or structured requests.
-run std::http(port="8080", method="POST", path="/reserve") as reserve_route
-run std::http(port="8080", method="POST", path="/restock") as restock_route
-run std::http(port="8080", method="GET", path="/last") as last_route
+# Each route has a request domain. Routes on the same port share a listener. The request's
+# body() method returns its UTF-8 body, and ok_text constructs a response with status 200.
+import std::http
+run std::http::serve(port="8080", method="POST", path="/reserve") as reserve_route
+run std::http::serve(port="8080", method="POST", path="/restock") as restock_route
+run std::http::serve(port="8080", method="GET", path="/last") as last_route
 
 # State shared between loops is a transactional mutable variable. `Txn` is never inferred: sharing
 # is spelled out. A map annotation takes `box(map(…))`, since a literal is a positional collection
@@ -59,15 +58,17 @@ def reserve(sku: String) => String:
 # A block on the right of `=` is the value of its last statement. Every path through it commits,
 # and the binding outlives the block, so the reply is computed inside and fed once, after. A name
 # bound by a plain statement inside a block is not visible after it.
-reserve_replies: Feed(String)
-for sku in reserve_route::requests:
+reserve_replies: Feed(http::Response)
+for req in reserve_route::requests:
+    sku = req.body()
     reply = with begin():
         reserve(sku)
-    reserve_replies << reply
+    reserve_replies << http::ok_text(reply)
 reserve_route::respond(reserve_replies)
 
-restock_replies: Feed(String)
-for sku in restock_route::requests:
+restock_replies: Feed(http::Response)
+for req in restock_route::requests:
+    sku = req.body()
     reply = with begin():
         match stock[sku]:
             case Option::some(n):
@@ -75,17 +76,17 @@ for sku in restock_route::requests:
                 "restocked " + sku
             case Option::none:
                 "unknown " + sku
-    restock_replies << reply
+    restock_replies << http::ok_text(reply)
 restock_route::respond(restock_replies)
 
 # A `Txn` variable is read only inside a block; a bare `last_sold` here would be refused. A block
 # that only reads is still a transaction and reads at its own place in the commit order. A `<<`
 # inside a block is sent only if the block commits. Under a guard with no `else`
 # (`if n > 0: …`), a path that fails the guard writes nothing and sends nothing.
-last_replies: Feed(String)
+last_replies: Feed(http::Response)
 for req in last_route::requests:
     with begin():
-        last_replies << last_sold
+        last_replies << http::ok_text(last_sold)
 last_route::respond(last_replies)
 
 # A program with any sink produces only its sinks. A trailing expression here would be discarded
