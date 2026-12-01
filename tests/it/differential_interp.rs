@@ -330,6 +330,39 @@ fn methods_of_nominal_values() {
     "#});
 }
 
+#[test]
+fn borrowed_methods_preserve_projected_receivers_and_arguments() {
+    agree(indoc! {r#"
+        type Counter = Int
+        impl Counter:
+            def inc(self: Mut(Counter), n: Int):
+                self := Counter::new(self.extract() + n)
+            def transfer(self, total: Mut(Int)):
+                total += self.extract()
+                self := Counter::new(0)
+        r: Mut({c: Counter, total: Int, tag: Int}) := (c=Counter::new(2), total=5, tag=8)
+        &r.c.inc(3)
+        &r.c.transfer(&r.total)
+        out = test_sink()
+        out << (r.c.extract(), r.total, r.tag)
+    "#});
+}
+
+#[test]
+fn borrowed_methods_contributing_to_a_feed_at_two_sites() {
+    agree(indoc! {r#"
+        type Counter = Int
+        impl Counter:
+            def emit(self, dst: Feed(Int)):
+                dst << self.extract()
+        dst: Feed(Int)
+        Counter::new(2).emit(&dst)
+        Counter::new(5).emit(&dst)
+        out = test_sink()
+        out << sum(dst)
+    "#});
+}
+
 /// `std`'s `Option`: a checked lookup's answer, its constructors, a `match` over them,
 /// and `is_none`.
 #[test]

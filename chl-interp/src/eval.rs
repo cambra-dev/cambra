@@ -1286,11 +1286,6 @@ fn is_txn_annotation(annotation: &TypeAnnotation) -> bool {
             && args.iter().any(|a| matches!(&a.node, Expr::Name(n) if n == "Txn")))
 }
 
-fn is_mut_annotation(annotation: &TypeAnnotation) -> bool {
-    matches!(&annotation.ty.node, Expr::Call { func, .. }
-        if matches!(&func.node, Expr::Name(n) if n == "Mut"))
-}
-
 fn is_place_annotation(annotation: &TypeAnnotation) -> bool {
     matches!(&annotation.ty.node, Expr::Call { func, .. }
         if matches!(&func.node, Expr::Name(n) if n == "Mut" || n == "Feed"))
@@ -1683,7 +1678,7 @@ impl Interp {
                     else {
                         return err("an `impl` block holds `def`s");
                     };
-                    self.bind_associated(&block.ty.node, &name.node, params, body)?;
+                    self.bind_associated(&block.ty.node, &name.node, params, body);
                 }
                 Ok(None)
             }
@@ -1695,7 +1690,7 @@ impl Interp {
                 body,
                 ..
             } => {
-                self.bind_associated(&owner.node, &name.node, params, body)?;
+                self.bind_associated(&owner.node, &name.node, params, body);
                 Ok(None)
             }
 
@@ -1917,32 +1912,28 @@ impl Interp {
         Ok(value)
     }
 
-    /// Bind the associated function `ty::name`. It takes no `Mut` parameter, which the
-    /// compiler does not support yet either.
+    /// Bind an associated function at its qualified name.
     fn bind_associated(
         &mut self,
         ty: &str,
         name: &str,
         params: &[chl_parser::ast::Param],
         body: &[Spanned<Stmt>],
-    ) -> Result<(), Error> {
-        if let Some(p) = params
-            .iter()
-            .find(|p| p.annotation.as_ref().is_some_and(is_mut_annotation))
-        {
-            return err(format!(
-                "`{ty}::{name}` takes a `Mut` parameter `{}`, which an associated function \
-                 does not",
-                p.name
-            ));
-        }
+    ) {
         let function = Function {
-            params: params.iter().map(|p| (p.name.to_string(), false)).collect(),
+            params: params
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.to_string(),
+                        p.annotation.as_ref().is_some_and(is_place_annotation),
+                    )
+                })
+                .collect(),
             body: body.to_vec(),
             env: self.captured_scopes(),
         };
         self.bind(format!("{ty}::{name}"), Slot::Fn(Rc::new(function)));
-        Ok(())
     }
 
     /// The collection a loop over `iter` walks: `Iterable`'s `elements` of its value
@@ -2149,7 +2140,13 @@ impl Interp {
         method: &str,
         args: &[Spanned<Expr>],
     ) -> Result<Value, Error> {
-        let v = self.eval(receiver)?;
+        let receiver = self.call_operand(receiver)?;
+        // Select by nominal identity, without replacing a lent receiver by its value.
+        let v = match &receiver {
+            Slot::Val(v) => v.clone(),
+            Slot::Mut(place) => read_path(place.cell.borrow().value.clone(), &place.path)?,
+            _ => return err(format!("`.{method}(…)` needs a nominal receiver")),
+        };
         let Value::Nominal { ty, ctor, payload } = &v else {
             return match v {
                 Value::Pending => Ok(Value::Pending),
@@ -2171,6 +2168,11 @@ impl Interp {
             && let Some(Member::Builtin(builtin)) = members.members.get(method)
         {
             let builtin = *builtin;
+            if matches!(receiver, Slot::Mut(_)) {
+                return err(format!(
+                    "`.{method}(…)` takes a value receiver, not a borrow"
+                ));
+            }
             if args.len() != builtin.arity() {
                 return err(format!(
                     "`.{method}(…)` takes {} arguments, got {}",
@@ -2194,14 +2196,7 @@ impl Interp {
             return err(format!("`{bound}` is not bound"));
         };
         let function = function.clone();
-        let mut values = vec![v.clone()];
-        for a in args {
-            values.push(self.eval(a)?);
-        }
-        if any_pending(values.iter()) {
-            return Ok(Value::Pending);
-        }
-        self.call_with_values(&bound, &function, values)
+        self.call_with_receiver(&bound, &function, Some(receiver), args)
     }
 
     /// The member `q` names.
@@ -3513,51 +3508,78 @@ impl Interp {
         }
     }
 
-    /// Call a user function: its body runs against the scopes it was defined in, with a
-    /// `Mut` parameter aliasing its argument's cell and every other parameter bound to a
-    /// value.
+    /// Evaluate a call operand once. A marked operand lends an evaluated place path;
+    /// an unmarked operand denotes a value or function.
+    fn call_operand(&mut self, arg: &Spanned<Expr>) -> Result<Slot, Error> {
+        if !is_borrowed_path(&arg.node) {
+            return self.binding_of(arg);
+        }
+        let (name, path) = self.eval_place_path(arg)?;
+        match self.slot(&name) {
+            Some(Slot::Mut(place)) => {
+                let mut place = place.clone();
+                place.path.extend(path);
+                read_path(place.cell.borrow().value.clone(), &place.path)?;
+                Ok(Slot::Mut(place))
+            }
+            Some(slot @ Slot::Chan(_)) if path.is_empty() => Ok(slot.clone()),
+            _ => err(format!("`{name}` does not name a place")),
+        }
+    }
+
+    /// Ordinary and associated functions bind their operands the same way.
     fn call_user(
         &mut self,
         name: &str,
         function: &Function,
         args: &[Spanned<Expr>],
     ) -> Result<Value, Error> {
-        if function.params.len() != args.len() {
+        self.call_with_receiver(name, function, None, args)
+    }
+
+    /// The method receiver has already been evaluated to select the function. Bind that
+    /// operand first, then evaluate and bind the remaining arguments in order.
+    fn call_with_receiver(
+        &mut self,
+        name: &str,
+        function: &Function,
+        receiver: Option<Slot>,
+        args: &[Spanned<Expr>],
+    ) -> Result<Value, Error> {
+        let count = args.len() + usize::from(receiver.is_some());
+        if function.params.len() != count {
             return err(format!(
-                "`{name}` takes {} argument(s), given {}",
+                "`{name}` takes {} argument(s), given {count}",
                 function.params.len(),
-                args.len()
             ));
         }
-        let mut params = Scope::with_capacity(args.len());
-        for ((param, borrows), arg) in function.params.iter().zip(args) {
-            let slot = if is_borrowed_path(&arg.node) {
-                let (name, path) = self.eval_place_path(arg)?;
-                match self.slot(&name) {
-                    Some(Slot::Mut(place)) => {
-                        let mut place = place.clone();
-                        place.path.extend(path);
-                        // A borrow selects an existing component, never inserts an entry.
-                        read_path(place.cell.borrow().value.clone(), &place.path)?;
-                        Slot::Mut(place)
-                    }
-                    Some(slot @ Slot::Chan(_)) if path.is_empty() => slot.clone(),
-                    _ => return err(format!("`{name}` does not name a place")),
-                }
-            } else if *borrows {
-                return err(format!(
+        let mut params = Scope::with_capacity(count);
+        let mut written = args.iter();
+        let mut receiver = receiver;
+        for (param, borrows) in &function.params {
+            let missing_borrow = || {
+                Error::Message(format!(
                     "`{param}` borrows a place; mark the argument with `&`"
-                ));
+                ))
+            };
+            let slot = if let Some(slot) = receiver.take() {
+                if *borrows && !matches!(slot, Slot::Mut(_) | Slot::Chan(_)) {
+                    return Err(missing_borrow());
+                }
+                slot
             } else {
-                self.binding_of(arg)?
+                let arg = written.next().expect("call arity checked");
+                if *borrows && !is_borrowed_path(&arg.node) {
+                    return Err(missing_borrow());
+                }
+                self.call_operand(arg)?
             };
             params.push((param.clone(), slot));
         }
         self.run_call(function, params)
     }
 
-    /// Call `function` with `values` for its parameters, none of which borrows: an
-    /// associated function called as a method, its receiver already evaluated.
+    /// Bind a trait instance's already evaluated value operands.
     fn call_with_values(
         &mut self,
         name: &str,
@@ -4914,28 +4936,28 @@ mod tests {
         assert!(e.contains("not judgeable"), "{e}");
     }
 
-    /// An associated function takes no `Mut` parameter, in a block or not, as the compiler
-    /// refuses one.
     #[test]
-    fn an_associated_function_with_a_mut_parameter_is_refused() {
+    fn an_associated_function_borrows_its_caller_s_parameter() {
         for decl in [
-            indoc::indoc! {r#"
-                def Price::add(self, total: Mut(Int)) => Int:
-                    1"#},
-            indoc::indoc! {r#"
+            indoc! {r#"
+                def Price::add(self, total: Mut(Int)):
+                    total += self.extract()"#},
+            indoc! {r#"
                 impl Price:
-                    def add(self, total: Mut(Int)) => Int:
-                        1"#},
+                    def add(self, total: Mut(Int)):
+                        total += self.extract()"#},
         ] {
-            let e = refused(&indoc::formatdoc!(
+            let v = out(&indoc::formatdoc!(
                 r#"
-                    type Price = Int
-                    {decl}
-                    out = test_sink()
-                    out << 1
-                    "#
+                type Price = Int
+                {decl}
+                total := 1
+                Price::new(2).add(&total)
+                out = test_sink()
+                out << total
+            "#
             ));
-            assert!(e.contains("takes a `Mut` parameter `total`"), "{e}");
+            assert_eq!(v.to_string(), "[(): 3]");
         }
     }
 

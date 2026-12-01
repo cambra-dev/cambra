@@ -3510,9 +3510,9 @@ def Price::of_cents(c: Int) => Price:
 Price::of_cents(250)
 ```
 
-**A method is an associated function whose first value parameter is `self`.** For a type without
-parameters `self` is the type, and an annotation may only refine it. For a parameterised type,
-`self` is annotated with the type applied to the function's own type parameters
+**A method is an associated function whose first value parameter is `self`.** The receiver's
+value type is the declaring type. For a parameterised type outside an `impl` block, the
+annotation on `self` applies that type to the function's own type parameters
 ([Type parameters](#type-parameters)):
 
 ```python
@@ -3532,7 +3532,7 @@ def Option::or_else(T, self: Option(T), d: T) => T:
 parameterised type outside an `impl` block, at the function's own type parameters as above, and
 `self: {Option(T) where p}` in `impl Option(T):`, at the block's. The refinement's base is that
 type, so a refinement narrows the receivers a method takes and changes nothing else about
-`self`. Without a refinement, `self` in a block or of a type without parameters takes no
+`self`. A value receiver without a refinement in a block or of a type without parameters takes no
 annotation. The body assumes the refinement, and every call proves it of its receiver, as for any
 refined parameter:
 
@@ -3546,6 +3546,27 @@ impl Option(T):
 
 `Option::some(1).value()` is accepted, and `Option::none.value()` is a type error at the call.
 The `match` needs no arm for `none`, which the refinement rules out.
+
+**A method may borrow its receiver.** A `self: Mut(Price)` parameter borrows a place holding
+`Price`. An unannotated `self` that the body writes or lends infers a mutable borrow of the
+declaring type. The annotation `self: Mut({Price where p})` refines the content type.
+A borrowed receiver obeys the same invariant content type and exclusivity rules as any
+other `Mut` parameter. The marker precedes the receiver, including for a
+projected receiver. Other parameters of associated functions may borrow in the same way.
+
+```python
+type Counter = Int
+
+impl Counter:
+    def add(self: Mut(Counter), n: Int):
+        self := Counter::new(self.extract() + n)
+
+r: Mut({counter: Counter, tag: Int}) := (counter=Counter::new(2), tag=7)
+&r.counter.add(3)
+```
+
+The call writes `r.counter` and preserves `r.tag`. Its qualified form is
+`Counter::add(&r.counter, 3)`.
 
 A method is reached two ways:
 
@@ -5474,8 +5495,8 @@ state, currently spelled `Mut(V, Txn)`, supports writes in transactions. Place d
 be public. A module exports a Feed read explicitly, `pub values = out`, and other modules contribute
 through functions that capture the private place.
 
-Prefix `&` binds tighter than postfix access: `&xs.push(v)` has receiver `&xs`. A borrow is
-written only as a call argument or a method receiver. A path such as `&r.f` lends the selected
+Prefix `&` binds tighter than postfix access: `&counter.add(v)` has receiver `&counter`.
+A borrow is written only as a call argument or a method receiver. A path such as `&r.f` lends the selected
 mutable part, with the same history domain as its root. A loan's indices are evaluated once at the
 call. All the lent entry keys must be present.
 
@@ -5495,8 +5516,7 @@ swap(&r.left, &r.right)
 
 **[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
 and an index loan needs an exact-domain collection. The compiler checks explicit loans at path
-granularity but checks captured capabilities at root granularity. Borrowed method receivers remain
-planned.
+granularity but checks captured capabilities at root granularity.
 
 Two feed shapes interact with transactions, and the difference is
 observable:

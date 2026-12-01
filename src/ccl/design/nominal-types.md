@@ -218,9 +218,11 @@ The single-constructor form also binds `N::extract`, the function
 `associated_defs` reads the associated functions a statement declares, `def N::f(…)` or each
 `def f(…)` of `impl N(𝑃…):`, a `pub def` as its `def`. `lower_associated_def` lowers each as a
 `def` named `N::f`, bound where the statement stands, as a module function is. A block's `def`s take
-its type parameters before their own. A method's `self` without an annotation is annotated
-`N(𝑃…)`, the declaration at the block's parameters. Outside a block a parameterised type's method
-annotates its `self`. `N::f` in an expression names the binding, and `N::f(𝑎…)` applies it.
+its type parameters before their own. For an unannotated `self`, `ParameterList` carries the
+nominal receiver's value type, `N(𝑃…)`. The ordinary parameter lowering chooses value or
+borrow mode from the body, then uses that type as the value or the content type of the place.
+An explicit `Mut(N(𝑃…))` annotation states a borrowed receiver. Outside a block a parameterised
+type's method annotates its `self`. `N::f` in an expression names the binding, and `N::f(𝑎…)` applies it.
 
 A block's functions reach each other in any order, so the block lowers to one
 `TypedExprNode::DefGroup` of them, in source order, whose binders scope over every definition and
@@ -235,10 +237,10 @@ method call anywhere in the module names every type declaring its method. It che
 its type: the type is declared in the module, the name is free in the type's namespace, which the
 constructors and `extract` share (`member`), and the function declares a value parameter. A
 repeated name is reported with its first declaration labelled. `self` is the first parameter, and
-its annotation is checked (`check_self_annotation`): a block's `self` and a type without
-parameters' take none, and outside a block a parameterised type's is the type at the function's own
-type parameters, each named once. An associated function stands at a module's top level, and one
-with a `Mut` parameter is refused.
+its annotation is checked (`check_self_annotation`) against the declaring type. Inside a block
+the receiver's value type has the block's parameters; outside a block it has the function's
+own type parameters, each named once. A `Mut` annotation is checked at its content type.
+An associated function stands at a module's top level.
 
 `associated_reach` refuses an associated function that reaches the module's state, a source, a value
 parameter without `const`, a member of a Module-typed parameter, or a member of a run the module
@@ -280,7 +282,11 @@ argument before its body is emitted, as a `let` binds its value, and a comprehen
 one: its element reads each binder's type from the source.
 `what_states_a_receivers_type_before_its_call` names each case. The first candidate of the head's
 declaration whose binding is in scope at the call replaces the placeholder (`Typing::binds`), and
-the application is emitted as any call of a `def`. Every copy of a type's method is one function,
+the application is emitted as any call of a `def`. A marked receiver or argument lowers to
+the same `Borrow` as an ordinary call. Dispatch uses the receiver's content type, while the
+application retains the place type for a marked receiver. The selected function retains the
+method call's site so inlining attributes each effect to its call.
+Every copy of a type's method is one function,
 since an associated function reaches nothing a run gives its module, so a run's copy and a shared
 import's are interchangeable. With none in scope, the first candidate lowering found is chosen, and
 it is unbound there, as a module function called above its `def` is. A copy linking added is never
@@ -563,7 +569,6 @@ refinements, so it refuses every variable whose type mentions a nominal type
 
 - A recursive declaration, one whose constructors' parameter types reach the declaration itself.
   Its representation would be an infinite type. Lowering refuses it at the declaration.
-- An associated function with a `Mut` parameter. Lowering refuses it at the parameter.
 - A refinement in a constructor's parameter type that names a binding other than a constant, or a
   constant whose value is a tuple, a record or a list, which a predicate does not hold yet. Lowering
   refuses it at the parameter type. A `const` parameter's value is known only once an import or a

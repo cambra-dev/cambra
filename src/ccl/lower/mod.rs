@@ -2297,7 +2297,15 @@ pub(crate) mod test_helpers {
         super::modules::lower_program(&program, &mut ctx)
             .into_result()
             .expect("a program of one literal lowers");
-        super::stmts::lower_type_expr_or_poly(&parse_expr(code), &mut ctx)
+        let expr = parse_expr(code);
+        ctx.places.add_module(
+            &[],
+            &[Spanned::new(
+                expr.span,
+                chl_parser::ast::Stmt::Expr(expr.clone()),
+            )],
+        );
+        super::stmts::lower_type_expr_or_poly(&expr, &mut ctx)
             .unwrap_or_else(|e| panic!("`{code}` lowers as a type: {e:?}"))
     }
 
