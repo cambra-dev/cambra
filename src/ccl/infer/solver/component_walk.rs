@@ -32,7 +32,7 @@
 //! unchanged ([`ComponentWalk::exit`]'s caller says which keys are). In a component of uniform
 //! keys every member reaches every contribution the root's first round merged and adds
 //! nothing. The second round starts every back edge from the root's value, so each member's
-//! value holds all of it, and the second round's values are final. They are each member's
+//! value holds all of it. The second round checks those values against the seed. They are each member's
 //! own merge rather than a copy of the root's: a merge that records which contribution it met
 //! first records the member's own first.
 //!
@@ -59,7 +59,7 @@ enum Status {
 
 /// A key being expanded.
 struct Frame<K> {
-    key: K,
+    key: (K, usize),
     index: usize,
     /// The lowest index of a key in an open component that this expansion reached.
     low: usize,
@@ -83,38 +83,39 @@ pub(super) enum Exit {
 }
 
 /// The state of one walk ([`self`](self)).
-pub(super) struct ComponentWalk<K, V> {
+pub(super) struct ComponentWalk<K, V, C = ()> {
     status: Vec<Status>,
     frames: Vec<Frame<K>>,
-    expanding: HashMap<K, usize>,
+    expanding: HashMap<K, (usize, usize)>,
+    /// The contexts in which a variable has been expanded. Interned per variable because
+    /// substitutions have equality but no hash.
+    contexts: HashMap<K, Vec<C>>,
     /// Finished keys in open components, in entry order, each with whether it is uniform:
     /// Tarjan's stack.
-    open: Vec<(usize, K, bool)>,
+    open: Vec<(usize, (K, usize), bool)>,
     /// Each open member's value in its component's last finished round, which a back edge
     /// reads.
-    previous: HashMap<K, V>,
+    previous: HashMap<(K, usize), V>,
     /// Each open member's value in its component's current round.
-    current: HashMap<K, V>,
+    current: HashMap<(K, usize), V>,
     /// How many rounds each root of a cyclic component has been walked again.
-    rounds: HashMap<K, usize>,
-    /// The roots of uniform components whose members' values were set to the root's.
-    seeded: std::collections::HashSet<K>,
+    rounds: HashMap<(K, usize), usize>,
     /// The bound on [`rounds`](Self::rounds).
     max_rounds: usize,
 }
 
-impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
+impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> ComponentWalk<K, V, C> {
     /// A walk that walks a cyclic component at most `max_rounds` times.
     pub(super) fn new(max_rounds: usize) -> Self {
         ComponentWalk {
             status: Vec::new(),
             frames: Vec::new(),
             expanding: HashMap::new(),
+            contexts: HashMap::new(),
             open: Vec::new(),
             previous: HashMap::new(),
             current: HashMap::new(),
             rounds: HashMap::new(),
-            seeded: std::collections::HashSet::new(),
             max_rounds,
         }
     }
@@ -125,16 +126,25 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
     }
 
     /// Start expanding `key`, which is not being expanded.
-    pub(super) fn enter(&mut self, key: K) {
+    pub(super) fn enter(&mut self, key: K, context: &C) {
+        let contexts = self.contexts.entry(key.clone()).or_default();
+        let context_id = contexts
+            .iter()
+            .position(|c| c == context)
+            .unwrap_or_else(|| {
+                let id = contexts.len();
+                contexts.push(context.clone());
+                id
+            });
         let index = self.status.len();
         self.status.push(Status::Expanding);
-        let previous = self.expanding.insert(key.clone(), index);
+        let previous = self.expanding.insert(key.clone(), (index, context_id));
         debug_assert!(
             previous.is_none(),
             "a key entered while it is being expanded"
         );
         self.frames.push(Frame {
-            key,
+            key: (key, context_id),
             index,
             low: index,
             tainted_from: usize::MAX,
@@ -144,8 +154,13 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
 
     /// The value a back edge to `key`, which is being expanded, reads: `key`'s value in its
     /// component's last round, `None` in the first.
-    pub(super) fn back_edge(&mut self, key: &K) -> Option<V> {
-        let index = self.expanding[key];
+    pub(super) fn back_edge(&mut self, key: &K, context: &C) -> Option<V> {
+        let (index, context_id) = self.expanding[key];
+        if &self.contexts[key][context_id] != context {
+            // A different substitution or scope does not read the active expansion's value.
+            self.recursive_edge(key);
+            return None;
+        }
         let top = self
             .frames
             .last_mut()
@@ -154,13 +169,13 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
         if index == top.index {
             top.self_edge = true;
         }
-        self.previous.get(key).cloned()
+        self.previous.get(&(key.clone(), context_id)).cloned()
     }
 
     /// Record an edge to `key`, which is being expanded, that the caller answers as a
     /// recursive type: no key entered after `key` and above this edge is memoized.
     pub(super) fn recursive_edge(&mut self, key: &K) {
-        let index = self.expanding[key];
+        let (index, _) = self.expanding[key];
         self.taint_from(index + 1);
     }
 
@@ -177,7 +192,7 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
 
     /// The index `key`, which is being expanded, was entered at.
     pub(super) fn entered_at(&self, key: &K) -> usize {
-        self.expanding[key]
+        self.expanding[key].0
     }
 
     /// Keep every key being expanded whose index is `index` or higher from being memoized.
@@ -209,7 +224,7 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
     /// the merge of its bounds' values, each carried unchanged ([`self`](self)).
     pub(super) fn exit(&mut self, value: &V, uniform: bool) -> Exit {
         let frame = self.frames.pop().expect("an exit matches an enter");
-        self.expanding.remove(&frame.key);
+        self.expanding.remove(&frame.key.0);
         if let Some(parent) = self.frames.last_mut() {
             parent.low = parent.low.min(frame.low);
             parent.tainted_from = parent.tainted_from.min(frame.tainted_from);
@@ -227,7 +242,7 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
             self.status[index] = Status::Final;
             return Exit::Done { index, memoizable };
         }
-        let members: Vec<(usize, K, bool)> = self.open.drain(first..).collect();
+        let members: Vec<(usize, (K, usize), bool)> = self.open.drain(first..).collect();
         self.current.insert(frame.key.clone(), value.clone());
         let keys = || {
             members
@@ -236,11 +251,12 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
                 .chain(std::iter::once(&frame.key))
         };
         let settled = keys().all(|k| self.previous.get(k) == self.current.get(k));
-        let settled = self.seeded.remove(&frame.key) || settled;
         let rounds = self.rounds.entry(frame.key.clone()).or_default();
         let seed = *rounds == 0 && uniform && members.iter().all(|(_, _, u)| *u);
         *rounds += 1;
-        let unsettled = !settled && *rounds >= self.max_rounds;
+        // A contribution can cross only one back edge per round. A long component
+        // needs its own length in rounds before the bound on additional rounds applies.
+        let unsettled = !settled && *rounds >= self.max_rounds.saturating_add(members.len());
         let settles = if settled {
             Status::Final
         } else {
@@ -259,9 +275,6 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq> ComponentWalk<K, V> {
             } else if let Some(mine) = mine {
                 self.previous.insert(k.clone(), mine);
             }
-        }
-        if seed && !settled {
-            self.seeded.insert(frame.key.clone());
         }
         if settled || unsettled {
             self.rounds.remove(&frame.key);
@@ -302,7 +315,7 @@ mod tests {
     impl Walk<'_> {
         fn value(&mut self, node: usize) -> BTreeSet<u32> {
             if self.walk.expanding(&node) {
-                return self.walk.back_edge(&node).unwrap_or_default();
+                return self.walk.back_edge(&node, &()).unwrap_or_default();
             }
             if let Some((value, index)) = self.memo.get(&node)
                 && self.walk.reuse(*index)
@@ -313,7 +326,7 @@ mod tests {
             // Every edge out of the node carries labels unchanged.
             let uniform = graph.edges[node].iter().all(|(_, f)| f.is_none());
             loop {
-                self.walk.enter(node);
+                self.walk.enter(node, &());
                 self.expansions += 1;
                 let mut value = graph.labels[node].clone();
                 for (to, f) in &graph.edges[node] {
@@ -371,6 +384,22 @@ mod tests {
             2 * nodes,
             "every later read is the memoized value"
         );
+    }
+
+    #[test]
+    fn a_nonuniform_chain_can_need_more_than_sixty_four_rounds() {
+        fn id(label: u32) -> u32 {
+            label
+        }
+        let n = 70;
+        let mut edges = vec![Vec::new(); n];
+        for i in 0..n - 1 {
+            edges[i].push((i + 1, Some(id as fn(u32) -> u32)));
+            edges[i + 1].push((i, Some(id as fn(u32) -> u32)));
+        }
+        let labels = (0..n as u32).map(|label| BTreeSet::from([label])).collect();
+        let graph = Graph { labels, edges };
+        assert_eq!(walk(&graph).value(0), (0..n as u32).collect());
     }
 
     /// Round a cycle whose edge renames, a label comes back as its image, which the node then

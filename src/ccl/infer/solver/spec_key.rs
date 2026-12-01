@@ -445,7 +445,7 @@ struct KeyCtx {
     /// The guard cannot simply take `memo`'s key: it is what bounds the walk, and
     /// a cycle that grew the binder stack on each turn would never repeat a finer
     /// key.
-    walk: ComponentWalk<(InferVarId, bool), KeyView>,
+    walk: ComponentWalk<(InferVarId, bool), KeyView, (Vec<crate::ccl::FunBinder>, Subst)>,
     /// The index ([`ComponentWalk::next_index`]) the walk stood at when it last crossed a
     /// structural boundary: a variable entered at a lower index is behind one, so reaching it
     /// again is a recursive type rather than a cycle along a bound chain.
@@ -940,6 +940,10 @@ fn key_go(
                     .filter(|reads| !subst_acc.has_witnesses() || !reads.witnesses)
                     .map(|reads| subst_acc.restricted_to(&reads.names))
             };
+            let context = (
+                ctx.scope.enclosing().to_vec(),
+                under.clone().unwrap_or_else(|| subst_acc.clone()),
+            );
             if ctx.walk.expanding(&visit_key) {
                 if ctx.walk.entered_at(&visit_key) < ctx.chain_from {
                     // Reached again across a structural boundary: a recursive type. Truncated,
@@ -956,7 +960,7 @@ fn key_go(
                     "a cycle along one bound chain re-enters at different enclosing binders, \
                      so the guard is coarsening the key the memo distinguishes",
                 );
-                return ctx.walk.back_edge(&visit_key).unwrap_or_default();
+                return ctx.walk.back_edge(&visit_key, &context).unwrap_or_default();
             }
             if let Some(under) = &under
                 && let Some((_, k, index)) = ctx
@@ -982,7 +986,7 @@ fn key_go(
             // carried unchanged ([`ComponentWalk::exit`]).
             let uniform = under.as_ref().is_some_and(Subst::is_id);
             let (acc, index, complete) = loop {
-                ctx.walk.enter(visit_key);
+                ctx.walk.enter(visit_key, &context);
                 let mut acc = KeyView::default();
                 for b in bounds.iter() {
                     // Compose the edge's morphism before descending, as `compact_go`
@@ -1006,7 +1010,7 @@ fn key_go(
                     Exit::Rerun => {}
                     Exit::Unsettled => panic!(
                         "a specialization key's values round a cycle of bounds did not settle \
-                         in {COMPONENT_ROUNDS} rounds"
+                         in the allowed rounds"
                     ),
                 }
             };
@@ -1052,6 +1056,40 @@ mod tests {
 
     fn refined(marker: i64) -> Refinement {
         Refinement::born(Rc::new(TypedExpr::lit(Lit::Int(marker))))
+    }
+
+    #[test]
+    fn a_back_edge_under_a_renaming_reads_its_target_under_it() {
+        use crate::ccl::{BinOpKind, CompareKind, Name};
+        let solver = &mut Solver::new();
+        let on = |name: &str| {
+            let pred = TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(Name::from(name)).with_ty(int()),
+            );
+            Type::refined_one(int(), Refinement::born(Rc::new(pred)))
+        };
+        let a = fresh_var(solver, 0);
+        let b = fresh_var(solver, 0);
+        let (Type::Infer(av), Type::Infer(bv)) = (&a, &b) else {
+            unreachable!()
+        };
+        av.bounds_mut(solver).lower_mut().push(Bound::conc(on("k")));
+        let through = Bound::with_subst(solver, b.clone(), Subst::rename("k", "k2"));
+        av.bounds_mut(solver).lower_mut().push(through);
+        bv.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(singleton(7)));
+        bv.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(a.clone()));
+        let sigma = Subst::rename("k", "k2");
+        let mut shared = fresh_ctx();
+        key_go(solver, &a, true, &Subst::id(), &mut shared);
+        let after = key_go(solver, &b, true, &sigma, &mut shared);
+        let alone = key_go(solver, &b, true, &sigma, &mut fresh_ctx());
+        assert_eq!(after, alone);
     }
 
     #[test]

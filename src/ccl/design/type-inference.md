@@ -815,19 +815,19 @@ A cycle along one bound chain, with no structural intermediary, makes each varia
 on the others'. The walks over the bound graph (`compact_go` and `spec_key`'s `key_go`) therefore
 finish each strongly connected component of the graph before any result inside it is final
 (`ComponentWalk`, in `src/ccl/infer/solver/component_walk.rs`). A back edge reads its target's
-result from the component's last round, and nothing in the first. So a result depends on the
-variable and that round alone, and every path in one round reads the same one. The component's root
-is walked again until a round changes no member's result. Merging a result again changes nothing, so
-the root's result is what a walk cutting each back edge computes, and each member's result holds
-everything the member reaches round the cycle.
+result from the component's last round in the same substitution and binder context, and nothing in
+the first. A return under a different context is truncated and is not a memoizable read of the
+target. A result depends on the variable, context and round; every path in a round reads the same
+one. The component's root is walked again until a round changes no member's result.
 
 A back edge carries one round per edge, so a chain of `𝑛` variables equated in both directions would
 take `𝑛` rounds. A member whose result is the merge of its bounds' results, each carried unchanged,
 is **uniform**: a compaction result read by its variable alone. In a component of uniform members,
 every member reaches everything the root's first round merged and adds nothing. The second round
-starts each back edge from the root's result, so every member's result holds all of it, and the
-second round's results are final. Each is the member's own merge, so a diagnostic that records the
-first pair of domains a merge combined (`CombinedDomains`) records the member's own first pair.
+starts each back edge from the root's result. Each member's result is its own merge, which preserves
+the first pair of domains merged for a diagnostic (`CombinedDomains`). The walk compares these
+results with the previous round before accepting them. The limit on rounds is one per member plus
+the additional limit in `COMPONENT_ROUNDS`.
 
 A walk that returns along its chain to the position it started from meets the variable as a
 separate key, one read along a chain (`ComponentKey`): the position's opposite-side reading is not
