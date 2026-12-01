@@ -170,7 +170,9 @@ so a parameter reaching it is caught here too.
 
 A refinement in an annotation binds its element at the refined base with each declared parameter
 replaced by the opened one (`Typing::refinement_domain`), since only an opened parameter reaches
-the solver.
+the solver. A polymorphic annotation's predicates are typed at the right-hand side's
+level, where its parameters were opened. The predicate's monomorphic element reads that opened
+parameter without instantiating it.
 
 `freshen_level` reports the level too, so `freshen_above` does not short-circuit past a type that
 mentions a parameter.

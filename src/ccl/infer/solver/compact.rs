@@ -489,6 +489,59 @@ pub struct CompactWitness {
     pub type_kind: CompactTypeKind,
 }
 
+/// Whether `b`, a bound recorded on `v`, is a fact about `v` itself.
+///
+/// **A bound on an instance states a fact about the instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a fact
+/// about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it. It is a fact about `𝑉`
+/// exactly where the instance is `𝑉` on this bound: where its content names nothing outside
+/// `𝑉`'s telescope, and where `𝑉`'s own content does not name what the instance replaces
+/// ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer, and the variable that stands
+/// for the instance reads it. Every reader of `𝑉`'s bounds asks this, so a compaction and a
+/// specialization key read the same bounds.
+pub(crate) fn bound_is_own(
+    solver: &mut Solver,
+    v: &Rc<crate::ccl::infer_var::InferVar>,
+    b: &crate::ccl::Bound,
+    own_content: &mut ContentWalk,
+) -> bool {
+    if !b.self_subst.states_an_instance_of(solver, v) {
+        return true;
+    }
+    let acting = b
+        .self_subst
+        .split_renames()
+        .1
+        .acting_on(solver, v)
+        .into_owned();
+    // An elimination acts on `𝑉` exactly where `𝑉` is a sum, which its kind says once
+    // the graph is closed: on a plain collection it eliminates nothing.
+    if acting.eliminates_top() && !matches!(v.fun_kind().resolved_in(solver), KindPin::Plain) {
+        return false;
+    }
+    if !acting.maps_a_binder_or_witness() {
+        return !content_mentions(solver, v, &acting, own_content);
+    }
+    // The content's names in `𝑉`'s frame ([`crate::ccl::Bound::rendered_names`]): its own,
+    // and what each variable it holds reads, less the names a function type around that
+    // variable inside the content binds.
+    let mut names = b.rendered_names(solver);
+    let mut held = Vec::new();
+    b.ty.walk_infer_vars_under_binders(&mut |u, bound| held.push((Rc::clone(u), bound.to_vec())));
+    if !held.is_empty() {
+        let render = b.render_subst(solver);
+        for (u, bound) in &held {
+            let reads = own_content.reads_of(solver, u);
+            names.extend(
+                render.names_after(reads.names.iter().filter(|n| !bound.contains(n)).cloned()),
+            );
+        }
+    }
+    if !names.iter().all(|n| v.telescope.contains(n)) {
+        return false;
+    }
+    !content_mentions(solver, v, &acting, own_content)
+}
+
 /// Whether `acting` maps a name or witness `v`'s own content reads ([`ContentWalk::reads_of`]).
 fn content_mentions(
     solver: &mut Solver,
@@ -519,7 +572,7 @@ struct OwnReads {
 /// What [`content_mentions`] has computed in one compaction, whose graph does not change while
 /// it runs.
 #[derive(Default)]
-struct ContentWalk {
+pub(crate) struct ContentWalk {
     /// Each variable's own reads.
     reads: HashMap<InferVarId, Rc<OwnReads>>,
 }
@@ -3380,13 +3433,12 @@ fn join_barrier_lowers(
         return (CompactType::from_var(placeholder), Vec::new());
     }
     st.barriers_in_process.insert(barrier.uid);
+    // As [`expand_variable`] reads a variable, in its scope.
+    let subst_acc = &*subst_acc.binders_in(&barrier.telescope);
     let lowers = barrier.bounds(solver).lower().to_vec();
     let mut joined = CompactType::empty();
     for b in &lowers {
-        let inner_acc = {
-            let rendered = b.render_subst(solver);
-            Subst::then(solver, &rendered, subst_acc)
-        };
+        let inner_acc = b.reading_subst(solver, subst_acc);
         let bc = compact_bound(solver, &b.ty, true, &inner_acc, Position::default(), st);
         joined = CompactType::merge(solver, true, joined, bc);
     }
@@ -3461,6 +3513,8 @@ fn var_binder_kind(
         return None;
     }
     seen.push(k.uid);
+    // The walk reads `k`'s edges in `k`'s scope, so it carries only the entries acting there.
+    let subst_acc = &*subst_acc.binders_in(&k.telescope);
     let mut offset = 0;
     for src in k.built_over(solver) {
         let n = src.arity(solver).unwrap_or(0);
@@ -4567,6 +4621,9 @@ fn expand_variable(
     // puts those binders in correspondence with the position's. Applied on the way
     // in, exactly as a function's own kind is, so every bound below arrives spelled
     // in the position's binders.
+    // The walk reads this variable's bounds in its scope, so it carries only the entries acting
+    // there: an entry for a binder outside the telescope is from a scope the walk has left.
+    let subst_acc = &*subst_acc.binders_in(&state.telescope);
     let mut owned_acc = fun_kind_correspondence(
         solver,
         &crate::ccl::ty::FunKind::Var(Rc::clone(state.fun_kind())),
@@ -4634,56 +4691,12 @@ fn expand_variable(
     // pass)").
     let opposite_bounds = Rc::clone(if pol { s.upper() } else { s.lower() });
     let type_kinds = s.type_kinds.clone();
-    // **A bound on an instance states a fact about the instance.** `𝐿 <: 𝑉‹[𝑘 ↦ 𝑎]›` is a fact
-    // about `𝑉[𝑘 ↦ 𝑎]`, already checked at the edge that recorded it. It is a fact about `𝑉`
-    // exactly where the instance is `𝑉` on this bound: where its content names nothing outside
-    // `𝑉`'s telescope, and where `𝑉`'s own content does not name what the instance replaces
-    // ([`content_mentions`]). Elsewhere it stays out of `𝑉`'s answer; the variable that stands for
-    // the instance reads it.
     let holder = solver.lookup(&uid);
     let own_content = Rc::clone(&st.own_content);
     let renders_as_own = |solver: &mut Solver, b: &crate::ccl::Bound| -> bool {
-        let Some(v) = holder.as_ref() else {
-            return true;
-        };
-        if !b.self_subst.states_an_instance_of(solver, v) {
-            return true;
-        }
-        let acting = b
-            .self_subst
-            .split_renames()
-            .1
-            .acting_on(solver, v)
-            .into_owned();
-        // An elimination acts on `𝑉` exactly where `𝑉` is a sum, which its kind says once
-        // the graph is closed: on a plain collection it eliminates nothing.
-        if acting.eliminates_top() && !matches!(v.fun_kind().resolved_in(solver), KindPin::Plain) {
-            return false;
-        }
-        if !acting.maps_a_binder_or_witness() {
-            return !content_mentions(solver, v, &acting, &mut own_content.borrow_mut());
-        }
-        // The content's names in `𝑉`'s frame ([`crate::ccl::Bound::rendered_names`]): its own,
-        // and what each variable it holds reads, less the names a function type around that
-        // variable inside the content binds.
-        let mut names = b.rendered_names(solver);
-        let mut held = Vec::new();
-        b.ty.walk_infer_vars_under_binders(&mut |u, bound| {
-            held.push((Rc::clone(u), bound.to_vec()))
-        });
-        if !held.is_empty() {
-            let render = b.render_subst(solver);
-            for (u, bound) in &held {
-                let reads = own_content.borrow_mut().reads_of(solver, u);
-                names.extend(
-                    render.names_after(reads.names.iter().filter(|n| !bound.contains(n)).cloned()),
-                );
-            }
-        }
-        if !names.iter().all(|n| v.telescope.contains(n)) {
-            return false;
-        }
-        !content_mentions(solver, v, &acting, &mut own_content.borrow_mut())
+        holder
+            .as_ref()
+            .is_none_or(|v| bound_is_own(solver, v, b, &mut own_content.borrow_mut()))
     };
     // Walk bounds, transitively expanding, seeded from the variable's own
     // identity: `from_var` is not a value, so it imposes nothing at any
@@ -4709,10 +4722,7 @@ fn expand_variable(
         // descending: a bound reached transitively through `v → w → …`
         // arrives with every edge's morphism composed (design §3.6).
         // Identity edges leave `subst_acc` unchanged (the common case).
-        let inner_acc = {
-            let rendered = b.render_subst(solver);
-            Subst::then(solver, &rendered, subst_acc)
-        };
+        let inner_acc = b.reading_subst(solver, subst_acc);
         let mut bc = compact_bound(solver, &b.ty, pol, &inner_acc, pos.under(&new_parents), st);
         if st.origins && !stands_for_a_variable(&b.ty) {
             bc.origins = ContributionOrigins::born_at(b.origin, &b.ty);
@@ -5267,7 +5277,7 @@ mod tests {
             .into_result()
             .expect("the chain lowers");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
-            crate::ccl::uniquify::run(lowered),
+            crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
         ));
         let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
@@ -5421,10 +5431,20 @@ mod tests {
         );
         let mut cache = ConstrainCache::new();
         constrain_subtype(solver, &lower, &b, &mut cache).expect("the lower flows in");
-        let v = fresh_var(solver, 0);
+        // `?v` stands under `x` too, which what flows into it names.
+        let v = Type::Infer(crate::ccl::InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(Name::raw("x")),
+        ));
         constrain_subtype(solver, &b, &v, &mut cache).expect("the barrier flows into ?v");
-        let mut below = |subst: Subst| {
-            let w = fresh_var(solver, 0);
+        // Each `?w` stands under the binder its substitution leaves `?v`'s `x` as.
+        let mut below = |subst: Subst, binder: &str| {
+            let w = Type::Infer(crate::ccl::InferVar::fresh_in(
+                solver,
+                0,
+                &crate::ccl::infer_var::Telescope::empty().extended(Name::raw(binder)),
+            ));
             let Type::Infer(state) = &w else {
                 unreachable!()
             };
@@ -5432,7 +5452,7 @@ mod tests {
             state.bounds_mut(solver).lower_mut().push(bound);
             w
         };
-        let (w1, w2) = (below(Subst::id()), below(Subst::rename("x", "y")));
+        let (w1, w2) = (below(Subst::id(), "x"), below(Subst::rename("x", "y"), "y"));
         let mut read = |ty: &Type| {
             {
                 let c = compact_type(solver, ty);
@@ -5513,7 +5533,11 @@ mod tests {
     #[test]
     fn a_witness_operation_does_not_repeat_a_scalar_bound_graph() {
         let solver = &mut Solver::new();
-        let kind = crate::ccl::ty::FunKindVar::fresh(solver, 0);
+        let kind = crate::ccl::ty::FunKindVar::fresh(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         let collection = Rc::new(TypedExpr::var("xs"));
         let edge = Subst::kind_elim(&kind, &collection);
         let (root, nodes) = super::super::test_helpers::diamond_bound_graph(
@@ -5547,7 +5571,11 @@ mod tests {
         let Type::Infer(v) = &shared else {
             unreachable!()
         };
-        let fun_kind = crate::ccl::ty::FunKind::fresh_var(solver, 0);
+        let fun_kind = crate::ccl::ty::FunKind::fresh_var(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty(),
+        );
         v.bounds_mut(solver)
             .lower_mut()
             .push(crate::ccl::Bound::conc(Type::Fun {

@@ -1117,7 +1117,8 @@ An ordering requirement is the exception to the order of step 3: it is built fro
 positions, source and capabilities, so it records itself once built. A cycle back to it from those
 parts would copy it twice. In debug builds, `FreshenCache::record_copy` asserts that one freshening
 records one copy per original. Two copies of one original would leave one of them out of the map,
-and that copy apart from the instance the map describes.
+and `rename_instance_binders`, which renames what the map holds, would leave that copy naming the
+definition's binders.
 
 A solver variable, an inference, barrier, funkind or capability variable, stands above the cutoff
 where its level is above it. A handle with no level is copied wherever freshening reaches it: an
@@ -1621,7 +1622,9 @@ spelling every such copy reaches. Each rule below is an equivalence: the two spe
 give the same value at every argument the term is applied at.
 
 - a transparent `let` is discharged, and an applied lambda is β-reduced. `simplify`'s
-  `let __output = 𝑒 in __output`, rewritten to `𝑒` during planning, reads back by this rule;
+  `let __output = 𝑒 in __output`, rewritten to `𝑒` during planning, reads back by this rule. A
+  `let` whose binder a feed's target still names after the discharge declares a handle rather
+  than defining a value, and stays;
 - an applied `cast` reads its value, since a cast re-views a collection's domain and leaves what
   it holds at a key unchanged;
 - an applied eliminated combinator reads back to the term it stands for: `id`, `const`, a `zip`
@@ -1931,8 +1934,7 @@ instances. What every variable has is written once:
 - its level: the level it was minted at, and the level a binding lowered it to, which the run
   records (`SolverVar::level`, `SolverVar::lower_level`). A variable minted outside every run
   stands at level 0;
-- its telescope, the binders in scope where it stands. Only an inference variable's is read: no
-  fact recorded on a funkind variable or a capability variable is read against a scope.
+- its telescope, the binders in scope where it stands.
 
 A sort supplies the rest (`Solved`): its identities, and what its handle carries besides, which is
 an inference variable's funkind variable and opaque binders (`TypeVarFixed`) and a funkind
@@ -2654,6 +2656,60 @@ Capture avoidance depends on the binder discipline and the substitution's scope 
 Assertions check violations instead of silently alpha-renaming arbitrary input trees. This is an
 implementation contract, not a proof that malformed substitutions cannot be represented.
 
+#### Every binder is bound in one place
+
+A substitution is keyed by name and composes by name, so a name bound at two sites would be one key
+for two binders. Every binding site inference sees binds a name that no other site binds.
+
+- A term placed at more than one position is copied with fresh names for the binders it introduces
+  (`scope::freshen_bound_names`). Lowering's `MintedTerm::copy`, a comprehension's filter nest,
+  inlining's copy of a function at each use, and a substitution's discharge at each occurrence it
+  replaces copy this way.
+- A run copies its module's statement chain. The copy renames the binders each definition
+  introduces (`scope::freshen_definitions`), and the run's uniquify scope renames the chain's own
+  binders.
+- Each run or import of a module binds its own copy of each function of the module's instances.
+  Linking renames the function's binder in the copy and records the copy against the instance's
+  declared binding (`InstanceTable::note_copy`). A call the instance answers takes the innermost
+  copy in scope.
+- Each instantiation of a let-generalized binding binds its own copy of each binder the definition
+  binds. The scheme records the definition's enclosing telescope at the binding. A lexical
+  name in a recorded bound must be in the holder's telescope, so a unique or synthetic
+  binder in the copied state is either captured from that definition scope or introduced
+  inside the definition. Ownership does not depend on the use site's telescope
+  (`is_definition_binder`). The instantiation gives each owned binder a fresh name
+  (`FreshenCache::binder_name`). The fresh name replaces the binder in each copied variable's
+  telescope, in each function, dependent-tuple and
+  family binder it copies, in each capability it copies (`Capability::renamed`), and in each
+  substitution it copies, a binder that a discharged term introduces included
+  (`Subst::mentioned_names`). Once the copy is complete, `rename_instance_binders` renames the
+  binders in every copied bound, kinding constraint, guarded bound, funkind edge and trait
+  obligation. A variable at or below the cutoff is not copied, and its bounds keep the
+  definition's names, so the instance reads it as `𝑉‹ρ›`, its suspension under the renames `ρ` of
+  the binders it stands under. An operator scheme's instantiation names its binders the same way.
+- A specialization clone binds its own copy of each binder its definition binds, as an
+  instantiation does. Its freshening names each binder the clone's tree binds afresh
+  (`FreshenCache::name_definition_binders`), and `scope::rename_binders` renames them in the
+  tree. Each type slot of the clone reads a variable the clone shares with the definition as its
+  suspension under the renames. What coalescing records of a binding by its name
+  (`definition_telescopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
+  the clone's name (`specialize_use`).
+- A copy shares its origin's inference variables, and a variable's telescope names the origin's
+  binders. A discharge copy placed during inference is therefore well scoped only while no
+  variable it holds has a bound that names a binder the copy renamed. In debug builds,
+  `assert_well_scoped` checks this at every `settle`.
+- A predicate shared by allocation across several type slots is one term, bound once. Emission
+  types it once per occurrence (`emit_bare_predicate`), and each typing is its own problem, so each
+  freshens the binders of the copy it types.
+- Closing or opening a function's binder (`PiWalk`) converts a predicate that reads the binder
+  into a new term. A converted term that holds no inference variable renames the binders it
+  introduces. A converted term that holds one keeps their names, because the variables it shares
+  with the original have bounds that name the original's binders.
+- In debug builds, `scope::assert_binders_unique` checks at inference entry that each name is bound
+  at one site.
+- Refinement equality compares a predicate's interior binders by position
+  (`eq_term_modulo_ty_slots`), so a renamed copy of a predicate equals its origin.
+
 A refinement's discharge postcondition uses the substitution inside its predicate, with element
 indices shifted by one. A discharged name can remain when a replacement term introduces it from
 the destination scope. Simultaneous substitutions insert their replacement terms as written.
@@ -2688,10 +2744,27 @@ several paths, each composing the binders of the dependent applications and lamb
 through, is one edge, recorded once.
 
 The restriction reads the variable's scopes when the edge arrives, and nothing restores a dropped
-entry. It is exact under two premises: an opaque binder is entered into the shared opaque set before
-any substitution names it, and a witness entry or respelling reaches a variable only after the kind
-edge that puts its witness or kind in the variable's scope. Debug builds record every dropped entry
-and assert, when the run's solver drops, that none acts on its variable then.
+entry. It is exact under two premises: an opaque binder is entered where its function body's walk
+starts, before any variable of the body is minted, and a witness entry or respelling reaches a
+variable only after the kind edge that puts its witness or kind in the variable's scope. Debug
+builds record every dropped entry and assert, when the run's solver drops, that none acts on its
+variable then.
+
+A side that is not a variable keeps the entries for the names its type reads and those that act on
+a variable it holds (`Subst::acting_on_type`), where a variable arm records the edge and closes it.
+Each half of a bridge (below) acts in its own edge's frame, the holder read through that edge's
+holder side (`Subst::instance_context`), and keeps only the entries for that frame's binders.
+
+A walk over the bound graph carries a substitution from the position it started at: compaction,
+a specialization key, a barrier variable's lower bounds, and a walk over funkind edges. At each
+variable it keeps only the entries for that variable's telescope (`Subst::binders_in`). An entry
+for any other binder is from a scope the walk has left, and composing it with the variable's own
+bounds would map one name two ways. At a bound whose holder side discharges a binder, the walk also
+drops its entry for that binder before composing (`Bound::reading_subst`). The bound states a fact
+about an instance, whose context holds the binder's image and not the binder
+([An edge through a discharge is a fact about an instance](#an-edge-through-a-discharge-is-a-fact-about-an-instance)).
+A binder the holder side renames, itself included, is still in that context, and the walk's entry
+for it acts there.
 
 When lower and upper entries meet at one holder, `bridge_holder_gap` reconciles their holder views
 at a common instance: it returns `τ_L` and `τ_U` such that `lo; τ_L` and `hi; τ_U` act alike on
@@ -2705,10 +2778,13 @@ two views:
 3. If either view is invertible, compose its inverse forward with the other view. A discharge is
    not invertible, including one whose term is a bare variable
    ([An edge through a discharge is a fact about an instance](#an-edge-through-a-discharge-is-a-fact-about-an-instance)).
-4. Two views that map disjoint binders meet where each takes the other's entries, with its own
-   applied to their terms (`Subst::common_instance`). A call's `[lo ↦ 0, y ↦ 0]` and a body's
-   `[𝑎 ↦ y]` meet at `[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]`. This holds while at most one of the two reads
-   a binder the other maps.
+4. Two views meet where their discharges do (`Subst::common_instance`). Each view is its
+   discharges, read back into the holder's frame, followed by its renames. Two discharge parts
+   that map disjoint binders meet where each takes the other's entries, with its own applied to
+   their terms, and each view's half of the bridge undoes that view's renames first. A call's
+   `[lo ↦ 0, y ↦ 0]` and a body's `[𝑎 ↦ y]` meet at `[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]`. A body reaching
+   a copy of its definition, `[lo ↦ lo′, y ↦ y′, 𝑎 ↦ y′]`, meets the call at the same instance.
+   This holds while at most one of the two discharge parts reads a binder the other maps.
 5. Otherwise, split rename and discharge parts. Equal discharge parts, compared modulo term type
    slots, permit a bridge through an invertible rename part.
 6. Whole views equal modulo type slots also need no bridge.
@@ -2764,15 +2840,15 @@ half puts in. Each reader of a variable's bounds treats such an edge as follows:
   measure a bound's gaps before it is recorded read them the same way: `codomain_binder_gap`,
   `param_reads_binder`, and `crossed_codomain_binders` (`Bound::reachable_gaps`). The witness half
   of the check runs only under `debug_assertions`.
-- **Compaction** reads it as `𝑉`'s own content only where `𝑉[σ]` is `𝑉` on it. Its content, read
-  back into `𝑉`'s frame, names nothing outside `𝑉`'s telescope: its own names
-  (`Bound::rendered_names`) and what each variable it holds reads (`ContentWalk::reads_of`), less
-  the names a function type in the content binds around that variable. And `𝑉`'s own content does
-  not name what `σ` replaces: `content_mentions` walks `𝑉`'s own bounds and maps the queried names
-  back through each bound's rendering substitution. It applies nothing, so it mints no
-  suspension. An elimination
+- **Compaction and the specialization key** read it as `𝑉`'s own content only where `𝑉[σ]` is `𝑉`
+  on it (`bound_is_own`). Its content, read back into `𝑉`'s frame, names nothing outside `𝑉`'s
+  telescope: its own names (`Bound::rendered_names`) and what each variable it holds reads
+  (`ContentWalk::reads_of`), less the names a function type in the content binds around that
+  variable. And `𝑉`'s own content does not name what `σ` replaces: `content_mentions` walks `𝑉`'s
+  own bounds and maps the queried names back through each bound's rendering substitution. It
+  applies nothing, so it mints no suspension. An elimination
   ([An elimination reads a sum through a term](#an-elimination-reads-a-sum-through-a-term)) acts
-  on `𝑉` unless `𝑉`'s funkind settled plain. A fact about `𝑉[σ]` that compaction does not read
+  on `𝑉` unless `𝑉`'s funkind settled plain. A fact about `𝑉[σ]` that these walks do not read
   stays out of `𝑉`'s answer and reaches the variable that stands for the instance.
 - **The domain join** over `𝑉`'s lower bounds (`distinct_data_domains`) compares two collections
   where they bound one type: both on `𝑉`, both on one instance, or one on `𝑉` and one on an
@@ -2932,15 +3008,16 @@ stands under `__box_k`. Instantiation names each such binder afresh, and a copy 
 site's telescope with its template binders entered after it, as that instantiation names them
 (`FreshenCache::site_telescope`).
 
-Each telescope also shares a growing set of opaque binders with the other telescopes from its
-root. `enter_opaque` adds a name to that set, including for variables created before entry.
-This permits a mutable variable declared outside a read binder to receive a refinement naming
-that read: `x := x + 1` contributes `__elem == __read + 1` to the variable created for `x`.
-A transparent let is discharged instead; a `for` target has no such exemption.
-
-`check_scope_valid` likewise seeds its root with every opaque binder present in the tree.
-Neither check establishes lexical containment for those names. TODO: enforce opaque-binder
-escape restrictions at record time instead of relying on later consumers to expose invalid uses.
+An opaque binder is bound by the function body, or the program's top level, whose `let` binds it.
+The walk enters each such binder where that body's walk starts (`body_opaque_binders`), so every
+variable minted in the body stands under it, one minted before the binder's `let` included. A
+mutable variable declared before a read binder therefore receives a refinement naming that read:
+`x := x + 1` contributes `__elem == __read + 1` to the variable created for `x`. A nested function's
+opaque binders are its own. A function's result passes through a barrier variable that hides its
+body's opaque binders (`opaque_output`), and a type naming one outside the function is out of scope
+there, as any other binder's name is. An instantiation renames a definition's opaque binders with
+its other binders, its barrier variables' opaque binders included. `check_scope_valid` enters them
+at the same places. A transparent let is discharged instead; a `for` target has no such exemption.
 The read-binder contract is described under
 [A read is named while inference runs](mutability.md#a-read-is-named-while-inference-runs).
 
@@ -3219,8 +3296,9 @@ variable as a lower bound and each such edge out of it as an upper bound, and cl
 against the other. An edge between a barrier variable and an ordinary inference variable is
 recorded on the ordinary one, which closes it against its own bounds. A barrier variable resolves to
 the join of its lower bounds with the refinements at positive positions dropped
-(`CompactType::resolve_barrier_refinements` in `solver/compact.rs`). Its proxy in an extrusion and
-its copy in a freshening are barrier variables over the same opaque binders.
+(`CompactType::resolve_barrier_refinements` in `solver/compact.rs`). Its proxy in an extrusion is a
+barrier variable over the same opaque binders, and its copy in a freshening is one over the copies
+of its opaque binders.
 
 `solver::barrier::solve_barrier_vars` checks each barrier variable against its resolution. It
 reports the escape above, or checks each upper bound against the resolution. A failed check is
@@ -4228,6 +4306,13 @@ the freshening's cutoff and leaves one at or below it in place, as freshening tr
 variable.
 `lower_levels` and extrusion also lower a function type's funkind variable to the destination
 level, including when its domain and codomain contain no variable above that level.
+
+A funkind variable also stands in a telescope, given when it is minted: a type variable's own
+funkind variable in the variable's telescope, and a demand's or an annotation's in the walk's scope
+where the function is built. The candidates recorded on it read only that telescope's binders, as a
+type variable's bounds read its telescope. A copy stands where a type variable's copy of the same
+original would (`FreshenCache::copied_telescope`), so an instantiation renames the definition's
+binders in funkind telescopes as in type variables'.
 
 A copy carries the data stamp, both bound lists and the source relations, with fresh binder IDs.
 An edge to a neighboring funkind variable left in place is recorded on both ends: the neighbor
