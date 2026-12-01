@@ -1216,8 +1216,8 @@ record needs a reclaimed row reads it again.
 `DurableRun::start` opens the store, restores each breaker from its records, releases each breaker's
 inputs at the guards its record holds, and then releases each root at its recorded guard. A
 breaker's only identity across compilations is its position in a walk of the graph, checked against
-its kind, tiling and input roles. A constructor's tag encodes its declaration as the process's id,
-so a checkpoint decodes in the process that wrote it.
+its kind, tiling and input roles. A constructor's tag encodes its declaration as a fingerprint of
+the declaration's content, so a checkpoint decodes in another process that compiled the same text.
 
 Recovery releases each holder through the replayed releases of breakers and roots alone. A
 non-breaker's release from state it built on a pull, such as a row its input deleted, has no record.

@@ -22,6 +22,7 @@ use smol_str::SmolStr;
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{free_names, strip_refinements_in};
 use crate::ccl::constant::{ConstParam, ConstTerm, NoValue};
+use crate::ccl::content_hash::type_content_hash;
 use crate::ccl::{
     BaseType, CtorRef, FieldKey, FunKind, Label, Name, Refinement, RefinementSet, Type, TypeKind,
     TypeParam, TypeParamId,
@@ -82,9 +83,7 @@ pub fn context() -> Rc<NominalDecl> {
 /// takes no context to look it up in.
 ///
 /// [`Value`]: crate::interpreter::Value
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeclId(u32);
 
 #[derive(Default)]
@@ -92,19 +91,72 @@ struct DeclTable {
     ids: HashMap<DeclKey, DeclId>,
     /// Each declaration's constructors' payload orders, by constructor name.
     orders: Vec<HashMap<SmolStr, std::sync::Arc<crate::interpreter::ValueOrder>>>,
+    /// Each declaration's [`DeclFingerprint`], by [`DeclId`].
+    fingerprint_of: Vec<DeclFingerprint>,
+    /// The declaration a fingerprint names, with the content hashed into it, or `None` where
+    /// declarations of different contents share the fingerprint.
+    ///
+    /// Two [`DeclKey`]s whose [`DeclContent`]s are equal share an entry, and the first
+    /// one's id answers it. They differ only in [`TypeId`]s: one declaration compiled on
+    /// two threads, or parameter types equal by [`type_content_hash`] but not by
+    /// [`Type::canonical`]. Their payload orders are equal, since a payload order reads only
+    /// the constructors' names and written orders.
+    by_fingerprint: HashMap<DeclFingerprint, (DeclContent, Option<DeclId>)>,
 }
 
 static DECLS: std::sync::LazyLock<std::sync::RwLock<DeclTable>> =
     std::sync::LazyLock::new(Default::default);
 
-/// A declaration's identity and definition, as [`DeclId`] keys them: its path, name and number
-/// of parameters, and each constructor's name, parameter types ([`TypeId`]) and written orders.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DeclKey {
+/// A declaration's identity and definition: its path, name and number of parameters, and each
+/// constructor's name, parameter types and written orders. `T` stands for a parameter type:
+/// a [`TypeId`] in a [`DeclKey`], its [`type_content_hash`] in a [`DeclContent`].
+#[derive(PartialEq, Eq, Hash)]
+struct DeclShape<T> {
     module: Vec<SmolStr>,
     name: SmolStr,
     params: usize,
-    ctors: Vec<(SmolStr, Vec<TypeId>, Vec<WrittenOrder>)>,
+    ctors: Vec<(SmolStr, Vec<T>, Vec<WrittenOrder>)>,
+}
+
+/// What [`DeclId`] keys: a declaration's shape with each parameter type as a [`TypeId`].
+type DeclKey = DeclShape<TypeId>;
+
+/// A declaration's shape with each parameter type as its [`type_content_hash`]. It holds
+/// nothing particular to a process or a thread, so its hash is a [`DeclFingerprint`].
+type DeclContent = DeclShape<u64>;
+
+/// A 64-bit hash of a declaration's [`DeclContent`]. One build of the compiler gives one
+/// declaration the same fingerprint in every process, so a checkpoint names a constructor's
+/// declaration by it rather than by the process's [`DeclId`] ([`Label`]'s serde impls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct DeclFingerprint(u64);
+
+impl DeclContent {
+    fn fingerprint(&self) -> DeclFingerprint {
+        use std::hash::{Hash, Hasher};
+        // `DefaultHasher::new` hashes with fixed keys, so the hash is the same in every process.
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut state);
+        DeclFingerprint(state.finish())
+    }
+}
+
+/// The fingerprint of the declaration `decl`.
+pub fn fingerprint(decl: DeclId) -> DeclFingerprint {
+    let table = DECLS.read().unwrap_or_else(|e| e.into_inner());
+    table.fingerprint_of[decl.0 as usize]
+}
+
+/// The first declaration this process registered with `fingerprint`, or `None` where it
+/// registered none, or registered declarations of different contents with it. A label compares
+/// by its name and not by its declaration, and declarations of one content have equal payload
+/// orders, so any of them serves a decoded label.
+pub fn by_fingerprint(fingerprint: DeclFingerprint) -> Option<DeclId> {
+    let table = DECLS.read().unwrap_or_else(|e| e.into_inner());
+    table
+        .by_fingerprint
+        .get(&fingerprint)
+        .and_then(|(_, id)| *id)
 }
 
 /// A type in a [`DeclKey`]: equal canonical types ([`Type::canonical`]) get one id. A type is
@@ -1188,7 +1240,51 @@ impl NominalDecl {
                 )
             })
             .collect();
+        let content = DeclContent {
+            module: key.module.clone(),
+            name: key.name.clone(),
+            params: key.params,
+            ctors: self
+                .body()
+                .ctors
+                .iter()
+                .map(|c| {
+                    let params = c.params.iter().map(|(_, t)| type_content_hash(t)).collect();
+                    (c.name.clone(), params, c.orders.clone())
+                })
+                .collect(),
+        };
+        let fingerprint = content.fingerprint();
+        let table = &mut *table;
+        match table.by_fingerprint.get_mut(&fingerprint) {
+            // Two declarations of different contents that share a fingerprint would make a
+            // checkpoint's label decode to the wrong declaration, so the fingerprint names
+            // neither, and a checkpoint that names it fails to decode. A compile does not fail on
+            // it: only a checkpoint reads the fingerprint. A checkpoint's fingerprint of a
+            // declaration this process never registered can still match one it did, and decodes
+            // to that one. Treating `DefaultHasher` as a uniform 64-bit hash, some pair of 𝑛
+            // distinct contents collides with probability at most 𝑛²/2⁶⁵: below 10⁻⁹ for
+            // 𝑛 = 10⁵. A program written to collide is not uniform input. The fingerprint holds
+            // across processes only for one build of the compiler: std does not fix
+            // `DefaultHasher`'s algorithm across Rust releases.
+            Some((known, named)) if *known != content => *named = None,
+            Some((_, named)) => {
+                if let Some(first) = named {
+                    debug_assert_eq!(
+                        table.orders[first.0 as usize], orders,
+                        "declarations of equal content `{}` have equal payload orders",
+                        self.name
+                    );
+                }
+            }
+            None => {
+                table
+                    .by_fingerprint
+                    .insert(fingerprint, (content, Some(id)));
+            }
+        }
         table.orders.push(orders);
+        table.fingerprint_of.push(fingerprint);
         table.ids.insert(key, id);
         id
     }
