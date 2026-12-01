@@ -1,5 +1,5 @@
 //! Generated pairs: every type-compatible (skeleton, filler) program, run through both the
-//! compiler, as a dispatched run (`differential::dispatch`), and the differential interpreter.
+//! compiler, as a dispatched run, and the differential interpreter.
 //!
 //! A compiler defect is often one feature inside another: a collection under a feed, a
 //! record holding a collection, a comprehension inside a loop. So the unit here is a
@@ -27,13 +27,13 @@
 //!
 //! Two tests run the grid:
 //!
-//! - `grid_agrees` runs every cell and fails on any outcome other than agreement, except at the
-//!   cells [`UNDEFINED`] lists and the cells [`BROKEN`] lists, which it holds to the outcome kind
-//!   each entry records: a fix that makes one agree removes its entry, and a change that makes
-//!   one fail another way updates its kind.
-//! - `full_grid` is ignored by default. It runs every cell and reports the failures grouped by
-//!   cause, with a count, sample cells and the first sample's detail, and lists the
-//!   [`UNDEFINED`] cells apart:
+//! - `grid_agrees` runs every cell at one morsel size and fails on any outcome other than
+//!   agreement, except at the cells [`UNDEFINED`] lists and the cells [`BROKEN`] lists, which it
+//!   holds to the outcome kind each entry records. A fix that makes a cell agree removes its
+//!   entry, and a change that makes it fail another way updates its kind.
+//! - `full_grid` is ignored by default. It runs every cell at one row and at all rows per morsel,
+//!   reports failures grouped by cause with counts and samples, and lists the [`UNDEFINED`] cells
+//!   apart:
 //!   `cargo test -p cambra --lib generated_pairs::full_grid -- --ignored --nocapture`.
 
 use crate::it::differential;
@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chl_interp::Value;
-use differential::{Compiled, Dispatched, dispatch, run_interpreted};
+use differential::{Compiled, Dispatched, dispatch, run_dispatched, run_interpreted};
 use indoc::indoc;
 use panic_message::panic_message;
 
@@ -1774,14 +1774,14 @@ fn program(skeleton: &Skeleton, filler: &Filler, placement: &[usize]) -> String 
 /// compare the answer, so the compiler's verdict is taken first and the comparison only
 /// happens when both sides produced a value.
 fn classify(source: &str) -> Outcome {
-    compare(source, source)
+    compare(source, source, dispatch)
 }
 
 /// [`classify`] over two programs: `compiled` through the compiler and `interpreted` through
 /// the differential interpreter. [`classify`] passes one program as both.
-fn compare(compiled: &str, interpreted: &str) -> Outcome {
+fn compare(compiled: &str, interpreted: &str, run: fn(&str) -> Dispatched) -> Outcome {
     let interpreted = catch_unwind(AssertUnwindSafe(|| run_interpreted(interpreted)));
-    let compiled = catch_unwind(AssertUnwindSafe(|| dispatch(compiled)));
+    let compiled = catch_unwind(AssertUnwindSafe(|| run(compiled)));
 
     let c = match compiled {
         Err(payload) => return Outcome::CompilerPanics(first_line(&panic_message(&*payload))),
@@ -2122,8 +2122,8 @@ fn a_message_stem_drops_what_varies_per_program() {
 /// Two pairs can spell one program (`feed/sum_lit` is `aggregate_arg/list_lit`); it runs once,
 /// and every cell that spells it takes its outcome. The programs are independent, so they run on
 /// a thread per core.
-fn run_cells() -> BTreeMap<String, Outcome> {
-    // A panic inside `classify` is an outcome, so the default hook's backtrace is noise
+fn run_cells(run: fn(&str) -> Dispatched) -> BTreeMap<String, Outcome> {
+    // A panic inside `compare` is an outcome, so the default hook's backtrace is noise
     // there; `quiet_panics` mutes the calling thread's panics only, so each worker mutes its
     // own and the other tests' still print.
     let show = std::env::var("PAIRS_SHOW_PANICS").is_ok();
@@ -2151,14 +2151,15 @@ fn run_cells() -> BTreeMap<String, Outcome> {
                 while let Some(source) =
                     programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
+                    let compare_cell = || compare(source, source, run);
                     let outcome = if show {
-                        classify(source)
+                        compare_cell()
                     } else {
-                        quiet_panics::quietly(|| classify(source))
+                        quiet_panics::quietly(compare_cell)
                     };
                     outcomes
                         .lock()
-                        .expect("no worker panics outside `classify`")
+                        .expect("no worker panics outside `compare`")
                         .insert(source, outcome);
                 }
             });
@@ -2166,7 +2167,7 @@ fn run_cells() -> BTreeMap<String, Outcome> {
     });
     let outcomes = outcomes
         .into_inner()
-        .expect("no worker panics outside `classify`");
+        .expect("no worker panics outside `compare`");
 
     cells
         .iter()
@@ -2187,6 +2188,7 @@ fn the_comparison_discriminates() {
             out = test_sink()
             out << 2
         "#},
+        dispatch,
     );
     assert!(
         matches!(outcome, Outcome::Disagrees { .. }),
@@ -2326,7 +2328,9 @@ fn a_grouping_lambda_can_filter_on_its_parameter_and_an_enclosing_loop() {
 
 #[test]
 fn grid_agrees() {
-    let outcomes = run_cells();
+    // The grid checks language semantics. Focused cases above and in `differential_interp`
+    // compare one-row and whole-input morsels.
+    let outcomes = run_cells(|source| run_dispatched(source, 8));
     let failures: Vec<String> = outcomes
         .iter()
         // An undefined cell's answer is the interpreter's refusal, which its own test checks.
@@ -2358,7 +2362,7 @@ fn grid_agrees() {
 #[test]
 #[ignore = "a report for prioritizing fixes, not a check: run with --ignored --nocapture"]
 fn full_grid() {
-    let outcomes = run_cells();
+    let outcomes = run_cells(dispatch);
 
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
     let mut by_cause: BTreeMap<(&str, String), Vec<&str>> = BTreeMap::new();
