@@ -552,6 +552,7 @@ impl ZipProducer {
         mut tiles: Vec<Tile>,
         released: &[Option<TileGuard>],
         paired_keys: Option<Predicate>,
+        aligned_flat: bool,
         gave_back: impl Fn(usize, &[Value]) -> bool,
     ) -> Tile {
         // Every level above the pair has to agree before anything pairs beneath it. The
@@ -675,15 +676,19 @@ impl ZipProducer {
                             None => standing.push(stated),
                         }
                     }
-                    let Tile::DataFunction { domain, .. } = &filtered else {
-                        unreachable!()
-                    };
-                    let to_remove = Predicate::from_column_value(domain).minus(&presence);
-                    if to_remove.as_bool() != Some(false) {
-                        filtered
-                            .remove_guarded(TileGuard::Function(FunctionGuard::Domain(to_remove)));
+                    // Flat aligned arms were compacted and matched before assembly.
+                    if !aligned_flat {
+                        let Tile::DataFunction { domain, .. } = &filtered else {
+                            unreachable!()
+                        };
+                        let to_remove = Predicate::from_column_value(domain).minus(&presence);
+                        if to_remove.as_bool() != Some(false) {
+                            filtered.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
+                                to_remove,
+                            )));
+                        }
+                        filtered.compact();
                     }
-                    filtered.compact();
                     filtered_tiles.push(filtered);
                 }
                 let arm_rows: Vec<_> = filtered_tiles
@@ -719,8 +724,11 @@ impl ZipProducer {
                 // What a level inside a value states is the pair's to say only beneath the rows it
                 // pairs: a row one arm states something about and the pair does not hold yet
                 // arrives later.
-                let paired =
-                    Predicate::union_all(rows.iter().map(|p| Predicate::exactly(p)).collect());
+                let paired = if aligned_flat {
+                    presence
+                } else {
+                    Predicate::union_all(rows.iter().map(|p| Predicate::exactly(p)).collect())
+                };
                 for (arm, filtered) in filtered_tiles.iter_mut().enumerate() {
                     let held = &arm_rows[arm];
                     // Lift the values out, leaving the chain of keys behind: what stays is
@@ -839,6 +847,7 @@ impl ZipProducer {
                         unreachable!("the pair stands beneath a collection")
                     };
                     let held = match rows_level.index() {
+                        0 if aligned_flat => paired,
                         0 => Predicate::from_column_value(domain),
                         _ => Predicate::union_all(
                             out.paths_at(rows_level)
@@ -1004,9 +1013,13 @@ impl TileProducer for ZipProducer {
                 pause();
             }
             (
-                self.assemble(tiles, &released, keys, |_, path| {
-                    given_back.contains_path(path)
-                }),
+                self.assemble(
+                    tiles,
+                    &released,
+                    keys,
+                    aligned && self.level.index() == 1,
+                    |_, path| given_back.contains_path(path),
+                ),
                 obsolete,
             )
         } else {
@@ -1016,7 +1029,7 @@ impl TileProducer for ZipProducer {
                     .is_some_and(|guard| guard.covers_path(path))
                     && state.held[arm].iter().any(|row| row.starts_with(path))
             };
-            let out = self.assemble(tiles, &released, None, gave_back);
+            let out = self.assemble(tiles, &released, None, false, gave_back);
             let obsolete = finish(state, None);
             (out, obsolete)
         };
@@ -2762,6 +2775,86 @@ mod tests {
         };
         assert!(domain_predicate.is_true(), "{out:?}");
         assert_ne!(*keys_follow_beneath, KeysFollow::Follows, "{out:?}");
+    }
+
+    #[test]
+    fn aligned_record_keys_qualify_child_completion_only_under_the_paired_rows() {
+        let uint = Extent::Base(BaseType::UInt);
+        let key_extent = Extent::Record(
+            [
+                ("user".into(), uint.clone()),
+                ("order".into(), uint.clone()),
+            ]
+            .into(),
+        );
+        let key = |user, order| {
+            Value::Record(
+                [
+                    ("user".into(), Value::UInt(user)),
+                    ("order".into(), Value::UInt(order)),
+                ]
+                .into(),
+            )
+        };
+        let keys = vec![key(1, 10), key(2, 20)];
+        let child_type = Tiling::data_function(uint.clone(), Tiling::Scalar(uint));
+        let arm_type = Tiling::data_function(key_extent.clone(), child_type.clone());
+        let arm = || -> Box<dyn TileProducer> {
+            let child = Tile::grouped(
+                vec![0, 1],
+                ColumnValue::UInts(vec![9, 9]),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![30, 40]))),
+                Predicate::point(Value::UInt(9)),
+                BitSet::new(),
+            );
+            let tile = Tile::data_function(
+                ColumnValue::from_values(keys.clone(), &key_extent),
+                Box::new(child),
+                Predicate::False,
+                BitSet::new(),
+            );
+            Box::new(QuietSpy::new(tile, arm_type.clone()).0)
+        };
+        let pair_type = Tiling::data_function(
+            key_extent.clone(),
+            Tiling::Record(
+                [
+                    (tuple_field(0), child_type.clone()),
+                    (tuple_field(1), child_type),
+                ]
+                .into(),
+            ),
+        );
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &pair_type),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![arm(), arm()],
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let out = zip.read_in_pipeline(pair_type.universal_guard());
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = out
+        else {
+            panic!("expected rows")
+        };
+        assert_eq!(domain, ColumnValue::from_values(keys.clone(), &key_extent));
+        assert!(domain_predicate.is_false());
+        let Tile::Record { fields, .. } = *codomain else {
+            panic!("expected pair")
+        };
+        for field in fields.values() {
+            let complete = field.level_statement();
+            for row in &keys {
+                assert!(complete.contains_path(&[row.clone(), Value::UInt(9)]));
+                assert!(!complete.contains_path(&[row.clone(), Value::UInt(8)]));
+            }
+            assert!(!complete.contains_path(&[key(1, 20), Value::UInt(9)]));
+        }
     }
 
     /// A release naming part of the pair record reaches each arm as that arm's field, spelled
