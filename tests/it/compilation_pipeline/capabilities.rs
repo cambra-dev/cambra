@@ -48,6 +48,17 @@ fn a_trait_function_that_raises_prints_its_clause() {
     );
 }
 
+#[test]
+fn raising_a_function_with_an_ordering_requirement_reports_an_error() {
+    let errors = errors_of(indoc! {"
+        def each(xs, g):
+            for x in xs:
+                g(x)
+        raise each
+    "});
+    assert!(errors.contains("holds a function"), "{errors}");
+}
+
 /// The errors checking `code` as a module reports, rendered.
 fn errors_of(code: &str) -> String {
     match check_program(&mut GlobalContext::default(), &program(code, &[])) {
