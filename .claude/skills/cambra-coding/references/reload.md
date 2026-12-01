@@ -14,9 +14,9 @@ curl -X POST --data-binary @v2.cambra localhost:8081/reload   # swap; 200, or 40
 ```
 
 A posted version is one file, so a program that imports or runs a module file of its own cannot be
-reloaded. A run of `std::http` needs no file, and a program serving routes reloads. The routes,
-branches included, are the table in `src/control_port.rs`'s module comment. A branch is
-a second version running beside the first
+reloaded. A run of `std::http::serve` needs no file, and a program serving routes reloads. The
+routes, branches included, are the table in `src/control_port.rs`'s module comment. A branch is a
+second version running beside the first
 ([`/branch`](../../../../src/ccl/design/program-evolution.md#branch)).
 
 ## What carries over
