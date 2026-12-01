@@ -99,10 +99,10 @@ waits for adjustments to finish supplying batches through receipt day 6.”
   A transaction that stores a whole collection has the same completion requirement as any other
   consumer of its final value.
 - **Completion depends on itself.** Reject a write whose input requires its own writer to
-  finish, even over a finite source. For example, if `b` is seeded with `await_final(a)` and
-  a writer of `a` needs `b`, report the dependency from the write through the seed and back
-  to the writer. Apply the check only where the value is demanded. A skipped operand of `and`
-  or `or` introduces no wait.
+  finish, even over a finite source. For example, suppose `a` is a Cell and `b` is seeded with
+  `await_final(a)`. If a writer of `a` needs `b`, report the dependency from the write through
+  the seed and back to the writer. Apply the check only where the value is demanded. A skipped
+  operand of `and` or `or` introduces no wait.
 
 A batch command can intentionally wait for EOF on standard input to print a total. Its result
 is available if EOF arrives. For waits whose completion the compiler cannot establish, the open
@@ -115,13 +115,7 @@ The two-loop check can use the existing distinction between an induction variabl
 An `ordered` header sequences positions within a loop. The later loop still needs the first
 loop to finish.
 
-An explicit final read and an input requirement are candidates for making waits visible in
-accepted programs.
-
-- A final read such as `closing_total = final(total)` could mark the use of an induction
-  variable's value after its loop. This would make an intentional batch wait visible at the
-  read. Writing it would still require checking the source for completion.
-- A generic batch function could declare `requires Completes(xs)`. A caller would have to
-  establish that `xs` reaches completion under its input assumptions. A bound on the number
-  of elements alone would not discharge it. Such a requirement could first be inferred and
-  gain a spelling if callers need to state it as part of a public contract.
+A generic batch function could declare `requires Completes(xs)`. A caller would have to
+establish that `xs` reaches completion under its input assumptions. A bound on the number
+of elements alone would not discharge it. Such a requirement could first be inferred and
+gain a spelling if callers need to state it as part of a public contract.
