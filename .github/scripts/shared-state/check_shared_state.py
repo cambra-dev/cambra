@@ -200,7 +200,7 @@ EXPECTED_EXCEPTIONS = [
     # Every producer's release state and its debug record of its last output (`ProducerBase`),
     # which `release` and `get` change through `&self`; no other operator holds them.
     ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
-    ("src/interpreter/tile_operators/mod.rs", "cell of `Option<Tile>`"),
+    ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
     # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
     # nothing reads it back into the graph.
     ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),

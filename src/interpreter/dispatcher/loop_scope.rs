@@ -1309,6 +1309,36 @@ mod tests {
     }
 
     #[test]
+    fn parent_fed_retry_waits_to_claim_while_its_followed_input_is_running() {
+        let request = PipelineId(0);
+        let feeder = PipelineId(1);
+        let mut compiled = Compiled::over(SUM, Dispatcher::new(vec![vec![1], vec![]], usize::MAX));
+        compiled.dispatcher.follow(request, feeder);
+        let dispatcher = &compiled.dispatcher;
+        let waiting = keys_between(0, 0);
+        dispatcher.queue_for(feeder, &waiting);
+        let active = dispatcher
+            .claim_of(feeder)
+            .expect("upstream package in flight");
+        let mut scope = induction(&compiled.scope);
+        let (entry, placement) = Entry::unplaced(scope.input_tiling(InputId::ONLY));
+        let body = scope.body_mut();
+        body.take_rows_from_outer();
+        body.set_waiting(Some(waiting.clone()), Some(&placement));
+        entry.wake(&Projection::Everything);
+        assert!(body.queue_offered(dispatcher, true));
+        assert!(dispatcher.claim_of(request).is_none());
+        dispatcher.acknowledge(active);
+        let retry = dispatcher
+            .claim_of(request)
+            .expect("followed input drained");
+        assert_eq!(retry.guard, waiting);
+        assert_eq!(body.take_waited(), Some(waiting));
+        assert!(body.take_waited().is_none());
+        dispatcher.acknowledge(retry);
+    }
+
+    #[test]
     fn fresh_input_and_a_woken_retry_share_one_package() {
         let compiled = Compiled::of(SUM);
         let mut scope = induction(&compiled.scope);

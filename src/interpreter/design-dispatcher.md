@@ -472,10 +472,17 @@ emits only the next covered position. A nested row also has a closing round, inc
 no positions. A flat delivery that only establishes absence or source completion can require a
 closing round without emitting a position.
 
-A scope queues an offered request only once every pipeline its pipeline reads is quiescent
+An ordinary scope drive queues an offered request only once every pipeline its pipeline reads is quiescent
 (`Body::queue_offered`). The push that offers positions also queues packages on the pipelines the
 drive pulls its source through, which a worker may still consume. A request begun before they have
 would find no position and run a closing round over positions the drive emits later.
+
+A parent-fed loop admits only the intersection of its held parent rows and delivered drive
+rows, or the exact region of a previously attempted request that a wake made eligible again.
+Neither path admits a closing round. A wake gives the retry permission to check those same
+positions again. It supplies no new row or completion. At claim time the ordered request
+still waits for the pipelines it follows to drain. If a pushed input remains undecided when
+read, the attempt parks the unresolved positions again.
 
 A scope's pipeline that reads pipelines and no live source closes once those reads have finished
 and the scope has queued what was offered (`Execution::close_on_reads`). Each read's finish counts

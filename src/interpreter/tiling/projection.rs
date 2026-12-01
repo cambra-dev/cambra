@@ -2732,13 +2732,14 @@ mod tests {
             let morsel = keys_between(first, first + MORSEL - 1);
             assert_eq!(int_entries(&spy.get(morsel.clone())).len(), MORSEL as usize);
             spy.release(morsel);
-            let Some(Tile::DataFunction { domain, .. }) = &*spy
+            let history = spy
                 .base
                 .last_output
                 .read()
-                .unwrap_or_else(PoisonError::into_inner)
-            else {
-                panic!("a pull records the collection it answered")
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(history.len(), 1);
+            let Tile::DataFunction { domain, .. } = &history[0].tile else {
+                panic!("expected a collection")
             };
             assert_eq!(
                 domain.len(),
