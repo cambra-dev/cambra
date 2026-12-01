@@ -475,11 +475,11 @@ fn a_checked_module_prints_its_interface() {
             param scale: Int = …
             param T <: Int
             pub Count = {Int where _ > 0}
-            pub base: {Int where _ > 0}  # a constant
+            pub base: {Int where _ > 0}
             pub double: forall (A, B) A => B ∨ Int requires r: Multipliable(A, Int), r::Output <: B
-            pub first: forall (U) (U, U) => U  # callable in a constant
-            pub keep: T => T  # callable in a constant
-            pub total: Int  # a constant
+            pub first: forall (U) (U, U) => U
+            pub keep: T => T
+            pub total: Int
         "}
     );
 }
@@ -490,7 +490,7 @@ fn a_checked_module_prints_its_interface() {
 #[rstest]
 #[case::transactional(
     "stock: Mut(Int, Txn) := 0\npub n = 1\n",
-    "module main\npub n: {Int where _ == 1}  # a constant\nrun, since its top level causes `WriteTxn(stock)`\n"
+    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteTxn(stock)`\n"
 )]
 #[case::a_sink(
     "out = test_sink()\nout << 1\n",
@@ -625,7 +625,7 @@ fn a_checked_module_prints_its_constants() {
         indoc! {"
             module main
             const param max_rate: Int = …
-            pub limit: Int  # a constant
+            pub limit: Int
             pub type Capped = {Int where _ <= max_rate * 2}  # one type per argument of max_rate
             pub type Tiered = {Int where _ <= (10 if max_rate > 3 else 1)}  # one type per argument of max_rate
         "}
@@ -657,8 +657,8 @@ fn a_contract_writes_a_parameter_with_no_kind_by_name() {
         indoc! {"
             module main
             param T
-            pub wrap: T => T  # callable in a constant
-            pub pick: forall (A) (T, A) => A  # callable in a constant
+            pub wrap: T => T
+            pub pick: forall (A) (T, A) => A
         "}
     );
 }
@@ -864,7 +864,7 @@ fn cambra_check_prints_an_interface_or_errors() {
         String::from_utf8_lossy(&checked.stdout),
         indoc! {"
             module lib
-            pub total: Int  # a constant
+            pub total: Int
         "}
     );
 

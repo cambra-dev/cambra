@@ -2269,6 +2269,8 @@ struct CheckedModules {
     errors: Vec<CompileError>,
     recovered: HashMap<RecoverySite, crate::ccl::infer::StandIn>,
     rejected_runs: HashSet<Span>,
+    /// What each checked module's public functions and constants call that a constant may not.
+    constant_status: ConstantStatus,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -2470,6 +2472,9 @@ fn check_modules(
     let mut shareability: HashMap<FileId, Shareability> = HashMap::new();
     let mut statements: Vec<crate::ccl::lower::modules::ModuleStatement> =
         std::mem::take(&mut ctx.lowering_ctx().root_statements);
+    // For each public function and constant of each module checked so far, a function its term
+    // calls that requires or causes something, with what it does: a constant may not call it.
+    let mut constant_status: ConstantStatus = HashMap::new();
     for check in checks {
         let mut blame = blame.fresh();
         let mut tree = uniquify::run(check.tree);
@@ -2485,12 +2490,18 @@ fn check_modules(
         // prints, and what names only public traits.
         let mut wanted = HashSet::new();
         let mut public = HashSet::new();
+        // The module's own functions a constant calls, whose contracts say whether they require
+        // and cause nothing.
+        let const_called = own_const_calls(&check.interface);
         for binding in tree.chain_binders() {
             let base = binding.name.base();
-            if binding.name.home().is_none()
-                && (check.interface.is_public(base) || check.interface.is_public_function(base))
-            {
+            if binding.name.home().is_some() {
+                continue;
+            }
+            if check.interface.is_public(base) || check.interface.is_public_function(base) {
                 public.insert(binding.name.clone());
+                wanted.insert(binding.name.clone());
+            } else if const_called.contains(base) {
                 wanted.insert(binding.name.clone());
             }
         }
@@ -2546,6 +2557,12 @@ fn check_modules(
             &check.module,
             &check.interface,
             &checked.contracts,
+        ));
+        reported.extend(constant_capability_errors(
+            &check.module,
+            &check.interface,
+            &checked.contracts,
+            &mut constant_status,
         ));
         // A module whose own check failed has its errors reported already.
         if let Some(top_level) = &checked.top_level
@@ -2641,7 +2658,104 @@ fn check_modules(
         errors: reported,
         recovered,
         rejected_runs,
+        constant_status,
     }
+}
+
+/// For each public function and constant of a module, keyed by the module and the member, a
+/// function its term calls that requires or causes something, named as a reader writes it,
+/// with what it requires and causes.
+type ConstantStatus = HashMap<(ModulePath, SmolStr), Option<(String, String)>>;
+
+/// The module's own functions that a constant in `interface` calls.
+fn own_const_calls(interface: &crate::ccl::lower::modules::Interface) -> HashSet<SmolStr> {
+    use crate::ccl::lower::constants::ConstCall;
+    interface
+        .required_constants
+        .iter()
+        .flat_map(|required| &required.calls)
+        .chain(interface.constant_calls.values().flatten())
+        .filter_map(|call| match call {
+            ConstCall::Own(name) => Some(name.clone()),
+            ConstCall::Member(..) => None,
+        })
+        .collect()
+}
+
+/// What a function `contract` states it requires and causes, written as its clauses are, when
+/// it states anything.
+fn stated_capabilities(contract: &Contract) -> Option<String> {
+    let ty = match contract {
+        Contract::Scheme(scheme) => &scheme.poly.body,
+        Contract::Type(Type::Poly(poly)) => &poly.body,
+        Contract::Type(ty) => ty,
+    };
+    let Type::Fun { capabilities, .. } = ty.peel_refinements() else {
+        return None;
+    };
+    let stated = capabilities.to_string().trim().to_owned();
+    (!stated.is_empty()).then_some(stated)
+}
+
+/// One error per read in `module`, declaring `interface`, that requires a constant and calls a
+/// function that requires or causes something, which inference has stated in `found`
+/// (`docs/chl-spec.md`, "9.19 Constants"). Records in `status` what the module's public
+/// functions and constants call, for the modules that read them.
+fn constant_capability_errors(
+    module: &ModulePath,
+    interface: &crate::ccl::lower::modules::Interface,
+    found: &HashMap<Name, Contract>,
+    status: &mut ConstantStatus,
+) -> Vec<CompileError> {
+    use crate::ccl::lower::constants::ConstCall;
+    let own: HashMap<SmolStr, String> = found
+        .iter()
+        .filter(|(name, _)| name.home().is_none())
+        .filter_map(|(name, contract)| {
+            let stated = stated_capabilities(contract)?;
+            Some((SmolStr::from(name.base()), stated))
+        })
+        .collect();
+    let offending = |call: &ConstCall, status: &ConstantStatus| {
+        match call {
+        ConstCall::Own(name) => own.get(name).map(|stated| (name.to_string(), stated.clone())),
+        ConstCall::Member(member_of, member) => status
+            .get(&(member_of.clone(), member.clone()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "module `{member_of}`'s check precedes the check of `{module}`, which reads                      its member `{member}` in a constant"
+                )
+            })
+            .clone(),
+    }
+    };
+    for name in interface.computable_functions() {
+        let stated = own
+            .get(name)
+            .map(|stated| (name.to_string(), stated.clone()));
+        status.insert((module.clone(), name.clone()), stated);
+    }
+    for (name, calls) in &interface.constant_calls {
+        let stated = calls.iter().find_map(|call| offending(call, status));
+        status.insert((module.clone(), name.clone()), stated);
+    }
+    interface
+        .required_constants
+        .iter()
+        .filter_map(|required| {
+            let (function, stated) = required
+                .calls
+                .iter()
+                .find_map(|call| offending(call, status))?;
+            Some(CompileError::Lower(LoweringError::unsupported(
+                required.at,
+                format!(
+                    "this must be a constant, and `{function}`, which it calls, {stated}: a \
+                     function called in a constant requires and causes nothing"
+                ),
+            )))
+        })
+        .collect()
 }
 
 /// One error per public member of `module`, declaring `interface`, whose contract, among those its check
@@ -3124,6 +3238,7 @@ fn run_passes(
         recover_rejected_runs(&mut expr, runs, &checked.rejected_runs);
     }
     let check_errors = checked.errors;
+    let mut constant_status = checked.constant_status;
 
     // Inference runs on the user-shaped tree — before channelize — so type
     // errors are reported against the program the user wrote, not the
@@ -3152,6 +3267,19 @@ fn run_passes(
         None => HashSet::new(),
     };
     ctx.inference_ctx().root_public = root_public;
+    // The root's own functions a constant calls, whose contracts say whether they require and
+    // cause nothing.
+    ctx.inference_ctx().root_reported = match &ctx.lowering_ctx().root_interface {
+        Some(interface) => {
+            let called = own_const_calls(interface);
+            expr.chain_binders()
+                .into_iter()
+                .filter(|b| b.name.home().is_none() && called.contains(b.name.base()))
+                .map(|b| b.name.clone())
+                .collect()
+        }
+        None => HashSet::new(),
+    };
     let infer_outcome = recorded(capture_provenance, Phase::Infer, || {
         let out = infer(&mut expr, ctx.inference_ctx());
         if out.is_ok() {
@@ -3185,6 +3313,27 @@ fn run_passes(
     }
     if !check_errors.is_empty() {
         return Err(check_errors);
+    }
+    // The root's reads that require a constant, checked as a module's are in its check, against
+    // the contracts of the root's own functions they call: a generalized one's scheme, and a
+    // monomorphic one's type on the linked program's spine.
+    if let Some(interface) = ctx.lowering_ctx().root_interface.clone() {
+        let reported = std::mem::take(&mut ctx.inference_ctx().root_reported);
+        let mut found: HashMap<Name, Contract> =
+            std::mem::take(&mut ctx.inference_ctx().root_schemes)
+                .into_iter()
+                .map(|(name, scheme)| (name, Contract::Scheme(scheme)))
+                .collect();
+        for binding in expr.chain_binders() {
+            if reported.contains(&binding.name) && !found.contains_key(&binding.name) {
+                found.insert(binding.name.clone(), Contract::Type(binding.ty.clone()));
+            }
+        }
+        let errors =
+            constant_capability_errors(&interface.module, &interface, &found, &mut constant_status);
+        if !errors.is_empty() {
+            return Err(errors);
+        }
     }
     // The checks below read a tree that typed, which a statement the parser or lowering
     // failed in is not.

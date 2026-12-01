@@ -55,14 +55,26 @@ use std::collections::HashMap;
 /// a later constraint over one of them is skipped, which can hide a second error
 /// in an already rejected program and cannot accept a program.
 pub(super) fn emit_node(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedInferError> {
+    emit_node_reading(expr, false, ctx)
+}
+
+/// [`emit_node`] in a position that reads the node's value where `reads` holds
+/// ([`Typing::subexpr_reading`]).
+pub(super) fn emit_node_reading(
+    expr: &mut Expr,
+    reads: bool,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
     let prev = ctx.enter_node(expr.node_id());
-    // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
-    // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
-    (expr.capabilities, expr.own_capabilities) = ctx.enter_node_capabilities(&expr.node);
+    ctx.enter_node_capabilities(&expr.node);
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    let result = stacker::maybe_grow(512 * 1024, 1024 * 1024, || emit_node_inner(expr, ctx));
-    ctx.leave_node_capabilities();
+    let result = stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+        emit_node_inner(expr, reads, ctx)
+    });
+    // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
+    // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
+    (expr.capabilities, expr.own_capabilities) = ctx.leave_node_capabilities();
     ctx.leave_node(prev);
     if result.is_err() {
         // A failed rule's selected calls report nothing, as a failed statement's waiting
@@ -76,7 +88,17 @@ pub(super) fn emit_node(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, Loc
 
 /// The body of [`emit_node`]: the actual per-node constraint emission. See the
 /// wrapper for the `current_node_id` bookkeeping.
-fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedInferError> {
+fn emit_node_inner(
+    expr: &mut Expr,
+    reads: bool,
+    ctx: &mut InferCtx,
+) -> Result<Type, LocatedInferError> {
+    // An annotation names the value at this position unless it is itself a place type, so a
+    // mutable variable mention under one reads (`src/ccl/design/mutability.md`, "A
+    // mutable variable read is an explicit operation"). The condition is the
+    // annotation's own shape and nothing narrower: reading the generator-source stamp
+    // off the term instead would make the rule depend on which stamp lowering used.
+    let reads = reads || expr.user_annotation.as_ref().is_some_and(|a| !a.is_place());
     // Compute the label before the mutable borrow so Case can pass it to emit_case. Only
     // the rule that reads it pays for it: a label spells the node's whole subtree, so one per
     // node is quadratic in the tree.
@@ -287,7 +309,7 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, ctx)?,
+        } => emit_let(binding, bound_expr, body, reads, ctx)?,
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -563,6 +585,14 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
         // over the placeholder (`Typing::stand_in`).
         TypedExprNode::Error => ctx.fresh(),
     };
+    // A mention of a mutable variable in a position that reads it records the read while it is
+    // under emission, on its own variable.
+    if reads
+        && let TypedExprNode::Var(name) = &expr.node
+        && ty.mut_value_type().is_some()
+    {
+        ctx.record_read(name);
+    }
 
     // User-annotation check: constrain_subtype the inferred type to the user's
     // annotation. Annotation wins on success; on conflict we surface
@@ -583,13 +613,10 @@ fn emit_node_inner(expr: &mut Expr, ctx: &mut InferCtx) -> Result<Type, LocatedI
             .user_annotation
             .clone()
             .expect("user_annotation is present");
-        // An annotation names the value at this position unless it is itself a place type, so a
-        // mutable variable mention under one reads (`src/ccl/design/mutability.md`, "A
-        // mutable variable read is an explicit operation"). The condition is the
-        // annotation's own shape and nothing narrower: reading the generator-source stamp
-        // off the term instead would make the rule depend on which stamp lowering used.
+        // A non-place annotation reads the value, which the mention it names recorded through
+        // `reads` above.
         if !annotation.is_place() {
-            ty = read_value(expr, &ty, ctx);
+            ty = ctx.read_value_type(&ty);
         }
         // A **concrete** function kind on the annotation is a *provenance stamp*:
         // lowering marks a data collection (a comprehension / `groupby`) with a
@@ -680,7 +707,9 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             // check `Bool`. The base can name a declared type parameter, which the
             // element sees as the opened one.
             let domain = ctx.refinement_domain(inner);
-            refinements.try_rewrite_each(|_, r| emit_bare_predicate(r, &domain, ctx))?;
+            refinements.try_rewrite_each(|_, r| {
+                ctx.in_written_type(|ctx| emit_bare_predicate(r, &domain, ctx))
+            })?;
             emit_annotation_predicates(inner, ctx)
         }
         // A codomain reading the binder is typed opened, with the binder in scope at the
@@ -1355,7 +1384,8 @@ pub(super) fn emit_apply<C: Typing>(
             ))));
         };
         let collection = match &argument.node {
-            TypedExprNode::Tuple(pair) if pair.len() == 2 => read_value(&pair[0], collection, ctx),
+            // The tuple's rule recorded reading the collection, or borrowing it.
+            TypedExprNode::Tuple(pair) if pair.len() == 2 => ctx.read_value_type(collection),
             _ => read_through(collection),
         };
         let key_ty = key_ty.clone();
@@ -1402,17 +1432,18 @@ pub(super) fn emit_apply<C: Typing>(
         // and a value is read ([`emit_tuple`]).
         (fn_ty, ctx.subexpr(argument)?)
     } else {
-        let raw_arg_ty = ctx.subexpr(argument)?;
         // A borrowed place passes as itself; `await_final` takes the variable whose final
         // value it awaits; every other argument is a value, which reads a place.
-        let arg_ty = if matches!(argument.node, TypedExprNode::Borrow(_))
-            || matches!(
+        let reads = !matches!(argument.node, TypedExprNode::Borrow(_))
+            && !matches!(
                 function.node,
                 TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
-            ) {
-            raw_arg_ty.clone()
+            );
+        let raw_arg_ty = ctx.subexpr_reading(argument, reads)?;
+        let arg_ty = if reads {
+            ctx.read_value_type(&raw_arg_ty)
         } else {
-            read_value(argument, &raw_arg_ty, ctx)
+            raw_arg_ty.clone()
         };
         // A method call's function is resolved here, the argument now typed: the receiver's
         // type picks the candidate that replaces the placeholder.
@@ -2000,8 +2031,7 @@ fn refine_result(
 /// read is an explicit operation"). Undereffed it meets the demand `fn_ty <: (x: d) ⇒
 /// result` as a mismatch, the relation relating a mutable variable only to another.
 fn emit_function<C: Typing>(function: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
-    let fn_ty = ctx.subexpr(function)?;
-    Ok(read_value(function, &fn_ty, ctx))
+    emit_value_read(function, ctx)
 }
 
 /// `domain`, a dependent tuple, read at `value`: the tuple whose component `𝑘` is read with each
@@ -2146,11 +2176,10 @@ pub(super) fn emit_tuple<C: Typing>(
         // Product fields store values read through either history kind. A call's argument
         // tuple is the one product a component may be a borrowed place in, which passes as
         // itself.
-        let ty = ctx.subexpr(e)?;
         let field = if matches!(e.node, TypedExprNode::Borrow(_)) {
-            ty
+            ctx.subexpr(e)?
         } else {
-            read_value(e, &ty, ctx)
+            emit_value_read(e, ctx)?
         };
         fields.insert(FieldKey::Index(i), field);
     }
@@ -2166,11 +2195,8 @@ pub(super) fn emit_record<C: Typing>(
     for entry in fs.iter_mut() {
         // Deref a bare mutable read to its value, as in `emit_tuple`: the field
         // takes the dereferenced type so no `Mut` appears in the record type.
-        let ty = ctx.subexpr(&mut entry.value)?;
-        fields.insert(
-            FieldKey::Name(entry.label.clone()),
-            read_value(&entry.value, &ty, ctx),
-        );
+        let field = emit_value_read(&mut entry.value, ctx)?;
+        fields.insert(FieldKey::Name(entry.label.clone()), field);
     }
     Ok(product(fields))
 }
@@ -2204,10 +2230,7 @@ pub(super) fn emit_expr_stmt<C: Typing>(
         Ok(())
     })?;
     // A statement continuation produces a value read.
-    {
-        let ty = ctx.subexpr(body)?;
-        Ok(read_value(body, &ty, ctx))
-    }
+    emit_value_read(body, ctx)
 }
 
 /// Type a `Defer` node: a fresh feed place. `let d = Defer in body` binds
@@ -2239,39 +2262,11 @@ pub(super) fn read_through(ty: &Type) -> Type {
 }
 
 /// Type a value position using the common history read. Writable argument positions
-/// and write targets preserve references; subtype constraints never perform the read.
+/// and write targets preserve references; subtype constraints never perform the read. A
+/// mutable variable `e` names is read, which its mention records ([`Typing::subexpr_reading`]).
 fn emit_value_read<C: Typing>(e: &mut Expr, ctx: &mut C) -> Result<Type, LocatedInferError> {
-    let ty = ctx.subexpr(e)?;
-    Ok(read_value(e, &ty, ctx))
-}
-
-/// The expression a body denotes, seen through the tail positions that carry their
-/// continuation's value: a tail reports a value where a mutable variable is read, so the
-/// place is no longer visible in the enclosing node's type, and anything asking about the
-/// place asks the term this walks to. The `let __output : 𝑇 = body in __output` binding
-/// [`crate::ccl::opaque_output`] puts at a lambda's tail denotes `body`.
-fn denoted_expr(e: &Expr) -> &Expr {
-    if let Some(body) = crate::ccl::opaque_output::output_body(e) {
-        return denoted_expr(body);
-    }
-    match &e.node {
-        TypedExprNode::Let { body, .. }
-        | TypedExprNode::MutDecl { body, .. }
-        | TypedExprNode::ExprStmt { body, .. } => denoted_expr(body),
-        _ => e,
-    }
-}
-
-/// `ty`, the type of `e`, read as a value ([`Typing::read_value_type`]). A read of the mutable
-/// variable `e` names requires `Read` of it, and of a transactional one `Transaction` too
-/// (`src/ccl/design/type-inference.md`, "Capability variables"), so this records the read.
-fn read_value<C: Typing>(e: &Expr, ty: &Type, ctx: &mut C) -> Type {
-    if ty.mut_value_type().is_some()
-        && let TypedExprNode::Var(name) = &denoted_expr(e).node
-    {
-        ctx.record_read(name, e);
-    }
-    ctx.read_value_type(ty)
+    let ty = ctx.subexpr_reading(e, true)?;
+    Ok(ctx.read_value_type(&ty))
 }
 
 /// A feed into `target` as a diagnostic names it: by the target's name, or as
@@ -2579,10 +2574,13 @@ pub(super) fn emit_aggregate<C: Typing>(
 /// monomorphically and shared (the pre-let-poly behavior). Generalization
 /// carries no use-count or generator condition — see
 /// [`should_generalize`](super::context::should_generalize).
+///
+/// A position reading the `let`'s value reads its body, which carries that value.
 pub(super) fn emit_let<C: Typing>(
     binding: &mut TypedBinding,
     bound_expr: &mut Expr,
     body: &mut Expr,
+    reads: bool,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let recoveries_before = ctx.recoveries();
@@ -2600,7 +2598,7 @@ pub(super) fn emit_let<C: Typing>(
         if declares_feed {
             ctx.declare_mutable(&binding.name, &binding.ty);
         }
-        ctx.subexpr(body)
+        ctx.subexpr_reading(body, reads)
     })?;
     // Lifting the body type out of the binder's scope must close it over the
     // binding (design §6.2) — see [`Typing::close_let_type`] for the per-mode
@@ -2955,14 +2953,23 @@ fn emit_let_bound<C: Typing>(
     reads_before: usize,
     ctx: &mut C,
 ) -> Result<LetBound, LocatedInferError> {
+    // Source initializers read values before checking annotations. Declaration and
+    // compiler parameter bindings retain the reference being introduced or borrowed.
+    let binds_value = !matches!(
+        bound_expr.node,
+        TypedExprNode::Defer | TypedExprNode::Abstract
+    ) && !binding.ty.is_place()
+        && binding.parameter_mode != crate::ccl::place::ParameterMode::Borrow;
     let opening = ctx.in_let_rhs(|ctx| {
         let opened = poly.map(|poly| ctx.open_poly(poly)).transpose()?;
         let assumptions = opened.as_ref().map_or(&[][..], |o| o.requires.as_slice());
         let rhs = if matches!(bound_expr.node, TypedExprNode::Error) {
             Err(None)
         } else {
-            ctx.with_assumptions(assumptions, |ctx| ctx.subexpr(bound_expr))
-                .map_err(Some)
+            ctx.with_assumptions(assumptions, |ctx| {
+                ctx.subexpr_reading(bound_expr, binds_value)
+            })
+            .map_err(Some)
         };
         Ok((rhs, opened))
     });
@@ -3035,17 +3042,10 @@ fn emit_let_bound<C: Typing>(
     } else {
         bound_ty
     };
-    // Source initializers read values before checking annotations. Declaration and
-    // compiler parameter bindings retain the reference being introduced or borrowed.
-    let bound_ty = if matches!(
-        bound_expr.node,
-        TypedExprNode::Defer | TypedExprNode::Abstract
-    ) || binding.ty.is_place()
-        || binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow
-    {
-        bound_ty
+    let bound_ty = if binds_value {
+        ctx.read_value_type(&bound_ty)
     } else {
-        read_value(bound_expr, &bound_ty, ctx)
+        bound_ty
     };
     // An exact annotation *is* what the binder binds at (below), so its refinement
     // predicates ride `binding.ty` to the post-inference wall. Type them here —
@@ -3390,8 +3390,7 @@ pub(super) fn emit_mut_decl<C: Typing>(
     // specializing it would duplicate the mutable variable.
     let body_ty = ctx.scoped_mut(&binding.name, &history, |ctx| {
         ctx.declare_mutable(&binding.name, &history);
-        let ty = ctx.subexpr(body)?;
-        Ok(read_value(body, &ty, ctx))
+        emit_value_read(body, ctx)
     })?;
     // The body type is returned as-is, *not* through `close_let_type`. A `let`'s
     // binder can be discharged into the lifted type because the binder simply *is*
@@ -3499,10 +3498,7 @@ pub(super) fn emit_begin<C: Typing>(
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
     ctx.transaction_body(valued, |ctx| {
-        ctx.in_transaction(|ctx| {
-            let ty = ctx.subexpr(body)?;
-            Ok(read_value(body, &ty, ctx))
-        })
+        ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
 }
 
@@ -5460,6 +5456,7 @@ fn returned_node(e: &Expr) -> NodeId {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+    use crate::ccl::capabilities::{Capabilities, CapabilitySet, Repr};
     use crate::ccl::{BinOpKind, CompareKind, Lit, TypedExpr};
     use std::rc::Rc;
 
@@ -5505,6 +5502,85 @@ mod review_tests {
             bound_count(&d2) > 0,
             "the second occurrence's domain must be constrained by the predicate \
              too — the memo hit skipped emission and left `d2` unbounded",
+        );
+    }
+
+    /// Whether a node's slot holds the empty set rather than a capability variable.
+    fn holds_empty_set(slot: &Capabilities) -> bool {
+        matches!(slot.repr(), Repr::Known(set) if set == &CapabilitySet::default())
+    }
+
+    /// A node nothing flows into holds the empty set and no capability variable: a literal under
+    /// a comparison records nothing, receives no call's edge and has no child holding a variable,
+    /// and the comparison over them, the root, holds none either, so the top level does nothing.
+    #[test]
+    fn a_node_nothing_reaches_holds_no_capability_variable() {
+        let mut expr = TypedExpr::binop(
+            TypedExpr::lit(Lit::Int(1)),
+            BinOpKind::Compare(CompareKind::Greater),
+            TypedExpr::lit(Lit::Int(0)),
+        );
+        let mut ctx = InferCtx::new(HashMap::new(), expr.node_id());
+        ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
+        emit_node(&mut expr, &mut ctx).expect("`1 > 0` types");
+        let empty =
+            |e: &Expr| holds_empty_set(&e.capabilities) && holds_empty_set(&e.own_capabilities);
+        assert!(
+            empty(&expr),
+            "the comparison holds the empty set, not a variable"
+        );
+        let mut children = 0;
+        expr.walk_children(|child| {
+            children += 1;
+            assert!(
+                empty(child),
+                "a literal holds the empty set, not a variable"
+            );
+        });
+        assert_eq!(children, 2);
+        assert!(ctx.top_level_capabilities().is_empty());
+    }
+
+    /// A mutable variable's mention records reading it while it is under emission, on its own
+    /// variables, and a mention no position reads holds none: a declaration reads its body `x`,
+    /// and `await_final` takes the variable whose final value it awaits.
+    #[test]
+    fn a_mention_holds_a_variable_only_where_a_position_reads_it() {
+        let emitted = |body: TypedExpr| {
+            let mut expr = TypedExpr::mut_decl(
+                "x",
+                crate::ccl::Occurrence::mint(),
+                Type::mutable(Type::Txn, Type::Base(BaseType::Int)),
+                TypedExpr::lit(Lit::Int(0)),
+                body,
+            );
+            let mut ctx = InferCtx::new(HashMap::new(), expr.node_id());
+            ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
+            // A transactional variable is run-owned: the root scope binds it, as a run does.
+            ctx.enter_run_owned(&expr);
+            emit_node(&mut expr, &mut ctx).expect("the declaration types");
+            let TypedExprNode::MutDecl { body, .. } = expr.node else {
+                unreachable!("a declaration stays one")
+            };
+            *body
+        };
+        let read = emitted(TypedExpr::var("x"));
+        for slot in [&read.capabilities, &read.own_capabilities] {
+            assert!(
+                matches!(slot.repr(), Repr::Var(_)),
+                "a mention a position reads holds its variables"
+            );
+        }
+        let awaited = emitted(TypedExpr::apply(
+            TypedExpr::var("x"),
+            TypedExpr::builtin(crate::ccl::Builtin::AwaitFinal),
+        ));
+        let TypedExprNode::Apply { argument, .. } = &awaited.node else {
+            unreachable!("an application stays one")
+        };
+        assert!(
+            holds_empty_set(&argument.capabilities) && holds_empty_set(&argument.own_capabilities),
+            "a mention no position reads holds the empty set"
         );
     }
 }

@@ -327,12 +327,19 @@ a user's `` `some `` builds that module's own tag.
   binding's result, so an importer's read reports the same reason.
 - **A `def` whose body is a constant over its parameters may be called in a constant.**
   `settle_constants` reads each `def` too (`LoweringContext::const_function`): its parameters are
-  `ConstParam`s, its local `=` bindings and its value are terms over them, and it states no clause
-  and takes no `Mut` parameter. A call in a constant substitutes its arguments' terms into the
-  function's (`ConstFunction::applied`), so `plus(4)` and `5` reach one type. A call of a function
-  that may not be called reports the cached reason at the call (`Refused::of_function`), and the
-  interface records each public `def`'s result, read through `m::f` or a `use` name with the
-  importer's `const` arguments substituted.
+  `ConstParam`s, its local `=` bindings and its value are terms over them, and it takes no `Mut`
+  parameter. A call in a constant substitutes its arguments' terms into the function's
+  (`ConstFunction::applied`), so `plus(4)` and `5` reach one type. A call of a function that may
+  not be called reports the cached reason at the call (`Refused::of_function`), and the interface
+  records each public `def`'s result, read through `m::f` or a `use` name with the importer's
+  `const` arguments substituted.
+- **A function a constant calls requires and causes nothing, as inference infers it.** Lowering
+  records each read that requires a constant with every function its term calls
+  (`RequiredConstant`). Once the module's inference has run, its check refuses such a read at the
+  read when a function it calls states a requirement or an effect in its contract
+  (`constant_capability_errors`), and records what each public `def` and constant calls, for the
+  checks of the modules that read them. The root of a compiled program is checked the same way
+  against the linked program's inference.
 - **A type parameter is an alias of a declared `Type::Param`** from its statement down, as a `def`'s
   is, and binds no `let` (`LoweringContext::declare_type_parameter`). The interface records its
   bound and its default. A `run` statement's type arguments are lowered ahead of the module's

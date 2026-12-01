@@ -1125,7 +1125,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, ctx)?,
+        } => emit_let(binding, bound_expr, body, false, ctx)?,
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")

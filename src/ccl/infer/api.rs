@@ -177,6 +177,13 @@ pub struct TypeInferenceContext {
     /// The expression statements [`infer`] found to cause nothing, which the compile reports
     /// once the checks that diagnose a statement more precisely have run.
     pub(crate) inert: Vec<LocatedInferError>,
+
+    /// The binders of the root's own functions a constant calls, whose schemes [`infer`] notes
+    /// in [`Self::root_schemes`], as a module check notes its reported bindings'.
+    pub(crate) root_reported: HashSet<Name>,
+
+    /// The scheme each generalized binder in [`Self::root_reported`] is bound at.
+    pub(crate) root_schemes: super::NotedSchemes,
 }
 
 /// RAII guard returned by [`TypeInferenceContext::enter_scope`].
@@ -391,6 +398,9 @@ pub enum InferError {
     CapabilityBeyondBound { item: String },
     /// A body requiring or causing `item` beyond its definition's `only` clause.
     CapabilityBeyondClause { item: String },
+    /// A written type's refinement predicate causing `item`: a type causes nothing
+    /// (`docs/chl-spec.md`, "6.4 Refinement syntax").
+    PredicateCauses { item: String },
     /// An instance's function requiring or causing `item` beyond its trait's signature
     /// (`docs/chl-spec.md`, "Effects in traits"). `compiler` is set for a compiler trait's
     /// signature, which a program writes nowhere and which takes no associated type.
@@ -1203,6 +1213,7 @@ impl InferError {
             | InferError::CapabilityNotStated { .. }
             | InferError::CapabilityBeyondBound { .. }
             | InferError::CapabilityBeyondClause { .. }
+            | InferError::PredicateCauses { .. }
             | InferError::ClauseNamesNoVariable { .. }
             | InferError::CapabilityBeyondSignature { .. }
             | InferError::NestedTransaction { .. }
@@ -1721,6 +1732,11 @@ impl std::fmt::Debug for InferError {
             InferError::CapabilityBeyondBound { item } => write!(
                 f,
                 "this has `{item}`, which the bound of the clause variable it reaches takes away"
+            ),
+            InferError::PredicateCauses { item } => write!(
+                f,
+                "this causes `{item}` inside a refinement predicate, which is part of a type and \
+                 causes nothing"
             ),
             InferError::ClauseNamesNoVariable { item, .. } => write!(
                 f,
@@ -2539,6 +2555,7 @@ pub fn infer(
         expr,
         &ctx.source_types,
         &ctx.instances,
+        &ctx.root_reported,
         &ctx.root_public,
         &ctx.marks,
     );
@@ -2554,8 +2571,9 @@ pub fn infer(
             crate::ccl::symbolic::symbolic_typed(expr)
         );
     }
-    let (ty, inert) = ty?;
+    let (ty, inert, schemes) = ty?;
     ctx.inert = inert;
+    ctx.root_schemes = schemes;
     // Every call's arity is checked, so its argument list is the tuple it passes from here on.
     expr.erase_argument_lists();
     // Read while the annotations that state each parameter's domain are still there.

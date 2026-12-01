@@ -344,6 +344,116 @@ fn feed_borrows_keep_effects_and_reads_are_values(
     assert_eq!(clauses_of(code, member), expected);
 }
 
+/// A function ending in a mutable variable reads it, whatever `let`s come before the mention
+/// (`docs/chl-spec.md`, "8.3 Reads").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_mention(indoc! {"
+    pub def peek():
+        stock
+"})]
+#[case::a_mention_after_a_let(indoc! {"
+    pub def peek():
+        y = 1
+        stock
+"})]
+fn a_function_ending_in_a_variable_reads_it(#[case] code: &str) {
+    assert_eq!(
+        clauses_of(code, "peek"),
+        "requires Transaction, ReadTxn(Module::*)"
+    );
+}
+
+/// A written type's refinement predicate that reads a transactional variable makes the type one
+/// per version, so the function it stands in requires a transaction to supply the version, in
+/// every position and whatever the body holds. The type grants no access, so the function does
+/// not read the variable (`src/ccl/design/type-inference.md`, "Capabilities on every
+/// expression").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_parameter_and_a_body_holding_no_variable(indoc! {"
+    pub def f(n: {Int where _ < stock}) => Int:
+        0
+"})]
+#[case::a_parameter_and_a_body_mentioning_it(indoc! {"
+    pub def f(n: {Int where _ < stock}) => Int:
+        n
+"})]
+#[case::a_parameter_and_a_body_holding_a_variable(indoc! {"
+    pub def f(n: {Int where _ < stock}) => Int:
+        apply(\\y -> y, 0)
+"})]
+#[case::a_let(indoc! {"
+    pub def f(m: {Int where _ < stock}) => Int:
+        k: {Int where _ < stock} = m
+        k
+"})]
+fn a_type_reading_a_transactional_variable_requires_a_transaction(#[case] code: &str) {
+    assert_eq!(clauses_of(code, "f"), "requires Transaction");
+}
+
+/// A `with begin():` block supplies the version a call's parameter types read.
+#[test]
+fn a_block_supplies_the_version_of_a_parameter_type() {
+    let code = indoc! {"
+        pub def gated(n: {Int where _ < stock or True}) => Int:
+            0
+        pub def caller():
+            with begin():
+                stock := gated(1)
+    "};
+    assert_eq!(
+        clauses_of(code, "caller"),
+        "causes RunTransaction, WriteTxn(Module::*)"
+    );
+}
+
+/// A written type's refinement predicate that reads an induction variable reads it where the type
+/// stands, as a read in the body does, so a public function's parameter type may not.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_parameter(indoc! {"
+    t := 0
+    pub def g(n: {Int where _ <= t or True}) => Int:
+        n
+"})]
+#[case::a_let(indoc! {"
+    t := 0
+    pub def g(m: Int) => Int:
+        k: {Int where _ <= t or True} = m
+        k
+"})]
+fn a_type_reading_an_induction_variable_reads_it(#[case] code: &str) {
+    let errors = errors_of(&format!("{PRELUDE}\n{code}"));
+    assert!(
+        errors.contains("`g` is public and its type has `Read(t)`"),
+        "{errors}"
+    );
+}
+
+/// A type causes nothing, so a refinement predicate that does is refused at what it causes.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_parameter(indoc! {"
+    pub def f(n: {Int where _ < taken(1) or True}) => Int:
+        0
+"})]
+#[case::a_let(indoc! {"
+    pub def f(m: Int) => Int:
+        k: {Int where _ < taken(1) or True} = m
+        k
+"})]
+fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
+    let errors = errors_of(&format!("{PRELUDE}\n{code}"));
+    assert!(
+        errors.contains(
+            "this causes `WriteTxn(stock)` inside a refinement predicate, which is part of a type \
+             and causes nothing"
+        ),
+        "{errors}"
+    );
+}
+
 /// A function whose capabilities are what a function argument's are is polymorphic in them, and
 /// its contract names each part a written clause leaves open (`docs/chl-spec.md`, "Writing
 /// requirements and effects").
@@ -377,7 +487,7 @@ fn feed_borrows_keep_effects_and_reads_are_values(
         pub def keep(f, x: Int):
             x
     "},
-    "pub keep: forall (A) (A, Int) => Int  # callable in a constant"
+    "pub keep: forall (A) (A, Int) => Int"
 )]
 #[case::a_returned_function(
     indoc! {"

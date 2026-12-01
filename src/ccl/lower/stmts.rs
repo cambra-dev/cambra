@@ -1317,7 +1317,9 @@ pub(super) fn lower_middle_stmt(
                         .expect("each `const param` is recorded before the module lowers")
                         .clone();
                     let default = match default {
-                        Some(default) => match ctx.const_term(default, stmt.span.start) {
+                        Some(default) => match ctx.required_const(default.span, |ctx| {
+                            ctx.const_term(default, stmt.span.start)
+                        }) {
                             Ok(term) => Some(term),
                             Err(constants::Refused(Some(error))) => return Err(error),
                             // A member of a module with errors of its own: the parameter
