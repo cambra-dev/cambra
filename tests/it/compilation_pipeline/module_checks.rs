@@ -1144,28 +1144,3 @@ fn a_binding_of_an_unresolved_parameter_type_has_no_contract_in_a_failed_module(
     assert!(interface.contains("pub healthy:"), "{interface}");
     assert!(!interface.contains("pub y:"), "{interface}");
 }
-
-/// A refused projected borrow covers the path it lends, `s.a`, not the root `s` alone.
-#[test]
-fn a_projected_borrow_refusal_spans_the_lent_path() {
-    let source = indoc! {"
-        def bump(c: Mut(Int)):
-            c += 1
-        s := (a=1)
-        bump(&s.a)
-        s.a
-    "};
-    let program = program(source, &[]);
-    let Err(errors) = check_program(&mut GlobalContext::default(), &program) else {
-        panic!("expected the projected borrow to be refused");
-    };
-    let messages: Vec<String> = errors.errors.iter().map(|e| e.message()).collect();
-    let refusal = errors
-        .errors
-        .iter()
-        .find(|e| e.message().contains("lends part of `s`"))
-        .unwrap_or_else(|| panic!("no projected-borrow refusal in {messages:?}"));
-    let span = refusal.span().expect("an inference error has a span");
-    let text = &source[span.start..span.end];
-    assert!(text.contains("s.a"), "the refusal spans {text:?}");
-}

@@ -1271,6 +1271,23 @@ fn a_function_writing_through_a_mut_parameter() {
 }
 
 #[test]
+fn projected_loans_preserve_identity_and_siblings() {
+    agree(indoc! {r#"
+        def swap(a: Mut(Int), b: Mut(Int)):
+            saved = a
+            a := b
+            b := saved
+        def edit(p: Mut({a: Int, b: Int})):
+            swap(&p.a, &p.b)
+            p.a += 2
+        r: Mut({p: {a: Int, b: Int}, q: Int}) := (p=(a=2,b=5),q=9)
+        edit(&r.p)
+        out = test_sink()
+        out << r
+    "#});
+}
+
+#[test]
 fn projected_writes_preserve_siblings_and_snapshots() {
     agree(indoc! {r#"
         r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)

@@ -1907,6 +1907,52 @@ fn substitute_floating_lets(
         })
 }
 
+/// Rewrite `await_final(p)` where `p` stands for the projected loan `place`, which substitution
+/// has replaced by a read of the path from the root: the final value of the root, then the
+/// path (`await_final(r.a)` is `await_final(r).a`). A read of the path is a value, and
+/// `await_final` takes the place.
+fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
+    expr.walk_children_mut(|child| await_final_of_the_root(child, place));
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return;
+    };
+    if !matches!(
+        function.node,
+        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+    ) {
+        return;
+    }
+    // The argument is the path's read: one application per step, down to the root. Its index
+    // terms are the substituted copies, reused for the read after `await_final`.
+    let mut read = &**argument;
+    let mut keys: Vec<&Expr> = Vec::new();
+    for step in place.path.iter().rev() {
+        let TypedExprNode::Apply { argument, function } = &read.node else {
+            return;
+        };
+        read = match step {
+            crate::ccl::place::Projection::Index(_) => {
+                keys.push(argument);
+                function
+            }
+            crate::ccl::place::Projection::Field { .. } => argument,
+        };
+    }
+    if !matches!(&read.node, TypedExprNode::Var(name) if *name == place.root) {
+        return;
+    }
+    let Some(root_ty) = place.root_ty.as_deref() else {
+        return;
+    };
+    let value_ty = root_ty.read_value_type().clone();
+    let awaited = Expr::builtin(crate::ccl::Builtin::AwaitFinal)
+        .with_ty(Type::fun(root_ty.clone(), value_ty.clone()));
+    let finished =
+        Expr::apply(Expr::var(&place.root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
+    let mut keys = keys.into_iter().rev().map(Expr::clone_preserving_ids);
+    *expr = place.read_path(finished, |_| keys.next().expect("one key per index"));
+}
+
 /// `body[param := value]`: bound to it where `value` is a computation `body` reads more than
 /// once, and substituted otherwise.
 ///
@@ -1918,7 +1964,17 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) => place.whole_term(value.ty),
+        TypedExprNode::Borrow(place) if place.is_whole() => {
+            place.read_term(&value.ty, crate::ccl::Ids::Kept)
+        }
+        TypedExprNode::Borrow(_) => {
+            let TypedExprNode::Borrow(place) = &value.node else {
+                unreachable!("matched a borrow")
+            };
+            let mut reduced = substitute(body, &param.name, &value);
+            await_final_of_the_root(&mut reduced, place);
+            return reduced;
+        }
         node => Expr { node, ..value },
     };
     if matches!(value.node, TypedExprNode::Lambda { .. }) {
