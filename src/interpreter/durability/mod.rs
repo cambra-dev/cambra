@@ -159,8 +159,6 @@
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.
-//! - A constructor's tag encodes its declaration as this process's `DeclId`, so a record decodes
-//!   only in the process that wrote it.
 
 // Only tests start a durable run: no command line or server opens a store yet.
 #![cfg_attr(
@@ -329,6 +327,11 @@ impl DurableRun {
     /// holder a release can reach ([`visit_holders`]). Each root's capture starts with whether
     /// the sink's record says a run sent the root's output its terminal answer
     /// ([`Capture::sent_terminal`]).
+    ///
+    /// A record names a constructor's declaration by its fingerprint, and decoding it finds the
+    /// declaration among those this process has compiled (`crate::ccl::nominal::by_fingerprint`).
+    /// Compiling the program that built `roots` registers every declaration its records name, so
+    /// the compile comes before the start.
     ///
     /// The first pass installs every recorded breaker's state. The second releases each input of
     /// a recorded breaker at the guard the breaker had released to it, and the third releases each
