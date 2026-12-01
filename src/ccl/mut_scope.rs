@@ -55,17 +55,15 @@ impl Muts {
     }
 
     fn insert(&mut self, binding: &TypedBinding) {
-        use crate::ccl::{Type, place::ParameterMode};
+        use crate::ccl::place::ParameterMode;
         let ty = binding.annotation_ty().unwrap_or(&binding.ty);
         let captured = ty
             .as_place()
             .is_some_and(|place| place.kind.allows_captured_writes())
             || (binding.parameter_mode == ParameterMode::Borrow
                 && match ty.history_parts() {
-                    Some((domain, _, _)) => {
-                        matches!(domain, Type::Hole | Type::Infer(_) | Type::Undetermined(_))
-                    }
-                    None => matches!(ty, Type::Hole | Type::Infer(_) | Type::Undetermined(_)),
+                    Some((domain, _, _)) => domain.is_unresolved(),
+                    None => ty.is_unresolved(),
                 });
         self.vars.insert(binding.name.clone(), captured);
     }

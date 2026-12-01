@@ -89,6 +89,11 @@ impl<H: Handle, S: Default> Table<H, S> {
         }
     }
 
+    fn has_state(&self, solver: SolverId, handle: &H) -> bool {
+        handle.home().is_some_and(|home| home.solver == solver)
+            || self.foreign.contains_key(&handle.key())
+    }
+
     fn get_mut(&mut self, solver: SolverId, handle: &H) -> &mut S {
         match handle.home() {
             Some(home) if home.solver == solver => &mut self.owned[home.slot as usize],
@@ -145,6 +150,8 @@ pub trait Vars {
     fn run_mut(&mut self) -> Option<&mut Solver>;
     /// What has been recorded on the kind `var` ([`Solver::funkind_state`]).
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState;
+    /// Whether this kind has private state in which its cached answers can live.
+    fn funkind_has_state(&self, var: &FunKindVar) -> bool;
     /// [`Solver::funkind_facts`].
     fn funkind_facts(&self) -> u64;
     /// [`Solver::funkind_names`].
@@ -188,6 +195,9 @@ impl Vars for Solver {
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
         Solver::funkind_state(self, var)
     }
+    fn funkind_has_state(&self, var: &FunKindVar) -> bool {
+        self.funkinds.has_state(self.id, var)
+    }
     fn funkind_facts(&self) -> u64 {
         self.funkind_facts
     }
@@ -215,6 +225,9 @@ impl Vars for Closed {
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
         assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
         &self.unrecorded_kind
+    }
+    fn funkind_has_state(&self, _: &FunKindVar) -> bool {
+        false
     }
     fn funkind_facts(&self) -> u64 {
         0

@@ -2535,6 +2535,7 @@ fn check_modules(
             &check.params,
             &wanted,
             &public,
+            contracts_of == Some(check.file),
         );
         blame.derive(&derivation.into_log(), Phase::Infer);
         let before = &checked.before;

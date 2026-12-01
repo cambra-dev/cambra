@@ -1898,34 +1898,121 @@ impl Closer {
         Rc::clone(self.kinds.entry(k.uid).or_insert_with(|| k.closed()))
     }
 
-    /// Close the types a known capability set holds: what it raises.
+    /// Close the types a capability holds, including ordering operands and nested sets.
+    pub(super) fn capability(
+        &mut self,
+        item: &mut crate::ccl::capabilities::Capability,
+        memo: &PredMemo,
+    ) {
+        use crate::ccl::capabilities::{Capability, Effect};
+        match item {
+            Capability::Causes(Effect::Raise(raised)) => self.ty(&mut raised.ty, memo),
+            Capability::Requires(requirement) => {
+                let before = self.closed;
+                let mapped = requirement.map_ordering(|order| {
+                    self.ty(&mut order.positions, memo);
+                    if let Some(iter) = &mut order.iter {
+                        self.ty(iter, memo);
+                    }
+                    self.capabilities(&mut order.capabilities, memo);
+                });
+                if self.closed != before {
+                    *requirement = mapped;
+                }
+            }
+            Capability::Every(every) => {
+                every.except = self.capability_items(std::mem::take(&mut every.except), memo);
+            }
+            Capability::Param(param) => {
+                param.except = self.capability_items(std::mem::take(&mut param.except), memo);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::mutable_key_type)]
+    fn capability_items(
+        &mut self,
+        items: BTreeSet<crate::ccl::capabilities::Capability>,
+        memo: &PredMemo,
+    ) -> BTreeSet<crate::ccl::capabilities::Capability> {
+        items
+            .into_iter()
+            .map(|mut item| {
+                self.capability(&mut item, memo);
+                item
+            })
+            .collect()
+    }
+
     fn capabilities(
         &mut self,
         capabilities: &mut crate::ccl::capabilities::Capabilities,
         memo: &PredMemo,
     ) {
-        use crate::ccl::capabilities::{Capabilities, Effect, Repr};
-        let Repr::Known(set) = capabilities.repr() else {
-            return;
-        };
-        if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_))) {
-            return;
-        }
-        let mut set = set.clone();
+        use crate::ccl::capabilities::{Capabilities, Repr};
         let before = self.closed;
-        set.causes = std::mem::take(&mut set.causes)
-            .into_iter()
-            .map(|e| match e {
-                Effect::Raise(mut raised) => {
-                    self.ty(&mut raised.ty, memo);
-                    Effect::Raise(raised)
+        match capabilities.repr() {
+            Repr::Known(set) => {
+                let mut set = set.clone();
+                self.capability_set(&mut set, memo);
+                if self.closed != before {
+                    *capabilities = Capabilities::known(set);
                 }
-                e => e,
+            }
+            Repr::Written(written) => {
+                let mut written = written.clone();
+                self.capability_set(&mut written.set, memo);
+                if self.closed != before {
+                    *capabilities = Capabilities::written(written);
+                }
+            }
+            Repr::Var(_) => {}
+        }
+    }
+
+    fn capability_set(
+        &mut self,
+        set: &mut crate::ccl::capabilities::CapabilitySet,
+        memo: &PredMemo,
+    ) {
+        use crate::ccl::capabilities::Capability;
+        set.requires = std::mem::take(&mut set.requires)
+            .into_iter()
+            .map(|r| {
+                let mut item = Capability::Requires(r);
+                self.capability(&mut item, memo);
+                let Capability::Requires(r) = item else {
+                    unreachable!()
+                };
+                r
             })
             .collect();
-        if self.closed != before {
-            *capabilities = Capabilities::known(set);
-        }
+        set.causes = std::mem::take(&mut set.causes)
+            .into_iter()
+            .map(|e| {
+                let mut item = Capability::Causes(e);
+                self.capability(&mut item, memo);
+                let Capability::Causes(e) = item else {
+                    unreachable!()
+                };
+                e
+            })
+            .collect();
+        set.params = std::mem::take(&mut set.params)
+            .into_iter()
+            .map(|mut param| {
+                param.except = self.capability_items(param.except, memo);
+                param
+            })
+            .collect();
+        set.tops = std::mem::take(&mut set.tops)
+            .into_iter()
+            .map(|mut every| {
+                every.except = self.capability_items(every.except, memo);
+                every
+            })
+            .collect();
     }
 
     /// Close every type slot and capability slot of `expr` and of each term under it.
@@ -5282,6 +5369,30 @@ mod clone_probe {
 #[cfg(test)]
 mod tests {
     use crate::ccl::infer::solver::Solver;
+    #[test]
+    fn closing_a_requirement_closes_both_ordering_operands() {
+        use crate::ccl::capabilities::{Capabilities, Capability, Requirement};
+        use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::provenance::NodeId;
+        let solver = &mut Solver::new();
+        let ty = crate::ccl::infer::solver::fresh_var(solver, 0);
+        let mut item = Capability::Requires(Requirement::orderable_if_required_by(
+            ty.clone(),
+            Capabilities::none(),
+            NodeId::PLACEHOLDER,
+            NodeId::PLACEHOLDER,
+            Some(ty),
+            Vec::new(),
+        ));
+        super::Closer::default().capability(&mut item, &PredMemo::replacing());
+        let Capability::Requires(r) = item else {
+            unreachable!()
+        };
+        let order = r.ordering().unwrap();
+        assert!(matches!(order.positions, Type::Undetermined(_)));
+        assert_eq!(order.iter.as_ref(), Some(&order.positions));
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "ordering invariant")]

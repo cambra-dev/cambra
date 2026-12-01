@@ -3612,9 +3612,8 @@ pub fn refinement_free_vars(r: &crate::ccl::Refinement) -> BTreeSet<Binder> {
     crate::ccl::free_names::names_in_refinement(r)
 }
 
-/// Whether `ty`'s structural skeleton contains an unresolved [`Type::Infer`]
-/// leaf — the negation of **concrete** for the one variant that survives
-/// solving ([`Type`]). This is the per-type dual of `check_fully_typed`'s
+/// Whether `ty`'s structural skeleton contains an unresolved variable
+/// ([`Type::is_unresolved_variable`]). This is the per-type dual of `check_fully_typed`'s
 /// whole-program scan, for invariant assertions at pass boundaries. It walks the type skeleton only — a `Refinement`'s predicate is
 /// a term, not a type, and is not descended into (an `Infer` embedded in a
 /// predicate cast is out of scope and would need a term walk).
@@ -3625,7 +3624,7 @@ pub fn refinement_free_vars(r: &crate::ccl::Refinement) -> BTreeSet<Binder> {
 /// [`InferError::UnresolvedBoundedHole`](crate::ccl::infer::InferError::UnresolvedBoundedHole),
 /// not by this test.
 pub fn type_contains_infer(ty: &Type) -> bool {
-    ty.holds_type(&|ty| matches!(ty, Type::Infer(_) | Type::BarrierVar(_)))
+    ty.holds_type(&Type::is_unresolved_variable)
 }
 
 /// Every stored dependent function in `ty` whose codomain still references its

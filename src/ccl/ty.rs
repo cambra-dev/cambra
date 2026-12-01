@@ -277,7 +277,7 @@ impl<T> IntoIterator for TagMap<T> {
 /// theorem, so it is watched instead of assumed: `types_agree_modulo_unread`
 /// compares openness, and an `Open` that escaped onto a node surfaces there as a
 /// disagreement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Openness {
     /// These arms and no others. The default, and what every sum *value* has.
     #[default]
@@ -991,7 +991,9 @@ impl FunKindVar {
             return pin;
         }
         let pin = go(vars, self, now, &mut std::collections::HashSet::new());
-        *vars.funkind_state(self).resolved_at.borrow_mut() = Some((now, pin.clone()));
+        if vars.funkind_has_state(self) {
+            *vars.funkind_state(self).resolved_at.borrow_mut() = Some((now, pin.clone()));
+        }
         pin
     }
 
@@ -1230,11 +1232,13 @@ impl FunKindVar {
             &mut positions,
         );
         let result = positions.get(w).copied();
-        *vars.funkind_state(self).binder_positions_at.borrow_mut() = Some(BinderPositions {
-            facts,
-            names,
-            positions,
-        });
+        if vars.funkind_has_state(self) {
+            *vars.funkind_state(self).binder_positions_at.borrow_mut() = Some(BinderPositions {
+                facts,
+                names,
+                positions,
+            });
+        }
         result
     }
 
@@ -1274,7 +1278,10 @@ impl FunKindVar {
             kinds: reached.iter().map(Rc::downgrade).collect(),
             binders_at: RefCell::new(None),
         });
-        *vars.funkind_state(self).component_at.borrow_mut() = Some((now, Rc::clone(&component)));
+        if vars.funkind_has_state(self) {
+            *vars.funkind_state(self).component_at.borrow_mut() =
+                Some((now, Rc::clone(&component)));
+        }
         component
     }
 
@@ -1370,7 +1377,7 @@ impl SharedHoleMint {
 /// `PiRef { component: Some(𝑗) }`, as it reads a parameter list's parameter `𝑗`. The names are
 /// opening addresses and display spellings, as a [`Type::Family`]'s binders' are.
 /// See `src/ccl/design/type-inference.md`, "A lambda's parameters".
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FunBinder {
     /// The codomain reads nothing of the input.
     None,
@@ -4372,7 +4379,19 @@ impl Type {
     /// a type derived from a placeholder is a guess, and `Hole` is the answer
     /// inference can still fill.
     pub fn is_unresolved(&self) -> bool {
-        matches!(self, Type::Hole | Type::Infer(_))
+        self.is_unresolved_variable()
+            || matches!(
+                self,
+                Type::Hole | Type::SharedHole(_) | Type::BoundedHole(_)
+            )
+    }
+
+    /// An unresolved type variable, whether its run is still active or has closed it.
+    pub fn is_unresolved_variable(&self) -> bool {
+        matches!(
+            self,
+            Type::Infer(_) | Type::BarrierVar(_) | Type::Undetermined(_)
+        )
     }
 
     /// [`Self::fun_like`], returning [`Type::Hole`] when either side is unresolved.
@@ -5099,17 +5118,7 @@ impl Type {
     /// set. Answering "unresolved" instead abstains, which costs a refusal this has no
     /// measured caller for and never costs correctness.
     pub fn holds_an_unresolved_position(&self) -> bool {
-        self.holds_type(&|ty| {
-            matches!(
-                ty,
-                Type::Infer(_)
-                    | Type::Hole
-                    | Type::SharedHole(_)
-                    | Type::BoundedHole(_)
-                    | Type::BarrierVar(_)
-                    | Type::Refinement(..)
-            )
-        })
+        self.holds_type(&|ty| ty.is_unresolved() || matches!(ty, Type::Refinement(..)))
     }
 
     /// Every term this type or any of its nested type children holds, in pre-order: each
@@ -6012,6 +6021,287 @@ impl Ord for Refinement {
             return std::cmp::Ordering::Equal;
         }
         cmp_term_modulo_ty_slots(&self.normal(), &other.normal())
+    }
+}
+
+/// Structural order used only to compare a nominal instance named by a term. It distinguishes
+/// precisely the fields type equality reads, not the fields a hash happens to include.
+/// Variable identities participate only at positions whose equality is identity-based.
+pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
+    use Type::*;
+    use std::cmp::Ordering::Equal;
+    fn rank(t: &Type) -> u8 {
+        match t {
+            Base(_) => 0,
+            UIntRange(_) => 1,
+            Fun { .. } => 2,
+            Tuple(_) => 3,
+            OpenTuple(_) => 4,
+            DepTuple(_) => 5,
+            Record(_) => 6,
+            Variant(..) => 7,
+            Refinement(..) => 8,
+            Hole => 9,
+            SharedHole(_) => 10,
+            BoundedHole(_) => 11,
+            BarrierVar(_) => 12,
+            Infer(_) => 13,
+            Undetermined(_) => 14,
+            DataSource(_) => 15,
+            ChanDom(..) => 16,
+            Txn => 17,
+            History { .. } => 18,
+            WitnessRef(_) => 19,
+            WitnessProjection(_) => 20,
+            Param(_) => 21,
+            FamilyApp(_) => 22,
+            Family { .. } => 23,
+            Poly(_) => 24,
+            Nominal(..) => 25,
+            Split { .. } => 26,
+        }
+    }
+    match (a, b) {
+        (Base(a), Base(b)) => a.cmp(b),
+        (UIntRange(a), UIntRange(b)) => a.cmp(b),
+        (
+            Fun {
+                binder: a,
+                fun_kind: ak,
+                domain: ad,
+                codomain: ac,
+                capabilities: ae,
+            },
+            Fun {
+                binder: b,
+                fun_kind: bk,
+                domain: bd,
+                codomain: bc,
+                capabilities: be,
+            },
+        ) => a
+            .cmp(b)
+            .then_with(|| cmp_type_for_term(ad, bd))
+            .then_with(|| cmp_type_for_term(ac, bc))
+            .then_with(|| cmp_fun_kind_for_term(ak, bk))
+            .then_with(|| cmp_capabilities_for_term(ae, be)),
+        (Tuple(a), Tuple(b)) | (OpenTuple(a), OpenTuple(b)) => cmp_type_lists_for_term(a, b),
+        (DepTuple(a), DepTuple(b)) => cmp_labeled_types_for_term(a, b),
+        (Record(a), Record(b)) => cmp_labeled_types_for_term(a, b),
+        (Variant(a, ao), Variant(b, bo)) => {
+            ao.cmp(bo).then_with(|| cmp_labeled_types_for_term(a, b))
+        }
+        (Refinement(a, ap), Refinement(b, bp)) => cmp_type_for_term(a, b).then_with(|| {
+            let mut ap = ap.iter().collect::<Vec<_>>();
+            let mut bp = bp.iter().collect::<Vec<_>>();
+            ap.sort();
+            bp.sort();
+            ap.cmp(&bp)
+        }),
+        (Hole, Hole) | (Txn, Txn) => Equal,
+        (SharedHole(a), SharedHole(b)) => a.cmp(b),
+        (BoundedHole(a), BoundedHole(b)) => cmp_type_for_term(a, b),
+        (BarrierVar(a), BarrierVar(b)) => a.uid.cmp(&b.uid),
+        (Infer(a), Infer(b)) => a.uid.cmp(&b.uid),
+        (Undetermined(a), Undetermined(b)) => a.cmp(b),
+        (DataSource(a), DataSource(b)) => a.cmp(b),
+        (ChanDom(a, _), ChanDom(b, _)) => a.cmp(b),
+        (
+            History {
+                function: a,
+                history_kind: ak,
+            },
+            History {
+                function: b,
+                history_kind: bk,
+            },
+        ) => ak.cmp(bk).then_with(|| cmp_type_for_term(a, b)),
+        (WitnessRef(a), WitnessRef(b)) => a.cmp(b),
+        (WitnessProjection(a), WitnessProjection(b)) => a
+            .position
+            .cmp(&b.position)
+            .then_with(|| cmp_term_modulo_ty_slots(&a.normal(), &b.normal())),
+        (Param(a), Param(b)) => a.cmp(b),
+        (FamilyApp(a), FamilyApp(b)) => a
+            .param
+            .cmp(&b.param)
+            .then_with(|| a.args.len().cmp(&b.args.len()))
+            .then_with(|| {
+                first_unequal(
+                    a.args
+                        .iter()
+                        .zip(&b.args)
+                        .map(|(x, y)| cmp_term_modulo_ty_slots(&x.term, &y.term)),
+                )
+            }),
+        (
+            Family {
+                binders: a,
+                body: ab,
+            },
+            Family {
+                binders: b,
+                body: bb,
+            },
+        ) => cmp_labeled_types_for_term(a, b).then_with(|| cmp_type_for_term(ab, bb)),
+        (Poly(a), Poly(b)) => cmp_type_for_term(&a.body, &b.body)
+            .then_with(|| a.params.len().cmp(&b.params.len()))
+            .then_with(|| {
+                first_unequal(a.params.iter().zip(&b.params).map(|(x, y)| {
+                    x.param
+                        .cmp(&y.param)
+                        .then_with(|| cmp_kind_for_term(&x.kind, &y.kind))
+                }))
+            })
+            .then_with(|| a.requires.len().cmp(&b.requires.len()))
+            .then_with(|| {
+                first_unequal(
+                    a.requires
+                        .iter()
+                        .zip(&b.requires)
+                        .map(|(x, y)| cmp_trait_for_term(x, y)),
+                )
+            }),
+        (Nominal(a, aa), Nominal(b, ba)) => a
+            .term_order(b)
+            .then_with(|| cmp_type_lists_for_term(aa, ba)),
+        (
+            Split {
+                input: a,
+                output: ao,
+            },
+            Split {
+                input: b,
+                output: bo,
+            },
+        ) => cmp_type_for_term(a, b).then_with(|| cmp_type_for_term(ao, bo)),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+pub(crate) fn cmp_type_lists_for_term(a: &[Type], b: &[Type]) -> std::cmp::Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| first_unequal(a.iter().zip(b).map(|(x, y)| cmp_type_for_term(x, y))))
+}
+
+fn cmp_labeled_types_for_term<L: Ord>(a: &[(L, Type)], b: &[(L, Type)]) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        first_unequal(
+            a.iter()
+                .zip(b)
+                .map(|((l, x), (r, y))| l.cmp(r).then_with(|| cmp_type_for_term(x, y))),
+        )
+    })
+}
+
+fn cmp_kind_for_term(a: &TypeKind, b: &TypeKind) -> std::cmp::Ordering {
+    use TypeKind::*;
+    use std::cmp::Ordering::Equal;
+    let rank = |k: &TypeKind| match k {
+        Enumerated(_) => 0,
+        UIntRanges => 1,
+        SubtypesOf(_) => 2,
+        Type => 3,
+        Family { .. } => 4,
+    };
+    match (a, b) {
+        (Enumerated(a), Enumerated(b)) => cmp_type_lists_for_term(a, b),
+        (UIntRanges, UIntRanges) | (Type, Type) => Equal,
+        (SubtypesOf(a), SubtypesOf(b)) => cmp_type_for_term(a, b),
+        (
+            Family {
+                types: a,
+                indices: ai,
+            },
+            Family {
+                types: b,
+                indices: bi,
+            },
+        ) => ai.cmp(bi).then_with(|| cmp_type_lists_for_term(a, b)),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn cmp_fun_kind_for_term(a: &FunKind, b: &FunKind) -> std::cmp::Ordering {
+    use FunKind::*;
+    let rank = |k: &FunKind| match k {
+        Compute => 0,
+        Data(_) => 1,
+        Var(_) => 2,
+    };
+    match (a, b) {
+        (Data(a), Data(b)) => a.cmp(b),
+        (Var(a), Var(b)) => a.uid.cmp(&b.uid),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn cmp_trait_for_term(a: &TraitRequirement, b: &TraitRequirement) -> std::cmp::Ordering {
+    a.trait_
+        .cmp(&b.trait_)
+        .then_with(|| cmp_type_lists_for_term(&a.args, &b.args))
+        .then_with(|| a.terms.cmp(&b.terms))
+        .then_with(|| cmp_labeled_types_for_term(&a.assoc, &b.assoc))
+        .then_with(|| cmp_labeled_types_for_term(&a.binders, &b.binders))
+}
+
+fn cmp_capabilities_for_term(
+    a: &crate::ccl::capabilities::Capabilities,
+    b: &crate::ccl::capabilities::Capabilities,
+) -> std::cmp::Ordering {
+    use crate::ccl::capabilities::{CapabilitySet, Repr};
+    fn cmp_set(a: &CapabilitySet, b: &CapabilitySet) -> std::cmp::Ordering {
+        a.requires
+            .len()
+            .cmp(&b.requires.len())
+            .then_with(|| {
+                first_unequal(a.requires.iter().zip(&b.requires).map(|(x, y)| {
+                    cmp_trait_for_term(x.requirement(), y.requirement())
+                        .then_with(|| x.ordering().map(|r| r.id).cmp(&y.ordering().map(|r| r.id)))
+                }))
+            })
+            .then_with(|| a.causes.cmp(&b.causes))
+            .then_with(|| a.params.cmp(&b.params))
+            .then_with(|| {
+                a.vars
+                    .iter()
+                    .map(|(k, v)| (k, v.uid))
+                    .cmp(b.vars.iter().map(|(k, v)| (k, v.uid)))
+            })
+            .then_with(|| a.named_requires.cmp(&b.named_requires))
+            .then_with(|| a.named_causes.cmp(&b.named_causes))
+            .then_with(|| a.tops.cmp(&b.tops))
+    }
+    let rank = |r: &Repr| match r {
+        Repr::Known(_) => 0,
+        Repr::Var(_) => 1,
+        Repr::Written(_) => 2,
+    };
+    match (a.repr(), b.repr()) {
+        (Repr::Known(a), Repr::Known(b)) => cmp_set(a, b),
+        (Repr::Var(a), Repr::Var(b)) => a.uid.cmp(&b.uid),
+        (Repr::Written(a), Repr::Written(b)) => cmp_set(&a.set, &b.set).then_with(|| {
+            (
+                a.open_requires,
+                a.open_causes,
+                a.at.file,
+                a.at.start,
+                a.at.end,
+                a.of_def,
+                a.of_instance.map(|s| s as u8),
+            )
+                .cmp(&(
+                    b.open_requires,
+                    b.open_causes,
+                    b.at.file,
+                    b.at.start,
+                    b.at.end,
+                    b.of_def,
+                    b.of_instance.map(|s| s as u8),
+                ))
+        }),
+        (a, b) => rank(a).cmp(&rank(b)),
     }
 }
 
@@ -7499,6 +7789,26 @@ impl From<Refinement> for RefinementSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_kinds_answer_their_own_pins_and_components() {
+        let data = FunKindVar::unowned_data(false);
+        let open = FunKindVar::unowned_unpinned();
+        for vars in [&Solver::new() as &dyn Vars, &Closed::default()] {
+            assert_eq!(data.resolved_in(vars), KindPin::Data);
+            assert_eq!(open.resolved_in(vars), KindPin::Unpinned);
+            assert!(!data.same_component(vars, &open));
+            assert!(!open.same_component(vars, &data));
+        }
+    }
+
+    #[test]
+    fn closed_variable_is_an_unresolved_position() {
+        let ty = Type::Undetermined(crate::ccl::infer_var::fresh_infer_var_id());
+        assert!(ty.is_unresolved());
+        assert!(ty.holds_an_unresolved_position());
+        assert!(crate::ccl::subst::type_contains_infer(&ty));
+    }
 
     #[test]
     fn cached_witness_positions_read_new_names_edges_and_copies() {

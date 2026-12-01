@@ -151,7 +151,7 @@ fn is_channel_type(ty: &Type) -> bool {
 /// undetermined type stamped on a node this pass constructed or invalidated.
 #[cfg(debug_assertions)]
 fn is_type_residue(ty: &Type) -> bool {
-    matches!(ty, Type::Hole | Type::Infer(_) | Type::Undetermined(_)) || is_channel_type(ty)
+    ty.is_unresolved() || is_channel_type(ty)
 }
 
 /// `true` when `ty` carries channelization-erasable residue anywhere in it.

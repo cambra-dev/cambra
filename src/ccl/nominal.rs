@@ -1323,38 +1323,19 @@ impl PartialEq for NominalDecl {
 }
 
 impl NominalDecl {
-    /// The order [`crate::ccl::ty::cmp_term_modulo_ty_slots`] gives two declarations a term
-    /// names, equal exactly where `==` is: by module and name, then by a fixed-key hash of the
-    /// implicit and const arguments. A type has no order ([`DeclMap`]), so the hash is what
-    /// separates two instances of one declaration. It is an order only for terms: nothing reads
-    /// it as an order on types.
-    ///
-    /// # Panics
-    ///
-    /// On two unequal instances whose arguments hash alike, which the hash cannot separate.
+    /// The structural order of nominal instances named by terms, with the same equality as
+    /// the declaration's identity. It is not a subtyping order.
     pub(crate) fn term_order(&self, other: &Self) -> std::cmp::Ordering {
-        if self == other {
-            return std::cmp::Ordering::Equal;
-        }
         self.module
             .cmp(&other.module)
             .then_with(|| self.name.cmp(&other.name))
             .then_with(|| {
-                let arguments_hash = |decl: &Self| {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::hash::DefaultHasher::new();
-                    (decl.implicit_args(), decl.const_args()).hash(&mut hasher);
-                    hasher.finish()
-                };
-                let (mine, theirs) = (arguments_hash(self), arguments_hash(other));
-                assert_ne!(
-                    mine, theirs,
-                    "two instances of `{}` hash their arguments alike, so no term order separates \
-                     them",
-                    self.name
-                );
-                mine.cmp(&theirs)
+                crate::ccl::ty::cmp_type_lists_for_term(
+                    &self.implicit_args(),
+                    &other.implicit_args(),
+                )
             })
+            .then_with(|| self.const_args().cmp(&other.const_args()))
     }
 }
 impl Eq for NominalDecl {}
@@ -1644,6 +1625,49 @@ mod tests {
 
     /// Two instances whose implicit arguments are equal types are one key of a [`DeclMap`],
     /// though each argument's refinement was built on its own, and so prints differently.
+    #[test]
+    fn term_order_separates_instances_differing_in_a_record_label() {
+        use crate::ccl::expr::{Occurrence, RecordEntry, TypedExprNode};
+        use crate::ccl::{BinOpKind, CompareKind, Expr, Lit, Name, Refinement};
+        let receipt = TypeParam::declared("Receipt");
+        let decl = NominalDecl::declared(
+            "Order".into(),
+            Vec::new(),
+            Span::new(FileId::ROOT, 0, 0),
+            false,
+        );
+        decl.set_implicit(vec![receipt.clone()]);
+        let refined = |label: &str| {
+            let record = Expr::new(TypedExprNode::Record(vec![RecordEntry::new(
+                label,
+                Occurrence::mint(),
+                Expr::lit(Lit::Int(1)),
+            )]));
+            let predicate = Expr::binop(
+                Expr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                record,
+            );
+            Type::refined_one(int(), Refinement::born(Rc::new(predicate)))
+        };
+        let instance = |argument: Type| {
+            decl.substituted(&mut |arg| {
+                if *arg == Type::Param(receipt.clone()) {
+                    *arg = argument.clone();
+                }
+            })
+            .expect("the argument replaces the parameter")
+        };
+        let (a, b) = (instance(refined("a")), instance(refined("b")));
+        assert_ne!(a, b);
+        assert_eq!(a.term_order(&b), std::cmp::Ordering::Less);
+        assert_eq!(b.term_order(&a), std::cmp::Ordering::Greater);
+        assert_eq!(
+            a.term_order(&instance(refined("a"))),
+            std::cmp::Ordering::Equal
+        );
+    }
+
     #[test]
     fn a_decl_map_finds_an_equal_instance() {
         use crate::ccl::{BinOpKind, CompareKind, Expr, Lit, Name, Refinement};

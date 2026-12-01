@@ -1492,12 +1492,7 @@ fn close_run(expr: &mut Expr, result: &mut Result<Inferred, RunFailure>) {
                 scheme.map_types(&mut |ty| closer.ty(ty, &memo));
             }
             for capability in &mut inferred.top_level {
-                if let crate::ccl::capabilities::Capability::Causes(
-                    crate::ccl::capabilities::Effect::Raise(raised),
-                ) = &mut capability.item
-                {
-                    closer.ty(&mut raised.ty, &memo);
-                }
+                closer.capability(&mut capability.item, &memo);
             }
             for error in &mut inferred.inert {
                 closer.error(error, &memo);

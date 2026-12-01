@@ -12,6 +12,32 @@ use rstest_log::rstest;
 use super::helpers::check_program_scalar;
 use super::modules::{compile_errors, program, report_count};
 
+#[test]
+fn an_unresolved_public_member_is_not_exported() {
+    let program = program(
+        indoc! {"
+        param x: _
+        pub y = x
+    "},
+        &[],
+    );
+    assert!(check_program(&mut GlobalContext::default(), &program).is_err());
+}
+
+#[test]
+fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
+    let module = indoc! {"
+        param x: _
+        pub y = x
+        visits: Mut(Int, Txn) := 0
+    "};
+    let root = indoc! {"
+        run m(x=3) as a
+        a::y
+    "};
+    check_program_scalar(&program(root, &[("m", module)]), Value::Int(3));
+}
+
 #[rstest]
 #[case::constructor("Option::some(1) == Option::none")]
 #[case::grouping_key(r"groupby([1, 2], \x -> Option::some(x))")]

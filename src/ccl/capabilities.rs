@@ -236,6 +236,16 @@ impl Requirement {
         Self(self.0.clone(), Some(Rc::new(order)))
     }
 
+    /// Rewrite this view's ordering operands without changing its proof identity.
+    pub(crate) fn map_ordering(&self, f: impl FnOnce(&mut OrderableIfRequiredBy)) -> Self {
+        let Some(order) = self.ordering() else {
+            return self.clone();
+        };
+        let mut order = (**order).clone();
+        f(&mut order);
+        Self(self.0.clone(), Some(Rc::new(order)))
+    }
+
     #[expect(
         clippy::mutable_key_type,
         reason = "requirements hash conditional operands by stable identity"

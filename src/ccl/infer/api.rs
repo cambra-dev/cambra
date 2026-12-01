@@ -2676,13 +2676,15 @@ fn transactional_args_to_mut_params(expr: &Expr, errors: &mut Vec<LocatedInferEr
 /// "Checking a module on its own"), and return the contract of each binding in
 /// `reported`, alongside its errors. A successful recovery run retains established
 /// contracts; an omitted definition with no complete declaration supplies none. The tree
-/// is discarded, and no pass after inference runs on it.
+/// is discarded, and no pass after inference runs on it. When `require_complete_interface` is
+/// true, an unresolved public contract is an error. Other checks leave it for concrete runs.
 pub fn check_module(
     expr: &mut Expr,
     ctx: &mut TypeInferenceContext,
     params: &[super::ModuleCheckParam],
     reported: &HashSet<Name>,
     public: &HashSet<Name>,
+    require_complete_interface: bool,
 ) -> ModuleCheckResult {
     // The arena tears down every variable the check mints, as for `infer`.
     let mut arena = InferArena::new();
@@ -2727,21 +2729,50 @@ pub fn check_module(
         })
         .collect();
     // A monomorphic binding's type is the one its uses settled.
-    for binding in expr.chain_binders() {
-        if reported.contains(&binding.name)
-            && !outcome.unavailable.contains(&binding.name)
-            && !contracts.contains_key(&binding.name)
-            && !binding.ty.holds_type(&|ty| {
-                matches!(
-                    ty,
-                    Type::Infer(_)
-                        | Type::Hole
-                        | Type::SharedHole(_)
-                        | Type::BoundedHole(_)
-                        | Type::BarrierVar(_)
-                )
-            })
-        {
+    for statement in expr.chain_statements() {
+        let binders: Vec<_> = match &statement.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                ..
+            } => vec![(binding, bound_expr.node_id())],
+            TypedExprNode::MutDecl { binding, init, .. } => vec![(binding, init.node_id())],
+            TypedExprNode::DefGroup { bindings, .. } => {
+                bindings.iter().map(|(b, e)| (b, e.node_id())).collect()
+            }
+            _ => unreachable!("chain statements bind names"),
+        };
+        for (binding, node) in binders {
+            if !reported.contains(&binding.name)
+                || outcome.unavailable.contains(&binding.name)
+                || contracts.contains_key(&binding.name)
+            {
+                continue;
+            }
+            if binding.ty.holds_type(&Type::is_unresolved) {
+                if require_complete_interface && public.contains(&binding.name) {
+                    // An omitted public contract must have a diagnostic.
+                    fn unresolved(ty: &Type, at: &str, errors: &mut NodeErrors<'_>) {
+                        if ty.is_unresolved() {
+                            collect_type_errors(
+                                ty,
+                                at,
+                                Strictness::Strict,
+                                errors,
+                                &mut HashSet::new(),
+                            );
+                        } else {
+                            ty.walk_children(|child| unresolved(child, at, errors));
+                        }
+                    }
+                    unresolved(
+                        &binding.ty,
+                        binding.name.base(),
+                        &mut NodeErrors::new(&mut errors, node),
+                    );
+                }
+                continue;
+            }
             let mut ty = binding.ty.clone();
             write_opened(&mut ty, &opened);
             contracts.insert(binding.name.clone(), Contract::Type(ty));
