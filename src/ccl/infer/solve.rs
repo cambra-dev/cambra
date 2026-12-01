@@ -1766,7 +1766,7 @@ pub(super) fn settle_capabilities(solver: &mut Solver, expr: &mut Expr) {
     settle_capabilities_in(solver, expr, &PredMemo::replacing());
 }
 
-/// Panic on a node whose capabilities are still a variable once inference has settled them, a
+/// Panic on a node whose capabilities still read a variable once inference has settled them, a
 /// node of a term a type holds included ([`settle_capabilities`]): a pass after inference
 /// would resolve that variable when it reads it. [`super::run_once`] checks it as every run
 /// ends, failed or not.
@@ -1775,10 +1775,10 @@ pub(super) fn assert_capabilities_settled(expr: &Expr) {
     fn go(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) {
         let unsettled = [&e.capabilities, &e.own_capabilities]
             .iter()
-            .any(|c| matches!(c.repr(), crate::ccl::capabilities::Repr::Var(_)));
+            .any(|c| c.is_pending());
         assert!(
             !unsettled,
-            "a node's capabilities are still a variable once inference has settled them: `{}`",
+            "a node's capabilities still read a variable once inference has settled them: `{}`",
             symbolic(e)
         );
         e.walk_type_slots(|ty| {
@@ -1796,17 +1796,32 @@ pub(super) fn assert_capabilities_settled(expr: &Expr) {
 /// [`settle_capabilities`] sharing `memo` across the held terms it rewrites. Whether any slot
 /// changed.
 fn settle_capabilities_in(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo) -> bool {
-    crate::ccl::ccl_utils::walk_nodes_mut(expr, memo, &|_| true, &mut |e| settle_slots(solver, e))
+    settle_capabilities_reading(solver, expr, memo, &mut HashMap::new())
 }
 
-/// Give `expr`'s own slots what their variables resolve to. Whether either changed.
-fn settle_slots(solver: &mut Solver, expr: &mut Expr) -> bool {
+/// [`settle_capabilities_in`], children first: a node's union of its children's capabilities
+/// reads the values they held before settling, each of which `read` holds by then.
+fn settle_capabilities_reading(
+    solver: &mut Solver,
+    expr: &mut Expr,
+    memo: &PredMemo,
+    read: &mut crate::ccl::capabilities::ReadValues,
+) -> bool {
+    crate::ccl::ccl_utils::walk_nodes_mut(expr, memo, &|_| true, &mut |e| {
+        settle_slots(solver, e, read)
+    })
+}
+
+/// Give `expr`'s own slots what they resolve to, reading through `read`. Whether either
+/// changed.
+fn settle_slots(
+    solver: &mut Solver,
+    expr: &mut Expr,
+    read: &mut crate::ccl::capabilities::ReadValues,
+) -> bool {
     let mut changed = false;
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-        let set = match slot.repr() {
-            crate::ccl::capabilities::Repr::Var(v) => v.resolved_set(solver),
-            _ => slot.set_in(solver),
-        };
+        let set = slot.set_reading(solver, read);
         let settled =
             crate::ccl::capabilities::Capabilities::known(set.with_raises_resolved(solver));
         changed |= *slot != settled;
@@ -1967,7 +1982,9 @@ impl Closer {
                     *capabilities = Capabilities::written(written);
                 }
             }
-            Repr::Var(_) => {}
+            // Detached normal forms also close terms during a run, before their node
+            // capabilities are settled. Closing a term reads no pending capability.
+            Repr::Var(_) | Repr::Children(_) => {}
         }
     }
 
@@ -3152,9 +3169,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // The node's capabilities and its own, resolved as its type is (`src/ccl/design/
             // type-inference.md`, "4.9 Capabilities").
             for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-                if let crate::ccl::capabilities::Repr::Var(v) = slot.repr() {
+                if slot.is_pending() {
                     *slot = crate::ccl::capabilities::Capabilities::known(
-                        v.resolved_set(solver).with_raises_resolved(solver),
+                        slot.set_in(solver).with_raises_resolved(solver),
                     );
                 }
             }

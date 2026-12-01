@@ -6277,6 +6277,7 @@ fn cmp_capabilities_for_term(
         Repr::Known(_) => 0,
         Repr::Var(_) => 1,
         Repr::Written(_) => 2,
+        Repr::Children(_) => unreachable!("a node's union is in no type"),
     };
     match (a.repr(), b.repr()) {
         (Repr::Known(a), Repr::Known(b)) => cmp_set(a, b),
