@@ -716,11 +716,6 @@ constants stay operators. The union's extent comes from the node's codomain
 union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
 reads a union from the input.
 
-Before conversion, simplification cancels adjacent `variant_wrap` and `variant_project`
-instructions with the same tag and the same base payload type. The preceding expression still
-supplies the payload. A wrap can trim fields from record or union payloads, so those keep the
-wrap and projection. Join legs retain tag projections for the disjointness check.
-
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows
 ([A conditional in an element-wise chain](#a-conditional-in-an-element-wise-chain)) stay operators.
