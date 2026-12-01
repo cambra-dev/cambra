@@ -4991,7 +4991,9 @@ over the edges reaching a variable. A resolution caches its answer for every var
 each of which it computed whole, and a later one stops at a variable resolved since the last
 recorded fact, taking its cached answer as what it passes on; resolving each node of a long
 statement spine then walks the spine once. Each capability crosses each edge once: a variable
-passes on only the capabilities that reached it since it last passed.
+passes on only the capabilities that reached it since it last passed. The walk takes the edge
+activation conditions (`Filter::holds`) as fixed for its duration; debug builds check that their
+answers do not change.
 
 Emission keeps a stack of frames, one for the module's top level and one for each function body
 under emission (`InferCtx::capability_frames`), each holding the telescope its function stands in,

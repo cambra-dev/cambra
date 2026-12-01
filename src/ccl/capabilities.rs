@@ -2873,18 +2873,26 @@ impl CapabilityVar {
         };
         // The edges out of each variable reached, into each one not settled: a settled
         // variable's set is whole.
+        // Edge activation must be fixed for a delta-based walk: a newly activated edge
+        // would have missed arrivals its source already passed.
+        #[cfg(debug_assertions)]
+        let mut activations = Vec::new();
         let mut out_edges: HashMap<CapabilityVarId, Vec<(CapabilityVarId, Filter)>> =
             HashMap::new();
         for &id in sets.keys() {
             if settled.contains(&id) {
                 continue;
             }
-            for (src, filter) in receiver(id).state(solver).incoming.iter() {
-                if allows(filter) {
-                    out_edges
-                        .entry(src.uid)
-                        .or_default()
-                        .push((id, filter.clone()));
+            for (src, filter) in receiver(id).incoming(solver) {
+                if allows(&filter) {
+                    let holds = filter.holds(solver);
+                    #[cfg(debug_assertions)]
+                    if let Some(kind) = &filter.when_data {
+                        activations.push((Rc::clone(kind), holds));
+                    }
+                    if holds {
+                        out_edges.entry(src.uid).or_default().push((id, filter));
+                    }
                 }
             }
         }
@@ -2906,9 +2914,6 @@ impl CapabilityVar {
             // What `src` passes on is its stopped value.
             let written = receiver(src).written_uppers(solver);
             for (id, filter) in edges {
-                if !filter.holds(solver) {
-                    continue;
-                }
                 let into_var = receiver(*id);
                 let flowing: Vec<LocatedCapability> = passing
                     .iter()
@@ -2956,6 +2961,14 @@ impl CapabilityVar {
             if direction.is_none() {
                 self.state(solver).resolved_at.store(now, out.clone());
             }
+        }
+        #[cfg(debug_assertions)]
+        for (kind, holds) in activations {
+            debug_assert_eq!(
+                kind.resolved_in(solver).is_data(),
+                holds,
+                "a capability edge's activation changed during resolution"
+            );
         }
         out
     }
