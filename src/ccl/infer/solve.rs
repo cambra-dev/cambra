@@ -1477,171 +1477,103 @@ pub(super) fn coalesce_pass(
     ctx.errors
 }
 
-/// Give each node of `expr` whose capabilities are still a variable what the variable resolves
-/// to, and each exception a node raises the type it resolves to: one a node met earlier in the
-/// walk held may have waited on an obligation below it.
-///
-/// The terms a type holds are nodes too, each with capabilities of its own: a refinement's
-/// predicate, a projection's sum, a family's arguments. A held term whose slots change is
-/// copied at the same ids, and every slot holding it is re-pointed at the copy: the copy is
-/// the same nodes with their slots filled ([`crate::ccl::ccl_utils::PredMemo::replacing`]). Each type in a
-/// slot is closed ([`close_type`]), and so is each ordering requirement a node's capabilities
-/// hold ([`close_requirements`]).
+/// Settle `expr` as its run ends ([`Settler`]): every capability value and ordering requirement
+/// it holds, those of the terms its types hold included.
 ///
 /// A run that fails before coalesce settles here too ([`super::run_once`]): the passes after a
 /// failed inference still read the tree.
 pub(super) fn settle_capabilities(solver: &mut Solver, expr: &mut Expr) {
+    use crate::ccl::infer::solver::held::HoldsSolverState;
     // The walk covers the whole tree, so it reaches every occurrence of each held term, which
     // replacing requires.
-    settle_capabilities_in(solver, expr, &PredMemo::replacing());
+    let memo = PredMemo::replacing();
+    expr.rewrite_held(&mut Settler::new(solver, &memo, &mut ReadSets::default()));
 }
 
 /// Panic on anything of the run's left in `expr` once inference has closed it: a node's
-/// capabilities, or a function type's, that still read a variable, or an ordering requirement
-/// the run has not closed ([`settle_capabilities`]), a node of a term a type holds included.
-/// A pass after inference would read the variable when it reads it.
+/// capabilities, or a function type's, that still read a variable, an ordering requirement
+/// the run has not closed, or a call obligation. A term a type holds is included.
+/// A pass after inference would read the run's state when it reads one.
 #[cfg(debug_assertions)]
 pub(super) fn assert_capabilities_settled(expr: &Expr) {
-    let mut seen = std::collections::HashSet::new();
-    assert_expr_closed(expr, &mut seen);
+    assert_settled(expr, &mut std::collections::HashSet::new());
 }
 
-/// [`assert_capabilities_settled`] of one node and what is below it.
+/// Panic on a capability variable, an ordering requirement not closed, or a call obligation that
+/// `value` still holds once the run is closed ([`assert_capabilities_settled`]), inside a closed
+/// requirement included. `seen` holds the held terms already checked, which types share.
 #[cfg(debug_assertions)]
-fn assert_expr_closed(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) {
-    for c in [&e.capabilities, &e.own_capabilities] {
-        assert_capabilities_closed(c, &|| format!("the node `{}`", symbolic(e)));
-    }
-    e.walk_type_slots(|ty| assert_type_closed(ty, seen));
-    e.walk_children(|child| assert_expr_closed(child, seen));
-}
-
-/// Panic on a function type in `ty`, or a node of a term it holds, still holding anything of
-/// the run's ([`assert_capabilities_settled`]).
-#[cfg(debug_assertions)]
-pub(super) fn assert_type_closed(ty: &Type, seen: &mut std::collections::HashSet<*const Expr>) {
-    if let Type::Fun { capabilities, .. } = ty {
-        assert_capabilities_closed(capabilities, &|| format!("a function type in `{ty}`"));
-    }
-    ty.walk_held_terms(&mut |term| {
-        if seen.insert(Rc::as_ptr(term)) {
-            assert_expr_closed(term, seen);
-        }
-    });
-    ty.walk_children(|child| assert_type_closed(child, seen));
-}
-
-#[cfg(debug_assertions)]
-fn assert_capabilities_closed(c: &crate::ccl::capabilities::Capabilities, at: &dyn Fn() -> String) {
-    assert!(
-        !c.is_pending(),
-        "the capabilities of {} still read a variable once inference has closed them",
-        at()
-    );
-    if let Some(set) = c.known_set() {
-        for r in &set.requires {
-            if let Some(order) = r.ordering() {
-                assert!(
-                    order.decided.is_some(),
-                    "an ordering requirement in the capabilities of {} is not closed once \
-                     inference has closed them",
-                    at()
-                );
+pub(super) fn assert_settled(
+    value: &dyn crate::ccl::infer::solver::held::HoldsSolverState,
+    seen: &mut std::collections::HashSet<*const Expr>,
+) {
+    use crate::ccl::infer::solver::held::{Held, HeldVisitor};
+    struct Settled<'s>(&'s mut std::collections::HashSet<*const Expr>);
+    impl HeldVisitor for Settled<'_> {
+        fn held(&mut self, held: Held) {
+            match held {
+                Held::Capability(var) => panic!(
+                    "the capability variable {var:?} is still held once inference has closed \
+                     capabilities"
+                ),
+                Held::Ordering(r) => assert!(
+                    r.ordering().is_some_and(|order| order.decided.is_some()),
+                    "an ordering requirement is not closed once inference has closed \
+                     capabilities"
+                ),
+                Held::Obligation(_) => {
+                    panic!("a call obligation survived closing its inference run")
+                }
+                Held::Infer(_) | Held::Barrier(_) | Held::FunKind(_) => {}
             }
         }
+
+        fn enter_term(&mut self, term: &Rc<Expr>) -> bool {
+            self.0.insert(Rc::as_ptr(term))
+        }
     }
-}
-
-/// [`settle_capabilities`] sharing `memo` across the held terms it rewrites. Whether any slot
-/// changed.
-fn settle_capabilities_in(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo) -> bool {
-    settle_capabilities_reading(solver, expr, memo, &mut ReadSets::default())
-}
-
-/// [`settle_capabilities_in`], children first: a node's union of its children's capabilities
-/// reads the values they held before settling, each of which `read` holds by then.
-fn settle_capabilities_reading(
-    solver: &mut Solver,
-    expr: &mut Expr,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> bool {
-    crate::ccl::ccl_utils::walk_nodes_mut(expr, memo, &|_| true, &mut |e| {
-        settle_node(solver, e, memo, read)
-    })
-}
-
-/// Close `expr`'s own function types ([`close_function_capabilities`]) and give its own
-/// slots what they resolve to, reading through `read`. Whether anything changed.
-fn settle_node(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo, read: &mut ReadSets) -> bool {
-    let mut changed = false;
-    expr.walk_type_slots_mut(|ty| changed |= close_function_capabilities(solver, ty, memo, read));
-    for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-        let set = slot
-            .set_reading(solver, &mut read.read)
-            .with_raises_resolved(solver);
-        let (set, closed) = close_requirements(solver, set, memo, read);
-        let settled = crate::ccl::capabilities::Capabilities::known(set);
-        changed |= closed || *slot != settled;
-        *slot = settled;
-    }
-    changed
+    value.walk_held(&mut Settled(seen));
 }
 
 /// Close what a run hands back besides its tree, as [`settle_capabilities`] closes the tree:
-/// each type an error holds, each scheme the run records, and each ordering requirement the
-/// run's top level holds. Nothing the run recorded is left in them to be read once it ends.
+/// each type an error holds, each scheme the run records, and each capability the run's top
+/// level holds. Nothing the run recorded is left in them to be read once it ends.
 pub(super) fn close_outputs(
     solver: &mut Solver,
     errors: &mut [LocatedInferError],
     schemes: &mut [(Name, crate::ccl::infer::solver::display::InferredPoly)],
     top_level: &mut [crate::ccl::capabilities::LocatedCapability],
 ) {
+    use crate::ccl::infer::solver::held::HoldsSolverState;
     let memo = PredMemo::replacing();
     let read = &mut ReadSets::default();
+    let mut settler = Settler::new(solver, &memo, read);
     for e in errors {
         e.error.map_types(&mut |ty| {
             let mut ty = ty.clone();
-            close_type(solver, &mut ty, &memo, read);
+            ty.rewrite_held(&mut settler);
             ty
         });
     }
     for (_, scheme) in schemes {
         for ty in scheme.poly.types_mut() {
-            close_type(solver, ty, &memo, read);
+            ty.rewrite_held(&mut settler);
         }
         for join in &mut scheme.joins {
             for ty in &mut join.operands {
-                close_type(solver, ty, &memo, read);
+                ty.rewrite_held(&mut settler);
             }
         }
     }
     for capability in top_level {
-        if let crate::ccl::capabilities::Capability::Requires(r) = &capability.item
-            && r.ordering().is_some()
-        {
-            let set = crate::ccl::capabilities::CapabilitySet {
-                requires: [r.clone()].into(),
-                ..Default::default()
-            };
-            let (set, _) = close_requirements(solver, set, &memo, read);
-            let closed = set
-                .requires
-                .into_iter()
-                .next()
-                .expect("the requirement closed");
-            capability.item = crate::ccl::capabilities::Capability::Requires(closed);
-        }
+        capability.item.rewrite_held(&mut settler);
     }
 }
 
-/// What a closing pass remembers: each pending value it has read, by allocation
+/// What a settling pass remembers: each pending value it has read, by allocation
 /// ([`crate::ccl::capabilities::Capabilities::set_reading`]), and each ordering requirement it
-/// has closed by allocation or is closing by proof identity. Views of one requirement can
-/// carry different operands after substitution. A requirement's capabilities can hold the
-/// requirement itself, a loop's body requiring what the loop does, so one met while it is
-/// being closed is closed with the answer decided for it and no capabilities: rendering a
-/// requirement writes only the effects it reads, and its answer is decided.
+/// has closed by operand allocation or is closing by proof identity. Views of one proof may
+/// carry different operands.
 #[derive(Default)]
 pub(super) struct ReadSets {
     read: crate::ccl::capabilities::ReadValues,
@@ -1652,120 +1584,116 @@ pub(super) struct ReadSets {
             crate::ccl::capabilities::Requirement,
         ),
     >,
-    closing: HashMap<u32, bool>,
+    closing: HashMap<u32, Closing>,
 }
 
-/// Close `ty` as its run ends: each function type's capabilities become the set they resolve
-/// to, its ordering requirements closed ([`close_requirements`]), and the terms it holds are
-/// settled ([`settle_capabilities_reading`]). Whether anything changed.
-fn close_type(solver: &mut Solver, ty: &mut Type, memo: &PredMemo, read: &mut ReadSets) -> bool {
-    let mut changed = close_function_capabilities(solver, ty, memo, read);
-    changed |= crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
-        settle_capabilities_reading(solver, term, memo, read)
-    });
-    changed
+/// An ordering requirement a settling pass is closing: the run's answer for it, and the stand-in
+/// a requirement nested in its own parts is closed to, once made.
+struct Closing {
+    satisfied: bool,
+    nested: Option<crate::ccl::capabilities::Requirement>,
 }
 
-/// The capabilities of each function type in `ty`, closed.
-fn close_function_capabilities(
-    solver: &mut Solver,
-    ty: &mut Type,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> bool {
-    use crate::ccl::capabilities::{Capabilities, Repr};
-    let mut changed = false;
-    if let Type::Fun { capabilities, .. } = ty {
-        let closed = match capabilities.repr() {
+/// The rewrite that closes a run's state as the run ends
+/// ([`crate::ccl::infer::solver::held::HoldsSolverState::rewrite_held`]). Each capability value
+/// becomes the set it resolves to, its raised exceptions at their resolved types. Each ordering
+/// requirement the run has not closed is closed ([`crate::ccl::capabilities::Requirement::closed`]):
+/// whether it is satisfied is decided now, while its capabilities can still say whether an
+/// effect input is open, and what it holds is settled by this same rewrite. A requirement a run
+/// closed is entered like any value. A term a type holds is settled where it stands.
+///
+/// A requirement's capabilities can hold the requirement itself, a loop's body requiring what the
+/// loop does. One met inside its own parts is closed to the run's answer with no capabilities:
+/// rendering a requirement writes only the effects it reads, and its answer is decided.
+pub(super) struct Settler<'s> {
+    solver: &'s mut Solver,
+    memo: &'s PredMemo,
+    read: &'s mut ReadSets,
+}
+
+impl<'s> Settler<'s> {
+    pub(super) fn new(solver: &'s mut Solver, memo: &'s PredMemo, read: &'s mut ReadSets) -> Self {
+        Settler { solver, memo, read }
+    }
+}
+
+impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
+    fn capabilities(
+        &mut self,
+        capabilities: &crate::ccl::capabilities::Capabilities,
+    ) -> Option<crate::ccl::capabilities::Capabilities> {
+        use crate::ccl::capabilities::{Capabilities, Effect, Repr};
+        match capabilities.repr() {
             Repr::Written(_) => None,
-            Repr::Known(set) => {
-                let (set, closed) = close_requirements(solver, set.clone(), memo, read);
-                closed.then(|| Capabilities::known(set))
-            }
-            Repr::Var(_) | Repr::Children(_) => {
-                let set = capabilities
-                    .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
-                Some(Capabilities::known(
-                    close_requirements(solver, set, memo, read).0,
-                ))
-            }
-        };
-        if let Some(closed) = closed {
-            *capabilities = closed;
-            changed = true;
+            Repr::Known(set) if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_))) => None,
+            Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
+                capabilities
+                    .set_reading(self.solver, &mut self.read.read)
+                    .with_raises_resolved(self.solver),
+            )),
         }
     }
-    ty.walk_children_mut(|child| {
-        changed |= close_function_capabilities(solver, child, memo, read);
-    });
-    changed
-}
 
-/// `set` with each ordering requirement the run has not closed closed
-/// ([`crate::ccl::capabilities::Requirement::closed`]): its capabilities and positions hold
-/// nothing of the run's, and whether it is satisfied is what the run decides now, while its
-/// capabilities can still say whether an effect input is open. Whether one was closed.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "a `Requirement` reaches a `Type` only through its trait declaration, and a trait \
-              hashes and orders by its module path and name"
-)]
-fn close_requirements(
-    solver: &mut Solver,
-    set: crate::ccl::capabilities::CapabilitySet,
-    memo: &PredMemo,
-    read: &mut ReadSets,
-) -> (crate::ccl::capabilities::CapabilitySet, bool) {
-    let mut closed = false;
-    let requires = set
-        .requires
-        .iter()
-        .map(|r| match r.ordering() {
-            Some(order) if order.decided.is_none() => {
-                closed = true;
-                let key = Rc::as_ptr(order);
-                if let Some((_, done)) = read.closed.get(&key) {
-                    return done.clone();
-                }
-                if let Some(&satisfied) = read.closing.get(&order.id) {
-                    // Met inside its own parts: closed to the answer decided for it,
-                    // with no capabilities, its positions closed as the rest of the run's.
-                    let mut positions = order.positions.clone();
-                    close_type(solver, &mut positions, memo, read);
-                    return r.closed(
-                        solver,
-                        positions,
-                        crate::ccl::capabilities::Capabilities::none(),
-                        satisfied,
-                    );
-                }
-                let satisfied = r.is_satisfied(solver);
-                read.closing.insert(order.id, satisfied);
-                let capabilities = order
-                    .capabilities
-                    .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
-                let (capabilities, _) = close_requirements(solver, capabilities, memo, read);
-                let mut positions = order.positions.clone();
-                close_type(solver, &mut positions, memo, read);
-                let done = r.closed(
-                    solver,
-                    positions,
-                    crate::ccl::capabilities::Capabilities::known(capabilities),
-                    satisfied,
-                );
-                read.closing.remove(&order.id);
-                read.closed.insert(key, (Rc::clone(order), done.clone()));
-                done
+    fn ordering(
+        &mut self,
+        r: &crate::ccl::capabilities::Requirement,
+    ) -> Option<crate::ccl::capabilities::Requirement> {
+        use crate::ccl::capabilities::Capabilities;
+        let order = r.ordering().expect("an ordering requirement");
+        if order.decided.is_some() {
+            return None;
+        }
+        let key = Rc::as_ptr(order);
+        if let Some((_, done)) = self.read.closed.get(&key) {
+            return Some(done.clone());
+        }
+        if let Some(closing) = self.read.closing.get_mut(&order.id) {
+            if let Some(nested) = &closing.nested {
+                return Some(nested.clone());
             }
-            _ => r.clone(),
+            let satisfied = closing.satisfied;
+            let mut nested = r.closed(
+                self.solver,
+                order.positions.clone(),
+                Capabilities::none(),
+                satisfied,
+            );
+            closing.nested = Some(nested.clone());
+            nested.rewrite_ordering_parts(self);
+            if let Some(closing) = self.read.closing.get_mut(&order.id) {
+                closing.nested = Some(nested.clone());
+            }
+            return Some(nested);
+        }
+        let satisfied = r.is_satisfied(self.solver);
+        self.read.closing.insert(
+            order.id,
+            Closing {
+                satisfied,
+                nested: None,
+            },
+        );
+        let mut done = r.closed(
+            self.solver,
+            order.positions.clone(),
+            order.capabilities.clone(),
+            satisfied,
+        );
+        done.rewrite_ordering_parts(self);
+        self.read.closing.remove(&order.id);
+        self.read
+            .closed
+            .insert(key, (Rc::clone(order), done.clone()));
+        Some(done)
+    }
+
+    fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        let memo = self.memo;
+        crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
+            term.rewrite_held(self)
         })
-        .collect();
-    (
-        crate::ccl::capabilities::CapabilitySet { requires, ..set },
-        closed,
-    )
+    }
 }
 
 /// What a run closes as it ends (`src/ccl/design/type-inference.md`, "A run closes what it
@@ -1774,224 +1702,93 @@ fn close_requirements(
 /// minted alike ([`crate::ccl::ty::FunKindVar::closed`]), one per variable. Closing reads
 /// nothing recorded on a variable: coalesce has decided every type a node holds, and an
 /// error's types are reported as found.
-#[derive(Default)]
-pub(super) struct Closer {
+///
+/// Closing is a rewrite of held state ([`crate::ccl::infer::solver::held::HeldRewriter`]), so it
+/// reaches every part a walk of held state reports. A held term is rebuilt through `memo` only
+/// where closing changes it, so one that holds no variable of the run keeps its allocation, and no
+/// copy of it with its ids lives beside it.
+pub(super) struct Closer<'m> {
+    memo: &'m PredMemo,
     kinds: HashMap<crate::ccl::ty::FunKindVarId, Rc<crate::ccl::ty::FunKindVar>>,
     /// The id each barrier variable closes to, minted for it.
     barriers: HashMap<crate::ccl::BarrierVarId, InferVarId>,
-    /// How many variables this closing has closed.
-    closed: usize,
 }
 
-impl Closer {
-    /// Close `ty` in place, the terms it holds included.
-    pub(super) fn ty(&mut self, ty: &mut Type, memo: &PredMemo) {
-        match ty {
-            Type::Infer(v) => {
-                *ty = Type::Undetermined(v.uid);
-                self.closed += 1;
-                return;
-            }
-            Type::BarrierVar(b) => {
-                let id = *self
-                    .barriers
-                    .entry(b.uid)
-                    .or_insert_with(crate::ccl::infer_var::fresh_infer_var_id);
-                *ty = Type::Undetermined(id);
-                self.closed += 1;
-                return;
-            }
-            Type::Fun {
-                fun_kind,
-                capabilities,
-                ..
-            } => {
-                if let crate::ccl::ty::FunKind::Var(k) = fun_kind {
-                    *fun_kind = crate::ccl::ty::FunKind::Var(self.kind(k));
-                }
-                self.capabilities(capabilities, memo);
-            }
-            // A held term is rebuilt only where closing changes it, so one that holds no
-            // variable of the run keeps its allocation, and no copy of it with its ids lives
-            // beside it.
-            Type::Refinement(_, refinements) => refinements.rewrite_each(|_, refinement| {
-                memo.rebuild(refinement, &(), |pred| {
-                    self.closes(|closer| closer.expr(pred, memo))
-                });
-            }),
-            _ => {
-                for held in ty.held_terms_mut() {
-                    memo.rebuild(held, &(), |term| {
-                        self.closes(|closer| closer.expr(term, memo))
-                    });
-                }
-            }
-        }
-        ty.walk_children_mut(|child| self.ty(child, memo));
-    }
-
-    /// Whether `f` closed any variable.
-    fn closes(&mut self, f: impl FnOnce(&mut Self)) -> bool {
-        let before = self.closed;
-        f(self);
-        self.closed != before
-    }
-
-    /// Whether this closing has closed any variable.
-    pub(super) fn closed_any(&self) -> bool {
-        self.closed > 0
-    }
-
-    /// A funkind variable's closed copy: itself where no run minted it.
-    fn kind(&mut self, k: &Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar> {
-        if k.home().is_none() {
-            return Rc::clone(k);
-        }
-        self.closed += 1;
-        Rc::clone(self.kinds.entry(k.uid).or_insert_with(|| k.closed()))
-    }
-
-    /// Close the types a capability holds, including ordering operands and nested sets.
-    pub(super) fn capability(
-        &mut self,
-        item: &mut crate::ccl::capabilities::Capability,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::{Capability, Effect};
-        match item {
-            Capability::Causes(Effect::Raise(raised)) => self.ty(&mut raised.ty, memo),
-            Capability::Requires(requirement) => {
-                let before = self.closed;
-                let mapped = requirement.map_ordering(|order| {
-                    self.ty(&mut order.positions, memo);
-                    if let Some(iter) = &mut order.iter {
-                        self.ty(iter, memo);
-                    }
-                    self.capabilities(&mut order.capabilities, memo);
-                });
-                if self.closed != before {
-                    *requirement = mapped;
-                }
-            }
-            Capability::Every(every) => {
-                every.except = self.capability_items(std::mem::take(&mut every.except), memo);
-            }
-            Capability::Param(param) => {
-                param.except = self.capability_items(std::mem::take(&mut param.except), memo);
-            }
-            _ => {}
+impl<'m> Closer<'m> {
+    pub(super) fn new(memo: &'m PredMemo) -> Self {
+        Closer {
+            memo,
+            kinds: HashMap::new(),
+            barriers: HashMap::new(),
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
-    fn capability_items(
-        &mut self,
-        items: BTreeSet<crate::ccl::capabilities::Capability>,
-        memo: &PredMemo,
-    ) -> BTreeSet<crate::ccl::capabilities::Capability> {
-        items
-            .into_iter()
-            .map(|mut item| {
-                self.capability(&mut item, memo);
-                item
-            })
-            .collect()
+    /// Close `ty` in place, the terms it holds included; whether it held a variable of the run.
+    pub(super) fn ty(&mut self, ty: &mut Type) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        ty.rewrite_held(self)
     }
 
-    fn capabilities(
-        &mut self,
-        capabilities: &mut crate::ccl::capabilities::Capabilities,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::{Capabilities, Repr};
-        let before = self.closed;
-        match capabilities.repr() {
-            Repr::Known(set) => {
-                let mut set = set.clone();
-                self.capability_set(&mut set, memo);
-                if self.closed != before {
-                    *capabilities = Capabilities::known(set);
-                }
-            }
-            Repr::Written(written) => {
-                let mut written = written.clone();
-                self.capability_set(&mut written.set, memo);
-                if self.closed != before {
-                    *capabilities = Capabilities::written(written);
-                }
-            }
-            // Detached normal forms also close terms during a run, before their node
-            // capabilities are settled. Closing a term reads no pending capability.
-            Repr::Var(_) | Repr::Children(_) => {}
-        }
-    }
-
-    fn capability_set(
-        &mut self,
-        set: &mut crate::ccl::capabilities::CapabilitySet,
-        memo: &PredMemo,
-    ) {
-        use crate::ccl::capabilities::Capability;
-        set.requires = std::mem::take(&mut set.requires)
-            .into_iter()
-            .map(|r| {
-                let mut item = Capability::Requires(r);
-                self.capability(&mut item, memo);
-                let Capability::Requires(r) = item else {
-                    unreachable!()
-                };
-                r
-            })
-            .collect();
-        set.causes = std::mem::take(&mut set.causes)
-            .into_iter()
-            .map(|e| {
-                let mut item = Capability::Causes(e);
-                self.capability(&mut item, memo);
-                let Capability::Causes(e) = item else {
-                    unreachable!()
-                };
-                e
-            })
-            .collect();
-        set.params = std::mem::take(&mut set.params)
-            .into_iter()
-            .map(|mut param| {
-                param.except = self.capability_items(param.except, memo);
-                param
-            })
-            .collect();
-        set.tops = std::mem::take(&mut set.tops)
-            .into_iter()
-            .map(|mut every| {
-                every.except = self.capability_items(every.except, memo);
-                every
-            })
-            .collect();
-    }
-
-    /// Close every type slot and capability slot of `expr` and of each term under it.
-    pub(super) fn expr(&mut self, expr: &mut Expr, memo: &PredMemo) {
-        for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
-            self.capabilities(slot, memo);
-        }
-        expr.walk_type_slots_mut(|ty| self.ty(ty, memo));
-        expr.walk_children_mut(|child| self.expr(child, memo));
+    /// Close every type slot and capability slot of `expr` and of each term under it; whether
+    /// it held a variable of the run.
+    pub(super) fn expr(&mut self, expr: &mut Expr) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        expr.rewrite_held(self)
     }
 
     /// Close each type and term `error` holds, its labels' included.
-    pub(super) fn error(&mut self, error: &mut LocatedInferError, memo: &PredMemo) {
+    pub(super) fn error(&mut self, error: &mut LocatedInferError) {
         error.map_types(&mut |ty| {
             let mut ty = ty.clone();
-            self.ty(&mut ty, memo);
+            self.ty(&mut ty);
             ty
         });
         if let InferError::NoJoinOverBinder { predicate, .. } = &mut error.error {
             let mut term = predicate.clone_preserving_ids();
-            if self.closes(|closer| closer.expr(&mut term, memo)) {
+            if self.expr(&mut term) {
                 *predicate = Rc::new(term);
             }
         }
+    }
+
+    /// A funkind variable's closed copy, one per variable.
+    fn kind(&mut self, k: &Rc<crate::ccl::ty::FunKindVar>) -> Rc<crate::ccl::ty::FunKindVar> {
+        Rc::clone(self.kinds.entry(k.uid).or_insert_with(|| k.closed()))
+    }
+}
+
+impl crate::ccl::infer::solver::held::HeldRewriter for Closer<'_> {
+    fn type_variable(&mut self, ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Infer(v) => Some(Type::Undetermined(v.uid)),
+            Type::BarrierVar(b) => Some(Type::Undetermined(
+                *self
+                    .barriers
+                    .entry(b.uid)
+                    .or_insert_with(crate::ccl::infer_var::fresh_infer_var_id),
+            )),
+            _ => None,
+        }
+    }
+
+    /// A funkind variable no run minted is kept: no run recorded on it.
+    fn fun_kind_variable(
+        &mut self,
+        k: &Rc<crate::ccl::ty::FunKindVar>,
+    ) -> Option<Rc<crate::ccl::ty::FunKindVar>> {
+        k.home().is_some().then(|| self.kind(k))
+    }
+
+    fn obligation(&mut self, slot: &mut CallObligation) -> bool {
+        slot.0.take().is_some()
+    }
+
+    fn held_term(&mut self, held: &mut dyn crate::ccl::ty::HeldTerm) -> bool {
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        let memo = self.memo;
+        crate::ccl::infer::solver::held::rewrite_held_term(memo, held, |term| {
+            term.rewrite_held(self)
+        })
     }
 }
 
@@ -4372,7 +4169,17 @@ pub(super) fn specialize_use(
         param_telescope: Some(param_telescope),
         entered_binders,
         // The clone's capability variables are the use's copies (`capabilities::UseCapabilities`).
-        capability_vars: ctx.use_capabilities.copies(use_expr.node_id()),
+        copies: ctx
+            .use_capabilities
+            .copies(use_expr.node_id())
+            .into_iter()
+            .map(|(id, copy)| {
+                (
+                    crate::ccl::infer::solver::held::HeldKey::Capability(id),
+                    crate::ccl::infer::solver::held::Held::Capability(copy),
+                )
+            })
+            .collect(),
         use_at: Some(use_expr.node_id()),
         ..FreshenCache::new()
     };
@@ -4402,7 +4209,7 @@ pub(super) fn specialize_use(
     freshen_expr_type_slots(solver, &mut clone, cutoff, target, &mut fresh);
     // Each use in the clone instantiated through the clone's copies.
     ctx.use_capabilities
-        .specialize(&origins, &fresh.capability_vars);
+        .specialize(&origins, &capability_copies(&fresh));
     // The clone is this use's own: nothing above the cutoff is shared with the definition.
     #[cfg(debug_assertions)]
     crate::ccl::infer::solver::scheme::assert_copied_apart_from(
@@ -4456,7 +4263,8 @@ pub(super) fn specialize_use(
     let mut cache = ConstrainCache::new().without_capabilities();
     let use_origin = Some(crate::ccl::infer_var::Origin::Node(use_expr.node_id()));
     cache.at(use_origin, use_origin);
-    for obligation in fresh.obligations.values() {
+    for (_, obligation) in fresh.copies::<Rc<crate::ccl::infer::solver::traits::TraitObligation>>()
+    {
         if obligation.assumptions().is_empty() {
             obligation.assume_more(&ctx.assumptions);
         }
@@ -4613,7 +4421,10 @@ pub(super) fn specialize_use(
     // "An operand nothing reaches is judged by its resolution"): the pin can bound it from above
     // alone, and coalescing reads the obligation's answer.
     let pinned = pinned.and_then(|()| {
-        let vars: Vec<_> = fresh.vars.values().cloned().collect();
+        let vars: Vec<_> = fresh
+            .copies::<Rc<crate::ccl::infer_var::InferVar>>()
+            .map(|(_, copy)| copy)
+            .collect();
         crate::ccl::infer::solver::traits::deliver_resolutions(
             solver,
             &vars,
@@ -4925,6 +4736,20 @@ impl OpenNumbering {
         }
         ty.walk_children_mut(|child| self.replace(solver, child, ctx, answer));
     }
+}
+
+/// The copies of capability variables `fresh` made, by the original's id.
+fn capability_copies(
+    fresh: &FreshenCache,
+) -> HashMap<crate::ccl::capabilities::CapabilityVarId, Rc<crate::ccl::capabilities::CapabilityVar>>
+{
+    fresh
+        .copies::<Rc<crate::ccl::capabilities::CapabilityVar>>()
+        .filter_map(|(key, copy)| match key {
+            crate::ccl::infer::solver::held::HeldKey::Capability(id) => Some((id, copy)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Undo [`suspend_for_clone`].
@@ -5878,6 +5703,7 @@ mod tests {
     fn closing_two_views_of_one_requirement_preserves_their_operands() {
         use crate::ccl::capabilities::{Capabilities, CapabilitySet, Requirement};
         use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::infer::solver::held::HoldsSolverState;
         use crate::ccl::provenance::NodeId;
         use crate::ccl::{BaseType, Type};
         let solver = &mut Solver::new();
@@ -5896,14 +5722,13 @@ mod tests {
         let mut read = super::ReadSets::default();
         let memo = PredMemo::replacing();
         for (r, expected) in [(r, int), (other, string)] {
-            let set = CapabilitySet {
+            let mut set = CapabilitySet {
                 requires: [r].into(),
                 ..Default::default()
             };
-            let (closed, _) = super::close_requirements(solver, set, &memo, &mut read);
+            set.rewrite_held(&mut super::Settler::new(solver, &memo, &mut read));
             assert_eq!(
-                closed
-                    .requires
+                set.requires
                     .iter()
                     .next()
                     .unwrap()
@@ -5931,7 +5756,8 @@ mod tests {
             Some(ty),
             Vec::new(),
         ));
-        super::Closer::default().capability(&mut item, &PredMemo::replacing());
+        use crate::ccl::infer::solver::held::HoldsSolverState;
+        item.rewrite_held(&mut super::Closer::new(&PredMemo::replacing()));
         let Capability::Requires(r) = item else {
             unreachable!()
         };
@@ -5961,12 +5787,12 @@ mod tests {
         let a = crate::ccl::infer_var::BarrierVar::placeholder(std::rc::Rc::clone(&opaque));
         let b = crate::ccl::infer_var::BarrierVar::placeholder(opaque);
         let memo = crate::ccl::ccl_utils::PredMemo::new();
-        let mut closer = super::Closer::default();
+        let mut closer = super::Closer::new(&memo);
         let ids: Vec<_> = [&a, &b, &a]
             .into_iter()
             .map(|v| {
                 let mut ty = Type::BarrierVar(std::rc::Rc::clone(v));
-                closer.ty(&mut ty, &memo);
+                closer.ty(&mut ty);
                 let Type::Undetermined(id) = ty else {
                     panic!("a barrier variable closes to an undetermined type")
                 };
@@ -6258,6 +6084,51 @@ mod tests {
             "the two identical `Int` uses share one specialization"
         );
         assert_eq!(used_names.len(), 2);
+    }
+
+    #[test]
+    fn a_closed_term_keeps_no_call_obligation() {
+        use crate::ccl::infer::solver::held::{Held, HoldsSolverState};
+        let mut e = TypedExpr::binop(
+            lit_int(1),
+            BinOpKind::Arithmetic(ArithmeticKind::Add),
+            lit_int(2),
+        );
+        run_inference(&mut e).expect("an arithmetic expression type-checks");
+        e.walk_held(&mut |held| {
+            assert!(!matches!(held, Held::Obligation(_)));
+        });
+    }
+
+    #[test]
+    fn closing_a_shared_held_term_updates_each_capability_set() {
+        use super::Closer;
+        use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect, Raised};
+        use crate::ccl::ccl_utils::PredMemo;
+        use crate::ccl::infer::solver::held::{Held, HoldsSolverState};
+        use crate::ccl::provenance::NodeId;
+        use crate::ccl::ty::WitnessProjection;
+        let solver = &mut Solver::new();
+        let v = crate::ccl::InferVar::fresh(solver, 0);
+        let projection = Type::WitnessProjection(WitnessProjection::new(
+            std::rc::Rc::new(lit_int(1).with_ty(Type::Infer(v))),
+            0,
+        ));
+        let fun = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(Type::Base(BaseType::Int)),
+            codomain: Box::new(Type::Base(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                causes: [Effect::Raise(Raised::at(NodeId::fresh(), projection))]
+                    .into_iter()
+                    .collect(),
+                ..CapabilitySet::default()
+            }),
+        };
+        let mut both = Type::Tuple(vec![fun.clone(), fun]);
+        assert!(Closer::new(&PredMemo::replacing()).ty(&mut both));
+        both.walk_held(&mut |held| assert!(!matches!(held, Held::Infer(_))));
     }
 
     /// Clones `infer` makes of generalized definitions in `code`.
