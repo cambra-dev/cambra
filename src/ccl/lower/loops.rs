@@ -686,8 +686,8 @@ fn lower_for_body_stmts_scoped(
             // `x := e` and `x: T := e` introduce a mutable variable inside the body. This
             // loop writes no mutable variable declared before it, so it has no recurrence
             // for the introduction to nest in, and the introduction is rejected
-            // ([`in_loop_mut_var_error`]). A subscript target is a keyed write to a
-            // collection rather than an introduction, and falls through below.
+            // ([`in_loop_mut_var_error`]). A projected target writes an existing
+            // variable rather than introducing one, and falls through below.
             ChlStmt::MutAssign { target, .. } if name_target_as_name(target).is_some() => {
                 let name = extract_name_target(target, "mutable assignment")?;
                 if mutation_scope.contains(&name) {
@@ -1010,7 +1010,7 @@ fn lower_for_body_stmt(
 /// rejected here automatically.
 fn mutation_target_name(stmt: &Spanned<ChlStmt>) -> Option<&str> {
     match &stmt.node {
-        ChlStmt::AugAssign { target, .. } => name_target_as_name(target),
+        ChlStmt::AugAssign { target, .. } => write_target_name(target),
         // `write_target_name`, not `name_target_as_name`: `m[k] := v` mutates `m`, so
         // the loop carries `m` as an accumulator even though the target binds nothing.
         ChlStmt::MutAssign { target, .. } => write_target_name(target),
@@ -1661,14 +1661,25 @@ fn lower_loop_body_chain_scoped(
             // at the iteration boundary, and `op=` reads the old value, so a
             // per-iteration rebind reads the *seed* every time.
             ChlStmt::AugAssign { target, op, value } => {
-                let name = extract_name_target(target, "augmented assignment")?;
+                let name = write_target_name(target)
+                    .ok_or_else(|| {
+                        LoweringError::unsupported(
+                            target.span,
+                            "augmented assignment must name a place",
+                        )
+                    })?
+                    .to_string();
                 if !acc_names.contains(&name) {
                     return Err(in_loop_aug_assign_error(stmt.span, &name));
                 }
                 let rhs = lower_assigned_value(value, &[], outer_bindings, ctx)?;
-                let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
-                let occurrence = ctx.occurrence_at(target.span);
-                let write = ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span);
+                let write = if let AssignTarget::Projected(path) = &target.node {
+                    lower_projected_aug_write(path, *op, rhs, stmt.span, ctx)?
+                } else {
+                    let val = lower_aug_binop(&name, *op, rhs, stmt.span, ctx)?;
+                    let occurrence = ctx.occurrence_at(target.span);
+                    ctx.tag_image(Expr::mut_write(name, occurrence, val), stmt.span)
+                };
                 ctx.tag_image(Expr::expr_stmt(write, chain), stmt.span)
             }
             // `x := value` — a write to an accumulator, lowered to the `MutWrite` the
@@ -1713,13 +1724,11 @@ fn lower_loop_body_chain_scoped(
                     if !acc_names.contains(&name) {
                         return Err(in_loop_mut_var_error(stmt.span, &name));
                     }
-                    // A keyed write writes one key of the accumulator; the unkeyed form
-                    // replaces it wholesale. Both are writes to the same accumulator, so
-                    // only the emitted node differs.
+                    // Both projected and whole-place writes target the same accumulator.
                     let write = match &target.node {
-                        AssignTarget::Subscript { target, index } => lower_keyed_write(
-                            target,
-                            index,
+                        AssignTarget::Projected(path) => lower_projected_write(
+                            path,
+                            annotation.as_ref(),
                             value,
                             &[],
                             outer_bindings,

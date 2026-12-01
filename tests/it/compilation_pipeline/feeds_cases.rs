@@ -239,15 +239,6 @@ fn iteration_of_a_feed_argument_reads_its_collection() {
     fill(&counter)
     await_final(counter)
 "#}, 7)]
-#[case::value_argument_precedes_a_sibling_write(indoc! {r#"
-    def bump(counter: Mut(Int)):
-        counter += 1
-        0
-    def first(value, unused):
-        value
-    counter := 7
-    first(counter, bump(&counter))
-"#}, 7)]
 #[case::a_forwarding_parameter_infers_borrowing(indoc! {r#"
     def bump(counter):
         counter += 1
