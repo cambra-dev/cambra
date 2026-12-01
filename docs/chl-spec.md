@@ -832,8 +832,9 @@ and value, have no order of their own. Only these rules order them:
   ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)).
 
 Two parts of one statement that these rules leave unordered must not access overlapping places
-where either one writes. A part's accesses are its capabilities: a read of a mutable variable, a
-write, and what a call does through a borrow or a captured cell. Two reads never conflict, and
+([Places and values](#places-and-values)) where either one writes. A part's accesses are its
+capabilities: a read of a mutable variable, a write, and what a call does through a borrow or a
+captured cell. Two reads never conflict, and
 neither do two appends to a feed. A function's body runs where it is called, so writing a lambda
 accesses nothing. The iterations of a loop are ordered by [Ordered loops](#ordered-loops), not by
 these rules.
@@ -5340,8 +5341,7 @@ with begin():
   paths through exact-domain collections. A terminal index may write a partial map. It cannot
   yet prove the presence of an intermediate index in a partial map, reestablish a refinement
   of a containing value, or write a key-dependent codomain. The product's shape must be known
-  at the write; an annotation may leave the field types to inference. Projected borrows remain
-  unimplemented.
+  at the write; an annotation may leave the field types to inference.
 
 A name needs `:=` exactly when its history spans iterations or
 transactions; a value computed once and never rewritten stays a plain `=`.
@@ -5538,9 +5538,29 @@ be public. A module exports a Feed read explicitly, `pub values = out`, and othe
 through functions that capture the private place.
 
 Prefix `&` binds tighter than postfix access: `&xs.push(v)` has receiver `&xs`. A borrow is
-written only as a call argument or a method receiver. A borrowed method receiver and a borrow of a
-projected part of a place, `&r.f`, are **[Planned]**; a function takes a named place through an
-explicit argument.
+written only as a call argument or a method receiver. A path such as `&r.f` lends the selected
+mutable part, with the same history domain as its root. A loan's indices are evaluated once at the
+call. All the lent entry keys must be present.
+
+Two explicit mutable loans in a call must be disjoint. Different fields of a product are disjoint;
+one path is also disjoint from another when their corresponding indices cannot all be equal.
+A whole place overlaps every part of it. Reborrowing composes the paths.
+
+```python
+def swap(a: Mut(Int), b: Mut(Int)):
+    saved = a
+    a := b
+    b := saved
+
+r: Mut({left: Int, right: Int}) := (left=1, right=2)
+swap(&r.left, &r.right)
+```
+
+**[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
+and an index loan needs an exact-domain collection. The compiler checks explicit loans at path
+granularity but checks captured capabilities, and the accesses of a statement's parts, at root
+granularity: `r.a += bump(&r.b)` is not compiled yet. Borrowed method receivers remain
+planned.
 
 Two feed shapes interact with transactions, and the difference is
 observable:

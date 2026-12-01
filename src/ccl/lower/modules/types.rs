@@ -33,7 +33,8 @@ pub(super) fn reroot(ty: &Type, qualifier: &QualifiedName) -> Type {
     fn rename(expr: &mut Expr, qualifier: &QualifiedName, bound: &mut Vec<Name>) {
         let depth = bound.len();
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(name) => {
+            ScopedItemMut::VarRef(name)
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place { root: name, .. }) => {
                 if let Name::Raw(spelling) = &*name
                     && !bound.contains(name)
                 {

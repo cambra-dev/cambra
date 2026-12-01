@@ -930,7 +930,7 @@ fn replace_in_predicates(ty: &mut Type, name: &str, with: &mut dyn FnMut() -> Ex
         }
         let mut shadowed = false;
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
             ScopedItemMut::Scope(binders) => shadowed = binders.iter().any(|b| b == name),
             ScopedItemMut::Child(child) if !shadowed => replace(child, name, terms),
             ScopedItemMut::Child(_) => {}

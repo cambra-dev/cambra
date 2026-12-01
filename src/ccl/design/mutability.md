@@ -454,9 +454,10 @@ target. The discipline:
 
 1. A borrow operand must name a place: `bump(&x)` accepts a mutable declaration or a borrowed
    parameter. A call or an operation yields a value, so lowering refuses `&f(x)` and
-   `&(x if c else y)`, and emission refuses a value variable or a path from one. Lending a path
-   from a place, `&s.items`, is planned, and emission refuses it too
-   (`PlaceDefect::BorrowsPartOfAPlace`).
+   `&(x if c else y)`, and emission refuses a value variable or a path from one. `&s.items`
+   lends the selected content of a mutable place. The loan keeps the root history's domain.
+   Its index terms are named before inference and evaluated at the call. Unlike a terminal
+   map write, a loan requires the selected entry to be present.
 2. `Mut` may not appear **inside any composite type** — tuples, records, lists, function codomains
    (so it is never a return type), `Feed` payloads, or another `Mut`.
 3. A plain `=` off a mutable **reads** it: `b = a` binds `b` at `a`'s value — a
