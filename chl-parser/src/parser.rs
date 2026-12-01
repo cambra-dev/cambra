@@ -3251,7 +3251,8 @@ where
         .boxed()
 }
 
-/// A function type's `requires` item: a [`clause_item`], which binds no instance.
+/// A function type's `requires` item: a [`clause_item`], which binds no instance, or a type below
+/// another, `L <: P`, which a `forall`'s clause states of its parameters.
 ///
 /// A function type's clause items are capitalized names or `_`, never a lowercase name. A clause
 /// runs on through each one, so a function type with a clause is parenthesized in a parameter
@@ -3264,7 +3265,15 @@ where
     I: ValueInput<'src, Token = Token, Span = Span>,
     E: Parser<'src, I, Spanned<Expr>, PErr<'src>> + Clone,
 {
-    orderable_if_required_by_requirement(expr.clone())
+    // `L <: P`, which a `forall`'s clause states of its parameters. Tried first, since the clause
+    // item alone would read `L` and leave `<: P`.
+    let subtype = expr
+        .clone()
+        .then_ignore(just(Token::LtColon))
+        .then(expr.clone())
+        .map_with(|(sub, sup), e| Spanned::new(e.span(), Requirement::Subtype { sub, sup }));
+    subtype
+        .or(orderable_if_required_by_requirement(expr.clone()))
         .or(clause_item(expr).map(|ty| {
             Spanned::new(
                 ty.span,

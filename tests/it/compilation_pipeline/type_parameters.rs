@@ -11,7 +11,10 @@ use cambra::interpreter::Value;
 use indoc::indoc;
 use rstest_log::rstest;
 
+use cambra::ccl::context::{GlobalContext, check_program};
+
 use super::helpers::{check_compile_error, check_scalar};
+use super::modules::program;
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
@@ -432,6 +435,163 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
 )]
 fn requirements_check_and_run(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
+}
+
+/// A type the `requires` clause states below a type parameter, `L <: P`, is a value of `P` in the
+/// body, and each use's type for `P` is above it: a value of `A` and an `Int` meet at `B`, and a
+/// use's `B` is their join.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_join_at_each_use(
+    indoc! {"
+        def pick(A, B, x: A, c: Bool) => B requires A <: B, Int <: B:
+            x if c else 1
+        pick(2, True) + pick(5, False)
+    "},
+    Value::Int(3),
+)]
+// A parameter no argument names is determined by the types stated below it.
+#[case::determined_by_its_lower_bound(
+    indoc! {"
+        def widen(B, x: Int) => B requires Int <: B:
+            x
+        widen(3) + 1
+    "},
+    Value::Int(4),
+)]
+#[case::in_a_polymorphic_annotation(
+    indoc! {r"
+        pick: forall (A, B) (A, Bool) => B requires A <: B, Int <: B = \x, c -> x if c else 1
+        pick(2, False)
+    "},
+    Value::Int(1),
+)]
+// A parameter below two types is below their meet: `x` passes to both functions.
+#[case::a_meet_at_each_use(
+    indoc! {r"
+        def twice(A, B, X, f: (A => Int), g: (B => Int), x: X) => Int requires X <: A, X <: B:
+            f(x) + g(x)
+        twice(\a -> a + 1, \b -> b * 2, 3)
+    "},
+    Value::Int(10),
+)]
+// Between two parameters, the bound is the later one's.
+#[case::a_bound_on_the_later_parameter(
+    indoc! {"
+        def f(B, A, x: A) => B requires A <: B:
+            x
+        f(1) + 1
+    "},
+    Value::Int(2),
+)]
+// A written type with a meet (`C`, below `A` and `B`) and a join (`D`), which a definition
+// meets: `f`'s result is passed back to `f` and returned beside `0`.
+#[case::a_join_and_a_meet_written_for_a_definition(
+    indoc! {"
+        def ap0(f, b):
+            match b:
+                case `some(v):
+                    f(f(v))
+                case `none:
+                    0
+        ap: forall (A, B, C, D, R <: Context, E <: Effect) ((A => C requires R causes E), {`none | `some{A}}) => D requires C <: A, C <: B, B <: D, {Int where _ == 0} <: D, R causes E = ap0
+        ap(\\x -> x + 1, `some(2 + 3))
+    "},
+    Value::Int(7),
+)]
+// The clause may state a parameter's bound, as the parameter list would.
+#[case::a_bound_stated_in_the_clause(
+    indoc! {"
+        def inc(T, x: T) => Int requires T <: Int:
+            x + 1
+        inc(1)
+    "},
+    Value::Int(2),
+)]
+// A bounded parameter the clause bounds again is below both.
+#[case::a_second_bound(
+    indoc! {"
+        def f(T <: Int, x: T) => T requires T <: {Int where _ > 0}:
+            x
+        f(1)
+    "},
+    Value::Int(1),
+)]
+// A parameter the clause states above a determined one is determined: `C <: B` bounds the
+// later-declared `C`, and the call's `C` stands below `B`.
+#[case::a_parameter_stated_above_a_determined_one(
+    indoc! {"
+        def twice(A, B, C, g: A => C, b: A) => B requires C <: A, C <: B:
+            g(g(b))
+        twice(\\k -> k + 1, 1)
+    "},
+    Value::Int(3),
+)]
+fn subtype_requirements_check_and_run(#[case] code: &str, #[case] expected: Value) {
+    check_scalar(code, expected);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+// A use whose types have no join is refused at the use.
+#[case::a_use_with_no_join(
+    indoc! {r#"
+        def pick(A, B, x: A, c: Bool) => B requires A <: B, Int <: B:
+            x if c else 1
+        pick("a", True)
+    "#},
+    "have no common type",
+)]
+#[case::neither_side_a_parameter(
+    indoc! {"
+        def f(x: Int) => Int requires Int <: Int:
+            x
+        f(1)
+    "},
+    "a subtype requirement bounds a type parameter of the definition",
+)]
+#[case::naming_a_later_parameter(
+    indoc! {"
+        def f(B, A, x: A) => B requires {A, A} <: B:
+            (x, x)
+        f(1)
+    "},
+    "a bound names only the parameters declared before the one it bounds",
+)]
+// A value reaching a parameter is below one of its lower bounds, refinements included.
+#[case::outside_a_refined_lower_bound(
+    indoc! {"
+        def pick(A, B, x: A, c: Bool) => B requires A <: B, {Int where _ == 0} <: B:
+            x if c else 5
+        pick(2, True)
+    "},
+    "Annotation mismatch",
+)]
+#[case::outside_the_parameters_bound(
+    indoc! {"
+        def f(T <: Int, x: T) => T requires String <: T:
+            x
+        f(1)
+    "},
+    "which a type above it does not hold",
+)]
+fn subtype_requirement_errors(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+/// A contract writes each type its clause states below a parameter after the requirements.
+#[test]
+fn a_contract_writes_a_stated_lower_bound() {
+    let code = indoc! {"
+        pub def pick(A, B, x: A, c: Bool) => B requires A <: B, Int <: B:
+            x if c else 1
+    "};
+    let interface = check_program(&mut GlobalContext::default(), &program(code, &[]))
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        interface.contains("pub pick: forall (A, B) (A, Bool) => B requires A <: B, Int <: B\n"),
+        "{interface}"
+    );
 }
 
 /// A nested definition whose result is the enclosing definition's parameter, reached through

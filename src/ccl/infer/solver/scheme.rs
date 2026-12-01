@@ -61,9 +61,10 @@ pub struct PolyScheme {
 pub struct Instance {
     /// The body, freshened.
     pub ty: Type,
-    /// Each type parameter's instantiation with its bound, freshened through the
-    /// same copy, and where the bound was written: the use records
-    /// `instantiation <: bound`.
+    /// Each subtyping a type parameter's kind or `requires` clause states, freshened through
+    /// the same copy, with where it was written: `(instantiation, bound)` for a bound, and
+    /// `(lower, instantiation)` for a type the clause states below the parameter. The use
+    /// records the first below the second.
     pub bounds: Vec<(Type, Type, Option<chl_parser::ast::Span>)>,
     /// The scheme's `requires` clause, freshened through the same copy: the use
     /// mints an obligation for each.
@@ -182,6 +183,16 @@ impl PolyScheme {
                 // A family parameter this freshening re-opens carries its bound on its own.
                 if param.arity > 0 {
                     continue;
+                }
+                // Each type the clause states below the parameter is below its instantiation.
+                for (lower, written) in &param.lower {
+                    let lower = freshen_above(solver, self.level, lower, at, &mut cache);
+                    bounds.push((lower, instantiation.clone(), *written));
+                }
+                // And below each type it states above it.
+                for (upper, written) in &param.upper {
+                    let upper = freshen_above(solver, self.level, upper, at, &mut cache);
+                    bounds.push((instantiation.clone(), upper, *written));
                 }
                 if let Some(bound) = &param.bound {
                     let bound = freshen_above(solver, self.level, bound, at, &mut cache);
@@ -1700,13 +1711,27 @@ fn freshen_family_app(
                     .bound
                     .as_ref()
                     .map(|b| freshen_above(solver, lim, b, target, cache));
-                let p = crate::ccl::ty::TypeParam::opened_family(
+                let lower = param
+                    .lower
+                    .iter()
+                    .map(|(l, at)| (freshen_above(solver, lim, l, target, cache), *at))
+                    .collect();
+                let upper = param
+                    .upper
+                    .iter()
+                    .map(|(u, at)| (freshen_above(solver, lim, u, target, cache), *at))
+                    .collect();
+                let mut p = crate::ccl::ty::TypeParam::opened_family(
                     param.spelling.clone(),
                     target.level_of(param.level()),
                     bound,
                     param.bound_at,
                     param.arity,
                 );
+                crate::ccl::ty::TypeParam::set_stated(&mut p, lower, upper);
+                if !p.lower.is_empty() || !p.upper.is_empty() {
+                    solver.stated_params.push(Rc::clone(&p));
+                }
                 cache
                     .params
                     .insert(param.id, (Rc::clone(param), Type::Param(Rc::clone(&p))));
@@ -1889,12 +1914,37 @@ impl super::transport::Transport for Copying<'_> {
                     .bound
                     .as_ref()
                     .map(|b| super::transport::transport(solver, b, Side::Both, self));
-                Type::Param(crate::ccl::ty::TypeParam::opened(
+                let lower = param
+                    .lower
+                    .iter()
+                    .map(|(l, at)| {
+                        (
+                            super::transport::transport(solver, l, Side::Both, self),
+                            *at,
+                        )
+                    })
+                    .collect();
+                let upper = param
+                    .upper
+                    .iter()
+                    .map(|(u, at)| {
+                        (
+                            super::transport::transport(solver, u, Side::Both, self),
+                            *at,
+                        )
+                    })
+                    .collect();
+                let mut p = crate::ccl::ty::TypeParam::opened(
                     param.spelling.clone(),
                     target.level_of(param.level()),
                     bound,
                     param.bound_at,
-                ))
+                );
+                crate::ccl::ty::TypeParam::set_stated(&mut p, lower, upper);
+                if !p.lower.is_empty() || !p.upper.is_empty() {
+                    solver.stated_params.push(Rc::clone(&p));
+                }
+                Type::Param(p)
             }
         };
         self.cache

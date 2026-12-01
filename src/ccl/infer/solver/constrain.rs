@@ -820,6 +820,33 @@ fn kind_edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Sub
     Bound::edge(solver, own.clone(), far.clone(), far_subst.clone()).render_subst(solver)
 }
 
+/// `lhs <: rhs` for `lhs` a type parameter, through its bound or one of the types its `requires`
+/// clause states above it, the first that holds (`src/ccl/design/type-parameters.md`, "Subtyping
+/// with a type parameter"). With neither, nothing but the parameter itself is above it.
+fn above_param(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
+    let Type::Param(param) = lhs else {
+        unreachable!("only a type parameter is above its bounds")
+    };
+    let mut first = None;
+    for above in param.bound.iter().chain(param.upper.iter().map(|(u, _)| u)) {
+        match constrain_go(solver, above, rhs, sl, sr, cache, scope) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| mismatch(solver, lhs, rhs, sl, sr)))
+}
+
 /// Capabilities are covariant: a function that does less stands where one that may do more is
 /// expected, so what the left side's capabilities hold flows into the right side's
 /// (`src/ccl/design/type-inference.md`, "Capability variables").
@@ -3011,11 +3038,25 @@ fn constrain_go_impl(
         // `𝑃` on the right stays with the refinement arm, which has no sort for a
         // parameter and so cannot discharge the refinement. With no bound, nothing
         // but `𝑃` itself is above `𝑃`.
-        (Type::Param(param), _) if !matches!(rhs.former(), Type::Param(q) if q == param) => {
-            match &param.bound {
-                Some(bound) => constrain_go(solver, bound, rhs, sl, sr, cache, scope),
-                None => Err(mismatch(solver, lhs, rhs, sl, sr)),
+        // A type the `requires` clause states below a parameter is below it, and so is whatever
+        // is below that type (`src/ccl/design/type-parameters.md`, "Subtyping with a type
+        // parameter"). The first lower bound that holds `𝑋` decides. Where none does, a parameter
+        // on the left still reaches `𝑃` through its own bound chain.
+        (_, Type::Param(param))
+            if !param.lower.is_empty() && !matches!(lhs.former(), Type::Param(p) if p == param) =>
+        {
+            for (lower, _) in &param.lower {
+                if constrain_go(solver, lhs, lower, sl, sr, cache, scope).is_ok() {
+                    return Ok(());
+                }
             }
+            match lhs {
+                Type::Param(_) => above_param(solver, lhs, rhs, sl, sr, cache, scope),
+                _ => Err(mismatch(solver, lhs, rhs, sl, sr)),
+            }
+        }
+        (Type::Param(param), _) if !matches!(rhs.former(), Type::Param(q) if q == param) => {
+            above_param(solver, lhs, rhs, sl, sr, cache, scope)
         }
         // A family's bound holds at every value it is applied to.
         (Type::FamilyApp(app), _) if !matches!(rhs.former(), Type::FamilyApp(b) if b.param == app.param) =>

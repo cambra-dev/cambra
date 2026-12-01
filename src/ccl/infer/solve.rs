@@ -4619,6 +4619,28 @@ pub(super) fn specialize_use(
             pending.sort_by(|a, b| a.0.cmp(&b.0));
             for (param, standing) in pending {
                 done.insert(param.id);
+                // Each type the clause states below the parameter is below what stands for it.
+                for (lower, _) in &param.lower {
+                    let lower = freshen_above(solver, cutoff, lower, target, &mut fresh);
+                    constrain_subtype_in(
+                        solver,
+                        &lower,
+                        &standing,
+                        &mut cache,
+                        &crate::ccl::infer::solver::smt::NoScope,
+                    )?;
+                }
+                // And what stands for it is below each type the clause states above it.
+                for (upper, _) in &param.upper {
+                    let upper = freshen_above(solver, cutoff, upper, target, &mut fresh);
+                    constrain_subtype_in(
+                        solver,
+                        &standing,
+                        &upper,
+                        &mut cache,
+                        &crate::ccl::infer::solver::smt::NoScope,
+                    )?;
+                }
                 // Under `NoScope`, as the outward pin is, so the solver decides a refined
                 // bound the use's types meet.
                 if let Some(bound) = &param.bound {

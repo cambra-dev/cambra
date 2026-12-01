@@ -847,8 +847,9 @@ pub enum Requirement {
         member: Spanned<SmolStr>,
         bound: Spanned<Expr>,
     },
-    /// A type below another, `V(k) <: U`: a bound on a family's values, under a
-    /// [`Requirement::Forall`] that binds its index (`docs/chl-spec.md`, "Family parameters").
+    /// A type below another: `L <: P` or `P <: U`, a bound on a type parameter of the definition,
+    /// or `V(k) <: U`, a bound on a family's values under a [`Requirement::Forall`] that binds
+    /// its index (`docs/chl-spec.md`, "Trait requirements", "Family parameters").
     Subtype {
         sub: Spanned<Expr>,
         sup: Spanned<Expr>,

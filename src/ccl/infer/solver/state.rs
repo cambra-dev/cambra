@@ -306,6 +306,11 @@ pub struct Solver {
     /// While an edge sets bounds aside ([`Self::set_aside_bounds`]), each variable's bounds as
     /// they stood before the edge first wrote them.
     bounds_before: Option<HashMap<Slot, InferBounds>>,
+    /// Each type parameter the run opened or re-minted whose `requires` clause states a type
+    /// below or above it ([`crate::ccl::ty::TypeParam::lower`],
+    /// [`crate::ccl::ty::TypeParam::upper`]): the parameters a join or meet with no other answer
+    /// may be (`coalesce`'s `relate_params_by_bounds`).
+    pub(crate) stated_params: Vec<Rc<crate::ccl::ty::TypeParam>>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -492,6 +497,7 @@ impl Solver {
             dropped: Default::default(),
             held_answers: Vec::new(),
             bounds_before: None,
+            stated_params: Vec::new(),
         }
     }
 

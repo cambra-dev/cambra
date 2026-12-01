@@ -381,11 +381,21 @@ fn relate_params_by_bounds(
         }
         out
     }
-    /// Whether `low`'s bound chain reaches `high`.
+    /// Whether `low`'s bound chain reaches `high`, or a `requires` clause states `low` below
+    /// `high`: `low` among `high`'s lower bounds or below one, or `high` among `low`'s upper
+    /// bounds or above one.
     fn below(low: &TypeParam, high: &Rc<TypeParam>) -> bool {
         chain(low)
             .iter()
             .any(|b| matches!(b, Type::Param(q) if q == high))
+            || high
+                .lower
+                .iter()
+                .any(|(l, _)| matches!(l, Type::Param(q) if q.id == low.id || below(low, q)))
+            || low
+                .upper
+                .iter()
+                .any(|(u, _)| matches!(u, Type::Param(q) if q == high || below(q, high)))
     }
 
     // **Otherwise a family application is widened to its bound**, at either polarity, as a
@@ -413,6 +423,83 @@ fn relate_params_by_bounds(
         joined = changed.then_some(at);
     }
     let ct = joined.as_ref().unwrap_or(ct);
+
+    // **A parameter stated above every contribution is their join**, at a positive position:
+    // the least parameter of the run whose `requires` clause states each contribution below it,
+    // `A <: 𝑃, Int <: 𝑃`, makes the join of `A` and `Int@1` `𝑃`. A parameter stated below every
+    // demand at a negative position is their meet, the greatest such
+    // (`src/ccl/design/type-parameters.md`, "Subtyping with a type parameter").
+    if ct.shapes() >= 2
+        && let Some(p) = stated_beside(solver, ct, polarity)
+    {
+        return Some(CompactType {
+            vars: ct.vars.clone(),
+            origins: ct.origins.clone(),
+            kinds: ct.kinds.clone(),
+            atoms: std::iter::once(AtomKey::Param(p)).collect(),
+            ..CompactType::default()
+        });
+    }
+    /// At a positive position, the least of the run's parameters that states each of `ct`'s
+    /// contributions below it: each parameter contribution is a lower bound or below one, and the
+    /// rest is below one lower bound. At a negative position, dually, the greatest that states
+    /// each demand above it. `None` where no parameter does, or no one of them is least.
+    fn stated_beside(
+        solver: &mut Solver,
+        ct: &CompactType,
+        polarity: bool,
+    ) -> Option<Rc<TypeParam>> {
+        fn stated(p: &TypeParam, polarity: bool) -> &[(Type, Option<chl_parser::ast::Span>)] {
+            if polarity { &p.lower } else { &p.upper }
+        }
+        let stated_params = solver.stated_params.clone();
+        let mut covering: Vec<Rc<TypeParam>> = Vec::new();
+        for p in stated_params {
+            if stated(&p, polarity).is_empty() || covering.contains(&p) {
+                continue;
+            }
+            let mut rest = ct.clone();
+            rest.vars.clear();
+            let params_covered = params(ct).into_iter().all(|q| {
+                rest.atoms.remove(&AtomKey::Param(Rc::clone(&q)));
+                stated(&p, polarity).iter().any(|(t, _)| {
+                    matches!(t, Type::Param(r) if *r == q
+                        || if polarity { below(&q, r) } else { below(r, &q) })
+                })
+            });
+            if !params_covered {
+                continue;
+            }
+            // Up to refinements: a join keeps only the refinements every contribution carries,
+            // so the literal `0` beside a parameter reads as `Int` here. Each value reaching the
+            // position was related to the parameter's lower bounds when its edge was drawn.
+            let rest_covered = rest.shapes() == 0 || {
+                rest.refinements = None;
+                rest.denotes_a_type()
+                    && stated(&p, polarity).iter().any(|(t, _)| {
+                        let bare = crate::ccl::ccl_utils::strip_refinements_in(solver, t);
+                        let t = super::compact::compact_type(solver, &bare);
+                        t.rec_vars.is_empty()
+                            && t.term.denotes_a_type()
+                            && if polarity {
+                                rest.is_below(solver, &t.term)
+                            } else {
+                                t.term.is_below(solver, &rest)
+                            }
+                    })
+            };
+            if rest_covered {
+                covering.push(p);
+            }
+        }
+        // The join is the least covering parameter, the meet the greatest.
+        covering.iter().find_map(|p| {
+            covering
+                .iter()
+                .all(|q| q == p || if polarity { below(p, q) } else { below(q, p) })
+                .then(|| Rc::clone(p))
+        })
+    }
 
     if params(ct).is_empty() || ct.shapes() < 2 {
         return joined;

@@ -1885,6 +1885,8 @@ fn lower_instance_def(
             param: Rc::clone(p),
             kind: TypeKind::Type,
             bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
         });
         spans.push(None);
     }
@@ -1941,6 +1943,8 @@ fn lower_instance_def(
         param: Rc::clone(p),
         kind: TypeKind::Type,
         bound_at: None,
+        lower: Vec::new(),
+        upper: Vec::new(),
     }));
     // The trait's signature at the instance's types.
     let mut at_instance: HashMap<TypeParamId, Type> = HashMap::new();
