@@ -2,6 +2,21 @@
 
 use crate::ccl::{Duplicate, Expr, Ids, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
+/// The declarations lending transaction-local cell content.
+pub(crate) fn root_cell_names(expr: &Expr) -> std::collections::HashSet<Name> {
+    expr.chain_statements()
+        .into_iter()
+        .filter_map(|statement| match &statement.node {
+            TypedExprNode::MutDecl {
+                binding,
+                storage: crate::ccl::StorageKind::Cell,
+                ..
+            } => Some(binding.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter
 /// the body writes, feeds or passes on with `&`, or from a place annotation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,7 +33,7 @@ pub enum ParameterMode {
 pub enum PlaceKind {
     /// An induction `Mut(V)`.
     Mutable,
-    /// A transactional `Mut(V, Txn)`.
+    /// An overwrite history ordered by commits, used by a cell or its loan.
     Transactional,
     /// A `Feed(T)`.
     Deferred,
@@ -30,9 +45,10 @@ impl PlaceKind {
         matches!(self, Self::Mutable | Self::Transactional)
     }
 
-    /// Whether a function may write this place through a capture: commit time orders
-    /// transactional writes, and contributions to a Feed need no order. An induction
-    /// variable's writes need their position in its history.
+    /// Whether this binding class admits captured writes. A Cell (or a legacy
+    /// transactional parameter) has a commit order and a Feed needs no order.
+    /// Regular mutable loans are classified as mutable at the binding even if
+    /// their internal history domain is Txn.
     pub fn allows_captured_writes(self) -> bool {
         matches!(self, Self::Transactional | Self::Deferred)
     }
@@ -62,7 +78,7 @@ pub struct Place {
     pub root: Name,
     pub occurrence: Occurrence,
     pub path: Vec<Projection>,
-    /// Type of the root of a typed projected loan, whose type is that of its leaf.
+    /// Type of the root when the loan selects a field or lends a cell's content.
     pub root_ty: Option<Box<Type>>,
 }
 
@@ -133,7 +149,7 @@ impl Place {
                 ids.of_copy(self.occurrence.id()),
                 TypedExprNode::Var(self.root.clone()),
             )
-            .with_ty(ty.clone());
+            .with_ty(self.root_ty.as_deref().unwrap_or(ty).clone());
         }
         let _g = crate::ccl::provenance::enter(
             self.occurrence.id(),

@@ -494,6 +494,8 @@ fn lower_for_body_stmts_scoped(
         "lower_for_body_stmts: empty body (parser invariant violated)"
     );
 
+    refuse_nested_cells(stmts)?;
+
     // The body's value is its last *contributing* statement ([`contributing_stmts`]).
     // A body that contributes nothing is `unit` — the same terminal a guard with no
     // `else` falls through to — so the loop still runs, once per element of its source,
@@ -1600,6 +1602,7 @@ fn lower_loop_body_chain_scoped(
     for_span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(body_stmts)?;
     // Every node this chain mints is recorded: an unrecorded lowering mint is a
     // `Leak::Unrecorded` at the lowering boundary. A statement's own image gets
     // `tag_image`; the `ExprStmt` that sequences one statement before the rest is
@@ -1703,11 +1706,11 @@ fn lower_loop_body_chain_scoped(
                     // A transactional mutable variable is sequenced by commit time, not by
                     // the loop around it, so an introduction inside a body has no domain
                     // the nest can carry.
-                    let (value_ty, is_txn) = match annotation {
-                        None => (Type::Hole, false),
+                    let (value_ty, storage) = match annotation {
+                        None => (Type::Hole, crate::ccl::StorageKind::Induction),
                         Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
                     };
-                    if is_txn {
+                    if storage.is_cell() {
                         return Err(in_loop_mut_var_error(stmt.span, &name));
                     }
                     // `D = Hole`: the domain is whatever writes it — an inner `for`, or

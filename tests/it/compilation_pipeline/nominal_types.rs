@@ -558,13 +558,13 @@ fn a_parameter_inside_another_nominal_type_takes_its_variance() {
 fn an_invariant_parameter_relates_only_equal_arguments() {
     check_compile_error(
         indoc! {r#"
-            type Cell(T):
+            type Transform(T):
                 cell(T, T => T)
 
-            def take(c: Cell({a: Int})) => Int:
+            def take(c: Transform({a: Int})) => Int:
                 1
 
-            c: Cell({a: Int, b: Int}) = Cell::cell((a=1, b=2), \r -> r)
+            c: Transform({a: Int, b: Int}) = Transform::cell((a=1, b=2), \r -> r)
             take(c)
         "#},
         "has no such field",
@@ -572,24 +572,24 @@ fn an_invariant_parameter_relates_only_equal_arguments() {
 }
 
 /// A join of two applications of an invariant type is typed at what both arms accept, or
-/// refused with a diagnostic; it never reaches a compiler panic. `Cell`'s `T` occurs at both
+/// refused with a diagnostic; it never reaches a compiler panic. `Transform`'s `T` occurs at both
 /// polarities, so the join's argument has an input side and an output side
 /// (`src/ccl/design/nominal-types.md`, "Variance").
 #[rstest_log::rstest]
 #[case::equal_after_widening(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell(1, \r -> r) if c else Cell::cell(2, \r -> r + 1)
+    x = Transform::cell(1, \r -> r) if c else Transform::cell(2, \r -> r + 1)
     7
 "#})]
 #[case::no_common_argument(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell((a=1), \r -> r) if c else Cell::cell((a=1, b=2), \r -> r)
+    x = Transform::cell((a=1), \r -> r) if c else Transform::cell((a=1, b=2), \r -> r)
     7
 "#})]
 fn a_join_of_an_invariant_type_reaches_no_compiler_panic(#[case] src: &str) {

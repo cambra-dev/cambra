@@ -35,7 +35,7 @@ use crate::ccl::infer::solver::traits::{
     Assoc, InstanceHead, InstanceTable, StdTrait, Trait, compares_by_value, offered_head,
 };
 use crate::util::ScopeStack;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Post-inference structural type-check state.
@@ -80,6 +80,7 @@ pub(super) struct CheckCtx {
     /// source's recorded type is verified against its registered one; without a registry the
     /// recorded type is trusted, as every other leaf's is.
     sources: Option<HashMap<String, Type>>,
+    root_cells: HashSet<Name>,
     schemes: OperatorSchemes,
     level: Level,
     /// Accumulated errors, each blamed on the node whose rule raised it. Check
@@ -133,7 +134,7 @@ pub(super) struct CheckCtx {
     facts: Vec<Expr>,
     /// The refinement predicates already typed by [`check_slot_predicates`], by address. A
     /// predicate shared across type slots is one term and is typed once.
-    checked_predicates: std::collections::HashSet<crate::ccl::ty::PredicateId>,
+    checked_predicates: HashSet<crate::ccl::ty::PredicateId>,
     /// The opened copies [`check_slot_predicates`] walked, kept alive for the rest of the
     /// check: `checked_predicates` keys by address, and a copy freed mid-walk lends its
     /// address to a later predicate, which would then be skipped as already checked.
@@ -215,6 +216,7 @@ impl CheckCtx {
         Self {
             solver,
             sources: None,
+            root_cells: HashSet::new(),
             schemes,
             level: 0,
             errors: Vec::new(),
@@ -305,6 +307,10 @@ impl Typing for CheckCtx {
 
     fn binds(&self, _: &Name) -> bool {
         false
+    }
+
+    fn is_root_cell(&self, name: &Name) -> bool {
+        self.root_cells.contains(name)
     }
 
     fn binds_place(&self, _: &Name) -> bool {
@@ -1049,22 +1055,14 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     let recorded_ty = expr.ty.clone();
     let ty = match &mut expr.node {
         TypedExprNode::Borrow(place) => {
-            if place.is_whole() {
-                ctx.subexpr(&mut place.read_term(&recorded_ty, crate::ccl::Ids::Kept))?
-            } else {
-                let root_ty = place
-                    .root_ty
-                    .as_deref()
-                    .expect("typed projected loan")
-                    .clone();
-                let mut root = Expr::preserve(
-                    place.occurrence.id(),
-                    TypedExprNode::Var(place.root.clone()),
-                )
-                .with_ty(root_ty);
-                let root_ty = ctx.subexpr(&mut root)?;
-                super::emit::projected_loan_type(place, &root_ty, ctx)?
-            }
+            let root_ty = place.root_ty.as_deref().unwrap_or(&recorded_ty).clone();
+            let mut root = Expr::preserve(
+                place.occurrence.id(),
+                TypedExprNode::Var(place.root.clone()),
+            )
+            .with_ty(root_ty);
+            let root_ty = ctx.subexpr(&mut root)?;
+            super::emit::loan_type(place, &root_ty, ctx)?
         }
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")
@@ -1190,10 +1188,11 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
 
@@ -1723,6 +1722,7 @@ fn check_located_memoized(
     let mut cloned = expr.clone_preserving_ids();
     let mut ctx = CheckCtx::new(Solver::new(), cloned.node_id(), Rc::clone(instances), mode);
     ctx.sources = sources.cloned();
+    ctx.root_cells = crate::ccl::place::root_cell_names(expr);
     // Most rules *accumulate* into `ctx.errors` (see `require_sub`) so the walk keeps
     // going and reports everything it can. But a few propagate instead —
     // `emit_case`'s `EmptyCase`, `emit_node`'s `UnboundVariable` — so the returned

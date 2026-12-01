@@ -309,18 +309,27 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
         // `x := init` — the mutable variable introduction, rendered with the operator
         // that produced it so it is distinguishable from a `let` at a glance.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => (
-            format!(
-                "{}{} := {}",
-                binding.name,
-                binder_ty(&binding.ty),
-                fmt(init, Precedence::Lowest, opts)
-            ),
-            body,
-        ),
+        } => {
+            let annotation = if *storage == crate::ccl::StorageKind::Cell {
+                let content = binding.ty.mut_value_type().unwrap_or(&Type::Hole);
+                format!(" : Cell({})", ty_at(content, opts))
+            } else {
+                binder_ty(&binding.ty)
+            };
+            (
+                format!(
+                    "{}{} := {}",
+                    binding.name,
+                    annotation,
+                    fmt(init, Precedence::Lowest, opts)
+                ),
+                body,
+            )
+        }
         TypedExprNode::Run {
             name, module, body, ..
         } => (format!("run {name} = {module}"), body),

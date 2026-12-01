@@ -803,10 +803,6 @@ pub enum InferError {
         /// The composite type that illegally contains a `Mut`.
         ty: Type,
     },
-    /// A parameter written `Mut(V)`, a mutable variable, that is passed a transactional
-    /// variable, `Mut(V, Txn)`: two types (`docs/chl-spec.md`, "6.2 Non-purity as type wrappers"). Reported by
-    /// [`transactional_args_to_mut_params`].
-    TransactionalArgToMutParam { param: String },
     /// A `MutWrite` (`:=` / `+=`) targets a binding whose resolved type is not
     /// [`Type::History`] — a write to something that was never introduced as a
     /// mutable variable. Writes require a mutable (they never mean "shadow an
@@ -824,8 +820,8 @@ pub enum InferError {
 pub enum PlaceDefect {
     /// Two exclusive borrows of one place in one call.
     BorrowedTwice,
-    /// A function writes an induction variable it captures.
-    CapturedInductionWrite,
+    /// A function writes a Mut (local or borrowed content) it captures.
+    CapturedMutWrite,
     /// A `&` argument reaches a parameter that receives a value.
     ValueParameterBorrowed,
     /// A feed's target is not a Feed place.
@@ -1122,7 +1118,6 @@ impl InferError {
             | InferError::UnresolvedTupleWidth { .. }
             | InferError::IncompatibleBounds { .. }
             | InferError::TupleWidthConflict { .. }
-            | InferError::TransactionalArgToMutParam { .. }
             | InferError::TypeParamEscapes { .. }
             | InferError::ParamReadsBinder { .. }
             | InferError::ConstantFamilyReadsBinder { .. }
@@ -2351,11 +2346,11 @@ impl std::fmt::Debug for InferError {
                         "{place} is reached twice in one call, by two `&` arguments or by a \
                          borrow and captured access; a mutable borrow is exclusive"
                     ),
-                    PlaceDefect::CapturedInductionWrite => write!(
+                    PlaceDefect::CapturedMutWrite => write!(
                         f,
-                        "a function writes the mutable variable {place} it captures; an \
-                         induction variable's writes need their position in its history, so \
-                         pass it to a borrowed parameter with `&` instead"
+                        "a function writes the mutable variable {place} it captures; a Mut's writes \
+                         must be marked within its scope, so pass it to a borrowed parameter \
+                         with `&` instead"
                     ),
                     PlaceDefect::ValueParameterBorrowed => write!(
                         f,
@@ -2387,14 +2382,6 @@ impl std::fmt::Debug for InferError {
                     f,
                     "{}",
                     crate::ccl::place::nested_place_message(&w.ty(ty).to_string())
-                )
-            }
-            InferError::TransactionalArgToMutParam { param } => {
-                write!(
-                    f,
-                    "`{param}` is written `Mut(…)`, a mutable variable, and is passed a \
-                     transactional one, whose type is `Mut(…, Txn)`; a parameter that takes a \
-                     transactional variable is written `Mut(…, Txn)`"
                 )
             }
             InferError::MutWriteToNonMutable { name } => {
@@ -2445,126 +2432,10 @@ pub fn infer(
     ctx.root_schemes = schemes;
     // Every call's arity is checked, so its argument list is the tuple it passes from here on.
     expr.erase_argument_lists();
-    // Read while the annotations that state each parameter's domain are still there.
-    let mut errors = Vec::new();
-    transactional_args_to_mut_params(expr, &mut errors);
-    if !errors.is_empty() {
-        return Err(errors);
-    }
     // Only on success: an error path's tree is reported against, and the
     // annotation is part of what an `AnnotationMismatch` renders.
     clear_annotations(expr);
     Ok(ty)
-}
-
-/// An error at each argument passing a transactional variable to a parameter written `Mut(V)`.
-/// The annotation leaves the domain to inference, which a transactional argument fills with
-/// `Txn`, and `Mut(V)` is not `Mut(V, Txn)` (`docs/chl-spec.md`, "6.2 Non-purity as type
-/// wrappers"). A function so typed that no call names, as one passed as a value, is reported
-/// at itself.
-fn transactional_args_to_mut_params(expr: &Expr, errors: &mut Vec<LocatedInferError>) {
-    // Whether a lambda's parameter is written `Mut(V)` and holds a transactional variable.
-    fn misread(param: &TypedBinding) -> bool {
-        matches!(
-            param.annotation_ty().and_then(Type::history_parts),
-            Some((written, _, HistoryKind::Overwrite)) if !matches!(written, Type::Txn)
-        ) && matches!(param.ty.history_parts(), Some((Type::Txn, _, _)))
-    }
-    /// A let-bound function's misread parameters, by their position in its parameter list,
-    /// and how many it has.
-    struct Misread {
-        arity: usize,
-        params: Vec<(usize, String)>,
-    }
-    fn functions(e: &Expr, out: &mut HashMap<Name, Misread>) {
-        if let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            ..
-        } = &e.node
-            && let TypedExprNode::Lambda { params, .. } = &bound_expr.node
-        {
-            let at: Vec<(usize, String)> = params
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| misread(p))
-                .map(|(i, p)| (i, p.name.base().to_string()))
-                .collect();
-            if !at.is_empty() {
-                out.insert(
-                    binding.name.clone(),
-                    Misread {
-                        arity: params.len(),
-                        params: at,
-                    },
-                );
-            }
-        }
-        e.walk_children(|child| functions(child, out));
-    }
-    // An error at each argument a call passes to a misread parameter: the component of the
-    // call's argument tuple, or the argument whole where it is not one.
-    fn calls(
-        e: &Expr,
-        functions: &HashMap<Name, Misread>,
-        called: &mut HashSet<Name>,
-        errors: &mut Vec<LocatedInferError>,
-    ) {
-        if let TypedExprNode::Apply { argument, function } = &e.node
-            && let TypedExprNode::Var(f) = &function.node
-            && let Some(misread) = functions.get(f)
-        {
-            called.insert(f.clone());
-            for (index, param) in &misread.params {
-                let at = match &argument.node {
-                    TypedExprNode::Tuple(components) if misread.arity > 1 => &components[*index],
-                    _ => argument.as_ref(),
-                };
-                errors.push(LocatedInferError::new(
-                    InferError::TransactionalArgToMutParam {
-                        param: param.clone(),
-                    },
-                    at.node_id(),
-                ));
-            }
-            return calls(argument, functions, called, errors);
-        }
-        e.walk_children(|child| calls(child, functions, called, errors));
-    }
-    // A misread function no call names, at its lambda.
-    fn uncalled(e: &Expr, called: &HashSet<Name>, errors: &mut Vec<LocatedInferError>) {
-        if let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } = &e.node
-            && called.contains(&binding.name)
-        {
-            // Its calls are reported: past its own lambda, the body may hold other functions.
-            let level = match &bound_expr.node {
-                TypedExprNode::Lambda { body, .. } => body.as_ref(),
-                _ => bound_expr.as_ref(),
-            };
-            uncalled(level, called, errors);
-            return uncalled(body, called, errors);
-        }
-        if let TypedExprNode::Lambda { params, .. } = &e.node {
-            for param in params.iter().filter(|p| misread(p)) {
-                errors.push(LocatedInferError::new(
-                    InferError::TransactionalArgToMutParam {
-                        param: param.name.base().to_string(),
-                    },
-                    e.node_id(),
-                ));
-            }
-        }
-        e.walk_children(|child| uncalled(child, called, errors));
-    }
-    let mut misread_functions = HashMap::new();
-    functions(expr, &mut misread_functions);
-    let mut called = HashSet::new();
-    calls(expr, &misread_functions, &mut called, errors);
-    uncalled(expr, &called, errors);
 }
 
 /// Check `expr`, the check tree of a module checked on its own, with the
@@ -3667,8 +3538,8 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// ([`crate::ccl::place::visit_places`], which lowering applies to written types), and a
 /// `Mut(V)` or `Feed(V)` is well-formed only if no function type in `V` acts on a place. A `&` reaches only
 /// a parameter that borrows, one call reaches an exclusive place at most once
-/// ([`exclusive_borrows`]), and a function writes no induction variable it captures
-/// ([`captured_induction_writes`]). The rules a node's own typing decides, a binding holding a
+/// ([`exclusive_borrows`]), and a function writes no Mut it captures
+/// ([`captured_mut_writes`]). The rules a node's own typing decides, a binding holding a
 /// place, a missing `&`, a feed target that is no place, are refused where the node is emitted,
 /// before any mismatch it would also meet. See `src/ccl/design/mutability.md`, "`Feed` is a CCL
 /// type".
@@ -3682,8 +3553,31 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
         indexed: &mut bool,
     ) {
         expr.walk_binders(|binding| {
+            use crate::ccl::place::PlaceKind;
             if let Some(place) = binding.ty.as_place() {
-                places.insert(binding.name.clone(), place.kind);
+                let kind = match &expr.node {
+                    TypedExprNode::MutDecl { storage, .. } => {
+                        if storage.is_cell() {
+                            PlaceKind::Transactional
+                        } else {
+                            PlaceKind::Mutable
+                        }
+                    }
+                    // A regular Mut loan is not a cell, even when specialized
+                    // to its commit history. Only legacy explicitly transactional
+                    // parameters retain the historical capture convention.
+                    TypedExprNode::Lambda { .. }
+                        if place.kind == PlaceKind::Transactional
+                            && !matches!(
+                                binding.annotation_ty().and_then(Type::history_parts),
+                                Some((Type::Txn, _, _))
+                            ) =>
+                    {
+                        PlaceKind::Mutable
+                    }
+                    _ => place.kind,
+                };
+                places.insert(binding.name.clone(), kind);
             }
         });
         if let TypedExprNode::Borrow(place) = &expr.node {
@@ -3696,7 +3590,7 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
     check_places_go(expr, false, &mut errors);
     let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
     exclusive_borrows(expr, &places, &mut errors, &mut scope, indexed);
-    captured_induction_writes(expr, &places, &mut errors);
+    captured_mut_writes(expr, &places, &mut errors);
     // A function returning a mutable variable carries it at the lambda, its binding and each
     // use, so a nested `Mut` is reported once per value.
     let (nested, mut errors): (Vec<_>, Vec<_>) = errors.into_iter().partition(|e| {
@@ -3834,6 +3728,24 @@ fn check_binder(binding: &TypedBinding, errors: &mut Vec<InferError>) {
 /// a tuple there is the call's arguments, each passed to one parameter, so a component may be a
 /// borrowed place as a parameter may.
 fn check_places_go(expr: &Expr, argument: bool, errors: &mut Vec<LocatedInferError>) {
+    if let TypedExprNode::MutDecl {
+        binding, storage, ..
+    } = &expr.node
+        && !storage.is_cell()
+        && binding
+            .ty
+            .history_parts()
+            .is_some_and(|(domain, _, _)| matches!(domain.peel_refinements(), Type::Txn))
+    {
+        errors.push(LocatedInferError::new(
+            InferError::Unsupported(format!(
+                "local mutable `{}` cannot acquire a cell's commit domain through a loan; declare run-owned storage with `Cell(V)`",
+                binding.name
+            )),
+            expr.node_id(),
+        ));
+    }
+
     // A value parameter inference bound at a place received a `&` at a call: the parameter
     // reads, and nothing it does borrows (`docs/chl-spec.md`, "Places and values"). The body's
     // own reads of it would only repeat that defect.
@@ -3928,10 +3840,10 @@ fn function_capabilities(ty: &Type) -> Option<&crate::ccl::capabilities::Capabil
     }
 }
 
-/// A function's latent writes name only places outside its own binders. Induction places,
-/// whether declared or borrowed, cannot be written through such a capture. Transactional and
-/// deferred places permit captured writes (`docs/chl-spec.md`, "Places and values").
-fn captured_induction_writes(
+/// A function's latent writes name only places outside its own binders. A local Mut or
+/// ordinary borrowed content cannot be written through a capture. Root cells, legacy
+/// transactional parameters and deferred places permit captured writes (`docs/chl-spec.md`, "Places and values").
+fn captured_mut_writes(
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
@@ -3952,12 +3864,12 @@ fn captured_induction_writes(
         errors.push(LocatedInferError::new(
             InferError::Place {
                 name: name.source_spelling().unwrap_or_default().to_string(),
-                defect: PlaceDefect::CapturedInductionWrite,
+                defect: PlaceDefect::CapturedMutWrite,
             },
             expr.node_id(),
         ));
     }
-    expr.walk_children(|child| captured_induction_writes(child, places, errors));
+    expr.walk_children(|child| captured_mut_writes(child, places, errors));
 }
 
 /// Check each call's exclusive borrows on the resolved tree: a mutable variable, induction or
@@ -4199,7 +4111,8 @@ mod tests {
         .with_ty(history.clone());
         let call = Expr::apply(loan, maker).with_ty(result);
         let body = Expr::expr_stmt(call, unit());
-        let program = Expr::mut_decl(
+        let program = Expr::storage_decl(
+            crate::ccl::StorageKind::Cell,
             counter,
             Occurrence::mint(),
             history,

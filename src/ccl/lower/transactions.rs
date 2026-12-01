@@ -184,6 +184,7 @@ fn lower_tx_block_scoped(
     valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
+    refuse_nested_cells(stmts)?;
     // Multiple `if` guards, `elif` chains, `else` branches and `match` arms are all
     // supported: `transact_phase`'s path walk scopes each write to its own
     // control-flow path, rejoins each key with a carry-forward `Case`, and commits

@@ -187,9 +187,10 @@ spells it: a binding on a writer's spine is an operator in the graph, and the ph
 a read by its term. Every use of such a binder precedes the write that ended the segment, which is
 what makes the substitution sound; `inline` moves uses, so it runs after.
 
-Captured induction Mut writers are rejected after inference (`captured_induction_writes`), including
-writers capturing borrowed parameters: their writes would lack positions in the caller's history.
-Transactional state, currently spelled `Mut(V, Txn)`, supports captured writers because commit time
+Captured Mut writers are rejected after inference (`captured_mut_writes`), including writers
+capturing ordinary borrowed parameters even when the loan is made from a cell. Contributions
+through a Mut must be marked within its scope.
+Root cells, declared with `Cell(V)`, support captured writers because commit time
 orders its writes. Deferred writers may capture a Feed within its declaring scope because their
 contributions need no source ordering.
 
@@ -301,14 +302,21 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   [Mutability is the type](#mutability-is-the-type-no-lowering-registry)). Value `Unit`;
   `iter : (𝑟 : 𝐼) ⤇ 𝑇(𝑟)`, with `position : 𝐼` and `target : 𝑇(position)` bound in `body`. The
   recurrence `mut_elim` builds binds the loop's position as its own.
-- `MutDecl { binding, init, body }` — one mutable variable **introduction** (`x := init`),
+- `MutDecl { storage, binding, init, body }` — one mutable variable **introduction** (`x := init`),
   binding `x` as a mutable variable over `body`. The declaring half of `:=`, paired with
   `MutWrite` for its writing half; before it existed the introduction was a `Let`
   carrying a `Mut` annotation, and every pass that had to recognize one consulted
   that annotation as a proxy for the declaration. It is the only node that binds
   a mutable variable (a borrowed `Mut` parameter aside), which is what makes
   "is this binder mutable?" a question about the node rather than about a type that
-  happened to survive inference.
+  happened to survive inference. `storage` names the declared storage class, local
+  induction or run-owned cell, independently of the history domain. `Cell(V)`
+  declares default-realm storage; its content is lent by the ordinary `&place`
+  construct inside a transaction. The loan has type `Mut(V)` with Unit as its internal sequencing
+  domain. `Place::root_ty` retains the root's storage type for substitution. A loan introduces
+  no storage and requires `Transaction`. The transaction phase collects cells by their
+  declaration kind. For migration, `Mut(V, Txn)` still declares
+  a cell and permits its legacy history-parameter calls.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
   `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
   type. A product field uses the product's field type. A terminal map index checks the declared
@@ -510,10 +518,12 @@ checks it on resolved types beside the rule that a place type nests in no other 
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the
 function's effect does not reach a target whose type was formed outside the written variable's
 scope. After
-inference, `check_places` classifies declaration and parameter binders with `Type::as_place`.
+inference, `check_places` classifies declarations by their storage kind and parameters by their
+place type, with regular mutable loans retaining their binding class even when lent a cell's
+content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-induction place it captures (`captured_induction_writes`). A compute function's latent capabilities
+Mut it captures (`captured_mut_writes`). A compute function's latent capabilities
 state its captured access; its own parameters and local places are bound in its body. A collection's
 capabilities record its construction and do not represent a later access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and

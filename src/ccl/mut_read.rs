@@ -145,7 +145,7 @@ use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::{free_names_in_value, spelled_in_a_type},
     lambda_elim::substitute,
-    mut_scope::{Muts, is_mut_var, under_params, with},
+    mut_scope::{Muts, is_mut_var, under_params, with_storage},
     provenance::{self, Nature},
     subst::Subst,
     symbolic::symbolic,
@@ -289,6 +289,7 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
             // The introduction is a spine statement like any other, and its body
             // continues the same block — with one more mutable variable in scope.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
@@ -296,11 +297,12 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
                 let mut minted = Minted::new();
                 let init = operand(*init, muts, open, &mut minted);
                 close_written(&init, muts, open);
-                let inner = with(muts, &binding);
+                let inner = with_storage(muts, &binding, storage);
                 let body = spine(*body, &inner, open);
                 wrap(
                     minted,
                     rebuild(TypedExprNode::MutDecl {
+                        storage,
                         binding,
                         init: Box::new(init),
                         body: Box::new(body),
@@ -636,12 +638,13 @@ fn respell(expr: &Expr, muts: &Muts, out: &mut Subst) {
             // own sub-tree: a declaration over its body, a borrowed
             // parameter over the lambda's.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
             } => {
                 respell(init, muts, out);
-                respell(body, &with(muts, binding), out);
+                respell(body, &with_storage(muts, binding, *storage), out);
                 return;
             }
             TypedExprNode::Lambda { params, body } => {

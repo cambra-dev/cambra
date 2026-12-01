@@ -322,10 +322,11 @@ fn emit_node_inner(
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
 
@@ -1633,7 +1634,6 @@ fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), 
     ))
 }
 
-/// A loan has the history domain of its root and the content type selected by its path.
 fn emit_borrow(
     place: &mut crate::ccl::place::Place,
     ctx: &mut InferCtx,
@@ -1649,19 +1649,28 @@ fn emit_borrow(
             place.occurrence.id(),
         ));
     }
-    if place.is_whole() {
-        return Ok(ty);
+    let cell = ctx.is_root_cell(root);
+    if cell {
+        ctx.record_transactional_access(root);
     }
-    let borrowed = projected_loan_type(place, &ty, ctx)?;
-    place.root_ty = Some(Box::new(ty));
+    let borrowed = loan_type(place, &ty, ctx)?;
+    if cell || !place.is_whole() {
+        place.root_ty = Some(Box::new(ty));
+    }
     Ok(borrowed)
 }
 
-pub(super) fn projected_loan_type<C: Typing>(
+/// A cell lends content whose loan has no sequencing domain of its own. The place retains
+/// the type of its storage root.
+pub(super) fn loan_type<C: Typing>(
     place: &mut crate::ccl::place::Place,
     root_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let cell = ctx.is_root_cell(&place.root);
+    if !cell && place.is_whole() {
+        return Ok(root_ty.clone());
+    }
     let Some((domain, content, crate::ccl::HistoryKind::Overwrite)) = root_ty.history_parts()
     else {
         return Err(ctx.raise(InferError::Unsupported(
@@ -1669,7 +1678,14 @@ pub(super) fn projected_loan_type<C: Typing>(
         )));
     };
     let selected = emit_place_path(&mut place.path, content, &place.root, false, ctx)?;
-    Ok(Type::mutable(domain.clone(), selected))
+    Ok(Type::mutable(
+        if cell {
+            Type::Base(BaseType::Unit)
+        } else {
+            domain.clone()
+        },
+        selected,
+    ))
 }
 
 /// Check a call's borrows against its parameters, one argument per parameter: the argument
@@ -1709,6 +1725,12 @@ fn borrowed_arguments<C: Typing>(
                     .as_place()
                     .or_else(|| param.and_then(Type::as_place));
                 if let Some(borrowed) = borrowed {
+                    if borrowed.kind == crate::ccl::place::PlaceKind::Transactional
+                        && !param
+                            .is_some_and(|ty| matches!(ty.history_parts(), Some((Type::Txn, _, _))))
+                    {
+                        ctx.record_transactional_access(name);
+                    }
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
                         | crate::ccl::place::PlaceKind::Transactional => {
@@ -2692,7 +2714,7 @@ pub(super) fn emit_let<C: Typing>(
     let declares_feed = matches!(bound_expr.node, TypedExprNode::Defer);
     let body_ty = ctx.scoped_let(binding, defined.then_some(&*bound_expr), scheme, |ctx| {
         if declares_feed {
-            ctx.declare_mutable(&binding.name, &binding.ty);
+            ctx.declare_mutable(&binding.name, &binding.ty, None);
         }
         ctx.subexpr_reading(body, reads)
     })?;
@@ -3428,6 +3450,7 @@ pub(super) fn emit_letrec<C: Typing>(
 /// The node's own type is its body's: a mutable variable introduction scopes a mutable variable
 /// over `body` and yields whatever `body` yields, exactly as a `let` does.
 pub(super) fn emit_mut_decl<C: Typing>(
+    storage: crate::ccl::StorageKind,
     binding: &mut TypedBinding,
     init: &mut Expr,
     body: &mut Expr,
@@ -3492,7 +3515,7 @@ pub(super) fn emit_mut_decl<C: Typing>(
     // object with one writer set, so there is nothing to generalize and
     // specializing it would duplicate the mutable variable.
     let body_ty = ctx.scoped_mut(&binding.name, &history, |ctx| {
-        ctx.declare_mutable(&binding.name, &history);
+        ctx.declare_mutable(&binding.name, &history, Some(storage));
         emit_value_read(body, ctx)
     })?;
     // The body type is returned as-is, *not* through `close_let_type`. A `let`'s

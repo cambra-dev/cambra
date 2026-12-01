@@ -266,15 +266,20 @@ source left in place inside the level, out of the domain's scope.
 
 ### `MutDecl` — the mutable variable introduction
 
-`x := init` introduces a mutable variable with `MutDecl { binding, init, body }`. The binder is
+`x := init` introduces overwrite storage with `MutDecl { storage, binding, init, body }`.
+The storage kind distinguishes a local induction accumulator from a run-owned cell
+(`x: Cell(V) := init`) before inference chooses or specializes any history domain. The
+legacy `Mut(V, Txn)` spelling also declares a run-owned cell; it retains its historical
+cross-transaction loan syntax until that spelling is removed. The binder is
 live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
 writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
 causal `LetRec` or, for sequential positions, shadowing `Let`s.
 
 `MutDecl` is the node that introduces a mutable variable in an expression body. A `Let` over a
 mutable initializer binds the value read from it; `b = a` does not create a mutable alias. A
-`Lambda` parameter may also bind a mutable history as a borrowed parameter. This distinction
-is structural and remains available after source annotations are cleared by inference. See
+`Lambda` parameter may also bind a mutable history as a borrowed parameter; it introduces no
+storage. Lending a cell's content uses the same place argument as an induction accumulator and
+requires a transaction. This distinction is structural and remains available after source annotations are cleared by inference. See
 [mutability](mutability.md) for read and write rules.
 
 ### Type aliases resolve where they are declared

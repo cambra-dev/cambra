@@ -133,6 +133,8 @@ pub(super) trait Typing {
     /// such borrow, since emission refuses it, so it answers `false`.
     fn binds_place(&self, name: &Name) -> bool;
 
+    fn is_root_cell(&self, name: &Name) -> bool;
+
     /// How many errors emission has recovered from so far ([`Self::recover`]), reported
     /// or not. A statement recovered from leaves its nodes untyped. Check returns the
     /// error rather than recovering, so it answers `0`.
@@ -528,7 +530,13 @@ pub(super) trait Typing {
 
     /// Record that `name`, just bound at `ty`, is a mutable variable its scope declares
     /// rather than a parameter, whose history would be its argument's.
-    fn declare_mutable(&mut self, _name: &Name, _ty: &Type) {}
+    fn declare_mutable(
+        &mut self,
+        _name: &Name,
+        _ty: &Type,
+        _storage: Option<crate::ccl::StorageKind>,
+    ) {
+    }
 
     /// Run `f` as the expression of the statement `node`, whose value is discarded. Emit
     /// collects what the expression causes, the enclosing function's own variables included,

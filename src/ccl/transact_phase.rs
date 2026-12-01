@@ -84,38 +84,16 @@ use crate::ccl::{
     subst::Subst,
 };
 
-/// Collect the α-unique [`Name`]s of every transactional mutable variable — a `Let`
-/// binding *bound at* `Mut(_, Txn)`. The type classifies a binding as one;
-/// the binder `Name` *is* its identity — this is the source of truth [`run`] keys
-/// on (replacing the lowering-time base-name registry).
-///
-/// Run on the **inlined, typed** tree: a cross-function writer
-/// (`def transfer(src: Mut(Int, Txn), …)`) has already been beta-reduced to its
-/// call site, so its writes name the caller's mutable variable binding (`a`/`b`), and the
-/// stores themselves are the caller's top-level `Mut(_, Txn)` `let`s — which
-/// this finds. The binder slot carries the wrapper because it records what the
-/// binder is *bound at*; while it recorded the initializer's type instead it
-/// coalesced to the bare value type `V`, and this had to check the annotation as
-/// a second candidate position.
+/// Collect the α-unique names of run-owned cells from their declarations. The
+/// declaration's storage kind, not an inferred history domain, identifies storage.
+/// A borrowed parameter has no storage of its own; on the inlined tree its writes
+/// instead name the caller's cell (possibly with a composed projection path).
 pub fn collect_txn_mut_vars(expr: &Expr) -> HashSet<Name> {
-    /// Whether `ty` is (a refinement of) `Mut(_, Txn)`.
-    fn is_txn_mut_var(ty: &Type) -> bool {
-        match ty {
-            Type::History { .. } => is_txn_domain(ty.history_parts().expect("a history").0),
-            Type::Refinement(inner, _) => is_txn_mut_var(inner),
-            _ => false,
-        }
-    }
-    fn is_txn_domain(domain: &Type) -> bool {
-        match domain {
-            Type::Txn => true,
-            Type::Refinement(inner, _) => is_txn_domain(inner),
-            _ => false,
-        }
-    }
     fn go(expr: &Expr, out: &mut HashSet<Name>) {
-        if let TypedExprNode::MutDecl { binding, .. } = &expr.node
-            && is_txn_mut_var(&binding.ty)
+        if let TypedExprNode::MutDecl {
+            binding, storage, ..
+        } = &expr.node
+            && storage.is_cell()
         {
             out.insert(binding.name.clone());
         }
@@ -5190,7 +5168,8 @@ mod tests {
         // The mutable variable introduction is a `MutDecl`, not a `let`: that is what makes
         // it findable as a declaration (`collect_txn_mut_vars`, `collect_key_inits`)
         // without asking whether a `let` happens to carry a `Mut` annotation.
-        let mut tree = Expr::mut_decl(
+        let mut tree = Expr::storage_decl(
+            crate::ccl::StorageKind::Cell,
             pool.clone(),
             Occurrence::mint(),
             Type::mutable(Type::Txn, Type::Base(BaseType::Int)),

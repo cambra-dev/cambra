@@ -3394,24 +3394,253 @@ fn a_function_requiring_a_transaction_outside_a_block_is_refused(#[case] code: &
     );
 }
 
-/// A parameter written `Mut(V)` takes a mutable variable and not a transactional one, whose
-/// type is `Mut(V, Txn)`: refused at the argument that passes one.
+/// A root cell's content is lent to a regular mutable parameter in a transaction,
+/// never its history. The same function can borrow local mutable storage.
+#[rstest]
+#[case::direct(indoc! {r#"
+    counter: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        with begin():
+            counter += n
+    await_final(counter)
+"#}, 6)]
+#[case::mut_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        with begin():
+            add(&counter, n)
+    await_final(counter)
+"#}, 6)]
+#[case::projected_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell({left: Int, right: Int}) := (left=0, right=10)
+    for n in [1, 2, 3]:
+        with begin():
+            add(&counter.left, n)
+    final = await_final(counter)
+    final.left + final.right
+"#}, 16)]
+#[case::forwarded_parameter(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    def forward(p: Mut(Int), n: Int):
+        add(&p, n)
+    counter: Cell(Int) := 0
+    with begin():
+        forward(&counter, 3)
+        counter += 2
+    await_final(counter)
+"#}, 5)]
+#[case::local_and_cell(indoc! {r#"
+    def add(p: Mut(Int), n: Int):
+        p += n
+    counter: Cell(Int) := 0
+    local: Mut(Int) := 0
+    for n in [1, 2, 3]:
+        add(&local, n)
+        with begin():
+            add(&counter, n)
+    local + await_final(counter)
+"#}, 12)]
+#[case::method(indoc! {r#"
+    type Counter = Int
+    def Counter::inc(self: Mut(Counter)):
+        self := Counter::new(self.extract() + 1)
+    counter: Cell(Counter) := Counter::new(2)
+    with begin():
+        &counter.inc()
+    await_final(counter).extract()
+"#}, 3)]
+#[case::disjoint_fields(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 3
+    counter: Cell({a: Int, b: Int}) := (a=0, b=10)
+    with begin():
+        f(&counter.a, &counter.b)
+    result = await_final(counter)
+    result.a * 10 + result.b
+"#}, 23)]
+#[timeout(Duration::from_secs(10))]
+fn root_cells_lend_content(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
 #[test]
-fn a_transactional_variable_passed_to_a_mut_parameter_is_refused() {
-    let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        store: Mut(Int, Txn) := 0
-        def w(p: Mut(Int)) => Int:
-            p := 50
-            1
-        w(&store)
-    "#}));
-    assert!(
-        errors.contains(
-            "`p` is written `Mut(…)`, a mutable variable, and is passed a transactional one"
-        ),
-        "{errors}"
+fn a_cell_loan_has_no_commit_domain_of_its_own() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    let code = indoc! {"
+        a: Cell(Int) := 0
+        b: Cell({n: Int}) := (n=0)
+        def bump(p: Mut(Int)):
+            p += 1
+        with begin():
+            bump(&a)
+        with begin():
+            bump(&b.n)
+        await_final(a) + await_final(b).n
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer).unwrap();
+    fn check_loans(expr: &Expr, count: &mut usize) {
+        if let TypedExprNode::Borrow(place) = &expr.node {
+            let (domain, value, _) = expr.ty.history_parts().expect("typed loan");
+            assert_eq!(domain, &Type::Base(BaseType::Unit));
+            assert_eq!(value, &Type::Base(BaseType::Int));
+            let root = place
+                .root_ty
+                .as_deref()
+                .expect("loan retains its storage root");
+            assert_eq!(root.history_parts().unwrap().0, &Type::Txn);
+            *count += 1;
+        }
+        expr.walk_children(|child| check_loans(child, count));
+    }
+    let mut count = 0;
+    check_loans(&inferred, &mut count);
+    assert_eq!(count, 2);
+    check_scalar(code, Value::Int(2));
+}
+
+#[rstest]
+#[case::outside_transaction(indoc! {r#"
+    store: Cell(Int) := 0
+    def w(p: Mut(Int)) => Int:
+        p := 50
+        1
+    w(&store)
+"#}, "requires `Transaction` outside")]
+#[case::even_an_unused_loan(indoc! {r#"
+    store: Cell(Int) := 0
+    def w(p: Mut(Int)) => Int:
+        1
+    w(&store)
+"#}, "requires `Transaction` outside")]
+#[case::legacy_parameter_cannot_open_transaction(indoc! {r#"
+    store: Cell(Int) := 0
+    def w(p: Mut(Int, Txn)):
+        with begin():
+            p += 1
+    w(&store)
+    await_final(store)
+"#}, "requires `Transaction` outside")]
+#[case::local_cell(indoc! {r#"
+    def f(n: Int):
+        store: Cell(Int) := 0
+        n
+    f(1)
+"#}, "belongs to the run")]
+#[case::transaction_local_cell(indoc! {r#"
+    with begin():
+        store: Cell(Int) := 0
+    0
+"#}, "belongs to the run")]
+#[case::parameter_cell(indoc! {r#"
+    def f(p: Cell(Int)):
+        1
+    f(1)
+"#}, "run-owned declaration")]
+#[case::await_borrowed_history(indoc! {r#"
+    def f(p: Mut(Int, Txn)):
+        await_final(p)
+    store: Cell(Int) := 0
+    f(&store)
+"#}, "declared as a root cell")]
+#[case::legacy_outside_transaction(indoc! {r#"
+    store: Mut(Int, Txn) := 0
+    def w(p: Mut(Int)) => Int:
+        p := 50
+        1
+    w(&store)
+"#}, "requires `Transaction` outside")]
+#[case::overlapping_loans(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    store: Cell(Int) := 0
+    with begin():
+        f(&store, &store)
+    await_final(store)
+"#}, "reached twice")]
+#[case::local_cannot_acquire_cell_domain(indoc! {r#"
+    local: Mut(Int) := 0
+    def f(p: Mut(Int, Txn)):
+        with begin():
+            p += 1
+    f(&local)
+    local
+"#}, "cannot acquire a cell's commit domain")]
+#[case::no_initializer(indoc! {r#"
+    store: Cell(Int)
+    0
+"#}, "needs its initial value")]
+#[case::immutable_binding(indoc! {r#"
+    store: Cell(Int) = 0
+    0
+"#}, "run-owned declaration")]
+#[case::composite_cell(indoc! {r#"
+    thing: {nested: Cell(Int)} = (nested=0)
+    0
+"#}, "run-owned declaration")]
+#[case::captured_mut_loan(indoc! {r#"
+    def f(p: Mut(Int)):
+        def increment(n: Int):
+            p += n
+        increment(1)
+    store: Cell(Int) := 0
+    with begin():
+        f(&store)
+    await_final(store)
+"#}, "it captures")]
+#[case::loop_local_cell(indoc! {r#"
+    out: Feed(Int)
+    for n in [1, 2]:
+        local: Cell(Int) := 0
+        out << n
+    sum(out)
+"#}, "belongs to the run")]
+#[case::bounds(indoc! {r#"
+    store <: Cell(Int) := 0
+    0
+"#}, "exact type")]
+#[case::realm_not_yet_supported(indoc! {r#"
+    store: Cell(Int, Other) := 0
+    0
+"#}, "default realm")]
+fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
+    check_compile_error(code, expected);
+}
+
+/// Each run owns a separate cell. A function crossing a module boundary can lend
+/// its private cell's content to an ordinary Mut helper in the caller's transaction.
+#[test]
+fn root_cells_belong_to_each_run() {
+    let inventory = indoc! {r#"
+        stock: Cell(Int) := 100
+        def adjust(p: Mut(Int), qty: Int) => Int:
+            p -= qty
+            p
+        pub def reserve(qty: Int) => Int requires Transaction:
+            adjust(&stock, qty)
+    "#};
+    let root = indoc! {r#"
+        run inventory as a
+        run inventory as b
+        total: Cell(Int) := 0
+        with begin():
+            total := a::reserve(3) * 1000 + b::reserve(4)
+        await_final(total)
+    "#};
+    check_program_scalar(
+        &super::modules::program(root, &[("inventory", inventory)]),
+        Value::Int(97096),
     );
-    assert!(errors.contains("<test>:5:3"), "{errors}");
 }
 
 /// A write a call brings into a block where the block cannot order it among its own, a later
