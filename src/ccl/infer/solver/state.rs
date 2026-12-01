@@ -471,6 +471,8 @@ impl Recorded for Type {
     }
     fn note_write(solver: &mut Solver, var: &InferVar) {
         solver.record(var.home(), format_args!("{var:?}"));
+        // Capability admission and filters read type and kind facts.
+        solver.capability_run.facts += 1;
     }
     fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {
         solver
@@ -493,6 +495,8 @@ impl Recorded for FunKind {
     /// it is stale.
     fn note_write(solver: &mut Solver, var: &FunKindVar) {
         solver.record(var.home(), format_args!("{var:?}"));
+        // Capability admission and filters read type and kind facts.
+        solver.capability_run.facts += 1;
         solver.funkind_facts += 1;
     }
     fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: FunKindState) {
@@ -511,6 +515,8 @@ impl Recorded for Barrier {
     }
     fn note_write(solver: &mut Solver, var: &BarrierVar) {
         solver.record(var.home(), format_args!("{var:?}"));
+        // Capability admission and filters read type and kind facts.
+        solver.capability_run.facts += 1;
     }
     fn adopt(solver: &mut Solver, var: &Rc<BarrierVar>, state: BarrierState) {
         let id = solver.id;

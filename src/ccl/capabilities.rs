@@ -2097,9 +2097,8 @@ pub(crate) struct CapabilityRun {
     partly_reported: HashSet<(NodeId, String, String)>,
     /// Whether the exceptions' types are settled ([`exceptions_settled`]).
     settled: bool,
-    /// How many facts have been written to capability variables. A resolution computed at the
-    /// current count is still the answer.
-    facts: u64,
+    /// How many facts have been written to state capability resolution reads.
+    pub(crate) facts: u64,
 }
 
 /// Each `try` clause of the run taking part of the type of an exception its body
@@ -2866,7 +2865,13 @@ impl CapabilityVar {
                   and a trait hashes and orders by its module path and name"
     )]
     fn resolved_unstopped(&self, solver: &mut Solver) -> BTreeSet<LocatedCapability> {
-        self.resolve(solver, None, false)
+        // Without a written upper, the stopped and unstopped answers coincide.
+        let stop = self
+            .state(solver)
+            .uppers
+            .iter()
+            .all(|u| !matches!(u.blame, Blame::Written(_)));
+        self.resolve(solver, None, stop)
             .into_iter()
             .filter(|c| !matches!(&c.item, Capability::Requires(r) if r.is_satisfied(solver)))
             .collect()
