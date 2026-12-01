@@ -35,8 +35,7 @@ a second version running beside the first
 
   `held`'s annotation is the value type, not `Mut(…)`. `@LoadFrom`'s argument is a name, never a
   field or an expression. A source containing `@LoadFrom` is valid only as a reload of a program that
-  holds that variable. The source cannot be compiled from nothing, and reloading it a second time is
-  refused, so the decorator comes out in the next version.
+  holds that variable.
 
 ## What is refused
 

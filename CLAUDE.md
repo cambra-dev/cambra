@@ -332,9 +332,9 @@ source. When you change it:
 - **Keep it short.** Add a rule where an author would otherwise write the wrong program. Correct or
   delete a stale row; don't add a second row beside it.
 
-`.claude/hooks/chl-skill-check.py` reminds an agent of these rules and the list above, once per session, when an Edit or
-Write touches the CHL surface: `chl-parser/src/`, `stdlib/`, `src/ccl/lower/` or
-`docs/chl-spec.md`.
+`.claude/hooks/chl-skill-check.py` reminds an agent of these rules and the list above, once per
+session, when an Edit or Write touches the CHL surface: `chl-parser/src/`, `stdlib/`,
+`src/ccl/lower/` or `docs/chl-spec.md`.
 
 ### Compact instructions
 

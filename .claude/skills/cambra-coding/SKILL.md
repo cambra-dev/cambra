@@ -86,7 +86,8 @@ reload refusals are in [references/reload.md](references/reload.md).
 
 `cambra` is the binary `cargo build --release` puts at `target/release/cambra`. Running a program
 compiles it first, and every compile error prints before anything runs. Run under `timeout`,
-because a run that never finishes prints nothing useful:
+because a run that never finishes prints nothing useful. macOS ships no `timeout`; there it is
+`gtimeout`, from coreutils.
 
 - **Finite program:** `cambra prog.cambra`. Each result prints as `Got value: <tile>`. A scalar
   prints as `Scalar(Ints([3]))`. A list, map or feed prints as `DataFunction { domain: …,
