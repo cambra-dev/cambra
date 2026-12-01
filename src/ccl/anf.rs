@@ -172,6 +172,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Vars;
+use crate::ccl::place::Place;
 use std::collections::HashMap;
 
 use crate::ccl::Duplicate;
@@ -610,8 +611,11 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 }),
             )
         }
+        TypedExprNode::Borrow(place) => {
+            let (binds, place) = atomize_place_indices(place, muts);
+            let_chain(binds, rebuild(TypedExprNode::Borrow(place)))
+        }
         TypedExprNode::Lit(_)
-        | TypedExprNode::Borrow(_)
         | TypedExprNode::Var(_)
         | TypedExprNode::Source(..)
         | TypedExprNode::LoadFrom(_)
@@ -846,29 +850,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_indices(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             let_chain(
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -1047,8 +1036,7 @@ fn bind_sources_ahead(
 /// Ordinary variable occurrences and quoted value terms become named reads.
 fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
     let retains_place = |e: &Expr| {
-        matches!(e.node, TypedExprNode::Borrow(_))
-            || matches!(&e.node, TypedExprNode::Apply { function, .. }
+        matches!(&e.node, TypedExprNode::Apply { function, .. }
                 if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)))
     };
     let memo = crate::ccl::ccl_utils::PredMemo::new();
@@ -1109,6 +1097,17 @@ fn read_bindings(reads: Vec<(Name, Name)>) -> Vec<(TypedBinding, Expr)> {
             )
         })
         .collect()
+}
+
+/// The root is a declaration reference. Only the index terms are value operands.
+fn atomize_place_indices(mut place: Place, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Place) {
+    let mut binds = Vec::new();
+    for key in place.indices_mut() {
+        let (key_binds, atom) = atomize(std::mem::take(key), muts);
+        binds.extend(key_binds);
+        *key = atom;
+    }
+    (binds, place)
 }
 
 /// Normalize `e` and, if the result is not atomic, hoist it into one fresh
@@ -1237,29 +1236,14 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
         out
     };
     match expr.node {
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_indices(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             (
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -1693,7 +1677,10 @@ mod tests {
         let x = Name::fresh("x");
         let out = run(accumulator(
             &x,
-            Expr::apply(Expr::borrow(Expr::var(x.clone())), var("g")),
+            Expr::apply(
+                Expr::borrow(Place::whole(x.clone(), Occurrence::mint())),
+                var("g"),
+            ),
         ));
         let s = symbolic(&out);
         assert!(!s.contains("__anf"), "nothing is named: {s}");
