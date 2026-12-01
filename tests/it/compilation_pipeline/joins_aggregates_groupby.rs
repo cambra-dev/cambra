@@ -359,11 +359,10 @@ fn a_set_nested_as_a_comprehension_source_is_driven(#[case] code: &str, #[case] 
 // discharge of that binder as the fed value leaves its scope does not reach the unresolved
 // variables in the domain's lambda bodies (`Subst::under_binder` sees no binder behind a
 // variable). They later resolve to types naming the binder, so the feed's type names it outside
-// its scope. A literal's error then panics while its types are respelled. Expected:
-// `[(): [(): ()]]` for both.
+// its scope. Expected: `[(): [(): ()]]` for both.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[should_panic(expected = "Barendregt violation")]
+#[should_panic(expected = "Scope violation")]
 fn a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet() {
     check_sink(
         indoc! {r#"
