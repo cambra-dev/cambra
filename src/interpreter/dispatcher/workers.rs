@@ -1479,11 +1479,12 @@ mod tests {
         let delivered = thread::scope(|threads| {
             let worker_a = threads.spawn(|| consume(source, paused_field.clone()));
             entered.recv_timeout(timeout).expect("first worker paused");
-            threads.spawn(|| {
+            let worker_b = threads.spawn(|| {
                 consume(source, ready_field.clone());
                 consume(sink, ready_field.clone());
             });
             let first = tiles.recv_timeout(timeout);
+            worker_b.join().unwrap();
             let released = chain.read().unwrap().obsolete_guard();
             resume.send(()).unwrap();
             worker_a.join().unwrap();
