@@ -1,0 +1,92 @@
+# An HTTP inventory service: state shared between routes, transactions, exceptions and replies.
+#
+# Exchange, in order:
+#   POST /reserve pen -> "reserved pen"       POST /restock ink -> "restocked ink"
+#   POST /reserve pen -> "sold out: pen"      POST /restock cap -> "unknown cap"
+#   POST /reserve ink -> "sold out: ink"      POST /reserve ink -> "reserved ink"
+#   POST /reserve cap -> "sold out: cap"      GET  /last        -> "ink"
+#
+# Run it, then `curl -X POST -d pen localhost:8080/reserve`.
+
+# One run of `std::http` serves one route. Its three arguments are string constants, and runs that
+# share a port share a listener. `route::requests` is a live source whose elements are request
+# bodies (`String`), and `route::respond(replies)` takes the replies, a collection of `String`.
+# There are no status codes, headers or structured requests.
+run std::http(port="8080", method="POST", path="/reserve") as reserve_route
+run std::http(port="8080", method="POST", path="/restock") as restock_route
+run std::http(port="8080", method="GET", path="/last") as last_route
+
+# State shared between loops is a transactional mutable variable. `Txn` is never inferred: sharing
+# is spelled out. A map annotation takes `box(map(…))`, since a literal is a positional collection
+# until it is boxed.
+stock: Mut(Map(String, Int), Txn) := box(map(["pen" -> 1, "ink" -> 0]))
+last_sold: Mut(String, Txn) := "(none)"
+
+type OutOfStock = {sku: String}
+
+# A function may read and write `Txn` variables, and its type states it. The contract inferred for
+# `take` requires `Transaction` and `ReadTxn` of `stock`, and causes `WriteTxn` of `stock` and of
+# `last_sold`, and `Raise(OutOfStock)`. Only a `with begin():` body supplies a `Transaction`, so
+# every call of `take` sits inside a block, and its writes join that block's transaction.
+def take(sku: String):
+    match stock[sku]:
+        case Option::some(n):
+            if n > 0:
+                # A map is written one key at a time.
+                stock[sku] := n - 1
+                last_sold := sku
+                n - 1
+            else:
+                raise OutOfStock::new(sku=sku)
+        case Option::none:
+            raise OutOfStock::new(sku=sku)
+
+# `raise` ends its path: the line after `take(sku)` runs only where `take` returned. An exception
+# that escaped a block would abort it, committing none of its writes; this one is caught inside, so
+# the contract inferred for `reserve` has no `Raise`.
+def reserve(sku: String) => String:
+    try:
+        take(sku)
+        "reserved " + sku
+    except OutOfStock:
+        "sold out: " + sku
+
+# A route's replies are a feed, declared before the loop that feeds it and handed to `respond`
+# after. A reply answers the request its iteration is bound to. Iterations run in any order and may
+# run concurrently: the blocks of one loop commit in an order the runtime picks, and every read
+# inside a block sees one snapshot plus that block's own writes.
+#
+# A block on the right of `=` is the value of its last statement. Every path through it commits,
+# and the binding outlives the block, so the reply is computed inside and fed once, after. A name
+# bound by a plain statement inside a block is not visible after it.
+reserve_replies: Feed(String)
+for sku in reserve_route::requests:
+    reply = with begin():
+        reserve(sku)
+    reserve_replies << reply
+reserve_route::respond(reserve_replies)
+
+restock_replies: Feed(String)
+for sku in restock_route::requests:
+    reply = with begin():
+        match stock[sku]:
+            case Option::some(n):
+                stock[sku] := n + 5
+                "restocked " + sku
+            case Option::none:
+                "unknown " + sku
+    restock_replies << reply
+restock_route::respond(restock_replies)
+
+# A `Txn` variable is read only inside a block; a bare `last_sold` here would be refused. A block
+# that only reads is still a transaction and reads at its own place in the commit order. A `<<`
+# inside a block is sent only if the block commits. Under a guard with no `else`
+# (`if n > 0: …`), a path that fails the guard writes nothing and sends nothing.
+last_replies: Feed(String)
+for req in last_route::requests:
+    with begin():
+        last_replies << last_sold
+last_route::respond(last_replies)
+
+# A program with any sink produces only its sinks. A trailing expression here would be discarded
+# without a diagnostic, so a value is observed by replying with it.
