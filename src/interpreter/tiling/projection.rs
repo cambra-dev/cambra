@@ -122,35 +122,58 @@ impl Projection {
     /// Whole collection keys named by a release, including collections inside record fields.
     /// A release of individual scalar cells beneath a row does not announce the row. A
     /// universal release announces the whole subscription, including a keyless output.
-    pub fn keys_named_whole(guard: &TileGuard) -> Self {
+    pub fn keys_named_whole(guard: &TileGuard, tiling: &Tiling) -> Self {
         if guard.is_universal() {
             return Projection::Everything;
         }
         if guard.is_empty() {
             return Self::Nothing;
         }
-        Self::released_keys_at(&TileGuard::flatten_or(vec![guard.clone()]), 0)
+        Self::released_keys_at(&TileGuard::flatten_or(vec![guard.clone()]), tiling, 0)
     }
 
-    fn released_keys_at(guard: &TileGuard, depth: usize) -> Self {
+    fn released_keys_at(guard: &TileGuard, tiling: &Tiling, depth: usize) -> Self {
+        // Store domains name versions, not collection keys. Only the entire store field
+        // is a whole value a replacement can acknowledge without reading any version.
+        if matches!(tiling, Tiling::Store { .. }) {
+            return if depth > 0 {
+                within_released_keys(guard, CurryLevel::new(depth - 1), tiling)
+                    .expect("store versions lie beneath their enclosing rows")
+            } else if guard.is_universal() {
+                Self::Everything
+            } else {
+                Self::Nothing
+            };
+        }
         match guard {
             TileGuard::Function(FunctionGuard::Domain(keys)) => {
                 Self::keys_at(CurryLevel::new(depth), keys.clone())
             }
             TileGuard::Function(FunctionGuard::Codomain(inner)) => {
-                Self::released_keys_at(inner, depth + 1)
+                let Tiling::DataFunction { codomain, .. } = tiling else {
+                    unreachable!("only a collection is traversed by codomain")
+                };
+                Self::released_keys_at(inner, codomain, depth + 1)
             }
-            TileGuard::Or(arms) => {
-                Self::any_of(arms.iter().map(|arm| Self::released_keys_at(arm, depth)))
-            }
-            TileGuard::Record(fields) if depth == 0 => Self::fields(
-                fields
-                    .iter()
-                    .map(|(name, field)| (name.clone(), Self::released_keys_at(field, 0)))
-                    .collect(),
-                Self::Nothing,
+            TileGuard::Or(arms) => Self::any_of(
+                arms.iter()
+                    .map(|arm| Self::released_keys_at(arm, tiling, depth)),
             ),
-            TileGuard::Record(_) => within_released_keys(guard, CurryLevel::new(depth - 1))
+            TileGuard::Record(fields) if depth == 0 => {
+                let Tiling::Record(types) = tiling else {
+                    unreachable!("record release without record tiling")
+                };
+                Self::fields(
+                    fields
+                        .iter()
+                        .map(|(name, field)| {
+                            (name.clone(), Self::released_keys_at(field, &types[name], 0))
+                        })
+                        .collect(),
+                    Self::Nothing,
+                )
+            }
+            TileGuard::Record(_) => within_released_keys(guard, CurryLevel::new(depth - 1), tiling)
                 .expect("released record keys lie within their enclosing rows"),
             TileGuard::Scalar(_) | TileGuard::Aggregation(_) | TileGuard::Union(_) => Self::Nothing,
         }
@@ -888,7 +911,11 @@ fn split_beneath_keys(paths: &Predicate, relative: usize) -> Vec<(Predicate, Pre
 
 /// Invert `guard_beneath_keys`: partition the enclosing keys wherever a field's
 /// selection changes, then decode the value guard relative to each partition.
-fn within_released_keys(node: &TileGuard, level: CurryLevel) -> Option<Projection> {
+fn within_released_keys(
+    node: &TileGuard,
+    level: CurryLevel,
+    tiling: &Tiling,
+) -> Option<Projection> {
     fn partition(guard: &TileGuard, depth: usize, regions: &mut Vec<Predicate>) {
         match guard {
             TileGuard::Record(fields) => {
@@ -947,7 +974,7 @@ fn within_released_keys(node: &TileGuard, level: CurryLevel) -> Option<Projectio
                     .collect(),
             )
         });
-        let part = Projection::released_keys_at(&values, 0);
+        let part = Projection::released_keys_at(&values, tiling, 0);
         arms.push(Projection::within(level, rows, part));
     }
     Some(Projection::any_of(arms))
@@ -1752,6 +1779,50 @@ mod tests {
             Extent::uint_range(rows),
             Tiling::Scalar(Extent::Base(BaseType::Int)),
         )
+    }
+
+    #[test]
+    fn inherited_store_fields_announce_whole_rows_but_not_partial_versions() {
+        let store = Tiling::Store {
+            domain: Extent::uint_range(16),
+            codomain: Box::new(Tiling::Record(Default::default())),
+        };
+        let records = Tiling::data_function(
+            Extent::uint_range(16),
+            Tiling::Record(
+                [
+                    ("state".into(), store),
+                    ("name".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                ]
+                .into(),
+            ),
+        );
+        let field = Projection::within(
+            CurryLevel::OUTERMOST,
+            key(7),
+            Projection::of_field("state", Projection::Everything),
+        );
+        let whole = field.guard(&records);
+        let partial = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("name".into(), TileGuard::Scalar(Predicate::False)),
+                (
+                    "state".into(),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
+                        key(7),
+                        key(1),
+                    ))),
+                ),
+            ]
+            .into(),
+        ))));
+        assert!(partial.check_from(&records));
+        assert_eq!(
+            Projection::keys_named_whole(&partial, &records),
+            Projection::Nothing
+        );
+        let announced = Projection::keys_named_whole(&whole, &records);
+        assert_eq!(announced.guard(&records), whole);
     }
 
     #[test]

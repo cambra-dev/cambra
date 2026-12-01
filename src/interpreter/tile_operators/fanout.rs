@@ -1459,7 +1459,10 @@ struct Unannounced {
 impl Unannounced {
     /// The keys `own`, the predecessor's own record, names whole; `None` where it names none.
     fn new(own: &TileGuard, tiling: &Tiling) -> Option<Self> {
-        Self::of(Projection::keys_named_whole(own), tiling.empty_guard())
+        Self::of(
+            Projection::keys_named_whole(own, tiling),
+            tiling.empty_guard(),
+        )
     }
 
     /// What is left once the reader also releases `release`: the announced keys less the keys
@@ -1467,7 +1470,8 @@ impl Unannounced {
     fn after(self, release: &TileGuard, tiling: &Tiling) -> Option<Self> {
         let released = self.released.union(release).closed_over(tiling);
         Self::of(
-            self.region.minus(&Projection::keys_named_whole(&released)),
+            self.region
+                .minus(&Projection::keys_named_whole(&released, tiling)),
             released,
         )
     }
