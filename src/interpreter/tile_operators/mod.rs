@@ -935,7 +935,11 @@ fn completeness_violation(
 
 /// Overlapping reads can observe different amounts of progress. Final facts common
 /// to their answers must agree, in either completion order.
-fn overlapping_violation(name: &str, a: &Tile, b: &Tile, released: &TileGuard) -> Option<String> {
+fn overlapping_violation(
+    name: &str,
+    (a, a_released): (&Tile, &TileGuard),
+    (b, b_released): (&Tile, &TileGuard),
+) -> Option<String> {
     let (a_nodes, a_entries) = completion_view(a);
     let (b_nodes, b_entries) = completion_view(b);
     for (key, first) in &a_entries {
@@ -951,9 +955,11 @@ fn overlapping_violation(name: &str, a: &Tile, b: &Tile, released: &TileGuard) -
         }
     }
     // Both answers have already been cut to the intersection of their requests.
-    for (nodes, held, other) in [
-        (&a_nodes, &a_entries, &b_entries),
-        (&b_nodes, &b_entries, &a_entries),
+    // An omitted key can have been released by the time that answer was read.
+    // The other answer may have captured the key before that release.
+    for (nodes, held, released, other) in [
+        (&a_nodes, &a_entries, a_released, &b_entries),
+        (&b_nodes, &b_entries, b_released, &a_entries),
     ] {
         for key @ (label, path) in other.keys() {
             if path.is_empty() || held.contains_key(key) {
@@ -1029,6 +1035,7 @@ fn keep_recorded_absence(last: &Tile, stated: &mut Tile) -> bool {
 /// One observation that has yet to be superseded across its requested region.
 pub(crate) struct RecordedAnswer {
     sequence: u64,
+    released: TileGuard,
     region: Projection,
     pub(crate) tile: Tile,
 }
@@ -2240,7 +2247,7 @@ pub trait TileProducer: Send + Sync {
                 );
             }
         }
-        if let Some(withheld) = &withheld {
+        if let Some(withheld) = withheld {
             // A pull states completeness only for the region it returns, so the last output
             // is compared inside that region: a producer asked for one region after another
             // withdraws nothing it said of the first.
@@ -2278,9 +2285,13 @@ pub trait TileProducer: Send + Sync {
                 last.restrict_to(&both, self.tiling());
                 now.restrict_to(&both, self.tiling());
                 let violation = if previous.sequence > before {
-                    overlapping_violation(&self.name(), &last, &now, withheld)
+                    overlapping_violation(
+                        &self.name(),
+                        (&last, &previous.released),
+                        (&now, &withheld),
+                    )
                 } else {
-                    completeness_violation(&self.name(), &last, &now, withheld)
+                    completeness_violation(&self.name(), &last, &now, &withheld)
                 };
                 if let Some(violation) = violation {
                     panic!(
@@ -2303,6 +2314,7 @@ pub trait TileProducer: Send + Sync {
                 + 1;
             history.push(RecordedAnswer {
                 sequence,
+                released: withheld,
                 region,
                 tile: stated,
             });
@@ -3685,10 +3697,28 @@ mod tests {
             crate::interpreter::Value::UInt(1),
         ));
         common.restrict_to(&narrow_region, &tiling);
-        assert!(overlapping_violation("partial", &common, &narrow, &release).is_none());
-        assert!(overlapping_violation("same request", &broad, &narrow, &release).is_some());
         assert!(
-            overlapping_violation("released", &broad, &narrow, &tiling.universal_guard()).is_none()
+            overlapping_violation("partial", (&common, &release), (&narrow, &release)).is_none()
+        );
+        assert!(
+            overlapping_violation("same request", (&broad, &release), (&narrow, &release))
+                .is_some()
+        );
+        assert!(
+            overlapping_violation(
+                "released",
+                (&broad, &release),
+                (&narrow, &tiling.universal_guard())
+            )
+            .is_none()
+        );
+        assert!(
+            overlapping_violation(
+                "unreleased absence",
+                (&broad, &tiling.universal_guard()),
+                (&narrow, &release)
+            )
+            .is_some()
         );
     }
 
@@ -3777,6 +3807,69 @@ mod tests {
                     .contains("incompatible completed values")
             );
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_read_recorded_after_release_uses_each_answers_release_snapshot() {
+        use super::test_helpers::int_column;
+        use crate::interpreter::{CurryLevel, Predicate, Value};
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Reader {
+            base: ProducerBase,
+            snapshots: AtomicUsize,
+            captured: Barrier,
+            record: Barrier,
+        }
+        impl TileProducer for Reader {
+            impl_producer_base!();
+
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                let mut tile = int_column(vec![1], Predicate::True);
+                tile.remove_guarded(self.obsolete_guard());
+                tile.compact();
+                tile
+            }
+
+            fn withheld_guard(&self) -> TileGuard {
+                let snapshot = self.obsolete_guard();
+                // The first pull has read its answer and captured its release state.
+                if self.snapshots.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.captured.wait();
+                    self.record.wait();
+                }
+                snapshot
+            }
+
+            fn release_impl(&self, _: TileGuard) {}
+        }
+
+        let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
+        let reader = Reader {
+            base: ProducerBase::unowned(Reader::alloc_id(), &tiling),
+            snapshots: AtomicUsize::new(0),
+            captured: Barrier::new(2),
+            record: Barrier::new(2),
+        };
+        let pull = || {
+            super::super::dispatcher::in_pipeline_for_test(|| reader.get(tiling.universal_guard()))
+        };
+        std::thread::scope(|s| {
+            let first = s.spawn(pull);
+            reader.captured.wait();
+            reader.release(tiling.universal_guard());
+            let second = pull();
+            reader.record.wait();
+            assert!(second.paths_at(CurryLevel::OUTERMOST).is_empty());
+            assert_eq!(
+                first.join().unwrap().paths_at(CurryLevel::OUTERMOST),
+                [vec![Value::UInt(1)]]
+            );
+        });
     }
 
     #[test]
