@@ -1,0 +1,596 @@
+//! Entry regions for commit validation and updates of materialized maps.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ccl::{
+    BaseType, BinOpKind, Expr, Label, Name, ProjKey, RecordEntry, Type, TypedExprNode as Node,
+    capabilities::{Capability, CapabilitySet, Effect, Requirement},
+    ccl_utils::{free_names_in_value, unit_expr},
+    mut_elim::{binding, keeps, tvar},
+    mut_read::selections::{Step, Taking, copies, selects},
+    place::{EvaluatedKey, Footprint, FootprintStep, Place, Projection},
+    provenance::NodeId,
+    ty::TypeKind,
+};
+
+fn map_key_type(ty: &Type) -> Option<BaseType> {
+    let Some([witness]) = ty.sum() else {
+        return None;
+    };
+    if ty.domain() != Some(Type::WitnessRef(*witness.id())) {
+        return None;
+    }
+    let TypeKind::SubtypesOf(key) = witness.type_kind() else {
+        return None;
+    };
+    match key.peel_refinements() {
+        Type::Base(base @ (BaseType::Int | BaseType::String | BaseType::Bool)) => {
+            Some(base.clone())
+        }
+        _ => None,
+    }
+}
+
+fn entry(region: &Footprint, access: &Footprint) -> Option<Option<EvaluatedKey>> {
+    if !region.covers(access) {
+        return None;
+    }
+    match access.path.get(region.path.len()) {
+        Some(FootprintStep::Index(key)) => Some(key.clone()),
+        _ => None,
+    }
+}
+
+fn entries(
+    set: &CapabilitySet,
+    region: &Footprint,
+    query: &Capability,
+) -> Option<BTreeSet<Option<EvaluatedKey>>> {
+    set.items()
+        .filter(|item| item.may_include(&mut crate::ccl::infer::solver::Closed::default(), query))
+        .map(|item| entry(region, item.footprint()?))
+        .collect()
+}
+
+fn literal_entries(keys: &BTreeSet<Option<EvaluatedKey>>, base: &BaseType) -> Option<Vec<Expr>> {
+    keys.iter()
+        .map(|key| match key {
+            Some(EvaluatedKey::Literal(lit)) if lit.base_type() == *base => {
+                Some(Expr::lit(lit.clone()).with_ty(Type::Base(base.clone())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn scalar_key(ty: &Type, base: &BaseType) -> bool {
+    matches!(ty.peel_refinements(), Type::Base(ty) if ty == base)
+}
+
+fn visit_all(term: &Expr, visit: &mut impl FnMut(&Expr)) {
+    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+        visit(term);
+        term.walk_children(|child| visit_all(child, visit));
+    });
+}
+
+// A decision field can keep a key alive. Restrict captures to uses demanded by
+// the original decision, including bindings read by its unconditional operands.
+fn visit_unconditional<'a>(
+    term: &'a Expr,
+    demanded: &mut HashSet<Name>,
+    visit: &mut impl FnMut(&'a Expr),
+) {
+    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+        visit(term);
+        match &term.node {
+            Node::Var(name) => {
+                demanded.insert(name.clone());
+            }
+            Node::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                visit_unconditional(body, demanded, visit);
+                if demanded.remove(&binding.name) {
+                    visit_unconditional(bound_expr, demanded, visit);
+                }
+            }
+            Node::Case {
+                scrutinee: Some(scrutinee),
+                ..
+            } => {
+                visit_unconditional(scrutinee, demanded, visit);
+            }
+            Node::Case { branches, .. } => {
+                if let Some(first) = branches.first() {
+                    visit_unconditional(&first.guard, demanded, visit);
+                }
+            }
+            Node::BinOp {
+                left,
+                op: BinOpKind::BoolLogic(_),
+                ..
+            } => {
+                visit_unconditional(left, demanded, visit);
+            }
+            Node::ExprStmt { .. }
+            | Node::Apply { .. }
+            | Node::Tuple(_)
+            | Node::Record(_)
+            | Node::MutWrite { .. }
+            | Node::Feed { .. }
+            | Node::BinOp { .. }
+            | Node::UnaryOp { .. }
+            | Node::VariantCtor { .. }
+            | Node::Cast { .. } => {
+                term.walk_children(|child| visit_unconditional(child, demanded, visit));
+            }
+            _ => {}
+        }
+    });
+}
+
+/// One step of a selection from a root cell's read, a key with its occurrence, which decides
+/// whether the decision can evaluate it.
+#[derive(Clone)]
+enum Part {
+    Field(ProjKey),
+    Entry {
+        key: Option<EvaluatedKey>,
+        occurrence: NodeId,
+    },
+}
+
+/// A selection from the read at `mention`.
+#[derive(Clone)]
+struct Selected {
+    mention: NodeId,
+    path: Vec<Part>,
+}
+
+/// The selections a block's uses demand of each read of its root cells, by the rules inference
+/// records a read's region by (`crate::ccl::mut_read::selections`). Inference records each
+/// region on the mention, where a key bound after the mention has no name; the decision needs
+/// that key's term.
+#[derive(Default)]
+struct Selections {
+    demanded: HashMap<NodeId, Vec<Vec<Part>>>,
+}
+
+struct SelectionWalk<'r> {
+    roots: &'r [Name],
+    copies: HashMap<Name, (Selected, bool)>,
+    taking: Taking<Selected>,
+    selections: Selections,
+}
+
+impl SelectionWalk<'_> {
+    fn demand(&mut self, selected: Selected) {
+        self.selections
+            .demanded
+            .entry(selected.mention)
+            .or_default()
+            .push(selected.path);
+    }
+
+    fn demand_copies_in_types(&mut self, expr: &Expr) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let mut named = Vec::new();
+        expr.walk_type_slots(|ty| {
+            for name in crate::ccl::subst::type_free_vars(ty) {
+                if let Some((selected, used)) = self.copies.get_mut(&name) {
+                    *used = true;
+                    named.push(selected.clone());
+                }
+            }
+        });
+        for selected in named {
+            self.demand(selected);
+        }
+    }
+
+    fn visit(&mut self, expr: &Expr) {
+        stacker::maybe_grow(512 * 1024, 1024 * 1024, || self.visit_node(expr));
+    }
+
+    fn visit_node(&mut self, expr: &Expr) {
+        self.demand_copies_in_types(expr);
+        let operand = selects(expr).map(|(operand, _)| operand.node_id());
+        if let Some(operand) = operand {
+            self.taking.take_from(operand);
+        }
+        let began = match &expr.node {
+            Node::Var(name) => match self.copies.get_mut(name) {
+                Some((selected, used)) => {
+                    *used = true;
+                    Some(selected.clone())
+                }
+                None => self.roots.contains(name).then(|| Selected {
+                    mention: expr.node_id(),
+                    path: Vec::new(),
+                }),
+            },
+            Node::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                self.taking.take_from(bound_expr.node_id());
+                self.visit(bound_expr);
+                match self.taking.taken() {
+                    Some(selected) if copies(binding) => {
+                        let shadowed = self.copies.insert(binding.name.clone(), (selected, false));
+                        self.visit(body);
+                        let (selected, used) = self
+                            .copies
+                            .remove(&binding.name)
+                            .expect("a copy stays bound over its body");
+                        if let Some(shadowed) = shadowed {
+                            self.copies.insert(binding.name.clone(), shadowed);
+                        }
+                        if !used {
+                            self.demand(selected);
+                        }
+                    }
+                    Some(selected) => {
+                        self.demand(selected);
+                        self.visit(body);
+                    }
+                    None => self.visit(body),
+                }
+                None
+            }
+            _ => {
+                expr.walk_children(|child| self.visit(child));
+                None
+            }
+        };
+        let taken = operand.and_then(|_| self.taking.taken());
+        let selected = began.or_else(|| {
+            let mut selected = taken?;
+            let (_, step) = selects(expr).expect("a node takes a selection only from its operand");
+            let key = match step {
+                Step::Same => return Some(selected),
+                Step::Field(key) => {
+                    selected.path.push(Part::Field(key.clone()));
+                    return Some(selected);
+                }
+                Step::Entry(key) | Step::Checked(key) => key,
+            };
+            selected.path.push(Part::Entry {
+                key: EvaluatedKey::of(key),
+                occurrence: key.node_id(),
+            });
+            if matches!(step, Step::Checked(_)) {
+                self.demand(selected);
+                return None;
+            }
+            Some(selected)
+        });
+        if let Some(selected) = selected
+            && let Some(selected) = self.taking.yield_from(expr.node_id(), selected)
+        {
+            self.demand(selected);
+        }
+    }
+}
+
+impl Selections {
+    fn of(block: &Expr, roots: &[Name]) -> Self {
+        let mut walk = SelectionWalk {
+            roots,
+            copies: HashMap::new(),
+            taking: Taking::default(),
+            selections: Self::default(),
+        };
+        walk.visit(block);
+        walk.selections
+    }
+
+    /// The regions of `root` the read at `mention` requires, keeping only the keys `available`
+    /// accepts at their occurrences.
+    fn regions_at(
+        &self,
+        mention: NodeId,
+        root: &Name,
+        available: impl Fn(NodeId, &EvaluatedKey) -> bool,
+    ) -> Vec<Footprint> {
+        let paths = self.demanded.get(&mention).unwrap_or_else(|| {
+            panic!("the read of `{root}` at {mention:?} is no mention the walk saw")
+        });
+        let mut regions: Vec<Footprint> = Vec::new();
+        for path in paths {
+            let mut region = Footprint::from(root.clone());
+            for part in path {
+                region.path.push(match part {
+                    Part::Field(key) => FootprintStep::Field(key.clone()),
+                    Part::Entry { key, occurrence } => {
+                        FootprintStep::Index(key.clone().filter(|key| available(*occurrence, key)))
+                    }
+                });
+            }
+            if region.path.is_empty() {
+                return vec![region];
+            }
+            if !regions.iter().any(|other| other.covers(&region)) {
+                regions.retain(|other| !region.covers(other));
+                regions.push(region);
+            }
+        }
+        regions
+    }
+}
+
+struct Reads<'a> {
+    block: &'a Expr,
+    selections: Selections,
+    // Only surrounding and spine bindings can appear in a field of the decision.
+    unconditional: HashMap<NodeId, &'a Type>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(block: &'a Expr, roots: &[Name]) -> Self {
+        let selections = Selections::of(block, roots);
+        let mut available = free_names_in_value(block);
+        available.extend(block.chain_statements().into_iter().filter_map(|stmt| {
+            let Node::Let {
+                binding,
+                bound_expr,
+                ..
+            } = &stmt.node
+            else {
+                return None;
+            };
+            ((binding.transparency == crate::ccl::BindingTransparency::Transparent
+                && keeps(bound_expr))
+                || matches!(bound_expr.node, Node::Var(_) | Node::Lit(_)))
+            .then(|| binding.name.clone())
+        }));
+        let mut unconditional = HashMap::new();
+        visit_unconditional(block, &mut HashSet::new(), &mut |term| {
+            if matches!(&term.node, Node::Var(name) if available.contains(name)) {
+                unconditional.insert(term.node_id(), &term.ty);
+            }
+        });
+        Self {
+            block,
+            selections,
+            unconditional,
+        }
+    }
+
+    fn entries(&self, name: &Name, base: &BaseType, query: &Capability) -> Option<Vec<Expr>> {
+        let mut keys = BTreeSet::new();
+        let own_root = Footprint::from(name.clone());
+        let mut complete = true;
+        visit_all(self.block, &mut |term| {
+            if !complete || !term.own_capabilities.set().may_include(query) {
+                return;
+            }
+            // A declared access can stand independently of a syntactic lookup.
+            if !matches!(&term.node, Node::Var(root) if root == name) {
+                complete = false;
+                return;
+            }
+            let accesses = self
+                .selections
+                .regions_at(term.node_id(), name, |at, key| match key {
+                    EvaluatedKey::Literal(lit) => lit.base_type() == *base,
+                    EvaluatedKey::Value(_) => self
+                        .unconditional
+                        .get(&at)
+                        .is_some_and(|ty| scalar_key(ty, base)),
+                });
+            // Inference recorded the same selections on the mention, with a key bound after it
+            // as any key, so a read it recorded whole is whole here as well.
+            assert!(
+                !accesses
+                    .iter()
+                    .all(|access| entry(&own_root, access).is_some())
+                    || entries(&term.own_capabilities.set(), &own_root, query).is_some(),
+                "planning selects entries of the read of `{name}` that inference recorded whole"
+            );
+            for access in accesses {
+                match entry(&own_root, &access) {
+                    Some(Some(key)) => {
+                        keys.insert(key);
+                    }
+                    _ => complete = false,
+                }
+            }
+        });
+        if !complete || keys.is_empty() {
+            return None;
+        }
+        Some(
+            keys.into_iter()
+                .map(|key| match key {
+                    EvaluatedKey::Literal(lit) => Expr::lit(lit).with_ty(Type::Base(base.clone())),
+                    EvaluatedKey::Value(name) => tvar(&name, Type::Base(base.clone())),
+                })
+                .collect(),
+        )
+    }
+}
+
+fn entry_key(place: &mut Place) -> Option<&mut Expr> {
+    let [Projection::Index(key)] = place.path.as_mut_slice() else {
+        return None;
+    };
+    Some(key)
+}
+
+fn spine_writes(term: &mut Expr, visit: &mut impl FnMut(NodeId, &mut Place)) {
+    let mut at = term;
+    loop {
+        match &mut at.node {
+            Node::ExprStmt { expr, body } => {
+                let id = expr.node_id();
+                if let Node::MutWrite { place, .. } = &mut expr.node {
+                    visit(id, place);
+                }
+                at = body;
+            }
+            Node::Let { body, .. } | Node::MutDecl { body, .. } => at = body,
+            _ => return,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Captures {
+    keys: HashMap<NodeId, Name>,
+}
+
+impl Captures {
+    fn writes(&mut self, block: &mut Expr, name: &Name, base: &BaseType) -> Option<Vec<Expr>> {
+        let mut writes = HashSet::new();
+        visit_all(block, &mut |term| {
+            if matches!(&term.node, Node::MutWrite { place, .. } if &place.root == name) {
+                writes.insert(term.node_id());
+            }
+        });
+        let mut captures = Vec::new();
+        spine_writes(block, &mut |id, place| {
+            if &place.root == name
+                && let Some(key) = entry_key(place)
+                && scalar_key(&key.ty, base)
+                && (keeps(key) || matches!(key.node, Node::Lit(_) | Node::Var(_)))
+            {
+                writes.remove(&id);
+                captures.push((id, Name::fresh("__entry_key")));
+            }
+        });
+        if !writes.is_empty() || captures.is_empty() {
+            return None;
+        }
+        let terms = captures
+            .iter()
+            .map(|(_, name)| tvar(name, Type::Base(base.clone())))
+            .collect();
+        self.keys.extend(captures);
+        Some(terms)
+    }
+
+    fn bind(mut self, block: &mut Expr) {
+        let mut at = block;
+        loop {
+            let capture = match &mut at.node {
+                Node::ExprStmt { expr, .. } => self.keys.remove(&expr.node_id()).map(|name| {
+                    let Node::MutWrite { place, .. } = &mut expr.node else {
+                        unreachable!()
+                    };
+                    let key = entry_key(place).expect("checked during planning");
+                    let ty = key.ty.clone();
+                    let value = std::mem::replace(key, tvar(&name, ty.clone()));
+                    (binding(name, ty), value)
+                }),
+                _ => None,
+            };
+            if let Some((binding, key)) = capture {
+                let body = std::mem::take(at);
+                *at = Expr::let_in(binding, key, body);
+            }
+            match &mut at.node {
+                Node::Let { body, .. }
+                | Node::ExprStmt { body, .. }
+                | Node::MutDecl { body, .. } => at = body,
+                _ => return,
+            }
+        }
+    }
+}
+
+fn closed(set: &CapabilitySet) -> bool {
+    set.vars.is_empty() && set.named_requires.is_empty() && set.named_causes.is_empty()
+}
+
+pub(super) fn plan(
+    set: &CapabilitySet,
+    additional: &CapabilitySet,
+    block: &mut Expr,
+    reads: &[Name],
+    writes: &[Name],
+    value_ty: impl Fn(&Name) -> Type,
+) -> Option<Expr> {
+    if !closed(set) || !closed(additional) {
+        return None;
+    }
+    let mut entry_reads = Vec::new();
+    let mut entry_writes = Vec::new();
+    let mut captures = Captures::default();
+    let mut read_candidates = Vec::new();
+    for name in reads {
+        let ty = value_ty(name);
+        let Some(base) = map_key_type(&ty) else {
+            continue;
+        };
+        let region = super::product_cells::footprint(name);
+        let patches_map = writes.contains(name);
+        if patches_map {
+            let query = Capability::Causes(Effect::WriteCell(region.clone()));
+            let Some(keys) = entries(set, &region, &query).filter(|keys| !keys.is_empty()) else {
+                continue;
+            };
+            let Some(keys) = literal_entries(&keys, &base).or_else(|| {
+                if additional.may_include(&query) {
+                    None
+                } else {
+                    captures.writes(block, name, &base)
+                }
+            }) else {
+                continue;
+            };
+            entry_writes.push((name.field_key(), tuple(keys)));
+        }
+        let query = Capability::Requires(Requirement::read_cell_region(region.clone()));
+        if let Some(keys) = entries(set, &region, &query)
+            && (!keys.is_empty() || patches_map)
+        {
+            if let Some(keys) = literal_entries(&keys, &base) {
+                entry_reads.push((name.field_key(), tuple(keys)));
+            } else if !additional.may_include(&query) {
+                read_candidates.push((name, base, query));
+            }
+        }
+    }
+    if !read_candidates.is_empty() {
+        let analysis = Reads::new(block, reads);
+        for (name, base, query) in read_candidates {
+            if let Some(keys) = analysis.entries(name, &base, &query) {
+                entry_reads.push((name.field_key(), tuple(keys)));
+            }
+        }
+    }
+    captures.bind(block);
+    let mut fields = Vec::new();
+    if !entry_reads.is_empty() {
+        fields.push((Label::fixed("reads"), record(entry_reads)));
+    }
+    if !entry_writes.is_empty() {
+        fields.push((Label::fixed("writes"), record(entry_writes)));
+    }
+    (!fields.is_empty()).then(|| record(fields))
+}
+
+fn tuple(keys: Vec<Expr>) -> Expr {
+    if keys.is_empty() {
+        return unit_expr();
+    }
+    let ty = Type::Tuple(keys.iter().map(|term| term.ty.clone()).collect());
+    Expr::tuple(keys).with_ty(ty)
+}
+
+fn record(fields: Vec<(Label, Expr)>) -> Expr {
+    let ty = Type::record(
+        fields
+            .iter()
+            .map(|(label, term)| (label.clone(), term.ty.clone()))
+            .collect(),
+    );
+    Expr::new(Node::Record(RecordEntry::minted(fields))).with_ty(ty)
+}

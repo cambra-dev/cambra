@@ -304,7 +304,7 @@ impl FunctionDef {
 ///
 /// A map value is a [`Value::Function`] binding list, so a key is present at most once and
 /// replacement is positional. A non-function `m` is a shape error the type system rules out.
-fn insert_binding(m: Value, key: Value, value: Value) -> Value {
+pub(crate) fn insert_binding(m: Value, key: Value, value: Value) -> Value {
     let Value::Function(mut bindings) = m else {
         panic!("insert: the collection operand is not a function value, got {m:?}");
     };

@@ -259,8 +259,10 @@ impl<'m> Walk<'m> {
             // node, unless a binder of the node scopes over it (a [`ScopedItem::TypeSlot`]).
             e.walk_ambient_type_slots(|ty| self.ty(ty));
         }
-        // A `VarRef` is a `Var`'s name or a write's target.
-        let counts = self.reads.writes || matches!(e.node, TypedExprNode::Var(_));
+        // A projected write reads the containing value to retain its other parts.
+        let counts = self.reads.writes
+            || matches!(e.node, TypedExprNode::Var(_))
+            || matches!(&e.node, TypedExprNode::MutWrite { place, .. } if !place.is_whole());
         for_each_scoped_item(e, &mut |item| match item {
             ScopedItem::VarRef(n) => {
                 if counts {

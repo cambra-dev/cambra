@@ -12,9 +12,9 @@ use std::rc::Rc;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_WRITES, FieldKey, HeldTerm,
-    Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet, Type, TypedBinding,
-    TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
+    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_ENTRY_ACCESSES, F_WRITES,
+    FieldKey, HeldTerm, Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet,
+    Type, TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
 use crate::ccl::{Duplicate, Ids};
 
@@ -207,6 +207,7 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 pub(crate) fn writer_decision(
     writes: &[(Label, Expr, Expr, Type)],
     feeds: &[(Label, FeedValue, Expr)],
+    entry_accesses: Option<Expr>,
 ) -> Expr {
     let written: Vec<(Label, Expr)> = writes
         .iter()
@@ -239,8 +240,17 @@ pub(crate) fn writer_decision(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
     };
     let mut fields = vec![(F_WRITES, record(written))];
+    if let Some(entries) = entry_accesses {
+        fields.push((F_ENTRY_ACCESSES, entries));
+    }
     fields.extend(fed);
     record(fields)
+}
+
+/// Whether `label` names a tap of a [`writer_decision`]: any field but the two it builds from
+/// the writer's own operands, `writes` and `entry_accesses`.
+pub(crate) fn is_decision_tap(label: &Label) -> bool {
+    label != F_WRITES && label != F_ENTRY_ACCESSES
 }
 
 /// The type of field `field` of a writer decision's record type `decision_ty`, peeling its
@@ -3571,8 +3581,8 @@ pub fn free_names(expr: &Expr) -> BTreeSet<Name> {
 }
 
 /// [`free_names`] without the names a `Feed`, `Define` or `MutWrite` writes: the variables
-/// `expr` reads. A write's target is a place bound elsewhere, which a caller copying the
-/// bindings a term reads must not copy.
+/// `expr` reads. A projected write reads its root to retain the parts it does not replace;
+/// a whole write names its target without reading it.
 pub fn free_reads(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(
         expr,

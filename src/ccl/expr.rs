@@ -40,6 +40,7 @@ impl StorageKind {
 /// lets a second compilation of one program match a store's contents back to its
 /// declarations.
 pub const F_WRITES: Label = Label::fixed("writes");
+pub(crate) const F_ENTRY_ACCESSES: Label = Label::fixed("entry_accesses");
 // Tags of a **write** and of a **reply tap** on a decision record
 // ([`crate::ccl::ccl_utils::writer_decision`]). Each has a value exactly at the positions
 // it fires, and its type says so: `` {`fired{𝑉} | `idle} ``. A write under one arm of a
