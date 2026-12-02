@@ -115,18 +115,36 @@ impl FunctionDef {
         if !matches!(input, Tile::Record { .. }) || input.is_complete_column() {
             return None;
         }
-        let keep: Vec<bool> = (0..input.rows())
-            .map(|row| match self {
-                Self::RecordField(name) => input.field_row(row, name).is_some(),
-                Self::BinOp(_) => (0..2).all(|i| {
-                    input
-                        .field_row(row, &tuple_field(i))
-                        .is_some_and(|(tile, slot)| tile.has_value_at(slot))
-                }),
-                Self::Scalar(program) => program.reads_present_cells(input, row),
-                _ => true,
-            })
-            .collect();
+        let mut keep = vec![false; input.rows()];
+        let field = |name: &SmolStr| super::TileRows::new(input).field(name);
+        match self {
+            Self::RecordField(name) => {
+                let Some(field) = field(name) else {
+                    return Some(keep);
+                };
+                for (row, _) in field.entries() {
+                    keep[row] = true;
+                }
+            }
+            Self::BinOp(_) => {
+                let (Some(left), Some(right)) = (field(&tuple_field(0)), field(&tuple_field(1)))
+                else {
+                    return Some(keep);
+                };
+                for (row, i, j) in left.common(&right) {
+                    keep[row] = left.column.has_value_at(i) && right.column.has_value_at(j);
+                }
+            }
+            Self::Scalar(program) => {
+                let Some(reads) = program.input_views(input) else {
+                    return Some(keep);
+                };
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = reads.iter().all(|v| v.has_value_at(row));
+                }
+            }
+            _ => return None,
+        }
         keep.contains(&false).then_some(keep)
     }
 

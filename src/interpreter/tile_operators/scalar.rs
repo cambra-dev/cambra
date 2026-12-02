@@ -835,7 +835,7 @@ impl VariantProjectProducer {
                     true => Predicate::False,
                     false => Predicate::True,
                 };
-                (None, known, BitSet::new(), scrutinee_of(arms))
+                (None, known, BitSet::new(), arms)
             }
             Tile::DataFunction {
                 row_starts,
@@ -851,12 +851,7 @@ impl VariantProjectProducer {
                     "VariantProject rebuilds its keys from the positions it keeps, which has \
                      no meaning inside a grouping"
                 );
-                (
-                    Some(domain),
-                    domain_predicate,
-                    deleted,
-                    scrutinee_of(*codomain),
-                )
+                (Some(domain), domain_predicate, deleted, *codomain)
             }
             other => panic!("VariantProject expects a union input, got {other:?}"),
         };
@@ -869,26 +864,16 @@ impl VariantProjectProducer {
         // what this projection was built for, so it simply never carries this tag
         // and the restriction is empty. That is what makes variant width
         // subtyping free at runtime.
-        let arm_rows = scrutinee
-            .get(&self.tag)
-            .map_or(&[][..], |arm| arm.rows.as_slice());
-        let mut key_positions: Vec<usize> = Vec::new();
-        let mut slots: Vec<usize> = Vec::new();
-        for (slot, &pos) in arm_rows.iter().enumerate() {
-            if !deleted.contains(pos) {
-                key_positions.push(pos);
-                slots.push(slot);
-            }
-        }
-        // An opened payload, and an arm of a bare union, state their completeness over their
-        // own rows, which the projection's keys now reach. An arm under a keyed scrutinee
-        // already states it over those keys' paths.
-        let arm = scrutinee.get(&self.tag);
-        let Tiling::Union(layouts) = self.input.tiling().deepest_values() else {
-            unreachable!("the scrutinee carries a union")
-        };
+        let arm = crate::interpreter::TileRows::new(&scrutinee)
+            .arm(&self.tag, self.input.tiling().deepest_values());
+        let (key_positions, slots): (Vec<_>, Vec<_>) = arm
+            .as_ref()
+            .into_iter()
+            .flat_map(|arm| arm.payload.entries())
+            .filter(|(row, _)| !deleted.contains(*row))
+            .unzip();
         let open_payload = self.payload_extent.holds_a_collection()
-            && layouts.get(&self.tag).is_some_and(Tiling::is_cell_layout);
+            && arm.as_ref().is_some_and(|arm| arm.layout.is_cell_layout());
         let stated_over_own_rows = domain_col.is_none() || open_payload;
         let out_domain = match domain_col {
             // Explicit stream domain: gather the actual keys at the kept positions.
@@ -900,10 +885,11 @@ impl VariantProjectProducer {
         // opened the way every other materialized value is ([`Tiling::from_extent`]). An
         // absent arm's empty result is shaped by the arm's own declared payload extent.
         let out_codomain = match arm {
-            Some(arm) if open_payload => {
-                open_collections(&arm.tile.select_rows(&slots), &self.payload_extent)
-            }
-            Some(arm) => arm.tile.select_rows(&slots),
+            Some(arm) if open_payload => open_collections(
+                &arm.payload.column.select_rows(&slots),
+                &self.payload_extent,
+            ),
+            Some(arm) => arm.payload.column.select_rows(&slots),
             None => Tiling::from_extent(&self.payload_extent).empty_at_no_rows(),
         };
         // A bare union's payload is the value: its one row, or none while the scrutinee is
@@ -911,7 +897,7 @@ impl VariantProjectProducer {
         // payload, as a keyed scrutinee's projection holds none at a row of another tag, and
         // that result is complete. The union needs each unselected branch's empty result.
         if self.level.is_none() {
-            let known = scrutinee.values().any(|arm| !arm.rows.is_empty());
+            let known = !scrutinee.is_empty();
             return match (slots.is_empty(), known, self.tiling()) {
                 (false, _, _) => out_codomain,
                 (true, true, Tiling::DataFunction { domain, codomain }) => Tile::data_function(
@@ -934,13 +920,6 @@ impl VariantProjectProducer {
         }
         out
     }
-}
-
-fn scrutinee_of(values: Tile) -> TagMap<UnionArm> {
-    let Tile::Union(arms) = values else {
-        panic!("VariantProject expects a union, got {values:?}")
-    };
-    arms
 }
 
 /// ``variant_is(c) : Union({cᵢ: Pᵢ}) ⇒ Bool`` — whether each position of a union

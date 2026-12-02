@@ -272,17 +272,6 @@ impl Tile {
         }
     }
 
-    /// The field and its packed slot for a logical record row. Applying this
-    /// again to the result follows a nested field without losing the parent row.
-    pub(crate) fn field_row(&self, row: usize, name: &SmolStr) -> Option<(&Tile, usize)> {
-        let Tile::Record { fields, absent } = self else {
-            return None;
-        };
-        let column = fields.get(name)?;
-        let slot = field_slot(absent.get(name), row)?;
-        (slot < column.rows()).then_some((column, slot))
-    }
-
     /// Whether a whole value is available, without allocating that value.
     pub(crate) fn has_value_at(&self, row: usize) -> bool {
         match self {
