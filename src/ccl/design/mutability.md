@@ -1226,28 +1226,31 @@ for one mutable variable.
 
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 
-`plan_loops` (in `planning/loops.rs`) runs **after `lambda_elim`**, on the letrec's point-free normal
-form — anchored on the builtins (`get_prev_seq`, `get_prev_txn`, `begin_<site>`), which are opaque,
-like aggregates, so `lambda_elim` normalizes *around* them without destroying the scaffold. Because
-`mut_elim` emits decision-factored bindings, the writer body arrives point-free. The causal
-accessor's defaults carry the key inits and the snapshot's trailing slot carries the source.
-`recover_writer` separates history reads from captured immutable values exposed in the decision's
-zip; it reinstates those captured values with a projection/constant zip over the writer's input.
-The store supplies only its snapshots and the source item. A collection-valued key init is an
-unfed value component and receives an iteration marker. A constant decision,
-`⟨record⟩ ▷ const`, has neither snapshot nor source term, and `constant_decision_writer` recovers
-its writer from the site's domain alone: it reads no keys and iterates the extent, restricted
-when that extent is refined. A decision whose trailing slot has fused a snapshot-dependent
-computation into the source is not yet recognized. `recover_writer` refuses a source that names
-the commit-time oracle. The planned
-recurrence travels to op-conversion on the **`Transact` node**
-`Transact { keys, writers, domain, parameter }` — explicit key/writer header slots plus the opaque
-writer body, and for an inner loop the enclosing parameter every component is a morphism of
-([`ir.md`, "`Transact` — the domain-parameterized recurrence carrier"](ir.md#transact--the-domain-parameterized-recurrence-carrier))
-— which `planning` iterate-wraps the writer sources of and op-conversion builds the engine from. One node serves both domains — there is no separate loop node. It is the loop analog of the
-other planning-phase iteration recognizers (`plan_loop_join` for joins, group-by for aggregates), so
-it sits beside them in `planning/`. Causality is re-checked at loop planning's wall by the point-free
-causal matcher (`letrec::check_letrec_causal`).
+`plan_loops` (in `planning/loops.rs`) recognizes point-free `LetRec` groups after `lambda_elim`.
+The causal accessors `get_prev_seq` and `get_prev_txn` and the commit-time oracle `begin_<site>`
+identify the recurrence. The accessors' defaults carry the key initial values. An induction
+decision's snapshot tuple carries its source in its trailing slot.
+
+For transactions, `factor_txn_decision` recovers the writer inputs from the decision's
+compositions and zips. A read `__t ≫ hist_k` contributes one snapshot of key `k`. Further
+computation using that snapshot remains in the decision. An oracle-independent input morphism
+runs at the source position, and a constant capture outside the group remains in the decision.
+A read of another writer's tap runs in the source, where `fed_back` binds the tap. If there
+are several source morphisms, a zip combines them; if there are none, the identity over the
+site's declared extent supplies the positions. The same extent rule recovers an induction
+writer whose decision is constant. A refinement on the extent restricts the positions.
+
+The remaining transaction decision reads a `WriterParam` tuple of snapshots and source item.
+Substitution restates the recovered input names as projections of the tuple, and lambda
+elimination returns the point-free body. Neither the body nor the source reads the commit-time
+oracle. A collection-valued key initial value is an unfed value component and receives an
+iteration marker.
+
+Both recurrence kinds use the [`Transact` node](ir.md#transact--the-domain-parameterized-recurrence-carrier)
+`Transact { keys, writers, domain, parameter }`. For an inner induction loop, the enclosing
+parameter makes each component a morphism of that parameter. Planning inserts iteration markers
+in the writer sources, and operator conversion builds the engine selected by the domain.
+`letrec::check_letrec_causal` checks causality again at recognition.
 
 The engine does not evaluate a causal accessor's history argument: a store reads each key's latest
 write itself. Recognition checks that the argument is that history, so the letrec states the
@@ -1357,8 +1360,7 @@ order, since `incr_commits` reads `𝑐𝑛𝑡` and `𝑐𝑛𝑡` is self-guar
 `Transact`s (`InductionStore` outer, commit engine inner) with **no** cross-domain group logic. The read itself
 rides the **writer source**: an accumulator the decision reads is zipped into the source,
 `source ↦ λ 𝑟 → (reqs(𝑟), 𝑐𝑛𝑡-view(𝑟)) : 𝐼 ⤇ (item, 𝑉)`, and the decision body reads it off the item
-tuple's slot. This keeps recognition's writer round-trip intact — `recover_writer` lifts the source
-verbatim (a `zip` is opaque to its shape parser), so no recognition change is needed.
+tuple's slot. Recognition retains the oracle-independent source, including the accumulator view.
 
 **Engine — co-iterating the accumulator with the loop source.** Two small changes carry it:
 
