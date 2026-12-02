@@ -670,12 +670,12 @@ fn context_requirement(
         ("ReadCell", [x]) => Ok(Lowered::Capability(Requirement::read_cell_region(region(
             x, &ty.name, ctx,
         )?))),
-        ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction())),
-        ("Transaction", _) => Err(LoweringError::unsupported(
-            ty.name_span,
-            "a transaction domain, `Transaction(dom)`, is not supported yet: every transaction \
-             is the one domain's",
-        )),
+        ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction_in(
+            &ctx.default_realm(ty.name_span)?,
+        ))),
+        ("Transaction", [realm]) => Ok(Lowered::Capability(Requirement::transaction_in(
+            &super::transactions::lower_realm(realm, ctx)?,
+        ))),
         (name, _) => Err(arity(item.span, name)),
     }
 }

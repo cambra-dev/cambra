@@ -1258,7 +1258,7 @@ pub enum TypedExprNode {
     /// none, and inference is the last pass a module's check tree reaches.
     Abstract,
 
-    /// A `with begin():` transaction block. `body` is the per-transaction statement chain
+    /// A transaction block. `domain` is its realm's commit domain. `body` is the statement chain
     /// lowering builds (a `Let`/`MutWrite`/`Case`/`Feed` chain) — the block's atomic writes,
     /// reads, guards, and per-commit feeds — ending in `Unit` in statement position and in the
     /// block's value in value position.
@@ -1278,6 +1278,7 @@ pub enum TypedExprNode {
     /// is what lets one loop body mix a transaction with sibling induction
     /// writes and feeds.
     Begin {
+        domain: Type,
         body: Box<TypedExpr>,
         commits_on: Option<Label>,
     },
@@ -1736,9 +1737,14 @@ impl Duplicate for TypedExprNode {
             },
             N::Defer => N::Defer,
             N::Abstract => N::Abstract,
-            N::Begin { body, commits_on } => N::Begin {
+            N::Begin {
+                body,
+                commits_on,
+                domain,
+            } => N::Begin {
                 body: body.copied(ids),
                 commits_on: commits_on.clone(),
+                domain: domain.clone(),
             },
             N::Error => N::Error,
         }
@@ -2197,9 +2203,12 @@ impl TypedExpr {
         define
     }
 
-    /// Construct a `with begin():` transaction-block marker over `body`.
-    pub fn begin(body: Self) -> Self {
+    /// Construct the marker of a transaction block over `body`, whose commit domain is `domain`,
+    /// `Txn(R)` for the block's realm `R`.
+    pub fn begin(domain: Type, body: Self) -> Self {
+        debug_assert!(domain.is_txn(), "a block's domain is a commit domain");
         Self::new(TypedExprNode::Begin {
+            domain,
             body: Box::new(body),
             commits_on: None,
         })
@@ -3484,6 +3493,7 @@ impl TypedExpr {
             f(annotation);
         }
         match &self.node {
+            TypedExprNode::Begin { domain, .. } => f(domain),
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
             }
@@ -3585,6 +3595,7 @@ impl TypedExpr {
             f(annotation);
         }
         match &mut self.node {
+            TypedExprNode::Begin { domain, .. } => f(domain),
             TypedExprNode::Cast { target, .. } | TypedExprNode::Feed { row: target, .. } => {
                 f(target)
             }

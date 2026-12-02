@@ -141,7 +141,7 @@ fn storage_kind_is_part_of_declaration_identity() {
     let TypedExprNode::MutDecl { binding, .. } = &mut local.node else {
         unreachable!()
     };
-    binding.ty = Type::mutable(Type::Txn, Type::Hole);
+    binding.ty = Type::mutable(Type::default_txn_for_tests(), Type::Hole);
     let mut cell = local.clone_preserving_ids();
     let TypedExprNode::MutDecl { storage, .. } = &mut cell.node else {
         unreachable!()

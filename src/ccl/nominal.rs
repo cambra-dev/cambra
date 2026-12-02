@@ -34,6 +34,15 @@ pub const OPTION: &str = "Option";
 /// recognizes `Option` by this path and its name (`docs/chl-spec.md`, "9.16 The std root").
 pub const OPTION_MODULE: [&str; 1] = ["std"];
 
+/// The path of the module that declares [`DEFAULT_REALM`] and the `Realm` trait
+/// (`stdlib/src/std/txn.cambra`).
+pub const REALM_MODULE: [&str; 2] = ["std", "txn"];
+
+/// The name `std::txn` gives the realm that a cell, a `with begin():` block and a `Transaction`
+/// requirement are in when they name none (`docs/chl-spec.md`, "Named realms"). The compiler
+/// recognizes it by [`REALM_MODULE`] and this name, as it recognizes [`OPTION`].
+pub const DEFAULT_REALM: &str = "Default";
+
 /// The names of the two types bounding the variables that stand for clauses: every effect is
 /// below `Effect`, and every requirement below `Context` (`docs/chl-spec.md`, "6.9 Capabilities").
 pub const EFFECT: &str = "Effect";
@@ -54,6 +63,27 @@ fn clause_bound_declaration(vars: &mut dyn Vars, name: &str) -> Rc<NominalDecl> 
         false,
     );
     decl.define_in(vars, Vec::new())
+        .expect("a declaration with no constructor names no parameter");
+    decl
+}
+
+/// A declaration with the identity of `std::txn`'s default realm, for a test that builds IR
+/// without lowering `std::txn`. Declarations are equal by identity, so it equals the one
+/// `std::txn` declares.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn default_realm_for_tests() -> Rc<NominalDecl> {
+    let decl = NominalDecl::declared_in(
+        REALM_MODULE
+            .iter()
+            .copied()
+            .map(SmolStr::new_static)
+            .collect(),
+        DEFAULT_REALM.into(),
+        Vec::new(),
+        Span::new(chl_parser::FileId::ROOT, 0, 0),
+        false,
+    );
+    decl.define_in(&mut Closed::default(), Vec::new())
         .expect("a declaration with no constructor names no parameter");
     decl
 }
@@ -1130,6 +1160,11 @@ impl NominalDecl {
     /// Whether the declaration is `std`'s `Option` ([`OPTION_MODULE`]).
     pub fn is_option(&self) -> bool {
         self.name == OPTION && self.module.iter().map(SmolStr::as_str).eq(OPTION_MODULE)
+    }
+
+    /// Whether the declaration is `std::txn`'s default realm ([`DEFAULT_REALM`]).
+    pub fn is_default_realm(&self) -> bool {
+        self.name == DEFAULT_REALM && self.module.iter().map(SmolStr::as_str).eq(REALM_MODULE)
     }
 
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.

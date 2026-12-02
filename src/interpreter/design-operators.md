@@ -1664,7 +1664,11 @@ evaluate the operation, so an empty division by a constant zero does not fault.
 
 ## The commit operator (`interpreter/commit_operator.rs`)
 
-The transaction engine that backs a `Type::Txn` [`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store: concurrent writers propose transactions against a shared multi-key mutable variable, and the operator serializes them onto one monotonic commit-time clock with optimistic-concurrency validation (allocate-on-validate + backward validation + serialize-and-retry). Op-conversion's `build_commit_store` assembles it. The design splits into a **pure engine** and its **tile adapters**:
+The commit operator backs a [`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier)
+store whose domain is a realm's commit domain, `Type::Txn(R)`. Each store's writers propose transactions
+against its keys. The operator validates proposals and serializes commits on the store's own
+monotonic `UInt` clock. Op-conversion's `build_commit_store` assembles the engine and its tile
+adapters.
 
 - **`CommitEngine`** (tile-free, unit-tested) — the serialization logic. The store is `Position ⇀ {key: value}`, held as one changelog per key. `attempt(proposal)` allocates the next tick and commits iff no read key was overwritten after the proposal's snapshot (else `Stale`, and the writer retries at the advanced watermark). `read_as_of(t, key)` folds the key's changelog.
 - **`CommitOperator` / `CommitProducer`** — the store's tile adapter. It owns the engine and

@@ -309,10 +309,10 @@ thread_local! {
         prelude_shadowed: false,
     });
     static CONTEXT_TRAITS: ContextTraits = ContextTraits {
-        transaction: context_trait("Transaction", &[], Supplier::Transaction),
-        observe_world: context_trait("ObserveWorld", &[], Supplier::Run),
-        read_cell: context_trait("ReadCell", &["x"], Supplier::Run),
-        read: context_trait("Read", &["x"], Supplier::Scope),
+        transaction: context_trait("Transaction", &["R"], &[], Supplier::Transaction),
+        observe_world: context_trait("ObserveWorld", &[], &[], Supplier::Run),
+        read_cell: context_trait("ReadCell", &[], &["x"], Supplier::Run),
+        read: context_trait("Read", &[], &["x"], Supplier::Scope),
     };
 }
 
@@ -432,10 +432,14 @@ impl StdTrait {
     }
 }
 
-/// A trait a call's context supplies, over no types: no instance is declared of it, and a
-/// requirement of it is a function type's, not a polymorphic definition's (`docs/chl-spec.md`,
-/// "Discharging requirements and effects").
-fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Trait {
+/// A trait a call's context supplies through a function type's requirements
+/// (`docs/chl-spec.md`, "Discharging requirements and effects").
+fn context_trait(
+    name: &str,
+    type_params: &[&str],
+    term_params: &[&str],
+    supplied_by: Supplier,
+) -> Trait {
     debug_assert!(
         supplied_by != Supplier::Instances,
         "a context trait is supplied by its context"
@@ -444,7 +448,10 @@ fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Tra
         module: vec![SmolStr::new_static(STD_MODULE)],
         name: name.into(),
         span: Span::new(chl_parser::FileId::ROOT, 0, 0),
-        operands: Vec::new(),
+        operands: type_params
+            .iter()
+            .map(|param| TypeParam::declared(*param))
+            .collect(),
         term_params: term_params.iter().map(SmolStr::new).collect(),
         supplied_by,
         assocs: Vec::new(),
@@ -472,7 +479,7 @@ impl Trait {
 
     /// Conditional ordering, answered by its position and effect operands rather than instances.
     pub fn orderable_if_required_by() -> Trait {
-        context_trait("OrderableIfRequiredBy", &[], Supplier::Conditional)
+        context_trait("OrderableIfRequiredBy", &[], &[], Supplier::Conditional)
     }
 
     /// Whether this is the trait `std` declares as `trait_` (`stdlib/src/std.cambra`), by
@@ -1345,6 +1352,13 @@ pub struct Signature {
     pub capabilities: crate::ccl::capabilities::Capabilities,
 }
 
+/// `std::txn`'s `Realm` trait and its default realm (`stdlib/src/std/txn.cambra`).
+#[derive(Debug, Clone)]
+struct StdRealms {
+    trait_: Trait,
+    default: Type,
+}
+
 /// A program's instances, which its modules declare, `std`'s among them, and the traits `std`
 /// declares that the compiler names ([`StdTrait`]).
 ///
@@ -1354,6 +1368,8 @@ pub struct InstanceTable {
     instances: Vec<(Trait, Rc<TraitInstance>)>,
     /// The traits `std` declares that the compiler names, once `std` has lowered.
     std_traits: HashMap<StdTrait, Trait>,
+    /// `std::txn`'s `Realm` trait and its default realm, once `std::txn` has lowered.
+    realms: Option<StdRealms>,
     /// The path of the module each run copies, by its run path: where a definition a run
     /// holds is declared, which a diagnostic compares with an instance's module
     /// ([`DeclaredAt::module`]).
@@ -1431,6 +1447,31 @@ impl InstanceTable {
                 named.name()
             )
         })
+    }
+
+    /// Record `std::txn`'s declarations: the trait `realm` every realm has an instance of, and
+    /// the realm `default` that a cell, a block and a `Transaction` requirement naming none
+    /// are in.
+    pub fn declare_realms(&mut self, realm: Trait, default: Type) {
+        debug_assert!(
+            default.is_default_realm(),
+            "`{default}` is not `std::txn`'s default realm"
+        );
+        self.realms = Some(StdRealms {
+            trait_: realm,
+            default,
+        });
+    }
+
+    /// `std::txn`'s `Realm` trait, if `std::txn` has lowered.
+    pub(crate) fn realm_trait(&self) -> Option<Trait> {
+        self.realms.as_ref().map(|realms| realms.trait_.clone())
+    }
+
+    /// `std::txn`'s default realm, if `std::txn` has lowered. The prelude imports `std::txn`,
+    /// so it lowers before every module outside the std root.
+    pub fn default_realm(&self) -> Option<&Type> {
+        self.realms.as_ref().map(|realms| &realms.default)
     }
 
     /// Add an instance of `trait_`.
@@ -4414,7 +4455,7 @@ fn places_under(solver: &mut Solver, root: &Rc<InferVar>) -> BTreeMap<StepPath, 
                 | Type::Undetermined(_)
                 | Type::ChanDom(_, _)
                 | Type::Param(_)
-                | Type::Txn => {}
+                | Type::Txn(_) => {}
                 // A nominal value is opaque: no operation reaches a component of it, so
                 // its arguments name no place inside it.
                 Type::Nominal(..) | Type::Split { .. } => {}
@@ -5951,7 +5992,7 @@ mod tests {
     fn a_non_base_shape_offers_nothing() {
         let solver = &mut Solver::new();
         assert_eq!(offered_base(&Type::UIntRange(3)), None);
-        assert_eq!(offered_base(&Type::Txn), None);
+        assert_eq!(offered_base(&Type::default_txn_for_tests()), None);
         assert_eq!(offered_base(&fresh_var(solver, 0)), None);
     }
 }

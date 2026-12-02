@@ -289,7 +289,7 @@ impl<'m> Walk<'m> {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             // A witness reference and a type parameter are type-level, never term names; a

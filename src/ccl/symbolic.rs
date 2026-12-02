@@ -889,14 +889,23 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Abstract => (Precedence::Atom, "abstract".to_string()),
 
         TypedExprNode::Begin {
-            body, commits_on, ..
+            domain,
+            body,
+            commits_on,
         } => {
             let body_str = fmt(body, Precedence::Lowest, opts);
+            let realm = match domain.transaction_realm() {
+                Some(realm) if !realm.is_default_realm() => format!("({})", ty_at(realm, opts)),
+                _ => String::new(),
+            };
             let on = match commits_on {
                 Some(tag) => format!(" on `{tag}"),
                 None => String::new(),
             };
-            (Precedence::Atom, format!("begin{on} {{ {body_str} }}"))
+            (
+                Precedence::Atom,
+                format!("begin{realm}{on} {{ {body_str} }}"),
+            )
         }
 
         TypedExprNode::Error => (Precedence::Atom, "<error>".to_string()),

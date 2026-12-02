@@ -446,7 +446,8 @@ impl Printer<'_, '_> {
             Type::DataSource(name) => name
                 .spelling()
                 .map_or_else(|| format!("Source({name})"), str::to_string),
-            Type::Txn => "Txn".to_string(),
+            Type::Txn(realm) if realm.is_default_realm() => "Txn".to_string(),
+            Type::Txn(realm) => format!("Txn({})", self.ty(realm)),
             Type::Hole => "_".to_string(),
             Type::SharedHole(_) | Type::BarrierHole(_) | Type::Infer(_) | Type::Undetermined(_) => {
                 self.variable(ty)

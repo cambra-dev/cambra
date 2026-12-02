@@ -52,10 +52,10 @@ pub enum AtomKey {
     UIntRange(u64),
     /// Externally-registered data source.
     Source(crate::ccl::SourceName),
-    /// The transaction-commit domain (nullary, like a base type).
-    Txn,
+    /// A realm's commit domain, `Txn(R)`: one atom per realm, matching only itself.
+    Txn(ClosedAtom),
     /// A reference to the nearest enclosing sum's witness — [`Type::WitnessRef`],
-    /// which is nullary and anonymous exactly as [`Txn`](Self::Txn) is.
+    /// which is nullary and anonymous.
     ///
     /// It is an atom because it is a *bound* nullary type: it stands for one candidate
     /// without saying which, so it matches only itself, and the union-merge atoms get is
@@ -106,7 +106,7 @@ pub struct ClosedAtom {
 
 impl ClosedAtom {
     /// The type the atom holds.
-    pub(super) fn ty(&self) -> &Type {
+    pub fn ty(&self) -> &Type {
         &self.ty
     }
 
@@ -188,7 +188,7 @@ impl AtomKey {
             Type::Base(b) => Some(AtomKey::Prim(b.clone())),
             Type::UIntRange(n) => Some(AtomKey::UIntRange(*n)),
             Type::DataSource(n) => Some(AtomKey::Source(n.clone())),
-            Type::Txn => Some(AtomKey::Txn),
+            Type::Txn(_) => Some(AtomKey::Txn(ClosedAtom::new(solver, ty))),
             Type::WitnessRef(b) => Some(AtomKey::Witness(*b)),
             Type::ChanDom(n, l) => Some(AtomKey::ChanDom(n.clone(), *l)),
             Type::Param(p) => Some(AtomKey::Param(Rc::clone(p))),
@@ -203,11 +203,10 @@ impl AtomKey {
             AtomKey::Prim(b) => Type::Base(b.clone()),
             AtomKey::UIntRange(n) => Type::UIntRange(*n),
             AtomKey::Source(n) => Type::DataSource(n.clone()),
-            AtomKey::Txn => Type::Txn,
             AtomKey::Witness(b) => Type::WitnessRef(*b),
             AtomKey::ChanDom(n, l) => Type::ChanDom(n.clone(), *l),
             AtomKey::Param(p) => Type::Param(Rc::clone(p)),
-            AtomKey::Projection(a) | AtomKey::Family(a) => (*a.ty).clone(),
+            AtomKey::Projection(a) | AtomKey::Family(a) | AtomKey::Txn(a) => (*a.ty).clone(),
         }
     }
 }
@@ -3901,7 +3900,7 @@ fn compact_go_inner(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
+        | Type::Txn(_) => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
         // a run reads an imported one as a variable (`normalize_annotation`).
         Type::Undetermined(_) => unreachable!("an undetermined type reached compaction: {ty}"),
@@ -5981,7 +5980,11 @@ mod tests {
     #[test]
     fn a_data_domain_denoting_two_atoms_disagrees_after_merge() {
         let solver = &mut Solver::new();
-        let mut f = compact_type(solver, &Type::data_fun(Type::UIntRange(2), Type::Txn)).term;
+        let mut f = compact_type(
+            solver,
+            &Type::data_fun(Type::UIntRange(2), Type::default_txn_for_tests()),
+        )
+        .term;
         let slot = f.fun.as_mut().expect("a function slot");
         slot.domain.atoms.insert(AtomKey::UIntRange(3));
         let merged = CompactType::merge(solver, true, f.clone(), f);

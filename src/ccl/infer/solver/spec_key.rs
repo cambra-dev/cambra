@@ -636,7 +636,7 @@ fn key_go(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => KeyView::from_atom(
+        | Type::Txn(_) => KeyView::from_atom(
             AtomKey::from_type(solver, ty).expect("every atomic type classifies as an AtomKey"),
         ),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
@@ -1498,7 +1498,8 @@ mod tests {
     #[test]
     fn history_kind_is_part_of_the_key() {
         let solver = &mut Solver::new();
-        let history = |history_kind| Type::history(Type::Txn, int(), history_kind);
+        let history =
+            |history_kind| Type::history(Type::default_txn_for_tests(), int(), history_kind);
         assert_ne!(
             spec_key(solver, &history(HistoryKind::Overwrite)),
             spec_key(solver, &history(HistoryKind::Append))

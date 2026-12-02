@@ -3130,7 +3130,7 @@ pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
         | Type::WitnessProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_)
-        | Type::Txn => ty.clone(),
+        | Type::Txn(_) => ty.clone(),
         Type::Poly(poly) => Type::Poly(Rc::new(poly.map_types(|x| strip_refinements_in(vars, x)))),
         Type::Nominal(decl, args) => Type::Nominal(
             decl.clone(),

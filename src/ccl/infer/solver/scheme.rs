@@ -1429,7 +1429,7 @@ pub fn freshen_above(
         | Type::UIntRange(_)
         | Type::DataSource(_)
         | Type::Undetermined(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         Type::FamilyApp(app) if app.param.generalized => {

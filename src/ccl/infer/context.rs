@@ -178,9 +178,8 @@ pub(super) struct InferCtx {
     effect_loops: Vec<EffectLoop>,
     /// Each ordered loop's source, for [`InferCtx::order_keyed_loops`].
     ordered_loops: Vec<OrderedLoop>,
-    /// Each `with begin():` block in statement position emitted, with the variable collecting
-    /// what its body causes.
-    capability_transactions: Vec<(NodeId, Rc<CapabilityVar>)>,
+    /// The transaction blocks emitted and their body capabilities.
+    capability_transactions: Vec<TransactionBody>,
     /// Each `try` emitted, innermost first: a `try` is recorded once its body is emitted.
     capability_tries: Vec<TryFrame>,
     /// Each `raise`'s node and the type of what it raises, which must be one the compiler carries
@@ -496,7 +495,7 @@ struct CapabilityFrame {
 struct PlaceBinding {
     /// A root cell, or a parameter passed one: reading or writing it
     /// requires `Transaction`, and its capabilities are `ReadCell` and `WriteCell`.
-    transactional: bool,
+    transaction_domain: Option<Type>,
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
     /// variable.
     feed: bool,
@@ -507,12 +506,12 @@ struct PlaceBinding {
 }
 
 /// How what a node's children require and cause reaches the node's own capabilities.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Inflow {
     /// All of it: what a child does, evaluating the node does.
     All,
     /// All but `Transaction`, which a `with begin():` block supplies to its body.
-    DischargesTransaction,
+    DischargesTransaction(Requirement),
     /// None of it: making a function does nothing, and what its body does is latent in the
     /// function's type, which the body's variable flows into ([`Typing::function_body`]).
     Closed,
@@ -522,7 +521,9 @@ impl Inflow {
     fn of(node: &TypedExprNode) -> Inflow {
         match node {
             TypedExprNode::Lambda { .. } => Inflow::Closed,
-            TypedExprNode::Begin { .. } => Inflow::DischargesTransaction,
+            TypedExprNode::Begin { domain, .. } => {
+                Inflow::DischargesTransaction(Requirement::transaction_of_domain(domain))
+            }
             _ => Inflow::All,
         }
     }
@@ -669,6 +670,13 @@ struct TryFrame {
     var: Rc<CapabilityVar>,
     clauses: Vec<Type>,
     node: NodeId,
+}
+
+struct TransactionBody {
+    node: NodeId,
+    var: Rc<CapabilityVar>,
+    domain: Type,
+    valued: bool,
 }
 
 /// The capabilities of every function nested in `ty`, including functions reached through
@@ -1282,14 +1290,14 @@ impl InferCtx {
             self.root_capabilities = var;
             return slots;
         };
-        let filter = match parent.inflow {
+        let filter = match &parent.inflow {
             Inflow::All => Filter {
                 at: node.at,
                 catches: node.catches,
                 ..Filter::default()
             },
-            Inflow::DischargesTransaction => Filter {
-                discharges: [Requirement::transaction()].into_iter().collect(),
+            Inflow::DischargesTransaction(requirement) => Filter {
+                discharges: [requirement.clone()].into_iter().collect(),
                 at: node.at,
                 catches: node.catches,
                 ..Filter::default()
@@ -1353,7 +1361,7 @@ impl InferCtx {
         declares: bool,
         storage: Option<crate::ccl::StorageKind>,
     ) {
-        if let Some((_, _, history_kind)) = ty.history_parts() {
+        if let Some((domain, _, history_kind)) = ty.history_parts() {
             let run_owned = storage.is_some_and(crate::ccl::StorageKind::is_cell);
             let top_level = self.at_top_level();
             debug_assert!(
@@ -1388,7 +1396,7 @@ impl InferCtx {
             self.places.insert(
                 name.clone(),
                 PlaceBinding {
-                    transactional: run_owned,
+                    transaction_domain: run_owned.then(|| domain.clone()),
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
                     outlived_by,
                 },
@@ -1805,11 +1813,37 @@ impl InferCtx {
         kept
     }
 
+    pub(super) fn transaction_realm_errors(&mut self) -> Vec<LocatedInferError> {
+        self.capability_transactions
+            .iter()
+            .flat_map(|body| {
+                body.var
+                    .resolved(&mut self.solver)
+                    .into_iter()
+                    .filter_map(move |located| {
+                        let Capability::Requires(requirement) = &located.item else {
+                            return None;
+                        };
+                        let required = requirement.transaction_realm()?;
+                        (body.domain.transaction_realm() != Some(required)).then(|| {
+                            LocatedInferError::new(
+                                InferError::WrongTransactionRealm {
+                                    active: Requirement::transaction_of_domain(&body.domain)
+                                        .to_string(),
+                                    required: requirement.to_string(),
+                                },
+                                located.at.unwrap_or(body.node),
+                            )
+                        })
+                    })
+            })
+            .collect()
+    }
+
     /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
     /// statement position whose body writes and feeds nothing (`docs/chl-spec.md`, "8.2
     /// Transactions: `with begin():`"), then each expression statement outside those blocks
-    /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position is its value,
-    /// so [`Typing::transaction_body`] does not record one.
+    /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position produces a value.
     ///
     /// A statement in a polymorphic definition can call a function that only each use of the
     /// definition determines: a parameter's. That call's variable has nothing flowing into it
@@ -1825,16 +1859,16 @@ impl InferCtx {
             var.resolved_set(&mut self.solver).causes_nothing()
                 && !var.reaches(&self.solver, &undetermined)
         };
-        let empty: Vec<&(NodeId, Rc<CapabilityVar>)> = self
+        let empty: Vec<_> = self
             .capability_transactions
             .iter()
-            .filter(|(_, var)| idle(var))
+            .filter(|body| !body.valued && idle(&body.var))
             .collect();
         let in_empty =
-            |body: Option<CapabilityVarId>| empty.iter().any(|(_, var)| Some(var.uid) == body);
+            |body: Option<CapabilityVarId>| empty.iter().any(|empty| Some(empty.var.uid) == body);
         empty
             .iter()
-            .map(|(node, _)| (*node, InferError::EmptyTransaction))
+            .map(|body| (body.node, InferError::EmptyTransaction))
             .chain(
                 self.capability_statements
                     .iter()
@@ -1883,7 +1917,7 @@ impl InferCtx {
         let transactional = item
             .variable()
             .and_then(|x| self.places.get(x))
-            .is_some_and(|b| b.transactional);
+            .is_some_and(|b| b.transaction_domain.is_some());
         match item {
             Capability::Causes(Effect::Write(x)) if transactional => {
                 Capability::Causes(Effect::WriteCell(x))
@@ -3124,7 +3158,7 @@ impl InferCtx {
             | Type::ChanDom(..)
             | Type::WitnessRef(_)
             | Type::WitnessProjection(_)
-            | Type::Txn
+            | Type::Txn(_)
             // An opened type parameter stands for itself in its definition's body.
             | Type::Param(_)
             | Type::Infer(_) => ty.clone(),
@@ -3959,6 +3993,39 @@ impl InferCtx {
 }
 
 impl Typing for InferCtx {
+    fn require_realm(&mut self, realm: &Type, node: NodeId) -> Result<(), LocatedInferError> {
+        fn open(ty: &Type) -> bool {
+            match ty {
+                Type::Param(_)
+                | Type::FamilyApp(_)
+                | Type::Infer(_)
+                | Type::WitnessRef(_)
+                | Type::WitnessProjection(_)
+                | Type::BarrierHole(_)
+                | Type::SharedHole(_)
+                | Type::Hole
+                | Type::BoundedHole(_) => true,
+                Type::Nominal(decl, _) => {
+                    decl.implicit_args().iter().any(|t| t.holds_type(&open))
+                        || decl.const_args().iter().any(|arg| !arg.params().is_empty())
+                }
+                _ => false,
+            }
+        }
+        if realm.holds_type(&open) || !crate::ccl::free_names::names_in_type(realm).is_empty() {
+            return Err(self.raise(InferError::Unsupported(
+                "a realm must name a concrete nominal type".into(),
+            )));
+        }
+        let hint = || format!("realm `{realm}` requires an instance of `std::txn::Realm`");
+        let trait_ = self
+            .instances
+            .realm_trait()
+            .ok_or_else(|| self.raise(InferError::Unsupported(hint())))?;
+        self.require_trait(trait_, node, &[realm], None, &hint)?;
+        Ok(())
+    }
+
     fn std_trait(&self, named: StdTrait) -> Trait {
         self.instances.std_trait(named)
     }
@@ -4759,6 +4826,11 @@ impl Typing for InferCtx {
                 Capability::Param(param) => items.extend(param.except.iter().rev().cloned()),
                 _ => {}
             }
+            if let Capability::Requires(requirement) = &item
+                && let Some(realm) = requirement.transaction_realm()
+            {
+                self.require_realm(realm, self.current_node_id)?;
+            }
             if let Capability::Causes(Effect::Raise(raised)) = &item
                 && crate::ccl::capabilities::uncompiled_exception_part(&raised.ty).is_some()
             {
@@ -4772,12 +4844,14 @@ impl Typing for InferCtx {
             let binder = self.places.get(name);
             let fits = match &item {
                 Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed),
-                Capability::Causes(Effect::WriteCell(_)) => binder.is_some_and(|b| b.transactional),
+                Capability::Causes(Effect::WriteCell(_)) => {
+                    binder.is_some_and(|b| b.transaction_domain.is_some())
+                }
                 Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
-                    binder.is_some_and(|b| b.transactional)
+                    binder.is_some_and(|b| b.transaction_domain.is_some())
                 }
                 Capability::Causes(_) | Capability::Requires(_) => {
-                    binder.is_some_and(|b| !b.feed && !b.transactional)
+                    binder.is_some_and(|b| !b.feed && b.transaction_domain.is_none())
                 }
                 Capability::Param(_) | Capability::Every(_) => {
                     unreachable!("a parameter, `Effect` and `Context` name no variable")
@@ -4872,8 +4946,14 @@ impl Typing for InferCtx {
     }
 
     fn record_cell_access(&mut self, name: &Name) {
-        if self.places.get(name).is_some_and(|b| b.transactional) {
-            self.record_capability(Capability::Requires(Requirement::transaction()));
+        if let Some(domain) = self
+            .places
+            .get(name)
+            .and_then(|b| b.transaction_domain.as_ref())
+        {
+            self.record_capability(Capability::Requires(Requirement::transaction_of_domain(
+                domain,
+            )));
         }
     }
 
@@ -4892,7 +4972,7 @@ impl Typing for InferCtx {
         // A written type's predicate reading a root cell makes the type one per
         // version, which needs a transaction to supply it and grants no access to the variable
         // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
-        let version_only = place.transactional && self.written_type_predicates > 0;
+        let version_only = place.transaction_domain.is_some() && self.written_type_predicates > 0;
         self.record_cell_access(name);
         if version_only {
             return;
@@ -5139,7 +5219,12 @@ impl Typing for InferCtx {
         self.bind_capability_name(name, ty, true, storage);
     }
 
-    fn transaction_body<R>(&mut self, valued: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+    fn transaction_body<R>(
+        &mut self,
+        domain: &Type,
+        valued: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         // The body collects on a variable of its own, which no commit may reach, directly or
         // through a call: transactions do not nest (`docs/chl-spec.md`, "8.2 Transactions:
         // `with begin():`"). The bound is copied with the variable at each instantiation, so
@@ -5183,9 +5268,12 @@ impl Typing for InferCtx {
             .map(Rc::clone)
             .expect("a block's body holds its variable from the start");
         self.leave_node_capabilities();
-        if !valued {
-            self.capability_transactions.push((node, var));
-        }
+        self.capability_transactions.push(TransactionBody {
+            node,
+            var,
+            domain: domain.clone(),
+            valued,
+        });
         r
     }
 
@@ -5204,7 +5292,7 @@ impl Typing for InferCtx {
             self.places.insert(
                 parameter.name.clone(),
                 PlaceBinding {
-                    transactional: false,
+                    transaction_domain: None,
                     feed: false,
                     outlived_by: self.capability_frame().outer.clone(),
                 },

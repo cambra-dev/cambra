@@ -1018,7 +1018,7 @@ fn for_each_positioned_var(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::BarrierHole(_)
         | Type::SharedHole(_)
@@ -4003,7 +4003,7 @@ fn coalesce_type_predicates_go(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_)
         | Type::Param(_)
@@ -5947,7 +5947,7 @@ mod tests {
     fn the_projection_monomorphization_reads_through_a_mut_var() {
         use super::specialize_projection_domain;
         use crate::ccl::Refinement;
-        let mut_var = |value: Type| Type::mutable(Type::Txn, value);
+        let mut_var = |value: Type| Type::mutable(Type::default_txn_for_tests(), value);
         // Refinements are built here rather than via `refined_int`, which is
         // `debug_assertions`-only: the rule under test is not.
         let refined = |inner: Type| {
@@ -5960,7 +5960,8 @@ mod tests {
         let place_ty = mut_var(int.clone());
         // The domain starts as a stand-in that no input below equals.
         let specialized_domain = |input: &Type| {
-            let mut proj = TypedExpr::proj_index(0).with_ty(Type::fun(Type::Txn, int.clone()));
+            let mut proj = TypedExpr::proj_index(0)
+                .with_ty(Type::fun(Type::default_txn_for_tests(), int.clone()));
             specialize_projection_domain(&mut proj, input);
             proj.ty
         };
@@ -6351,7 +6352,7 @@ mod tests {
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
-        let storage = if matches!(history.history_parts(), Some((Type::Txn, _, _))) {
+        let storage = if matches!(history.history_parts(), Some((Type::Txn(_), _, _))) {
             crate::ccl::StorageKind::Cell
         } else {
             crate::ccl::StorageKind::Induction
@@ -6368,7 +6369,10 @@ mod tests {
     }
 
     fn lambda_over_a_transactional_variable(body: TypedExpr) -> Type {
-        lambda_over_a_mutable_variable(Type::mutable(Type::Txn, Type::Base(BaseType::Int)), body)
+        lambda_over_a_mutable_variable(
+            Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
+            body,
+        )
     }
 
     /// Reading an induction variable bound outside the function requires a position in its
@@ -6402,11 +6406,10 @@ mod tests {
             )
         };
         let outside = lambda_over_a_transactional_variable(read());
-        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(TypedExpr::mut_write(
-            "x",
-            crate::ccl::Occurrence::mint(),
-            read(),
-        )));
+        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(
+            Type::default_txn_for_tests(),
+            TypedExpr::mut_write("x", crate::ccl::Occurrence::mint(), read()),
+        ));
         let clauses = |ty: &Type| match ty {
             Type::Fun { capabilities, .. } => capabilities.to_string(),
             other => panic!("a lambda has a function type, got {other}"),

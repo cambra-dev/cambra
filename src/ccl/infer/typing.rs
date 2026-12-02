@@ -227,6 +227,12 @@ pub(super) trait Typing {
     /// The trait `std` declares as `named`, in the program being typed.
     fn std_trait(&self, named: StdTrait) -> Trait;
 
+    /// Require `std::txn::Realm(realm)` of a cell's or a block's realm, the default realm's
+    /// included. Check reads the realm inference already established.
+    fn require_realm(&mut self, _realm: &Type, _node: NodeId) -> Result<(), LocatedInferError> {
+        Ok(())
+    }
+
     /// [`require_trait`](Self::require_trait) for an operator whose result is the associated
     /// type `assoc` refined by a predicate built from its operands: the type deposited there
     /// is refined by `refinement` applied to `operand_exprs`, as `^+`'s result is.
@@ -643,7 +649,12 @@ pub(super) trait Typing {
     /// Run `f` as the body of a `with begin():` block, which supplies `Transaction` to
     /// what it calls. A block in value position (`valued`) is not inert when it causes nothing:
     /// its value is the snapshot it reads.
-    fn transaction_body<R>(&mut self, _valued: bool, f: impl FnOnce(&mut Self) -> R) -> R
+    fn transaction_body<R>(
+        &mut self,
+        _domain: &Type,
+        _valued: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
     where
         Self: Sized,
     {

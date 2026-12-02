@@ -1,0 +1,27 @@
+# Transaction realms: the `Realm` trait each realm has an instance of, and the default realm.
+#
+# A cell and the transactions that read and write it share a realm, a concrete nominal type with
+# an instance of `Realm`. `Cell(V, R)` places a cell in realm `R`, and `with begin(R):` opens a
+# transaction in it, which supplies `Transaction(R)` to its body. A cell, a block or a
+# `Transaction` requirement that names no realm is in `Default`: `Cell(V)` is `Cell(V, Default)`,
+# `begin()` is `begin(Default)`, and `Transaction` is `Transaction(Default)`. The prelude imports
+# this module into every module outside the std root, so `Default` is declared wherever a cell is.
+#
+#     import std::txn
+#     type Inventory = Int
+#     instance txn::Realm(Inventory)
+#     stock: Cell(Int, Inventory) := 0
+#     with begin(Inventory):
+#         stock += 1
+#     await_final(stock)
+#
+# Status: implemented.
+
+# A type used as the realm of a cell and its transactions.
+pub trait Realm(R)
+
+# The realm of a cell, a `with begin():` block and a `Transaction` requirement that name none.
+pub type Default:
+    default
+
+instance Realm(Default)

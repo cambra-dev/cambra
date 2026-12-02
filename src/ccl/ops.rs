@@ -713,13 +713,13 @@ pub enum Builtin {
     /// `LetRec`'s.
     GetPrevSeq,
 
-    /// `get_prev_txn : Tuple(Fun(Txn, {time: Txn, write: V}), Txn, V) → V` —
+    /// `get_prev_txn : ((I ⤇ {time: D, write: V}), D, V) → V` —
     /// the write carried by the latest commit in the history stream *strictly
     /// before* the given time, or the default if none.
     ///
     /// Applied as a tupled argument, same convention as [`Self::GetPrevSeq`]:
     /// `Apply(Tuple([history, time, default]), Builtin(GetPrevTxn))`. Its
-    /// polymorphic scheme `∀ν. ((Txn ⇒ {time: Txn, write: ν}), Txn, ν) ⇒ ν`
+    /// polymorphic scheme `∀ι τ ν. ((ι ⤇ {time: τ, write: ν}), τ, ν) ⇒ ν`
     /// lives in [`crate::ccl::infer::OperatorSchemes`].
     ///
     /// This is the **transaction-domain guard accessor** for a
@@ -735,15 +735,15 @@ pub enum Builtin {
     /// complex) consumes it, so its op-conversion arm is a deliberate error.
     GetPrevTxn,
 
-    /// `begin_<site> : 𝐼 ⇒ Txn` — the commit-time **oracle** for one `with
-    /// begin():` site: where the site's iteration `𝑟` lands in the global
-    /// commit order. Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
+    /// `begin_<site> : 𝐼 ⇒ 𝐷` — the commit-time **oracle** for one transaction site.
+    /// It places the site's iteration `𝑟` in its store's commit order, of domain `𝐷`.
+    /// Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
     /// inside a commit-record binding, it produces the transaction's commit time
     /// `t`, at which that writer's mutable variable snapshots are read (`balance(t)`).
     ///
     /// Minted by [`crate::ccl::transact_phase`] — one application per site,
     /// *after* inference, so it carries no scheme in
-    /// [`crate::ccl::infer::OperatorSchemes`]; its type `𝐼 ⇒ Txn` is
+    /// [`crate::ccl::infer::OperatorSchemes`]. Its type `𝐼 ⇒ 𝐷` is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// (which trusts a builtin's recorded type) validates it directly. Opaque
     /// and consumed by [`crate::ccl::planning::plan_loops`], which reads the
@@ -755,16 +755,15 @@ pub enum Builtin {
     /// lives in the commit-record binding, not in the oracle.
     BeginTxn,
 
-    /// `await_final : Mut(𝑉, Txn) ⇒ 𝑉` — the **terminal read** of a root
+    /// `await_final : Mut(𝑉, 𝐷) ⇒ 𝑉` — the **terminal read** of a root
     /// cell: its final committed value, once the whole commit history is
     /// complete. Applied to the mutable variable's *place* (`x ▷ await_final`), which is
     /// why its domain is a `Mut` and not a `𝑉`: `await_final` reduces the history rather than
     /// consuming one sampled value, so the operand is a place position like a
     /// borrowing argument or a write target (see
     /// `src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation").
-    /// Its scheme `∀ν. Mut(ν, Txn) ⇒ ν` lives in
-    /// [`crate::ccl::infer::OperatorSchemes`] — the domain pins `Txn`, so awaiting
-    /// an induction accumulator is a type error and not a silent success.
+    /// Its scheme `∀τ ν. Mut(ν, τ) ⇒ ν` lives in
+    /// [`crate::ccl::infer::OperatorSchemes`]. Lowering requires a declared transactional place.
     ///
     /// This is the only surface term that waits for a `Txn` history's
     /// *completeness*, and the only read of one outside a `with begin():` block. It is a
