@@ -4,9 +4,9 @@
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
-use crate::ccl::provenance::NodeId;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::module_type::{AliasType, ModuleEntry, ModuleType, TypeEntry, TypeEntryForm};
+use crate::ccl::provenance::NodeId;
 use std::{collections::HashSet, rc::Rc};
 
 use super::modules::Reached;
@@ -51,15 +51,17 @@ pub(super) fn lower_chain_recovering(
     let placeholder = ctx.tag_machinery(module_body(), span, "lower.module_body");
     let body = contributing_stmts(stmts)
         .rev()
-        .fold(placeholder, |acc, (i, stmt)| {
-            match lower_around_module_body(stmt, &stmts[..i], &outer_bindings, ctx) {
+        .fold(
+            placeholder,
+            |acc, (i, stmt)| match lower_around_module_body(stmt, &stmts[..i], &outer_bindings, ctx)
+            {
                 Ok(e) => fill_module_body(e, acc),
                 Err(e) => {
                     errors.push(e.with_stand_in());
                     stand_in_for_failed(stmt, &stmts[..i], &outer_bindings, acc, ctx)
                 }
-            }
-        });
+            },
+        );
     // The program's tail reads each sink a run declares through its binding, so no other
     // top-level statement of the module binds the name, as `finish_program` holds the
     // root's.
@@ -269,13 +271,16 @@ pub(super) fn lower_stmts_recovering(
     // is a stand-in over that chain.
     let body = contributing_stmts(rest)
         .rev()
-        .fold(final_expr, |acc, (i, stmt)| {
-            match lower_around_module_body(stmt, &rest[..i], &outer_bindings, ctx) {
-                Ok(e) => fill_module_body(e, acc),
-                Err(e) => {
-                    errors.push(e.with_stand_in());
-                    stand_in_for_failed(stmt, &rest[..i], &outer_bindings, acc, ctx)
-                }
+        .fold(final_expr, |acc, (i, stmt)| match lower_around_module_body(
+            stmt,
+            &rest[..i],
+            &outer_bindings,
+            ctx,
+        ) {
+            Ok(e) => fill_module_body(e, acc),
+            Err(e) => {
+                errors.push(e.with_stand_in());
+                stand_in_for_failed(stmt, &rest[..i], &outer_bindings, acc, ctx)
             }
         });
     let body = bind_unreached_uses(body, ctx);
