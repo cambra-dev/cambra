@@ -749,11 +749,13 @@ impl ZipProducer {
                 // What a level inside a value states is the pair's to say only beneath the rows it
                 // pairs: a row one arm states something about and the pair does not hold yet
                 // arrives later.
-                let paired = if arm_keys.is_some() {
-                    presence
-                } else {
-                    Predicate::union_all(rows.iter().map(|p| Predicate::exactly(p)).collect())
-                };
+                let paired = std::cell::LazyCell::new(|| {
+                    if arm_keys.is_some() {
+                        presence
+                    } else {
+                        Predicate::union_all(rows.iter().map(|p| Predicate::exactly(p)).collect())
+                    }
+                });
                 for (arm, filtered) in filtered_tiles.iter_mut().enumerate() {
                     let held = &arm_rows[arm];
                     // Lift the values out, leaving the chain of keys behind: what stays is
@@ -869,16 +871,7 @@ impl ZipProducer {
                     else {
                         unreachable!("the pair stands beneath a collection")
                     };
-                    let held = match rows_level.index() {
-                        0 => paired,
-                        _ => Predicate::union_all(
-                            out.paths_at(rows_level)
-                                .iter()
-                                .map(|path| Predicate::exactly(path))
-                                .collect(),
-                        ),
-                    };
-                    let vouched = held.union(domain_predicate);
+                    let vouched = paired.union(domain_predicate);
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
                 out
@@ -2902,6 +2895,66 @@ mod tests {
             for withheld in [key(1, 20), key(3, 30), key(4, 40)] {
                 assert!(!complete.contains_path(&[withheld, Value::UInt(9)]));
             }
+        }
+    }
+
+    #[test]
+    fn qualified_statements_in_both_zip_arms_stay_under_the_matched_parent_paths() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let children = collection(Tiling::Scalar(uint.clone()));
+        let arm_type = collection(collection(children.clone()));
+        let arm = |item: u64| -> Box<dyn TileProducer> {
+            // Physical pairs are (0, 7) and (1, 8). The child statement names
+            // both day keys without restricting which customer they belong to.
+            let days = Predicate::from_column_value(&Tile::from_uints(vec![7, 8]));
+            let nested = Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![item; 2]),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![item; 2]))),
+                Predicate::qualified(days, Predicate::point(Value::UInt(item))),
+                BitSet::new(),
+            );
+            let tile = Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![7, 8]),
+                    Box::new(nested),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            );
+            Box::new(QuietSpy::new(tile, arm_type.clone()).0)
+        };
+        let pair_type = collection(collection(Tiling::Record(
+            [
+                (tuple_field(0), children.clone()),
+                (tuple_field(1), children),
+            ]
+            .into(),
+        )));
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &pair_type),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![arm(3), arm(4)],
+            level: CurryLevel::new(2),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let out = zip.read_in_pipeline(pair_type.universal_guard());
+        let Tile::Record { fields, .. } = out.values_at(zip.level) else {
+            panic!("expected pair")
+        };
+        for (field, item) in [(0, 3), (1, 4)] {
+            let complete = fields[&tuple_field(field)].level_statement();
+            let admits = |customer, day, key| {
+                complete.contains_path(&[Value::UInt(customer), Value::UInt(day), Value::UInt(key)])
+            };
+            assert!(admits(0, 7, item) && admits(1, 8, item));
+            assert!(!admits(1, 7, item) && !admits(0, 8, item));
+            assert!(!admits(0, 7, item + 1));
         }
     }
 
