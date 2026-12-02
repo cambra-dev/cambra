@@ -5673,17 +5673,24 @@ below it.
 ### Block footprints
 
 A transaction's footprint is the union of the regions named by its read requirements and write
-effects, including capabilities held by tops. A concrete region is a root and a path.
-`place::Footprint` excludes source occurrences and inference slots so it is stable in an ordered
-capability set. `EvaluatedKey` retains a literal or an immutable value reference, including a
-bound parameter reference in a function's capability type. ANF names computed index operands, so the footprint does not carry their expression trees or inference
-slots. An index whose key is unnameable ranges over all entries. Steps after a wildcard still
-name a part of each entry.
+effects, including capabilities held by tops. `place::Footprint` is the operand of both access
+families. Its root is a storage binding or a reference address type and an optional key. Its
+path selects fields and collection entries. `EvaluatedKey` names a literal or an immutable
+evaluated value, including a parameter in a function's capability type. An unknown key ranges
+over all entries or, on a reference root, all addresses in its type.
 
-A capability edge retains the storage root according to the place's scope rule. Each key value
-has its own lexical scope. A positive access whose key leaves that scope widens to a wildcard.
-An exclusion mentioning an unavailable key is dropped instead. An opaque retained type fact
-does not establish the identity of a value across calls or iterations.
+The address type is an ordinary inferred type operand. Freshening and materialization of
+capabilities instantiate and resolve it with the other capability types. Two closed address
+variants with disjoint tags name disjoint storage. An unresolved address type supplies no such
+proof. Within a common site, reference keys participate in the same equality checks as entry
+keys. Until a site is mapped to its storage declaration, a direct root and a reference root
+may name the same cell.
+
+A capability edge retains a storage binding according to the place's scope rule. Each key value
+has its own lexical scope. A positive access whose key leaves that scope widens to a wildcard,
+retaining the address type of a reference root and every subsequent path step. An exclusion
+mentioning an unavailable key is dropped instead. An opaque retained type fact does not
+establish the identity of a value across calls or iterations.
 
 A function's capability variable has its own parameter references in its telescope, so its
 keys can name them; its place parameters stay unbound. The body's edge replaces a formal's name

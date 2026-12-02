@@ -207,32 +207,69 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
     }
 }
 
+fn hash_evaluated_key(
+    key: &Option<crate::ccl::place::EvaluatedKey>,
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::EvaluatedKey;
+    match key {
+        None => 0u8.hash(state),
+        Some(EvaluatedKey::Value(name)) => {
+            1u8.hash(state);
+            if name.pi_bound_index().is_some() {
+                2u8.hash(state);
+                name.hash(state);
+            } else {
+                hash_name_ref(name, env, free, state);
+            }
+        }
+        Some(EvaluatedKey::Literal(lit)) => {
+            2u8.hash(state);
+            lit.hash(state);
+        }
+    }
+}
+
+fn hash_footprint_root(
+    root: &crate::ccl::place::FootprintRoot,
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::FootprintRoot;
+    match root {
+        FootprintRoot::Binding(name) => hash_name_ref(name, env, free, state),
+        FootprintRoot::Cell {
+            binding: Some(name),
+            ..
+        } => hash_name_ref(name, env, free, state),
+        FootprintRoot::Cell {
+            binding: None,
+            addresses,
+            key,
+        } => {
+            std::mem::discriminant(root).hash(state);
+            hash_type(addresses, &mut env.to_vec(), &mut Vec::new(), free, state);
+            hash_evaluated_key(key, env, free, state);
+        }
+    }
+}
+
 fn hash_footprint_path(
     path: &[crate::ccl::place::FootprintStep],
     env: &[&Name],
     free: FreeVars<'_>,
     state: &mut DefaultHasher,
 ) {
-    use crate::ccl::place::{EvaluatedKey, FootprintStep};
+    use crate::ccl::place::FootprintStep;
     path.len().hash(state);
     for step in path {
         std::mem::discriminant(step).hash(state);
         match step {
             FootprintStep::Field(key) => key.hash(state),
-            FootprintStep::Index(Some(EvaluatedKey::Value(name))) => {
-                1u8.hash(state);
-                if name.pi_bound_index().is_some() {
-                    2u8.hash(state);
-                    name.hash(state);
-                } else {
-                    hash_name_ref(name, env, free, state);
-                }
-            }
-            FootprintStep::Index(Some(EvaluatedKey::Literal(lit))) => {
-                2u8.hash(state);
-                lit.hash(state);
-            }
-            FootprintStep::Index(None) => 0u8.hash(state),
+            FootprintStep::Index(key) => hash_evaluated_key(key, env, free, state),
         }
     }
 }
@@ -258,7 +295,7 @@ fn hash_capabilities(
             if !region.path.is_empty() {
                 hash_footprint_path(&region.path, env, free, state);
             }
-            hash_name_ref(&region.root, env, free, state);
+            hash_footprint_root(&region.root, env, free, state);
         }
         if let Some(realm) = r.transaction_realm() {
             hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
@@ -267,13 +304,13 @@ fn hash_capabilities(
     set.causes.len().hash(state);
     for e in &set.causes {
         std::mem::discriminant(e).hash(state);
-        if let Some(x) = e.variable() {
+        if let Some(region) = e.footprint() {
+            hash_footprint_root(&region.root, env, free, state);
+            if !region.path.is_empty() {
+                hash_footprint_path(&region.path, env, free, state);
+            }
+        } else if let Some(x) = e.variable() {
             hash_name_ref(x, env, free, state);
-        }
-        if let Some(region) = e.footprint()
-            && !region.path.is_empty()
-        {
-            hash_footprint_path(&region.path, env, free, state);
         }
     }
 }

@@ -3570,10 +3570,15 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
     debug_assert_no_mut_var_let(expr);
     let mut errors = Vec::new();
     let mut places = HashMap::new();
+    let mut storage = crate::ccl::place::StorageRoots {
+        cells: crate::ccl::place::root_cell_sites(expr),
+        ..Default::default()
+    };
     fn collect_places(
         expr: &Expr,
         places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
         indexed: &mut Indexed,
+        storage_roots: &mut crate::ccl::place::StorageRoots,
     ) {
         expr.walk_binders(|binding| {
             use crate::ccl::place::PlaceKind;
@@ -3583,6 +3588,7 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
                         if storage.is_cell() {
                             PlaceKind::Cell
                         } else {
+                            storage_roots.locals.insert(binding.name.clone());
                             PlaceKind::Mutable
                         }
                     }
@@ -3604,7 +3610,7 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
             }
             _ => {}
         }
-        expr.walk_children(|child| collect_places(child, places, indexed));
+        expr.walk_children(|child| collect_places(child, places, indexed, storage_roots));
     }
     /// Whether a loan, and a loan or a write, reaches an entry: only then can a key the scope
     /// knows separate two regions in a check.
@@ -3614,11 +3620,25 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
         writes: bool,
     }
     let mut indexed = Indexed::default();
-    collect_places(expr, &mut places, &mut indexed);
+    collect_places(expr, &mut places, &mut indexed, &mut storage);
     check_places_go(expr, false, &mut errors);
     let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
-    exclusive_borrows(expr, &places, &mut errors, &mut scope, indexed.loans);
-    unordered_accesses(expr, &places, &mut errors, &mut scope, indexed.writes);
+    exclusive_borrows(
+        expr,
+        &places,
+        &mut errors,
+        &mut scope,
+        indexed.loans,
+        &storage,
+    );
+    unordered_accesses(
+        expr,
+        &places,
+        &mut errors,
+        &mut scope,
+        indexed.writes,
+        &storage,
+    );
     captured_mut_writes(expr, &places, &mut errors);
     // A function returning a mutable variable carries it at the lambda, its binding and each
     // use, so a nested `Mut` is reported once per value.
@@ -3913,6 +3933,7 @@ fn exclusive_borrows(
     errors: &mut Vec<LocatedInferError>,
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
+    storage: &crate::ccl::place::StorageRoots,
 ) {
     fn parts<'a>(
         argument: &'a Expr,
@@ -3961,7 +3982,7 @@ fn exclusive_borrows(
                 let region = place.footprint();
                 if borrowed
                     .iter()
-                    .any(|(_, earlier_region)| region.overlaps_in(earlier_region, scope))
+                    .any(|(_, earlier_region)| region.overlaps_in(earlier_region, scope, storage))
                 {
                     twice(&place.root);
                 } else {
@@ -3980,7 +4001,7 @@ fn exclusive_borrows(
             };
             let capabilities = capabilities.at_arguments(&arguments);
             for (place, region) in &borrowed {
-                if capabilities.accesses(region, scope) {
+                if capabilities.accesses(region, scope, storage) {
                     twice(&place.root);
                 }
             }
@@ -3990,7 +4011,7 @@ fn exclusive_borrows(
             .filter(|p| !matches!(p.node, TypedExprNode::Borrow(_)))
         {
             if let Some((place, _)) = borrowed.iter().find(|(_, region)| {
-                find_latent_capability(&part.ty, &|c| c.accesses(region, scope)).is_some()
+                find_latent_capability(&part.ty, &|c| c.accesses(region, scope, storage)).is_some()
             }) {
                 twice(&place.root);
             }
@@ -4000,7 +4021,7 @@ fn exclusive_borrows(
         }
     }
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
-        exclusive_borrows(child, places, errors, scope, indexed);
+        exclusive_borrows(child, places, errors, scope, indexed, storage);
     });
 }
 
@@ -4081,10 +4102,11 @@ fn unordered_accesses(
     errors: &mut Vec<LocatedInferError>,
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
+    storage: &crate::ccl::place::StorageRoots,
 ) {
     let mut reads = HashMap::new();
     collect_reads(expr, places, &mut reads);
-    visit_statements(expr, &reads, errors, scope, indexed, false);
+    visit_statements(expr, &reads, errors, scope, indexed, storage, false);
 }
 
 /// Each binding of a mutable variable's read, to the read's capabilities.
@@ -4142,6 +4164,7 @@ fn visit_statements(
     errors: &mut Vec<LocatedInferError>,
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
+    storage: &crate::ccl::place::StorageRoots,
     chained: bool,
 ) {
     if !chained && is_part(expr) {
@@ -4151,7 +4174,7 @@ fn visit_statements(
         for (binding, part) in parts.iter().take(pushed) {
             scope.push_let(binding, part);
         }
-        check_statement(&parts, statement, reads, errors, scope);
+        check_statement(&parts, statement, reads, errors, scope, storage);
         for _ in 0..pushed {
             scope.pop();
         }
@@ -4160,7 +4183,7 @@ fn visit_statements(
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
         let chained = continues
             && matches!(&expr.node, TypedExprNode::Let { body, .. } if std::ptr::eq(body.as_ref(), child));
-        visit_statements(child, reads, errors, scope, indexed, chained);
+        visit_statements(child, reads, errors, scope, indexed, storage, chained);
     });
 }
 
@@ -4228,6 +4251,7 @@ fn check_statement(
     reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
     errors: &mut Vec<LocatedInferError>,
     scope: &crate::ccl::infer::solver::smt::BinderScope,
+    storage: &crate::ccl::place::StorageRoots,
 ) {
     use crate::ccl::capabilities::Capabilities;
     /// A part, a read standing as an operand, or the statement: what it does, and where.
@@ -4331,11 +4355,11 @@ fn check_statement(
     for y in 0..nodes.len() {
         for x in (0..y).filter(|&x| !reach[x].contains(&y) && !reach[y].contains(&x)) {
             let Some((place, writer)) = summaries[x]
-                .writes_into(&nodes[y].accesses, &summaries[y], scope)
+                .writes_into(&nodes[y].accesses, &summaries[y], scope, storage)
                 .map(|p| (p, x))
                 .or_else(|| {
                     summaries[y]
-                        .writes_into(&nodes[x].accesses, &summaries[x], scope)
+                        .writes_into(&nodes[x].accesses, &summaries[x], scope, storage)
                         .map(|p| (p, y))
                 })
             else {
@@ -4344,7 +4368,7 @@ fn check_statement(
             if reported.insert(place.clone()) {
                 errors.push(LocatedInferError::new(
                     InferError::Place {
-                        name: place.source_spelling().unwrap_or_default().to_string(),
+                        name: place,
                         defect: PlaceDefect::Unordered,
                     },
                     nodes[writer].at.node_id(),
@@ -4406,23 +4430,39 @@ impl Summary {
         summary
     }
 
-    /// The root of a region this writes and `other` reads or writes.
+    /// The root of a region this writes and `other` reads or writes, as the source spells it.
     fn writes_into(
         &self,
         other: &[&crate::ccl::capabilities::Capabilities],
         other_summary: &Summary,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
-    ) -> Option<Name> {
-        self.writes
+        storage: &crate::ccl::place::StorageRoots,
+    ) -> Option<String> {
+        use crate::ccl::place::{Footprint, FootprintRoot};
+        let region = self
+            .writes
             .iter()
-            .find(|region| other.iter().any(|c| c.accesses(region, scope)))
+            .find(|region| other.iter().any(|c| c.accesses(region, scope, storage)))
             .or_else(|| {
-                other_summary
-                    .touches
-                    .iter()
-                    .find(|region| self.may_write.iter().any(|top| top.accesses(region, scope)))
-            })
-            .map(|region| region.root.clone())
+                other_summary.touches.iter().find(|region| {
+                    self.may_write
+                        .iter()
+                        .any(|top| top.accesses(region, scope, storage))
+                })
+            })?;
+        Some(match &region.root {
+            FootprintRoot::Binding(name)
+            | FootprintRoot::Cell {
+                binding: Some(name),
+                ..
+            } => name.source_spelling().unwrap_or_default().to_string(),
+            // A cell reached through a reference: name the reference.
+            root => Footprint {
+                root: root.clone(),
+                path: Vec::new(),
+            }
+            .to_string(),
+        })
     }
 }
 
@@ -4455,7 +4495,7 @@ mod tests {
         use crate::ccl::place::{Footprint, FootprintStep};
 
         let region = |n| Footprint {
-            root: Name::from("stock"),
+            root: Name::from("stock").into(),
             path: vec![FootprintStep::Field(ProjKey::Index(n))],
         };
         let mut set = CapabilitySet::default();
@@ -4473,10 +4513,20 @@ mod tests {
         .unwrap();
         let ty = Type::Nominal(decl, Vec::new());
         assert!(
-            find_latent_capability(&ty, &|c| c.accesses(&region(0), &Default::default())).is_some()
+            find_latent_capability(&ty, &|c| c.accesses(
+                &region(0),
+                &Default::default(),
+                &Default::default()
+            ))
+            .is_some()
         );
         assert!(
-            find_latent_capability(&ty, &|c| c.accesses(&region(1), &Default::default())).is_none()
+            find_latent_capability(&ty, &|c| c.accesses(
+                &region(1),
+                &Default::default(),
+                &Default::default()
+            ))
+            .is_none()
         );
         assert!(
             find_latent_capability(&ty, &|c| c.may_act_on_a_place(&mut Closed::default()))
@@ -4500,7 +4550,14 @@ mod tests {
             ]);
             let call = Expr::apply(argument, Expr::var("invoke"));
             let mut errors = Vec::new();
-            exclusive_borrows(&call, &places, &mut errors, &mut Default::default(), false);
+            exclusive_borrows(
+                &call,
+                &places,
+                &mut errors,
+                &mut Default::default(),
+                false,
+                &Default::default(),
+            );
             assert_eq!(errors.len(), usize::from(conflicts));
         }
     }

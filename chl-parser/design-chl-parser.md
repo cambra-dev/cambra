@@ -101,6 +101,11 @@ Most levels build from the next tighter level. Exponentiation and unary minus sh
 production because `**` binds more tightly than unary minus on its left and less tightly on
 its right.
 
+The postfix grammar expands `r->f` into a dereference of `r` followed by a field projection.
+A borrow marker on the receiver follows the dereference, so `&r->f` lends the field of the
+referenced cell. The lambda parameter annotation uses the same precedence levels with the
+outer arrow projection excluded. Bracket-enclosed expressions still accept arrow projections.
+
 Bracket-enclosed expression positions use `bracketed_expr`, the choice between a one-line
 `match` and an ordinary expression. The closing delimiter bounds the arm list; ordinary
 expression positions do not admit that form. The surface rule is
@@ -537,7 +542,7 @@ as `def f(x:)`, so the parser meets the line's end where a `:` or `=>` belongs. 
 inside a bracket a zero-width closer closes, on a line after the bracket's: the lexer kept that
 line inside the bracket by indentation alone ([Later: parser-driven recovery for unclosed
 brackets](#later-parser-driven-recovery-for-unclosed-brackets)). An error inside the bracket on its
-own line is kept, since the line the bracket opens on is the source's, `f(1 +* 2` included.
+own line is kept, since the line the bracket opens on is the source's, `f(1 +// 2` included.
 
 The dropped error can be a second mistake at the same place. In `x = f(a if`, the parser expects
 an expression at the zero-width `)`, and only the `UnclosedBracket` is reported.
@@ -657,8 +662,9 @@ Five mechanisms construct that information:
    found/expected text in both single-line and source-context rendering.
 5. `rich_to_info` gives a failure at a `->` that the expected set lacks the custom message
    `STRAY_ARROW`. That message names `=>` for function and return types, and `(k, v)` or `k: v`
-   for pairs. `->` ends a lambda's binders and has no other use. The grammar has no production
-   for a misplaced arrow, so expected sets never list `->` outside a lambda.
+   for pairs. `->` ends a lambda's binders and reads a field through a reference, `r->f`. The
+   grammar has no production for a misplaced arrow, so expected sets list `->` only where one of
+   those two fits.
 
 The labeled productions include atoms and the outer expression choice (`expression`),
 attribute/lambda names (`identifier`), function and parameter names, the block opener

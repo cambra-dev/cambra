@@ -777,6 +777,9 @@ pub enum Builtin {
     /// Names a declared cell without reading its content. Inlining materializes its address.
     CellRef(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
 
+    /// Read the cell at an opaque reference's address in the supplied transaction.
+    CellDeref(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+
     /// `copair : (Fun(A, B), Fun(C, D)) → Fun(Variant({.0: A, .1: C}), dedup(B, D))`
     ///
     /// Merges two function-typed (collection) values into a single collection whose
@@ -1115,6 +1118,7 @@ impl Builtin {
             Self::BeginTxn => "begin",
             Self::AwaitFinal => "await_final",
             Self::CellRef(_) => "ref",
+            Self::CellDeref(_) => "deref",
             Self::Copair => "copair",
             Self::FinalRead => "final_read",
             // The arm index is rendered by `symbolic` (a `&'static str` cannot

@@ -97,7 +97,7 @@ impl Product {
 pub(super) fn footprint(key: &Name) -> Footprint {
     match key.cell_part() {
         Some((root, component)) => Footprint {
-            root: root.clone(),
+            root: root.clone().into(),
             path: vec![FootprintStep::Field(component.clone())],
         },
         None => key.clone().into(),

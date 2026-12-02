@@ -4653,6 +4653,23 @@ fn lower_type_expr_inner(
         }
         // A type the parser could not read, which its parse error reports.
         ChlExpr::Error => Err(LoweringError::parse_hole(annotation.span)),
+        // `T -> U` reads the field `U` through the reference `T`, so a function type written
+        // with the lambda's arrow arrives here.
+        ChlExpr::Attribute { target, .. }
+            if matches!(
+                target.node,
+                ChlExpr::UnaryOp {
+                    op: chl_parser::ast::UnaryOp::Deref,
+                    ..
+                }
+            ) =>
+        {
+            Err(LoweringError::unsupported(
+                annotation.span,
+                "a field access through a reference, `r->f`, is not a type; write a function \
+                 type as `T => U`",
+            ))
+        }
         other => Err(LoweringError::unsupported(
             annotation.span,
             format!("{} is not a type", describe_type_form(other)),

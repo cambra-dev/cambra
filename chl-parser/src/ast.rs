@@ -1336,10 +1336,35 @@ impl Expr {
         }
     }
 
-    /// The root of a name-rooted field or index path, if this expression is one.
+    /// The name of a place's root when its path identifies one syntactically.
     pub fn place_root_name(&self) -> Option<&str> {
         match self.path_root() {
             Expr::Name(name) => Some(name.as_str()),
+            Expr::UnaryOp {
+                op: UnaryOp::Deref,
+                operand,
+            } => operand.node.direct_cell_reference().map(|(name, _)| name),
+            _ => None,
+        }
+    }
+
+    /// The cell name and its span in a direct `ref(name)` call.
+    pub fn direct_cell_reference(&self) -> Option<(&str, Span)> {
+        let Expr::Call { func, args } = self else {
+            return None;
+        };
+        match (&func.node, args.as_slice()) {
+            (
+                Expr::Name(func),
+                [
+                    Spanned {
+                        node: Expr::Name(name),
+                        span,
+                    },
+                ],
+            ) if crate::SurfaceBuiltin::from_name(func) == Some(crate::SurfaceBuiltin::Ref) => {
+                Some((name.as_str(), *span))
+            }
             _ => None,
         }
     }
@@ -1505,6 +1530,8 @@ pub enum UnaryOp {
     Not,
     /// `^not` — negation whose result type records the operation.
     NotRefined,
+    /// `*r` — the cell place named by a reference.
+    Deref,
 }
 
 impl UnaryOp {

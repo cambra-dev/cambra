@@ -927,7 +927,7 @@ fn an_error_at_a_node_a_module_check_minted_has_a_span() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::a_lowering_error("pub x: Mut(Int) = 3", "introduces a mutable")]
-#[case::a_parse_error("pub a = 1 +* 2", "found '*'")]
+#[case::a_parse_error("pub a = 1 +// 2", "found '//'")]
 #[case::a_loading_error("import nothere", "no module `nothere`")]
 fn checking_a_file_reports_its_type_errors_past_another_error(
     #[case] first_line: &str,
@@ -985,7 +985,7 @@ fn checking_a_file_reports_a_re_keying_constructor_s_error(
 
 #[rstest]
 #[case::missing(None)]
-#[case::partial(Some("pub broken = 1 +* 2"))]
+#[case::partial(Some("pub broken = 1 +// 2"))]
 #[timeout(Duration::from_secs(10))]
 fn checking_unavailable_use_members_preserves_only_established_contracts(
     #[case] library: Option<&str>,

@@ -4515,6 +4515,61 @@ fn cell_ref_identity_survives_value_flow() {
 }
 
 #[test]
+fn cell_ref_site_types_join_through_function_calls() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 0
+            reserve: Cell(Int) := 1
+            def select(flag: Bool) => Ref(Int):
+                ref(stock) if flag else ref(reserve)
+            def identity(r: Ref(Int)) => Ref(Int):
+                r
+            a = identity(select(True))
+            b = identity(select(False))
+            a == ref(stock) and b == ref(reserve) and a != b
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_inference_preserves_all_possible_sites() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {"
+        stock: Cell(Int) := 0
+        reserve: Cell(Int) := 0
+        def select(flag: Bool) => Ref(Int):
+            ref(stock) if flag else ref(reserve)
+        def identity(r: Ref(Int)) => Ref(Int):
+            r
+        selected = identity(select(True))
+        selected == ref(stock)
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("reference annotations infer the address type");
+    let sites = cambra::ccl::place::root_cell_sites(&inferred);
+    let selected = inferred
+        .chain_binders()
+        .into_iter()
+        .find(|b| b.name.base() == "selected")
+        .expect("selected binder");
+    let Type::Nominal(decl, args) = &selected.ty else {
+        panic!("Ref is nominal: {}", selected.ty);
+    };
+    assert!(decl.is_std_ref());
+    let Type::Variant(arms, _) = &args[2] else {
+        panic!("Ref carries a variant address: {}", args[2]);
+    };
+    assert_eq!(arms.len(), 2);
+    for (_, label) in sites {
+        assert!(arms.iter().any(|(key, payload)| {
+            key == &cambra::ccl::FieldKey::Name(label.clone())
+                && *payload == Type::Base(BaseType::Unit)
+        }));
+    }
+}
+
+#[test]
 fn cell_refs_from_distinct_runs_are_distinct() {
     let inventory = indoc! {"
         stock: Cell(Int) := 0
@@ -4548,6 +4603,289 @@ fn cell_ref_annotation_names_its_realm() {
 }
 
 #[test]
+fn cell_ref_inside_a_nominal_type_declaration() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = Int
+            instance txn::Realm(Inventory)
+            type Holder = Ref(Int, Inventory)
+            stock: Cell(Int, Inventory) := 0
+            held: Holder = Holder::new(ref(stock))
+            Holder::extract(held) == ref(stock)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_follow_forward_declarations_and_aliases() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {"
+        Alias = Inner
+        type Outer = Alias
+        type Inner = Ref(Int)
+        stock: Cell(Int) := 1
+        reserve: Cell(Int) := 2
+        def unpack(h: Outer) => Ref(Int):
+            Inner::extract(Outer::extract(h))
+        a: Outer = Outer::new(Inner::new(ref(stock)))
+        b: Outer = Outer::new(Inner::new(ref(reserve)))
+        def choose(flag: Bool) => Outer:
+            a if flag else b
+        joined: Outer = choose(True)
+        unpack(a) == ref(stock) and unpack(b) == ref(reserve) and unpack(joined) == ref(stock)
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("nested declarations abstract over the omitted reference arguments");
+    let binders = inferred.chain_binders();
+    let site_args = |name: &str| {
+        let binding = binders.iter().find(|b| b.name.base() == name).unwrap();
+        let Type::Nominal(decl, args) = &binding.ty else {
+            panic!("nominal Outer: {}", binding.ty);
+        };
+        assert_eq!(decl.name, "Outer");
+        assert!(decl.written_params().is_empty());
+        assert_eq!(decl.params().len(), 2);
+        assert!(args[0].is_default_realm(), "{}", args[0]);
+        let Type::Variant(arms, _) = &args[1] else {
+            panic!("reference address type: {}", args[1]);
+        };
+        arms.iter()
+            .map(|(tag, _)| tag.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (a, b, joined) = (site_args("a"), site_args("b"), site_args("joined"));
+    assert_eq!(a.len(), 1);
+    assert_eq!(b.len(), 1);
+    assert!(a.is_disjoint(&b));
+    assert_eq!(joined, a.union(&b).cloned().collect());
+    check_scalar(code, Value::Bool(true));
+}
+
+#[test]
+fn cell_ref_constructor_fields_have_independent_anonymous_parameters() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        type Pair(T) = {label: T, left: Ref(Int), right: Ref(Int)}
+        stock: Cell(Int) := 1
+        reserve: Cell(Int) := 2
+        pair: Pair(String) = Pair::new((label="pair", left=ref(stock), right=ref(reserve)))
+        p = Pair::extract(pair)
+        p.left == ref(stock) and p.right == ref(reserve)
+    "#};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("each omitted argument introduces its own parameter");
+    let pair = inferred
+        .chain_binders()
+        .into_iter()
+        .find(|b| b.name.base() == "pair")
+        .expect("pair binder");
+    let Type::Nominal(decl, args) = &pair.ty else {
+        panic!("nominal Pair: {}", pair.ty);
+    };
+    assert_eq!(decl.written_params().len(), 1);
+    assert_eq!(args.len(), 5);
+    assert!(args[1].is_default_realm(), "{}", args[1]);
+    assert!(args[3].is_default_realm(), "{}", args[3]);
+    assert_ne!(args[2], args[4]);
+    assert!(matches!(&args[2], Type::Variant(arms, _) if arms.len() == 1));
+    assert!(matches!(&args[4], Type::Variant(arms, _) if arms.len() == 1));
+    check_scalar(code, Value::Bool(true));
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_work_in_methods() {
+    check_scalar(
+        indoc! {"
+            type Holder = Ref(Int)
+            def Holder::reference(self) => Ref(Int):
+                Holder::extract(self)
+            stock: Cell(Int) := 0
+            reserve: Cell(Int) := 0
+            a: Holder = Holder::new(ref(stock))
+            b: Holder = Holder::new(ref(reserve))
+            a.reference() == ref(stock) and b.reference() == ref(reserve)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_cross_module_boundaries() {
+    let inventory = indoc! {"
+        pub Alias = Ref(Int)
+        pub type Holder = Alias
+        stock: Cell(Int) := 0
+        pub def holder() => Holder:
+            Holder::new(ref(stock))
+    "};
+    let root = indoc! {"
+        run inventory as a
+        run inventory as b
+        type Wrapped = a::Holder
+        type Other = a::Alias
+        x = Wrapped::new(a::holder())
+        y = Wrapped::new(b::holder())
+        left = a::Holder::extract(Wrapped::extract(x))
+        right = a::Holder::extract(Wrapped::extract(y))
+        z = Other::new(left)
+        Other::extract(z) == left and left != right
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("inventory", inventory)]),
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_in_comparison_instances() {
+    check_scalar(
+        indoc! {"
+            type Holder = Ref(Int)
+            instance Equatable(Holder, Holder)
+            stock: Cell(Int) := 0
+            reserve: Cell(Int) := 0
+            a = Holder::new(ref(stock))
+            b = Holder::new(ref(reserve))
+            a == Holder::new(ref(stock)) and a != b
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_in_declared_trait_instances() {
+    check_scalar(
+        indoc! {"
+            type Holder = Ref(Int)
+            trait Marked(T)
+            instance Marked(Holder)
+            def accept(T, x: T) => Int requires Marked(T):
+                1
+            stock: Cell(Int) := 0
+            reserve: Cell(Int) := 0
+            accept(Holder::new(ref(stock))) + accept(Holder::new(ref(reserve)))
+        "},
+        Value::Int(2),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_join_at_a_cell() {
+    check_scalar(
+        indoc! {"
+            type Holder = Ref(Int)
+            stock: Cell(Int) := 0
+            reserve: Cell(Int) := 0
+            saved: Cell(Holder) := Holder::new(ref(stock))
+            with begin():
+                saved := Holder::new(ref(reserve))
+            Holder::extract(await_final(saved)) == ref(reserve)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_in_multiple_constructors() {
+    check_scalar(
+        indoc! {"
+            type Held:
+                some(Ref(Int))
+                none
+            stock: Cell(Int) := 0
+            def choose(flag: Bool) => Held:
+                Held::some(ref(stock)) if flag else Held::none
+            def check(h: Held) => Bool:
+                match h:
+                    case Held::some(r):
+                        r == ref(stock)
+                    case Held::none:
+                        False
+            check(choose(True)) and not check(choose(False))
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_survive_written_requirements() {
+    check_scalar(
+        indoc! {"
+            type Holder(T) requires Equatable(T, T) = {value: T, r: Ref(Int)}
+            def contains(T, h: Holder(T), value: T) => Bool:
+                Holder::extract(h).value == value
+            stock: Cell(Int) := 0
+            held: Holder(Int) = Holder::new((value=1, r=ref(stock)))
+            contains(held, 1) and Holder::extract(held).r == ref(stock)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_in_family_index_require_a_named_type() {
+    check_compile_error(
+        indoc! {"
+            type Holder = Ref(Int)
+            type Indexed(V: Holder => Type) = (h: Holder) |=> V(h)
+            1
+        "},
+        "needs a named index type parameter",
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_in_run_type_arguments() {
+    let passthrough = indoc! {"
+        param T
+        param value: T
+        pub def get() => T:
+            value
+    "};
+    let root = indoc! {"
+        type Holder = Ref(Int)
+        stock: Cell(Int) := 0
+        run passthrough(T=Holder, value=Holder::new(ref(stock))) as p
+        Holder::extract(p::get()) == ref(stock)
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("passthrough", passthrough)]),
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_anonymous_parameters_do_not_join_distinct_realms() {
+    check_compile_error(
+        indoc! {"
+            import std::txn
+            type Retail = Int
+            type Wholesale = Int
+            instance txn::Realm(Retail)
+            instance txn::Realm(Wholesale)
+            type Holder = Ref(Int)
+            a: Cell(Int, Retail) := 0
+            b: Cell(Int, Wholesale) := 0
+            def choose(flag: Bool):
+                Holder::new(ref(a)) if flag else Holder::new(ref(b))
+            choose(True)
+        "},
+        "different arguments of an invariant parameter",
+    );
+}
+
+#[rstest]
+#[case::bare_hole("type Bad = _")]
+#[case::explicit_hole_in_ref("type Bad = Ref(_)")]
+#[case::hole_in_explicit_generic("type Bad = Option(_)")]
+fn cell_ref_anonymous_parameters_do_not_generalize_explicit_holes(#[case] decl: &str) {
+    let code = format!("{decl}\n1");
+    check_compile_error(&code, "a constructor's parameter type is written in full");
+}
+
+#[test]
 fn cell_ref_can_be_passed_beside_a_borrow_of_its_cell() {
     check_scalar(
         indoc! {"
@@ -4560,6 +4898,265 @@ fn cell_ref_can_be_passed_beside_a_borrow_of_its_cell() {
         "},
         Value::Int(1),
     );
+}
+
+#[test]
+fn direct_cell_ref_dereference_supports_reads_writes_and_projected_borrows() {
+    check_scalar(
+        indoc! {"
+            stock: Cell({available: Int, reserved: Int}) := (available=0, reserved=0)
+            def add(p: Mut(Int)):
+                p += 2
+            with begin():
+                *ref(stock) := (available=1, reserved=5)
+                ref(stock)->available += 1
+                add(&ref(stock)->reserved)
+                snapshot = *ref(stock)
+                ref(stock)->available := snapshot.available * 10 + snapshot.reserved
+            await_final(stock).available
+        "},
+        Value::Int(27),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_reaches_a_stored_reference() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 17
+            saved = ref(stock)
+            current = with begin():
+                *saved
+            current
+        "},
+        Value::Int(17),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_dispatches_at_runtime() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 17
+            reserve: Cell(Int) := 42
+            choose_stock: Cell(Bool) := False
+            selected = with begin():
+                r = ref(stock) if choose_stock else ref(reserve)
+                *r
+            selected
+        "},
+        Value::Int(42),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_uses_the_callers_site_and_realm() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = Int
+            instance txn::Realm(Inventory)
+            stock: Cell(Int) := 17
+            reserve: Cell(Int, Inventory) := 42
+            def read(r: Ref(Int)) => Int:
+                *r
+            a = with begin():
+                read(ref(stock))
+            b = with begin(Inventory):
+                read(ref(reserve))
+            a * 100 + b
+        "},
+        Value::Int(1742),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_projects_and_traverses_nominal_values() {
+    check_scalar(
+        indoc! {"
+            type Holder = Ref({n: Int, held: Int})
+            stock: Cell({n: Int, held: Int}) := (n=17, held=42)
+            saved = Holder::new(ref(stock))
+            current = with begin():
+                Holder::extract(saved)->n
+            current
+        "},
+        Value::Int(17),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_sees_pending_writes_to_its_cell() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 17
+            r = ref(stock)
+            current = with begin():
+                stock += 3
+                *r
+            current
+        "},
+        Value::Int(20),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_chains_across_cells() {
+    check_scalar(
+        indoc! {"
+            stock: Cell({n: Int}) := (n=17)
+            session: Cell({stock: Ref({n: Int})}) := (stock=ref(stock))
+            r = ref(session)
+            current = with begin():
+                r->stock->n
+            current
+        "},
+        Value::Int(17),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_specializes_across_module_boundaries() {
+    let access = indoc! {"
+        pub def read(r: Ref(Int)) => Int:
+            *r
+    "};
+    let root = indoc! {"
+        import access
+        stock: Cell(Int) := 17
+        reserve: Cell(Int) := 42
+        current = with begin():
+            access::read(ref(stock)) * 100 + access::read(ref(reserve))
+        current
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("access", access)]),
+        Value::Int(1742),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_footprints_preserve_sites_and_projections() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+        place::{FootprintRoot, FootprintStep},
+    };
+    let code = indoc! {"
+        stock: Cell({n: Int, held: Int}) := (n=17, held=42)
+        reserve: Cell({n: Int, held: Int}) := (n=19, held=43)
+        choose_stock: Cell(Bool) := False
+        def read(flag: Bool) => Int:
+            r = ref(stock) if flag else ref(reserve)
+            r->n
+        current = with begin():
+            read(choose_stock)
+        current
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer).unwrap();
+    fn check_begin(expr: &Expr) -> bool {
+        if let TypedExprNode::Begin { body, .. } = &expr.node {
+            let set = body.capabilities.set();
+            return set.requires.iter().any(|r| {
+                r.footprint().is_some_and(|p| {
+                    matches!(&p.root, FootprintRoot::Cell {binding: None, addresses, key: None} if matches!(addresses.as_ref(), Type::Variant(arms, _) if arms.len() == 2))
+                        && p.path == [FootprintStep::Field(cambra::ccl::ProjKey::Field("n".into()))]
+                })
+            });
+        }
+        expr.any_child(check_begin)
+    }
+    assert!(
+        check_begin(&inferred),
+        "the local key leaves scope but its address type and field survive"
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_is_disjoint_from_a_loan_to_another_site() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 17
+            reserve: Cell(Int) := 42
+            def add(p: Mut(Int), r: Ref(Int)):
+                p += *r
+            with begin():
+                add(&stock, ref(reserve))
+            await_final(stock)
+        "},
+        Value::Int(59),
+    );
+}
+
+#[test]
+fn indirect_cell_ref_read_conflicts_with_a_loan_to_its_site() {
+    check_compile_error(
+        indoc! {"
+            stock: Cell(Int) := 17
+            def add(p: Mut(Int), r: Ref(Int)):
+                p += *r
+            with begin():
+                add(&stock, ref(stock))
+            await_final(stock)
+        "},
+        "reached twice",
+    );
+}
+
+#[rstest]
+#[case::outside(indoc! {"
+    stock: Cell(Int) := 17
+    r = ref(stock)
+    *r
+"}, "requires `Transaction` outside")]
+#[case::wrong_realm(indoc! {"
+    import std::txn
+    type Inventory = Int
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 17
+    def read(r: Ref(Int)) => Int:
+        *r
+    with begin():
+        read(ref(stock))
+"}, "requires `Transaction(Inventory)`")]
+#[case::non_reference(indoc! {"
+    with begin():
+        *17
+"}, "dereference of a reference")]
+fn indirect_cell_ref_read_requires_a_ref_in_its_transaction(
+    #[case] code: &str,
+    #[case] error: &str,
+) {
+    check_compile_error(code, error);
+}
+
+#[rstest]
+#[case::outside_transaction(indoc! {"
+    stock: Cell(Int) := 0
+    *ref(stock)
+"}, "requires `Transaction` outside")]
+#[case::overlap(indoc! {"
+    stock: Cell(Int) := 0
+    def add(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    with begin():
+        add(&stock, &*ref(stock))
+    await_final(stock)
+"}, "reached twice")]
+#[case::local(indoc! {"
+    stock: Mut(Int) := 0
+    *ref(stock)
+"}, "must name a root cell")]
+#[case::stored_ref(indoc! {"
+    stock: Cell(Int) := 0
+    saved = ref(stock)
+    with begin():
+        *saved += 1
+    await_final(stock)
+"}, "requires `*ref(root_cell)`")]
+fn direct_cell_ref_dereference_checks_the_place(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
 }
 
 #[rstest]

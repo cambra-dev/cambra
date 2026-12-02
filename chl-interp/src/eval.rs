@@ -79,6 +79,12 @@ struct MutCell {
     writer_site: Option<usize>,
 }
 
+impl MutCell {
+    fn address(&self) -> String {
+        format!("{:?}:{}", self.declared.file, self.declared.start)
+    }
+}
+
 /// A mutable variable or a path lent by its caller. Keys are evaluated when lent.
 #[derive(Clone)]
 struct MutPlace {
@@ -123,10 +129,12 @@ struct TxnFrame {
     /// The block's source position, which identifies it as a writer of a `Txn` cell.
     site: usize,
     wrote: bool,
-    /// The mutable variables the block writes anywhere in its body. A read of a `Txn`
-    /// variable the block does not write reads at whatever place the commit order gives the
-    /// block, which this interpreter does not judge.
-    writes: BTreeSet<String>,
+    /// Cells named statically by writes in the block or reached by its evaluated writes,
+    /// by creation order. A read of a cell outside this set depends on the block's place
+    /// in the commit order, which the interpreter does not judge.
+    writes: BTreeSet<u64>,
+    /// Reads are checked after the body runs: a reference can select a written cell at run time.
+    reads: BTreeMap<u64, String>,
     /// Replies fed inside the block, each with its channel, its site and the key of the
     /// iteration that fed it, held until the block commits.
     replies: Vec<(String, String, Value, Value)>,
@@ -185,6 +193,8 @@ impl Channel {
 pub(crate) struct Interp {
     /// Lexical scopes, innermost last.
     scopes: Vec<Scope>,
+    /// Root cells, keyed by the opaque address a reference holds.
+    root_cells: BTreeMap<String, (String, MutPlace)>,
     /// The open channels, by [`Interp::channel_key`].
     channels: BTreeMap<String, Channel>,
     /// The channels a `test_sink()` opened, by key, which are what `run` answers with.
@@ -724,6 +734,7 @@ impl Interp {
     ) -> Self {
         Self {
             scopes: vec![Vec::new()],
+            root_cells: BTreeMap::new(),
             channels: BTreeMap::new(),
             observed: BTreeSet::new(),
             feed_sites,
@@ -759,6 +770,31 @@ impl Interp {
             Slot::Mut(cell) => Some(cell.clone()),
             _ => None,
         }
+    }
+
+    fn root_cell_of_ref(&self, name: &str) -> Result<MutPlace, Error> {
+        match self.mut_place(name) {
+            Some(place) if !place.borrowed && place.cell.borrow().txn => Ok(place),
+            _ => err(format!(
+                "`{name}` must name a root cell to take its reference"
+            )),
+        }
+    }
+
+    fn resolve_reference(&self, value: Value) -> Result<(String, MutPlace), Error> {
+        let Value::Nominal { ty, ctor, payload } = value else {
+            return err("dereference requires a Ref value");
+        };
+        if ty != "std::Ref" || ctor != "address" {
+            return err("dereference requires a Ref value");
+        }
+        let Value::Str(address) = *payload else {
+            return err("a reference must carry an address");
+        };
+        self.root_cells
+            .get(&address)
+            .cloned()
+            .ok_or_else(|| Error::Message("a reference does not name a live root cell".into()))
     }
 
     fn bind(&mut self, name: impl Into<String>, slot: Slot) {
@@ -1255,10 +1291,12 @@ fn collect_function_feed_sites(
     });
 }
 
-/// The mutable variables `body` writes where it runs, by name.
-fn written_names(body: &[Spanned<Stmt>], out: &mut BTreeSet<String>) {
+/// Whether `body` contains a write, and which of its writes name a cell statically.
+fn written_names(body: &[Spanned<Stmt>], out: &mut BTreeSet<String>) -> bool {
+    let mut has_writes = false;
     for_each_stmt(body, Bodies::Skip, &mut |s| {
         if let Stmt::MutAssign { target, .. } | Stmt::AugAssign { target, .. } = &s.node {
+            has_writes = true;
             match &target.node {
                 AssignTarget::Name(n) => {
                     out.insert(n.to_string());
@@ -1272,6 +1310,7 @@ fn written_names(body: &[Spanned<Stmt>], out: &mut BTreeSet<String>) {
             }
         }
     });
+    has_writes
 }
 
 /// Whether some statement `body` runs satisfies `pred`.
@@ -1499,24 +1538,23 @@ impl Interp {
                                     declared: target.span,
                                     writer_site: None,
                                 }));
-                                self.bind(
-                                    n.to_string(),
-                                    Slot::Mut(MutPlace {
-                                        cell,
-                                        path: Vec::new(),
-                                        borrowed: false,
-                                    }),
-                                );
+                                let place = MutPlace {
+                                    cell,
+                                    path: Vec::new(),
+                                    borrowed: false,
+                                };
+                                if txn {
+                                    let address = place.cell.borrow().address();
+                                    self.root_cells
+                                        .insert(address, (n.to_string(), place.clone()));
+                                }
+                                self.bind(n.to_string(), Slot::Mut(place));
                             }
                         }
                     }
                     AssignTarget::Projected(path) => {
-                        let (name, path) = self.eval_place_path(path)?;
+                        let (name, place) = self.eval_mut_place_path(path)?;
                         let value = self.eval(value)?;
-                        let Some(mut place) = self.mut_place(&name) else {
-                            return err(format!("`{name}` is not a mutable variable"));
-                        };
-                        place.path.extend(path);
                         self.write(&name, &place, value)?;
                     }
                     other => return err(format!("unsupported write target: {other:?}")),
@@ -1527,14 +1565,16 @@ impl Interp {
             // `x += e` is the compound form of `x := x + e`, so it writes a mutable variable
             // and nothing else.
             Stmt::AugAssign { target, op, value } => {
-                let (name, path) = match &target.node {
-                    AssignTarget::Projected(path) => self.eval_place_path(path)?,
-                    _ => (name_of(target)?, Vec::new()),
+                let (name, place) = match &target.node {
+                    AssignTarget::Projected(path) => self.eval_mut_place_path(path)?,
+                    _ => {
+                        let name = name_of(target)?;
+                        let Some(place) = self.mut_place(&name) else {
+                            return err(format!("`{name}` is not a mutable variable"));
+                        };
+                        (name, place)
+                    }
                 };
-                let Some(mut place) = self.mut_place(&name) else {
-                    return err(format!("`{name}` is not a mutable variable"));
-                };
-                place.path.extend(path);
                 let current = self.read_mut(&name, &place)?;
                 let rhs = self.eval(value)?;
                 // The operator is the one `x := x op e` applies, an instance's included.
@@ -1854,12 +1894,18 @@ impl Interp {
         if self.txn.is_some() {
             return err("nested `with begin():` transactions are not supported");
         }
-        let mut writes = BTreeSet::new();
-        written_names(body, &mut writes);
+        let mut written = BTreeSet::new();
+        let has_explicit_writes = written_names(body, &mut written);
+        let writes = written
+            .iter()
+            .filter_map(|name| self.mut_place(name))
+            .map(|place| place.cell.borrow().born)
+            .collect();
         self.txn = Some(TxnFrame {
             site: stmt.span.start,
             wrote: false,
             writes,
+            reads: BTreeMap::new(),
             replies: Vec::new(),
             before: Vec::new(),
             uncertain: false,
@@ -1874,6 +1920,13 @@ impl Interp {
             }
         });
         let frame = self.txn.take().expect("installed above");
+        for (cell, name) in &frame.reads {
+            if !frame.writes.contains(cell) {
+                return err(format!(
+                    "`{name}` is read at the place the commit order gives its block, which is not judgeable"
+                ));
+            }
+        }
         // An exception escaping the block aborts it: no write commits and no reply is sent
         // (`docs/chl-spec.md`, "Exceptions"). A block that writes takes its place in the
         // commit order all the same, as a path of a block in value position that writes
@@ -1882,7 +1935,7 @@ impl Interp {
             for (cell, value) in &frame.before {
                 cell.borrow_mut().value = value.clone();
             }
-            if !frame.uncertain && !frame.writes.is_empty() {
+            if !frame.uncertain && has_explicit_writes {
                 for watch in &mut self.order_watches {
                     watch.moved = true;
                 }
@@ -1890,7 +1943,7 @@ impl Interp {
             return outcome;
         }
         let value = outcome?;
-        let valued_commit = valued && !frame.writes.is_empty();
+        let valued_commit = valued && has_explicit_writes;
 
         // A block that may or may not commit may or may not send its replies.
         if frame.uncertain {
@@ -2334,6 +2387,11 @@ impl Interp {
     /// refused.
     fn write(&mut self, name: &str, place: &MutPlace, value: Value) -> Result<(), Error> {
         let cell = &place.cell;
+        if cell.borrow().txn && self.txn.is_none() {
+            return err(format!(
+                "`{name}` is a `Txn` variable written outside a block"
+            ));
+        }
         if let Some(frame) = self.txn.as_mut()
             && !frame.before.iter().any(|(c, _)| Rc::ptr_eq(c, cell))
         {
@@ -2352,8 +2410,9 @@ impl Interp {
         }
         let mut c = cell.borrow_mut();
         if c.txn
-            && let Some(frame) = &self.txn
+            && let Some(frame) = self.txn.as_mut()
         {
+            frame.writes.insert(c.born);
             match c.writer_site {
                 Some(site) if site != frame.site => {
                     return err(format!(
@@ -2376,15 +2435,23 @@ impl Interp {
         Ok(())
     }
 
-    /// Read a mutable variable where `docs/chl-spec.md`, "8.3 Reads" makes the read
-    /// determinate, and refuse where it does not: a `Txn` variable outside a block, or inside
-    /// one that does not write it.
-    fn eval_place_path(
-        &mut self,
-        expr: &Spanned<Expr>,
-    ) -> Result<(String, Vec<ValueProjection>), Error> {
+    fn eval_place_path(&mut self, expr: &Spanned<Expr>) -> Result<(String, Slot), Error> {
         match &expr.node {
-            Expr::Name(name) => Ok((name.to_string(), Vec::new())),
+            Expr::Name(name) => {
+                let slot = self
+                    .slot(name)
+                    .cloned()
+                    .ok_or_else(|| Error::Message(format!("`{name}` does not name a place")))?;
+                Ok((name.to_string(), slot))
+            }
+            Expr::UnaryOp {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let reference = self.eval(operand)?;
+                let (name, place) = self.resolve_reference(reference)?;
+                Ok((name, Slot::Mut(place)))
+            }
             Expr::Borrow(place) => self.eval_place_path(place),
             Expr::Attribute {
                 target,
@@ -2393,36 +2460,44 @@ impl Interp {
                 ..
             } => {
                 unqualified(attr_qualifier, "field label")?;
-                let (name, mut path) = self.eval_place_path(target)?;
+                let (name, mut place) = self.eval_mut_place_path(target)?;
                 let field = match attr.parse::<usize>() {
                     Ok(i) => format!("_{i}"),
                     Err(_) => attr.to_string(),
                 };
-                path.push(ValueProjection::Field(field));
-                Ok((name, path))
+                place.path.push(ValueProjection::Field(field));
+                Ok((name, Slot::Mut(place)))
             }
             Expr::Subscript { target, index, .. } => {
-                let (name, mut path) = self.eval_place_path(target)?;
-                path.push(ValueProjection::Index(self.eval(index)?));
-                Ok((name, path))
+                let (name, mut place) = self.eval_mut_place_path(target)?;
+                place.path.push(ValueProjection::Index(self.eval(index)?));
+                Ok((name, Slot::Mut(place)))
             }
             _ => err("a projected write must name a place variable"),
         }
     }
 
-    fn read_mut(&self, name: &str, place: &MutPlace) -> Result<Value, Error> {
+    fn eval_mut_place_path(&mut self, expr: &Spanned<Expr>) -> Result<(String, MutPlace), Error> {
+        let (name, slot) = self.eval_place_path(expr)?;
+        match slot {
+            Slot::Mut(place) => Ok((name, place)),
+            _ => err(format!("`{name}` is not a mutable variable")),
+        }
+    }
+
+    /// Read a mutable variable where `docs/chl-spec.md`, "8.3 Reads" makes the read
+    /// determinate, and refuse where it does not: a `Txn` variable outside a block, or inside
+    /// one that does not write it.
+    fn read_mut(&mut self, name: &str, place: &MutPlace) -> Result<Value, Error> {
         let cell = place.cell.borrow();
         if cell.txn {
-            match &self.txn {
-                None => return err(format!("`{name}` is a `Txn` variable read outside a block")),
-                Some(frame) if !frame.writes.contains(name) => {
-                    return err(format!(
-                        "`{name}` is read at the place the commit order gives its block, \
-                         which is not judgeable"
-                    ));
-                }
-                Some(_) => {}
-            }
+            let Some(frame) = self.txn.as_mut() else {
+                return err(format!("`{name}` is a `Txn` variable read outside a block"));
+            };
+            frame
+                .reads
+                .entry(cell.born)
+                .or_insert_with(|| name.to_string());
         }
         read_path(cell.value.clone(), &place.path)
     }
@@ -3159,6 +3234,17 @@ impl Interp {
                 other => err(format!("`!` takes an `Option::some`, got {other}")),
             },
 
+            Expr::UnaryOp {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let reference = self.eval(operand)?;
+                if matches!(reference, Value::Pending) {
+                    return Ok(Value::Pending);
+                }
+                let (name, place) = self.resolve_reference(reference)?;
+                self.read_mut(&name, &place)
+            }
             Expr::UnaryOp { op, operand } => {
                 let v = self.eval(operand)?;
                 if let UnaryOp::Neg = op
@@ -3372,30 +3458,21 @@ impl Interp {
         // the unknown-function refusal below.
         let builtin = SurfaceBuiltin::from_name(name).filter(|b| b.arity().accepts(args.len()));
         match builtin {
-            // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
-            // write may name it afterwards, so its current value is its final one.
             Some(SurfaceBuiltin::Ref) => {
                 let Expr::Name(name) = &args[0].node else {
                     return err("`ref` takes a root cell by name");
                 };
-                let Some(place) = self.mut_place(name) else {
-                    return err(format!(
-                        "`{name}` must name a root cell to take its reference"
-                    ));
-                };
+                let place = self.root_cell_of_ref(name)?;
                 let cell = place.cell.borrow();
-                if place.borrowed || !cell.txn {
-                    return err(format!(
-                        "`{name}` must name a root cell to take its reference"
-                    ));
-                }
-                let address = format!("{:?}:{}", cell.declared.file, cell.declared.start);
+                let address = cell.address();
                 Ok(Value::Nominal {
                     ty: "std::Ref".into(),
                     ctor: "address".into(),
                     payload: Box::new(Value::Str(address)),
                 })
             }
+            // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
+            // write may name it afterwards, so its current value is its final one.
             Some(SurfaceBuiltin::AwaitFinal) => {
                 let Expr::Name(n) = &args[0].node else {
                     return err("`await_final` takes a mutable variable");
@@ -3529,16 +3606,14 @@ impl Interp {
         if !arg.node.is_borrowed_path() {
             return self.binding_of(arg);
         }
-        let (name, path) = self.eval_place_path(arg)?;
-        match self.slot(&name) {
-            Some(Slot::Mut(place)) => {
-                let mut place = place.clone();
+        let (name, slot) = self.eval_place_path(arg)?;
+        match slot {
+            Slot::Mut(mut place) => {
                 place.borrowed = true;
-                place.path.extend(path);
                 read_path(place.cell.borrow().value.clone(), &place.path)?;
                 Ok(Slot::Mut(place))
             }
-            Some(slot @ Slot::Chan(_)) if path.is_empty() => Ok(slot.clone()),
+            slot @ Slot::Chan(_) => Ok(slot),
             _ => err(format!("`{name}` does not name a place")),
         }
     }
@@ -4938,6 +5013,73 @@ mod tests {
             out << f(0)
         "#});
         assert_eq!(v.to_string(), "[(): 1]");
+    }
+
+    #[test]
+    fn references_select_the_cell_through_values_and_borrows() {
+        let value = out(indoc! {"
+            a: Cell({qty: Int, other: Int}) := (qty=1, other=10)
+            b: Cell({qty: Int, other: Int}) := (qty=2, other=20)
+            def increase(p: Mut(Int)):
+                p += 4
+            def update(r: Ref({qty: Int, other: Int})):
+                r->qty += 1
+                increase(&r->other)
+            for i in [0, 1]:
+                with begin():
+                    r = ref(a) if i == 0 else ref(b)
+                    update(r)
+                    snapshot = *r
+                    r->qty := snapshot.qty + snapshot.other
+            out = test_sink()
+            av = await_final(a)
+            bv = await_final(b)
+            out << av.qty * 1000 + bv.qty
+        "});
+        assert_eq!(value.to_string(), "[(): 16027]");
+    }
+
+    #[test]
+    fn a_reference_read_from_a_cell_names_the_original_target_after_a_write() {
+        let value = out(indoc! {"
+            a: Cell(Int) := 1
+            b: Cell(Int) := 20
+            selection: Cell(Ref(Int)) := ref(a)
+            with begin():
+                previous = *ref(selection)
+                *ref(selection) := ref(b)
+                *previous += 4
+                *(*ref(selection)) += 3
+            out = test_sink()
+            out << await_final(a) * 100 + await_final(b)
+        "});
+        assert_eq!(value.to_string(), "[(): 523]");
+    }
+
+    #[test]
+    fn a_reference_does_not_supply_a_transaction() {
+        for body in ["*r", "*r := 1"] {
+            let source = indoc! {"
+                root: Cell(Int) := 0
+                r = ref(root)
+            "};
+            let message = refused(&format!("{source}{body}\n"));
+            assert!(message.contains("outside a block"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_cell_read_by_a_different_block_is_not_judgeable() {
+        let message = refused(indoc! {"
+            a: Cell(Int) := 0
+            r = ref(a)
+            with begin():
+                *r += 1
+            out = test_sink()
+            with begin():
+                out << *r
+        "});
+        assert!(message.contains("not judgeable"), "{message}");
     }
 
     #[test]

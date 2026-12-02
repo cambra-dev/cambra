@@ -6,9 +6,7 @@ use bit_set::BitSet;
 use indoc::indoc;
 use rstest::rstest;
 
-use super::helpers::{
-    check_compile_error, check_scalar, check_sink, check_tile, compile_panic, make_int_list,
-};
+use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
 
 use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
 use cambra::ccl::lower::{LoweringContext, lower_stmts};
@@ -354,44 +352,17 @@ fn function_type_annotation_refined_codomain_neg() {
     )
 }
 
-/// `->` ends a lambda's binders, so in a type it is reported by name, with the function-type
-/// arrow to write instead.
+/// `Int -> Int` reads a field through a reference, which is not a type, and the report names the
+/// function-type arrow.
 #[test]
-fn a_lambda_arrow_in_type_position_names_the_function_type_arrow() {
+fn a_reference_projection_is_not_a_function_type() {
     check_compile_error(
         indoc! {r#"
             f: (Int -> Int) = \x -> x + 1
             f(4)
         "#},
-        "`->` only separates a lambda's parameters from its body: write `=>` for a function type",
+        "a field access through a reference, `r->f`, is not a type; write a function type as `T => U`",
     )
-}
-
-/// A pair written with `->` reports the arrow alone. A `for` statement or comprehension whose
-/// target holds one recovers as a whole, so its body is not lowered with the names unbound.
-#[rstest]
-#[case::entry_list(indoc! {r#"
-    sum([v for (k, v) in [1 -> 10]])
-"#})]
-#[case::for_target(indoc! {r#"
-    m = map([1: 10])
-    total := 0
-    for k -> v in m:
-        total := total + k + v
-    total
-"#})]
-#[case::comprehension_target(indoc! {r#"
-    m = map([1: 10])
-    sum([k + v for k -> v in m])
-"#})]
-fn a_pair_arrow_is_reported_alone(#[case] code: &str) {
-    let msg = compile_panic(code);
-    assert!(
-        msg.contains("`->` only separates a lambda's parameters from its body")
-            && !msg.contains("Unbound")
-            && !msg.contains("invalid"),
-        "expected the arrow's report alone; got: {msg}",
-    );
 }
 
 /// A `def`'s return type follows `=>`, which the arrow's report names.

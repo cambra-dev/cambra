@@ -381,7 +381,7 @@ impl Spine {
         use crate::ccl::capabilities::Effect;
         self.statement(e)
             || causes_past(e, |c| match c {
-                Effect::Write(x) => Some(&x.root),
+                Effect::Write(x) => x.binding(),
                 Effect::Append(f) if self == Spine::LoopBody => Some(f),
                 _ => None,
             })

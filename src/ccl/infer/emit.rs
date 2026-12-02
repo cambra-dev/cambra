@@ -1480,6 +1480,25 @@ pub(super) fn emit_apply<C: Typing>(
         function.ty = Type::fun(place_ty, reference.clone());
         return Ok(reference);
     }
+    if let TypedExprNode::Builtin(crate::ccl::Builtin::CellDeref(decl)) = &function.node {
+        let actual = emit_value_read(argument, ctx)?;
+        let args = match actual.peel_refinements() {
+            Type::Nominal(found, args) if found == decl => args.clone(),
+            _ => vec![ctx.fresh(), ctx.fresh(), ctx.fresh()],
+        };
+        let expected = Type::Nominal(decl.clone(), args.clone());
+        ctx.require_sub(&actual, &expected, &|| "dereference of a reference".into())?;
+        let [value, realm, addresses] = args.as_slice() else {
+            unreachable!("Ref carries a content, realm and address type")
+        };
+        let key = crate::ccl::place::EvaluatedKey::of(argument);
+        ctx.record_reference_read(
+            crate::ccl::place::Footprint::reference(addresses.clone(), key),
+            realm,
+        );
+        function.ty = Type::fun(expected, value.clone());
+        return Ok(value.clone());
+    }
     // The **checked** lookup `c[k]`, intercepted rather than given a scheme. A scheme
     // would have to name the key type, and only a `SubtypesOf(𝐾)` kind states one — so it
     // would read `(Σ (σ : SubtypesOf(𝑘)). σ ⤇ 𝑣, 𝑘) ⇒ Option(𝑣)` and every concrete

@@ -1390,9 +1390,9 @@ stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower
 inference extends, `only` makes it an upper bound as well, and a written function type's clauses
 are exact.
 
-A `Ref`'s type carries the allocation sites of the cells it can name, as the kind of its `Σ` binder
-([Ref as a key into an implicit map](#ref-as-a-key-into-an-implicit-map)), inferred from the flow of
-references. Every site in the kind allocates in the `Ref`'s realm, and a root cell `x` is its own
+A `Ref`'s address type carries the allocation sites of the cells it can name
+([Ref as a key into an implicit map](#ref-as-a-key-into-an-implicit-map)). The flow of references
+determines the variant's tags. Every site in the kind allocates in the `Ref`'s realm, and a root cell `x` is its own
 site. The compiler resolves each path to the sites it can reach and to the path within each. A site
 variable `𝜌` appears only in the compiler's form of an effect, as `?N` does; a program never writes
 one.

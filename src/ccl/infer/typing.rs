@@ -537,6 +537,9 @@ pub(super) trait Typing {
     /// records nothing.
     fn record_read(&mut self, _name: &Name) {}
 
+    /// [`Self::record_read`] for a read through a reference of `realm`, of `region`'s cell.
+    fn record_reference_read(&mut self, _region: crate::ccl::place::Footprint, _realm: &Type) {}
+
     /// Take the read selection the node with id `operand` yields as it leaves emission, until
     /// [`Self::taken_selection`] ([`super::selection`]). Check follows no reads.
     fn take_selection_from(&mut self, _operand: NodeId) {}
