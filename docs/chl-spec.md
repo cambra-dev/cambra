@@ -3855,7 +3855,8 @@ is an error, as an `except` item that takes nothing away is.
 - **A monomorphic function type requires only context requirements.** A function value's trait
   requirements are resolved where it is made, so its type's `requires` names only `Transaction`,
   `ObserveWorld`, `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)`, `ReadTxn(inv::*)` and
-  `Read(*)`, and clause variables bounded by `Context`. A polymorphic type has one
+  `Read(*)`, and clause variables bounded by `Context`. `ReadCell` is another spelling of
+  `ReadTxn`. A polymorphic type has one
   clause after its function type's codomain, holding its trait requirements and its context
   requirements together ([Polymorphic type annotations](#polymorphic-type-annotations)).
 - **An arrow takes the clauses written after its codomain.** `=>` groups to the right, so in
@@ -3908,8 +3909,14 @@ footprints and `await_final` dependencies even when the body makes no assignment
   keys are disjoint when the facts at the call prove them unequal.
   Copying the whole value requires the whole root,
   as does an application not established to be a collection lookup. A whole-root clause
-  covers its subregions. The commit store still uses whole roots; written path clauses and
-  path-sensitive commit scheduling remain unimplemented.
+  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
+  region as an inferred access. `ReadTxn` and `WriteTxn` also accept these paths, and the
+  two spellings of each capability denote the same requirement or effect. Paths in a clause
+  must start at a cell and select fields and entries of its value type. An entry key must
+  be a literal or the name of an immutable value, including a named function parameter.
+  Each path is checked in the scope of the signature. These regions can occur in clauses
+  on definitions, in exact function types, and in exclusions from a capability top.
+  The commit store still uses whole roots.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a

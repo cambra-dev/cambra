@@ -5331,7 +5331,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                     .iter()
                     .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
-                    || capabilities.known_set().is_some_and(|set| {
+                    || capabilities.stated_set().is_some_and(|set| {
                         set.key_names().iter().any(|n| {
                             n.pi_bound_index()
                                 .is_some_and(|i| i > depth && i - depth - 1 < within)

@@ -5186,7 +5186,10 @@ variable flowing into the body's bounded variable is bounded by its bounds, blam
 type, and holds what they admit, together with the requirements every path from it discharges
 (`CapabilityVar::bound_holes_reaching`). In `def p(f: (Int => Int causes _), x: Int) causes
 nothing`, `f`'s clause is then `causes nothing`: the contract prints `{Int => Int, Int} => Int`, and
-a use passing a function that appends is refused at the call.
+a use passing a function that appends is refused at the call. Each edge restates the bound
+in its source scope. A projected bound follows a named call argument back to its formal key
+when the edge supplies that correspondence. An exact callback clause can state a projected
+contract that the reverse correspondence cannot recover.
 
 ### Trait calls
 
@@ -5477,7 +5480,15 @@ A solver proof that these equalities contradict the facts in scope establishes d
 An unavailable or unsupported key supplies no equality. Coverage without a scope remains
 structural; distinct symbolic keys that might coincide have no expressible exact intersection.
 A path through a borrowed parameter is prefixed by the argument's path when
-`Subst::apply_capabilities` discharges the parameter. Renaming a binder renames its key references.
+`Subst::apply_capabilities` discharges the parameter. Renaming a binder renames its key references. A function's own key parameters use the
+same `FunBinder` coordinates as its dependent result. The body closes them at the edge to
+its function type, and the call edge discharges them at the actual arguments.
+
+Written `ReadCell` and `WriteCell` clauses lower to these same capability families.
+They accept field paths and literal or immutable named keys. Closing a written clause
+uses the function binder, and checking the clause uses the same type checks as a projected
+place access in the scope of the signature. The bound checker operates on the resulting
+regions, including the regions named by exclusions.
 
 Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
 onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including
@@ -5488,7 +5499,7 @@ definition has in each clone what that clone's use brings
 The commit store remains keyed by whole roots. `transact_phase::block_keys` selects every root
 overlapping a read or write region; it also requests a snapshot for the whole-value
 reconstruction of projected writes. This keeps the physical read/write set conservative.
-Dependent key contracts, written path clauses and conflict elision remain unimplemented.
+Path-sensitive commit scheduling remains unimplemented.
 
 
 ## 5. CCL-specific inference rules

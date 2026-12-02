@@ -588,6 +588,7 @@ impl Trait {
     /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadTxn` or
     /// `Read`.
     pub fn context_named(name: &str) -> Option<Trait> {
+        let name = if name == "ReadCell" { "ReadTxn" } else { name };
         [
             Trait::transaction(),
             Trait::observe_world(),

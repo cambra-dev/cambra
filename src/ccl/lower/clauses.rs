@@ -10,7 +10,8 @@
 
 use crate::ccl::infer::solver::Closed;
 use chl_parser::ast::{
-    Clause, Expr as ChlExpr, Requirement as ChlRequirement, Span, Spanned, TraitType,
+    Clause, Expr as ChlExpr, Lit as ChlLit, Requirement as ChlRequirement, Span, Spanned,
+    TraitType, UnaryOp,
 };
 
 use super::modules::QualifierKind;
@@ -438,7 +439,16 @@ fn is_every(arg: &Spanned<ChlExpr>) -> bool {
 }
 
 /// The capabilities that take a variable, a run's state or a raised type, and so a list of them.
-const LISTED: [&str; 6] = ["Read", "ReadTxn", "Write", "WriteTxn", "Append", "Raise"];
+const LISTED: [&str; 8] = [
+    "Read",
+    "ReadTxn",
+    "ReadCell",
+    "Write",
+    "WriteTxn",
+    "WriteCell",
+    "Append",
+    "Raise",
+];
 
 /// `item`, one item for each capability its list names: `WriteTxn(stock, orders)` is
 /// `WriteTxn(stock)` and `WriteTxn(orders)`, each written at its argument
@@ -658,17 +668,17 @@ fn context_requirement(
         ("_", []) => Ok(Lowered::Hole),
         ("Context", []) => Ok(Lowered::Every(Every::of_direction(false))),
         ("Read", [x]) if is_every(x) => Ok(Lowered::Every(Family::Read.top())),
-        ("ReadTxn", [x]) if is_every(x) => Ok(Lowered::Every(Family::ReadTxn.top())),
-        ("ReadTxn", [x]) if let Some(owner) = owner(x, ctx)? => {
+        ("ReadTxn" | "ReadCell", [x]) if is_every(x) => Ok(Lowered::Every(Family::ReadTxn.top())),
+        ("ReadTxn" | "ReadCell", [x]) if let Some(owner) = owner(x, ctx)? => {
             Ok(Lowered::Every(Family::ReadTxn.owned_top(owner)))
         }
         ("ObserveWorld", []) => Ok(Lowered::Capability(Requirement::observe_world())),
         ("Read", [x]) => Ok(Lowered::Capability(Requirement::read(variable(
             x, "Read", ctx,
         )?))),
-        ("ReadTxn", [x]) => Ok(Lowered::Capability(Requirement::read_txn(variable(
-            x, "ReadTxn", ctx,
-        )?))),
+        ("ReadTxn" | "ReadCell", [x]) => Ok(Lowered::Capability(Requirement::read_txn_region(
+            region(x, &ty.name, ctx)?,
+        ))),
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction())),
         ("Transaction", _) => Err(LoweringError::unsupported(
             ty.name_span,
@@ -695,8 +705,10 @@ fn effect(
         ("_", []) => Ok(Lowered::Hole),
         ("Effect", []) => Ok(Lowered::Every(Every::of_direction(true))),
         ("Write", [x]) if is_every(x) => Ok(Lowered::Every(Family::Write.top())),
-        ("WriteTxn", [x]) if is_every(x) => Ok(Lowered::Every(Family::WriteTxn.top())),
-        ("WriteTxn", [x]) if let Some(owner) = owner(x, ctx)? => {
+        ("WriteTxn" | "WriteCell", [x]) if is_every(x) => {
+            Ok(Lowered::Every(Family::WriteTxn.top()))
+        }
+        ("WriteTxn" | "WriteCell", [x]) if let Some(owner) = owner(x, ctx)? => {
             Ok(Lowered::Every(Family::WriteTxn.owned_top(owner)))
         }
         ("Append", [f]) if is_every(f) => Ok(Lowered::Every(Family::Append.top())),
@@ -704,9 +716,9 @@ fn effect(
         ("Write", [x]) => Ok(Lowered::Capability(Effect::Write(
             variable(x, "Write", ctx)?.into(),
         ))),
-        ("WriteTxn", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(
-            variable(x, "WriteTxn", ctx)?.into(),
-        ))),
+        ("WriteTxn" | "WriteCell", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(region(
+            x, &ty.name, ctx,
+        )?))),
         ("Append", [f]) => Ok(Lowered::Capability(Effect::Append(variable(
             f, "Append", ctx,
         )?))),
@@ -719,8 +731,8 @@ fn effect(
             lower_type_expr(t, ctx)?,
         )))),
         (
-            "Write" | "WriteTxn" | "Append" | "RunTransaction" | "AffectWorld" | "Raise" | "Effect"
-            | "_",
+            "Write" | "WriteTxn" | "WriteCell" | "Append" | "RunTransaction" | "AffectWorld"
+            | "Raise" | "Effect" | "_",
             _,
         ) => Err(arity(item.span, &ty.name)),
         (name, _) => Err(LoweringError::unsupported(
@@ -820,12 +832,64 @@ fn variable(
     }
 }
 
+/// Lower the place expression shared with projected writes and loans. Written keys must
+/// identify an exact region even when the clause is an upper bound or exclusion.
+fn region(
+    arg: &Spanned<ChlExpr>,
+    item: &str,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Footprint, LoweringError> {
+    if matches!(arg.node, ChlExpr::Name(_) | ChlExpr::Qualified(_)) {
+        return Ok(variable(arg, item, ctx)?.into());
+    }
+    let path = super::exprs::lower_place(
+        arg,
+        ctx,
+        false,
+        "a cell capability takes a place expression",
+        clause_key,
+    )?;
+    Ok(path.footprint())
+}
+
+/// Key names in a clause are references in the signature's scope, without performing
+/// value reads in the enclosing expression scope.
+fn clause_key(
+    arg: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::Expr, LoweringError> {
+    match &arg.node {
+        ChlExpr::Name(n) if n != "_" && n != "*" => Ok(crate::ccl::Expr::var(variable(
+            arg,
+            "a cell capability key",
+            ctx,
+        )?)),
+        ChlExpr::Qualified(_) => Ok(crate::ccl::Expr::var(variable(
+            arg,
+            "a cell capability key",
+            ctx,
+        )?)),
+        ChlExpr::Lit(lit) => super::exprs::lower_constant(lit),
+        ChlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } if matches!(operand.node, ChlExpr::Lit(ChlLit::Int(_))) => {
+            super::exprs::lower_unaryop(UnaryOp::Neg, operand, ctx)
+        }
+        _ => Err(LoweringError::unsupported(
+            arg.span,
+            "a written cell capability key must be a literal or an immutable value name",
+        )),
+    }
+}
+
 fn arity(span: Span, name: &str) -> LoweringError {
     let expected = match name {
         "_" | "ObserveWorld" | "RunTransaction" | "AffectWorld" | "Effect" | "Context" => {
             "no argument"
         }
         "Raise" => "one type",
+        "ReadTxn" | "ReadCell" | "WriteTxn" | "WriteCell" => "one place",
         _ => "one variable",
     };
     LoweringError::unsupported(span, format!("`{name}` takes {expected}"))
