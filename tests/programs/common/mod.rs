@@ -200,7 +200,7 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 /// descriptor.
 ///
 /// `program_name` is the test-programs subdirectory name (e.g.
-/// `"streaming_echo"`).  The command line runs as the test executable
+/// `"streaming_echo"`).  The command line runs as the `cambra` executable
 /// ([`crate::it::cli`]).
 ///
 /// Output verification is substring-based because the binary prints

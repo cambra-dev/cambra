@@ -49,17 +49,28 @@
 //! `smt_sub` answers `false` for one reason: the solver found a model of
 //! `⋀lhs ∧ ¬⋀rhs`, a value of the base satisfying every lhs predicate and
 //! violating an rhs one. Every other outcome is an [`SmtError`] naming what
-//! happened — a query outside the fragment (a base that is neither a scalar nor a
+//! happened: a query outside the fragment (a base that is neither a scalar nor a
 //! product, floor division, a product of two unknowns, a predicate mentioning an
-//! application that is neither a projection nor `int_eq_uint`), a solver that will not start or breaks
-//! mid-query, an `unknown`. An `Err` is not a mismatch: nothing decided the
+//! application that is neither a projection nor `int_eq_uint`), a script the solver
+//! rejects, or an `unknown`. An `Err` is not a mismatch: nothing decided the
 //! entailment.
+//!
+//! # The solver
+//!
+//! Z3, linked into the compiler, decides each query in process. A query is one
+//! self-contained SMT-LIB script: the `declare-sort` and `declare-const` commands for what it
+//! reads, its assertions, and one `check-sat`. `easy_smt` builds the script's s-expressions and
+//! renders them as text, which Z3 parses and decides ([`decide`]). No state carries
+//! from one query to the next.
+//!
+//! The scripts use quantifier-free linear integer arithmetic, `Bool`, and uninterpreted sorts
+//! with equality. `String` is one of those sorts, `Str`, since a predicate compares strings by
+//! equality only: a string literal and `++` have no encoding.
 
 use crate::ccl::infer::solver::Solver;
 use std::collections::{HashMap, HashSet};
-use std::io;
 
-use easy_smt::{Context, ContextBuilder, Response, SExpr};
+use easy_smt::{Context, ContextBuilder, SExpr};
 
 use crate::ccl::Duplicate;
 use crate::ccl::symbolic::symbolic;
@@ -69,10 +80,6 @@ use crate::ccl::{
     ArithmeticKind, BaseType, BinOpKind, Builtin, CompareKind, Lit, LogicKind, Name, ProjKey,
     Refinement, Type, TypedExpr, TypedExprNode, UnaryOpKind,
 };
-
-/// The solver subprocess `easy_smt`'s z3 defaults spawn. Named by every
-/// [`SmtError`] report, so a machine without it on PATH is told what is missing.
-pub const SOLVER_BINARY: &str = "z3";
 
 #[derive(Debug, Clone)]
 pub enum SmtError {
@@ -84,28 +91,18 @@ pub enum SmtError {
         /// Description of the encoding failure.
         message: String,
     },
-    /// The solver process could not be spawned, or the pipe to it failed.
-    Process {
-        /// A stringified [`io::Error`].
-        message: String,
-    },
     /// The solver answered `unknown`, which is neither an entailment proof nor a
     /// counterexample.
     SolverReportedUnknown,
-    /// The solver's reply to a command was not one this module expects: an
-    /// `(error …)` reply, which is a misencoding on this side, or no parsable
-    /// reply, which is a solver that stopped answering. `easy_smt` reports both
-    /// as [`io::ErrorKind::Other`], which is the only signal separating them from
-    /// a broken pipe.
+    /// The solver rejected the query's script: a construct its front end does not
+    /// parse or does not support. That is a misencoding on this side.
     SolverError {
-        /// A stringified [`io::Error`], carrying the solver's reply.
+        /// The solver's report.
         message: String,
     },
 }
 
-/// The report a caller prints for a query that went unasked or unanswered. The
-/// [`SmtError::Process`] wording carries the install step, because a machine
-/// without a solver sees that variant and no other.
+/// The report a caller prints for a query that went unasked or unanswered.
 impl std::fmt::Display for SmtError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -114,17 +111,9 @@ impl std::fmt::Display for SmtError {
                 "the refinement predicate {} is outside the supported SMT encoding ({message})",
                 symbolic(&body.predicate)
             ),
-            SmtError::Process { message } => write!(
-                f,
-                "refinement subtyping runs queries against `{SOLVER_BINARY}`, which could not be \
-                 started: {message}. Install it and put it on PATH — `./ci.sh solver` checks for \
-                 it, and `.github/workflows/ci.yml` pins the release CI installs."
-            ),
-            SmtError::SolverReportedUnknown => {
-                write!(f, "`{SOLVER_BINARY}` answered `unknown`")
-            }
+            SmtError::SolverReportedUnknown => write!(f, "the SMT solver answered `unknown`"),
             SmtError::SolverError { message } => {
-                write!(f, "`{SOLVER_BINARY}` reported an error: {message}")
+                write!(f, "the SMT solver rejected the query: {message}")
             }
         }
     }
@@ -141,36 +130,33 @@ pub enum Sort {
     UInt,
     /// Represented as `Int` where `_ >= 0 && _ < n`.
     UIntRange(u64),
-    /// A sort reached by the solver's own spelling for it, carrying no constraint
-    /// of its own. `String` is the case: z3's built-in string sort, used here as a
-    /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
-    /// a query declares.
+    /// The sort of a settled type that has equality and nothing else: an uninterpreted
+    /// sort, which [`script`] declares with `declare-sort`. `String` is the case, at the
+    /// sort `Str`; the module doc, "The solver", gives why that is exact. Unlike
+    /// [`Sort::Uninterpreted`], a value of it is settled.
     Named(String),
     /// The sort of an unsolved inference variable: an uninterpreted sort, one per variable,
-    /// which [`run`] declares with `declare-sort`. A value of it has equality and nothing
+    /// which [`script`] declares with `declare-sort`. A value of it has equality and nothing
     /// else, so a term ordering it, computing with it or using it as a proposition has no
     /// encoding ([`Encode::expr`]).
     Uninterpreted(String),
 }
 
 impl Sort {
-    /// Declare a constant of the given sort, and assert any relevant
-    /// constraint (such as that the constant is `>= 0`, for a
-    /// `UInt`).
-    fn declare(self, sym: String, constrained: bool, ctx: &mut Context) -> Result<(), SmtError> {
-        let sym_atom = ctx.atom(sym.clone());
+    /// The commands declaring a constant of this sort, and asserting its constraint
+    /// ([`Sort::membership`]) when `constrained`.
+    fn declare(self, sym: String, constrained: bool, ctx: &Context) -> Vec<SExpr> {
+        let sym_atom = ctx.atom(sym);
         let constraint = self.membership(sym_atom, ctx).filter(|_| constrained);
         let sort_atom = match self {
             Self::Bool => ctx.bool_sort(),
             Self::Int | Self::UInt | Self::UIntRange(_) => ctx.int_sort(),
             Self::Named(s) | Self::Uninterpreted(s) => ctx.atom(s),
         };
-        ctx.declare_const(sym, sort_atom)
-            .map_err(exchange_failure)?;
-        if let Some(c) = constraint {
-            ctx.assert(c).map_err(exchange_failure)?;
-        }
-        Ok(())
+        let atoms = ctx.atoms();
+        let mut commands = vec![ctx.list(vec![atoms.declare_const, sym_atom, sort_atom])];
+        commands.extend(constraint.map(|c| ctx.list(vec![atoms.assert, c])));
+        commands
     }
 
     /// The constraint pinning `x`, a constant of this sort's SMT sort, to the Cambra type
@@ -708,7 +694,7 @@ pub fn smt_sub_guarded(
     if rhs.is_empty() {
         return Ok(true);
     }
-    with_solver(|ctx| check(solver, ctx, base, None, lhs, guard, rhs, scope))
+    with_context(|ctx| check(solver, ctx, base, None, lhs, guard, rhs, scope))
 }
 
 /// Whether every value of `base` satisfying all of `lhs` is a value of `target` satisfying
@@ -727,7 +713,7 @@ pub fn smt_sub_at(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    with_solver(|ctx| check(solver, ctx, base, Some(target), lhs, &[], rhs, scope))
+    with_context(|ctx| check(solver, ctx, base, Some(target), lhs, &[], rhs, scope))
 }
 
 /// Whether `scope`'s binders and facts are contradictory: whether `Γ` entails `false`.
@@ -740,7 +726,7 @@ pub fn refuted(solver: &mut Solver, scope: &dyn ScopeEnv) -> Result<bool, SmtErr
         .with_ty(Type::Base(BaseType::Bool));
     let goal = Refinement::born(std::rc::Rc::new(goal));
     let base = Type::Base(BaseType::Bool);
-    with_solver(|ctx| {
+    with_context(|ctx| {
         check(
             solver,
             ctx,
@@ -774,12 +760,11 @@ impl ScopeEnv for WithFacts<'_> {
     }
 }
 
-/// One query: build it, then run it inside a `push`/`pop` scope so the constants
-/// it declares and the formula it asserts leave no trace for the next query.
+/// One query: encode it, render it as a script ("The solver"), and decide the script.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the run's solver, the Z3 context, and the query's base, target and three \
-              refinement lists"
+    reason = "the run's solver, the s-expression context, and the query's base, target and \
+              three refinement lists"
 )]
 fn check(
     solver: &mut Solver,
@@ -791,36 +776,30 @@ fn check(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    // Encoding is pure and can bail; bailing before the `push` leaves no scope to
-    // unwind.
     let mut enc = Encode::new(ctx, scope, base);
     let formula = enc.query(solver, target, lhs, assumed, rhs)?;
     let decls = enc.decls;
-
-    ctx.push().map_err(exchange_failure)?;
-    // A failed exchange poisons the slot and drops the context, so the `pop`
-    // balancing this `push` only has to happen on the paths that leave the solver
-    // usable — every path that got an answer, `Unknown` included.
-    let response = run(ctx, decls, formula)?;
-    ctx.pop().map_err(exchange_failure)?;
-
-    match response {
-        Response::Unsat => Ok(true),
-        Response::Sat => Ok(false),
-        Response::Unknown => Err(SmtError::SolverReportedUnknown),
-    }
+    let commands = script(ctx, decls, formula);
+    let text = render(ctx, &commands);
+    log::debug!("check\n{text}");
+    decide(&text)
 }
 
-/// The whole exchange: declare the query's constants, assert it, ask.
-fn run(ctx: &mut Context, decls: Vec<Decl>, formula: SExpr) -> Result<Response, SmtError> {
+/// The query's commands, without the `check-sat`: one `declare-sort` per uninterpreted sort
+/// the constants use, the constants' declarations, and the assertion of `formula`.
+fn script(ctx: &Context, decls: Vec<Decl>, formula: SExpr) -> Vec<SExpr> {
+    let atoms = ctx.atoms();
+    let mut commands = Vec::new();
     let mut declared_sorts = HashSet::new();
     for decl in &decls {
-        if let Sort::Uninterpreted(name) = &decl.sort
+        if let Sort::Named(name) | Sort::Uninterpreted(name) = &decl.sort
             && declared_sorts.insert(name.clone())
         {
-            log::debug!("declare-sort {name}");
-            ctx.declare_sort(name.as_str(), 0)
-                .map_err(exchange_failure)?;
+            commands.push(ctx.list(vec![
+                atoms.declare_sort,
+                ctx.atom(name.as_str()),
+                ctx.numeral(0),
+            ]));
         }
     }
     for Decl {
@@ -829,25 +808,113 @@ fn run(ctx: &mut Context, decls: Vec<Decl>, formula: SExpr) -> Result<Response, 
         constrained,
     } in decls
     {
-        log::debug!("declare {symbol} at {sort:?}");
-        sort.declare(symbol, constrained, ctx)?;
+        commands.extend(sort.declare(symbol, constrained, ctx));
     }
-    log::debug!("check {}", ctx.display(formula));
-    ctx.assert(formula).map_err(exchange_failure)?;
-    ctx.check().map_err(exchange_failure)
+    commands.push(ctx.list(vec![atoms.assert, formula]));
+    commands
 }
 
-/// Classify a failed exchange with a solver that had started.
+/// `commands` as an SMT-LIB script ending in one `check-sat`.
+fn render(ctx: &Context, commands: &[SExpr]) -> String {
+    let mut text = String::new();
+    for command in commands {
+        text.push_str(&ctx.display(*command).to_string());
+        text.push('\n');
+    }
+    text.push_str("(check-sat)\n");
+    text
+}
+
+/// Decide a script [`render`] produced: `Ok(true)` when it is unsatisfiable, which proves the
+/// entailment, and `Ok(false)` when it is satisfiable.
 ///
-/// `easy_smt` reports every reply it cannot use as [`io::ErrorKind::Other`] and
-/// leaves a pipe failure the kind the OS gave it, so the kind is what separates a
-/// solver answering something unusable from a solver that is not there.
-fn exchange_failure(err: io::Error) -> SmtError {
-    let message = err.to_string();
-    if err.kind() == io::ErrorKind::Other {
-        SmtError::SolverError { message }
-    } else {
-        SmtError::Process { message }
+/// The script runs on this thread's Z3 context ([`Z3`]) between a `(push)` and a `(pop)`. The
+/// `pop` removes every declaration and assertion the script made (SMT-LIB 2.6, with
+/// `:global-declarations` off), so no query sees another's. A script Z3 rejects, or answers
+/// with anything but one verdict, may leave the scope stack anywhere, so the context is
+/// `(reset)` after one.
+fn decide(script: &str) -> Result<bool, SmtError> {
+    Z3.with(|z3| {
+        let message = match z3.eval(&format!("(push)\n{script}(pop)\n")) {
+            Ok(output) => match output.trim() {
+                "unsat" => return Ok(true),
+                "sat" => return Ok(false),
+                "unknown" => return Err(SmtError::SolverReportedUnknown),
+                other => other.to_string(),
+            },
+            Err(message) => message,
+        };
+        z3.reset();
+        Err(SmtError::SolverError { message })
+    })
+}
+
+/// The resource limit of one `check-sat`, in Z3's deterministic resource units (`:rlimit`).
+/// The recorded corpus's largest query uses under 500; a query past the limit answers
+/// `unknown`.
+const RLIMIT: u64 = 1_000_000;
+
+thread_local! {
+    /// This thread's Z3 context. A context is not safe to share across threads; each thread
+    /// owns one and reuses it for every query it decides.
+    static Z3: Z3Context = Z3Context::new();
+}
+
+/// A Z3 context that evaluates SMT-LIB text (`Z3_eval_smtlib2_string`).
+struct Z3Context(z3_sys::Z3_context);
+
+impl Z3Context {
+    fn new() -> Self {
+        // SAFETY: a fresh config is passed to a fresh context and deleted after; the context
+        // reports errors through its error code once the handler is cleared.
+        unsafe {
+            let config = z3_sys::Z3_mk_config().expect("Z3 allocates a config");
+            let context = z3_sys::Z3_mk_context_rc(config).expect("Z3 allocates a context");
+            z3_sys::Z3_del_config(config);
+            z3_sys::Z3_set_error_handler(context, None);
+            let z3 = Z3Context(context);
+            z3.reset();
+            z3
+        }
+    }
+
+    /// Clear every scope, declaration and assertion, and set the per-query resource limit.
+    fn reset(&self) {
+        self.eval(&format!("(reset)\n(set-option :rlimit {RLIMIT})\n"))
+            .expect("Z3 accepts a reset and a resource limit");
+    }
+
+    /// Z3's output for `script`, or its error message.
+    fn eval(&self, script: &str) -> Result<String, String> {
+        let script = std::ffi::CString::new(script).expect("a rendered script has no NUL");
+        // SAFETY: the context is live and owned by this thread; the returned string is Z3's
+        // and valid until the next call on the context, so it is copied before returning.
+        unsafe {
+            let output = z3_sys::Z3_eval_smtlib2_string(self.0, script.as_ptr());
+            let code = z3_sys::Z3_get_error_code(self.0);
+            let text = if output.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(output)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if code != z3_sys::ErrorCode::Ok {
+                let message = std::ffi::CStr::from_ptr(z3_sys::Z3_get_error_msg(self.0, code));
+                return Err(format!("{} {text}", message.to_string_lossy()));
+            }
+            if text.contains("(error") {
+                return Err(text);
+            }
+            Ok(text)
+        }
+    }
+}
+
+impl Drop for Z3Context {
+    fn drop(&mut self) {
+        // SAFETY: the context is deleted once, by its only owner.
+        unsafe { z3_sys::Z3_del_context(self.0) }
     }
 }
 
@@ -884,9 +951,8 @@ struct Decl {
 /// Translation from a refinement predicate to an s-expression, plus the constant
 /// declarations the result depends on.
 ///
-/// `Context` is borrowed immutably: building s-expressions is pure, and deferring
-/// the `declare-const` commands to [`run`] keeps a translation that bails from
-/// having sent anything.
+/// `Context` is borrowed immutably: building s-expressions is pure. The commands
+/// declaring the constants are built afterwards, by [`script`], from `decls`.
 struct Encode<'a> {
     ctx: &'a Context,
     /// The scope consulted for each free name met while translating.
@@ -1219,7 +1285,7 @@ impl<'a> Encode<'a> {
             Type::Base(BaseType::UInt) => Some(Sort::UInt),
             Type::UIntRange(n) => Some(Sort::UIntRange(*n)),
             Type::Base(BaseType::Bool) => Some(Sort::Bool),
-            Type::Base(BaseType::String) => Some(Sort::Named("String".to_string())),
+            Type::Base(BaseType::String) => Some(Sort::Named("Str".to_string())),
             Type::History { .. } => self.sort(ty.history_parts()?.1),
             Type::Infer(var) => Some(Sort::Uninterpreted(format!("T!{}", var.uid))),
             _ => None,
@@ -1674,53 +1740,20 @@ fn is_int_literal(e: &TypedExpr) -> bool {
     })
 }
 
-/// The per-thread solver subprocess.
-enum Slot {
-    /// No query has run on this thread yet.
-    Unstarted,
-    /// Boxed because a `Context` is ~1KB, dwarfing the other variants.
-    Ready(Box<Context>),
-    /// The failure that broke this thread's solver, returned again by every later
-    /// query. Poisoning is permanent: a solver that broke mid-query has an
-    /// assertion stack nothing here can account for, and starting a replacement
-    /// would hide a misencoding behind a retry.
-    Poisoned(SmtError),
-}
-
 thread_local! {
-    static SOLVER: std::cell::RefCell<Slot> = const { std::cell::RefCell::new(Slot::Unstarted) };
+    /// The context each query on this thread builds its s-expressions in. Its arena interns
+    /// every atom and list once, so later queries reuse what earlier ones built.
+    static CONTEXT: std::cell::RefCell<Context> = std::cell::RefCell::new(
+        ContextBuilder::new()
+            .without_solver()
+            .build()
+            .expect("a context without a solver spawns no process, which is all that can fail"),
+    );
 }
 
-/// Run `f` against this thread's solver, starting it on first use.
-///
-/// A solver that will not start, and an exchange that fails inside `f`, poison the
-/// slot: the failure comes back from here and from every later query on the
-/// thread.
-fn with_solver<T>(f: impl FnOnce(&mut Context) -> Result<T, SmtError>) -> Result<T, SmtError> {
-    SOLVER.with_borrow_mut(|slot| {
-        if matches!(slot, Slot::Unstarted) {
-            *slot = match ContextBuilder::new().with_z3_defaults().build() {
-                Ok(ctx) => Slot::Ready(Box::new(ctx)),
-                Err(err) => Slot::Poisoned(SmtError::Process {
-                    message: err.to_string(),
-                }),
-            };
-        }
-        let ctx = match slot {
-            Slot::Ready(ctx) => ctx,
-            Slot::Poisoned(cause) => return Err(cause.clone()),
-            Slot::Unstarted => unreachable!("the block above replaces Unstarted"),
-        };
-        match f(ctx) {
-            // Only a broken exchange poisons: an encoding failure sent nothing,
-            // and an `unknown` came back with the query's scope already popped.
-            Err(cause @ (SmtError::Process { .. } | SmtError::SolverError { .. })) => {
-                *slot = Slot::Poisoned(cause.clone());
-                Err(cause)
-            }
-            result => result,
-        }
-    })
+/// Run `f` against this thread's context.
+fn with_context<T>(f: impl FnOnce(&mut Context) -> T) -> T {
+    CONTEXT.with_borrow_mut(f)
 }
 
 #[cfg(test)]
@@ -2080,6 +2113,99 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    /// Every query in `tests/smt/entailment_corpus.smt2` is decided as z3 decided it. Each
+    /// block is one script the encoder produced, between a `(push)` and a `(pop)`, under a
+    /// `; expect: <answer>` line.
+    #[test]
+    fn the_recorded_corpus_is_decided_as_z3_decided_it() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/smt/entailment_corpus.smt2");
+        let corpus = std::fs::read_to_string(&path).expect("the corpus is readable");
+        let mut queries = 0;
+        let mut mismatches = Vec::new();
+        for block in corpus.split("; expect: ").skip(1) {
+            let (header, body) = block.split_once('\n').expect("a header line");
+            let expected = header.split_whitespace().next().expect("an answer");
+            let script = body
+                .trim()
+                .strip_prefix("(push)")
+                .and_then(|rest| rest.strip_suffix("(pop)"))
+                .expect("a block is one script between `(push)` and `(pop)`");
+            let answer = match decide(script) {
+                Ok(true) => "unsat".to_string(),
+                Ok(false) => "sat".to_string(),
+                Err(err) => err.to_string(),
+            };
+            if answer != expected {
+                mismatches.push(format!("expected {expected}, got {answer}:{script}"));
+            }
+            queries += 1;
+        }
+        assert!(queries > 0, "{} holds no query", path.display());
+        assert!(
+            mismatches.is_empty(),
+            "{} of {queries} queries decided differently:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+
+    /// A query sees nothing an earlier query on the same thread declared or asserted: each
+    /// answer below holds only if every earlier step's declarations and assertions are gone.
+    #[test]
+    fn no_declaration_or_assertion_survives_a_query() {
+        let steps = [
+            ("(declare-const x Int)(assert (> x 5))", Ok(false)),
+            // The same name at another sort is legal only once the `Int` one is gone.
+            ("(declare-const x Bool)(assert x)", Ok(false)),
+            // Unsatisfiable if `(> x 5)` survived.
+            ("(declare-const x Int)(assert (< x 3))", Ok(false)),
+            ("(assert false)", Ok(true)),
+            // Unsatisfiable if `false` survived.
+            ("(assert true)", Ok(false)),
+            (
+                "(declare-sort S 0)(declare-const s S)(declare-const t S)(assert (= s t))",
+                Ok(false),
+            ),
+            (
+                "(declare-sort S 0)(declare-const s S)(declare-const t S)(assert (not (= s t)))",
+                Ok(false),
+            ),
+            // `x` was declared by earlier queries and not by this one.
+            ("(assert (> x 0))", Err(())),
+            ("(declare-fun f (Int) Int)(assert (= (f 1) 2))", Ok(false)),
+            ("(declare-fun f (Int Int) Bool)(assert (f 1 2))", Ok(false)),
+        ];
+        for (body, expected) in steps {
+            let answer = decide(&format!("{body}\n(check-sat)\n")).map_err(|_| ());
+            assert_eq!(answer, expected, "{body}");
+        }
+    }
+
+    /// A query past the resource limit is `unknown`, and the next query on the thread is
+    /// decided under its own limit. Nine pigeons in eight holes takes Z3 about 70M units.
+    #[test]
+    fn a_query_past_the_resource_limit_is_unknown() {
+        let pigeons = (0..9)
+            .map(|i| format!("(declare-const p{i} Int)(assert (<= 1 p{i} 8))"))
+            .collect::<String>();
+        let distinct = (0..9).map(|i| format!(" p{i}")).collect::<String>();
+        let script = format!("{pigeons}(assert (distinct{distinct}))\n(check-sat)\n");
+        for _ in 0..2 {
+            assert!(matches!(
+                decide(&script),
+                Err(SmtError::SolverReportedUnknown)
+            ));
+            assert_eq!(
+                decide(
+                    "(declare-const x Int)(assert (= x (* 2 x)))(assert (> x 0))\n(check-sat)\n"
+                )
+                .ok(),
+                Some(true)
+            );
+        }
     }
 
     /// Nothing demanded is nothing to prove.

@@ -1,7 +1,4 @@
-//! The `cambra` command line. The executable's `main` (`src/main.rs`) only calls [`main`] here,
-//! so the library's test build can run the command line too: a test that spawns `cambra` runs
-//! the test executable as it (`tests/it/mod.rs`, `cli`), and the suite builds no separate
-//! copy of the library for the executable.
+//! The `cambra` command line. The executable's `main` (`src/main.rs`) only calls [`main`] here.
 
 use std::{collections::HashMap, ops::ControlFlow, path::Path, thread, time::Duration};
 

@@ -252,9 +252,9 @@ jobs:
         with:
           node-version: 20
 
-      # A release tarball pinned by version and verified by hash, like z3 in the
-      # Rust action, rather than Ubuntu's older apt package: the Neovim the
-      # syntax file is checked under changes only with a commit.
+      # A release tarball pinned by version and verified by hash, rather than
+      # Ubuntu's older apt package: the Neovim the syntax file is checked under
+      # changes only with a commit.
       - name: Setup Neovim
         run: |
           curl -sSfL -o /tmp/nvim.tar.gz \

@@ -41,12 +41,6 @@ compiler-scaling = []
 # The differential interpreter, for the differential suite. A dev-dependency because only the
 # tests compare the two; the library must not consult the interpreter it is checked against.
 chl-interp = { path = "chl-interp" }
-# Runs the test executable as the `cambra` command line before libtest's `main` when a test
-# spawns it (`tests/it/mod.rs`, `cli`).
-ctor = "1.0.14"
-# The command line ignores `SIGPIPE` as an executable's `main` would, which that early start
-# precedes (`tests/it/mod.rs`, `cli`).
-libc = "0.2.191"
 microbench = "0.5.0"
 rstest = { version = "0.26.1", features = ["async-timeout"] }
 rstest-log = "0.2.0"
@@ -59,12 +53,21 @@ chl-parser = { path = "chl-parser" }
 # The language server `--lsp` runs. See cambra-lsp/design-cambra-lsp.md.
 cambra-lsp = { path = "cambra-lsp" }
 ariadne = "0.4"
+# Builds the SMT-LIB text of a refinement-entailment query.
 easy-smt = "0.3.2"
 indoc = "1.0"
 log = "0.4.29"
 env_logger = "0.11.9"
 tiny_http = { package = "teeny-http", version = "0.12.1" }
 bit-set = "0.8.0"
+# Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`) with Z3
+# built from source and linked statically (`vendored`: cmake and a C++ compiler at build time,
+# no network). Pinned exactly: its answers decide what the type checker accepts, so a new
+# release changes that only with a commit.
+z3-sys = { version = "=0.14.2", features = ["vendored"] }
+# The Z3 source `z3-sys` builds, Z3 5.4.1. Nothing names the crate; it is listed to pin it,
+# because `z3-sys` accepts any `504.x` and `Cargo.lock` is not committed.
+z3-src = "=504.1.0"
 intervalsets = "0.1.0-alpha.2"
 # Pinned to the version `intervalsets` already pulls in, so the tree builds one copy.
 itertools = "0.13"
@@ -109,8 +112,21 @@ debug = "line-tables-only"
 opt-level = 1
 lto = "off"
 
+# `z3-sys`'s build script compiles Z3 with cmake in the build type its own profile selects:
+# `Debug` at opt-level 0, unoptimized and with Z3's internal assertions on, and
+# `RelWithDebInfo` with any debug info on, whose `libz3.a` is 1.4G. Opt-level 3 without debug
+# info builds `Release`: a 96M `libz3.a`, in about the same time. `test` and `no-assertions`
+# inherit this override from `dev`.
+[profile.dev.package.z3-sys]
+opt-level = 3
+debug = false
+
 [profile.release]
 debug = "line-tables-only"
+
+# `Release` rather than `RelWithDebInfo`, as in `dev` above.
+[profile.release.package.z3-sys]
+debug = false
 
 # `dev`'s build with `debug_assertions` off — the configuration a release build compiles,
 # without paying release codegen. `debug-assertions` is a codegen flag rather than a runtime
@@ -125,12 +141,14 @@ debug = false
 
 # The suite is the library's own test build: `tests/it/mod.rs` is a `cfg(test)` module of the
 # library (`src/lib.rs`), so one compile of the library carries its unit tests and the
-# integration tests both. A target linking the library instead would need a second compile of
-# it, so every top-level `tests/*.rs` is declared here with the reason it cannot be part of
-# the suite; `tests/it/test_layout.rs` fails on one that is not.
+# integration tests both. A target linking the library instead needs the library compiled
+# without `cfg(test)` and is one more executable linking the library and Z3, so every top-level
+# `tests/*.rs` is declared here with the reason it cannot be part of the suite;
+# `tests/it/test_layout.rs` fails on one that is not.
 #
 # The executable's tests would be such a target, and it has none: its `main` only calls
-# `cambra::cli::main`, and the suite runs the command line as the test executable.
+# `cambra::cli::main`. The suite runs the command line as the executable itself, which `cli`
+# below makes `cargo test` build.
 # Doctests are the same kind of target: rustdoc compiles each against the library built
 # without `cfg(test)`. An example a test should check goes in the suite instead.
 [lib]
@@ -140,6 +158,15 @@ doctest = false
 name = "cambra"
 path = "src/main.rs"
 test = false
+# Makes `cargo test` build the `cambra` executable, which the suite spawns for every test of the
+# command line (`tests/it/mod.rs`, `cli`): Cargo builds a package's executables for a test run
+# only when the package has an integration-test target. The executable needs the library
+# compiled without `cfg(test)`, so this target adds no compile of the library beyond that one.
+# It holds the one test that runs the executable without the suite.
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+
 # The differential oracle belongs to the formal gate, not to the suite. It runs
 # `formal/.lake/build/bin/subverdict` and refuses to skip under CI, so a job
 # that runs the suite would need the whole Lean toolchain to check something

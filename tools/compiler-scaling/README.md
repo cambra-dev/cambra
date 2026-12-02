@@ -15,15 +15,17 @@ measurement TSV as a workflow artifact. The guard does not run in `./ci.sh fast`
 
 The absolute RSS budgets include headroom for the compiler's current scaling limits. Tighten a
 budget when a compiler improvement changes the measured ceiling. Do not raise a budget to absorb
-an unexplained regression. The guard allows at least 120 seconds per case to contain a hung
+an unexplained regression. Every case's peak RSS includes Z3, which is linked into the compiler
+(`src/ccl/infer/solver/smt.rs`) and adds about 33 MiB on CI's runner from a process's first
+refinement-entailment query. The guard allows at least 120 seconds per case to contain a hung
 compiler without imposing a performance limit tied to runner speed. It stops after a timeout or
 process-group memory cap. Exploratory workloads have shorter per-case timeouts; their
 non-successful results remain visible.
 
 The runner reads the child's peak RSS and user plus system CPU time from the OS with
 `wait4`. Linux reports maximum RSS in KiB and macOS in bytes; both measurements are converted to MiB.
-The runner also samples simultaneous RSS of the compiler's process group (including solver
-subprocesses) using `ps` and kills the group at a time or memory cap. The group cap is a sampled
+The runner also samples simultaneous RSS of the compiler's process group using `ps` and kills
+the group at a time or memory cap. The group cap is a sampled
 safety ceiling, not a substitute for the OS high-water mark. When optional measurement wrappers
 are used, the recorded resource usage includes them. Linux and macOS with Python 3.9 or later, `ps` and
 the compiler's standard build dependencies are supported. `ci.sh` skips this gate on unsupported

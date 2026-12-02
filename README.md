@@ -95,11 +95,33 @@ Ordered for a newcomer; each layer is precise about what is implemented versus d
 
 ## Building from source
 
-Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and
-[z3](https://github.com/Z3Prover/z3/releases) on `PATH`. The type checker decides a refinement
-subtyping question structural matching leaves open by running a query against z3 as a subprocess,
-so without it the test suite fails. `./ci.sh solver` reports whether it is there; CI installs the
-release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Requires:
+
+- a recent Rust toolchain, pinned in [rust-toolchain.toml](rust-toolchain.toml);
+- cmake 3.26 or newer and a C++20 compiler.
+
+The type checker decides refinement subtyping queries with [Z3](https://github.com/Z3Prover/z3),
+linked into the compiler. Running the compiler needs no external solver. The `z3-sys` crate builds
+Z3 from its bundled source with cmake on the first build of each Cargo profile. That adds about 4.5
+minutes to the build on an Apple M5 Pro and about 23 minutes on GitHub's 4-core `ubuntu-latest`
+runner. Cargo builds Z3 again after `cargo clean`, a Rust toolchain change, or a change to the
+profile settings Z3 builds with.
+
+On macOS, install the Xcode command-line tools for the compiler and cmake from Homebrew:
+
+```bash
+xcode-select --install
+brew install cmake
+```
+
+On Debian 13 or Ubuntu 24.04 and newer:
+
+```bash
+sudo apt install cmake g++
+```
+
+Older releases package a cmake older than 3.26; install a newer one from
+[Kitware's APT repository](https://apt.kitware.com/) or with `pip install cmake`.
 
 ```bash
 cargo build          # build

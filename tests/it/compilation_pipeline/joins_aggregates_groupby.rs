@@ -2031,7 +2031,6 @@ fn a_nested_for_over_a_groups_rows() {
         .arg(format!("ulimit -v {ADDRESS_SPACE_KIB}; exec \"$0\" \"$1\""))
         .arg(crate::it::cli::executable())
         .arg(&path)
-        .env(crate::it::cli::AS_CLI, "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()

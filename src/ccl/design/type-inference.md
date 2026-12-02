@@ -2156,18 +2156,26 @@ For a concrete base with a structural deficit, `smt_sub` in `infer/solver/smt.rs
 the producer's predicates entail the consumer's. For example,
 `{Int | __elem == 1 + 3 + 2} <: {Int | __elem == 1 + 5}` can succeed without structural equality.
 
-The query asks Z3 whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
+The query asks whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
 from the caller's scope. The predicates have already been transported by
 `Subst::force_refinement`; both sides refer to the same subject and ambient free names.
 An unsatisfiable result proves entailment; a satisfying model refutes it under the encoded
-assumptions. `unknown`, process failures, and solver errors return `SmtError`, not `false`.
+assumptions. `unknown` and a script the solver rejects return `SmtError`, not `false`.
+
+Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
+process as one self-contained SMT-LIB script. Each thread owns one Z3 context and runs each script
+between a `push` and a `pop`, so no query sees another's declarations. A query has a fixed Z3
+resource limit (`:rlimit`) and answers `unknown` past it. Running the compiler needs no external
+solver. `tests/smt/entailment_corpus.smt2` records the distinct queries the suite raises with the
+answers of the `z3` 4.16.0 binary, and a unit test in `smt.rs` decides each with the linked Z3.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a
 literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes as
 `𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, and `Bool`; every one of the three
-integer types encodes as SMT `Int`, and unsigned sorts add range constraints. A named string sort
-does not provide string-literal or concatenation encoding. Other function applications, nonlinear
+integer types encodes as SMT `Int`, and unsigned sorts add range constraints. `String` encodes as
+the uninterpreted sort `Str`, which is exact because a predicate compares strings by equality
+only: a string literal and concatenation have no encoding. Other function applications, nonlinear
 multiplication, floor division, and exponentiation are outside this fragment.
 
 A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks

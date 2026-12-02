@@ -39,7 +39,9 @@ export default function setup(project: TestProject): void {
       // The package set the suite is built with: a narrower one can resolve
       // features differently and rebuild the library.
       ...["-p", "cambra", "-p", "chl-parser", "-p", "chl-interp", "-p", "cambra-lsp"],
-      "--lib",
+      // The library's tests, and `cli` so that the `cambra` executable the dumps
+      // spawn is built for this profile too (`tests/it/mod.rs`, `cli`).
+      ...["--lib", "--test", "cli"],
       "-q",
       ...(profile === undefined ? [] : ["--profile", profile]),
       "--",
