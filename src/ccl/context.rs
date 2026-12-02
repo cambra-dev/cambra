@@ -3485,17 +3485,18 @@ fn run_passes(
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
 
-    // The two rewrites the transactional slice runs before its own: both mint expression
-    // nodes, so both sit inside the phase's recording — outside it their nodes reach the
-    // audit span opened above as `Leak::Unrecorded`, and the span's floor stops being
-    // reachable.
+    // The rewrites the transactional slice runs before its own (peeling an inlined helper's
+    // output binding, binding sum loop sources, splitting product cells) mint expression nodes, so
+    // all of them sit inside the phase's recording: outside it their nodes reach the audit span
+    // opened above as `Leak::Unrecorded`, and the span's floor stops being reachable.
     expr = recorded(capture_provenance, Phase::Transact, || {
         let expr = mut_elim::peel_induction_outputs(expr);
-        let mut expr = mut_elim::bind_sum_loop_sources(expr);
+        let expr = mut_elim::bind_sum_loop_sources(expr);
+        let (mut expr, storage_keys) = transact_phase::split_product_cells(expr, &root_cells);
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
         mut_elim::prepare_mutable_writes(&mut expr);
-        transact_phase::run(expr, &root_cells)
+        transact_phase::run(expr, &storage_keys)
     })
     .map_err(|error| blame.unsupported(error, None))?;
     settle(
