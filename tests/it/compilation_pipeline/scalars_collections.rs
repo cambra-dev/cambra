@@ -305,6 +305,14 @@ fn an_unannotated_empty_map_is_rejected(#[case] code: &str) {
     check_compile_error(code, "Nothing determines the type of this expression");
 }
 
+#[rstest]
+#[case::entries("[1: 10, 1: 20]")]
+#[case::comprehension("[1: v for v in [10, 20]]")]
+#[case::tuples("[(1, 10), (1, 20)]")]
+fn an_entry_list_preserves_repeated_keys(#[case] entries: &str) {
+    check_scalar(&format!("sum([v for k, v in {entries}])"), Value::Int(30));
+}
+
 // A map's entry is a key and a value, so an entry of any other width is refused rather than
 // read for its first two components.
 #[rstest]

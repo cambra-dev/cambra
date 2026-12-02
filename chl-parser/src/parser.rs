@@ -208,20 +208,41 @@ where
         // no `expr` can start with one and the choice needs no backtracking.
         let bracketed_expr = choice((oneline_match.clone(), expr.clone())).boxed();
 
-        let list_element = oneline_match
+        struct BracketItem {
+            first: Spanned<Expr>,
+            entry_value: Option<Spanned<Expr>>,
+            span: Span,
+        }
+
+        impl BracketItem {
+            fn is_entry(&self) -> bool {
+                self.entry_value.is_some()
+            }
+
+            fn into_element(self) -> Spanned<Expr> {
+                match self.entry_value {
+                    Some(value) => Spanned::new(self.span, Expr::Tuple(vec![self.first, value])),
+                    None => self.first,
+                }
+            }
+        }
+
+        let bracket_item = oneline_match
+            .map_with(|first, e| BracketItem {
+                first,
+                entry_value: None,
+                span: e.span(),
+            })
             .or(expr
                 .clone()
-                .then(
-                    just(Token::Colon)
-                        .ignore_then(bracketed_expr.clone())
-                        .or_not(),
-                )
-                .map_with(|(key, value), e| match value {
-                    Some(value) => Spanned::new(e.span(), Expr::Tuple(vec![key, value])),
-                    None => key,
+                .then(just(Token::Colon).ignore_then(bracketed_expr.clone()).or_not())
+                .map_with(|(first, entry_value), e| BracketItem {
+                    first,
+                    entry_value,
+                    span: e.span(),
                 }))
             .boxed();
-        let list_elements = list_element
+        let bracket_items = bracket_item
             .clone()
             .separated_by(just(Token::Comma))
             .allow_trailing()
@@ -247,37 +268,44 @@ where
         }
         .boxed();
 
-        // The span is taken outside `ignore_then`, so it covers the opening `[`.
+        enum BracketTail {
+            List(Vec<BracketItem>),
+            Comprehension(Vec<CompClause>),
+        }
+
+        // An entry list and an ordinary list are distinct bracket forms. Classify the
+        // complete list before desugaring entries, so a tuple expression is not an entry.
         let list_or_listcomp = just(Token::LBracket)
             .ignore_then(
-                // Empty list `[]`.
-                just(Token::RBracket).to(Expr::List(vec![])).or(list_element
-                    .clone()
+                just(Token::RBracket).to(Expr::List(vec![])).or(bracket_item
                     .then(choice((
-                        // Comprehension: first element, then `for ...`
-                        comp_clauses.clone().map(Some),
-                        // List: more elements (with optional leading comma)
-                        empty().to(None),
-                    )))
-                    .then(
-                        // After first element + optional comp, allow `, more...` for list
+                        comp_clauses.clone().map(BracketTail::Comprehension),
                         just(Token::Comma)
-                            .ignore_then(list_elements.clone())
-                            .or_not(),
-                    )
+                            .ignore_then(bracket_items)
+                            .or_not()
+                            .map(|rest| BracketTail::List(rest.unwrap_or_default())),
+                    )))
                     .then_ignore(just(Token::RBracket))
-                    .map(|((first, comp), rest)| {
-                        if let Some(clauses) = comp {
-                            Expr::ListComp(Comprehension {
-                                element: Box::new(first),
+                    .try_map(|(first, tail), _| {
+                        match tail {
+                            BracketTail::Comprehension(clauses) => Ok(Expr::ListComp(Comprehension {
+                                element: Box::new(first.into_element()),
                                 clauses,
-                            })
-                        } else {
-                            let mut elts = vec![first];
-                            if let Some(rest) = rest {
-                                elts.extend(rest);
+                            })),
+                            BracketTail::List(rest) => {
+                                let entry_list = first.is_entry();
+                                let mut elts = vec![first.into_element()];
+                                for item in rest {
+                                    if item.is_entry() != entry_list {
+                                        return Err(Rich::custom(
+                                            item.span,
+                                            "an entry list contains only `key: value` entries; an ordinary list contains expressions",
+                                        ));
+                                    }
+                                    elts.push(item.into_element());
+                                }
+                                Ok(Expr::List(elts))
                             }
-                            Expr::List(elts)
                         }
                     })),
             )
@@ -379,7 +407,7 @@ where
             .boxed();
 
         // Brace literal `{ … }` — always **type** syntax (record values are
-        // `(x=1)`, §2.4; maps are `[k: v]`). One production covers every
+        // `(x=1)`, §2.4; maps are constructed with `map([k: v])`). One production covers every
         // brace form, classified after the fact by whether its items carry a
         // `: value`:
         //
@@ -531,7 +559,7 @@ where
                     emitter.emit(Rich::custom(
                         span,
                         "`{…}` is type syntax: a record type `{field: T}` or a \
-                         tuple type `{T, U}`; a map is written `[k: v]`",
+                         tuple type `{T, U}`; a map is constructed with `map([k: v])`",
                     ));
                     (Spanned::new(span, Expr::Error), false)
                 }
@@ -4048,10 +4076,47 @@ mod tests {
     }
 
     #[test]
-    fn entry_colons_are_confined_to_list_elements() {
+    fn entry_colons_are_confined_to_bracketed_entry_forms() {
         for expr in ["a: b", "f(a: b)", "m[a: b]"] {
             assert!(parse_expr(expr).into_result().is_err(), "parsed {expr}");
         }
+        assert!(matches!(parse_e("(a: b)").node, Expr::TypeBinder { .. }));
+    }
+
+    #[test]
+    fn entry_lists_and_ordinary_lists_do_not_mix() {
+        for expr in [
+            "[(1, 10), 2: 20]",
+            "[1: 10, (2, 20)]",
+            "[1, 2: 20]",
+            "[1: 10, 2]",
+        ] {
+            let errors = parse_expr(expr)
+                .into_result()
+                .expect_err("mixed bracket forms");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.to_string().contains("an entry list contains only")),
+                "{expr}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_lists_keep_repeated_keys_and_trailing_commas() {
+        let Expr::List(items) = parse_e("[1: 10, 1: 20,]").node else {
+            panic!("expected a list");
+        };
+        assert_eq!(items.len(), 2);
+        for entry in items {
+            let Expr::Tuple(parts) = entry.node else {
+                panic!("expected an entry pair");
+            };
+            assert!(matches!(parts[0].node, Expr::Lit(Lit::Int(1))));
+        }
+        let _ = parse_e("[(1, 10), (1, 20),]");
+        let _ = parse_e("[[1: 10], [2: 20]]");
     }
 
     #[test]
@@ -5076,10 +5141,10 @@ mod tests {
         assert!(matches!(body.node, Expr::Tuple(ref elts) if elts.len() == 2));
     }
 
-    /// A map literal is an ordinary list whose elements are pairs
+    /// An entry list denotes a positional list of pairs
     /// (`docs/chl-spec.md`, "3.11 List, tuple, record literals").
     #[test]
-    fn a_map_literal_is_a_list_of_pairs() {
+    fn an_entry_list_denotes_a_list_of_pairs() {
         for code in ["[(1, 10), (2, 20)]", "[1: 10, 2: 20]"] {
             let Expr::List(elts) = parse_e(code).node else {
                 panic!("expected a List");
@@ -5091,10 +5156,10 @@ mod tests {
         }
     }
 
-    /// A map comprehension is an ordinary comprehension whose element is a
+    /// An entry comprehension denotes a comprehension whose element is a
     /// pair (`docs/chl-spec.md`, "3.12 Comprehensions").
     #[test]
-    fn a_map_comprehension_is_a_comprehension_of_pairs() {
+    fn an_entry_comprehension_denotes_a_comprehension_of_pairs() {
         for code in ["[(k, k * 10) for k in ks]", "[k: k * 10 for k in ks]"] {
             let Expr::ListComp(comp) = parse_e(code).node else {
                 panic!("expected a ListComp");
