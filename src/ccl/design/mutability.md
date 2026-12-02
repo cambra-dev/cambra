@@ -337,6 +337,12 @@ Before inlining, each reference becomes an abstract standard-library nominal val
 payload is the variant of the linked cell's declaration site with a `Unit` key. The site includes
 its run path and survives recompilation. Nominal equality compares the tag and key.
 
+The reference interpreter resolves the address to a root cell and evaluates projected paths from
+that cell. It can evaluate stored and runtime-selected references as an oracle for compiler
+support. Transaction reads and writes identify the actual root cell, including accesses through
+loans and references. The interpreter judges a transaction's reads against the writes named by
+its body and the cells its evaluated writes reach.
+
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
 
 Lowering emits **surface-CCL** markers — nodes in 1:1 structural correspondence with the CHL

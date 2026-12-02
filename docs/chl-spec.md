@@ -4761,6 +4761,10 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
   compiler compares, a product or equatable variant of such types, or a nominal type with its own
   instance, declared above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
   for `type F = Int => Int` is an error at the `instance`, since no function is `Equatable`.
+- **An instance head omits the anonymous arguments of a nominal type.** Each omission binds an
+  anonymous type variable of the instance. A comparison names one type twice, so the two
+  operands share those variables. The comparison's conditions on anonymous variables are inferred
+  from the constructor arguments. Conditions on named variables remain written in `requires`.
 - **A structural variant compares by tag and payload.** Every possible tag must have an equatable
   payload, and a tag shared by both operand types must have a common equatable payload type.
   Values with different tags compare unequal. Tags have no order.
