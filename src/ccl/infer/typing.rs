@@ -448,8 +448,8 @@ pub(super) trait Typing {
         &mut self,
         recorded: &Type,
         _binder: &crate::ccl::FunBinder,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> (R, crate::ccl::capabilities::Capabilities)
+        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+    ) -> Result<(R, crate::ccl::capabilities::Capabilities), LocatedInferError>
     where
         Self: Sized,
     {
@@ -457,7 +457,7 @@ pub(super) trait Typing {
             Type::Fun { capabilities, .. } => capabilities.clone(),
             _ => crate::ccl::capabilities::Capabilities::none(),
         };
-        (f(self), capabilities)
+        Ok((f(self)?, capabilities))
     }
 
     /// The capabilities of the composition of `parts`, a chain whose own type is `recorded`.
@@ -509,8 +509,9 @@ pub(super) trait Typing {
     /// scope: a mutable variable for `Write` and `Read`, a feed for `Append`. Check has refused
     /// nothing by then.
     fn check_written(
-        &self,
+        &mut self,
         _effects: &crate::ccl::capabilities::Capabilities,
+        _binder: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         Ok(())
     }

@@ -2571,9 +2571,11 @@ pub(super) fn is_kind(e: &ChlExpr) -> bool {
 
 /// `ty`, a function type `T => U`, stating the clauses written after it. A function value's
 /// trait requirements are resolved where it is made, so the `requires` clause names only
-/// context.
+/// context. `params` names the parameters as the clauses spell them: a key naming one closes
+/// to its reference, whatever name the type's own binder keeps.
 fn with_written_clauses(
     ty: Type,
+    params: &crate::ccl::FunBinder,
     requires: &Clause<Requirement>,
     causes: &Clause<TraitType>,
     at: Span,
@@ -2595,7 +2597,13 @@ fn with_written_clauses(
     }
     let written = clauses::lower_clauses(requires, causes, clauses::Site::Type, at, ctx)?
         .expect("a function type's clauses are always stated");
-    Ok(ty.with_capabilities(crate::ccl::capabilities::Capabilities::written(written)))
+    debug_assert!(
+        matches!(ty, Type::Fun { .. }),
+        "clauses annotate a function"
+    );
+    let capabilities =
+        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(params);
+    Ok(ty.with_capabilities(capabilities))
 }
 
 /// Refuses a clause on a data-function type `D |=> V`, a collection, which requires and causes
@@ -4368,7 +4376,8 @@ fn lower_type_expr_inner(
             };
             match arrow {
                 chl_parser::ast::Arrow::Compute => {
-                    with_written_clauses(ty, requires, causes, annotation.span, ctx)
+                    let params = crate::ccl::FunBinder::Whole(Name::raw(name.node.clone()));
+                    with_written_clauses(ty, &params, requires, causes, annotation.span, ctx)
                 }
                 chl_parser::ast::Arrow::Data => Ok(ty),
             }
@@ -4415,8 +4424,11 @@ fn lower_type_expr_inner(
             );
             let codomain = lower_type_expr(codomain, ctx);
             ctx.type_binders.truncate(depth);
+            let names = crate::ccl::FunBinder::Parameters(
+                params.iter().map(|(name, _)| Some(name.clone())).collect(),
+            );
             let ty = Type::fun_of_params(params, codomain?, crate::ccl::FunKind::Compute);
-            with_written_clauses(ty, requires, causes, annotation.span, ctx)
+            with_written_clauses(ty, &names, requires, causes, annotation.span, ctx)
         }
         // A function of a product naming its components, `{(a: A), (b: B(a))} => C(a, b)`:
         // one parameter, a tuple, whose components the codomain reads each by its name.
@@ -4458,9 +4470,10 @@ fn lower_type_expr_inner(
             // projection: `{(a: A), (b: B(a))} => C(a)` is `(p: {(a: A), (b: B(a))}) => C(p.0)`.
             // Closed, a read of component `𝑗` is `PiRef { component: Some(𝑗) }` under the whole
             // binder, which opening reads as `p.𝑗`, so the names close straight to it.
+            let names = crate::ccl::FunBinder::Parameters(names);
             let codomain = crate::ccl::subst::close_at_binder(
                 &mut Closed::default(),
-                &crate::ccl::FunBinder::Parameters(names),
+                &names,
                 &codomain?,
                 crate::ccl::Ids::Fresh,
             );
@@ -4477,8 +4490,38 @@ fn lower_type_expr_inner(
                 capabilities: crate::ccl::capabilities::Capabilities::none(),
             };
             match arrow {
+                // A clause's key names a parameter, and this function's one parameter is the
+                // tuple: a key naming one of its components is refused, not read as a
+                // projection, as a `def`'s clause cannot key by one either.
                 chl_parser::ast::Arrow::Compute => {
-                    with_written_clauses(ty, requires, causes, annotation.span, ctx)
+                    let ty = with_written_clauses(
+                        ty,
+                        &crate::ccl::FunBinder::None,
+                        requires,
+                        causes,
+                        annotation.span,
+                        ctx,
+                    )?;
+                    let Type::Fun { capabilities, .. } = &ty else {
+                        unreachable!("clauses annotate a function")
+                    };
+                    match capabilities
+                        .stated_set()
+                        .into_iter()
+                        .flat_map(|set| set.key_names())
+                        .find(|key| names.names().any(|n| n == *key))
+                    {
+                        Some(key) => Err(LoweringError::unsupported(
+                            annotation.span,
+                            format!(
+                                "a clause's key names a parameter, and `{0}` is a component of \
+                                 the one tuple this function takes: a parameter list \
+                                 `({0}: …, …) => …` takes `{0}` as a parameter",
+                                key.base()
+                            ),
+                        )),
+                        None => Ok(ty),
+                    }
                 }
                 chl_parser::ast::Arrow::Data => Ok(ty),
             }
@@ -4505,7 +4548,14 @@ fn lower_type_expr_inner(
             causes,
         } => {
             let ty = Type::fun(lower_type_expr(domain, ctx)?, covariant(codomain, ctx)?);
-            with_written_clauses(ty, requires, causes, annotation.span, ctx)
+            with_written_clauses(
+                ty,
+                &crate::ccl::FunBinder::None,
+                requires,
+                causes,
+                annotation.span,
+                ctx,
+            )
         }
         // A data-function type `T |=> U`, a collection over `T` (`docs/chl-spec.md`,
         // "6.3 Direction: collection types [Decided]"). A sum is a data function whose
