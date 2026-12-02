@@ -110,7 +110,12 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn compare(self, other: Self, order: &ValueOrder) -> Option<Ordering> {
+    fn compare(
+        self,
+        other: Self,
+        order: &ValueOrder,
+        names: Option<&[&SmolStr]>,
+    ) -> Option<Ordering> {
         let natural = &ValueOrder::Natural;
         match (self.cell()?, other.cell()?) {
             (Cell::Record(a), Cell::Record(b)) => {
@@ -119,7 +124,7 @@ impl<'a> Row<'a> {
                     let left = a.field(name)?;
                     let right = b.field(name)?;
                     if result.is_eq() {
-                        result = left.compare(right, order)?;
+                        result = left.compare(right, order, None)?;
                     } else if !left.complete() || !right.complete() {
                         // An earlier field decided the order. The rest must still exist.
                         return None;
@@ -142,7 +147,15 @@ impl<'a> Row<'a> {
                         if a.len() != b.len() {
                             return None;
                         }
-                        for name in a.names_in_order() {
+                        let sorted;
+                        let names = match names {
+                            Some(names) => names,
+                            None => {
+                                sorted = a.names_in_order();
+                                &sorted
+                            }
+                        };
+                        for name in names {
                             field(name, natural)?;
                         }
                     }
@@ -155,8 +168,9 @@ impl<'a> Row<'a> {
                     FieldKey::Name(label) if let Some(decl) = label.decl() => a.compare(
                         b,
                         crate::ccl::nominal::payload_order(decl, label.name())?.as_ref(),
+                        None,
                     ),
-                    _ => a.compare(b, natural),
+                    _ => a.compare(b, natural, None),
                 },
                 unequal => (a.complete() && b.complete()).then_some(unequal),
             },
@@ -171,13 +185,43 @@ impl<'a> Row<'a> {
 }
 
 impl Tile {
-    pub(crate) fn has_complete_row(&self, row: usize) -> bool {
-        Row::Column(self, row).complete()
-    }
-
-    /// Compare two complete rows without materializing either value.
-    pub(crate) fn compare_rows(&self, i: usize, other: &Self, j: usize) -> Option<Ordering> {
-        Row::Column(self, i).compare(Row::Column(other, j), &ValueOrder::Natural)
+    /// Find a whole row beyond the accumulator, borrowing candidates from the batch.
+    pub(crate) fn extreme_row(
+        &self,
+        mut candidates: std::ops::Range<usize>,
+        accumulator: &Tile,
+        beyond: Ordering,
+    ) -> Option<usize> {
+        let mut chosen = None;
+        if accumulator.is_empty() {
+            let first = candidates.next()?;
+            assert!(
+                Row::Column(self, first).complete(),
+                "an extreme needs a complete input row"
+            );
+            chosen = Some(first);
+        }
+        if candidates.is_empty() {
+            return chosen;
+        }
+        // Every candidate shares these columns and their tuple order.
+        let names = match self {
+            Tile::Record { fields, .. } => Some(fields_in_order(fields.keys())),
+            _ => None,
+        };
+        for i in candidates {
+            let best = match chosen {
+                Some(index) => Row::Column(self, index),
+                None => Row::Column(accumulator, 0),
+            };
+            let ordering = Row::Column(self, i)
+                .compare(best, &ValueOrder::Natural, names.as_deref())
+                .expect("an extreme compares complete rows of one orderable type");
+            if ordering == beyond {
+                chosen = Some(i);
+            }
+        }
+        chosen
     }
 }
 
@@ -185,6 +229,10 @@ impl Tile {
 mod tests {
     use super::*;
     use crate::{ccl::TagMap, interpreter::UnionArm};
+
+    fn compare(a: &Tile, i: usize, b: &Tile, j: usize) -> Option<Ordering> {
+        Row::Column(a, i).compare(Row::Column(b, j), &ValueOrder::Natural, None)
+    }
 
     #[test]
     fn released_fields_shift_each_column_independently() {
@@ -212,12 +260,12 @@ mod tests {
             ]
             .into(),
         };
-        assert_eq!(left.compare_rows(2, &right, 2), Some(Ordering::Less));
-        assert_eq!(right.compare_rows(2, &left, 2), Some(Ordering::Greater));
+        assert_eq!(compare(&left, 2, &right, 2), Some(Ordering::Less));
+        assert_eq!(compare(&right, 2, &left, 2), Some(Ordering::Greater));
         // Field a decides the ordering, but field z has already been released.
-        assert_eq!(left.compare_rows(0, &right, 2), None);
-        assert_eq!(left.compare_rows(2, &right, 1), None);
-        assert_eq!(left.compare_rows(3, &right, 2), None);
+        assert_eq!(compare(&left, 0, &right, 2), None);
+        assert_eq!(compare(&left, 2, &right, 1), None);
+        assert_eq!(compare(&left, 3, &right, 2), None);
     }
 
     #[test]
@@ -234,8 +282,8 @@ mod tests {
         };
         let a = tagged("a", partial);
         let b = tagged("b", Tile::single(Value::Unit));
-        assert_eq!(a.compare_rows(0, &b, 0), None);
-        assert_eq!(b.compare_rows(0, &a, 0), None);
+        assert_eq!(compare(&a, 0, &b, 0), None);
+        assert_eq!(compare(&b, 0, &a, 0), None);
     }
 
     #[test]
@@ -272,13 +320,13 @@ mod tests {
             ("z".into(), ValueOrder::Natural),
             ("a".into(), ValueOrder::Natural),
         ]);
-        assert_eq!(a.compare_rows(0, &b, 0), Some(Ordering::Less));
+        assert_eq!(compare(&a, 0, &b, 0), Some(Ordering::Less));
         assert_eq!(
-            Row::Column(&a, 0).compare(Row::Column(&b, 0), &fields),
+            Row::Column(&a, 0).compare(Row::Column(&b, 0), &fields, None),
             Some(Ordering::Greater)
         );
         assert_eq!(
-            Row::Column(&b, 0).compare(Row::Column(&a, 0), &fields),
+            Row::Column(&b, 0).compare(Row::Column(&a, 0), &fields, None),
             Some(Ordering::Less)
         );
         let tag = FieldKey::Name("item".into());
@@ -287,7 +335,7 @@ mod tests {
             inner: Box::new(b.index_at(0)),
         }]));
         let typed = Tile::Union(TagMap::from_arms(vec![(tag, UnionArm::new(vec![0], a))]));
-        assert_eq!(typed.compare_rows(0, &boxed, 0), Some(Ordering::Less));
-        assert_eq!(boxed.compare_rows(0, &typed, 0), Some(Ordering::Greater));
+        assert_eq!(compare(&typed, 0, &boxed, 0), Some(Ordering::Less));
+        assert_eq!(compare(&boxed, 0, &typed, 0), Some(Ordering::Greater));
     }
 }
