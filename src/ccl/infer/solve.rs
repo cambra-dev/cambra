@@ -1101,7 +1101,9 @@ impl OccurrenceIndex {
                     let bounds = v.bounds(solver);
                     (Rc::clone(bounds.lower()), Rc::clone(bounds.upper()))
                 };
-                for b in lower.iter() {
+                // A mirror is the far end of an edge `u`'s upper bounds hold, which the
+                // question reads there.
+                for b in lower.iter().filter(|b| !b.mirror) {
                     let bound_ty = b.render_subst(solver).apply_type_in(solver, &b.ty);
                     // A substitution that reaches a variable suspends it, so the rendered
                     // bound holds the suspension where the bound itself holds the variable.
@@ -7290,14 +7292,10 @@ mod tests {
     fn self_application_rejected_without_panic() {
         // let g = λy. y(y) in g(1)
         //
-        // The unapplied self-applicator itself types cleanly (MLsub:
-        // `(α ∧ (α ⇒ β)) ⇒ β` — see `test_self_application_types`), but
-        // feeding it a non-function must fail: the argument edge propagates
-        // `Int` into `y`'s `domain ⇒ codomain` upper bound, surfacing
-        // `ExpectedFunction`. The point here is that the handling of the
-        // self-referential bounds — `extrude`'s `(uid, pol)` cache and
-        // coalesce's cycle break — must surface a clean error, never panic
-        // or loop.
+        // Feeding a self-applicator a non-function fails: the argument edge propagates `Int`
+        // into `y`'s `domain ⇒ codomain` upper bound, surfacing `ExpectedFunction`. The point
+        // here is that the handling of the self-referential bounds (`extrude`'s `(uid, pol)`
+        // cache and coalesce's cycle break) surfaces a clean error, never a panic or a loop.
         let g_def = TypedExpr::lambda(
             "y",
             crate::ccl::Occurrence::mint(),

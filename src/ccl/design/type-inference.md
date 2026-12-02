@@ -48,10 +48,21 @@ refinements, and other solver behavior are outside this schematic account.
 
 When both sides are variables at the same level, the left-variable arm takes precedence. For
 `v <: w`, it records `w` as an upper bound of `v`, then checks `v`'s existing lower bounds against
-`w`. It does not immediately add the reciprocal type-bound edge to `w`. Later traversal of the
-bounds graph during type compaction (`compact_type`) recovers transitive bounds. This same-level
-case is not a rule for every variable pair: different levels may select another branch or require
-extrusion and retry (`constrain_go` in `src/ccl/infer/solver/constrain.rs`).
+`w`. It also records `v` on `w` as a lower bound marked `Bound::mirror`, so a reader at either end
+finds the edge. The closure skips a mirror, because the left-variable arm has already propagated
+the edge: it copied `v`'s lower bounds onto `w`, and each later lower bound of `v` reaches `w`
+through the same edge. So no reader takes content through a mirror: compaction
+(`compact_type`), a specialization key, and trait delivery all skip it. A walk for reachable
+variables follows it. A rendering reads the mirrored variables' names, since it names a parameter
+by the variables standing together. Every compaction checks them for a cycle: a mirrored variable
+whose own walk is in progress at the polarity the mirror would be walked at closes a cycle through
+a structural position, and walking the mirrored bounds reports it as a recursive type.
+
+An edge under a substitution states a fact about an instance of `w`, so it stays on `v` alone.
+Across levels, the deeper variable alone holds the edge, so no shallower variable's bounds name a
+variable that generalization may quantify. Lowering `w`'s level below `v`'s drops the mirror and
+leaves `v` where it is (`lower_levels`). Different levels may also select another branch or
+require extrusion and retry (`constrain_go` in `src/ccl/infer/solver/constrain.rs`).
 
 Constraint-order independence is an intended property: applying the same constraint set in
 different orders should either coalesce to equivalent variable types or reject in every order. The
@@ -2651,11 +2662,10 @@ Refinement sets are reattached through `Type::refined`. An empty set yields the 
 type. No physical predicate order becomes part of that type's equality.
 
 The solver has no occurs check, but materialization rejects retained recursive-variable definitions
-with `RecursiveType`. Self-application alone does not establish that condition: one-way application
-constraints can infer an unapplied self-applicator with unresolved positions.
-`test_self_application_types` checks its function-shaped domain;
-`self_application_rejected_without_panic` checks misuse against
-a non-function. Those cases do not prove that every emission path avoids cyclic bounds.
+with `RecursiveType`. A self-applicator `\x -> x(x)` is one: its parameter's type `𝑇` flows into
+its own domain, `𝑇 <: 𝑇 ⇒ 𝑅`, so it is refused whether or not anything calls it
+(`test_self_application_is_refused`). `self_application_rejected_without_panic` checks that
+applying one to a non-function fails cleanly.
 
 ---
 

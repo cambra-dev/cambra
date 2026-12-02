@@ -724,7 +724,8 @@ fn own_bounds(solver: &mut Solver, v: &crate::ccl::infer_var::InferVar) -> Vec<O
         (Rc::clone(b.lower()), Rc::clone(b.upper()))
     };
     let mut out = Vec::new();
-    for b in lower.iter().chain(upper.iter()) {
+    // A mirror carries no content ([`expand_variable`]).
+    for b in lower.iter().filter(|b| !b.mirror).chain(upper.iter()) {
         let (_, discharged) = b.self_subst.split_renames();
         if !discharged.acting_on(solver, v).is_id() {
             continue;
@@ -3031,11 +3032,6 @@ fn compact_type_reading(
     let mut st = CompactState::new(collapse);
     st.capability_vars = capability_vars;
     st.origins = origins;
-    if capability_vars {
-        st.held_elsewhere = Some(Rc::new(crate::ccl::infer_var::var_edges_held_elsewhere(
-            solver,
-        )));
-    }
     let term = compact_walk(solver, ty, &mut st);
     CompactGraph {
         term,
@@ -3715,10 +3711,6 @@ struct CompactState {
     /// ([`CapabilitySet::vars`](crate::ccl::capabilities::CapabilitySet::vars)): only a rendering of a
     /// polymorphic type reads them ([`compact_type_for_display`]).
     capability_vars: bool,
-    /// For a rendering, the edges between two variables that the other end holds
-    /// ([`crate::ccl::infer_var::var_edges_held_elsewhere`]): a parameter is named by which
-    /// variables stand together, and an edge is a fact about both of its ends.
-    held_elsewhere: Option<Rc<crate::ccl::infer_var::HeldElsewhere>>,
     /// The functions the walk is inside of, and the closing memo over them
     /// (`src/ccl/design/type-inference.md`, "Where the conversions run"): a
     /// refinement's references to enclosing binders become indices before
@@ -3751,6 +3743,8 @@ struct CompactState {
     /// The graph is fixed during this walk, and eligibility is independent of the incoming
     /// substitution, so revisits reuse the decision without splitting its morphism again.
     own_bounds: HashMap<(InferVarId, bool), Rc<Vec<bool>>>,
+    /// [`Self::mirrored_below`], per variable: the graph is fixed during this walk.
+    mirror_below: HashMap<InferVarId, Rc<BTreeSet<InferVarId>>>,
     /// How many times the walk has produced more than a value: a recursive placeholder or its
     /// bound, a join violation, a widened candidate, a refinement naming a joined binder, or a
     /// reuse of a value whose walk did. A memoized value whose walk left the count unchanged is
@@ -3796,6 +3790,32 @@ impl CompactState {
     /// only its own compaction ([`Self::impure`]), so the next compaction holds its own.
     fn take_type_lets(&mut self) -> Rc<CompactLets> {
         std::mem::take(&mut self.scope_lets)
+    }
+
+    /// The variables standing below `u` along mirrored edges, transitively: what the walk
+    /// reads of `u`'s mirrored bounds.
+    fn mirrored_below(
+        &mut self,
+        solver: &Solver,
+        u: &Rc<crate::ccl::InferVar>,
+    ) -> Rc<BTreeSet<InferVarId>> {
+        if let Some(below) = self.mirror_below.get(&u.uid) {
+            return Rc::clone(below);
+        }
+        let mut below = BTreeSet::new();
+        let mut stack = vec![Rc::clone(u)];
+        while let Some(v) = stack.pop() {
+            for b in v.bounds(solver).lower().iter().filter(|b| b.mirror) {
+                if let Type::Infer(w) = &b.ty
+                    && below.insert(w.uid)
+                {
+                    stack.push(Rc::clone(w));
+                }
+            }
+        }
+        let below = Rc::new(below);
+        self.mirror_below.insert(u.uid, Rc::clone(&below));
+        below
     }
 
     fn own_bound_flags(
@@ -3886,7 +3906,6 @@ impl CompactState {
             collapse,
             capability_vars: false,
             origins: false,
-            held_elsewhere: None,
             scope: RefinementScope::default(),
             data_domain_depth: 0,
             candidate_widened: None,
@@ -3894,6 +3913,7 @@ impl CompactState {
             join_violations: Vec::new(),
             own_content: Default::default(),
             own_bounds: HashMap::new(),
+            mirror_below: HashMap::new(),
             impure: 0,
             impure_entries: Vec::new(),
         }
@@ -5279,9 +5299,30 @@ fn expand_variable(
         prev: pos.parents,
     };
     let mut bound = CompactType::from_var(uid);
+    // **A mirrored edge contributes no content.** Recording `𝑢 <: 𝑣` copied `𝑢`'s lower bounds
+    // onto `𝑣`, and each later one follows the edge, so `𝑣`'s own bounds hold everything below
+    // `𝑢`. A rendering reads which variables stand below `𝑣`, its parameters' names. A
+    // mirrored variable whose own walk is in progress closes a cycle through a structural
+    // position, a recursive type, which walking the mirrored bounds reports. A name on the
+    // bound chain that reached this variable is a cycle of edges instead ([`compact_go`]'s
+    // back edge). Mirrored bounds are walked at a positive position, except an invariant
+    // position's negative partners (`src/ccl/design/type-inference.md`, "Bounds and
+    // constraint propagation").
+    let below = st.mirrored_below(solver, state);
+    let walked_at = if pos.invariant { None } else { Some(true) };
+    let names_only = below.is_empty()
+        || !st.components.expanding_keys().any(|(v, p, _)| {
+            *v != uid
+                && walked_at.is_none_or(|at| *p == at)
+                && below.contains(v)
+                && !new_parents.contains(*v)
+        });
+    if names_only && st.capability_vars {
+        bound.vars.extend(below.iter().copied());
+    }
     let primary_own = st.own_bound_flags(solver, uid, pol, &primary_bounds, renders_as_own);
     for (index, b) in primary_bounds.iter().enumerate() {
-        if !primary_own[index] {
+        if !primary_own[index] || (names_only && b.mirror) {
             continue;
         }
         // Compose this edge's morphisms onto the accumulator before
@@ -5295,32 +5336,21 @@ fn expand_variable(
         }
         bound = CompactType::merge(solver, pol, bound, bc);
     }
-    // **An edge between two variables is a fact about both.** Inference holds
-    // `𝑢 <: 𝑣` on one end, whichever the levels pick, so a rendering, which names a
-    // parameter by the variables standing together, reads the edges the other end
-    // holds too: the variables below this one at a positive position, above it at a
-    // negative one. A data function's domain is invariant, one type at either
-    // polarity, so there it reads every variable on either side.
-    if let Some(held) = st.held_elsewhere.clone() {
-        let mut partners: Vec<Rc<crate::ccl::InferVar>> = Vec::new();
-        if let Some((below, above)) = held.get(&uid) {
-            partners.extend(if pol { below } else { above }.iter().cloned());
-            if pos.invariant {
-                partners.extend(if pol { above } else { below }.iter().cloned());
-            }
-        }
-        if pos.invariant {
-            let s = state.bounds(solver);
-            partners.extend(
-                if pol { s.upper() } else { s.lower() }
-                    .iter()
-                    .filter(|b| b.self_subst.is_id() && b.ty_subst.is_id())
-                    .filter_map(|b| match &b.ty {
-                        Type::Infer(v) => Some(Rc::clone(v)),
-                        _ => None,
-                    }),
-            );
-        }
+    // **An edge between two variables is a fact about both.** Inference records `𝑢 <: 𝑣` on
+    // both ends when they stand at one level, so the walk above reads the variables below this
+    // one at a positive position and above it at a negative one. A data function's domain is
+    // invariant, one type at either polarity, so a rendering, which names a parameter by the
+    // variables standing together, reads the variables on the other side there too.
+    if st.capability_vars && pos.invariant {
+        let s = state.bounds(solver);
+        let partners: Vec<Rc<crate::ccl::InferVar>> = if pol { s.upper() } else { s.lower() }
+            .iter()
+            .filter(|b| b.self_subst.is_id() && b.ty_subst.is_id() && !(names_only && b.mirror))
+            .filter_map(|b| match &b.ty {
+                Type::Infer(v) => Some(Rc::clone(v)),
+                _ => None,
+            })
+            .collect();
         for u in partners {
             let bc = compact_go(
                 solver,
@@ -5421,7 +5451,7 @@ fn expand_variable(
     if read_opposite {
         let opposite_own = st.own_bound_flags(solver, uid, !pol, &opposite_bounds, renders_as_own);
         for (index, b) in opposite_bounds.iter().enumerate() {
-            if !opposite_own[index] {
+            if !opposite_own[index] || (names_only && b.mirror) {
                 continue;
             }
             let rendered = b.render_subst(solver);
@@ -7073,6 +7103,20 @@ mod tests {
             Some(RefinementSet::new()),
             "a value carrying no refinement erases it: an empty set is absorbing under intersect"
         );
+    }
+
+    #[test]
+    fn mirrored_cycle_detection_does_not_depend_on_other_positions() {
+        let solver = &mut Solver::new();
+        let u = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let v = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let r = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let mut cache = ConstrainCache::new();
+        constrain_subtype(solver, &u, &v, &mut cache).unwrap();
+        constrain_subtype(solver, &u, &Type::fun(v.clone(), r), &mut cache).unwrap();
+        let forward = compact_type(solver, &Type::Tuple(vec![u.clone(), v.clone()]));
+        let backward = compact_type(solver, &Type::Tuple(vec![v, u]));
+        assert_eq!(forward.rec_vars.is_empty(), backward.rec_vars.is_empty());
     }
 
     /// A barrier variable `𝐵` whose lower bound `Int ⇒ 𝐵` reaches `𝐵` through structure

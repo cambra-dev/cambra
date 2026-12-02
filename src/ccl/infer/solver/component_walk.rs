@@ -125,6 +125,11 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
         self.expanding.contains_key(key)
     }
 
+    /// The keys being expanded.
+    pub(super) fn expanding_keys(&self) -> impl Iterator<Item = &K> {
+        self.expanding.keys()
+    }
+
     /// Start expanding `key`, which is not being expanded.
     pub(super) fn enter(&mut self, key: K, context: &C) {
         let contexts = self.contexts.entry(key.clone()).or_default();

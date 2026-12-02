@@ -3261,18 +3261,17 @@ fn test_if_else_arm_type_mismatch() {
 // Edge cases: Self-application, unapplied lambdas, etc.
 // ---------------------------------------------------------------------------
 
+/// A self-applicator has no type, so defining one is refused even where nothing calls it. Its
+/// parameter `x : 𝑇` flows into its own domain, `𝑇 <: 𝑇 ⇒ 𝑅`, and the type a position resolves
+/// to names `𝑇` inside itself, which materialization rejects as `RecursiveType`.
 #[test]
-fn test_self_application_types() {
-    // `\x -> x(x)` is the MLsub poster child `(α ∧ (α ⇒ β)) ⇒ β`. With
-    // both Apply edges one-way there is no var⇄var cycle, so it types
-    // cleanly: the unconstrained `α` leg drops and the lambda infers as
-    // `(?a ⇒ ?b) ⇒ ?c`, carrying unresolved `Infer` vars like any other
-    // unapplied lambda. *Misusing* a self-applicator still errors — see
-    // `self_application_rejected_without_panic` in `infer/solve.rs`.
-    let ty = infer_program("\\x -> x(x)");
+fn test_self_application_is_refused() {
+    let errors = infer_program_err("\\x -> x(x)");
     assert!(
-        matches!(&ty, Type::Fun { domain: d, .. } if matches!(&**d, Type::Fun { .. })),
-        "expected a function-domained function type, got {ty:?}"
+        errors
+            .iter()
+            .any(|e| matches!(e, InferError::Unsupported(d) if d.starts_with("recursive type"))),
+        "expected a recursive-type refusal, got {errors:?}"
     );
 }
 

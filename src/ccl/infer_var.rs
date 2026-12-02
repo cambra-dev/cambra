@@ -145,6 +145,11 @@ pub struct Bound {
     /// it follows, once per walk, and composing it applies the holder side to every term the
     /// content side's range holds.
     pub rendered: RenderedSubst,
+    /// Whether this is the far end of a variable-to-variable edge the other variable records
+    /// as its upper bound. The closure, which the near end ran, skips it, and compaction reads
+    /// it for names and cycles only (`src/ccl/design/type-inference.md`, "Bounds and constraint
+    /// propagation").
+    pub mirror: bool,
 }
 
 /// The memo of a [`Bound`]'s [`render_subst`](Bound::render_subst). A bound's two
@@ -176,6 +181,7 @@ impl Bound {
             ty,
             ty_subst: subst::Subst::id(),
             rendered: RenderedSubst::default(),
+            mirror: false,
         }
     }
 
@@ -190,6 +196,7 @@ impl Bound {
             ty,
             ty_subst,
             rendered: RenderedSubst::default(),
+            mirror: false,
         }
     }
 
@@ -203,6 +210,7 @@ impl Bound {
             ty: Type::Infer(Rc::clone(v)),
             ty_subst: s,
             rendered: RenderedSubst::default(),
+            mirror: false,
         }
     }
 
@@ -220,6 +228,7 @@ impl Bound {
             ty,
             ty_subst,
             rendered: RenderedSubst::default(),
+            mirror: false,
         }
     }
 
@@ -1036,36 +1045,6 @@ pub(crate) fn has_suspended_memberships(solver: &Solver, var: &InferVar) -> bool
 /// The memberships recorded on suspensions so far this run.
 pub(crate) fn take_suspended_memberships(solver: &mut Solver) -> Vec<SuspendedMembership> {
     std::mem::take(&mut solver.suspended_memberships).recorded
-}
-
-/// What [`var_edges_held_elsewhere`] gives each variable: the variables recorded below it on
-/// their own side, then those recorded above it.
-pub(crate) type HeldElsewhere = HashMap<InferVarId, (Vec<Rc<InferVar>>, Vec<Rc<InferVar>>)>;
-
-/// The variable-to-variable edges of the active run, indexed by the variable each names as its
-/// bound: for `v`, the variables that hold `u <: v` as their own upper bound, and those that
-/// hold `v <: u` as their own lower bound. Inference records an edge between two variables on
-/// one of them, whichever their levels pick, so a reader asking what stands below or above
-/// `v` needs both ends ([`crate::ccl::infer::solver::compact::compact_type_for_display`]). An
-/// edge under a substitution states a fact about an instance, not the variable, and is left
-/// out.
-pub(crate) fn var_edges_held_elsewhere(solver: &Solver) -> HeldElsewhere {
-    let mut index = HeldElsewhere::new();
-    for u in solver.infer_vars() {
-        let s = u.bounds(solver);
-        for (holds_upper, list) in [(true, s.upper()), (false, s.lower())] {
-            for b in list.iter() {
-                if let Type::Infer(v) = &b.ty
-                    && b.self_subst.is_id()
-                    && b.ty_subst.is_id()
-                {
-                    let (below, above) = index.entry(v.uid).or_default();
-                    if holds_upper { below } else { above }.push(Rc::clone(u));
-                }
-            }
-        }
-    }
-    index
 }
 
 impl InferVar {

@@ -658,12 +658,13 @@ cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `
   both polarities.
 - **Polarity-correct.** Compaction does not fall back to a variable's upper bound at a positive
   position, so a demand is never shown as a value.
-- **Both ends of an edge.** Inference records an edge between two variables on one of them, as
-  the levels decide, and a parameter is named by which variables stand together, so the rendering
-  reads the edges the other end holds too (`infer_var::var_edges_held_elsewhere`): the variables
-  below a variable at a positive position, above it at a negative one. Without them an
-  `Orderable` obligation's operands, which the loop's positions are below, print as parameters of
-  their own.
+- **Both ends of an edge.** Inference records an edge between two variables at one level on both
+  of them, the far end's copy marked `Bound::mirror`. A parameter is named by which variables
+  stand together, so the rendering reads the variables below a variable at a positive position
+  and above it at a negative one from that variable's own bounds. Without them an `Orderable`
+  obligation's operands, which the loop's positions are below, print as parameters of their own.
+  An edge across levels stands on the deeper variable alone: a shallower variable's bounds name
+  no variable that generalization may quantify.
 - **Invariant positions.** A data function's domain is one type at either polarity, so compaction
   reads every variable on either side there, and simplification merges the variables standing at
   one such position. A group standing at one invariant position and nowhere else relates nothing
