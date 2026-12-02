@@ -724,6 +724,12 @@ a finite function from `0..n` to values, so `xs[i]` is well-defined
 **[Decided]** — refusing an ordered loop over a feed fed from more than one `<<`. The rest of this
 section is implemented.
 
+> **Direction [Decided] — loops are ordered only in a sequential context.** Under
+> [chl-sequencing.md](chl-sequencing.md#loops), a loop is ordered where a sequential context
+> encloses it or where an exception leaves its body. A body that writes a `Mut` declared outside
+> the loop requires `Seq`, so outside a sequential context that loop is an error rather than an
+> ordered loop. No loop has a header that sets its order.
+
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
 `Raise(E)` that escapes the body ([Exceptions](#exceptions)). A body that may cause a top holding
@@ -3971,6 +3977,12 @@ footprints and `await_final` dependencies even when the body makes no assignment
 
 #### Inputs from outside the program
 
+> **Direction [Decided] — the top level is not temporal.** Under
+> [chl-sequencing.md](chl-sequencing.md#anchors), a reading, an external call and a transaction
+> require `Temporal`, which iterating a source's arrivals supplies. Program start is not an arrival,
+> so `t = time::now()` at a module's top level is an error. A program that acts at startup iterates
+> a source of startup events.
+
 `ObserveWorld` is the requirement of every input from outside the program:
 
 - **Opening a source requires `ObserveWorld`** ([7.3 Sources](#73-sources)). The source's elements
@@ -4022,6 +4034,10 @@ No construct discharges `AffectWorld`. An output inside a `with begin():` block 
 block commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 #### Exceptions
+
+> **Direction [Decided] — `try` at a call.** A call to a function that can raise is written
+> `try f(x)`, as in Swift ([chl-sequencing.md](chl-sequencing.md#marking-a-call-that-can-raise)).
+> Either that marker or the `try:` block below needs another spelling.
 
 ```ebnf
 raise_stmt  ::= "raise" expression
@@ -5502,6 +5518,14 @@ observable:
   commit-order a reply, put it inside the block.**
 
 ### 8.5 Ordering and concurrency
+
+> **Direction [Decided] — sequential and parallel contexts.** [chl-sequencing.md](chl-sequencing.md)
+> replaces the dependency-edge model in this section. Statements run in a parallel context by
+> default. `with seq:` runs its body as if in written order, with every call to the world in written
+> order. Data dependencies no longer order effects. `with begin():` supplies the same sequential
+> context, so two transactions written in one sequential context commit in written order. Program
+> start is no longer an event: an external call, a reading or a transaction requires `Temporal`,
+> which only an arrival from a source supplies.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:

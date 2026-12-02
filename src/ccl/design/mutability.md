@@ -281,6 +281,12 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
 
+> **Direction [Decided].** Under
+> [chl-sequencing.md](../../../docs/chl-sequencing.md#transactions), `with begin():` supplies
+> `Seq`, so two transactions written in one sequential context commit in written order.
+> Transactions in a parallel context stay unordered. A transaction also requires `Temporal`, so a
+> block at a module's top level, such as the trailing block above, is an error.
+
 ## CCL representation
 
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`

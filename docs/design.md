@@ -81,6 +81,12 @@ Lists do carry an integer *addressing* structure (`xs[i]` is well-defined), but 
 
 > **Direction [Decided].** The target collections model is more nuanced: `Array` and `List` are genuinely ordered — their domain *is* a range, a sequencing domain totally ordered by construction — while `Set`, `Map`, and `Collection` stay unordered, and an order-dependent operation over them takes its ordering explicitly as a contextual `Ord` instance rather than fabricating one. Ordering is therefore derived from the domain's species, not stored per collection. Design of record: [src/ccl/design/collections.md](../src/ccl/design/collections.md).
 
+> **Direction [Decided] — sequential and parallel contexts.** Under
+> [chl-sequencing.md](chl-sequencing.md#sequential-and-parallel-contexts), data dependencies no
+> longer order iterations or effects. Statements and loop iterations run in a parallel context by
+> default, and a `with seq:` block or a transaction orders them. A loop that writes a `Mut` declared
+> outside it is an error unless such a block encloses it.
+
 ### Comprehensions and generators are the query language
 
 Comprehensions and generators are CHL's primary collection-level construct — what `SELECT … FROM … WHERE …` is to SQL:
