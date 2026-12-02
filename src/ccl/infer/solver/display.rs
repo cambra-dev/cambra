@@ -67,9 +67,11 @@ impl std::fmt::Display for InferredPoly {
 /// caller renders it the way it renders any type.
 pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option<InferredPoly> {
     let reach = Reach::of(solver, ty, cutoff);
+    let settled = settled_obligations(solver, ty, cutoff, &reach);
     let (requirements, obligations): (Vec<TraitRequirement>, Vec<&Rc<TraitObligation>>) = reach
         .obligations
         .iter()
+        .filter(|o| !settled.contains(&o.uid))
         .filter_map(|o| Some((o.stated_requirement()?, o)))
         .unzip();
 
@@ -306,6 +308,177 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
             body,
         },
     })
+}
+
+/// The obligations among `reach`'s that the definition settles: each the body has answered at
+/// operands no use gives a value.
+///
+/// A use gives values to the variables at the type's argument positions and to the enclosing
+/// scope's. A value given to a variable reaches each variable above it, each variable a
+/// structural bound of it receives into, and, once it reaches an operand, the obligation's
+/// associated types. An operand nothing reaches holds only what the body gives it, so each use
+/// answers the obligation as the body has, and the type states no requirement for it.
+fn settled_obligations(
+    solver: &mut Solver,
+    ty: &Type,
+    cutoff: Level,
+    reach: &Reach,
+) -> HashSet<super::traits::TraitObligationId> {
+    use super::traits::Answer;
+    if reach
+        .obligations
+        .iter()
+        .all(|o| matches!(o.answer(), Answer::Open | Answer::Assumption))
+    {
+        return HashSet::new();
+    }
+    // Every variable the type and its obligations reach, and the obligations watching them.
+    let mut vars: HashMap<InferVarId, Rc<crate::ccl::InferVar>> = HashMap::new();
+    let mut obligations: HashMap<super::traits::TraitObligationId, Rc<TraitObligation>> =
+        HashMap::new();
+    let mut pending = vec![ty.clone()];
+    while let Some(t) = pending.pop() {
+        t.walk_infer_vars(&mut |v| {
+            if vars.insert(v.uid, Rc::clone(v)).is_some() || v.level(solver) <= cutoff {
+                return;
+            }
+            let bounds = v.bounds(solver);
+            pending.extend(bounds.lower().iter().map(|b| b.ty.clone()));
+            pending.extend(bounds.upper().iter().map(|b| b.ty.clone()));
+            for (obligation, _) in v.watches(solver).iter() {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    obligations.entry(obligation.uid)
+                {
+                    entry.insert(Rc::clone(obligation));
+                    pending.extend(obligation.watched_operands());
+                    pending.extend(obligation.assoc_types());
+                }
+            }
+        });
+    }
+    // `𝑢 <: 𝑣` between variables, and each variable's structural bounds on either side.
+    let mut edges = Vec::new();
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    let mut given: HashSet<InferVarId> = HashSet::new();
+    let mut demanded: HashSet<InferVarId> = HashSet::new();
+    for (id, v) in &vars {
+        if v.level(solver) <= cutoff {
+            given.insert(*id);
+            demanded.insert(*id);
+            continue;
+        }
+        let bounds = v.bounds(solver);
+        for b in bounds.lower().iter() {
+            match b.ty.peel_refinements() {
+                Type::Infer(u) => edges.push((u.uid, *id)),
+                _ => above.push((*id, b.ty.clone())),
+            }
+        }
+        for b in bounds.upper().iter() {
+            match b.ty.peel_refinements() {
+                Type::Infer(u) => edges.push((*id, u.uid)),
+                _ => below.push((*id, b.ty.clone())),
+            }
+        }
+    }
+    // Each variable of `t` read at `pol`: `Some(true)` positive, `Some(false)` negative, `None`
+    // both. A function's domain counts at both, which a data function's invariant domain needs,
+    // and so does each position whose variance the walk does not follow.
+    fn polar(t: &Type, pol: Option<bool>, f: &mut dyn FnMut(InferVarId, Option<bool>)) {
+        match t {
+            Type::Infer(v) => f(v.uid, pol),
+            Type::Fun {
+                domain, codomain, ..
+            } => {
+                polar(domain, None, f);
+                polar(codomain, pol, f);
+            }
+            Type::Tuple(_)
+            | Type::Record(_)
+            | Type::Variant(..)
+            | Type::Refinement(..)
+            | Type::Let(_) => t.walk_children(|c| polar(c, pol, f)),
+            _ => t.walk_children(|c| polar(c, None, f)),
+        }
+    }
+    // A variable read where a value arrives (`Some(true)`) is given one; one read where a value
+    // is checked (`Some(false)`) is demanded one; `None` is both.
+    fn mark(
+        given: &mut HashSet<InferVarId>,
+        demanded: &mut HashSet<InferVarId>,
+        id: InferVarId,
+        receives: Option<bool>,
+    ) {
+        if receives != Some(false) {
+            given.insert(id);
+        }
+        if receives != Some(true) {
+            demanded.insert(id);
+        }
+    }
+    // An argument position receives what a use passes; a result position is checked against
+    // what the use demands.
+    polar(ty, Some(false), &mut |id, receives| {
+        mark(&mut given, &mut demanded, id, receives);
+    });
+    loop {
+        let before = given.len() + demanded.len();
+        for (u, v) in &edges {
+            if given.contains(u) {
+                given.insert(*v);
+            }
+            if demanded.contains(v) {
+                demanded.insert(*u);
+            }
+        }
+        // `𝑥 <: 𝑆`: a value given to `𝑥` is checked against `𝑆`, so `𝑆`'s covariant positions
+        // receive and its contravariant ones are demanded.
+        for (x, s) in &below {
+            if given.contains(x) {
+                polar(s, Some(true), &mut |id, receives| {
+                    mark(&mut given, &mut demanded, id, receives);
+                });
+            }
+        }
+        // `𝑆 <: 𝑥`: a demand on `𝑥` is a demand on `𝑆`, whose contravariant positions receive.
+        for (x, s) in &above {
+            if demanded.contains(x) {
+                polar(s, Some(false), &mut |id, receives| {
+                    mark(&mut given, &mut demanded, id, receives);
+                });
+            }
+        }
+        for o in obligations.values() {
+            let mut reached = false;
+            for t in o.watched_operands() {
+                t.walk_infer_vars(&mut |v| reached |= given.contains(&v.uid));
+            }
+            if reached {
+                for t in o.assoc_types() {
+                    t.walk_infer_vars(&mut |v| {
+                        given.insert(v.uid);
+                    });
+                }
+            }
+        }
+        if given.len() + demanded.len() == before {
+            break;
+        }
+    }
+    reach
+        .obligations
+        .iter()
+        .filter(|o| !matches!(o.answer(), Answer::Open | Answer::Assumption))
+        .filter(|o| {
+            let mut reached = false;
+            for t in o.watched_operands() {
+                t.walk_infer_vars(&mut |v| reached |= given.contains(&v.uid));
+            }
+            !reached
+        })
+        .map(|o| o.uid)
+        .collect()
 }
 
 /// The trait obligations a scheme of `ty` over its variables above `cutoff` carries: the

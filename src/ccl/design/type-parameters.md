@@ -702,6 +702,14 @@ cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `
   type stays a parameter, even where what is joined is a deposit every instance the definition
   sees agrees on, which is no fact of an abstract `r`
   ([type-inference.md](type-inference.md), "What an obligation determines").
+- **Settled requirements.** An obligation the body has answered at operands no use gives a value
+  is no requirement (`settled_obligations`). A use gives values to the variables at the type's
+  argument positions and to the enclosing scope's. A value given to a variable reaches the
+  variables above it, the positions a structural bound of it receives into, and, once it reaches
+  an operand, the obligation's associated types. `def count(xs): n := 0; for x in xs: n := n + 1;
+  n` answers `Addable` from `0` and `1` alone, so it prints as
+  `forall (A, B, C) A => Int requires r: Iterable(A), r::Elements <: B |=> C, Orderable(B, B)`
+  rather than with `r1: Addable(C, Int)` and `n`'s type a parameter.
 - **Parameters.** Each variable above the cutoff that survives simplification becomes a parameter,
   named `A`, `B`, … in order, skipping a spelling a type parameter in the type already has. The
   order puts each parameter after the parameters its bound names, as a written `forall` must
@@ -722,9 +730,10 @@ cutoff at the binding's level, so `pick: forall (T) {T, T} => T = add` reports `
   bound ([chl-spec.md, "Tuple width"](../../../docs/chl-spec.md#tuple-width)), so a position
   holding one is a parameter of its own bounded by it, and `def first(t): t.0` prints as
   `forall (A, B <: {A, ..}) B => A`.
-- **Requirements.** Each obligation becomes a requirement unless every operand is concrete, which
-  the definition already answered. Refinements are dropped, since an instance row matches a base
-  whatever its refinements. An obligation a product answered is stated by its components.
+- **Requirements.** Each obligation becomes a requirement unless the definition answered it:
+  every operand is concrete, or it is a settled requirement (above). Refinements are dropped,
+  since an instance row matches a base whatever its refinements. An obligation a product answered
+  is stated by its components.
 - **Joins.** A join at a positive position is a parameter its operands are stated below, after
   the parameters they name: `def f(c, a): a if c else 1` prints as
   `forall (A, B) (Bool, A) => B requires A <: B, {Int where _ == 1} <: B`. Each join of one set of
