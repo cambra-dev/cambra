@@ -101,6 +101,11 @@ Most levels build from the next tighter level. Exponentiation and unary minus sh
 production because `**` binds more tightly than unary minus on its left and less tightly on
 its right.
 
+The postfix grammar expands `r->f` into a dereference of `r` followed by a field projection.
+A borrow marker on the receiver follows the dereference, so `&r->f` lends the field of the
+referenced cell. The lambda parameter annotation uses the same precedence levels with the
+outer arrow projection excluded. Bracket-enclosed expressions still accept arrow projections.
+
 Bracket-enclosed expression positions use `bracketed_expr`, the choice between a one-line
 `match` and an ordinary expression. The closing delimiter bounds the arm list; ordinary
 expression positions do not admit that form. The surface rule is

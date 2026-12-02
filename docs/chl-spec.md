@@ -469,7 +469,7 @@ noted:
 | 15 | unary `-` | prefix |
 | 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
 | 17 | unary `*`, `&*` | dereference and borrow of a dereference ([References to root cells](#references-to-root-cells)) |
-| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
+| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `r->attr`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
 | 19 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
@@ -1344,10 +1344,11 @@ n-arg call.
 
 A parameter may state its type, `\x: T -> body` or `\x <: T -> body`, as a `def`'s parameter
 does (§4.1), refinements included: an argument outside it is refused at the call. The annotation
-ends at the `->` that ends the binder list, so a function type in it is parenthesised,
+ends at the first unparenthesized `->`, so a function type in it is parenthesized,
 `\f: (Int => Int) -> f(1)`. In a type, a lambda is a family
 ([Family parameters](#family-parameters)). A lambda returning a pair writes an ordinary tuple,
-`\x -> (x, 1)`.
+`\x -> (x, 1)`. A nested reference field access, such as one in a refinement predicate, uses
+the ordinary expression grammar.
 
 A capitalized lambda binder is an error. A capitalized name is a type, bound only by an alias
 ([6.7 Type-alias statements](#67-type-alias-statements)), a `def`'s type parameter, or a
@@ -5321,9 +5322,9 @@ A store that holds a reference is subject to the nominal-state reload rule.
 See [Reloading a nominal type](#reloading-a-nominal-type).
 
 `*ref(x)` names the cell place inside a transaction in the cell's realm. It can be
-read, written to, or borrowed. Field and index paths from the cell place start
-with a parenthesized dereference, as in `(*ref(stock)).quantity`.
-Dereferencing a reference from a variable or other expression is **[Planned]**.
+read, written to, or borrowed. `ref(stock)->quantity` spells `(*ref(stock)).quantity`. It is a
+postfix projection, so `ref(stock)->items[k]` and `&ref(stock)->quantity` denote the projected
+place. Dereferencing a reference from a variable or other expression is **[Planned]**.
 
 ```python
 balance: Cell(Int) := 0

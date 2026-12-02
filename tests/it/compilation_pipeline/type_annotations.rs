@@ -342,13 +342,13 @@ fn function_type_annotation_refined_codomain_neg() {
 }
 
 #[test]
-fn a_lambda_arrow_in_type_position_is_a_parse_error() {
+fn a_reference_projection_is_not_a_function_type() {
     check_compile_error(
         indoc! {r#"
             f: (Int -> Int) = \x -> x + 1
             f(4)
         "#},
-        "found '->'",
+        "a field access is not a type",
     )
 }
 

@@ -4416,10 +4416,10 @@ fn direct_cell_ref_dereference_supports_reads_writes_and_projected_borrows() {
                 p += 2
             with begin():
                 *ref(stock) := (available=1, reserved=5)
-                (*ref(stock)).available += 1
-                add(&(*ref(stock)).reserved)
+                ref(stock)->available += 1
+                add(&ref(stock)->reserved)
                 snapshot = *ref(stock)
-                (*ref(stock)).available := snapshot.available * 10 + snapshot.reserved
+                ref(stock)->available := snapshot.available * 10 + snapshot.reserved
             await_final(stock).available
         "},
         Value::Int(27),

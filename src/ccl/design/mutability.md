@@ -328,9 +328,10 @@ holds a reference abstracts over its omitted address argument (and its realm if 
 The anonymous parameters carry the site types through the enclosing nominal values, so their
 site sets join where the values join. Forming a reference requires no snapshot.
 
-Lowering resolves `*ref(x)` directly to the place for `x`. Its reads, writes,
-projections and borrows use the same footprints and realm requirements as a
-path written from `x`.
+The parser expands `r->f` to a dereference followed by a field projection, moving a borrow
+marker to the dereferenced place. Lowering resolves `*ref(x)` directly to the place for `x`.
+Its reads, writes, projections and borrows use the footprints and realm requirements of a path
+written from `x`.
 
 Before inlining, each reference becomes an abstract standard-library nominal value whose
 payload is the variant of the linked cell's declaration site with a `Unit` key. The site includes

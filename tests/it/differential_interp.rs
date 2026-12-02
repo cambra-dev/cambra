@@ -1086,6 +1086,22 @@ fn a_direct_cell_ref_dereference_is_a_place() {
 }
 
 #[test]
+fn reference_arrow_is_a_place() {
+    agree(indoc! {"
+        stock: Cell({qty: Int, other: Int}) := (qty=0, other=10)
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            ref(stock)->qty += 2
+            add(&ref(stock)->qty)
+            ref(stock)->other += ref(stock)->qty
+        out = test_sink()
+        final = await_final(stock)
+        out << final.qty + final.other
+    "});
+}
+
+#[test]
 fn a_terminal_read_of_a_root_cell() {
     agree(indoc! {r#"
         pool: Cell({a: Int, b: Int}) := (a=100, b=2)

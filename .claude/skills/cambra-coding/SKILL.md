@@ -44,10 +44,11 @@ implemented, or syntax copied from a program that does not compile.
   writes it. After the loop, a bare reference is its final value
   ([8.1](../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)).
 - **State shared between loops is `x: Cell(V) := init`.** It is read and written only inside
-  `with begin():`, or in a function such a block calls. The blocks of a loop commit in an order the
-  runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
-  read of a final value ([8. Mutability, transactions, and
-  feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+  `with begin():`, or in a function such a block calls. Blocks commit in an order the runtime
+  picks, and each block reads one snapshot plus its own writes. `await_final(x)` reads the final
+  value. `ref(x)` forms an opaque reference. Inside a transaction, `*ref(x)` denotes the whole
+  cell's content and `ref(x)->field` denotes a field. Dereferencing a stored or passed reference
+  is still planned ([References to root cells](../../../docs/chl-spec.md#references-to-root-cells)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
   so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if the
   block commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
