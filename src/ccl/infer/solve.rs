@@ -1853,7 +1853,7 @@ fn settle_node(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo, read: &mut
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         let set = slot
             .set_reading(solver, &mut read.read)
-            .with_raises_resolved(solver);
+            .with_types_resolved(solver);
         let (set, closed) = close_requirements(solver, set, memo, read);
         let settled = crate::ccl::capabilities::Capabilities::known(set);
         changed |= closed || *slot != settled;
@@ -1959,7 +1959,7 @@ fn close_function_capabilities(
             Repr::Var(_) | Repr::Children(_) => {
                 let set = capabilities
                     .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
+                    .with_types_resolved(solver);
                 Some(Capabilities::known(
                     close_requirements(solver, set, memo, read).0,
                 ))
@@ -2019,7 +2019,7 @@ fn close_requirements(
                 let capabilities = order
                     .capabilities
                     .set_reading(solver, &mut read.read)
-                    .with_raises_resolved(solver);
+                    .with_types_resolved(solver);
                 let (capabilities, _) = close_requirements(solver, capabilities, memo, read);
                 let mut positions = order.positions.clone();
                 close_type(solver, &mut positions, memo, read);
@@ -2136,13 +2136,19 @@ impl Closer {
             Capability::Causes(Effect::Raise(raised)) => self.ty(&mut raised.ty, memo),
             Capability::Requires(requirement) => {
                 let before = self.closed;
-                let mapped = requirement.map_ordering(|order| {
-                    self.ty(&mut order.positions, memo);
-                    if let Some(iter) = &mut order.iter {
-                        self.ty(iter, memo);
-                    }
-                    self.capabilities(&mut order.capabilities, memo);
-                });
+                let mapped = requirement
+                    .map_types(|ty| {
+                        let mut ty = ty.clone();
+                        self.ty(&mut ty, memo);
+                        ty
+                    })
+                    .map_ordering(|order| {
+                        self.ty(&mut order.positions, memo);
+                        if let Some(iter) = &mut order.iter {
+                            self.ty(iter, memo);
+                        }
+                        self.capabilities(&mut order.capabilities, memo);
+                    });
                 if self.closed != before {
                     *requirement = mapped;
                 }
@@ -2660,7 +2666,7 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         if slot.is_pending() {
             *slot = crate::ccl::capabilities::Capabilities::known(
-                slot.set_in(solver).with_raises_resolved(solver),
+                slot.set_in(solver).with_types_resolved(solver),
             );
         }
     }

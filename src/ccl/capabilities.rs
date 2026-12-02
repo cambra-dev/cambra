@@ -310,6 +310,9 @@ impl Requirement {
     }
 
     fn implied_by(&self, vars: &mut dyn Vars, other: &Requirement) -> bool {
+        if self.transaction_realm().is_some() && other.transaction_realm().is_some() {
+            return self == other || self.resolved_types(vars) == other.resolved_types(vars);
+        }
         let (Some(required), Some(stated)) = (self.ordering(), other.ordering()) else {
             return self == other
                 || Capability::Requires(other.clone())
@@ -421,13 +424,38 @@ impl Requirement {
     }
 
     pub fn transaction_for(domain: &crate::ccl::Type) -> Requirement {
-        debug_assert!(domain.is_txn());
-        Self::of_types(Trait::transaction(), vec![domain.clone()], Vec::new())
+        Self::transaction_in(
+            domain
+                .transaction_realm()
+                .expect("a transaction commit domain"),
+        )
     }
 
-    pub fn transaction_domain(&self) -> Option<&crate::ccl::Type> {
+    /// A context requirement over the realm type, which inference may still determine.
+    pub(crate) fn transaction_in(realm: &crate::ccl::Type) -> Requirement {
+        Self::of_types(Trait::transaction(), vec![realm.clone()], Vec::new())
+    }
+
+    pub fn transaction_realm(&self) -> Option<&crate::ccl::Type> {
         (self.trait_requirement.trait_ == Trait::transaction())
             .then(|| &self.trait_requirement.args[0])
+    }
+
+    pub(crate) fn map_types(&self, f: impl FnMut(&crate::ccl::Type) -> crate::ccl::Type) -> Self {
+        Self {
+            trait_requirement: self.trait_requirement.map_types(f),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn resolved_types(&self, vars: &mut dyn Vars) -> Self {
+        self.map_types(|ty| {
+            if !crate::ccl::subst::type_contains_infer(ty) {
+                return ty.clone();
+            }
+            vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
+                .unwrap_or_else(|_| ty.clone())
+        })
     }
 
     /// An input from outside the program: opening a source, or a reading.
@@ -525,8 +553,15 @@ impl Ord for Requirement {
             })
             .then_with(|| self.path.cmp(&other.path))
             .then_with(
-                || match (self.transaction_domain(), other.transaction_domain()) {
-                    (Some(a), Some(b)) if a != b => crate::ccl::ty::cmp_type_for_term(a, b),
+                || match (self.transaction_realm(), other.transaction_realm()) {
+                    (Some(a), Some(b)) if a != b => {
+                        // The default realm precedes named realms.
+                        match (a, b) {
+                            (crate::ccl::Type::Txn, _) => std::cmp::Ordering::Less,
+                            (_, crate::ccl::Type::Txn) => std::cmp::Ordering::Greater,
+                            _ => crate::ccl::ty::cmp_type_for_term(a, b),
+                        }
+                    }
                     _ => std::cmp::Ordering::Equal,
                 },
             )
@@ -612,7 +647,7 @@ impl Raised {
     }
 
     /// The type a `try` decides this exception by: its resolved type, and once the exceptions'
-    /// types are settled ([`exceptions_settled`]), one still holding a variable too. Such a
+    /// types are settled ([`capability_types_settled`]), one still holding a variable too. Such a
     /// variable generalizes into a type parameter, so it is decided as one ([`covers`]).
     /// `None` while the type may still resolve.
     pub(crate) fn decided_type(&self, vars: &mut dyn Vars) -> Option<crate::ccl::Type> {
@@ -1339,8 +1374,12 @@ impl CapabilitySet {
             })
     }
 
-    /// This set with each exception at the type its bounds resolve to, as a contract states it.
-    pub fn with_raises_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
+    /// This set with its typed requirements and exceptions at the types their bounds resolve to.
+    pub fn with_types_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
+        self.requires = std::mem::take(&mut self.requires)
+            .into_iter()
+            .map(|r| r.resolved_types(solver))
+            .collect();
         self.causes = std::mem::take(&mut self.causes)
             .into_iter()
             .map(|e| match e {
@@ -2535,7 +2574,7 @@ pub struct Filter {
 /// It is decided by type rather than by capability, so an exception that reaches the `try` through
 /// a function an instance of its definition is passed is decided as one raised in its body
 /// is. The types resolve as emission constrains them, and an exception whose type does not
-/// resolve yet passes; [`exceptions_settled`] marks the point after which every one does.
+/// resolve yet passes; [`capability_types_settled`] marks the point after which every one does.
 #[derive(Debug)]
 pub struct Catch {
     /// The `try`.
@@ -2551,9 +2590,9 @@ impl PartialEq for Catch {
 
 impl Eq for Catch {}
 
-/// Mark the exceptions' types resolved: a resolution of a capability variable computed before
-/// now may have let through an exception a [`Catch`] stops.
-pub fn exceptions_settled(solver: &mut Solver) {
+/// Invalidate capability resolutions computed before type inference settled. Type-dependent
+/// filters can now discharge transaction requirements and catch exceptions their types match.
+pub fn capability_types_settled(solver: &mut Solver) {
     solver.capability_run_mut().settled = true;
 }
 
@@ -2645,7 +2684,7 @@ pub(crate) struct CapabilityRun {
     bounded: Vec<Rc<CapabilityVar>>,
     /// Each edge out of a `try` body: a definition's own, and each use's copy.
     try_edges: Vec<TryEdge>,
-    /// Whether the exceptions' types are settled ([`exceptions_settled`]).
+    /// Whether the capability operand types are settled ([`capability_types_settled`]).
     settled: bool,
 }
 
@@ -2814,7 +2853,10 @@ impl Filter {
             return false;
         }
         if let Capability::Requires(r) = &capability.item
-            && self.discharges.contains(r)
+            && self
+                .discharges
+                .iter()
+                .any(|provided| r.implied_by(vars, provided))
         {
             return false;
         }
@@ -3921,7 +3963,9 @@ impl Requirement {
             );
         }
         let mut out = self.trait_requirement.trait_.to_string();
-        if let Some(crate::ccl::Type::TxnRealm(realm)) = self.transaction_domain() {
+        if let Some(realm) = self.transaction_realm()
+            && *realm != crate::ccl::Type::Txn
+        {
             return format!("{out}({realm})");
         }
         if let Some(region) = self.footprint() {
@@ -4512,6 +4556,50 @@ mod tests {
         requirements.sort();
         let written: Vec<String> = requirements.iter().map(ToString::to_string).collect();
         assert_eq!(written, ["Transaction", "ObserveWorld", "Read(x)"]);
+    }
+
+    #[test]
+    fn a_transaction_requirement_tracks_its_inferred_realm() {
+        use crate::ccl::Type;
+        use crate::ccl::infer::solver::{ConstrainCache, constrain_subtype, fresh_var};
+        let solver = &mut Solver::new();
+        let realm = fresh_var(solver, 1);
+        let scope = Telescope::empty();
+        let source = CapabilityVar::fresh(solver, 1, &scope);
+        let transaction = CapabilityVar::fresh(solver, 1, &scope);
+        let required = Requirement::transaction_in(&realm);
+        source.record(
+            solver,
+            LocatedCapability {
+                item: Capability::Requires(required.clone()),
+                at: None,
+            },
+        );
+        transaction.flows_from(
+            solver,
+            &source,
+            Filter {
+                discharges: [Requirement::transaction()].into(),
+                ..Filter::default()
+            },
+        );
+        assert_eq!(
+            transaction.resolved(solver).len(),
+            1,
+            "an unresolved realm cannot discharge"
+        );
+        constrain_subtype(solver, &Type::Txn, &realm, &mut ConstrainCache::new())
+            .expect("the reference selects the default realm");
+        capability_types_settled(solver);
+        assert!(transaction.resolved(solver).is_empty());
+        assert_eq!(required.resolved_types(solver).to_string(), "Transaction");
+        assert_eq!(
+            source
+                .resolved_set(solver)
+                .with_types_resolved(solver)
+                .requires,
+            [Requirement::transaction()].into()
+        );
     }
 
     fn write(x: &str) -> Capability {

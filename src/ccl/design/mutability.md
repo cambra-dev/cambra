@@ -299,6 +299,11 @@ Each block's domain travels on its `Begin` marker and each cell's domain travels
 history type. Inference uses the ordinary trait solver for the `std::txn::Realm(R)`
 obligation and discharges the matching transaction capability.
 
+The `Transaction` requirement carries the realm type `R` (or `Type::Txn` for the default
+realm), rather than the concrete commit domain. An inferred realm type is instantiated with
+the other types of a function use. The transaction block discharges the requirement when its
+realm equals the resolved requirement realm.
+
 The transaction phase forms stores from connected cell footprints. Each footprint names
 cells in its block's realm. The cell's domain also types its split record-field histories,
 commit records, and terminal reads. Planning recognizes both commit domain forms and the

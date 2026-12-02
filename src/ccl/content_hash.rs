@@ -260,7 +260,9 @@ fn hash_capabilities(
         for x in &r.requirement().terms {
             hash_name_ref(x, env, free, state);
         }
-        if let Some(Type::TxnRealm(realm)) = r.transaction_domain() {
+        if let Some(realm) = r.transaction_realm()
+            && *realm != Type::Txn
+        {
             hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
         }
     }

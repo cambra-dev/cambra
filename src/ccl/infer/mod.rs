@@ -1926,9 +1926,9 @@ fn attempt_run(
                     transaction.to_string()
                 }
                 crate::ccl::capabilities::Capability::Requires(requirement)
-                    if requirement.transaction_domain().is_some() =>
+                    if requirement.transaction_realm().is_some() =>
                 {
-                    requirement.to_string()
+                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
                 }
                 _ => return None,
             };

@@ -1091,7 +1091,7 @@ impl InferCtx {
     /// a `try` stops. The `try`s are taken innermost first, because what reaches an outer one's
     /// body is what its inner ones let through.
     pub(super) fn settle_catches(&mut self) -> Vec<LocatedInferError> {
-        crate::ccl::capabilities::exceptions_settled(&mut self.solver);
+        crate::ccl::capabilities::capability_types_settled(&mut self.solver);
         // A call of a function no value of the definition's own flows into, such as a
         // parameter's, causes what each use passes. A `try` reaching one may catch at any use,
         // so none of its clauses is dead at the definition.
@@ -1833,29 +1833,29 @@ impl InferCtx {
     }
 
     pub(super) fn transaction_realm_errors(&mut self) -> Vec<LocatedInferError> {
-        self.capability_transactions
-            .iter()
-            .flat_map(|body| {
-                body.var
-                    .resolved(&mut self.solver)
-                    .into_iter()
-                    .filter_map(move |located| {
-                        let Capability::Requires(requirement) = &located.item else {
-                            return None;
-                        };
-                        let required = requirement.transaction_domain()?;
-                        (body.domain != *required).then(|| {
-                            LocatedInferError::new(
-                                InferError::WrongTransactionRealm {
-                                    active: Requirement::transaction_for(&body.domain).to_string(),
-                                    required: requirement.to_string(),
-                                },
-                                located.at.unwrap_or(body.node),
-                            )
-                        })
-                    })
-            })
-            .collect()
+        let mut errors = Vec::new();
+        for body in &self.capability_transactions {
+            let active = Requirement::transaction_for(&body.domain);
+            for located in body.var.resolved(&mut self.solver) {
+                let Capability::Requires(requirement) = &located.item else {
+                    continue;
+                };
+                if requirement.transaction_realm().is_none() {
+                    continue;
+                }
+                let required = requirement.resolved_types(&mut self.solver);
+                if active != required {
+                    errors.push(LocatedInferError::new(
+                        InferError::WrongTransactionRealm {
+                            active: active.to_string(),
+                            required: required.to_string(),
+                        },
+                        located.at.unwrap_or(body.node),
+                    ));
+                }
+            }
+        }
+        errors
     }
 
     /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
@@ -4843,9 +4843,13 @@ impl Typing for InferCtx {
                 _ => {}
             }
             if let Capability::Requires(requirement) = &item
-                && let Some(domain) = requirement.transaction_domain()
+                && let Some(realm) = requirement.transaction_realm()
+                && *realm != Type::Txn
             {
-                self.require_realm(domain, self.current_node_id)?;
+                self.require_realm(
+                    &Type::TxnRealm(Box::new(realm.clone())),
+                    self.current_node_id,
+                )?;
             }
             if let Capability::Causes(Effect::Raise(raised)) = &item
                 && crate::ccl::capabilities::uncompiled_exception_part(&raised.ty).is_some()

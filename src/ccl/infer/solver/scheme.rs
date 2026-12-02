@@ -657,7 +657,7 @@ fn freshen_requirement(
     cache: &mut FreshenCache,
 ) -> crate::ccl::capabilities::Requirement {
     let Some(order) = r.ordering() else {
-        return r.clone();
+        return r.map_types(|ty| freshen_above(solver, lim, ty, target, cache));
     };
     if order.decision(solver) == Some(true) {
         return r.clone();
@@ -747,7 +747,7 @@ fn freshen_capability_var(
             Capability::Requires(r)
                 if r.ordering()
                     .is_some_and(|o| o.decision(solver) == Some(true)) => {}
-            Capability::Requires(r) if r.ordering().is_some() => {
+            Capability::Requires(r) => {
                 let requirement = freshen_requirement(solver, lim, r, target, cache);
                 f.record(
                     solver,
@@ -772,6 +772,11 @@ fn freshen_capability_var(
                 .collect();
             filter.catches = Some(Rc::new(catch.instantiated(clauses)));
         }
+        filter.discharges = filter
+            .discharges
+            .into_iter()
+            .map(|r| freshen_requirement(solver, lim, &r, target, cache))
+            .collect();
         filter.stated = filter
             .stated
             .into_iter()
@@ -2137,6 +2142,29 @@ mod tests {
     use super::*;
     use crate::ccl::ty::{FunKind, FunKindVar, KindPin};
     use crate::ccl::{BaseType, InferVar};
+
+    #[test]
+    fn freshening_a_transaction_requirement_shares_its_realm_with_the_type() {
+        use crate::ccl::capabilities::{Capability, LocatedCapability, Requirement};
+        let solver = &mut Solver::new();
+        let realm = Type::Infer(InferVar::fresh(solver, 5));
+        let caps = CapabilityVar::fresh(solver, 5, &Telescope::empty());
+        caps.record(
+            solver,
+            LocatedCapability {
+                item: Capability::Requires(Requirement::transaction_in(&realm)),
+                at: None,
+            },
+        );
+        let mut cache = FreshenCache::new();
+        let fresh = freshen_above(solver, 0, &realm, FreshenLevel::At(1), &mut cache);
+        let copy = freshen_capability_var(solver, 0, &caps, FreshenLevel::At(1), &mut cache);
+        assert_ne!(fresh, realm);
+        assert_eq!(
+            copy.resolved_set(solver).requires,
+            [Requirement::transaction_in(&fresh)].into()
+        );
+    }
 
     #[test]
     fn freshening_mints_a_distinct_kind_var_per_instantiation() {

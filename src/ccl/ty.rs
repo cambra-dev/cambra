@@ -5625,9 +5625,18 @@ impl Type {
         found
     }
 
+    /// The realm named by a commit domain. The default realm is named by `Txn`.
+    pub(crate) fn transaction_realm(&self) -> Option<&Type> {
+        match self.peel_refinements() {
+            Type::Txn => Some(self.peel_refinements()),
+            Type::TxnRealm(realm) => Some(realm),
+            _ => None,
+        }
+    }
+
     /// Whether the domain sequences a transaction store.
     pub fn is_txn(&self) -> bool {
-        matches!(self.peel_refinements(), Type::Txn | Type::TxnRealm(_))
+        self.transaction_realm().is_some()
     }
 
     /// Whether this type, or a type in its own structure, satisfies `hit`: this type, then

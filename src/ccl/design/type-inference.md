@@ -5329,7 +5329,9 @@ extrusion). Instantiation copies a capability variable above the scheme's cutoff
 capabilities, its upper bounds and the edges into it (`freshen_capability_var`), so two uses of one
 polymorphic function collect their capabilities apart. `freshen_level` counts a function type's
 capability variable, so a type whose only quantified part is its capabilities is copied rather than
-shared.
+shared. The types on transaction requirements are instantiated through the same freshening
+cache as the function type. Settlement resolves these types and invalidates cached capability
+resolutions, including the result of filtering a requirement against the block that supplies it.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every
