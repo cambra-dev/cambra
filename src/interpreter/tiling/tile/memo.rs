@@ -913,6 +913,30 @@ impl<'a> NestedAppend<'a> {
     }
 }
 
+/// The exact set of parent paths. Single-level integer keys form one column;
+/// deeper paths must keep each child associated with its own parent.
+fn memo_row_keys(paths: &[Vec<Value>]) -> Predicate {
+    match paths {
+        [] => Predicate::False,
+        [only] => Predicate::exactly(only),
+        _ if paths
+            .iter()
+            .all(|p| matches!(p.as_slice(), [Value::UInt(_)])) =>
+        {
+            let keys = paths.iter().map(|p| p[0].as_uint()).collect();
+            Predicate::from_column_value(&Tile::from_uints(keys))
+        }
+        _ if paths
+            .iter()
+            .all(|p| matches!(p.as_slice(), [Value::Int(_)])) =>
+        {
+            let keys = paths.iter().map(|p| p[0].as_int()).collect();
+            Predicate::from_column_value(&ColumnValue::Ints(keys))
+        }
+        _ => Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect()),
+    }
+}
+
 /// Rows whose children now cover their extent. Usually the input identifies all
 /// candidates. A statement of absence may carry no physical rows: look those up
 /// in the cache, following only branches reached by the statement.
@@ -930,8 +954,8 @@ fn closed_memo_rows(
     }
     let level = CurryLevel::new(depth + usize::from(parents.is_some()));
     let affected = Projection::keys_at(level, changed.clone()).above(level);
-    let present = Predicate::union_all(supplied.iter().map(|p| Predicate::exactly(p)).collect());
-    let rows = if affected.minus(&Projection::keys_at(level.enclosing().unwrap(), present))
+    let present = memo_row_keys(&supplied);
+    let mut rows = if affected.minus(&Projection::keys_at(level.enclosing().unwrap(), present))
         == Projection::Nothing
     {
         supplied
@@ -965,15 +989,10 @@ fn closed_memo_rows(
         }
         selected.into_iter().map(|(_, path)| path).collect()
     };
-    Predicate::union_all(
-        rows.iter()
-            .filter(|path| {
-                !changed.within(path, 0).is_false()
-                    && covers_domain(&stated.within(path, 0), extent)
-            })
-            .map(|path| Predicate::exactly(path))
-            .collect(),
-    )
+    rows.retain(|path| {
+        !changed.within(path, 0).is_false() && covers_domain(&stated.within(path, 0), extent)
+    });
+    memo_row_keys(&rows)
 }
 
 /// The keys a nested answer settled and the parent paths it physically carries.
@@ -1186,6 +1205,36 @@ mod tests {
             assert_eq!(delta, expected);
             assert_eq!(actual, reference);
             assert!(!actual.can_concatenate_finished_rows(&row, &projection));
+        }
+    }
+
+    #[test]
+    fn bulk_memo_row_keys_agree_with_the_union_of_exact_paths() {
+        let uint = Value::UInt;
+        let int = Value::Int;
+        for paths in [
+            vec![],
+            vec![vec![]],
+            vec![vec![uint(9)]],
+            vec![
+                vec![uint(10)],
+                vec![uint(7)],
+                vec![uint(8)],
+                vec![uint(7)],
+                vec![uint(u64::MAX)],
+            ],
+            vec![
+                vec![int(1)],
+                vec![int(-2)],
+                vec![int(-1)],
+                vec![int(-2)],
+                vec![int(i64::MIN)],
+            ],
+            vec![vec![uint(7), uint(2)], vec![uint(8), uint(4)]],
+        ] {
+            let expected =
+                Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect());
+            assert_eq!(memo_row_keys(&paths), expected);
         }
     }
 
