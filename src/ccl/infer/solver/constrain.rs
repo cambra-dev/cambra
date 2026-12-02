@@ -14,7 +14,7 @@
 // hazard therefore doesn't apply here.
 #![allow(clippy::mutable_key_type)]
 
-use crate::ccl::capabilities::{Capabilities, Filter, LocatedCapability, Repr};
+use crate::ccl::capabilities::{Capabilities, Filter, KeyTransport, LocatedCapability, Repr};
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::nominal::{Variance, sides};
 use std::collections::HashMap;
@@ -674,16 +674,10 @@ pub fn constrain_subtype_discharged_in(
     solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope))
 }
 
-/// `domain`, the domain of a function binding the parameter list `from`, with its parameters
-/// named as `to` names them: each component's name and each reference to it, so it meets a
-/// domain under `to`'s names component by component. `None` unless both are parameter lists of
-/// one length over a dependent tuple.
-fn onto_parameter_names(
-    solver: &mut Solver,
-    domain: &Type,
-    from: &FunBinder,
-    to: &FunBinder,
-) -> Option<Type> {
+/// Relabel a parameter-list domain's binders to those of another list. Return the
+/// renames separately: the constraint edge must carry them to live variables as well as
+/// to the terms in a parameter's type.
+fn onto_parameter_names(domain: &Type, from: &FunBinder, to: &FunBinder) -> Option<(Type, Subst)> {
     let (FunBinder::Parameters(from), FunBinder::Parameters(to)) = (from, to) else {
         return None;
     };
@@ -702,17 +696,15 @@ fn onto_parameter_names(
             (Some(from), Some(to)) if from != to => s.extended_rename(from, to),
             _ => s,
         });
-    Some(Type::DepTuple(
-        components
-            .iter()
-            .zip(to)
-            .map(|((name, ty), to)| {
-                (
-                    to.clone().or_else(|| name.clone()),
-                    renames.apply_type_in(solver, ty),
-                )
-            })
-            .collect(),
+    Some((
+        Type::DepTuple(
+            components
+                .iter()
+                .zip(to)
+                .map(|((name, ty), to)| (to.clone().or_else(|| name.clone()), ty.clone()))
+                .collect(),
+        ),
+        renames,
     ))
 }
 
@@ -820,11 +812,9 @@ fn witness_instantiation(
     out
 }
 
-/// The substitution a kind edge is recorded under, at the end whose function is read under
-/// `own` across an edge to `far` read under `far_subst`: what the type bound recorded at that
-/// end renders, `Bound::edge(own, far, far_subst)`, so a sum's candidates read across the edge
-/// are read as the bound's content is ([`FunKindVar::record_under`]).
-fn kind_edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
+/// The substitution from the far side of an edge to the holder's frame, as the type bound
+/// renders it. Function kinds and capability keys use the same correspondence.
+fn edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
     if own.is_id() && far_subst.is_id() {
         return Subst::id();
     }
@@ -844,6 +834,8 @@ fn constrain_capabilities(
     solver: &mut Solver,
     e0: &Capabilities,
     e1: &Capabilities,
+    sl: &Subst,
+    sr: &Subst,
     cache: &ConstrainCache,
 ) {
     if !cache.relates_capabilities {
@@ -852,20 +844,30 @@ fn constrain_capabilities(
     match (e0.repr(), e1.repr()) {
         // Each label crossing the edge entered at the value's node: an argument passed where
         // a written function type bounds it is where a label beyond the bound is reported.
-        (Repr::Var(v0), Repr::Var(v1)) => v1.flows_from(
-            solver,
-            v0,
-            Filter {
-                at: match cache.origins.0 {
-                    Some(Origin::Node(node)) => Some(node),
-                    _ => None,
+        (Repr::Var(v0), Repr::Var(v1)) => {
+            let keys = KeyTransport::edge(sl, sr, |name| v1.binds_key(name));
+            v1.flows_from(
+                solver,
+                v0,
+                Filter {
+                    at: match cache.origins.0 {
+                        Some(Origin::Node(node)) => Some(node),
+                        _ => None,
+                    },
+                    keys,
+                    ..Filter::default()
                 },
-                ..Filter::default()
-            },
-        ),
+            );
+        }
         (Repr::Known(set), Repr::Var(v1)) => {
+            let filter = Filter {
+                keys: KeyTransport::edge(sl, sr, |name| v1.binds_key(name)),
+                ..Filter::default()
+            };
             for item in set.items() {
-                v1.record(solver, LocatedCapability { item, at: None });
+                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                    v1.record(solver, item);
+                }
             }
         }
         // A known set is a type the compiler built or materialized, which bounds nothing: a
@@ -912,18 +914,18 @@ fn constrain_fun_kind(
         // kind"). Recording one side leaves the other reading nothing, so a pin that
         // reaches either end after the edge is drawn never crosses it.
         (FunKind::Var(v0), FunKind::Var(v1)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v0.record_under(solver, k1.clone(), false, edge_subst);
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v1.record_under(solver, k0.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v0.record_under(solver, k1.clone(), false, transport);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v1.record_under(solver, k0.clone(), true, transport);
         }
         (FunKind::Var(v), other) if matches!(k0, FunKind::Var(_)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v.record_under(solver, other.clone(), false, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v.record_under(solver, other.clone(), false, transport);
         }
         (other, FunKind::Var(v)) => {
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v.record_under(solver, other.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v.record_under(solver, other.clone(), true, transport);
         }
         // Both concrete: a compute function is not a collection, a plain collection is not a sum —
         // entering one is a term — and two sums of different width are two types. Nothing
@@ -1995,7 +1997,7 @@ fn constrain_go_impl(
             if n0.parameter_count() != n1.parameter_count() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            constrain_capabilities(solver, e0, e1, cache);
+            constrain_capabilities(solver, e0, e1, sl, sr, cache);
             // **Binders correspond by position across this edge.** A sum's binders are its
             // kind's positions, so position `i` of one side is position `i` of the other,
             // and the edge carries that correspondence in its own substitution — the Σ
@@ -2230,9 +2232,15 @@ fn constrain_go_impl(
                     // Two parameter lists correspond parameter by parameter, as their results do:
                     // the left's domain is read under the right's names, so a later parameter
                     // reads an earlier one in the frame the right's arguments are discharged in.
-                    let d0_aligned = onto_parameter_names(solver, d0, n0, n1);
-                    let d0 = d0_aligned.as_ref().unwrap_or(&**d0);
-                    cache.swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    if let Some((d0_aligned, renames)) = onto_parameter_names(d0, n0, n1) {
+                        let domain_sl = Subst::then(solver, &renames, sl);
+                        cache.swapped(|cache| {
+                            constrain_go(solver, d1, &d0_aligned, sr, &domain_sl, cache, scope)
+                        })?;
+                    } else {
+                        cache
+                            .swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    }
                 }
                 let entered = cache.codomain_binders.len();
                 cache
@@ -2714,12 +2722,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        other.record_under(solver, mine.clone(), true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        other.record_under(solver, mine.clone(), true, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        v.record_under(solver, k, false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        v.record_under(solver, k, false, transport);
                     }
                 }
                 lows
@@ -2821,12 +2829,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        other.record_under(solver, mine.clone(), false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        other.record_under(solver, mine.clone(), false, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        v.record_under(solver, k, true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        v.record_under(solver, k, true, transport);
                     }
                 }
                 ups

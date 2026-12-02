@@ -1483,6 +1483,42 @@ impl FunBinder {
         }
     }
 
+    /// The canonical reference to a named parameter of this binder.
+    pub(crate) fn reference(
+        &self,
+        name: &crate::ccl::Name,
+        depth: u32,
+    ) -> Option<crate::ccl::Name> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::Whole(n) if n == name => Some(Name::pi_bound(depth, n)),
+            FunBinder::Parameters(names) => names
+                .iter()
+                .position(|n| n.as_ref() == Some(name))
+                .map(|i| Name::pi_component(depth, i as u32, name)),
+            _ => None,
+        }
+    }
+
+    /// The parameters' canonical references paired with their names, if named.
+    pub(crate) fn parameter_refs(&self) -> Vec<(Option<&crate::ccl::Name>, crate::ccl::Name)> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::None => vec![(None, Name::pi_bound_bare(0))],
+            FunBinder::Whole(n) => vec![(Some(n), Name::pi_bound(0, n))],
+            FunBinder::Parameters(names) => names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        n.as_ref(),
+                        Name::pi_component(0, i as u32, n.as_ref().unwrap_or(&Name::raw("_"))),
+                    )
+                })
+                .collect(),
+        }
+    }
+
     /// The names a [`FunBinder::Parameters`] gives its parameters.
     pub fn parameters(&self) -> Option<&[Option<crate::ccl::Name>]> {
         match self {
