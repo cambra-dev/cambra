@@ -534,7 +534,8 @@ pub(super) fn lower_def_declared(
             *span,
             format!(
                 "type parameter `{}` appears in no parameter's annotation and in no determined \
-                 type parameter's bound, so no call's arguments determine it",
+                 type parameter's bound, and no determined type is stated below it, so no \
+                 call's arguments determine it",
                 d.param.spelling
             ),
         ));
@@ -669,6 +670,16 @@ fn imply_declaration_requirements(
                 param: Rc::clone(&renames[&m.param.id]),
                 kind: m.kind.map_children(|t| respell(t, &renames)),
                 bound_at: m.bound_at,
+                lower: m
+                    .lower
+                    .iter()
+                    .map(|(t, at)| (respell(t, &renames), *at))
+                    .collect(),
+                upper: m
+                    .upper
+                    .iter()
+                    .map(|(t, at)| (respell(t, &renames), *at))
+                    .collect(),
             });
         }
         requires.extend(
@@ -682,8 +693,10 @@ fn imply_declaration_requirements(
 
 /// The type parameters a call's arguments determine (`docs/chl-spec.md`, "Type
 /// parameters"): `determined`, those the parameters' types name, then, until nothing is
-/// added, those in the bound or the family's index types of a determined one of `params`, and
-/// the associated types of each requirement whose operands are all determined.
+/// added, those in a bound, stated or not, or the family's index types of a determined one of
+/// `params`, each
+/// one whose lower bounds are all determined, which stands for their join, and the associated
+/// types of each requirement whose operands are all determined.
 pub(super) fn determined_params(
     mut determined: HashSet<crate::ccl::ty::TypeParamId>,
     params: &[crate::ccl::ty::PolyParam],
@@ -693,8 +706,21 @@ pub(super) fn determined_params(
         let before = determined.len();
         for p in params {
             if determined.contains(&p.param.id) {
-                for t in p.kind.children() {
+                for t in p
+                    .kind
+                    .children()
+                    .iter()
+                    .chain(p.upper.iter().map(|(t, _)| t))
+                {
                     collect_params(t, &mut determined);
+                }
+            } else if !p.lower.is_empty() {
+                let mut in_lower = HashSet::new();
+                for (t, _) in &p.lower {
+                    collect_params(t, &mut in_lower);
+                }
+                if in_lower.is_subset(&determined) {
+                    determined.insert(p.param.id);
                 }
             }
         }

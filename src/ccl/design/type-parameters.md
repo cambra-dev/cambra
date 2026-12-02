@@ -33,6 +33,11 @@ type, both in `ccl/ty.rs`:
 - A `PolyType` holds its parameters in declaration order, each a `PolyParam` (a declared
   `TypeParam` and its kind); its `requires` clause, each requirement a `TraitRequirement` (a
   trait, its operand types and the types its associated types are, by name); and its body.
+- A type parameter's **lower bounds** are the types its `requires` clause states below it,
+  `L <: P` (`PolyParam::lower`), and its **upper bounds** the types the clause states above it
+  beside its bound, `P <: U` (`PolyParam::upper`). Each names only the parameters before `P`, and
+  the opened parameter carries them normalized, as it carries its bound (`TypeParam::lower`,
+  `TypeParam::upper`).
 - An associated type of a requirement the clause names, `a::Output` under
   `requires a: Addable(T, T)`, is a **member parameter**: a parameter of the `PolyType`, spelled
   `a::Output`, that the requirement's associated type is, and that a bound in the clause,
@@ -221,21 +226,33 @@ type.
 | Constraint | Holds when |
 | --- | --- |
 | `𝑃 <: 𝑃` | always (the identity short-circuit) |
-| `𝑃 <: 𝑈`, `𝑈` not a variable | `𝑃` has a bound `𝐵` and `𝐵 <: 𝑈` |
+| `𝑃 <: 𝑈`, `𝑈` not a variable | `𝐵 <: 𝑈` for `𝑃`'s bound or one of its upper bounds `𝐵`, the first that holds |
+| `𝑋 <: 𝑃`, `𝑃` with lower bounds | `𝑋 <: 𝐿` for one of `𝑃`'s lower bounds `𝐿`, the first that holds, or `𝑋` is a parameter whose bound chain reaches `𝑃` |
 | `𝑄 <: 𝑃`, `𝑄` another parameter | `𝑄`'s bound chain reaches `𝑃` |
-| `𝑋 <: 𝑃`, `𝑋` concrete | never |
+| `𝑋 <: 𝑃`, `𝑋` concrete | never, unless `𝑃`'s lower bounds hold `𝑋` |
 | a variable against `𝑃` | the existing variable arms |
 
-The bound rule is placed after the variable arms and before the refinement arm, so
-`𝑃 <: {Int | 𝑝}` reaches `𝑃`'s bound. `𝑃 <: {𝑃 | 𝑝}` stays in the refinement arm, which has no SMT
+The bound and lower-bound rules are placed after the variable arms and before the refinement arm,
+so `𝑃 <: {Int | 𝑝}` reaches `𝑃`'s bound and `Int@1 <: 𝑃` under `Int <: 𝑃` reaches the
+refinement arm through `𝑃`'s lower bound. `𝑃 <: {𝑃 | 𝑝}` stays in the refinement arm, which has no SMT
 sort for a parameter and fails.
 
 `compact` treats a parameter as an atom (`AtomKey::Param`), so a parameter beside another
 contribution at one position would collide as two bases do. `relate_params_by_bounds` orders them
 through the bounds, before the position materializes:
 
-- Of two parameters a bound chain relates, the join keeps the higher and the meet the lower: under
-  `𝑈 <: 𝑇` the join of `𝑇` and `𝑈` is `𝑇`.
+- Of two parameters a bound chain or a stated bound relates, the join keeps the higher and the
+  meet the lower: under `𝑈 <: 𝑇` the join of `𝑇` and `𝑈` is `𝑇`, whether `𝑈`'s bound, `𝑈`'s upper
+  bounds or `𝑇`'s lower bounds state it.
+- A join with no other answer is the least parameter stated above every contribution: each
+  parameter contribution among `𝑃`'s lower bounds or below one, and the rest below one up to
+  refinements. Under `A <: 𝐵, Int <: 𝐵`, the join of `A` and `Int@1` is `𝐵`. The candidates are the
+  parameters with stated bounds the run opened or re-minted (`Solver::stated_params`), since the
+  join is the least type above the contributions wherever the position flows, and simplification
+  may have merged away the variable a parameter bounds. Refinements are set aside because the
+  merge keeps only those every contribution carries; each value reaching the position met the
+  parameter's lower bounds when its edge was drawn. A meet is dually the greatest parameter stated
+  below every demand.
 - A meet keeps a parameter whose bound chain reaches a type below the other contributions: the meet
   of `𝑇 <: {at: Int, sku: String}` and `{at: Int}` is `𝑇`.
 - Otherwise a bounded parameter is widened to its bound and the position merges without it, since a
@@ -350,6 +367,13 @@ parameters join its head's variables (`TraitInstance::params`), with their bound
 `TraitInstance::bounds`, which selection checks against the condition's settled associated types.
 `lower_requirements` lowers a clause that names none, an instance function's restated one.
 
+A subtype item outside `forall` bounds a type parameter of the definition (`bound_type_param`):
+`L <: P` adds `L` to `P`'s lower bounds, and `P <: U` gives an unbounded `P` the kind
+`SubtypesOf(U)` and adds `U` to a bounded `P`'s upper bounds. Between two parameters the later one
+is `P`. Either side naming a parameter declared at or after `P`, a hole, and an item bounding no
+type parameter are refused. A function type's clause parses the item too,
+and `split_forall_clause` moves it to the `forall` it belongs to.
+
 - **Products of one shape** are read through the product rule, the one instance a product
   satisfies the trait by: the requirement states the trait of each field's components, paired by
   field name. `Equatable({T, U}, {V, W})` lowers to `Equatable(T, V)` and `Equatable(U, W)`.
@@ -366,7 +390,7 @@ is refused until
 [chl-spec.md, "8.7 Transactions as contextual parameters"](../../../docs/chl-spec.md#87-transactions-as-contextual-parameters)
 is implemented. For the check that every parameter is determined, a member parameter of a
 requirement whose operands are determined counts as determined, and so does a parameter a hole in
-a member's bound became.
+a member's bound became, and a parameter whose lower bounds name only determined parameters.
 
 ### Bounded associated types
 
@@ -412,7 +436,8 @@ freshens the body, the bounds and the `requires` clause through one copy (`Insta
    suspension receives reach the variable through the rename. A function whose codomain holds an
    application is freshened with the codomain opened at its binder, so the terms name it.
 2. For each parameter with bound `𝐵`, the arm records `𝛼 <: 𝐵[𝛼/𝑃]`, the bound freshened through
-   the same cache.
+   the same cache, `𝛼 <: 𝑈[𝛼/𝑃]` for each of its upper bounds `𝑈`, and `𝐿[𝛼/𝑃] <: 𝛼` for each of
+   its lower bounds `𝐿`.
 3. For each requirement of the scheme's `requires` clause, the arm calls `require_trait` over the
    substituted operands, then records `𝑜 <: 𝛼ₒ` from the obligation's associated variable `𝑜` to
    the substituted associated type. A quantified requirement is renamed to binders of the use's
@@ -435,7 +460,7 @@ whose it is, relative to the cutoff:
 | Parameter | Freshened to |
 | --- | --- |
 | at the cutoff's next level: the specialized binding's own | a fresh variable at that level |
-| deeper: a definition's nested in the clone | a new `TypeParam`, at the same level and with its bound freshened |
+| deeper: a definition's nested in the clone | a new `TypeParam`, at the same level and with its bound and stated bounds freshened |
 | at or below the cutoff: an enclosing definition's | itself |
 
 The clone's pin against the use's instantiation type ties each fresh variable to the use's types
@@ -450,7 +475,8 @@ a bound, as for a parameter `x <: T`, the variable takes the types flowing in th
 parameter. No per-use table is kept: cloning re-mints node identities, so a table keyed by a use's
 `NodeId` would miss the uses inside a clone.
 
-Each of the binding's own parameters with a bound is below it in the clone, `𝛼 <: 𝐵[𝛼/𝑃]`, as at an
+Each of the binding's own parameters with a bound is below it in the clone, `𝛼 <: 𝐵[𝛼/𝑃]`, below
+each of its upper bounds, and above each of its lower bounds, `𝐿[𝛼/𝑃] <: 𝛼`, as at an
 instantiation. The definition checked alone discharges an edge through a parameter's bound without
 naming the parameter: `a.at` on `a: T` with `T <: {at: B}` relates `B` to the projection and not
 `T`. A parameter that stands only in another's bound, `B` there, reaches the use's types through

@@ -4241,7 +4241,23 @@ impl Typing for InferCtx {
                 }
                 self.normalize_annotation(&b)
             });
-            let opened = crate::ccl::ty::TypeParam::opened_family(
+            // Each type the clause states below and above the parameter, typed and normalized as
+            // its bound is. Each names only the parameters before this one, which are open.
+            let mut stated = |types: &[(Type, Option<chl_parser::ast::Span>)]| {
+                types
+                    .iter()
+                    .map(|(t, at)| {
+                        let mut t = t.clone();
+                        if let Err(e) = self.type_annotation_predicates(&mut t) {
+                            failed.get_or_insert(e);
+                        }
+                        (self.normalize_annotation(&t), *at)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lower = stated(&p.lower);
+            let upper = stated(&p.upper);
+            let mut opened = crate::ccl::ty::TypeParam::opened_family(
                 p.param.spelling.clone(),
                 self.level,
                 bound.clone(),
@@ -4249,6 +4265,25 @@ impl Typing for InferCtx {
                 p.param.arity,
             )
             .with_clause_except(p.param.clause_except.clone());
+            // A type stated below the parameter is below each type above it, or no use could
+            // satisfy both.
+            for above in bound.iter().chain(upper.iter().map(|(u, _)| u)) {
+                for (l, _) in &lower {
+                    if let Err(e) = self.require_sub(l, above, &|| {
+                        format!(
+                            "a type the `requires` clause states below `{}`, which a type above \
+                             it does not hold",
+                            p.param.spelling
+                        )
+                    }) {
+                        failed.get_or_insert(e);
+                    }
+                }
+            }
+            crate::ccl::ty::TypeParam::set_stated(&mut opened, lower.clone(), upper.clone());
+            if !lower.is_empty() || !upper.is_empty() {
+                self.solver.stated_params.push(Rc::clone(&opened));
+            }
             // A parameter standing for a clause opens to a capability variable holding a capability
             // that names it rigidly, as an opened type parameter stands for itself: the body
             // is checked against what any use passes. Instantiation drops the capability, so a
@@ -4298,14 +4333,19 @@ impl Typing for InferCtx {
             }
             self.opened_params
                 .push((p.param.id, Type::Param(Rc::clone(&opened))));
-            params.push(match &p.kind {
+            let mut opened = match &p.kind {
                 crate::ccl::ty::TypeKind::Family { .. } => crate::ccl::ty::PolyParam {
                     param: opened,
                     kind: p.kind.map_children(|t| self.normalize_annotation(t)),
                     bound_at: p.bound_at,
+                    lower: Vec::new(),
+                    upper: Vec::new(),
                 },
                 _ => crate::ccl::ty::PolyParam::with_bound(opened, bound, p.bound_at),
-            });
+            };
+            opened.lower = lower;
+            opened.upper = upper;
+            params.push(opened);
         }
         if let Some(e) = failed {
             return Err(e);

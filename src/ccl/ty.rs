@@ -2134,6 +2134,13 @@ pub struct TypeParam {
     /// Whether lowering made the parameter for a `_` in a written bound, so no source spells it
     /// ([`TypeParam::anonymous`]).
     pub anonymous: bool,
+    /// For an opened parameter, each type its `requires` clause states below it, `L <: P`,
+    /// normalized at its level, with where it was written ([`PolyParam::lower`]).
+    pub lower: Vec<(Type, Option<chl_parser::ast::Span>)>,
+    /// For an opened parameter, each type its `requires` clause states above it beside its
+    /// bound, `P <: U`, normalized at its level, with where it was written
+    /// ([`PolyParam::upper`]).
+    pub upper: Vec<(Type, Option<chl_parser::ast::Span>)>,
 }
 
 impl TypeParam {
@@ -2174,6 +2181,8 @@ impl TypeParam {
             arity: 0,
             clause_except: except,
             anonymous: false,
+            lower: Vec::new(),
+            upper: Vec::new(),
         })
     }
 
@@ -2201,6 +2210,8 @@ impl TypeParam {
             arity,
             clause_except: Default::default(),
             anonymous: false,
+            lower: Vec::new(),
+            upper: Vec::new(),
         })
     }
 
@@ -2217,6 +2228,8 @@ impl TypeParam {
             arity,
             clause_except: Default::default(),
             anonymous: false,
+            lower: Vec::new(),
+            upper: Vec::new(),
         })
     }
 
@@ -2249,6 +2262,8 @@ impl TypeParam {
             arity,
             clause_except: Default::default(),
             anonymous: false,
+            lower: Vec::new(),
+            upper: Vec::new(),
         })
     }
 
@@ -2272,7 +2287,22 @@ impl TypeParam {
             arity: self.arity,
             clause_except: except,
             anonymous: self.anonymous,
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
         })
+    }
+
+    /// `param`, an opened parameter no type holds yet, with `lower` and `upper` as the types its
+    /// `requires` clause states below and above it.
+    pub fn set_stated(
+        param: &mut Rc<TypeParam>,
+        lower: Vec<(Type, Option<chl_parser::ast::Span>)>,
+        upper: Vec<(Type, Option<chl_parser::ast::Span>)>,
+    ) {
+        let param = Rc::get_mut(param)
+            .expect("a parameter's stated bounds are set before any type holds it");
+        param.lower = lower;
+        param.upper = upper;
     }
 
     /// The level an opened parameter sits at.
@@ -2716,7 +2746,8 @@ impl PolyType {
     /// type, `a: Addable(T, T), a::Output <: T`. One standing for a member parameter is
     /// bounded as that parameter is, and unbounded writes nothing; any other is bounded by
     /// the type it is. A requirement with associated types and no member parameter, as an
-    /// inferred one, is named `r`, numbered apart from the clause's other names.
+    /// inferred one, is named `r`, numbered apart from the clause's other names. Each
+    /// parameter's stated bounds follow, `P <: U` and `L <: P`.
     pub fn requires_text(&self, mut write: impl FnMut(&Type) -> String) -> Vec<String> {
         let member_binder = |r: &TraitRequirement| {
             let members = r
@@ -2812,15 +2843,30 @@ impl PolyType {
                 items.push(format!("forall ({}) {body}", binders.join(", ")));
             }
         }
+        // Then each type a parameter's clause states above it, `P <: U`, and below it, `L <: P`.
+        for p in &self.params {
+            let param = Type::Param(Rc::clone(&p.param));
+            for (upper, _) in &p.upper {
+                items.push(format!("{} <: {}", write(&param), write(upper)));
+            }
+            for (lower, _) in &p.lower {
+                items.push(format!("{} <: {}", write(lower), write(&param)));
+            }
+        }
         items
     }
 
-    /// Every type this `Poly` holds: each kind's in declaration order, each
+    /// Every type this `Poly` holds: each kind's and lower bounds' in declaration order, each
     /// requirement's operands and associated types, then the body.
     pub fn types(&self) -> impl Iterator<Item = &Type> {
         self.params
             .iter()
-            .flat_map(|p| p.kind.children())
+            .flat_map(|p| {
+                p.kind
+                    .children()
+                    .iter()
+                    .chain(p.lower.iter().chain(&p.upper).map(|(t, _)| t))
+            })
             .chain(
                 self.requires
                     .iter()
@@ -2833,7 +2879,12 @@ impl PolyType {
     pub fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         self.params
             .iter_mut()
-            .flat_map(|p| p.kind.children_mut())
+            .flat_map(|p| {
+                p.kind
+                    .children_mut()
+                    .iter_mut()
+                    .chain(p.lower.iter_mut().chain(p.upper.iter_mut()).map(|(t, _)| t))
+            })
             .chain(self.requires.iter_mut().flat_map(|r| {
                 let r = Rc::make_mut(r);
                 r.args.iter_mut().chain(r.assoc.iter_mut().map(|(_, t)| t))
@@ -2852,6 +2903,8 @@ impl PolyType {
                     param: Rc::clone(&p.param),
                     kind: p.kind.map_children(&mut f),
                     bound_at: p.bound_at,
+                    lower: p.lower.iter().map(|(t, at)| (f(t), *at)).collect(),
+                    upper: p.upper.iter().map(|(t, at)| (f(t), *at)).collect(),
                 })
                 .collect(),
             requires: self
@@ -2880,11 +2933,25 @@ pub struct PolyParam {
     pub kind: TypeKind,
     /// Where the bound was written.
     pub bound_at: Option<chl_parser::ast::Span>,
+    /// Each type the `requires` clause states below the parameter, `L <: P`, with where it was
+    /// written: a value of `L` stands where a `P` is expected, and each use's type for `P` is
+    /// above it (`docs/chl-spec.md`, "Trait requirements"). Each names only the parameters
+    /// before this one.
+    pub lower: Vec<(Type, Option<chl_parser::ast::Span>)>,
+    /// Each type the `requires` clause states above the parameter beside the bound its kind
+    /// gives it, `P <: U`, with where it was written: the parameter is below each, as below its
+    /// bound. Each names only the parameters before this one.
+    pub upper: Vec<(Type, Option<chl_parser::ast::Span>)>,
 }
 
 impl PartialEq for PolyParam {
     fn eq(&self, other: &Self) -> bool {
-        self.param == other.param && self.kind == other.kind
+        self.param == other.param
+            && self.kind == other.kind
+            && self.lower.len() == other.lower.len()
+            && self.lower.iter().zip(&other.lower).all(|(a, b)| a.0 == b.0)
+            && self.upper.len() == other.upper.len()
+            && self.upper.iter().zip(&other.upper).all(|(a, b)| a.0 == b.0)
     }
 }
 impl Eq for PolyParam {}
@@ -2892,6 +2959,9 @@ impl std::hash::Hash for PolyParam {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.param.hash(state);
         self.kind.hash(state);
+        for (t, _) in self.lower.iter().chain(&self.upper) {
+            t.hash(state);
+        }
     }
 }
 
@@ -2906,6 +2976,8 @@ impl PolyParam {
             param,
             kind: bound.map_or(TypeKind::Type, |b| TypeKind::SubtypesOf(Box::new(b))),
             bound_at,
+            lower: Vec::new(),
+            upper: Vec::new(),
         }
     }
 

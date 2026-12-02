@@ -711,6 +711,8 @@ fn lower_decl_requirements(
                 TypeKind::family(head.family_domains(i).to_vec(), None)
             },
             bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
         })
         .collect();
     if decl.requires.is_empty() {
@@ -1864,6 +1866,8 @@ fn bind_function_of(
                     param: Rc::clone(p),
                     kind: TypeKind::Type,
                     bound_at: None,
+                    lower: Vec::new(),
+                    upper: Vec::new(),
                 })
                 .collect(),
             Vec::new(),

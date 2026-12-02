@@ -1712,6 +1712,8 @@ fn quantified(
             param,
             kind,
             bound_at: None,
+            lower: Vec::new(),
+            upper: Vec::new(),
         });
     }
     let body = drop_facts_naming(&body, out_of_scope, at)?;
@@ -2303,6 +2305,8 @@ fn close_type(ty: &mut Type, declared: &HashMap<TypeParamId, crate::ccl::ty::Pol
                         None => crate::ccl::ty::TypeKind::Type,
                     },
                     bound_at: None,
+                    lower: Vec::new(),
+                    upper: Vec::new(),
                 })
         })
         .collect();
@@ -2348,6 +2352,16 @@ fn params_renamed_apart(
                     None => q.kind.clone(),
                 },
                 bound_at: q.bound_at,
+                lower: q
+                    .lower
+                    .iter()
+                    .map(|(t, at)| (substitute(t, &fresh), *at))
+                    .collect(),
+                upper: q
+                    .upper
+                    .iter()
+                    .map(|(t, at)| (substitute(t, &fresh), *at))
+                    .collect(),
             }
         })
         .collect();

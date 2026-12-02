@@ -411,6 +411,10 @@ impl Printer<'_, '_> {
         // parenthesized where they follow.
         let closed = !family_bounds.is_empty()
             || !poly.requires.is_empty()
+            || poly
+                .params
+                .iter()
+                .any(|p| !p.lower.is_empty() || !p.upper.is_empty())
             || !self
                 .with_ctx(|ctx| ctx.clauses(Vec::new(), &capabilities))
                 .is_empty();

@@ -3470,7 +3470,7 @@ count([Bag::new(box([1, 2])), Bag::new(box([3]))])   # 6
 
 **[Planned]** — a bound that reads a `forall`'s binder,
 `requires forall (k: K) V(k) <: {Int where _ <= k}`, or `i::Elements <: {Int where _ <= k} |=> _`;
-and a subtype requirement on anything but a family parameter's or a named requirement's values.
+and a type stated below an associated type, `Int <: a::Output`.
 
 **[Open]** — reading an instance a requirement under `forall` names outside that `forall`:
 `i::elements(grp)` in the body names an instance for each value of `k`, and which `k` a call
@@ -4228,8 +4228,10 @@ first("a", "b")   # T = String
   component in an otherwise positional call, which
   [3.8 Function calls](#38-function-calls) leaves open.
 - **Every type parameter is determined by the arguments.** It appears in a value parameter's
-  annotation, or in the bound of a determined type parameter, or it is the associated type of a
-  requirement whose other positions are determined
+  annotation, or in a bound of a determined type parameter, written in the parameter list or
+  stated in the `requires` clause, or it is the associated type of a
+  requirement whose other positions are determined, or the `requires` clause states only
+  determined types below it, whose join it then is
   ([Trait requirements](#trait-requirements)). Any other type parameter is an
   error at the definition. In `def stamp(B, T <: {at: B}, a: T) => {B, T}`, `a` determines `T`
   and `T`'s bound determines `B`.
@@ -4324,6 +4326,7 @@ nothing and takes neither clause.
 ```ebnf
 requires_clause ::= "requires" requirement ( "," requirement )*
 requirement     ::= [ ident ":" ] trait_type | ident "::" Ident "<:" expression
+                 | expression "<:" expression
                  | "OrderableIfRequiredBy" "(" expression "," effect_clause ")"
 effect_clause   ::= "nothing" | causes_item ( "," causes_item )* [ except_causes ]
 trait_type      ::= trait_name [ "(" expression ( "," expression )* ")" ]
@@ -4387,6 +4390,23 @@ instance ([Equality and order](#equality-and-order)).
   under `requires a: Addable(T, T), a::Output <: T` is a `T`. A call whose instance's `Output` is
   not below `T` is rejected at the call. A bound no instance's associated type meets is an error
   at the bound.
+- **A clause bounds a type parameter.** `L <: P`, with `P` a type parameter of the definition,
+  states `L` below `P`: the body uses a value of `L` as a `P`, and a call whose type for `P` is
+  not above `L` is rejected at the call. `P <: U` states `P` below `U`, as `P <: U` in the
+  parameter list does. A parameter bounded more than once is below each bound, and the body uses
+  its value as any of them. Between two parameters, `A <: B` bounds the one declared later, and
+  each bound names only the parameters declared before the one it bounds. A type stated below a
+  parameter is below each type above it, or the clause is an error. A subtype requirement that
+  bounds no type parameter, and is not a family's under `forall`
+  ([Family parameters](#family-parameters)), is an error.
+
+  ```python
+  def pick(A, B, x: A, c: Bool) => B requires A <: B, Int <: B:
+      x if c else 1
+
+  pick(2, True) + pick(5, False)   # 3: each call's B is the join of its A and Int
+  pick("a", True)                  # rejected: String and Int have no join
+  ```
 - **A trait's bound holds of its associated type in every requirement.** Where the trait declares
   one with a bound ([Declaring a trait](#declaring-a-trait)), a requirement's associated type is
   below that bound at the requirement's operands, unless the clause bounds it itself. A
