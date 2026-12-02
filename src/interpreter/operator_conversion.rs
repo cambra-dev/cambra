@@ -5399,9 +5399,6 @@ fn build_nested_induction_store(
         )),
         CurryLevel::new(standing.len()),
     ));
-    // What a nested body takes beside its slots is the **whole pair** `(ᴘ, Pos)`, which is
-    // what elimination gave it and what the seed is a morphism of — not `ᴘ` alone.
-    let enclosing_extent = pairs.tiling().deepest_values().extent();
     let pairs_fan = Arc::new(FanOut::new(Arc::new(Memo::new(pairs))));
     // The driver takes the source **curried**, one inner collection per enclosing position,
     // because that is where per-row completeness is stated: the outer level's
@@ -5490,13 +5487,8 @@ fn build_nested_induction_store(
     // The two things a nested drive adds: the enclosing parameter its body takes, and
     // where each accumulator restarts at an enclosing position boundary. The positions it
     // sequences are the inner half of the pair domain.
-    let (nested, positions) = InductionDriver::nested_parts(
-        pairs_fan.slot(),
-        seed_ops,
-        standing,
-        enclosing_extent,
-        &pair_domain,
-    );
+    let (nested, positions) =
+        InductionDriver::nested_parts(pairs_fan.slot(), seed_ops, standing, &pair_domain);
     let driver = InductionDriver::new(
         fan.recurrence_slot(),
         nested_source,

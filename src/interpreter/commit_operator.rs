@@ -5530,7 +5530,7 @@ impl DriverWindow {
                             });
                             enclosing
                         }),
-                        &Tiling::from_extent(&n.param),
+                        &n.param,
                     ),
                 ),
                 (tuple_field(1), slots),
@@ -5897,7 +5897,6 @@ impl InductionDriver {
         pairs_op: std::sync::Arc<dyn TileOperator>,
         reseed_ops: Vec<std::sync::Arc<dyn TileOperator>>,
         standing: Vec<Extent>,
-        enclosing_extent: Extent,
         pair_domain: &Extent,
     ) -> (NestedDrive<std::sync::Arc<dyn TileOperator>>, Extent) {
         let (rows, inner) = split_pair_domain(pair_domain).unwrap_or_else(|| {
@@ -5906,7 +5905,7 @@ impl InductionDriver {
         let nested = NestedDrive {
             body: NestedBody {
                 rows: [standing.as_slice(), std::slice::from_ref(&rows)].concat(),
-                param: enclosing_extent,
+                param: pairs_op.tiling().deepest_values().clone(),
             },
             // Cached until they notify: these are read once per position, and the laps of
             // every enclosing level multiply. Unlike the source, nothing reads their
@@ -7490,7 +7489,7 @@ pub struct NestedBody {
     /// which a nest deeper than two has. Depth lives in this list's length and nowhere in the code that walks it.
     pub rows: Vec<Extent>,
     /// The enclosing parameter `(ᴘ, Pos)` the body takes beside its slots.
-    pub param: Extent,
+    pub param: Tiling,
 }
 
 /// A **nested** writer's body takes `((ᴘ, Pos), slots)` where a top-level one takes
@@ -7498,11 +7497,11 @@ pub struct NestedBody {
 /// parameter elimination gave it keeps the enclosing pair, so nothing is rewritten and
 /// each level's body is exactly what the level above produced. This is that wrap, and
 /// `None` is the top-level case.
-fn wrap_enclosing_tiling(enclosing: Option<&Extent>, slots: Tiling) -> Tiling {
+fn wrap_enclosing_tiling(enclosing: Option<&Tiling>, slots: Tiling) -> Tiling {
     match enclosing {
         None => slots,
-        Some(ext) => Tiling::Record(HashMap::from([
-            (tuple_field(0), Tiling::from_extent(ext)),
+        Some(param) => Tiling::Record(HashMap::from([
+            (tuple_field(0), param.clone()),
             (tuple_field(1), slots),
         ])),
     }
@@ -12984,7 +12983,6 @@ mod tests {
                 ))),
             })],
             Vec::new(),
-            value_extent(),
             &pair_extent,
         );
         let driver = Arc::new(InductionDriver::new(
@@ -13109,7 +13107,6 @@ mod tests {
                 tile: Arc::new(RwLock::new(reseed)),
             })],
             Vec::new(),
-            value_extent(),
             &pair_extent,
         );
         let driver = Arc::new(InductionDriver::new(
