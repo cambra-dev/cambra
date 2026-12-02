@@ -1,13 +1,17 @@
 name: Rust toolchain
 description: >-
-  The setup every Rust gate shares: the pinned stable toolchain, the Cargo build
-  cache, and the z3 binary refinement subtyping shells out to.
+  The setup every Rust gate shares: the pinned stable toolchain and the Cargo
+  build cache, plus, on request, the z3 binary the solver cross-check runs.
 
 inputs:
   cache-key:
     description: Override the job-based Cargo cache key.
     required: false
     default: ""
+  z3:
+    description: Install z3, for a job that runs the `z3-cross-check` feature.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -31,15 +35,13 @@ runs:
         shared-key: ${{ inputs.cache-key }}
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
-    # The refinement-entailment fallback shells out to a `z3` subprocess
-    # (`easy_smt::ContextBuilder::with_z3_defaults` in
-    # `src/ccl/infer/solver/smt.rs`), so without the binary on PATH every query
-    # fails and the solver slot poisons. Pinned by release and verified by hash,
-    # the same discipline as pinning actions by SHA, and for a sharper reason:
-    # z3's answers decide refinement subtyping, so a version floating with the
-    # runner image would move what the type checker accepts without a commit
-    # saying so.
+    # The `z3-cross-check` feature (`ci.sh`, `ci_test`) compares every
+    # refinement-entailment query's `rz3` answer with `z3`'s. Pinned by release and
+    # verified by hash, the same discipline as pinning actions by SHA: a version
+    # floating with the runner image would move what the cross-check compares
+    # against without a commit saying so.
     - name: Setup Z3
+      if: ${{ inputs.z3 == 'true' }}
       shell: bash
       run: |
         curl -sSfL -o /tmp/z3.zip \

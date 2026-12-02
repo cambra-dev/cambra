@@ -179,10 +179,16 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           cache-key: test
+          z3: true
 
+      # The cross-check sends every refinement-entailment query to `z3` as well as to `rz3`
+      # and fails on a disagreement (`ci.sh`, `ci_test`). Only this job runs it:
+      # `test_no_assertions`'s web step dumps through that job's suite build, which builds
+      # without features (`web/src/__fixtures__/dumps.ts`).
       - name: Test
         env:
           CAMBRA_REFINEMENT_ORDER: random:${{ github.sha }}-test
+          CAMBRA_Z3_CROSS_CHECK: "1"
           CARGO_PROFILE_TEST_OPT_LEVEL: "1"
           CARGO_PROFILE_TEST_LTO: "off"
         run: ./ci.sh test

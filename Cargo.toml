@@ -36,6 +36,10 @@ test-helpers = []
 refine-ops = []
 # Enable the developer-only compiler scaling driver.
 compiler-scaling = []
+# Send every refinement-entailment query to a `z3` subprocess as well as to `rz3`, and panic
+# when the two answer differently (`src/ccl/infer/solver/smt.rs`, `cross_check`). Needs `z3` on
+# PATH; CI's `test` job turns it on (`ci.sh`, `ci_test`).
+z3-cross-check = []
 
 [dev-dependencies]
 # The differential interpreter, for the differential suite. A dev-dependency because only the
@@ -59,12 +63,18 @@ chl-parser = { path = "chl-parser" }
 # The language server `--lsp` runs. See cambra-lsp/design-cambra-lsp.md.
 cambra-lsp = { path = "cambra-lsp" }
 ariadne = "0.4"
+# Builds the SMT-LIB text of a refinement-entailment query, and runs `z3` under
+# `z3-cross-check`.
 easy-smt = "0.3.2"
 indoc = "1.0"
 log = "0.4.29"
 env_logger = "0.11.9"
 tiny_http = { package = "teeny-http", version = "0.12.1" }
 bit-set = "0.8.0"
+# Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`). Pinned
+# exactly: its answers decide what the type checker accepts, so a new release changes that only
+# with a commit.
+rz3 = "=0.2.0"
 intervalsets = "0.1.0-alpha.2"
 # Pinned to the version `intervalsets` already pulls in, so the tree builds one copy.
 itertools = "0.13"
