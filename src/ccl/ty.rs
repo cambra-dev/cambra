@@ -3994,6 +3994,22 @@ impl Type {
         }
     }
 
+    /// The position and type of a field of a non-dependent product.
+    pub(crate) fn product_field(&self, key: &ProjKey) -> Option<(usize, &Type)> {
+        match (self.peel_refinements(), key) {
+            (Type::Tuple(fields), key) => {
+                let i = key.tuple_index()?;
+                Some((i, fields.get(i)?))
+            }
+            (Type::Record(fields), ProjKey::Field(name)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .map(|(i, (_, ty))| (i, ty)),
+            _ => None,
+        }
+    }
+
     /// The type of component `index` of a value `tuple` of type `self`, for a
     /// product type: a `Tuple`'s element, or a dependent tuple's component opened
     /// at `tuple.0 … tuple.(index − 1)`, outermost first. `project` builds the

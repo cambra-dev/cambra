@@ -72,7 +72,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ccl::Duplicate;
 use crate::ccl::{
     BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_TIME, F_WRITE, F_WRITE_TARGETS, FieldKey,
-    HistoryKind, Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
+    Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
     ccl_utils::{free_names_in_value, free_reads, is_free, is_free_in_value, refresh_let_binder},
     feed_nest::LoopFeed,
     mut_elim::{
@@ -121,23 +121,11 @@ pub fn collect_txn_mut_vars(expr: &Expr) -> HashSet<Name> {
 /// refinements any one contribution carries: a mutable variable seeded at `Int@100` binds
 /// `Mut(Int, _)`, and a keyed one seeded at a concrete map binds
 /// `Mut(Σ (σ : SubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
-fn mut_var_value_ty(ty: &Type) -> Type {
-    fn under_mut(ty: &Type) -> Option<&Type> {
-        match ty {
-            // Only a mutable variable peels to its value; a feed history reads as
-            // its whole stream and is never a transactional mutable variable target.
-            Type::History {
-                history_kind: HistoryKind::Overwrite,
-                ..
-            } => Some(ty.history_parts().expect("a history").1),
-            Type::Refinement(inner, _) => under_mut(inner),
-            _ => None,
-        }
+fn mut_var_value_ty(mut ty: &Type) -> Type {
+    while let Some(value) = ty.mut_value_type() {
+        ty = value;
     }
-    match under_mut(ty) {
-        Some(v) => mut_var_value_ty(v),
-        None => ty.clone(),
-    }
+    ty.clone()
 }
 
 /// A stripped `with begin():` writer site, before its decision body is built.
@@ -3615,7 +3603,7 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
 ///
 /// A key the block writes joins the read set where the block reads it, which its type may not
 /// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared
-/// to `m := insert(m, k, v)` (`mut_elim::desugar_projected_writes`), which commits the whole
+/// to `m := insert(m, k, v)` (`mut_elim::prepare_mutable_writes`), which commits the whole
 /// collection, whose other keys come from the snapshot. `block`, the block's transactional
 /// remainder, decides it. A key the block writes and never reads needs no snapshot: a path that
 /// leaves it alone writes nothing to it (`mut_elim::WriterWalk::held_as_taps`).
@@ -3634,20 +3622,16 @@ fn block_keys(
     );
     let mut keys: Vec<&Name> = txn_mut_vars.iter().collect();
     keys.sort();
-    let may_access = |query: Capability| {
-        set.items()
-            .any(|item| item.may_include(&mut Closed::default(), &query))
-    };
     let writes: Vec<Name> = keys
         .iter()
-        .filter(|k| may_access(Capability::Causes(Effect::WriteTxn((**k).clone().into()))))
+        .filter(|k| set.may_include(&Capability::Causes(Effect::WriteTxn((**k).clone().into()))))
         .map(|k| (*k).clone())
         .collect();
     let read_by_block = free_reads(block);
     let reads = keys
         .iter()
         .filter(|k| {
-            may_access(Capability::Requires(Requirement::read_txn((**k).clone())))
+            set.may_include(&Capability::Requires(Requirement::read_txn((**k).clone())))
                 || (writes.contains(k) && read_by_block.contains(**k))
         })
         .map(|k| (*k).clone())

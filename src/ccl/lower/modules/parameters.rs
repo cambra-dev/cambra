@@ -205,7 +205,7 @@ impl LoweringContext {
                     let borrows = parameter
                         .and_then(Parameter::annotation)
                         .is_some_and(Type::is_place);
-                    let borrowed = super::super::exprs::borrowed_place(&arg.value).is_some();
+                    let borrowed = arg.value.node.is_borrowed_path();
                     if parameter.is_some() && borrows != borrowed {
                         let message = if borrows {
                             format!(

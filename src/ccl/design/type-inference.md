@@ -5444,9 +5444,12 @@ function is a data collection; otherwise the read covers the enclosing region. C
 selects an entry by construction. An unknown index retains a wildcard.
 
 A whole-place clause covers its subregions; two regions overlap if their roots agree and
-their paths may reach the same part. Coverage checks written bounds, and overlap checks
-exclusivity. A path through a borrowed parameter is prefixed by the argument's path when
-`Subst::apply_capabilities` discharges the parameter. Renaming its binder keeps the path.
+their paths may reach the same part. `CapabilitySet::states` checks coverage, and
+`CapabilitySet::normalized` removes covered read and write regions through the same pruning
+operation used for other capabilities. `CapabilitySet::may_include` checks possible overlap,
+including tops and clause parameters. Exclusivity uses the same region relation. A path through
+a borrowed parameter is prefixed by the argument's path when `Subst::apply_capabilities`
+discharges the parameter. Renaming its binder keeps the path.
 
 Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
 onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including

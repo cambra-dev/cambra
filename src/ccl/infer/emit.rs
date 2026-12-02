@@ -5610,7 +5610,7 @@ pub(super) fn projected_source_type(
 
 /// The type of the field `key` of a tuple or a record of type `ty`.
 fn field_of(ty: &Type, key: &ProjKey) -> Result<Type, (FieldKey, Type)> {
-    let found = crate::ccl::place::product_field(ty, key);
+    let found = ty.product_field(key).map(|(_, field)| field);
     found.cloned().ok_or_else(|| {
         let key = match key {
             ProjKey::Index(i) => FieldKey::Index(*i),

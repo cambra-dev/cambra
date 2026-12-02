@@ -1432,8 +1432,8 @@ fn normalize_bare_write(
     Expr::let_in(shadow, value, cont)
 }
 
-/// View each value a mutable variable takes — its seed and every whole-variable write — at
-/// the value type its binder declares.
+/// Restate seeds and whole-variable writes at the binder's declared value type.
+/// Rebuild projected writes as whole-value writes.
 ///
 /// A concrete collection is a value of an abstract collection type only through an
 /// introduction: entering a sum is a term and not a subtyping edge
@@ -1441,7 +1441,8 @@ fn normalize_bare_write(
 /// `Mut(Map(𝐾, 𝑉), _)` holds the abstract map, whose key domain grows with every write,
 /// while its seed names one key domain — so the seed reaches the mutable variable's type through
 /// [`Builtin::Box`]. A write `m := box(…)` names one key domain the same way. A keyed write
-/// needs nothing here: [`desugar_projected_writes`] builds its `insert` at the variable's type.
+/// needs no whole-value restatement: `rewrite_projected_writes` builds its `insert` at the
+/// variable's type. The history phases consume only whole-value writes.
 ///
 /// A seed built by a conditional still realizes — the fan-out acts on the inner,
 /// multi-candidate sum — while the introduction that states the mutable variable's type stands
@@ -1456,17 +1457,20 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn view_values_at_value_type(expr: &mut Expr) {
+pub fn prepare_mutable_writes(expr: &mut Expr) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);
+    rewrite_projected_writes(expr, &value_tys);
 }
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     let (value, value_ty) = match &mut expr.node {
         TypedExprNode::MutDecl { binding, init, .. } => {
-            let value_ty = value_type_of(&binding.ty);
-            (Some(&mut **init), Some(value_ty))
+            let value_ty = value_tys
+                .get(&binding.name)
+                .expect("a mutable declaration has a value type");
+            (Some(&mut **init), Some(value_ty.clone()))
         }
         TypedExprNode::MutWrite {
             place: Place {
@@ -1608,52 +1612,17 @@ pub(crate) fn view_at(e: &mut Expr, target: Type) {
     e.ty = target;
 }
 
-/// Rebuild the value of each projected write from the current value of its root.
-/// The history phases consume whole-value writes.
-pub fn desugar_projected_writes(expr: &mut Expr) {
-    let mut value_tys: HashMap<Name, Type> = HashMap::new();
-    collect_mut_value_types(expr, &mut value_tys);
-    rewrite_projected_writes(expr, &value_tys);
-}
-
-/// Record each mutable variable's value type, read off the binder that introduces it.
-///
-/// Two binders introduce one, and both are read here: [`TypedExprNode::MutDecl`], and a
-/// `Lambda` param that borrows a mutable variable — the case that genuinely
-/// crosses a function boundary (see [`TypedExprNode::MutDecl`]'s own docs). Reading only
-/// the declaration leaves a keyed write through a `Mut` parameter with no value type,
-/// which `def bump(m: Mut(Map(Int, Int)), k: Int): m[k] := 1` reaches whenever the writer
-/// is not inlined — a returned one is not.
+/// Collect the value type each mutable binder declares.
 fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
-    match &expr.node {
-        TypedExprNode::MutDecl { binding, .. } => {
-            out.insert(binding.name.clone(), value_type_of(&binding.ty));
+    expr.walk_binders(|binding| {
+        if let Some(value) = binding.ty.mut_value_type() {
+            out.insert(binding.name.clone(), value.clone());
         }
-        TypedExprNode::Lambda { params, .. } => {
-            for param in params.iter().filter(|p| p.ty.mut_value_type().is_some()) {
-                out.insert(param.name.clone(), value_type_of(&param.ty));
-            }
-        }
-        _ => {}
-    }
+    });
     expr.walk_children(&mut |c| collect_mut_value_types(c, out));
 }
 
-/// The value `𝑉` a `Mut(𝑉, 𝐷)` binder holds, peeling the refinements on the `Mut`. A
-/// refinement of `𝑉` stays: it holds of every value the variable takes, so the recurrence
-/// that carries the variable carries it too.
-fn value_type_of(ty: &Type) -> Type {
-    match ty {
-        history @ Type::History { .. } => history
-            .history_parts()
-            .expect("matched a history")
-            .1
-            .clone(),
-        Type::Refinement(inner, _) => value_type_of(inner),
-        other => other.clone(),
-    }
-}
-
+/// Rebuild the value of each projected write from the current value of its root.
 fn rewrite_projected_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_tys));
     let write_id = expr.node_id();
@@ -1709,7 +1678,7 @@ fn update_at_path(
     mut path: std::vec::IntoIter<crate::ccl::place::Projection>,
     written: Expr,
 ) -> Expr {
-    use crate::ccl::place::{Projection, product_field_index};
+    use crate::ccl::place::Projection;
     let ty = root.ty.clone();
     let step = path.next().expect("a projected update has a nonempty path");
     match step {
@@ -1735,8 +1704,9 @@ fn update_at_path(
             Expr::let_in(binding(collection, ty.clone()), root, updated).with_ty(ty)
         }
         Projection::Field { key, occurrence } => {
-            let selected =
-                product_field_index(&ty, &key).expect("inference checked the projected field");
+            let (selected, _) = ty
+                .product_field(&key)
+                .expect("inference checked the projected field");
             let binder = Name::fresh("__place");
             let project = |key: ProjKey, field: &Type| {
                 let op = Expr::new(TypedExprNode::Proj(key))

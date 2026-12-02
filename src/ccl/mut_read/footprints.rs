@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::ccl::{
     Builtin, Expr, Lit, Name, ProjKey, Type, TypedExprNode,
     mut_scope::{self, Muts},
-    place::{Footprint, FootprintStep, ParameterMode, product_field},
+    place::{Footprint, FootprintStep, ParameterMode, literal_key},
     provenance::NodeId,
 };
 
@@ -78,7 +78,7 @@ impl ReadFootprints {
                 match step {
                     Step::Field(key) => {
                         region.path.push(FootprintStep::Field(key.clone()));
-                        value = value.and_then(|ty| product_field(ty, key));
+                        value = value.and_then(|ty| ty.product_field(key).map(|(_, field)| field));
                     }
                     Step::Checked(key) => {
                         region.path.push(FootprintStep::Index(key.clone()));
@@ -241,13 +241,6 @@ impl Walk {
                 None
             }
         }
-    }
-}
-
-fn literal_key(expr: &Expr) -> Option<Lit> {
-    match &expr.node {
-        TypedExprNode::Lit(lit) => Some(lit.clone()),
-        _ => None,
     }
 }
 

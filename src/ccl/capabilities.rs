@@ -308,14 +308,8 @@ impl Requirement {
     fn implied_by(&self, vars: &mut dyn Vars, other: &Requirement) -> bool {
         let (Some(required), Some(stated)) = (self.ordering(), other.ordering()) else {
             return self == other
-                || match (self.footprint(), other.footprint()) {
-                    (Some(required), Some(stated))
-                        if self.trait_requirement.trait_ == other.trait_requirement.trait_ =>
-                    {
-                        stated.covers(&required)
-                    }
-                    _ => false,
-                };
+                || Capability::Requires(other.clone())
+                    .covers_access(&Capability::Requires(self.clone()));
         };
         let resolve = |vars: &mut dyn Vars, ty: &crate::ccl::Type| {
             vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
@@ -1200,6 +1194,12 @@ impl CapabilitySet {
         listed || self.tops.iter().any(|top| top.holds(vars, item))
     }
 
+    /// Whether any item in this set may overlap `item`, including tops and clause parameters.
+    pub fn may_include(&self, item: &Capability) -> bool {
+        self.items()
+            .any(|stated| stated.may_include(&mut Closed::default(), item))
+    }
+
     /// Whether this causes nothing: it lists no effect, and holds no top or clause variable of
     /// the `causes` clause, which stand for effects as a listed one does.
     pub fn causes_nothing(&self) -> bool {
@@ -1267,7 +1267,9 @@ impl CapabilitySet {
                 let mut except = BTreeSet::new();
                 let mut filled = false;
                 for e in &a.except {
-                    if listed.contains(e) || others.iter().any(|b| b.holds(vars, e)) {
+                    if listed.iter().any(|item| item.holds(vars, e))
+                        || others.iter().any(|b| b.holds(vars, e))
+                    {
                         filled = true;
                         continue;
                     }
@@ -1296,7 +1298,13 @@ impl CapabilitySet {
             .retain(|r| !held(Capability::Requires(r.clone())));
         self.causes.retain(|e| !held(Capability::Causes(e.clone())));
         self.params.retain(|p| !held(Capability::Param(p.clone())));
-        // A listed capability another listed one holds, a `Raise` of a subtype, is left out.
+        // Drop listed capabilities covered by another listed capability.
+        let kept = pruned(
+            vars,
+            self.requires.iter().cloned().map(Capability::Requires),
+        );
+        self.requires
+            .retain(|r| kept.contains(&Capability::Requires(r.clone())));
         let kept = pruned(vars, self.causes.iter().cloned().map(Capability::Causes));
         self.causes
             .retain(|e| kept.contains(&Capability::Causes(e.clone())));
@@ -1633,6 +1641,16 @@ impl Every {
         }
     }
 
+    /// Whether a concrete capability belongs to this top before exclusions.
+    fn includes_concrete(&self, item: &Capability) -> bool {
+        item.of_causes() == self.of_causes
+            && self.family.is_none_or(|f| f.has(item))
+            && self
+                .owner
+                .as_ref()
+                .is_none_or(|o| item.variable().is_some_and(|x| o.holds_variable(x)))
+    }
+
     /// Whether this holds `item`: one of its direction and family that `except` does not take
     /// away, or, for another top, one that holds nothing this does not.
     pub fn holds(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
@@ -1660,11 +1678,7 @@ impl Every {
                     })
             }
             item => {
-                self.family.is_none_or(|f| f.has(item))
-                    && self
-                        .owner
-                        .as_ref()
-                        .is_none_or(|o| item.variable().is_some_and(|x| o.holds_variable(x)))
+                self.includes_concrete(item)
                     && !taken_away(vars, item, &self.except)
                     && !self
                         .except
@@ -1680,13 +1694,7 @@ impl Every {
         match item {
             Capability::Every(other) => self.meet(vars, other).is_some(),
             item if item.footprint().is_some() => {
-                item.of_causes() == self.of_causes
-                    && self.family.is_none_or(|f| f.has(item))
-                    && self
-                        .owner
-                        .as_ref()
-                        .is_none_or(|o| item.variable().is_some_and(|x| o.holds_variable(x)))
-                    && !taken_away(vars, item, &self.except)
+                self.includes_concrete(item) && !taken_away(vars, item, &self.except)
             }
             item => self.holds(vars, item),
         }
@@ -1817,14 +1825,12 @@ pub fn pruned(
     items: impl IntoIterator<Item = Capability>,
 ) -> BTreeSet<Capability> {
     let items: BTreeSet<Capability> = items.into_iter().collect();
-    let mut holds =
-        |a: &Capability, b: &Capability| taken_away(vars, b, &BTreeSet::from([a.clone()]));
     items
         .iter()
         .filter(|e| {
             !items
                 .iter()
-                .any(|f| f != *e && holds(f, e) && (!holds(e, f) || f < *e))
+                .any(|f| f != *e && f.holds(vars, e) && (!e.holds(vars, f) || f < *e))
         })
         .cloned()
         .collect()
@@ -1855,22 +1861,7 @@ pub fn except_text(vars: &mut dyn Vars, except: &BTreeSet<Capability>) -> String
               and a trait hashes and orders by its module path and name"
 )]
 pub fn taken_away(vars: &mut dyn Vars, item: &Capability, except: &BTreeSet<Capability>) -> bool {
-    except.iter().any(|e| match (e, item) {
-        (e, item) if e == item || e.covers_access(item) => true,
-        (Capability::Every(top), item) => top.holds(vars, item),
-        // A clause variable holds itself less more than it takes away.
-        (Capability::Param(p), Capability::Param(q)) => {
-            p.param.id == q.param.id
-                && p.of_causes == q.of_causes
-                && p.except.iter().all(|e| {
-                    taken_away(vars, e, &q.except) || taken_away(vars, e, &q.param.clause_except)
-                })
-        }
-        (Capability::Causes(Effect::Raise(t)), Capability::Causes(Effect::Raise(raised))) => raised
-            .resolved(vars)
-            .is_some_and(|s| t.resolved(vars).is_some_and(|t| covers(vars, &s, &t))),
-        _ => false,
-    })
+    except.iter().any(|e| e.holds(vars, item))
 }
 
 /// The `requires` and `causes` clauses of a [`Type::Fun`](crate::ccl::Type::Fun).
@@ -2047,6 +2038,29 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Whether this capability holds every access or effect `item` denotes.
+    fn holds(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
+        match (self, item) {
+            (e, item) if e == item || e.covers_access(item) => true,
+            (Capability::Every(top), item) => top.holds(vars, item),
+            // A clause variable holds itself less more than it takes away.
+            (Capability::Param(p), Capability::Param(q)) => {
+                p.param.id == q.param.id
+                    && p.of_causes == q.of_causes
+                    && p.except.iter().all(|e| {
+                        taken_away(vars, e, &q.except)
+                            || taken_away(vars, e, &q.param.clause_except)
+                    })
+            }
+            (Capability::Causes(Effect::Raise(t)), Capability::Causes(Effect::Raise(raised))) => {
+                raised
+                    .resolved(vars)
+                    .is_some_and(|s| t.resolved(vars).is_some_and(|t| covers(vars, &s, &t)))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this is an effect rather than a requirement.
     pub fn of_causes(&self) -> bool {
         match self {
@@ -2195,7 +2209,7 @@ impl Capability {
                 )
                 .overlaps_in(vars, item),
             concrete => match item {
-                Capability::Every(top) => top.holds(vars, concrete),
+                Capability::Every(top) => top.overlaps_in(vars, concrete),
                 item => concrete == item || concrete.overlaps_access(item),
             },
         }
@@ -4419,7 +4433,45 @@ mod tests {
         assert!(!bound.holds(&mut Closed::default(), &write(root.clone())));
         assert!(!bound.holds(&mut Closed::default(), &write(a)));
         assert!(bound.holds(&mut Closed::default(), &write(b)));
-        assert!(bound.overlaps(&write(root)));
+        assert!(bound.overlaps(&write(root.clone())));
+        assert!(write(root).may_include(&mut Closed::default(), &Capability::Every(bound)));
+    }
+
+    #[test]
+    fn footprint_normalization_prunes_covered_reads_and_writes() {
+        use crate::ccl::ProjKey;
+        let root: Footprint = Name::from("cell").into();
+        let field = Footprint {
+            root: root.root.clone(),
+            path: vec![FootprintStep::Field(ProjKey::Index(0))],
+        };
+        let mut set = CapabilitySet::default();
+        set.requires
+            .insert(Requirement::read_txn_region(root.clone()));
+        set.requires
+            .insert(Requirement::read_txn_region(field.clone()));
+        set.causes.insert(Effect::WriteTxn(root.clone()));
+        set.causes.insert(Effect::WriteTxn(field.clone()));
+        let normalized = set.normalized(&mut Closed::default());
+        assert_eq!(normalized.requires.len(), 1);
+        assert_eq!(normalized.causes.len(), 1);
+        let read = Capability::Requires(Requirement::read_txn_region(field.clone()));
+        let write = Capability::Causes(Effect::WriteTxn(field));
+        assert!(normalized.states(&mut Closed::default(), &read));
+        assert!(normalized.states(&mut Closed::default(), &write));
+        assert!(normalized.may_include(&read));
+        assert!(normalized.may_include(&write));
+
+        let read_top = Family::ReadTxn.top();
+        let write_top = Family::WriteTxn.top();
+        let mut set = normalized;
+        set.add_every(read_top.less(&mut Closed::default(), [read]));
+        set.add_every(write_top.less(&mut Closed::default(), [write]));
+        let normalized = set.normalized(&mut Closed::default());
+        assert!(normalized.requires.is_empty());
+        assert!(normalized.causes.is_empty());
+        assert_eq!(normalized.tops.len(), 2);
+        assert!(normalized.tops.iter().all(|top| top.except.is_empty()));
     }
 
     #[test]

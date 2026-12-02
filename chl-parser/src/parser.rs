@@ -3977,6 +3977,24 @@ mod tests {
             .unwrap_or_else(|errs| panic!("parse errors: {errs:#?}"))
     }
 
+    #[test]
+    fn place_paths_distinguish_the_root_borrow_marker() {
+        for source in ["&xs", "&xs[0].amount", "&(xs[0].amount)"] {
+            let expr = parse_e(source).node;
+            assert!(expr.is_borrowed_path(), "{source}");
+            assert_eq!(expr.place_root_name(), None);
+        }
+        let path = parse_e("xs[0].amount").node;
+        assert_eq!(path.place_root_name(), Some("xs"));
+        assert!(!path.is_borrowed_path());
+        let call = parse_e("f(&xs).amount").node;
+        assert_eq!(call.place_root_name(), None);
+        assert!(!call.is_borrowed_path());
+        let key = parse_e("xs[f(&other)]").node;
+        assert_eq!(key.place_root_name(), Some("xs"));
+        assert!(!key.is_borrowed_path());
+    }
+
     /// An entry's key can be a conditional.
     #[test]
     fn a_ternary_on_the_key_side_is_the_key() {
