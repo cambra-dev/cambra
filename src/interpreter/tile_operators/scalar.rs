@@ -217,8 +217,6 @@ pub struct VariantWrap {
     input: Arc<dyn TileOperator>,
     /// The tag being constructed.
     tag: FieldKey,
-    /// Per-variant extents of the full union; `input` feeds the `tag` arm.
-    variant_extents: TagMap<Extent>,
     /// The levels the payload stream sits under, which the wrap leaves standing. `0` for
     /// a bare payload value, `1` for an ordinary collection of them, and one more for each
     /// enclosing level a nested recurrence's body runs under.
@@ -241,29 +239,19 @@ impl VariantWrap {
             variant_extents.get(&tag).is_some(),
             "VariantWrap: tag `{tag}` is not an arm of the union being constructed"
         );
-        let union_ext = Extent::Union(variant_extents.clone());
-        // The levels above `level` stand and the payload at it becomes the union: a column
-        // where no payload holds a collection, and a union of arm tiles where one does, so a
-        // collection payload stays the level it is. The depth is the caller's to state: a
-        // collection of payloads and a payload that is itself a collection are both
-        // `Tile::DataFunction`, so only the type separates them, and reading one level by hand
-        // would drop the rest of a nested body's.
-        //
-        // The wrapped tag's arm keeps the payload's own tiling, which its producer chose (a
-        // record of tiles, say, where the extent alone reads one column of records).
-        let union_tiling = match Tiling::from_extent(&union_ext) {
-            Tiling::Union(arms) => Tiling::Union(arms.map(|arm_tag, arm| match arm_tag == &tag {
-                true => input.tiling().values_at(level).clone(),
-                false => arm.clone(),
-            })),
-            column => column,
-        };
+        let opens_collections = variant_extents.values().any(Extent::holds_a_collection);
+        let union_tiling = Tiling::Union(variant_extents.map(|arm_tag, extent| {
+            if opens_collections && arm_tag == &tag {
+                input.tiling().values_at(level).clone()
+            } else {
+                Tiling::from_extent(extent)
+            }
+        }));
         let tiling = with_values_at(input.tiling(), level, union_tiling);
         Self {
             base: OperatorBase::new(tiling),
             input,
             tag,
-            variant_extents,
             level,
         }
     }
@@ -300,30 +288,6 @@ fn fields_arrived(tile: &Tile) -> bool {
     }
 }
 
-/// Wrap a dense `payload` column at the `tag` arm: that arm owns every row, and every
-/// other arm of `variant_extents` is present and empty. An absent arm reads as an empty
-/// one ([`ColumnValue::Union`]), so the empty arms only keep the column total over the
-/// extent's tags. The partition invariant (`rows` covering `0..n` exactly) is re-checked
-/// here rather than assumed.
-fn wrap_variant_column(
-    mut payload: ColumnValue,
-    tag: &FieldKey,
-    variant_extents: &TagMap<Extent>,
-) -> ColumnValue {
-    payload.retain_declared_fields(variant_extents.get(tag).expect("the wrapped arm exists"));
-    let n = payload.len();
-    let cv = ColumnValue::Union(variant_extents.map(|k, ext| {
-        if k == tag {
-            // The constructed tag owns every row.
-            UnionArm::new((0..n).collect(), payload.clone())
-        } else {
-            UnionArm::empty_for(ext)
-        }
-    }));
-    cv.debug_assert_union_invariants();
-    cv
-}
-
 impl TileOperator for VariantWrap {
     impl_operator_base!();
 
@@ -358,7 +322,6 @@ impl TileOperator for VariantWrap {
             level: self.level,
             input,
             tag: self.tag.clone(),
-            variant_extents: self.variant_extents.clone(),
         })
     }
 }
@@ -370,7 +333,6 @@ struct VariantWrapProducer {
     /// The subscribed payload producer.
     input: Box<dyn TileProducer>,
     tag: FieldKey,
-    variant_extents: TagMap<Extent>,
 }
 
 impl TileProducer for VariantWrapProducer {
@@ -403,7 +365,7 @@ impl TileProducer for VariantWrapProducer {
         let mut tile = self.input.get(input_guard);
         // A scalar union materializes its payload as one cell, so its aggregates and
         // record fields must be complete. A union tile keeps growing collection payloads.
-        if matches!(self.tiling().values_at(self.level), Tiling::Scalar(_)) {
+        if !self.tiling().values_at(self.level).holds_a_level() {
             match self.level.enclosing() {
                 None if !tile.is_terminal() || self.obsolete_guard().is_universal() => {
                     return self.tiling().empty_tile();
@@ -447,16 +409,10 @@ impl TileProducer for VariantWrapProducer {
             return self.tiling().empty_tile();
         }
         let payload = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
-        *slot = match self.tiling().values_at(self.level) {
-            // A collection payload stays a level, as a record field holding one does, so it
-            // grows as it arrives rather than waiting to be whole.
-            Tiling::Union(arm_tilings) => wrap_variant_tile(payload, &self.tag, arm_tilings),
-            _ => Tile::Scalar(wrap_variant_column(
-                materialize_collections(payload),
-                &self.tag,
-                &self.variant_extents,
-            )),
+        let Tiling::Union(arms) = self.tiling().values_at(self.level) else {
+            unreachable!("VariantWrap declares one tile per arm")
         };
+        *slot = wrap_variant_tile(payload, &self.tag, arms);
         if matches!(projection, Projection::Arms(_)) {
             tile.restrict_to(&projection, self.tiling());
         }
@@ -498,8 +454,15 @@ fn wrap_variant_tile(payload: Tile, tag: &FieldKey, arm_tilings: &TagMap<Tiling>
         true => {
             let payload = payload.take().expect("one arm is the wrapped tag");
             // A payload delivered as a materialized map opens into the level its arm holds.
-            let tile = match (&payload, arm_tiling.holds_a_level()) {
-                (Tile::Scalar(cells), true) => open_collections(cells, &arm_tiling.extent()),
+            let tile = match (&payload, arm_tiling) {
+                (Tile::Scalar(cells), tiling) if tiling.holds_a_level() => {
+                    open_collections(cells, &tiling.extent())
+                }
+                (_, Tiling::Scalar(extent)) => {
+                    let mut cells = materialize_collections(payload);
+                    cells.retain_declared_fields(extent);
+                    Tile::Scalar(cells)
+                }
                 _ => payload,
             };
             UnionArmTile {
@@ -1787,17 +1750,16 @@ mod tests {
         );
         let out_tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Union(TagMap::from_arms(vec![(
+            Tiling::Union(TagMap::from_arms(vec![(
                 commit.clone(),
-                Extent::Base(BaseType::Int),
-            )]))),
+                Tiling::Scalar(Extent::Base(BaseType::Int)),
+            )])),
         );
         let producer = VariantWrapProducer {
             level: CurryLevel::new(1),
             base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &out_tiling),
             input: Box::new(spy),
             tag: commit.clone(),
-            variant_extents: TagMap::from_arms(vec![(commit, Extent::Base(BaseType::Int))]),
         };
 
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
@@ -1959,16 +1921,19 @@ mod variant_projection_tests {
         let values: Vec<i64> = (0..ROWS as i64).map(|i| 10 * i).collect();
         let (payloads, pulled, _) =
             ProjectionSpy::new(ints_by_position(&values, true), payload_tiling);
+        let Extent::Union(arms) = decision_extent() else {
+            unreachable!()
+        };
+        let output = Tiling::data_function(
+            Extent::uint_range(ROWS),
+            Tiling::Union(arms.map(|_, e| Tiling::from_extent(e))),
+        );
         (
             VariantWrapProducer {
                 level: CurryLevel::new(1),
-                base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &decisions_tiling()),
+                base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &output),
                 input: Box::new(payloads),
                 tag: commit(),
-                variant_extents: TagMap::from_arms(vec![
-                    (commit(), Extent::Base(BaseType::Int)),
-                    (abort(), Extent::Base(BaseType::Unit)),
-                ]),
             },
             pulled,
         )
@@ -2000,14 +1965,13 @@ mod variant_projection_tests {
                 }
                 let extent = input_tiling.extent();
                 let arms = TagMap::from_arms(vec![(commit(), extent)]);
-                let output = Tiling::Scalar(Extent::Union(arms.clone()));
+                let output = Tiling::Union(arms.map(|_, extent| Tiling::from_extent(extent)));
                 let (input, _, _) = ProjectionSpy::new(payload, input_tiling);
                 let wrap = VariantWrapProducer {
                     level: CurryLevel::new(0),
                     base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &output),
                     input: Box::new(input),
                     tag: commit(),
-                    variant_extents: arms,
                 };
                 assert_eq!(
                     wrap.get(output.universal_guard()).is_terminal(),
@@ -2046,7 +2010,6 @@ mod variant_projection_tests {
         );
         let (collections, _, _) = ProjectionSpy::new(rows, tiling(2));
         let payload_tiling = tiling(2).values_at(CurryLevel::new(1)).clone();
-        let variant_extents = TagMap::from_arms(vec![(commit(), payload_tiling.extent())]);
         let out_tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Union(TagMap::from_arms(vec![(commit(), payload_tiling)])),
@@ -2056,7 +2019,6 @@ mod variant_projection_tests {
             base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &out_tiling),
             input: Box::new(collections),
             tag: commit(),
-            variant_extents,
         };
         let tile = wrap.read_in_pipeline(out_tiling.universal_guard());
         assert_eq!(keys(&tile), ColumnValue::UInts(vec![0, 1]));
@@ -2100,10 +2062,10 @@ mod variant_projection_tests {
                 .map(|(name, base)| (SmolStr::new(name), Extent::Base(base)))
                 .collect(),
         );
-        let out_tiling = Tiling::Scalar(Extent::Union(TagMap::from_arms(vec![(
+        let out_tiling = Tiling::Union(TagMap::from_arms(vec![(
             commit(),
-            record.clone(),
-        )])));
+            Tiling::from_extent(&record),
+        )]));
         for (b, wrapped) in [(vec![], false), (vec![2], true)] {
             let payload_tiling = Tiling::Record(HashMap::from(["a", "b"].map(|name| {
                 (
@@ -2117,7 +2079,6 @@ mod variant_projection_tests {
                 base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &out_tiling),
                 input: Box::new(payload),
                 tag: commit(),
-                variant_extents: TagMap::from_arms(vec![(commit(), record.clone())]),
             };
             let tile = wrap.read_in_pipeline(out_tiling.universal_guard());
             assert_eq!(!tile.is_empty(), wrapped, "{tile:?}");

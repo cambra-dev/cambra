@@ -197,6 +197,16 @@ pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<ColumnValue> {
             }
             Some(ColumnValue::Records(fields))
         }
+        Tile::Union(arms) => arms
+            .into_iter()
+            .map(|(tag, arm)| {
+                Some((
+                    tag,
+                    UnionArm::new(arm.rows, try_scalar_tile_to_column_value(arm.tile)?),
+                ))
+            })
+            .collect::<Option<_>>()
+            .map(ColumnValue::Union),
         _ => None,
     }
 }

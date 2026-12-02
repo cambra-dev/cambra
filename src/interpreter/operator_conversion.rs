@@ -6702,9 +6702,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
-        };
+        assert!(matches!(tile, Tile::Union(_)), "{tile:?}");
+        let cv = crate::interpreter::tile_operators::scalar_tile_to_column_value(tile);
         assert_eq!(cv.len(), 1);
         assert_eq!(
             cv.index_at(0),
@@ -6733,9 +6732,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
-        };
+        assert!(matches!(tile, Tile::Union(_)), "{tile:?}");
+        let cv = crate::interpreter::tile_operators::scalar_tile_to_column_value(tile);
         assert_eq!(
             cv.index_at(0),
             Value::Union {
@@ -6767,9 +6765,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&lowered, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
-        };
+        assert!(matches!(tile, Tile::Union(_)), "{tile:?}");
+        let cv = crate::interpreter::tile_operators::scalar_tile_to_column_value(tile);
         assert_eq!(
             cv.index_at(0),
             Value::Union {
