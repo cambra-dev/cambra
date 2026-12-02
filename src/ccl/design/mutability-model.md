@@ -389,12 +389,13 @@ two cases, which differ in whether the access goes through a `Ref`:
   field holds a `Ref(Cart)`, the cart's items are `s->cart->items`, as in [Example](#example).
 - **`.` never dereferences.** A `Ref` is opaque and has no fields, so `r.f` with `r: Ref(𝑉)` is a
   type error. Field projection keeps one meaning whatever type inference assigns its receiver.
-- **A map entry is written `k: v` inside brackets.** A map literal is `[k: v, …]` and a map
-  comprehension is `[k: v for …]`. Each entry is the two-tuple `(k, v)`. `:` separates a key from
-  its value only as an element of `[ … ]`, so a pair anywhere else is written `(k, v)`. A loop
-  binds an entry's halves with a tuple target, `for k, v in m`. The key is an expression without a
-  one-line `match`, and a `forall … requires` type inside brackets is parenthesized, because both
-  forms contain their own `:`.
+- **Entry lists and entry comprehensions are bracketed collection forms.** An entry list
+  `[k: v, …]` contains only key/value entries, and an entry comprehension is `[k: v for …]`.
+  These forms denote collections of pairs; repeated keys are allowed, and `map` constructs a
+  map from the entries. `:` is not tuple syntax. An ordinary tuple is `(k, v)`, including when
+  it is an element of an ordinary list. A loop binds an entry's halves with a tuple target,
+  `for k, v in m`. The key is an expression without a one-line `match`, and a `forall … requires`
+  type inside brackets is parenthesized, because both forms contain their own `:`.
 - **`->` is the field access through a `Ref` and the lambda's separator.** A lambda keeps
   `\x -> body`. The parse is
   unambiguous, because a lambda's binders are names and type annotations, and no type uses `->`.

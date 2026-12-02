@@ -509,15 +509,17 @@ atom ::= literal
        | "(" expression "," ")"              -- one-tuple
        | "(" expression ( "," expression )+ [ "," ] ")"   -- tuple
        | "(" record_field ( "," record_field )* [ "," ] ")"   -- record value
-       | "[" [ list_element ( "," list_element )* [ "," ] ] "]"   -- list
-       | "[" list_element comp_for ( comp_for | comp_if )* "]"  -- collection comprehension
+       | "[" [ bracketed_expression ( "," bracketed_expression )* [ "," ] ] "]"  -- list
+       | "[" bracketed_expression comp_for ( comp_for | comp_if )* "]"  -- comprehension
+       | "[" entry ( "," entry )* [ "," ] "]"  -- entry list
+       | "[" entry comp_for ( comp_for | comp_if )* "]"  -- entry comprehension
        | "(" expression comp_for ( comp_for | comp_if )* ")"  -- collection comprehension (paren form)
        | "{" typed_ident ( "," typed_ident )* [ "," ] "}"   -- record type (§6.1)
        | "{" expression "," "}"                           -- one-tuple type (§6.1)
        | "{" expression ( "," expression )+ [ "," ] "}"   -- tuple type (§6.1)
        | "{" "}"                                          -- unit type (§6.6)
 
-list_element ::= oneline_match | expression [ ":" bracketed_expression ]
+entry        ::= expression ":" bracketed_expression
 record_field ::= ident "=" expression
 typed_ident  ::= ident ":" expression
 comp_for     ::= "for" assign_target "in" expression
@@ -529,18 +531,20 @@ A record **value** is a parenthesised list of `name=value` fields:
 shared with tuples — `(1, 2)` is a tuple, `(x=1, y=2)` a record, `(e)` a
 parenthesised `e`, `(e,)` a one-tuple.
 
-A list or bracketed comprehension can write a two-tuple `(k, v)` as `k: v`.
-`[k: v, …]` is a list of pairs, and `[k: v for …]` is a comprehension of pairs.
-The value can be a lambda, as in `["inc": \x -> x + 1]`, or a one-line `match`.
-A one-line `match` used as the key needs parentheses. `map([…])` constructs a map from
-these pairs. Elsewhere, write the pair as `(k, v)`.
+An entry list `[k: v, …]` and an entry comprehension `[k: v for …]` are bracketed collection
+forms. Every item in an entry list has a key and a value separated by `:`. An ordinary list
+contains expressions, including tuple expressions `(k, v)`, and cannot mix them with entries.
+An entry list denotes a positional list of pairs; repeated keys are allowed. An entry
+comprehension yields pairs over its sources' domains. Its value can be a lambda or a one-line
+`match`; a one-line `match` used as a key needs parentheses. `map([…])` constructs a map from
+the pairs. Outside the entry forms, `:` is not pair syntax.
 See [Keyed constructors](#keyed-constructors).
 
 A `{...}` literal is **type** syntax (§6.1), never a term-level value: bare
 identifier keys with `:` make a record type (`{x: T, y: U}`) and a colon-free
 list makes a tuple type (`{T, U}`). A `{...}` in value position is a lowering
-error pointing at the `(…)` form. (Finite maps are a collection, written
-`[k: v, …]` — §6.3 — not a brace form.)
+error pointing at the `(…)` form. (A finite map is constructed with
+`map([k: v, …])` — §6.3 — not a brace form.)
 
 **Braces in type position are always a product or a sum, never grouping.** Two
 consequences, both enforced:
@@ -611,10 +615,10 @@ payload's whenever the payload has any, and the tag's when it does not.
 > | Delimiter | Role | Examples |
 > | --- | --- | --- |
 > | `( … )` | product **terms** | tuple `(1, 2, 3)`, record `(f1=1, f2=2)` |
-> | `[ … ]` | **collections** — definition *and* lookup | list `[1, 2, 3]`, map `[k: v, …]`, indexing `counts[word]`, `xs[0]` |
+> | `[ … ]` | **collections** — definition *and* lookup | list `[1, 2, 3]`, entry list `[k: v, …]`, indexing `counts[word]`, `xs[0]` |
 > | `{ … }` | structural **types** | tuple type `{T, U}`, record type `{f: T}`, variant type ``{ `some{T} \| `none }``, refinement `{T where _ > 0}` |
 >
-> Record values use `(name=e, …)`. Map literals use `[k: v, …]`, where `k` is an evaluated key.
+> Record values use `(name=e, …)`. Entry lists use `[k: v, …]`, where `k` is an evaluated key.
 > `empty_map()` supplies an empty map whose key type comes from context.
 > See [3.11 List, tuple, record literals](#311-list-tuple-record-literals).
 
@@ -1353,6 +1357,7 @@ polymorphic type `forall (T) V` (**[Planned]**,
 | Form | Meaning |
 |---|---|
 | `[]`, `[e₀, e₁, …]` | A positional collection. Element types must unify; indices are zero-based. Iteration order is unspecified by default. |
+| `[k₀: v₀, k₁: v₁, …]` | An entry list. A positional collection of key/value pairs; repeated keys are allowed. |
 | `(e,)`, `(e₀, e₁, …)`, `e₀, e₁, …` | A heterogeneous tuple. Positions are significant: `(1, 2)` differs from `(2, 1)`. |
 | `(name=e, …)` | A record with named fields, whose types may differ. |
 
@@ -1420,7 +1425,7 @@ Inference details and the distinction between empty positional and keyed domains
 
 #### Re-keying is explicit [Decided]
 
-A literal is a positional collection, and a pair literal is a list of pairs. Only an explicit
+A list literal is a positional collection, including an entry list. Only an explicit
 constructor re-keys one: `set([…])` by the element, and `map([…])` by each pair's first component.
 Neither an annotation nor a use inserts a constructor, so `m: Map(K, V) = [k: v, …]` is a type
 error pointing at `map([…])`, and a keyed lookup on a list of pairs does not make it a `Map`.
@@ -2423,7 +2428,7 @@ marked one carries its status per "How to read this document".)
 - `{T where p(_)}` — refinement type (§6.4), where `_` refers to the value being refined.
 - `Mut(V)` / `Mut(V, Txn)` — mutable-variable / transactional-variable
   type (§6.2, §8).
-- `Map(K, V)` — finite-map type. The map literal `[k: v, …]`
+- `Map(K, V)` — finite-map type. The entry list `[k: v, …]`
   ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)) parses as the list of
   entry pairs that `map([…])` re-keys.
 - `FullMap(K, V)` — *total*-map type (§6.3): every value of `K` is a key. `K` is the finite domain
@@ -6923,9 +6928,9 @@ with parser-level support that lowering rejects:
   runtime gap, not a surface one.
 - **The term-level delimiter migration** — record values are `(f=1, …)`, and `{…}` no longer
   denotes a term-level value (it is record-type / tuple-type / unit syntax,
-  [2.4 Atoms](#24-atoms)). The map literal `[k: v, …]` parses, and `map([…])` is the only reading
+  [2.4 Atoms](#24-atoms)). The entry list `[k: v, …]` parses, and `map([…])` is the only reading
   of it as a `Map` (**[Decided]**, [3.11 List, tuple, record literals](#311-list-tuple-record-literals)).
-- **Map comprehensions** — `[k: v for …]` is a comprehension of pairs, and reading one as a
+- **Entry comprehensions** — `[k: v for …]` is a comprehension of pairs, and reading one as a
   `Map` is `map([k: v for …])` ([3.12 Comprehensions](#312-comprehensions)).
 - **Nominal types** — a recursive `type` declaration, `@RenamedFrom` on a type, and carrying a
   value of a nominal type over a reload are **[Decided]** and unimplemented

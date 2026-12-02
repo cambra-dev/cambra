@@ -151,8 +151,10 @@ Key shape choices:
   Its operands are expressions; lowering validates their use as types.
   A `def` return annotation consumes its delimiter before this production runs, so its
   return type may itself contain `=>`.
-- In a list element, `k: v` constructs `Expr::Tuple`, the same node as `(k, v)`.
-  The same element parser serves lists and bracketed comprehensions.
+- An entry list `[k: v, …]` and an entry comprehension `[k: v for …]` are distinct bracket
+  forms. The parser checks that every item in an entry list is an entry, then desugars the
+  entries to `Expr::Tuple` elements in `Expr::List` or `Expr::ListComp`. An ordinary list may
+  contain tuple expressions, but cannot mix them with entries.
 - `Expr::Feed` and `Stmt::Define` directly represent `<<` and `<<=`. They are not
   shift-operator variants requiring later reclassification.
 - **Type parameters are split out of the parameter list.** A capitalized `def` parameter is a
