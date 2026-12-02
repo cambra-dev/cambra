@@ -1059,6 +1059,23 @@ impl Predicate {
         }
     }
 
+    /// The exact bounds of a single closed UInt interval, including a single key.
+    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        let Self::Intervals(set) = self else {
+            return None;
+        };
+        let [run] = set.intervals().as_slice() else {
+            return None;
+        };
+        let (left, right) = (run.left()?, run.right()?);
+        match (left.value(), right.value()) {
+            (Value::UInt(first), Value::UInt(last)) if left.is_closed() && right.is_closed() => {
+                Some(*first..=*last)
+            }
+            _ => None,
+        }
+    }
+
     /// The `v` this is [`at_or_below`](Self::at_or_below), where it is one — the watermark
     /// a prefix release or a store's frontier names.
     pub fn as_at_or_below(&self) -> Option<Value> {
