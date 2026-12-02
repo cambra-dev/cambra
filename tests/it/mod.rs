@@ -55,6 +55,7 @@ mod subtype_transitivity_fuzz;
 mod test_layout;
 mod test_sink;
 mod type_check;
+mod type_predicates;
 
 /// The `cambra` command line, run as this test executable.
 ///
