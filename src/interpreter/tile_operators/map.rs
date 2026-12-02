@@ -190,6 +190,21 @@ fn restate_gathered(
     )
 }
 
+/// Keep the enclosing keys aligned with the arguments that can be read now.
+fn withhold_missing_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool]) {
+    if let Some(keys) = level.enclosing() {
+        let paths = input.row_paths_at(level.index());
+        let missing: Vec<_> = paths
+            .iter()
+            .zip(keep)
+            .filter_map(|(path, ready)| (!ready).then_some(path.as_slice()))
+            .collect();
+        input.withhold(keys, keep, &missing);
+    } else {
+        input.retain_rows(keep);
+    }
+}
+
 /// Withholds each argument at `level` of `input` that the function has not answered, the
 /// arguments outside `answered`, its `domain_predicate`: the argument's row is dropped, and its
 /// key path taken out of every level's statement, since the row arrives later beneath each
@@ -503,6 +518,16 @@ impl MapResultProducer {
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
         // before it is read.
+        let keys = input_tile.values_at(self.level);
+        if f_tiling.is_data_function()
+            && matches!(keys, Tile::Record { .. })
+            && !keys.is_complete_column()
+        {
+            let ready: Vec<_> = (0..keys.rows()).map(|row| keys.has_value_at(row)).collect();
+            if ready.contains(&false) {
+                withhold_missing_arguments(&mut input_tile, self.level, &ready);
+            }
+        }
         let function_guard = match projection {
             Projection::Keys { .. } if self.projection_reaches_function() => {
                 projection.guard(self.function.tiling())
@@ -539,12 +564,12 @@ impl MapResultProducer {
             // A **scalar** input is a single-key lookup — `groupby(c, k)(v)`. It is the walk
             // below at one key, yielding that key's subtree directly rather than a family of
             // them keyed by the input's domain.
-            if let key_col @ Tile::Scalar(_) = input_tile {
+            if self.level == CurryLevel::OUTERMOST {
                 // A key absent from a **settled** grouping is a genuinely empty group; one
                 // absent from an unsettled grouping is simply not answered yet. Only
                 // `domain_predicate` separates those, which is the same thing the stream
                 // case's incomplete-domain set records.
-                let key = (key_col.len() == 1).then(|| key_col.index_at(0));
+                let key = input_tile.as_single();
                 let settled = key.as_ref().is_some_and(|k| f_domain_predicate.contains(k));
                 let rows: Vec<usize> = match key.filter(|_| settled) {
                     Some(k) => (0..f_domain.len())
@@ -686,11 +711,12 @@ impl MapResultProducer {
             domain_predicate: f_domain_predicate,
             ..
         } = &function_tile
-            && let argument @ Tile::Scalar(_) = &input_tile
-            && argument.len() == 1
-            && !f_domain_predicate.contains(&argument.index_at(0))
+            && self.level == CurryLevel::OUTERMOST
+            && !input_tile
+                .as_single()
+                .is_some_and(|key| f_domain_predicate.contains(&key))
         {
-            input_tile = argument.select_indices(std::iter::empty(), 0);
+            input_tile = input_tile.select_indices(std::iter::empty(), 0);
         }
         if let Tile::DataFunction {
             domain: f_keys,
@@ -773,6 +799,14 @@ impl MapResultProducer {
         // function that takes one is applied to the tile instead ([`FunctionDef::apply_tile`]
         // — `insert`, whose collection operand reaches it opened).
         let level = self.level;
+        if level.enclosing().is_some()
+            && matches!(input_tile.values_at(level), Tile::Record { .. })
+            && let Tile::Scalar(ColumnValue::Variants(functions)) = &function_tile
+            && let [Value::ComputableFunction(f)] = functions.as_slice()
+            && let Some(keep) = f.input_selection(input_tile.values_at(level))
+        {
+            withhold_missing_arguments(&mut input_tile, level, &keep);
+        }
         // The rows above `level` the input calls complete, which bound what a computed value
         // beneath them states.
         let complete_rows = level
@@ -1888,6 +1922,209 @@ mod tests {
     use bit_set::BitSet;
 
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
+
+    fn read_test_map(
+        input: Tile,
+        input_tiling: Tiling,
+        function: Tile,
+        fn_tiling: Tiling,
+        output: &Tiling,
+        level: usize,
+    ) -> Tile {
+        let mut map = MapResultProducer {
+            dropped_rows: Default::default(),
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), output),
+            input: Box::new(TestTileProducer::new(input, input_tiling)),
+            function: Box::new(ProjectionSpy::new(function, fn_tiling).0),
+            values_are_keys: false,
+            level: CurryLevel::new(level),
+        };
+        map.read_in_pipeline(output.universal_guard())
+    }
+
+    #[test]
+    fn addition_pairs_only_common_logical_rows_and_keeps_their_keys() {
+        use crate::interpreter::{ArithmeticKind, BinOpKind, FunctionDef, tuple_field};
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let operands =
+            Extent::Record([(tuple_field(0), int.clone()), (tuple_field(1), int.clone())].into());
+        let f = FunctionDef::BinOp(BinOpKind::Arithmetic(ArithmeticKind::Add));
+        let ft = Tiling::cells(Extent::Function {
+            domain: Box::new(operands.clone()),
+            codomain: Box::new(int.clone()),
+        });
+        for common in [false, true] {
+            let input = Tile::Record {
+                fields: [
+                    (
+                        tuple_field(0),
+                        Tile::from_ints(if common { vec![20, 30] } else { vec![20] }),
+                    ),
+                    (
+                        tuple_field(1),
+                        Tile::from_ints(if common { vec![3, 4] } else { vec![3] }),
+                    ),
+                ]
+                .into(),
+                absent: [
+                    (tuple_field(0), [0].into_iter().collect()),
+                    (tuple_field(1), [1].into_iter().collect()),
+                ]
+                .into(),
+            };
+            let wanted = Tile::from_ints(if common { vec![34] } else { vec![] });
+            assert_eq!(f.apply(input.clone()), wanted);
+            let keys = if common { vec![8, 9, 10] } else { vec![8, 9] };
+            let rows = Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(input),
+                Predicate::True,
+                BitSet::new(),
+            );
+            let out = read_test_map(
+                rows,
+                Tiling::data_function(uint.clone(), Tiling::cells(operands.clone())),
+                Tile::single(Value::ComputableFunction(f.clone())),
+                ft.clone(),
+                &Tiling::data_function(uint.clone(), Tiling::cells(int.clone())),
+                1,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = out
+            else {
+                panic!("expected keyed sums")
+            };
+            assert_eq!(
+                *domain,
+                Tile::from_uints(if common { vec![10] } else { vec![] })
+            );
+            assert_eq!(*codomain, wanted);
+            assert!(!domain_predicate.contains(&Value::UInt(8)));
+        }
+    }
+
+    #[test]
+    fn a_record_key_lookup_distinguishes_one_key_from_a_one_row_collection() {
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let key_extent = Extent::Record([("k".into(), int.clone())].into());
+        let key = || Tile::record([("k".into(), Tile::from_ints(vec![7]))].into());
+        let group = Tiling::data_function(uint.clone(), Tiling::cells(int));
+        let fn_tiling = Tiling::data_function(key_extent.clone(), group.clone());
+        let make_fn = |settled| {
+            Tile::data_function(
+                key(),
+                Box::new(Tile::data_function(
+                    Tile::from_uints(vec![0]),
+                    Box::new(Tile::from_ints(vec![42])),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                },
+                BitSet::new(),
+            )
+        };
+        for settled in [false, true] {
+            let out = read_test_map(
+                key(),
+                Tiling::cells(key_extent.clone()),
+                make_fn(settled),
+                fn_tiling.clone(),
+                &group,
+                0,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = out
+            else {
+                panic!("expected a group")
+            };
+            assert_eq!(
+                *domain,
+                Tile::from_uints(if settled { vec![0] } else { vec![] })
+            );
+            assert_eq!(
+                *codomain,
+                Tile::from_ints(if settled { vec![42] } else { vec![] })
+            );
+            assert_eq!(
+                domain_predicate,
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                }
+            );
+        }
+        // A flat lookup takes a different application path. A held key with
+        // a provisional value still cannot answer the scalar lookup.
+        let integer = Tiling::cells(Extent::Base(BaseType::Int));
+        for settled in [false, true] {
+            let function = Tile::data_function(
+                key(),
+                Box::new(Tile::from_ints(vec![42])),
+                if settled {
+                    Predicate::True
+                } else {
+                    Predicate::False
+                },
+                BitSet::new(),
+            );
+            let answer = read_test_map(
+                key(),
+                Tiling::cells(key_extent.clone()),
+                function,
+                Tiling::data_function(key_extent.clone(), integer.clone()),
+                &integer,
+                0,
+            );
+            assert_eq!(
+                answer,
+                Tile::from_ints(if settled { vec![42] } else { vec![] })
+            );
+        }
+        let input = Tile::data_function(
+            Tile::from_uints(vec![99]),
+            Box::new(key()),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint.clone(), Tiling::cells(key_extent)),
+            make_fn(true),
+            fn_tiling,
+            &Tiling::data_function(uint, group),
+            1,
+        );
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = out
+        else {
+            panic!("expected keyed groups")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![99]));
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = *codomain
+        else {
+            panic!("expected inner group")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![0]));
+        assert_eq!(*codomain, Tile::from_ints(vec![42]));
+    }
 
     /// A lookup that reads its operand at each row's own key at level 1, as a group-by reads its
     /// input's values at the positions its groups hold: operand keys 2 and 3 name those positions

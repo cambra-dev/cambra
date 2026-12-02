@@ -299,6 +299,40 @@ impl Tile {
         }
     }
 
+    /// The field and its packed slot for a logical record row. Applying this
+    /// again to the result follows a nested field without losing the parent row.
+    pub(crate) fn field_row(&self, row: usize, name: &SmolStr) -> Option<(&Tile, usize)> {
+        let Tile::Record { fields, absent } = self else {
+            return None;
+        };
+        let column = fields.get(name)?;
+        let slot = match absent.get(name) {
+            Some(missing) if missing.contains(row) => return None,
+            Some(missing) => row - missing.iter().take_while(|&i| i < row).count(),
+            None => row,
+        };
+        (slot < column.rows()).then_some((column, slot))
+    }
+
+    /// Whether a whole value is available, without allocating that value.
+    pub(crate) fn has_value_at(&self, row: usize) -> bool {
+        match self {
+            Tile::Record { fields, .. } => {
+                !fields.is_empty()
+                    && fields.keys().all(|field| {
+                        self.field_row(row, field)
+                            .is_some_and(|(column, slot)| column.has_value_at(slot))
+                    })
+            }
+            Tile::Scalar(ColumnValue::Union(arms)) => arms.values().any(|arm| {
+                arm.slot_of(row)
+                    .is_some_and(|slot| arm.values().has_value_at(slot))
+            }),
+            Tile::Scalar(column) => row < column.len(),
+            _ => false,
+        }
+    }
+
     /// Materialize one complete value. A released field affects only its own row.
     pub(crate) fn value_at(&self, i: usize) -> Option<Value> {
         match self {
@@ -308,18 +342,11 @@ impl Tile {
             Tile::Scalar(ColumnValue::UInts(v)) => v.get(i).copied().map(Value::UInt),
             Tile::Scalar(ColumnValue::Strings(v)) => v.get(i).cloned().map(Value::String),
             Tile::Scalar(ColumnValue::Variants(v)) => v.get(i).cloned(),
-            Tile::Record { fields, absent } if !fields.is_empty() => {
+            Tile::Record { fields, .. } if !fields.is_empty() => {
                 let row = fields
-                    .iter()
-                    .map(|(name, values)| {
-                        let slot = if let Some(missing) = absent.get(name) {
-                            if missing.contains(i) {
-                                return None;
-                            }
-                            i - missing.iter().take_while(|&row| row < i).count()
-                        } else {
-                            i
-                        };
+                    .keys()
+                    .map(|name| {
+                        let (values, slot) = self.field_row(i, name)?;
                         Some((name.clone(), values.value_at(slot)?))
                     })
                     .collect::<Option<_>>()?;
@@ -427,13 +454,6 @@ impl Tile {
             }
             (Tile::Scalar(ColumnValue::Bools(s)), Tile::Scalar(ColumnValue::Bools(o))) => {
                 s.extend_from_slice(o)
-            }
-            (Tile::Record { fields: s, .. }, Tile::Record { fields: o, .. }) => {
-                for (k, v) in o {
-                    s.get_mut(k)
-                        .unwrap_or_else(|| panic!("Missing field {k} in extend_from"))
-                        .extend_from(v);
-                }
             }
             (s, o) => s.append_column(o.clone()),
         }
@@ -690,12 +710,14 @@ impl Tile {
                 Box::new(take(v).into_iter().map(Value::String))
             }
             Tile::Scalar(ColumnValue::Variants(v)) => Box::new(take(v).into_iter()),
-            Tile::Record { fields: m, .. } => {
-                let m = take(m);
-                let n = m.values().next().map(|v| v.len()).unwrap_or(0);
-                Box::new((0..n).map(move |i| {
-                    Value::Record(m.iter().map(|(k, v)| (k.clone(), v.index_at(i))).collect())
-                }))
+            Tile::Record { .. } => {
+                assert!(
+                    self.is_complete_column() || (0..self.rows()).all(|row| self.has_value_at(row)),
+                    "draining a record requires every row to be complete"
+                );
+                let empty = self.empty_like();
+                let record = std::mem::replace(self, empty);
+                Box::new((0..record.rows()).map(move |row| record.index_at(row)))
             }
             Tile::Scalar(ColumnValue::Union(arms)) => {
                 // Flatten the partition back to row order: each arm contributes
@@ -1114,6 +1136,58 @@ mod tests {
     /// with their payloads, and an arm with no row in it is empty: rows `2..5` of six rows that
     /// alternate between `a` (`Int` payloads) and `b` (`Unit`), and of a column whose `c` arm holds
     /// only row 0.
+    #[test]
+    fn draining_incomplete_rows_rejects_the_record_before_consuming_it() {
+        let mut tile = Tile::Record {
+            fields: [
+                ("a".into(), Tile::from_ints(vec![20])),
+                ("b".into(), Tile::from_ints(vec![3])),
+            ]
+            .into(),
+            absent: [
+                ("a".into(), [0].into_iter().collect()),
+                ("b".into(), [1].into_iter().collect()),
+            ]
+            .into(),
+        };
+        assert_eq!((tile.value_at(0), tile.value_at(1)), (None, None));
+        let before = tile.clone();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(
+                tile.drain_to_value_iter()
+            )))
+            .is_err()
+        );
+        assert_eq!(tile, before);
+    }
+
+    #[test]
+    fn both_record_appends_shift_absence_past_existing_rows() {
+        let first = Tile::record(
+            [
+                ("a".into(), Tile::from_ints(vec![1])),
+                ("b".into(), Tile::from_ints(vec![10])),
+            ]
+            .into(),
+        );
+        let next = Tile::Record {
+            fields: [
+                ("a".into(), Tile::from_ints(vec![2, 3])),
+                ("b".into(), Tile::from_ints(vec![30])),
+            ]
+            .into(),
+            absent: [("b".into(), [0].into_iter().collect())].into(),
+        };
+        let mut borrowed = first.clone();
+        borrowed.extend_from(&next);
+        let mut owned = first.clone();
+        owned.append_column(next.clone());
+        assert_eq!(owned, borrowed);
+        assert_eq!(borrowed.value_at(0), first.value_at(0));
+        assert_eq!(borrowed.value_at(1), None);
+        assert_eq!(borrowed.value_at(2), next.value_at(1));
+    }
+
     #[test]
     fn a_union_slice_keeps_each_arms_rows_in_range() {
         let tag = |t: &str| FieldKey::Name(t.into());

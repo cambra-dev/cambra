@@ -335,6 +335,9 @@ impl Tile {
     /// Whether every logical row can be read as a materialized value.
     pub(crate) fn is_complete_column(&self) -> bool {
         match self {
+            Tile::Scalar(ColumnValue::Union(arms)) => {
+                arms.values().all(|arm| arm.values().is_complete_column())
+            }
             Tile::Scalar(_) => true,
             Tile::Record { fields, absent } => {
                 let rows = self.rows();

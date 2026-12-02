@@ -537,6 +537,44 @@ fn operand_order_survives_the_zip() {
 }
 
 #[test]
+fn a_kernel_composes_nested_field_slots_without_reading_a_released_sibling() {
+    use crate::interpreter::FunctionDef;
+    let input = Tile::Record {
+        fields: [
+            (
+                "outer".into(),
+                Tile::Record {
+                    fields: [
+                        ("n".into(), Tile::from_ints(vec![30])),
+                        ("other".into(), Tile::from_ints(vec![9])),
+                    ]
+                    .into(),
+                    absent: [
+                        ("n".into(), [0].into_iter().collect()),
+                        ("other".into(), [1].into_iter().collect()),
+                    ]
+                    .into(),
+                },
+            ),
+            ("id".into(), Tile::from_ints(vec![10, 20, 30])),
+        ]
+        .into(),
+        absent: [("outer".into(), [0].into_iter().collect())].into(),
+    };
+    let f = FunctionDef::Scalar(ScalarProgram {
+        instrs: vec![
+            Instr::Input {
+                path: vec!["outer".into(), "n".into()],
+            },
+            Instr::Const(Value::Int(1)),
+            Instr::Bin(BinOpKind::Arithmetic(ArithmeticKind::Add).into(), 0, 1),
+        ],
+    });
+    assert_eq!(f.input_selection(&input), Some(vec![false, false, true]));
+    assert_eq!(f.apply(input), Tile::from_ints(vec![31]));
+}
+
+#[test]
 fn a_projection_reads_a_field_of_a_record_column() {
     let record = Extent::Record(
         [(tuple_field(0), int()), (tuple_field(1), int())]

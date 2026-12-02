@@ -110,7 +110,37 @@ impl FunctionDef {
         }
     }
 
-    pub fn apply(&self, input: Tile) -> Tile {
+    /// Rows on which this kernel can read all of its operands. Dense
+    /// columns take the borrowed fast path without building a selection.
+    pub(crate) fn input_selection(&self, input: &Tile) -> Option<Vec<bool>> {
+        if !matches!(input, Tile::Record { .. }) || input.is_complete_column() {
+            return None;
+        }
+        let keep: Vec<bool> = (0..input.rows())
+            .map(|row| match self {
+                Self::RecordField(name) => input.field_row(row, name).is_some(),
+                Self::BinOp(_) => (0..2).all(|i| {
+                    input
+                        .field_row(row, &tuple_field(i))
+                        .is_some_and(|(tile, slot)| tile.has_value_at(slot))
+                }),
+                Self::Scalar(program) => program.reads_present_cells(input, row),
+                _ => true,
+            })
+            .collect();
+        keep.contains(&false).then_some(keep)
+    }
+
+    pub fn apply(&self, mut input: Tile) -> Tile {
+        if let Some(keep) = self.input_selection(&input) {
+            input = input.select_rows(
+                &keep
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, yes)| yes.then_some(i))
+                    .collect::<Vec<_>>(),
+            );
+        }
         match (self, input) {
             (FunctionDef::BinOp(op), Tile::Record { fields, .. }) => apply_binop_column(
                 *op,
