@@ -314,7 +314,7 @@ So a requirement covering an operator on a bounded parameter answers it before t
 obligation fails when no candidate is left. A failure that leaves only assumptions reports what
 they accept: `operand 2 is Int, but the only type accepted there is T`.
 
-The product rule waits while an assumption states the product (`ProductRule::Pending`), and
+The product rule waits while an assumption states the product (`ComparisonRule::Pending`), and
 applies once none does. Applied, it would bound every operand by a product, which an assumption
 relating the product to a type parameter does not state: under `requires Equatable({T, U}, V)`,
 `a == b` with `b: V` is answered by the assumption, and the rule's bound would demand that `V` be
