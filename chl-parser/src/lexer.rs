@@ -229,7 +229,7 @@ pub enum Token {
     CaretEq,
     #[token("-=")]
     MinusEq,
-    /// Lambda body separator `->`.
+    /// Lambda body separator and reference field projection `->`.
     /// Two chars, so maximal munch takes it over `-` then `>`.
     #[token("->")]
     Arrow,

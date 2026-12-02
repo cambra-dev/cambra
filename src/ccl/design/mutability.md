@@ -274,7 +274,8 @@ records its region on the mention's own capability variable, because the mention
 ([Capabilities on every expression](type-inference.md#capabilities-on-every-expression)). A region
 recorded after the mention left emission reaches every variable the mention's reaches, since a
 capability variable resolves through its edges when it is read. A key bound after the mention is
-outside the mention's scope, so the region names any key there.
+outside the mention's scope, so the region names any key there. A read through a reference selects
+from its cell's region the same way.
 
 Transaction planning walks a block by the same rules to name the entry keys a decision evaluates
 ([Map entry commits](#map-entry-commits)), including the terms of keys bound after the mention.
@@ -370,9 +371,28 @@ argument. The anonymous parameters carry the site types
 through the enclosing nominal values, so their site sets join where the values join. Forming a
 reference requires no snapshot.
 
-Before inlining, each reference becomes a value of the compiler's `Ref` whose payload is the variant
-of the linked cell's declaration site with a `Unit` key. The site includes its run path and survives
-recompilation. Nominal equality compares the tag and key.
+The parser expands `r->f` to a dereference followed by a field projection, moving a borrow
+marker to the dereferenced place. Every dereference lowers to `CellDeref`, `*ref(x)` included,
+so a reference formed in place and one held in a variable take one path. Lowering refuses a
+write, a loan or a capability through a dereference. Inference records `Transaction(R)` and a
+read requirement rooted at the reference's address type and evaluated key. A reference whose
+address type is one site reads that site's cell, which the read's region names after inlining. Its uses select from it as they do from a named cell read
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)).
+
+Before inlining, each reference becomes a value of the compiler's `Ref` whose payload is the
+variant of the linked cell's declaration site with a `Unit` key. The site includes its run path and
+survives recompilation. Nominal equality compares the tag and key. After inlining, a reference read
+with a closed address variant over root cells becomes a match on the
+nominal payload and its site tag. Each arm reads the named cell. Capability regions at those
+sites restate to the corresponding binding and path before transaction planning. A positive
+region can widen to the union of the possible roots; an exclusion of a single unknown choice
+of root cannot widen to that union.
+
+The reference interpreter resolves the address to a root cell and evaluates projected paths from
+that cell. It can evaluate stored and runtime-selected references as an oracle for compiler
+support. Transaction reads and writes identify the actual root cell, including accesses through
+loans and references. The interpreter judges a transaction's reads against the writes named by
+its body and the cells its evaluated writes reach.
 
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
 

@@ -151,7 +151,7 @@ const ROWS: &[Row] = &[
                     s = "abc"
                     s[1:3]
                 "#},
-                "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '=>'",
+                "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>'",
             ),
             value(
                 indoc! {r#"

@@ -1515,6 +1515,8 @@ pub enum UnaryOp {
     Not,
     /// `^not` — negation whose result type records the operation.
     NotRefined,
+    /// `*r` — the cell place named by a reference.
+    Deref,
 }
 
 impl UnaryOp {

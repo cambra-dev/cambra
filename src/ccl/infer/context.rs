@@ -650,7 +650,9 @@ fn interacting(
     // A write to a variable the iteration declares stays in it. `Effect` and `Write(*)` hold a
     // write to every variable, the accumulators outside the loop's too.
     var.resolved(solver).into_iter().find(|l| match &l.item {
-        Capability::Causes(Effect::Write(x)) => !declared.contains(&x.root),
+        Capability::Causes(Effect::Write(x)) => {
+            x.binding().is_none_or(|name| !declared.contains(name))
+        }
         // `Effect` and `Write(*)` hold a write to every variable, the accumulators outside the
         // loop's too, and `Raise(*)` an exception of every type.
         item => item.orders_a_loop(solver),
@@ -1552,7 +1554,49 @@ impl InferCtx {
             Some(found.rendered(&mut self.solver))
         };
         let named = named();
-        named.unwrap_or_else(|| item.rendered(&mut self.solver))
+        named
+            .or_else(|| self.realm_by_parameter(item, clause))
+            .unwrap_or_else(|| item.rendered(&mut self.solver))
+    }
+
+    /// `Transaction(R)` for a realm `R` inference left open, as `Ref(V, _)` leaves it, named by
+    /// the parameter whose reference holds it: `Transaction(‹the realm of r›)`. An open realm has
+    /// no spelling a clause can write.
+    fn realm_by_parameter(
+        &mut self,
+        item: &Capability,
+        clause: chl_parser::ast::Span,
+    ) -> Option<String> {
+        let Capability::Requires(r) = item else {
+            return None;
+        };
+        let realm = r
+            .resolved_types(&mut self.solver)
+            .transaction_realm()?
+            .clone();
+        let Type::Infer(open) = &realm else {
+            return None;
+        };
+        let bounded = self.bounded_requires.iter().find(|b| b.at == clause)?;
+        let Type::Fun { binder, domain, .. } = &bounded.ty else {
+            return None;
+        };
+        let parameters: Vec<(Option<&Name>, &Type)> = match (binder, &**domain) {
+            (crate::ccl::FunBinder::Whole(name), ty) => vec![(Some(name), ty)],
+            (crate::ccl::FunBinder::Parameters(names), Type::Tuple(tys)) => {
+                names.iter().map(Option::as_ref).zip(tys.iter()).collect()
+            }
+            _ => return None,
+        };
+        let holds = |ty: &Type| {
+            matches!(ty.peel_refinements(), Type::Nominal(decl, args)
+                if decl.is_reference()
+                    && matches!(args.get(1), Some(Type::Infer(v)) if v.uid == open.uid))
+        };
+        let (name, _) = parameters
+            .into_iter()
+            .find(|(name, ty)| name.is_some() && holds(ty))?;
+        Some(format!("Transaction(‹the realm of {}›)", name?.base()))
     }
 
     /// An error at each `def` whose bounded `requires` clause a trait requirement inference
@@ -1892,7 +1936,7 @@ impl InferCtx {
             .variable()
             .and_then(|x| self.places.get(x))
             .is_some_and(|b| b.transaction_domain.is_some());
-        match item {
+        let item = match item {
             Capability::Causes(Effect::Write(x)) if transactional => {
                 Capability::Causes(Effect::WriteCell(x))
             }
@@ -1902,6 +1946,16 @@ impl InferCtx {
                 ))
             }
             item => item,
+        };
+        if let Some(region) = item.footprint()
+            && let Some(site) = region
+                .binding()
+                .and_then(|name| self.root_cell(name))
+                .and_then(|cell| cell.site.as_ref())
+        {
+            item.with_region(region.at_cell_site(site))
+        } else {
+            item
         }
     }
 
@@ -2269,7 +2323,16 @@ impl InferCtx {
         written: &crate::ccl::capabilities::Written,
     ) -> crate::ccl::capabilities::Written {
         let restated = Capabilities::written(written.clone())
-            .restate_keys(&|name| Some(self.access_key(name)));
+            .restate_keys(&|name| Some(self.access_key(name)))
+            .map_regions(&|region, _| {
+                vec![
+                    region
+                        .binding()
+                        .and_then(|name| self.root_cell(name))
+                        .and_then(|cell| cell.site.as_ref())
+                        .map_or_else(|| region.clone(), |site| region.at_cell_site(site)),
+                ]
+            });
         let Repr::Written(written) = restated.repr() else {
             unreachable!("key restatement preserves written clauses")
         };
@@ -5020,6 +5083,14 @@ impl Typing for InferCtx {
         } else {
             let var = self.node_own_capability_var();
             self.selection = Some(super::selection::Selection::of_variable(var, name));
+        }
+    }
+
+    fn record_reference_read(&mut self, region: crate::ccl::place::Footprint, realm: &Type) {
+        self.record_capability(Capability::Requires(Requirement::transaction_in(realm)));
+        if self.written_type_predicates == 0 {
+            let var = self.node_own_capability_var();
+            self.selection = Some(super::selection::Selection::of_reference(var, region));
         }
     }
 

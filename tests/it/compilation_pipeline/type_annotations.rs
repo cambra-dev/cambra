@@ -353,21 +353,23 @@ fn function_type_annotation_refined_codomain_neg() {
     )
 }
 
-/// `->` ends a lambda's binders, so in a type it is reported by name, with the function-type
-/// arrow to write instead.
+/// `Int -> Int` reads a field through a reference, which is not a type, and the report names the
+/// function-type arrow.
 #[test]
-fn a_lambda_arrow_in_type_position_names_the_function_type_arrow() {
+fn a_reference_projection_is_not_a_function_type() {
     check_compile_error(
         indoc! {r#"
             f: (Int -> Int) = \x -> x + 1
             f(4)
         "#},
-        "`->` only separates a lambda's parameters from its body: write `=>` for a function type",
+        "a field access through a reference, `r->f`, is not a type; write a function type as `T => U`",
     )
 }
 
-/// A pair written with `->` reports the arrow alone. A `for` statement or comprehension whose
-/// target holds one recovers as a whole, so its body is not lowered with the names unbound.
+/// A pair written with `->` reports the arrow alone: after a literal, which is no reference, and
+/// in a `for` statement's or a comprehension's target, which binds names. A `for` statement or
+/// comprehension whose target holds one recovers as a whole, so its body is not lowered with the
+/// names unbound.
 #[rstest]
 #[case::entry_list(indoc! {r#"
     sum([v for (k, v) in [1 -> 10]])
@@ -386,9 +388,11 @@ fn a_lambda_arrow_in_type_position_names_the_function_type_arrow() {
 fn a_pair_arrow_is_reported_alone(#[case] code: &str) {
     let msg = compile_panic(code);
     assert!(
-        msg.contains("`->` only separates a lambda's parameters from its body")
+        msg.contains("`->` separates a lambda's parameters from its body")
             && !msg.contains("Unbound")
-            && !msg.contains("invalid"),
+            && !msg.contains("invalid")
+            && !msg.contains("dereference")
+            && !msg.contains("projected target"),
         "expected the arrow's report alone; got: {msg}",
     );
 }

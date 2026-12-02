@@ -289,12 +289,13 @@ impl ParseErrorInfo {
 
 /// The report for a parse that fails at a `->` the grammar did not expect there.
 ///
-/// `->` ends a lambda's binders and has no other use, so an unexpected one is a function type,
-/// a `def`'s return type, or a pair, written with another language's arrow.
-pub(crate) const STRAY_ARROW: &str = "`->` only separates a lambda's parameters from its body: \
-                                      write `=>` for a function type `T => U` or a `def`'s return \
-                                      type, and write a pair as `(k, v)`, or as `k: v` in a list \
-                                      or comprehension";
+/// `->` ends a lambda's binders and reads a field through a reference, `r->f`, so an
+/// unexpected one is a function type, a `def`'s return type, or a pair, written with another
+/// language's arrow.
+pub(crate) const STRAY_ARROW: &str = "`->` separates a lambda's parameters from its body and \
+                                      reads a field through a reference, `r->f`: write `=>` for a \
+                                      function type `T => U` or a `def`'s return type, and write a \
+                                      pair as `(k, v)`, or as `k: v` in a list or comprehension";
 
 /// Non-overlapping expected-token categories, collapsed only when every member is present.
 /// Partial categories and tokens outside the table remain individual entries.
