@@ -824,6 +824,34 @@ when a consumer selects only one result field. State takeover assembles the fiel
 cell's declaration identity and projects the carried record when seeding its keys. See
 [Inherit and load](program-evolution.md#inherit-and-load).
 
+### Map entry commits
+
+A transaction can validate and update an entry of a materialized map keyed by `Int`, `String`
+or `Bool`. `transact_phase::entry_accesses` starts with the capabilities that select the
+storage keys. Projected cell writes retain their typed paths until the planner runs.
+A literal key becomes a constant in the decision. For a computed write on the block's
+statement spine, the planner binds the path's index operand once and uses that binding in
+the decision's entry keys. The subsequent expansion to a whole-map write uses the same
+binding. A computed read reuses its key binding when `ReadFootprints` identifies a
+lookup that the decision evaluates and the key is in scope at the decision.
+
+The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
+the decision against its own snapshot and carries that attempt's keys into the proposal.
+Whole-map accesses and accesses whose keys cannot be captured at the decision use whole-map
+validation. A replacement that uses any part of a map snapshot validates the full snapshot
+when the planner cannot identify every written entry.
+
+Each writer still evaluates against a full snapshot of the map. When the map changes after
+that snapshot, the store compares the observed entries with the current entries. A lookup
+of a missing key observes absence, so an insertion at that key requires a retry. For an
+entry write, the store validates every possible written entry before it applies that part
+of the proposed map to the current map. The decision can carry an unchanged snapshot entry
+from a conditional branch. Validating that entry protects any intervening update to it.
+
+The map's changelog holds the resulting map values, so existing snapshot, completion and
+reload behavior applies to those values. See
+[Every read of a transactional variable is a transaction's](../../interpreter/design-operators.md#every-read-of-a-transactional-variable-is-a-transactions).
+
 ### How many commit stores a program has
 
 **One per set of mutable variables a `with begin():` block relates** — not one per program, and
@@ -1371,17 +1399,8 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Per-key store keys for a mutable collection** — `m[k] := v` commits today by writing the
-  mutable variable's whole collection to one store key, so two transactions touching one
-  map conflict whatever keys they touch. The write is recoverable per key: its decision slot is
-  `` (.i, key, value) ▷ zip ≫ insert ``, whose key and value legs each compile on their own.
-  Narrowing the read footprint alongside it needs `Proposal.reads` to record *absence*, since
-  a transaction that read a missing key must conflict with a concurrent insert. Correctness
-  does not depend on the narrowing — an unrecovered write keeps whole-collection footprints —
-  so it is an optimization whose failure mode is silent: a narrowed writer that reads too
-  little still commits, from a stale collection.
-  `keyed_writes_at_distinct_keys_compose_across_transactions` is what the whole-collection
-  footprint buys, and has to keep passing across the change.
+- **Entry changelogs** — store each entry's changes so a snapshot read can fold its history and
+  the store can retire that history independently.
 - **First-class `Mut`** (returning or storing references) — needs mutable variable identity in
   types, a sigma/index-types question; until then the second-class discipline is the aliasing
   firewall.

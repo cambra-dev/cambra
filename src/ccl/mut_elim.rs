@@ -1433,7 +1433,8 @@ fn normalize_bare_write(
 }
 
 /// Restate seeds and whole-variable writes at the binder's declared value type.
-/// Rebuild projected writes as whole-value writes.
+/// Rebuild induction writes as whole-value writes. Cell paths remain until transaction
+/// planning captures their evaluated entries.
 ///
 /// A concrete collection is a value of an abstract collection type only through an
 /// introduction: entering a sum is a term and not a subtyping edge
@@ -1457,11 +1458,14 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn prepare_mutable_writes(expr: &mut Expr) {
+pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);
-    rewrite_projected_writes(expr, &value_tys);
+    // The transaction planner consumes cell paths before expanding the writes.
+    rewrite_projected_writes(expr, &|name| {
+        (!cells.contains(name)).then(|| value_tys[name].clone())
+    });
 }
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
@@ -1623,8 +1627,8 @@ fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
 }
 
 /// Rebuild the value of each projected write from the current value of its root.
-fn rewrite_projected_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
-    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_tys));
+pub(crate) fn rewrite_projected_writes(expr: &mut Expr, value_ty: &impl Fn(&Name) -> Option<Type>) {
+    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_ty));
     let write_id = expr.node_id();
     let TypedExprNode::MutWrite { place, value } = &mut expr.node else {
         return;
@@ -1632,15 +1636,14 @@ fn rewrite_projected_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     if place.is_whole() {
         return;
     }
+    let Some(root_ty) = value_ty(&place.root) else {
+        return;
+    };
     let _g = provenance::enter(
         write_id,
         "transact.projected_write",
         provenance::Nature::Expansion,
     );
-    let root_ty = value_tys
-        .get(&place.root)
-        .cloned()
-        .expect("a write names a bound mutable variable");
     let root = tvar(&place.root, root_ty);
     // Inlining can expose a place reference where ANF had named a value read.
     // Name such operands at their read types before building the value algebra:
@@ -2716,7 +2719,7 @@ pub(crate) fn fold_induction_loop(
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
-    let (body_lam, feeds) = walk.body(kept, param);
+    let (body_lam, feeds) = walk.body(kept, param, None);
 
     // The decision as the writer states it, over its parameter `__p`. The record is exactly
     // the one the walk built (its type propagates through the kept `let`s), so `hist_ty` and
@@ -3465,7 +3468,7 @@ fn assert_statement_end(end: &Expr) {
 /// value, a sum `Σ (σ : 𝐾). 𝐶`, is inlined too: a binding read after a step that drops keys,
 /// a write under an `if` read by the commit arm, pairs with the reader's input in a `zip`
 /// (`operator_conversion`'s `Var` arm), and that zip never completes on a boxed binding.
-fn keeps(value: &Expr) -> bool {
+pub(crate) fn keeps(value: &Expr) -> bool {
     !matches!(
         value.node,
         TypedExprNode::Lambda { .. }
@@ -4465,7 +4468,12 @@ impl<'a> WriterWalk<'a> {
     /// builds, under `kept` as [`sink_prefix`] places it. Each variable the writer writes
     /// fires on the disjunction of the paths it is written on, with what it holds where the
     /// walk ends, and is `` `idle `` elsewhere.
-    pub(crate) fn body(mut self, kept: Vec<Kept>, param: WriterParam) -> (Expr, Vec<FeedSite>) {
+    pub(crate) fn body(
+        mut self,
+        kept: Vec<Kept>,
+        param: WriterParam,
+        entry_accesses: Option<Expr>,
+    ) -> (Expr, Vec<FeedSite>) {
         // A row fed here is stored outside the writer, where no name the block reads is bound,
         // so its type holds of every value the block's names take: a refinement of the value
         // that reads a name does not.
@@ -4511,7 +4519,9 @@ impl<'a> WriterWalk<'a> {
             .iter()
             .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
             .collect();
-        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps);
+        let entry_accesses = entry_accesses
+            .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
+        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }

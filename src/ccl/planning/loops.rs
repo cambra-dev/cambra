@@ -1412,7 +1412,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     };
     let feed_fields: Vec<(Label, Type)> = payload_field_tys
         .iter()
-        .filter(|(n, _)| n != F_WRITES)
+        .filter(|(n, _)| crate::ccl::ccl_utils::is_decision_tap(n))
         .cloned()
         .collect();
 
@@ -2029,7 +2029,7 @@ fn history_read_replacement(steps: &[Expr], reads: &HistReads<'_>) -> Option<(Ex
             Some((hist_field_read_of(reads, acc.clone(), field_ty), 3))
         }
         [first, ..] => match &first.node {
-            TypedExprNode::Proj(ProjKey::Field(f)) if f != F_WRITES => {
+            TypedExprNode::Proj(ProjKey::Field(f)) if crate::ccl::ccl_utils::is_decision_tap(f) => {
                 let field = f.clone();
                 let field_ty = hist_ty_field(hist_ty, &field);
                 Some((hist_field_read_of(reads, field, field_ty), 1))

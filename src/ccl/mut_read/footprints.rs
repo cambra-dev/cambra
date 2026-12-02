@@ -7,8 +7,7 @@
 use std::collections::HashMap;
 
 use crate::ccl::{
-    Builtin, Expr, Name, ProjKey, Type, TypedExprNode,
-    mut_scope::{self, Muts},
+    Builtin, Expr, Name, ProjKey, Type, TypedExprNode, mut_scope,
     place::{Footprint, FootprintKey, FootprintStep},
     provenance::NodeId,
 };
@@ -31,9 +30,31 @@ struct Origin {
 enum Step {
     Field(ProjKey),
     /// A checked lookup is a collection operation by construction.
-    Checked(Option<FootprintKey>),
+    Checked(Key),
     /// An ordinary application is a lookup only if its function is a collection.
-    Apply(Option<FootprintKey>),
+    Apply(Key),
+}
+
+#[derive(Clone, Debug)]
+struct Key {
+    footprint: Option<FootprintKey>,
+    occurrence: NodeId,
+}
+
+impl Key {
+    fn of(expr: &Expr) -> Self {
+        Self {
+            footprint: FootprintKey::of(expr),
+            occurrence: expr.node_id(),
+        }
+    }
+
+    fn at(&self, available: &impl Fn(NodeId, &FootprintKey) -> bool) -> Option<FootprintKey> {
+        self.footprint
+            .as_ref()
+            .filter(|key| available(self.occurrence, key))
+            .cloned()
+    }
 }
 
 struct Alias {
@@ -41,8 +62,8 @@ struct Alias {
     used: bool,
 }
 
-struct Walk {
-    muts: Muts,
+struct Walk<F> {
+    is_mut: F,
     aliases: HashMap<Name, Alias>,
     reads: ReadFootprints,
 }
@@ -53,8 +74,12 @@ impl ReadFootprints {
         if muts.is_empty() {
             return Self::default();
         }
+        Self::collect_for(expr, |name| muts.contains(name))
+    }
+
+    pub(crate) fn collect_for(expr: &Expr, is_mut: impl Fn(&Name) -> bool) -> Self {
         let mut walk = Walk {
-            muts,
+            is_mut,
             aliases: HashMap::new(),
             reads: Self::default(),
         };
@@ -66,6 +91,16 @@ impl ReadFootprints {
     /// cannot establish that an application selects an entry, so it retains the
     /// enclosing region. A missing analysis entry means a whole read.
     pub(crate) fn regions(&self, mention: NodeId, root: &Name, content: &Type) -> Vec<Footprint> {
+        self.regions_at(mention, root, content, |_, _| true)
+    }
+
+    pub(crate) fn regions_at(
+        &self,
+        mention: NodeId,
+        root: &Name,
+        content: &Type,
+        available: impl Fn(NodeId, &FootprintKey) -> bool,
+    ) -> Vec<Footprint> {
         let whole = || Footprint::from(root.clone());
         let Some(paths) = self.paths.get(&mention) else {
             return vec![whole()];
@@ -81,7 +116,7 @@ impl ReadFootprints {
                         value = value.and_then(|ty| ty.product_field(key).map(|(_, field)| field));
                     }
                     Step::Checked(key) => {
-                        region.path.push(FootprintStep::Index(key.clone()));
+                        region.path.push(FootprintStep::Index(key.at(&available)));
                         break;
                     }
                     Step::Apply(key) => {
@@ -89,7 +124,7 @@ impl ReadFootprints {
                         if !ty.fun_kind().is_some_and(|kind| kind.resolved().is_data()) {
                             break;
                         }
-                        region.path.push(FootprintStep::Index(key.clone()));
+                        region.path.push(FootprintStep::Index(key.at(&available)));
                         value = match ty.peel_refinements() {
                             Type::Fun { codomain, .. } => Some(codomain.as_ref()),
                             _ => None,
@@ -112,7 +147,7 @@ impl ReadFootprints {
     }
 }
 
-impl Walk {
+impl<F: Fn(&Name) -> bool> Walk<F> {
     fn demand(&mut self, origin: Origin) {
         self.reads
             .paths
@@ -159,7 +194,7 @@ impl Walk {
                 if let Some(alias) = self.aliases.get_mut(name) {
                     alias.used = true;
                     Some(alias.origin.clone())
-                } else if self.muts.contains(name) {
+                } else if (self.is_mut)(name) {
                     Some(Origin {
                         mention: expr.node_id(),
                         root: name.clone(),
@@ -220,7 +255,7 @@ impl Walk {
                     self.consume(function);
                     self.type_demands(argument);
                     if let Some(mut origin) = self.visit(collection) {
-                        origin.path.push(Step::Checked(FootprintKey::of(key)));
+                        origin.path.push(Step::Checked(Key::of(key)));
                         // The result is an Option, not a place inside the cell.
                         self.demand(origin);
                     }
@@ -230,7 +265,7 @@ impl Walk {
                 let origin = self.visit(function);
                 self.consume(argument);
                 origin.map(|mut origin| {
-                    origin.path.push(Step::Apply(FootprintKey::of(argument)));
+                    origin.path.push(Step::Apply(Key::of(argument)));
                     origin
                 })
             }

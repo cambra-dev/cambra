@@ -3489,7 +3489,7 @@ fn run_passes(
     expr = recorded(capture_provenance, Phase::Transact, || {
         let expr = mut_elim::bind_sum_loop_sources(expr);
         let mut expr = transact_phase::split_record_cells(expr, &mut txn_mut_vars);
-        mut_elim::prepare_mutable_writes(&mut expr);
+        mut_elim::prepare_mutable_writes(&mut expr, &txn_mut_vars);
         transact_phase::run(expr, &txn_mut_vars)
     })
     .map_err(|error| blame.unsupported(error, None))?;
