@@ -3901,12 +3901,12 @@ pub fn resolve_operand_requirements(
     // A deposit can narrow another variable's watches, so the sweep repeats while it
     // attempts new (variable, base) pairs. Each variable takes at most one attempt per
     // base. The variable set grows during a sweep. In particular, a newly minted
-    // suspension reachable through a chain of identity-holder upper variable bounds from
-    // an already-deposited variable takes no further deposit for that base (entails_deposit).
-    // Therefore each pair outside the set covered by prior deposits takes at most one attempt.
-    // The number of attempts is bounded by the number of such pairs that constraint propagation
-    // and instance selection can introduce. A global bound requires a termination argument for
-    // substitution-bearing constraint graphs.
+    // suspension whose identity-holder upper bounds reach a variable already tried for
+    // that base takes no further deposit (entails_deposit). Each continuing pass attempts
+    // a new pair. With B base types and V distinct variables eligible for deposits throughout
+    // the run, at most B * V + 1 passes occur. The bound on V depends on variable creation
+    // during constraint propagation and instance selection. A global bound requires a
+    // termination argument for substitution-bearing constraint graphs.
     let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
         std::collections::HashSet::new();
     // Each failing place's variables, so a place reached again, from another root or on a
