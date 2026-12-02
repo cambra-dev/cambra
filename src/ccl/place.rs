@@ -2,19 +2,49 @@
 
 use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
-/// The declarations lending transaction-local cell content.
-pub(crate) fn root_cell_names(expr: &Expr) -> std::collections::HashSet<Name> {
+/// The declaration of a root cell, including its allocation site.
+pub(crate) struct RootCell {
+    pub site: Option<crate::ccl::Label>,
+}
+
+pub(crate) fn root_cells(expr: &Expr) -> std::collections::HashMap<Name, RootCell> {
     expr.chain_statements()
         .into_iter()
-        .filter_map(|statement| match &statement.node {
-            TypedExprNode::MutDecl {
-                binding,
-                storage: crate::ccl::StorageKind::Cell,
-                ..
-            } => Some(binding.name.clone()),
-            _ => None,
+        .filter_map(|statement| {
+            let TypedExprNode::MutDecl {
+                binding, storage, ..
+            } = &statement.node
+            else {
+                return None;
+            };
+            if !storage.is_cell() {
+                return None;
+            }
+            Some((
+                binding.name.clone(),
+                RootCell {
+                    site: binding
+                        .site
+                        .as_ref()
+                        .map(|site| crate::ccl::Label::new(site.tag())),
+                },
+            ))
         })
         .collect()
+}
+
+/// The allocation-site tag of every root cell declared by a program.
+pub(crate) fn root_cell_sites(expr: &Expr) -> std::collections::HashMap<Name, crate::ccl::Label> {
+    root_cells(expr)
+        .into_iter()
+        .filter_map(|(name, cell)| Some((name, cell.site?)))
+        .collect()
+}
+
+/// An address at one allocation site. Root declarations use the singleton Unit key;
+/// allocated cells use the site's own address type.
+pub(crate) fn address_type(site: &crate::ccl::Label, key: Type) -> Type {
+    Type::variant(vec![(crate::ccl::FieldKey::Name(site.clone()), key)])
 }
 
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter

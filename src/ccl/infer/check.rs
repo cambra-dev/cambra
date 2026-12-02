@@ -80,7 +80,7 @@ pub(super) struct CheckCtx {
     /// source's recorded type is verified against its registered one; without a registry the
     /// recorded type is trusted, as every other leaf's is.
     sources: Option<HashMap<String, Type>>,
-    root_cells: HashSet<Name>,
+    root_cells: HashMap<Name, crate::ccl::place::RootCell>,
     schemes: OperatorSchemes,
     level: Level,
     /// Accumulated errors, each blamed on the node whose rule raised it. Check
@@ -216,7 +216,7 @@ impl CheckCtx {
         Self {
             solver,
             sources: None,
-            root_cells: HashSet::new(),
+            root_cells: HashMap::new(),
             schemes,
             level: 0,
             errors: Vec::new(),
@@ -309,8 +309,8 @@ impl Typing for CheckCtx {
         false
     }
 
-    fn is_root_cell(&self, name: &Name) -> bool {
-        self.root_cells.contains(name)
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell> {
+        self.root_cells.get(name)
     }
 
     fn binds_place(&self, _: &Name) -> bool {
@@ -1743,7 +1743,7 @@ fn check_located_memoized(
     let mut cloned = expr.clone_preserving_ids();
     let mut ctx = CheckCtx::new(Solver::new(), cloned.node_id(), Rc::clone(instances), mode);
     ctx.sources = sources.cloned();
-    ctx.root_cells = crate::ccl::place::root_cell_names(expr);
+    ctx.root_cells = crate::ccl::place::root_cells(expr);
     // Most rules *accumulate* into `ctx.errors` (see `require_sub`) so the walk keeps
     // going and reports everything it can. But a few propagate instead —
     // `emit_case`'s `EmptyCase`, `emit_node`'s `UnboundVariable` — so the returned

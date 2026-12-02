@@ -1068,7 +1068,7 @@ fn bind_sources_ahead(
 fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
     let retains_place = |e: &Expr| {
         matches!(&e.node, TypedExprNode::Apply { function, .. }
-                if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)))
+                if matches!(&function.node, TypedExprNode::Builtin(op) if op.takes_cell_name()))
     };
     let memo = crate::ccl::ccl_utils::PredMemo::new();
     crate::ccl::ccl_utils::walk_nodes_mut(e, &memo, &|e| !retains_place(e), &mut |e| {
@@ -1464,8 +1464,8 @@ fn normalize_apply_spine(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Ex
     } else if matches!(argument.node, TypedExprNode::Arguments(_)) {
         atomize_arguments(*argument, muts)
     } else if matches!(
-        function.node,
-        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+        &function.node,
+        TypedExprNode::Builtin(op) if op.takes_cell_name()
     ) {
         atomize_place(*argument, muts)
     } else {

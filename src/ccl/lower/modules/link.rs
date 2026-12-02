@@ -1255,6 +1255,11 @@ impl<'a> ProgramLowering<'a> {
         }
         if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
             ctx.declare_std_traits();
+            ctx.std_ref = ctx
+                .nominal_types
+                .iter()
+                .find(|decl| decl.is_std_ref())
+                .cloned();
         }
         let sinks = std::mem::take(&mut ctx.declared_sinks);
         let run_checks = std::mem::take(&mut ctx.run_type_checks);

@@ -5332,7 +5332,9 @@ pub(super) fn nominal_surface_arity(
     } else {
         decl.written_params().len()
     };
-    written_arity..=written_arity
+    // Ref permits an omitted realm as well as its anonymous address argument.
+    let minimum = if decl.is_std_ref() { 1 } else { written_arity };
+    minimum..=written_arity
 }
 
 /// A nominal type applied to its arguments, one per type parameter.

@@ -172,7 +172,7 @@ pub(super) struct InferCtx {
     /// emitted; which capability variables a capability reaches is decided by their telescopes
     /// ([`CapabilityVar::in_scope`]).
     places: HashMap<Name, PlaceBinding>,
-    root_cells: HashSet<Name>,
+    root_cells: HashMap<Name, crate::ccl::place::RootCell>,
     /// Each statement emitted, with the variable collecting what it causes and the one of
     /// the body it stands in.
     capability_statements: Vec<(NodeId, Rc<CapabilityVar>, Option<CapabilityVarId>)>,
@@ -1025,7 +1025,7 @@ impl InferCtx {
             written_type_predicates: 0,
             predicate_root_next: false,
             places: HashMap::new(),
-            root_cells: HashSet::new(),
+            root_cells: HashMap::new(),
             capability_statements: Vec::new(),
             effect_loops: Vec::new(),
             ordered_loops: Vec::new(),
@@ -1221,7 +1221,7 @@ impl InferCtx {
     /// anything is minted. Lowering refuses a transactional variable declared anywhere but on
     /// the top-level chain, and a public member is bound on it.
     pub(super) fn enter_run_owned(&mut self, tree: &Expr) {
-        self.root_cells = crate::ccl::place::root_cell_names(tree);
+        self.root_cells = crate::ccl::place::root_cells(tree);
         for statement in tree.chain_statements() {
             let owned = match &statement.node {
                 TypedExprNode::MutDecl {
@@ -4254,8 +4254,8 @@ impl Typing for InferCtx {
         self.scopes.lookup(name).is_some()
     }
 
-    fn is_root_cell(&self, name: &Name) -> bool {
-        self.root_cells.contains(name)
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell> {
+        self.root_cells.get(name)
     }
 
     fn binds_place(&self, name: &Name) -> bool {

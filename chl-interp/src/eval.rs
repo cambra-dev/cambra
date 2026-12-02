@@ -74,6 +74,7 @@ struct MutCell {
     /// The cell's creation order among all cells, so a loop can tell a cell it outlives from
     /// one an iteration made.
     born: u64,
+    declared: chl_parser::ast::Span,
     /// The `with` block that has written this `Txn` cell, by its source position.
     writer_site: Option<usize>,
 }
@@ -83,6 +84,7 @@ struct MutCell {
 struct MutPlace {
     cell: Rc<RefCell<MutCell>>,
     path: Vec<ValueProjection>,
+    borrowed: bool,
 }
 
 /// What a name is bound to. Every binding form lives in [`Interp::scopes`], so a function
@@ -1494,6 +1496,7 @@ impl Interp {
                                     value: v,
                                     txn,
                                     born: self.cells_made,
+                                    declared: target.span,
                                     writer_site: None,
                                 }));
                                 self.bind(
@@ -1501,6 +1504,7 @@ impl Interp {
                                     Slot::Mut(MutPlace {
                                         cell,
                                         path: Vec::new(),
+                                        borrowed: false,
                                     }),
                                 );
                             }
@@ -3370,6 +3374,28 @@ impl Interp {
         match builtin {
             // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
             // write may name it afterwards, so its current value is its final one.
+            Some(SurfaceBuiltin::Ref) => {
+                let Expr::Name(name) = &args[0].node else {
+                    return err("`ref` takes a root cell by name");
+                };
+                let Some(place) = self.mut_place(name) else {
+                    return err(format!(
+                        "`{name}` must name a root cell to take its reference"
+                    ));
+                };
+                let cell = place.cell.borrow();
+                if place.borrowed || !cell.txn {
+                    return err(format!(
+                        "`{name}` must name a root cell to take its reference"
+                    ));
+                }
+                let address = format!("{:?}:{}", cell.declared.file, cell.declared.start);
+                Ok(Value::Nominal {
+                    ty: "std::Ref".into(),
+                    ctor: "address".into(),
+                    payload: Box::new(Value::Str(address)),
+                })
+            }
             Some(SurfaceBuiltin::AwaitFinal) => {
                 let Expr::Name(n) = &args[0].node else {
                     return err("`await_final` takes a mutable variable");
@@ -3507,6 +3533,7 @@ impl Interp {
         match self.slot(&name) {
             Some(Slot::Mut(place)) => {
                 let mut place = place.clone();
+                place.borrowed = true;
                 place.path.extend(path);
                 read_path(place.cell.borrow().value.clone(), &place.path)?;
                 Ok(Slot::Mut(place))

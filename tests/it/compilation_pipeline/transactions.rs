@@ -4344,6 +4344,95 @@ fn root_cells_belong_to_each_run() {
     );
 }
 
+#[test]
+fn cell_ref_identity_survives_value_flow() {
+    check_scalar(
+        indoc! {"
+            balance: Cell(Int) := 0
+            reserve: Cell(Int) := 0
+            def same(r: Ref(Int)) => Bool:
+                r == ref(balance)
+            saved = (picked=ref(balance), other=ref(reserve))
+            same(saved.picked) and not same(saved.other)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_refs_from_distinct_runs_are_distinct() {
+    let inventory = indoc! {"
+        stock: Cell(Int) := 0
+        pub def reference() => Ref(Int):
+            ref(stock)
+    "};
+    let root = indoc! {"
+        run inventory as a
+        run inventory as b
+        a::reference() == a::reference() and a::reference() != b::reference()
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("inventory", inventory)]),
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_annotation_names_its_realm() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = Int
+            instance txn::Realm(Inventory)
+            stock: Cell(Int, Inventory) := 0
+            r: Ref(Int, Inventory) = ref(stock)
+            r == ref(stock)
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn cell_ref_can_be_passed_beside_a_borrow_of_its_cell() {
+    check_scalar(
+        indoc! {"
+            stock: Cell(Int) := 0
+            def update(p: Mut(Int), r: Ref(Int)):
+                p += 1 if r == ref(stock) else 2
+            with begin():
+                update(&stock, ref(stock))
+            await_final(stock)
+        "},
+        Value::Int(1),
+    );
+}
+
+#[rstest]
+#[case::local(indoc! {"
+    stock: Mut(Int) := 0
+    ref(stock)
+"}, "must name a root cell")]
+#[case::projected(indoc! {"
+    stock: Cell({qty: Int}) := (qty=0)
+    ref(stock.qty)
+"}, "takes a root cell by name")]
+#[case::shadowed(indoc! {"
+    stock: Cell(Int) := 0
+    def reference(stock: Int):
+        ref(stock)
+    reference(1)
+"}, "must name a root cell")]
+#[case::forged(indoc! {r#"
+    Ref::address("stock")
+"#}, "private")]
+#[case::ordered(indoc! {"
+    stock: Cell(Int) := 0
+    ref(stock) < ref(stock)
+"}, "Orderable")]
+fn cell_ref_refuses_invalid_construction_and_order(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
+}
+
 /// A write a call brings into a block where the block cannot order it among its own, a later
 /// `elif`'s condition, is refused.
 #[test]

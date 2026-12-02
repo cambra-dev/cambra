@@ -1179,6 +1179,15 @@ Ref::new(v) = insert v at a fresh Addr_ρ
 *r          = heap_ρ[r]            r->f := v  is  heap_ρ[r].f := v
 ```
 
+The site-indexed sum is represented by a finite variant type. Each tag names one allocation site,
+and its payload is the address in that site's map. A root cell has a singleton address type
+`Unit`; `Ref::new` uses an abstract address type that distinguishes allocations at the same
+site. The address variant is an inferred covariant argument of the abstract `Ref` type. Joining
+references unions their possible sites without merging their address types across sites.
+Nominal constructor types that contain a reference abstract over the omitted address argument
+([Anonymous parameters](nominal-types.md#anonymous-parameters)). Site sets therefore join
+along value flow, not across all constructions of a nominal type.
+
 A `Ref`'s deletion policy differs from a validated key's in which holders it counts. A validated
 key counts references in committed dependent cells, and the program deletes once the obligation is
 discharged (restrict). A `Ref` counts every holder, in cells, in locals and in values held outside

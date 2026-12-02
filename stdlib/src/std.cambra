@@ -58,6 +58,13 @@ instance Orderable(UInt, UInt)
 instance Orderable(String, String)
 instance Orderable(Bool, Bool)
 
+# An opaque reference to a cell with content type V in realm R.
+# A is the inferred address variant, with one tag per possible allocation site.
+pub abstract type Ref(V, R, A):
+    address(A)
+
+instance forall (V, R, A) Equatable(Ref(V, R, A), Ref(V, R, A)) requires Equatable(A, A)
+
 # --- Option -------------------------------------------------------------------------------------
 
 # A value that is present, `some(v)`, or absent, `none`.

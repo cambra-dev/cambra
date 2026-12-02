@@ -565,6 +565,11 @@ impl Printer<'_, '_> {
                 if args.is_empty() {
                     return name;
                 }
+                let args = if decl.is_std_ref() && matches!(args, [_, Type::Txn]) {
+                    &args[..1]
+                } else {
+                    args
+                };
                 let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
                 format!("{name}({})", args.join(", "))
             }

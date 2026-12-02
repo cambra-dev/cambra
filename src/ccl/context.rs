@@ -3425,6 +3425,7 @@ fn run_passes(
         Unsupported(Located<String>),
     }
     expr = recorded(capture_provenance, Phase::Inline, || {
+        let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)

@@ -72,6 +72,7 @@ use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
@@ -88,23 +89,73 @@ use crate::ccl::{
     subst::Subst,
 };
 
+/// Replace references to linked root cells with their opaque nominal values.
+pub(crate) fn materialize_root_refs(mut expr: Expr) -> Expr {
+    use crate::ccl::ccl_utils::{PredMemo, walk_held_terms_mut};
+    fn materialize(expr: &mut Expr, sites: &HashMap<Name, Label>, memo: &PredMemo) -> bool {
+        use TypedExprNode as Node;
+        let mut changed = false;
+        if let Node::Apply { function, argument } = &expr.node
+            && let Node::Builtin(Builtin::CellRef(decl)) = &function.node
+        {
+            let Node::Var(name) = &argument.node else {
+                unreachable!("ref preserves its root cell name through inference");
+            };
+            let site = sites
+                .get(name)
+                .expect("each referenced cell has a declaration site");
+            let _recording = provenance::enter(
+                expr.node_id(),
+                "transact.root_ref",
+                provenance::Nature::Machinery,
+            );
+            let key = crate::ccl::ccl_utils::unit_expr();
+            let address = Expr::variant_ctor(site.clone(), Occurrence::mint(), key).with_ty(
+                crate::ccl::place::address_type(site, Type::Base(BaseType::Unit)),
+            );
+            expr.node = Node::NominalCtor {
+                decl: decl.clone(),
+                ctor: "address".into(),
+                payload: Box::new(address),
+            };
+            changed = true;
+        }
+        expr.walk_children_mut(|child| changed |= materialize(child, sites, memo));
+        expr.walk_type_slots_mut(|ty| {
+            changed |= walk_held_terms_mut(ty, memo, &(), &mut |term, memo| {
+                materialize(term, sites, memo)
+            });
+        });
+        changed
+    }
+
+    let sites = crate::ccl::place::root_cell_sites(&expr);
+    if !sites.is_empty() {
+        materialize(&mut expr, &sites, &PredMemo::new());
+    }
+    expr
+}
+
+fn walk_cell_bindings(expr: &Expr, visit: &mut impl FnMut(&TypedBinding)) {
+    if let TypedExprNode::MutDecl {
+        binding, storage, ..
+    } = &expr.node
+        && storage.is_cell()
+    {
+        visit(binding);
+    }
+    expr.walk_children(|child| walk_cell_bindings(child, visit));
+}
+
 /// Collect the α-unique names of run-owned cells from their declarations. The
 /// declaration's storage kind, not an inferred history domain, identifies storage.
 /// A borrowed parameter has no storage of its own; on the inlined tree its writes
 /// instead name the caller's cell (possibly with a composed projection path).
 pub fn collect_txn_mut_vars(expr: &Expr) -> HashSet<Name> {
-    fn go(expr: &Expr, out: &mut HashSet<Name>) {
-        if let TypedExprNode::MutDecl {
-            binding, storage, ..
-        } = &expr.node
-            && storage.is_cell()
-        {
-            out.insert(binding.name.clone());
-        }
-        expr.walk_children(|c| go(c, out));
-    }
     let mut out = HashSet::new();
-    go(expr, &mut out);
+    walk_cell_bindings(expr, &mut |binding| {
+        out.insert(binding.name.clone());
+    });
     out
 }
 
@@ -3987,7 +4038,7 @@ struct MutVarDecl {
     value_ty: Type,
     /// Where the key is declared, which names its store (`src/ccl/design/sites.md`,
     /// "Stores").
-    site: Option<std::rc::Rc<crate::ccl::site::Site>>,
+    site: Option<Rc<crate::ccl::site::Site>>,
 }
 
 /// Locate each mutable variable key's `let` binding and record it (keeping the outermost
@@ -4173,7 +4224,7 @@ struct HoistedFeed {
     /// eliminated.
     value_ty: Type,
     /// The site of the feed the tap carries ([`crate::ccl::site`]).
-    fed_at: Option<std::rc::Rc<crate::ccl::site::Site>>,
+    fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
 /// Assemble the transaction `letrec` from the built writers/keys/feeds and

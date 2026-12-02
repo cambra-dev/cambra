@@ -1174,6 +1174,10 @@ impl NominalDecl {
         self.name == OPTION && self.module.iter().map(SmolStr::as_str).eq(OPTION_MODULE)
     }
 
+    pub(crate) fn is_std_ref(&self) -> bool {
+        self.name == "Ref" && self.module.as_slice() == ["std"]
+    }
+
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.
     /// Construction, patterns and erasure all build it here, so they agree. A declared
     /// type's tag belongs to the declaration ([`DeclId`]); a compiler-provided type's is the
