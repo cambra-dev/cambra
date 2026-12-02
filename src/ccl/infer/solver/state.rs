@@ -507,6 +507,37 @@ impl Solver {
         )
     }
 
+    /// Materialize the type of a use during specialization planning. The instantiations in
+    /// its held terms can receive constraints, so their suspensions remain available to writes
+    /// and to the stamp pass.
+    pub(crate) fn read_for_specialization<E>(
+        &mut self,
+        f: impl FnOnce(&mut Solver) -> Result<Type, E>,
+    ) -> Result<Type, E> {
+        assert!(
+            !self.is_reading(),
+            "specialization planning runs in the write pass"
+        );
+        let (result, suspensions) = self.read(|solver| {
+            let result = f(solver);
+            (result, std::mem::take(&mut solver.read_suspensions))
+        });
+        if let Ok(ty) = &result {
+            let mut has_held_terms = false;
+            ty.walk_held_terms(&mut |_| has_held_terms = true);
+            if !has_held_terms {
+                return result;
+            }
+            for (id, suspensions) in suspensions {
+                let var = self
+                    .lookup(&id)
+                    .expect("the solver owns suspended variables");
+                var.suspensions_mut(self).extend(suspensions);
+            }
+        }
+        result
+    }
+
     /// Draw an edge even when called by a read. The read's private suspensions are not
     /// available to the write, which records its own suspensions on their variables.
     pub(crate) fn write<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {

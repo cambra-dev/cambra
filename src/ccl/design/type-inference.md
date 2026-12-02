@@ -1164,7 +1164,12 @@ freshened, pinned to the use's instantiation, and walked by the write pass in tu
 definition calling another specializes the inner use under the outer clone's pin. It also walks the
 terms the types on each node hold (refinement predicates, a witness projection's term, a family's
 arguments) as trees of their own, so a use inside a filter or a group-by key is specialized like any
-other. It rewrites what must change before anything reads it: a trait function's call into a use of
+other. Resolving an application's result can also copy a predicate out of a bound under the
+argument substitution. The write pass materializes application results and plans uses in their
+held terms. When the result holds terms, the suspensions made by materialization are recorded on
+their variables so that the stamp pass reaches the instantiations the write pass pinned.
+
+It rewrites what must change before anything reads it: a trait function's call into a use of
 the instance's function, an operator into a call, `c ▷ Iterable::elements` into `c`. After the walk
 it records each membership whose bound is still open ([Membership is decided at
 materialization](#membership-is-decided-at-materialization)). It stamps nothing. What it decides for

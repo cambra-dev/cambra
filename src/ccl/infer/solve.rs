@@ -3508,6 +3508,14 @@ fn walk_annotation_predicates(
     for slot in &slots {
         walk_type_predicates(solver, slot, level, ctx);
     }
+    // Application substitutes its argument into the codomain. A predicate reached
+    // through that result's bounds can contain another instantiation of a generalized
+    // use, so plan the materialized result while pins are still allowed.
+    if matches!(expr.node, TypedExprNode::Apply { .. })
+        && let Ok(ty) = solver.read_for_specialization(|solver| resolve_var_type(solver, &expr.ty))
+    {
+        walk_type_predicates(solver, &ty, level, ctx);
+    }
 }
 
 /// [`walk_annotation_predicates`] for one type: each predicate it carries, once per allocation.

@@ -373,3 +373,17 @@ fn an_opaque_binding_no_type_names_is_still_inlined() {
         Value::Int(2),
     );
 }
+
+#[test]
+fn an_invalid_definition_called_from_a_refinement_reports_the_lowering_error() {
+    check_compile_error(
+        indoc! {"
+            def g(y):
+                return y
+            def f(x: Int) => {Int where g(x) == x}:
+                x
+            f(3)
+        "},
+        "last statement must be a bare expression",
+    );
+}
