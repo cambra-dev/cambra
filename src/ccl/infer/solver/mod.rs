@@ -164,6 +164,7 @@ pub fn type_level(solver: &Solver, ty: &Type) -> Level {
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::SharedHole(_) => 0,
     }

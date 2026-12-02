@@ -880,6 +880,7 @@ mod tests {
             }),
             TypedExpr::expr_stmt(var("stmt"), var("rest")),
             node(N::Begin {
+                domain: Type::Txn,
                 body: Box::new(var("bg")),
                 commits_on: None,
             }),

@@ -5266,8 +5266,9 @@ balance: Cell(Int) := 0        # run-owned cell over the default realm's commit 
 - `Mut(V)` — the optional local mutability annotation (§6.2). A bare
   `cnt: Int := 0` is rejected, since the binder is mutable, not an Int value.
   The local sequencing domain is inferred.
-- `Cell(V)` — run-owned shared storage, declared explicitly at a module's
-  top level. Reads, writes and borrows of its content require a transaction.
+- `Cell(V)` or `Cell(V, R)` — run-owned shared storage, declared explicitly at a module's
+  top level. Reads, writes and borrows of its content require a transaction in the cell's realm.
+  Omitting `R` selects the default realm.
   A local accumulator cannot acquire a cell's commit domain by passing it to
   a function.
 - `Mut(…)` is also legal as a function **parameter** annotation —
@@ -5357,6 +5358,31 @@ go inside `with begin():` — input validation before it, response
 assignment after it. The north-star handlers observe this throughout (e.g.
 `storefront`'s `/order` matches the catalog before opening the transaction
 around `reserve` + `quote` + the feed).
+
+#### Named realms
+
+A realm is a concrete nominal type with an instance of `std::txn::Realm`. The annotation
+`Cell(V, R)` places a cell in realm `R`. The body of `with begin(R):` supplies
+`Transaction(R)`. A function that reads, writes or borrows a cell in that realm
+requires `Transaction(R)`, which its definition may state explicitly.
+
+```python
+import std::txn
+type Inventory = Int
+instance txn::Realm(Inventory)
+
+stock: Cell(Int, Inventory) := 0
+def add(n: Int) requires Transaction(Inventory):
+    stock += n
+
+with begin(Inventory):
+    add(5)
+await_final(stock)
+```
+
+A block and every cell in its footprint must share a realm. The bare forms `Cell(V)`,
+`begin()` and `Transaction` select the default realm. Each realm has its own commit
+order where cells interact. `await_final` uses the realm of its cell.
 
 #### A block is also the value it computes
 
@@ -5724,9 +5750,9 @@ Supporting decisions (same source):
   enclosing block supplies ([6.9 Capabilities](#69-capabilities)).
 - **Locally-scoped transactions, not global coherence.** A fresh transaction is
   minted per `with begin():` block; many exist over a program's life.
-- **[Open] — domains.** Every transaction is the one global domain's. A domain index,
-  `Transaction(dom)` created with `with dom.begin()`, would partition the state into domains each
-  serializable on its own, for scale; nothing needs one yet.
+- **Named realms.** A block selects its realm with `begin(R)` and supplies `Transaction(R)`
+  to its body. The default realm uses `begin()` and `Transaction`
+  ([Named realms](#named-realms)).
 - **A commit is a data operation on a time-region**, not a control effect:
   block exit merges the region forward. A transaction that should not commit
   is written with a guard, the deny idiom of

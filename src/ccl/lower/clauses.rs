@@ -671,11 +671,9 @@ fn context_requirement(
             x, &ty.name, ctx,
         )?))),
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction())),
-        ("Transaction", _) => Err(LoweringError::unsupported(
-            ty.name_span,
-            "a transaction domain, `Transaction(dom)`, is not supported yet: every transaction \
-             is the one domain's",
-        )),
+        ("Transaction", [realm]) => Ok(Lowered::Capability(Requirement::transaction_for(
+            &super::transactions::lower_realm_domain(realm, ctx)?,
+        ))),
         (name, _) => Err(arity(item.span, name)),
     }
 }

@@ -450,7 +450,7 @@ fn emit_node_inner(
         // A value known only by its type, which the `let` binding it states.
         TypedExprNode::Abstract => ctx.fresh(),
 
-        TypedExprNode::Begin { body, .. } => emit_begin(body, ctx)?,
+        TypedExprNode::Begin { domain, body, .. } => emit_begin(domain, body, ctx)?,
 
         // The feed/define target lookup is Emit-specific (Check maintains no
         // scope): resolve the feed place's type from the environment exactly
@@ -876,6 +876,7 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
         | Type::WitnessRef(_)
         | Type::WitnessProjection(_)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::BarrierVar(_)
         | Type::SharedHole(_)
@@ -3502,6 +3503,9 @@ pub(super) fn emit_mut_decl<C: Typing>(
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    if let Some((domain, _, _)) = binding.ty.history_parts() {
+        ctx.require_realm(domain, init.node_id())?;
+    }
     let history = ctx.in_statement(init.node_id(), |ctx| {
         // A failed initializer is recovered from: the variable is bound at its
         // declared history all the same, so its writes still constrain one value type,
@@ -3664,12 +3668,14 @@ pub(super) fn emit_for<C: Typing>(
 /// in-block mutable variable reads/writes/feeds are typed by their own `Var`/`MutWrite`/`Feed`
 /// rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
 pub(super) fn emit_begin<C: Typing>(
+    domain: &Type,
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    ctx.require_realm(domain, body.node_id())?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
-    ctx.transaction_body(valued, |ctx| {
+    ctx.transaction_body(domain, valued, |ctx| {
         ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
 }
@@ -5220,7 +5226,7 @@ pub(super) fn writer_tap_histories(
         .filter(|(f, _)| f != crate::ccl::F_WRITES)
         .map(|(f, t)| {
             let item_domain;
-            let domain = if matches!(domain, Type::Txn) {
+            let domain = if domain.is_txn() {
                 item_domain = source
                     .ty
                     .domain()

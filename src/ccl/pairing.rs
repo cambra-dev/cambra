@@ -276,6 +276,7 @@ pub(crate) fn paired_parts<'a>(left: &'a Type, right: &'a Type) -> Option<Pairin
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::WitnessRef(_)
         | Type::WitnessProjection(_)
         | Type::Param(_)

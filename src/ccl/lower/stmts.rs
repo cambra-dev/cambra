@@ -1029,8 +1029,8 @@ pub(super) fn lower_middle_stmt(
             // Otherwise this is an *introduction*. Resolve the optional
             // annotation to its content type and storage kind. An unannotated
             // declaration or `Mut(V)` introduces local storage. `Cell(V)` declares run-owned storage.
-            let (value_ty, storage) = match annotation {
-                None => (Type::Hole, crate::ccl::StorageKind::Induction),
+            let (value_ty, domain, storage) = match annotation {
+                None => (Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction),
                 Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
             };
             // Stamp the binding `Mut(V, D)` (so inference binds `x` at `Mut` and
@@ -1049,12 +1049,9 @@ pub(super) fn lower_middle_stmt(
                     ),
                 ));
             }
-            let domain = if storage.is_cell() {
+            if storage.is_cell() {
                 ctx.register_cell(name.clone());
-                Type::Txn
-            } else {
-                Type::Hole
-            };
+            }
             let mut_ty = Type::mutable(domain, value_ty);
             let occurrence = ctx.occurrence_at(target.span);
             let decl = Expr::storage_decl(storage, name, occurrence, mut_ty, val, body)
@@ -1538,15 +1535,12 @@ fn stand_in_for_failed(
                     Some(annotation) => {
                         check_mut_decl_annotation(&name, annotation, stmt.span, ctx)
                     }
-                    None => Ok((Type::Hole, crate::ccl::StorageKind::Induction)),
+                    None => Ok((Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction)),
                 };
-                if let Ok((value_ty, storage)) = declared {
-                    let domain = if storage.is_cell() {
+                if let Ok((value_ty, domain, storage)) = declared {
+                    if storage.is_cell() {
                         ctx.register_cell(name.clone());
-                        Type::Txn
-                    } else {
-                        Type::Hole
-                    };
+                    }
                     let failed = ctx.tag_image(Expr::error(), value.span);
                     let occurrence = ctx.occurrence_at(target.span);
                     return ctx.tag_image(
@@ -2091,10 +2085,10 @@ pub(super) fn check_mut_decl_annotation(
     ann: &TypeAnnotation,
     span: Span,
     ctx: &mut LoweringContext,
-) -> Result<(Type, crate::ccl::StorageKind), LoweringError> {
+) -> Result<(Type, Type, crate::ccl::StorageKind), LoweringError> {
     use crate::ccl::StorageKind;
     if let Some(value) = cell_annotation_value(&ann.ty, ctx) {
-        let value = value?;
+        let (value, domain) = value?;
         if ann.mode != AnnotationMode::Exact {
             return Err(LoweringError::unsupported(
                 span,
@@ -2103,12 +2097,12 @@ pub(super) fn check_mut_decl_annotation(
                 ),
             ));
         }
-        return Ok((value, StorageKind::Cell));
+        return Ok((value, domain, StorageKind::Cell));
     }
     let content = mut_annotation_value(&ann.ty, ctx).transpose()?;
     let (value, is_mut) = match content {
         Some(value) if ann.mode == AnnotationMode::Exact => {
-            return Ok((value, StorageKind::Induction));
+            return Ok((value, Type::Hole, StorageKind::Induction));
         }
         Some(value) => (value, true),
         None => (lower_type_expr(&ann.ty, ctx)?, false),
@@ -2158,20 +2152,24 @@ pub(super) fn mut_annotation_value(
 fn cell_annotation_value(
     annotation: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
-) -> Option<Result<Type, LoweringError>> {
+) -> Option<Result<(Type, Type), LoweringError>> {
     if !is_cell_type(annotation) {
         return None;
     }
     let ChlExpr::Call { args, .. } = &annotation.node else {
         unreachable!()
     };
-    Some(match args.as_slice() {
-        [value] => place_value_type(value, ctx),
+    Some((|| match args.as_slice() {
+        [value] => Ok((place_value_type(value, ctx)?, Type::Txn)),
+        [value, realm] => Ok((
+            place_value_type(value, ctx)?,
+            lower_realm_domain(realm, ctx)?,
+        )),
         _ => Err(LoweringError::unsupported(
             annotation.span,
-            "`Cell` currently takes one content type: `Cell(V)` (the default realm)",
+            "`Cell` takes a content type and an optional realm: `Cell(V)` or `Cell(V, R)`",
         )),
-    })
+    })())
 }
 
 pub(super) fn is_cell_type(ty: &Spanned<ChlExpr>) -> bool {

@@ -291,6 +291,19 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
 
+### Named realms
+
+A named realm has commit domain `Type::TxnRealm(R)`, where `R` is the concrete nominal
+type named by `Cell(V, R)` and `begin(R)`. The default realm has domain `Type::Txn`.
+Each block's domain travels on its `Begin` marker and each cell's domain travels on its
+history type. Inference uses the ordinary trait solver for the `std::txn::Realm(R)`
+obligation and discharges the matching transaction capability.
+
+The transaction phase forms stores from connected cell footprints. Each footprint names
+cells in its block's realm. The cell's domain also types its split record-field histories,
+commit records, and terminal reads. Planning recognizes both commit domain forms and the
+interpreter uses the existing commit operator for each store. Each store has its own clock.
+
 ## CCL representation
 
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
@@ -337,11 +350,11 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   whole-value writes. The commit planner projects the footprint onto its roots and obtains a
   snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
   validation set.
-- `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
+- `Begin { domain, body, commits_on }` — one transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
   per-iteration transaction, sibling induction writes, and feeds. `body` is the per-transaction
-  statement chain. The transaction phase strips it: a block reading or writing a `Mut(_, Txn)`
+  statement chain. The transaction phase strips it: a block reading or writing a transactional
   mutable variable becomes a commit site (partitioned by mutable variable domain — induction writes
   lifted onto the enclosing loop); a block that mentions none is unwrapped where it stands. A
   standalone block lowers to a `Begin` on its statement chain, and the phase runs its site over the

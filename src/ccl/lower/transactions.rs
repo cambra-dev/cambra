@@ -43,18 +43,39 @@ fn reject_txn_handle(binding: &Option<SmolStr>, span: Span) -> Result<(), Loweri
     Ok(())
 }
 
-fn validate_begin_context(context: &Spanned<ChlExpr>) -> Result<(), LoweringError> {
+pub(super) fn lower_realm_domain(
+    realm: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
+    let ty = lower_type_expr(realm, ctx)?;
+    if !matches!(ty, Type::Nominal(..))
+        || ty.holds_type(&|part| matches!(part, Type::Param(_) | Type::Hole | Type::BoundedHole(_)))
+    {
+        return Err(LoweringError::unsupported(
+            realm.span,
+            "a realm must name a concrete nominal type",
+        ));
+    }
+    Ok(Type::TxnRealm(Box::new(ty)))
+}
+
+fn begin_domain(
+    context: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Type, LoweringError> {
     if let ChlExpr::Call { func, args } = &context.node
         && let ChlExpr::Name(id) = &func.node
         && SurfaceBuiltin::from_name(id) == Some(SurfaceBuiltin::Begin)
-        && SurfaceBuiltin::Begin.arity().accepts(args.len())
     {
-        return Ok(());
+        match args.as_slice() {
+            [] => return Ok(Type::Txn),
+            [realm] => return lower_realm_domain(realm, ctx),
+            _ => {}
+        }
     }
     Err(LoweringError::unsupported(
         context.span,
-        "a `with` block's context must be `begin()` (the transaction marker); \
-         write `with begin():` or `with t = begin():`",
+        "a `with` block's context must be `begin()` or `begin(Realm)` (the transaction marker)",
     ))
 }
 
@@ -64,8 +85,8 @@ fn validate_begin_context(context: &Spanned<ChlExpr>) -> Result<(), LoweringErro
 /// [`lower_tx_block`]). The block is lowered with `in_tx_body = true` (bare mutable variable
 /// reads are snapshots).
 ///
-/// The caller wraps the returned chain in `Expr::begin(..)` and places it as one
-/// statement of a loop body (a per-iteration transaction) or of any other statement
+/// The caller places the returned marker as one statement of a loop body
+/// (a per-iteration transaction) or of any other statement
 /// chain (a standalone transaction). `transact_phase` strips each `Begin` into a
 /// commit-record site keyed on the enclosing loop, or on a singleton source outside one.
 pub(super) fn lower_with_block(
@@ -82,8 +103,9 @@ pub(super) fn lower_with_block(
         unreachable!("caller guarantees a With statement")
     };
     reject_txn_handle(binding, with_stmt.span)?;
-    validate_begin_context(context)?;
-    lower_tx_block(body, outer_bindings, with_stmt.span, false, ctx)
+    let domain = begin_domain(context, ctx)?;
+    let block = lower_tx_block(body, outer_bindings, with_stmt.span, false, ctx)?;
+    Ok(ctx.tag_image(Expr::begin_in(domain, block), with_stmt.span))
 }
 
 /// Lower a `with begin():` block in value position (`x = with begin(): …`) to its
@@ -106,9 +128,9 @@ pub(super) fn lower_valued_with_block(
         unreachable!("caller guarantees a With statement")
     };
     reject_txn_handle(binding, with_stmt.span)?;
-    validate_begin_context(context)?;
+    let domain = begin_domain(context, ctx)?;
     let block = lower_tx_block(body, outer_bindings, with_stmt.span, true, ctx)?;
-    Ok(ctx.tag_image(Expr::begin(block), with_stmt.span))
+    Ok(ctx.tag_image(Expr::begin_in(domain, block), with_stmt.span))
 }
 
 /// Lower a standalone `with begin(): <block>` (anywhere a statement can appear) to
@@ -120,8 +142,7 @@ pub(super) fn lower_standalone_transaction(
     outer_bindings: &HashSet<String>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let block = lower_with_block(with_stmt, outer_bindings, ctx)?;
-    let begin = ctx.tag_image(Expr::begin(block), with_stmt.span);
+    let begin = lower_with_block(with_stmt, outer_bindings, ctx)?;
     Ok(ctx.tag_machinery(
         Expr::expr_stmt(begin, continuation),
         with_stmt.span,

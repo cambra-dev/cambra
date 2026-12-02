@@ -265,7 +265,9 @@ pub enum InferError {
     /// A requirement of `Transaction`, by a read or a write of a transactional mutable variable
     /// made here or by a call, that no `with begin():` block's body encloses, so nothing
     /// supplies it (`docs/chl-spec.md`, "8.2 Transactions: `with begin():`").
-    TransactionOutsideBlock,
+    TransactionOutsideBlock { required: String },
+    /// A block's transaction and a capability its body requires name different realms.
+    WrongTransactionRealm { active: String, required: String },
     /// A `with begin():` block whose body writes no transactional mutable variable and feeds
     /// nothing, directly or through a call, so it does nothing (`docs/chl-spec.md`, "8.2
     /// Transactions: `with begin():`").
@@ -1102,7 +1104,8 @@ impl InferError {
             | InferError::ExceptAroundEveryRaise { .. }
             | InferError::ExceptTakesPart { .. }
             | InferError::ExceptionHoldsAFunction { .. }
-            | InferError::TransactionOutsideBlock
+            | InferError::TransactionOutsideBlock { .. }
+            | InferError::WrongTransactionRealm { .. }
             | InferError::EmptyTransaction
             | InferError::EscapesItsVariable { .. }
             | InferError::HandsOutItsVariable { .. }
@@ -1638,11 +1641,15 @@ impl std::fmt::Debug for InferError {
                 "this `with begin():` block does nothing: it writes no cell \
                  and feeds nothing (`out << …`), directly or through a call"
             ),
-            InferError::TransactionOutsideBlock => write!(
+            InferError::TransactionOutsideBlock { required } => write!(
                 f,
-                "this requires `Transaction` outside a `with begin():` block, whose body is what \
+                "this requires `{required}` outside a `with begin():` block, whose body is what \
                  supplies one: it reads or writes a transactional variable, or calls a function \
                  that does; `await_final(x)` reads `x`'s final committed value outside a block"
+            ),
+            InferError::WrongTransactionRealm { active, required } => write!(
+                f,
+                "this requires `{required}`, but the enclosing block supplies `{active}`"
             ),
             InferError::EscapesItsVariable { item, every: false } => write!(
                 f,
@@ -3379,7 +3386,8 @@ fn collect_type_errors(
         | Type::Base(_)
         | Type::UIntRange(_)
         | Type::DataSource(_)
-        | Type::Txn => {}
+        | Type::Txn
+        | Type::TxnRealm(_) => {}
     }
     ty.walk_children(|c| collect_type_errors(c, context_sym, strictness, errors, seen_refinements));
 }
@@ -3728,7 +3736,7 @@ fn check_places_go(expr: &Expr, argument: bool, errors: &mut Vec<LocatedInferErr
         && binding
             .ty
             .history_parts()
-            .is_some_and(|(domain, _, _)| matches!(domain.peel_refinements(), Type::Txn))
+            .is_some_and(|(domain, _, _)| domain.is_txn())
     {
         errors.push(LocatedInferError::new(
             InferError::Unsupported(format!(

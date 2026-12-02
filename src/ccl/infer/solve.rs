@@ -461,6 +461,7 @@ fn types_agree_modulo_unread(read: &Type, now: &Type, refinements: bool) -> bool
         (Type::UIntRange(a), Type::UIntRange(b)) => a == b,
         (Type::DataSource(a), Type::DataSource(b)) => a == b,
         (Type::Txn, Type::Txn) => true,
+        (Type::TxnRealm(a), Type::TxnRealm(b)) => a == b,
         // Nominal channel domains agree by name (the level is freshening
         // bookkeeping, not identity - see `ChanLevel`).
         (Type::ChanDom(a, _), Type::ChanDom(b, _)) => a == b,
@@ -1277,6 +1278,7 @@ fn for_each_positioned_var(
         | Type::Undetermined(_)
         | Type::ChanDom(..)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::BarrierVar(_)
         | Type::SharedHole(_)
@@ -4239,6 +4241,7 @@ fn coalesce_type_predicates_go(
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::SharedHole(_)
         | Type::Param(_)
@@ -6238,7 +6241,10 @@ mod tests {
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
-        let storage = if matches!(history.history_parts(), Some((Type::Txn, _, _))) {
+        let storage = if matches!(
+            history.history_parts(),
+            Some((Type::Txn | Type::TxnRealm(_), _, _))
+        ) {
             crate::ccl::StorageKind::Cell
         } else {
             crate::ccl::StorageKind::Induction

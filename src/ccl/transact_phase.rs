@@ -136,6 +136,8 @@ struct RawSite {
     /// to a writer: by [`build_writer`] the `Begin` and its `ExprStmt` are gone,
     /// and the decision body is the only surviving piece.
     parent: NodeId,
+    /// The commit domain established by the block's `begin` marker.
+    domain: Type,
     /// The loop item binder (`for r in xs`); the synthetic singleton binder for a
     /// standalone transaction.
     target: TypedBinding,
@@ -316,10 +318,6 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
         }
     }
     key_names.sort_by_key(|k| position(k));
-    // One commit store per set of keys some block relates (see [`partition_keys`]),
-    // matching the induction path's one-letrec-per-loop.
-    let groups = partition_keys(&key_names, &sites);
-
     // A mutable variable **no site touches** has no commit history to complete, so its final
     // value is its seed — the empty-history case of `final_or_default`, with the
     // history known empty statically. Resolving those awaits here (rather than at the
@@ -356,6 +354,25 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
              declaration must be a top-level `let`)"
         );
     }
+    // A declared footprint can cover more keys than the body actually accesses. Check the
+    // resulting footprint too, since it determines which keys the commit engine groups.
+    for site in &sites {
+        for key in site.read_keys.iter().chain(&site.write_keys) {
+            let domain = &key_init[key].domain;
+            if *domain != site.domain {
+                let cell = key;
+                let requirement = crate::ccl::capabilities::Requirement::transaction_for(domain);
+                return Err(Located::new(
+                    format!(
+                        "the transaction footprint includes `{cell}`, which requires `{requirement}`"
+                    ),
+                    site.parent,
+                ));
+            }
+        }
+    }
+    // One commit store per set of keys some block relates (see [`partition_keys`]).
+    let groups = partition_keys(&key_names, &sites);
 
     // A store's own bindings may not depend on the completion of that same store.
     // Checked here rather than before the phase because the rule is per store, and the
@@ -1840,7 +1857,12 @@ fn strip(
         // What the block reads and writes, as its capabilities state it (`block_keys`): a block keeps
         // its own through every rebuild, a call's in it whose body does less included.
         let footprint = effect.capabilities.clone();
-        let TypedExprNode::Begin { body: block, .. } = effect.node else {
+        let TypedExprNode::Begin {
+            domain,
+            body: block,
+            ..
+        } = effect.node
+        else {
             unreachable!("guarded above")
         };
         // ``match m: case `tag(w): <writes>`` in the block reaches here as a
@@ -1897,6 +1919,7 @@ fn strip(
                 let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
                 out.sites.push(RawSite {
                     parent: stmt_id,
+                    domain,
                     target,
                     position,
                     // The enclosing `For` keeps its `iter` in the stripped tree while
@@ -2276,6 +2299,7 @@ pub fn refuse_uncompiled_aborting_blocks(
     if let TypedExprNode::Begin {
         body,
         commits_on: Some(_),
+        ..
     } = &expr.node
     {
         if let Some(name) = first_non_txn_write(body, txn_mut_vars) {
@@ -2618,8 +2642,10 @@ fn strip_valued_block(
     // What the block reads and writes, as its capabilities state it (`block_keys`).
     let footprint = bound_expr.capabilities.clone();
     let TypedExprNode::Begin {
+        domain,
         body: block,
         commits_on,
+        ..
     } = bound_expr.node
     else {
         unreachable!("called on a `let` of a `Begin`")
@@ -2660,6 +2686,7 @@ fn strip_valued_block(
     let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
     out.sites.push(RawSite {
         parent: stmt_id,
+        domain,
         target: site_target,
         position,
         source,
@@ -3891,6 +3918,7 @@ fn build_zip_source(
 
 /// A mutable variable key's `let` declaration, as the phase folds it away.
 struct MutVarDecl {
+    domain: Type,
     /// The `let` node that declared the key. [`walk_spine`] **drops** it —
     /// the key's history binding is what stands in its place — so it is the
     /// parent for everything built for this key.
@@ -3941,6 +3969,12 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
         out.insert(
             binding.name.clone(),
             MutVarDecl {
+                domain: binding
+                    .ty
+                    .history_parts()
+                    .expect("a transactional key has a history")
+                    .0
+                    .clone(),
                 decl: expr.node_id(),
                 occurrence: binding.occurrence.id(),
                 init: (**init).duplicate(),
@@ -3959,8 +3993,8 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
 /// **A collection**, for the same reason an induction history is one: the engine stores one
 /// value per commit time of the domain, and every read of it is a read at a position.
 /// `Type::fun` would declare it a compute function.
-fn history_ty(value_ty: &Type) -> Type {
-    Type::data_fun(Type::Txn, value_ty.clone())
+fn history_ty(domain: &Type, value_ty: &Type) -> Type {
+    Type::data_fun(domain.clone(), value_ty.clone())
 }
 
 /// `arg ▷ func : ty`.
@@ -4035,12 +4069,16 @@ fn per_key_view(
     // time leg: commits_j ≫ .time : dom ⇒ Txn.
     // Each leg is the commit log read through a projection, so it is a collection too,
     // and carries the log's kind.
+    let txn = rec_ty
+        .product_field(&ProjKey::Field(F_TIME))
+        .expect("a commit records its time")
+        .1;
     let time_view = crate::ccl::ccl_utils::chain_typed(
         vec![
             tvar(commits_j, commits_ty.clone()),
-            fproj(F_TIME, rec_ty, &Type::Txn),
+            fproj(F_TIME, rec_ty, txn),
         ],
-        Type::fun_like(&commits_ty, dom.clone(), Type::Txn),
+        Type::fun_like(&commits_ty, dom.clone(), txn.clone()),
     );
 
     // write leg: commits_j ≫ .decision ≫ .writes ≫ .k ≫ variant_project(`fired).
@@ -4126,6 +4164,11 @@ fn plan_store(
     site_feeds: Vec<Vec<FeedSite>>,
     site_values: Vec<Option<BlockValue>>,
 ) -> StorePlan {
+    let txn = &key_init[&key_names[0]].domain;
+    debug_assert!(
+        key_names.iter().all(|key| key_init[key].domain == *txn),
+        "a transaction store contains keys of one realm"
+    );
     let hist: HashMap<Name, Name> = key_names
         .iter()
         .map(|k| (k.clone(), all_hist[k].clone()))
@@ -4197,8 +4240,8 @@ fn plan_store(
         // begin(r) : Txn — the site's commit-time oracle.
         let begin = apply_ty(
             tvar(&r, dom.clone()),
-            builtin_ty(Builtin::BeginTxn, Type::fun(dom.clone(), Type::Txn)),
-            Type::Txn,
+            builtin_ty(Builtin::BeginTxn, Type::fun(dom.clone(), txn.clone())),
+            txn.clone(),
         );
 
         // Snapshot fed to the writer body — each read key's history at the
@@ -4208,8 +4251,8 @@ fn plan_store(
         for rk in &read_keys {
             let v = value_ty(rk);
             snap.push(apply_ty(
-                tvar(&t, Type::Txn),
-                tvar(&hist[rk], history_ty(&v)),
+                tvar(&t, txn.clone()),
+                tvar(&hist[rk], history_ty(txn, &v)),
                 v.clone(),
             ));
             snap_tys.push(v);
@@ -4228,7 +4271,7 @@ fn plan_store(
         let mut wt: Vec<Expr> = Vec::with_capacity(write_keys.len());
         let mut wt_tys: Vec<Type> = Vec::with_capacity(write_keys.len());
         for wk in &write_keys {
-            let ty = history_ty(&value_ty(wk));
+            let ty = history_ty(txn, &value_ty(wk));
             wt.push(tvar(&hist[wk], ty.clone()));
             wt_tys.push(ty);
         }
@@ -4240,12 +4283,12 @@ fn plan_store(
         };
 
         let rec_ty = Type::Record(vec![
-            (F_TIME, Type::Txn),
+            (F_TIME, txn.clone()),
             (F_WRITE_TARGETS, wt_tuple.ty.clone()),
             (F_DECISION, decision_ty.clone()),
         ]);
         let mut rec = Expr::new(TypedExprNode::Record(RecordEntry::minted([
-            (F_TIME, tvar(&t, Type::Txn)),
+            (F_TIME, tvar(&t, txn.clone())),
             (F_WRITE_TARGETS, wt_tuple),
             (F_DECISION, decision),
         ])));
@@ -4253,7 +4296,7 @@ fn plan_store(
         commit_rec_ty.push(rec_ty.clone());
 
         // commits_j = λ r → let t = begin(r) in {time, write_targets, decision}
-        let commit_body = Expr::let_in(binding(t, Type::Txn), begin, rec);
+        let commit_body = Expr::let_in(binding(t, txn.clone()), begin, rec);
         let mut commit_lambda = Expr::lambda(r, Occurrence::mint(), dom.clone(), commit_body);
         commit_lambda.ty = Type::data_fun(dom.clone(), rec_ty.clone());
         commit_bindings.push((
@@ -4353,7 +4396,7 @@ fn plan_store(
         // (`letrec::is_guarded_history_slot` — they change what is read at each
         // position, never which positions the accessor consults), so the
         // `hist_k ↔ commits_j` cycles still cross the guard.
-        let view_rec_ty = Type::Record(vec![(F_TIME, Type::Txn), (F_WRITE, v.clone())]);
+        let view_rec_ty = Type::Record(vec![(F_TIME, txn.clone()), (F_WRITE, v.clone())]);
         let (view, view_ty) = match writers_of.get(k) {
             Some(sites) => {
                 let taps: Vec<Expr> = sites
@@ -4393,25 +4436,25 @@ fn plan_store(
                 }
             }
             None => {
-                let ty = history_ty(&v);
+                let ty = history_ty(txn, &v);
                 (tvar(&hist_k, ty.clone()), ty)
             }
         };
-        let arg_ty = Type::Tuple(vec![view_ty, Type::Txn, v.clone()]);
-        let mut arg = Expr::tuple(vec![view, tvar(&t, Type::Txn), init]);
+        let arg_ty = Type::Tuple(vec![view_ty, txn.clone(), v.clone()]);
+        let mut arg = Expr::tuple(vec![view, tvar(&t, txn.clone()), init]);
         arg.ty = arg_ty.clone();
         let gpt = apply_ty(
             arg,
             builtin_ty(Builtin::GetPrevTxn, Type::fun(arg_ty, v.clone())),
             v.clone(),
         );
-        let mut lam = Expr::lambda(t, Occurrence::mint(), Type::Txn, gpt);
-        lam.ty = history_ty(&v);
+        let mut lam = Expr::lambda(t, Occurrence::mint(), txn.clone(), gpt);
+        lam.ty = history_ty(txn, &v);
         // The history binding stands for the key's declaration, so it copies the
         // declaration's occurrence, and it takes the declaration's site.
         let mut history = TypedBinding {
             site: key_init[k].site.clone(),
-            ..binding(hist_k, history_ty(&v))
+            ..binding(hist_k, history_ty(txn, &v))
         };
         history.occurrence = Occurrence::copied_from(key_init[k].occurrence);
         hist_bindings.push((history, lam));
@@ -4876,11 +4919,13 @@ fn resolve_await_finals(
 /// site writes never reaches here at all: [`resolve_writer_free_awaits`] has replaced its
 /// await with the seed.
 fn final_key(k: &Name, hist: &HashMap<Name, Name>, key_init: &HashMap<Name, MutVarDecl>) -> Expr {
-    let v = key_init
-        .get(k)
-        .map(|d| d.value_ty.clone())
-        .expect("key init present");
-    sampling_read(&hist[k], v, Builtin::FinalRead)
+    let decl = &key_init[k];
+    sampling_read(
+        &hist[k],
+        &decl.domain,
+        decl.value_ty.clone(),
+        Builtin::FinalRead,
+    )
 }
 
 /// `⟨sample⟩(hist_k)` — a read of key `k`'s history that samples its carried value, applied
@@ -4888,8 +4933,8 @@ fn final_key(k: &Name, hist: &HashMap<Name, Name>, key_init: &HashMap<Name, MutV
 ///
 /// [`Builtin::FinalRead`] samples at the point the key's own writers finish. It takes no seed
 /// operand, tick 0 of every store being its keys' seeds.
-fn sampling_read(hist: &Name, value_ty: Type, sample: Builtin) -> Expr {
-    let stream = tvar(hist, history_ty(&value_ty));
+fn sampling_read(hist: &Name, domain: &Type, value_ty: Type, sample: Builtin) -> Expr {
+    let stream = tvar(hist, history_ty(domain, &value_ty));
     let mut sample = Expr::builtin(sample);
     sample.ty = Type::fun(stream.ty.clone(), value_ty.clone());
     let mut app = Expr::apply(stream, sample);
@@ -4971,6 +5016,7 @@ mod tests {
             // A placeholder like the rest: the partition reads footprints only, and
             // nothing here records.
             parent: unit.node_id(),
+            domain: Type::Txn,
             target: binding(Name::fresh("__r"), Type::Base(BaseType::Unit)),
             position: Name::fresh("__pos"),
             source: unit.duplicate(),

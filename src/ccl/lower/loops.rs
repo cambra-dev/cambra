@@ -1706,8 +1706,8 @@ fn lower_loop_body_chain_scoped(
                     // A transactional mutable variable is sequenced by commit time, not by
                     // the loop around it, so an introduction inside a body has no domain
                     // the nest can carry.
-                    let (value_ty, storage) = match annotation {
-                        None => (Type::Hole, crate::ccl::StorageKind::Induction),
+                    let (value_ty, _, storage) = match annotation {
+                        None => (Type::Hole, Type::Hole, crate::ccl::StorageKind::Induction),
                         Some(ann) => check_mut_decl_annotation(&name, ann, stmt.span, ctx)?,
                     };
                     if storage.is_cell() {
@@ -1907,8 +1907,7 @@ fn lower_loop_body_chain_scoped(
             // keyed on this loop and leaves the induction remainder for the
             // recurrence — which is what lets one loop mix both.
             ChlStmt::With { .. } => {
-                let block = lower_with_block(stmt, outer_bindings, ctx)?;
-                let begin = ctx.tag_image(Expr::begin(block), stmt.span);
+                let begin = lower_with_block(stmt, outer_bindings, ctx)?;
                 ctx.tag_machinery(Expr::expr_stmt(begin, chain), stmt.span, "lower.stmt_seq")
             }
             // An inner `for` — a nested recurrence. It images the same direct-mirror

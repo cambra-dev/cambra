@@ -1125,6 +1125,7 @@ pub fn freshen_above(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         Type::FamilyApp(app) if app.param.generalized => {

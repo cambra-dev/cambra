@@ -3208,17 +3208,31 @@ fn a_second_reload_does_not_replay_what_the_first_committed() {
 ///
 /// A done drive releases its source whole. The variable carries the value the retired version left
 /// it holding, and the rebuilt drive commits no item a second time.
-#[test]
-fn a_finished_transaction_over_a_fixed_collection_does_not_replay() {
+#[rstest]
+#[case::default("", "Cell(String)", "")]
+#[case::named_realm(indoc! {"
+    import std::txn
+    type Inventory = Int
+    instance txn::Realm(Inventory)
+"}, "Cell(String, Inventory)", "Inventory")]
+fn a_finished_transaction_over_a_fixed_collection_does_not_replay(
+    #[case] preamble: &str,
+    #[case] cell: &str,
+    #[case] realm: &str,
+) {
     let program = |step: &str| {
         format!(
             indoc! {r#"
-                log: Cell(String) := ""
+                {preamble}
+                log: {cell} := ""
                 for m in ["a", "b", "c", "d"]:
-                    with begin():
+                    with begin({realm}):
                         {step}
                 await_final(log)
             "#},
+            preamble = preamble,
+            cell = cell,
+            realm = realm,
             step = step
         )
     };

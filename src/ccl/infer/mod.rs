@@ -164,7 +164,8 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             | Type::Undetermined(_)
             | Type::ChanDom(_, _)
             | Type::Param(_)
-            | Type::Txn => false,
+            | Type::Txn
+            | Type::TxnRealm(_) => false,
             Type::Poly(poly) => poly.types().any(|t| mentions(t, uid)),
         }
     }
@@ -1905,6 +1906,10 @@ fn attempt_run(
     }
     // A private feed a public function appends to is appended to by other modules, so it is
     // the run's, as a public feed is.
+    let realm_errors = sub_ctx.transaction_realm_errors();
+    if !realm_errors.is_empty() {
+        return Err(failed(realm_errors));
+    }
     let mut top_level = sub_ctx.top_level_capabilities();
     // Only a `with begin():` block's body supplies a transaction, so one a top level requires,
     // itself or through `Context`, is supplied by nothing.
@@ -1913,17 +1918,27 @@ fn attempt_run(
     );
     let unsupplied: Vec<LocatedInferError> = top_level
         .iter()
-        .filter(|l| match &l.item {
-            crate::ccl::capabilities::Capability::Every(every) => {
-                every.holds(&mut sub_ctx.solver, &transaction)
-            }
-            item => *item == transaction,
-        })
-        .map(|l| {
+        .filter_map(|l| {
+            let required = match &l.item {
+                crate::ccl::capabilities::Capability::Every(every)
+                    if every.holds(&mut sub_ctx.solver, &transaction) =>
+                {
+                    transaction.to_string()
+                }
+                crate::ccl::capabilities::Capability::Requires(requirement)
+                    if requirement.transaction_domain().is_some() =>
+                {
+                    requirement.to_string()
+                }
+                _ => return None,
+            };
             let at = l
                 .at
                 .expect("a top-level requirement enters at the node that records or carries it");
-            LocatedInferError::new(InferError::TransactionOutsideBlock, at)
+            Some(LocatedInferError::new(
+                InferError::TransactionOutsideBlock { required },
+                at,
+            ))
         })
         .collect();
     if !unsupplied.is_empty() {

@@ -309,10 +309,10 @@ thread_local! {
         prelude_shadowed: false,
     });
     static CONTEXT_TRAITS: ContextTraits = ContextTraits {
-        transaction: context_trait("Transaction", &[], Supplier::Transaction),
-        observe_world: context_trait("ObserveWorld", &[], Supplier::Run),
-        read_txn: context_trait("ReadCell", &["x"], Supplier::Run),
-        read: context_trait("Read", &["x"], Supplier::Scope),
+        transaction: context_trait("Transaction", &["R"], &[], Supplier::Transaction),
+        observe_world: context_trait("ObserveWorld", &[], &[], Supplier::Run),
+        read_txn: context_trait("ReadCell", &[], &["x"], Supplier::Run),
+        read: context_trait("Read", &[], &["x"], Supplier::Scope),
     };
 }
 
@@ -432,10 +432,14 @@ impl StdTrait {
     }
 }
 
-/// A trait a call's context supplies, over no types: no instance is declared of it, and a
-/// requirement of it is a function type's, not a polymorphic definition's (`docs/chl-spec.md`,
-/// "Discharging requirements and effects").
-fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Trait {
+/// A trait a call's context supplies through a function type's requirements
+/// (`docs/chl-spec.md`, "Discharging requirements and effects").
+fn context_trait(
+    name: &str,
+    type_params: &[&str],
+    term_params: &[&str],
+    supplied_by: Supplier,
+) -> Trait {
     debug_assert!(
         supplied_by != Supplier::Instances,
         "a context trait is supplied by its context"
@@ -444,7 +448,10 @@ fn context_trait(name: &str, term_params: &[&str], supplied_by: Supplier) -> Tra
         module: vec![SmolStr::new_static(STD_MODULE)],
         name: name.into(),
         span: Span::new(chl_parser::FileId::ROOT, 0, 0),
-        operands: Vec::new(),
+        operands: type_params
+            .iter()
+            .map(|param| TypeParam::declared(*param))
+            .collect(),
         term_params: term_params.iter().map(SmolStr::new).collect(),
         supplied_by,
         assocs: Vec::new(),
@@ -472,7 +479,7 @@ impl Trait {
 
     /// Conditional ordering, answered by its position and effect operands rather than instances.
     pub fn orderable_if_required_by() -> Trait {
-        context_trait("OrderableIfRequiredBy", &[], Supplier::Conditional)
+        context_trait("OrderableIfRequiredBy", &[], &[], Supplier::Conditional)
     }
 
     /// Whether this is the trait `std` declares as `trait_` (`stdlib/src/std.cambra`), by
@@ -1472,6 +1479,13 @@ impl InstanceTable {
                 .effect_assocs
                 .iter()
                 .any(|(_, own)| own.param.id == param)
+        })
+    }
+
+    pub(crate) fn realm_trait(&self) -> Option<Trait> {
+        self.instances.iter().find_map(|(trait_, _)| {
+            (trait_.module.as_slice() == ["std", "txn"] && trait_.name() == "Realm")
+                .then(|| trait_.clone())
         })
     }
 
@@ -4196,7 +4210,8 @@ fn places_under(solver: &mut Solver, root: &Rc<InferVar>) -> BTreeMap<StepPath, 
                 | Type::Undetermined(_)
                 | Type::ChanDom(_, _)
                 | Type::Param(_)
-                | Type::Txn => {}
+                | Type::Txn
+                | Type::TxnRealm(_) => {}
                 // A nominal value is opaque: no operation reaches a component of it, so
                 // its arguments name no place inside it.
                 Type::Nominal(..) | Type::Split { .. } => {}

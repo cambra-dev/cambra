@@ -527,7 +527,9 @@ fn atom_json(a: &AtomKey) -> Option<String> {
         // does it have type parameters, which exist only inside a polymorphic
         // definition's body. A witness projection and a family's application name a
         // type through a term, which the model has neither of.
+        // Named realms lie outside the merge model's transaction atom.
         AtomKey::ChanDom(..)
+        | AtomKey::TxnRealm(..)
         | AtomKey::Witness(..)
         | AtomKey::Param(..)
         | AtomKey::Projection(..)

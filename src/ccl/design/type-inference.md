@@ -5033,15 +5033,15 @@ them:
 
 | Node | Capability |
 | --- | --- |
-| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteCell(𝑥)` and `Transaction` when 𝑥 is transactional |
+| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteCell(𝑥)` and the transaction of 𝑥's realm when 𝑥 is transactional |
 | `Feed` or `Define` into 𝑓 | `Append(𝑓)` |
-| `Begin` | `RunTransaction`; its body's frame discharges `Transaction` |
+| `Begin` | `RunTransaction`. Its body's frame discharges the transaction of the block's realm |
 | `Source` | `ObserveWorld` |
 | `Reading` | `ObserveWorld` |
 | a sink binding's `Defer` (`lower::SINK_BINDING`) | `AffectWorld` |
 | the declaration of a transactional variable 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteCell(𝑥)` |
 | an exported function appending to the private feed 𝑓 | `Append(𝑓)` |
-| a value read of a transactional variable 𝑥 | `ReadCell(𝑥)` and `Transaction` |
+| a value read of a transactional variable 𝑥 | `ReadCell(𝑥)` and the transaction of 𝑥's realm |
 | a value read of an induction variable 𝑥 | `Read(𝑥)` |
 | a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadCell(𝑎)` and `WriteCell(𝑎)` when 𝑎 is transactional |
 | a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
@@ -5079,7 +5079,8 @@ through a parameter that borrows it. So a capability naming a `Mut` or a feed na
 declaration or a borrowed parameter, and a call lending `&out` to a parameter that appends records
 `Append(out)` for the place it lends (`emit::borrowed_arguments`).
 
-A `Begin` node drops `Transaction` from what its body does. A capability naming no variable passes
+A `Begin` node drops the transaction requirement matching its realm from what its body does.
+A capability naming no variable passes
 every edge's scope. `Read(𝑥)` is scoped as `Write(𝑥)` is: inside the scope binding 𝑥, every call
 has a position in its history.
 

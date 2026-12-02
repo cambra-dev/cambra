@@ -639,7 +639,8 @@ fn key_go(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => KeyView::from_atom(
+        | Type::Txn
+        | Type::TxnRealm(_) => KeyView::from_atom(
             AtomKey::from_type(solver, ty).expect("every atomic type classifies as an AtomKey"),
         ),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and

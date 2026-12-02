@@ -25,6 +25,7 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values and pure response helpers |
 | `std::http::serve` | [src/std/http/serve.cambra](src/std/http/serve.cambra) | `run std::http::serve(…) as server` | A route's request domain, requests, and complete response connection |
 | `std::time` | [src/std/time.cambra](src/std/time.cambra) | `import std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time |
+| `std::txn` | [src/std/txn.cambra](src/std/txn.cambra) | `import std::txn` | The `Realm` trait for named transaction realms |
 
 - **A module whose top level requires or causes something is run; every other module is imported.**
   Importing asserts that a module is shareable: its top level reads nothing from outside the program

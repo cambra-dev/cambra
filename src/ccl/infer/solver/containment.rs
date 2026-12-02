@@ -102,7 +102,9 @@ enum Node<'t> {
 
 fn node(ty: &Type) -> Node<'_> {
     match ty {
-        Type::Base(_) | Type::Param(_) | Type::DataSource(_) | Type::Txn => Node::Exact(ty),
+        Type::Base(_) | Type::Param(_) | Type::DataSource(_) | Type::Txn | Type::TxnRealm(_) => {
+            Node::Exact(ty)
+        }
         Type::UIntRange(_)
         | Type::Hole
         | Type::SharedHole(_)

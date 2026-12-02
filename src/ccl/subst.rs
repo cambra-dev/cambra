@@ -2822,6 +2822,7 @@ impl Subst {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::Txn
+        | Type::TxnRealm(_)
             | Type::Hole
             | Type::SharedHole(_)
             // A witness reference is a type-level binder occurrence, never a term
@@ -3284,6 +3285,7 @@ impl Subst {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::Txn
+            | Type::TxnRealm(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -4882,6 +4884,7 @@ impl<'a> PiWalk<'a> {
             | Type::Undetermined(_)
             | Type::ChanDom(..)
             | Type::Txn
+            | Type::TxnRealm(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -5345,6 +5348,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             | Type::Undetermined(_)
             | Type::ChanDom(..)
             | Type::Txn
+            | Type::TxnRealm(_)
             | Type::Hole
             | Type::BarrierVar(_)
             | Type::SharedHole(_)

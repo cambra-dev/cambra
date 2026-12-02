@@ -1161,7 +1161,11 @@ impl Cx {
             }
             // A block an exception escapes is its body's outcome, and commits only where that
             // holds a value: an escaping exception aborts it.
-            TypedExprNode::Begin { body, commits_on } => {
+            TypedExprNode::Begin {
+                domain,
+                body,
+                commits_on,
+            } => {
                 assert!(
                     commits_on.is_none(),
                     "exception elimination runs once, so no block commits on a tag yet"
@@ -1169,6 +1173,7 @@ impl Cx {
                 match self.elim(*body, arms) {
                     Elim::Pure(body) => Elim::Pure(
                         kept.rebuild(TypedExprNode::Begin {
+                            domain,
                             body: Box::new(body),
                             commits_on: None,
                         })
@@ -1178,6 +1183,7 @@ impl Cx {
                         let outcome = body.ty.clone();
                         Elim::Raising(
                             kept.rebuild(TypedExprNode::Begin {
+                                domain,
                                 body: Box::new(body),
                                 commits_on: Some(Self::ok()),
                             })

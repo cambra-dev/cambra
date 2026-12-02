@@ -942,7 +942,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::Begin { body, commits_on } => rebuild(TypedExprNode::Begin {
+        TypedExprNode::Begin {
+            domain,
+            body,
+            commits_on,
+        } => rebuild(TypedExprNode::Begin {
+            domain,
             body: Box::new(normalize(*body, muts)),
             commits_on,
         }),

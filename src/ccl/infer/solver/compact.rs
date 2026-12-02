@@ -56,6 +56,7 @@ pub enum AtomKey {
     Source(crate::ccl::SourceName),
     /// The transaction-commit domain (nullary, like a base type).
     Txn,
+    TxnRealm(ClosedAtom),
     /// A reference to the nearest enclosing sum's witness — [`Type::WitnessRef`],
     /// which is nullary and anonymous exactly as [`Txn`](Self::Txn) is.
     ///
@@ -191,6 +192,7 @@ impl AtomKey {
             Type::UIntRange(n) => Some(AtomKey::UIntRange(*n)),
             Type::DataSource(n) => Some(AtomKey::Source(n.clone())),
             Type::Txn => Some(AtomKey::Txn),
+            Type::TxnRealm(_) => Some(AtomKey::TxnRealm(ClosedAtom::new(solver, ty))),
             Type::WitnessRef(b) => Some(AtomKey::Witness(*b)),
             Type::ChanDom(n, l) => Some(AtomKey::ChanDom(n.clone(), *l)),
             Type::Param(p) => Some(AtomKey::Param(Rc::clone(p))),
@@ -209,7 +211,7 @@ impl AtomKey {
             AtomKey::Witness(b) => Type::WitnessRef(*b),
             AtomKey::ChanDom(n, l) => Type::ChanDom(n.clone(), *l),
             AtomKey::Param(p) => Type::Param(Rc::clone(p)),
-            AtomKey::Projection(a) | AtomKey::Family(a) => (*a.ty).clone(),
+            AtomKey::Projection(a) | AtomKey::Family(a) | AtomKey::TxnRealm(a) => (*a.ty).clone(),
         }
     }
 }
@@ -3893,7 +3895,8 @@ fn compact_go_inner(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
+        | Type::Txn
+        | Type::TxnRealm(_) => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
         // a run reads an imported one as a variable (`normalize_annotation`).
         Type::Undetermined(_) => unreachable!("an undetermined type reached compaction: {ty}"),

@@ -145,21 +145,14 @@ pub struct OperatorSchemes {
     /// the same reason as `final_or_default`: the domain `ι` and value `ν`
     /// are each shared across positions.
     get_prev_seq: PolyScheme,
-    /// `∀ι ν. ((ι → {time: Txn, write: ν}), Txn, ν) → ν` — the write carried
+    /// `∀ι τ ν. ((ι ⤇ {time: τ, write: ν}), τ, ν) → ν` — the write carried
     /// by the latest commit strictly before the given time, or the default if
     /// none (the transaction-domain guard accessor, [`Builtin::GetPrevTxn`]).
-    /// The history domain `ι` (the writer's iteration domain) and the value `ν`
-    /// are quantified; the search position and the record's `time` field are the
-    /// concrete commit-time `Txn`. `ν` is shared across the `write` field, the
-    /// default, and the result, so this is inline-built like `get_prev_seq`.
+    /// The search position and each record's time share the store's commit domain `τ`.
+    /// The write field, default, and result share `ν`.
     get_prev_txn: PolyScheme,
-    /// `∀ν. Mut(ν, Txn) → ν` — the terminal read of a transactional mutable variable
-    /// ([`Builtin::AwaitFinal`]). Inline-built for two reasons the generic
-    /// `Hole → fresh_var` conversion cannot express: `ν` is shared between the
-    /// mutable variable's value slot and the result, and the sequencing domain is the
-    /// **concrete** `Txn`. The latter is what makes awaiting an induction
-    /// accumulator (`Mut(V, 0..4)`) a type error rather than a silent success,
-    /// since two histories of the same kind equate invariantly in their domain.
+    /// `∀τ ν. Mut(ν, τ) → ν` — the terminal read of a transactional mutable variable
+    /// ([`Builtin::AwaitFinal`]). Lowering admits only a declared transactional place.
     await_final: PolyScheme,
     /// `∀ι κ. (ι ⤇ κ) ⇒ (κ ⇒ Bool)` — [`Builtin::CollectionContains`], the
     /// characteristic predicate of a collection's outputs. Inline-built because `κ` is
@@ -350,20 +343,17 @@ impl OperatorSchemes {
         // commit view — inline-built like `get_prev_seq`.
         let iota = fresh_var(solver, BODY_LEVEL);
         let nu = fresh_var(solver, BODY_LEVEL);
-        let commit_record = Type::Record(vec![(F_TIME, Type::Txn), (F_WRITE, nu.clone())]);
+        let time = fresh_var(solver, BODY_LEVEL);
+        let commit_record = Type::Record(vec![(F_TIME, time.clone()), (F_WRITE, nu.clone())]);
         let mut tup: BTreeMap<FieldKey, Type> = BTreeMap::new();
-        // The commit stream (field 0) is a collection — a data function.
         tup.insert(FieldKey::Index(0), Type::data_fun(iota, commit_record));
-        tup.insert(FieldKey::Index(1), Type::Txn);
+        tup.insert(FieldKey::Index(1), time);
         tup.insert(FieldKey::Index(2), nu.clone());
         let get_prev_txn = PolyScheme::poly(SCHEME_LEVEL, fun(product(tup), nu));
 
-        // AwaitFinal: ∀ν. Mut(ν, Txn) → ν. The domain is the mutable variable
-        // **place**, not a value, and its sequencing domain is the concrete `Txn`
-        // rather than a quantified one — see the field's doc for what that pins.
+        let clock = fresh_var(solver, BODY_LEVEL);
         let nu = fresh_var(solver, BODY_LEVEL);
-        let await_final =
-            PolyScheme::poly(SCHEME_LEVEL, fun(Type::mutable(Type::Txn, nu.clone()), nu));
+        let await_final = PolyScheme::poly(SCHEME_LEVEL, fun(Type::mutable(clock, nu.clone()), nu));
 
         Self {
             box_intro,
@@ -681,12 +671,17 @@ mod tests {
             panic!("history codomain must be a record, got {rec}");
         };
         assert_eq!(fields[0].0, "time".into());
-        assert_eq!(fields[0].1, Type::Txn, "time field is Txn");
+        assert_eq!(
+            fields[0].1, args[1],
+            "time and search share the commit domain"
+        );
         assert_eq!(fields[1].0, "write".into());
 
-        // arg 1 (position) is Txn; the write field, the default (arg 2), and
-        // the result all share the same freshened variable ν, distinct from ι.
-        assert_eq!(args[1], Type::Txn, "position is Txn");
+        // The write field, default (arg 2), and result share ν, distinct from ι.
+        assert!(
+            matches!(args[1], Type::Infer(_)),
+            "commit domain is quantified"
+        );
         assert_eq!(fields[1].1, args[2], "write field and default share ν");
         assert_eq!(**codomain, args[2], "result and default share ν");
         assert_ne!(

@@ -1875,6 +1875,7 @@ fn constrain_go_impl(
         // `Txn` is a nullary leaf: reflexively equal to itself, incomparable
         // to every other type (the catch-all `Mismatch` below).
         (Type::Txn, Type::Txn) => Ok(()),
+        (Type::TxnRealm(a), Type::TxnRealm(b)) if a == b => Ok(()),
 
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
@@ -3503,6 +3504,7 @@ pub fn extrude(
         | Type::Undetermined(_)
         | Type::ChanDom(..)
         | Type::Txn
+        | Type::TxnRealm(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         // A domain is an index type and extrudes as an invariant argument does; the body at

@@ -1,0 +1,16 @@
+# The marker trait for named transaction realms.
+# Import std::txn and declare an instance of txn::Realm for each realm type.
+# Cells and transaction blocks name their realm by its concrete nominal type.
+#
+#     import std::txn
+#     type Inventory = Int
+#     instance txn::Realm(Inventory)
+#     stock: Cell(Int, Inventory) := 0
+#     with begin(Inventory):
+#         stock += 1
+#     await_final(stock)
+#
+# Status: implemented.
+
+# A type used as the realm of a cell and its transactions.
+pub trait Realm(R)

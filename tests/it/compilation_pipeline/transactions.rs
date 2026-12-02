@@ -3472,11 +3472,14 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
     };
 
     let code = indoc! {"
-        a: Cell(Int) := 0
+        import std::txn
+        type Billing = Int
+        instance txn::Realm(Billing)
+        a: Cell(Int, Billing) := 0
         b: Cell({n: Int}) := (n=0)
         def bump(p: Mut(Int)):
             p += 1
-        with begin():
+        with begin(Billing):
             bump(&a)
         with begin():
             bump(&b.n)
@@ -3492,7 +3495,7 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
                 .root_ty
                 .as_deref()
                 .expect("loan retains its storage root");
-            assert_eq!(root.history_parts().unwrap().0, &Type::Txn);
+            assert!(root.history_parts().unwrap().0.is_txn());
             *count += 1;
         }
         expr.walk_children(|child| check_loans(child, count));
@@ -3575,12 +3578,102 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
     store <: Cell(Int) := 0
     0
 "#}, "exact type")]
-#[case::realm_not_yet_supported(indoc! {r#"
+#[case::unmarked_realm(indoc! {r#"
+    type Other = Int
     store: Cell(Int, Other) := 0
     0
-"#}, "default realm")]
+"#}, "std::txn::Realm")]
 fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
     check_compile_error(code, expected);
+}
+
+#[test]
+fn named_realm_cells_compile_and_run() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = Int
+            type Audit = Int
+            instance txn::Realm(Billing)
+            instance txn::Realm(Audit)
+            stock: Cell({n: Int, held: Int}, Billing) := (n=0, held=10)
+            log: Cell(Int, Audit) := 0
+            def bump(p: Mut(Int), by: Int):
+                p += by
+            def charge(by: Int) requires Transaction(Billing):
+                bump(&stock.n, by)
+            for n in [1, 2]:
+                with begin(Billing):
+                    charge(n)
+                with begin(Audit):
+                    log += n
+            final = await_final(stock)
+            final.held + final.n * 10 + await_final(log)
+        "},
+        Value::Int(43),
+    );
+}
+
+#[rstest]
+#[case::write("with begin(Audit):\n    stock := 1\n0")]
+#[case::loan("with begin(Audit):\n    bump(&stock)\n0")]
+#[case::valued("with begin(Audit):\n    stock")]
+#[case::declared("with begin(Audit):\n    charge()\n0")]
+#[case::default_block("with begin():\n    stock := 1\n0")]
+#[case::outside_block("charge()\n0")]
+fn named_realm_requires_matching_transaction(#[case] use_cell: &str) {
+    let prefix = indoc! {"
+        import std::txn
+        type Billing = Int
+        type Audit = Int
+        instance txn::Realm(Billing)
+        instance txn::Realm(Audit)
+        stock: Cell(Int, Billing) := 0
+        def bump(p: Mut(Int)):
+            p += 1
+        def charge() requires Transaction(Billing):
+            stock := 1
+    "};
+    check_compile_error(
+        &format!("{prefix}{use_cell}\n"),
+        "requires `Transaction(Billing)`",
+    );
+}
+
+#[test]
+fn named_realm_valued_block_reads_the_committed_domain() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = Int
+            instance txn::Realm(Inventory)
+            stock: Cell(Int, Inventory) := 0
+            current = with begin(Inventory):
+                stock += 2
+                stock
+            current + await_final(stock)
+        "},
+        Value::Int(4),
+    );
+}
+
+#[test]
+fn named_realm_rejects_a_cross_realm_declared_footprint() {
+    check_compile_error(
+        indoc! {"
+            import std::txn
+            type Inventory = Int
+            instance txn::Realm(Inventory)
+            stock: Cell(Int, Inventory) := 0
+            other: Cell(Int) := 0
+            def add(n: Int) causes WriteCell(*):
+                stock += n
+            with begin(Inventory):
+                add(1)
+            await_final(stock) + await_final(other)
+        "},
+        "transaction footprint includes `other`, which requires `Transaction`",
+    );
 }
 
 /// A transaction's disjoint captured write and explicit loan share one root

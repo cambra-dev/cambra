@@ -1828,6 +1828,8 @@ pub enum Type {
     /// `DataSource`, it has no enumerable static domain — its positions exist only
     /// in the tile. See src/ccl/design/mutability.md.
     Txn,
+    /// The commit domain of a concrete nominal realm.
+    TxnRealm(Box<Type>),
     /// The **place type** of a history: a function `domain ⤇ value` that a
     /// `:=` mutable variable or a `defer`/`<<` channel writes incrementally. One variant
     /// for both — a mutable variable and a feed channel are the same object (an
@@ -3864,6 +3866,7 @@ fn fmt_type(
             )
         }
         Type::Txn => write!(f, "Txn"),
+        Type::TxnRealm(realm) => write!(f, "Txn({})", at(ctx, realm, binders)),
         Type::History {
             function,
             history_kind,
@@ -4898,7 +4901,7 @@ impl Type {
                     .history_parts()
                     .expect("an overwrite history holds a value");
                 Some(PlaceType {
-                    kind: if matches!(domain.peel_refinements(), Type::Txn) {
+                    kind: if domain.is_txn() {
                         PlaceKind::Transactional
                     } else {
                         PlaceKind::Mutable
@@ -5346,7 +5349,8 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => self.clone(),
+            | Type::Txn
+            | Type::TxnRealm(_) => self.clone(),
         }
     }
 
@@ -5457,7 +5461,8 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn
+            | Type::TxnRealm(_) => {}
             // A `Poly`'s bounds are its children as its body is: a pass that rewrites
             // types (uniquify's α-renaming, `subst`) must reach a refinement in a bound.
             Type::Poly(poly) => poly.types().for_each(f),
@@ -5535,7 +5540,8 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn
+            | Type::TxnRealm(_) => {}
             Type::Poly(poly) => Rc::make_mut(poly).types_mut().for_each(f),
             Type::Nominal(_, args) => args.iter_mut().for_each(f),
             Type::Split { input, output } => {
@@ -5617,6 +5623,11 @@ impl Type {
             }
         });
         found
+    }
+
+    /// Whether the domain sequences a transaction store.
+    pub fn is_txn(&self) -> bool {
+        matches!(self.peel_refinements(), Type::Txn | Type::TxnRealm(_))
     }
 
     /// Whether this type, or a type in its own structure, satisfies `hit`: this type, then
@@ -6310,6 +6321,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             DataSource(_) => 15,
             ChanDom(..) => 16,
             Txn => 17,
+            TxnRealm(_) => 27,
             History { .. } => 18,
             WitnessRef(_) => 19,
             WitnessProjection(_) => 20,
@@ -6324,6 +6336,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
     match (a, b) {
         (Base(a), Base(b)) => a.cmp(b),
         (UIntRange(a), UIntRange(b)) => a.cmp(b),
+        (TxnRealm(a), TxnRealm(b)) => cmp_type_for_term(a, b),
         (
             Fun {
                 binder: a,
@@ -7205,13 +7218,15 @@ fn cmp_term_modulo_ty_slots_go(
             N::Begin {
                 body: b1,
                 commits_on: c1,
+                domain: d1,
             },
             N::Begin {
                 body: b2,
                 commits_on: c2,
+                domain: d2,
             },
-        ) => c1
-            .cmp(c2)
+        ) => cmp_type_for_term(d1, d2)
+            .then_with(|| c1.cmp(c2))
             .then_with(|| cmp_term_modulo_ty_slots_go(b1, b2, pairs)),
         (N::List(x), N::List(y))
         | (N::Tuple(x), N::Tuple(y))

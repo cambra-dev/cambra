@@ -2076,7 +2076,7 @@ the compilation declined outlives it here"
             // `CommitTime`); its positions are minted at runtime, like a data
             // source's. `transact_phase` emits `Mut(V, Txn)` stores, so this is a
             // live path — a transactional store's history domain converts here.
-            Type::Txn => Ok(Extent::Base(BaseType::UInt)),
+            Type::Txn | Type::TxnRealm(_) => Ok(Extent::Base(BaseType::UInt)),
             // A **bare witness reference**, rejected by name rather than through the catch-all
             // below. A sum converts through [`Self::witness_domain_extent`], which reads the
             // bound off the binder; reaching here instead means the reference stands at a
@@ -3932,7 +3932,7 @@ fn build_transact_store(
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
-    if !matches!(domain, Type::Txn) {
+    if !domain.is_txn() {
         return build_induction_store(keys, writers, domain, value_tys, paths, ctx);
     }
     build_commit_store(keys, writers, value_tys, paths, ctx)
