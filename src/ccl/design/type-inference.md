@@ -1702,7 +1702,7 @@ flag with revision changes during that callback.
 
 Each inference run owns a `Solver` (`infer/solver/state.rs`), which holds what the run records on
 its variables. `run_once` creates the run's solver. A typing run of its own creates another:
-`case_result_ty`, and each check in `infer/check.rs`.
+`join_resolved_types`, and each check in `infer/check.rs`.
 
 An inference, funkind, barrier or capability variable is a handle: `InferVar`, `FunKindVar`,
 `BarrierVar`, `CapabilityVar` ([One solver variable](#one-solver-variable)). The handle holds what
@@ -1776,7 +1776,7 @@ ambiguous-type error, `UnresolvedInfer`. A later run that reads an undetermined 
 imposing nothing: a check of the typed tree or planning relates it to anything
 (`constrain_go`), and a run that imports one through a module's interface reads it as "infer this",
 one variable for each id (`normalize_annotation`). A small run after inference, the join of a
-`Case` built after it (`case_result_ty`) or a check of the typed tree (`check_located`), closes
+`Case` built after it (`join_resolved_types`) or a check of the typed tree (`check_located`), closes
 what it hands back as every run does.
 
 A comparison of two predicates during a run reduces each as its run would close it
@@ -4599,7 +4599,7 @@ termination proofs for logic programs (Bezem's recurrent programs; De Schreye an
 `Equatable` holds of two tuples or records of the same shape when each field's components are
 `Equatable` in turn: `{𝑎₁ … 𝑎ₙ}` and `{𝑏₁ … 𝑏ₙ}` when each pair `𝑎ᵢ`, `𝑏ᵢ` is. No row states it,
 since a row accepts bases, so it is a **product rule**: a candidate beside the rows, whose state
-an obligation records (`ProductRule`). A base contribution rules the rule out; the first product
+an obligation records (`ComparisonRule`). A base contribution rules the rule out; the first product
 contribution leaves it the one candidate and applies it (`apply_product_rule`), and a product
 arriving afterwards has to have the same shape. Applying it records:
 
@@ -4627,6 +4627,17 @@ The comparisons have a product rule (`Trait::is_structural`): `Equatable` on any
 `Orderable` on a tuple only, lexicographically (`Trait::admits_product`). A record's fields carry
 no order, so a record reaching an `Orderable` position is rejected; arithmetic has no product
 reading at all.
+
+Variants use the same comparison rule for equality only. A tag arriving on either operand adds
+one payload condition. Each operand is bounded above by an open variant naming that tag over a
+fresh payload variable. An operand that does not have the tag contributes nothing at that payload;
+an operand that acquires it later contributes its type to the condition. The rule compares the
+union of the operands' tags, not the intersection. Every payload must be equatable. The same tag
+on both operands must have a common equatable payload type.
+
+For a nominal comparison, a parameter can have different subtypes in covariant argument
+positions. The instance applies at their common nominal supertype. The post-inference check
+uses the ordinary case-result join to recover that type from concrete operands.
 
 ### A collection is answered off the table
 

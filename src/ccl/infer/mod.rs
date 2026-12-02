@@ -759,15 +759,14 @@ pub(crate) fn bool_lit_ty(b: bool) -> Type {
     lit_singleton(&Lit::Bool(b))
 }
 
-/// The type the `Case` rule gives a `Case` built after inference whose arms have the types
-/// `arms`: a fresh result variable with every arm's type as a lower bound, resolved
-/// (`emit_case`). Record width, variant tags, and refinements join as they do for a `Case`
-/// inference types.
+/// Join resolved types using the inference rule for a `Case` result: a fresh variable
+/// with each input as a lower bound. Record width, variant tags and refinements join
+/// as they do during inference.
 ///
 /// Each arm is closed over the bindings local to it, so an arm type reads only names bound
 /// around the `Case`. The variable's telescope is those names, which is the part of the
 /// enclosing scope the bounds can mention.
-pub(crate) fn case_result_ty<'a>(
+pub(crate) fn join_resolved_types<'a>(
     arms: impl IntoIterator<Item = &'a Type>,
 ) -> Result<Type, InferError> {
     // A run of its own: the join is decided by the arms' types alone.

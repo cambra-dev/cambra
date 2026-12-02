@@ -4609,11 +4609,11 @@ fn iteration_channel(channel: &TypedBinding, defer: Expr, own: Vec<FeedSite>) ->
 
 /// The type of a merge of `values`, the values a `Case` this pass builds leaves one variable
 /// holding, each closed over its arm's bindings: the type the `Case` rule gives that `Case`
-/// ([`crate::ccl::infer::case_result_ty`]). A refinement one value carries does not hold of
+/// ([`crate::ccl::infer::join_resolved_types`]). A refinement one value carries does not hold of
 /// the merge (`src/ccl/design/type-inference.md`, "An operator is refined by the operation it
 /// computes").
 fn joined_ty<'a>(values: impl IntoIterator<Item = &'a Type>) -> Type {
-    crate::ccl::infer::case_result_ty(values).unwrap_or_else(|e| {
+    crate::ccl::infer::join_resolved_types(values).unwrap_or_else(|e| {
         panic!("the values a merge joins are values of one mutable variable: {e:?}")
     })
 }

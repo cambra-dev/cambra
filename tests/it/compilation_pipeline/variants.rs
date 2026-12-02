@@ -2300,3 +2300,41 @@ fn a_collection_payload_match_under_two_loops(
         Value::Int(expected),
     );
 }
+
+#[test]
+fn structural_variants_compare_by_tag_and_payload() {
+    check_scalar(
+        indoc! {r#"
+            def select(flag: Bool):
+                `first(1) if flag else `second("b")
+            a = select(True)
+            b = select(False)
+            a == `first(1) and a != `first(2) and b == `second("b") and a != b
+        "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn structural_variants_compare_inside_covariant_nominal_types() {
+    check_scalar(
+        indoc! {"
+            type Box(T):
+                new(T)
+            instance forall (T) Equatable(Box(T), Box(T)) requires Equatable(T, T)
+            Box::new(`a(1)) == Box::new(`a(1)) and Box::new(`a(1)) != Box::new(`b(1))
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[rstest]
+#[case::function_payload(r#"`a(\x -> x) == `b(1)"#, "Equatable")]
+#[case::different_payload_types(r#"`a(1) == `a("s")"#, "Equatable")]
+#[case::unordered("`a(1) < `b(1)", "Orderable")]
+fn structural_variant_comparison_refuses_invalid_payloads(
+    #[case] source: &str,
+    #[case] diagnostic: &str,
+) {
+    check_compile_error(source, diagnostic);
+}

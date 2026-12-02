@@ -31,8 +31,8 @@
 # Types whose values compare with `==` and `!=`.
 #
 # Two values are equal when they are the same value: the same base value, the same constructor of
-# a nominal type with equal arguments, or products whose components are equal. A product is
-# `Equatable` wherever its components are, which no instance states: the compiler answers it
+# a nominal type with equal arguments, products whose components are equal, or variants
+# with the same tag and equal payloads. The compiler answers the component comparisons
 # (docs/chl-spec.md, "Equality and order").
 @Builtin
 pub trait Equatable(A, B)
