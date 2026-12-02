@@ -1436,9 +1436,6 @@ impl Predicate {
                         .collect(),
                 )
             }
-            ColumnValue::FunctionBindings { .. } => {
-                panic!("Cannot build predicate from FunctionBindings")
-            }
             // Union domains: build one predicate per variant, tracking tags separately.
             ColumnValue::Union(arms) => {
                 if arms.values().all(UnionArm::is_empty) {
