@@ -2424,6 +2424,7 @@ pub struct CommitOperator {
     /// every writer does: a key nobody can still write is final even while the
     /// store keeps committing other keys.
     writer_write_keys: Vec<Vec<Value>>,
+    completion_keys: Option<Vec<Vec<Value>>>,
 }
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
@@ -2448,6 +2449,7 @@ impl CommitOperator {
                 .map(|_| CycleSlot::new())
                 .collect(),
             writer_write_keys,
+            completion_keys: None,
         }
     }
 
@@ -2470,7 +2472,14 @@ impl CommitOperator {
                 .map(|_| CycleSlot::new())
                 .collect(),
             writer_write_keys,
+            completion_keys: None,
         }
+    }
+
+    /// A cell's fields close together when all writers of the cell finish.
+    pub(crate) fn with_completion_keys(mut self, keys: Option<Vec<Vec<Value>>>) -> Self {
+        self.completion_keys = keys;
+        self
     }
 
     /// Wire writer `k`'s input. Call after the operator is shared, so the writer
@@ -2562,6 +2571,7 @@ impl TileOperator for CommitOperator {
             seed_placements,
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
+            completion_keys: self.completion_keys.clone(),
             pushed_closed: Vec::new(),
             state: std::sync::Mutex::new(CommitState {
                 stale: vec![None; n],
@@ -2594,6 +2604,7 @@ pub struct CommitProducer {
     /// aligned with [`Self::writer_terminal`]. The two together give per-key
     /// closure: a key is closed once every writer listing it is terminal.
     writer_write_keys: Vec<Vec<Value>>,
+    completion_keys: Option<Vec<Vec<Value>>>,
     /// Keys whose completion has already been pushed in this run.
     pushed_closed: Vec<Value>,
     state: std::sync::Mutex<CommitState>,
@@ -3052,9 +3063,12 @@ impl CommitProducer {
             // value is fixed. Reported even when the store is terminal, so a
             // consumer never has to check both axes.
             let mut closed: Vec<Value> = Vec::new();
-            for k in self.writer_write_keys.iter().flatten() {
-                let done = self
-                    .writer_write_keys
+            let completion_keys = self
+                .completion_keys
+                .as_ref()
+                .unwrap_or(&self.writer_write_keys);
+            for k in completion_keys.iter().flatten() {
+                let done = completion_keys
                     .iter()
                     .zip(&state.writer_terminal)
                     .all(|(keys, &t)| t || !keys.contains(k));

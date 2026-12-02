@@ -328,10 +328,7 @@ impl Parser<'_> {
         let Val::Read(mut path, extent) = v else {
             return None;
         };
-        let name = match key {
-            ProjKey::Index(i) => tuple_field(*i),
-            ProjKey::Field(name) => name.runtime_key(),
-        };
+        let name = key.runtime_key();
         let field = extent.record_fields()?.get(&name)?.clone();
         path.push(name);
         Some(Val::Read(path, field))

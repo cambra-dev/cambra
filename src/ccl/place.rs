@@ -459,7 +459,9 @@ impl Place {
     }
 }
 
-fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
+/// Whether `a` and `b` project the same component: equal keys, or one tuple position spelled
+/// two ways (`.0` and `._0`).
+pub(crate) fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
     a == b || matches!((a.tuple_index(), b.tuple_index()), (Some(a), Some(b)) if a == b)
 }
 

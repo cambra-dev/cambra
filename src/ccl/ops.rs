@@ -1245,6 +1245,15 @@ pub enum ProjKey {
 }
 
 impl ProjKey {
+    /// The field a value's runtime record holds this component under: a record field's
+    /// [`Label::runtime_key`], or `_i` for tuple position `i`.
+    pub fn runtime_key(&self) -> SmolStr {
+        match self {
+            ProjKey::Index(i) => smol_str::format_smolstr!("_{i}"),
+            ProjKey::Field(label) => label.runtime_key(),
+        }
+    }
+
     /// The position in a tuple, including the tuple field spelling `_0`, `_1`, etc.
     pub(crate) fn tuple_index(&self) -> Option<usize> {
         match self {

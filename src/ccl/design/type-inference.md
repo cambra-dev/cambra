@@ -5743,10 +5743,10 @@ a write a function's clause declares and its body does not perform. A block in a
 definition has in each clone what that clone's use brings
 ([Capabilities on every expression](#capabilities-on-every-expression)).
 
-The commit store remains keyed by whole roots. `transact_phase::block_keys` selects every root
-overlapping a read or write region; it also requests a snapshot for the whole-value
-reconstruction of projected writes. This keeps the physical read/write set conservative.
-Path-sensitive commit scheduling remains unimplemented.
+`transact_phase::block_keys` selects the storage keys whose regions overlap the block's
+capabilities. The planner splits a record or tuple cell into its immediate components before
+reconstructing projected writes. A deeper projection uses its enclosing component's key.
+See [Product cell keys](mutability.md#product-cell-keys).
 
 
 ## 5. CCL-specific inference rules
