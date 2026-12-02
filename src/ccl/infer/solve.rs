@@ -1116,6 +1116,16 @@ fn pin_unobservable_ctor_args(solver: &mut Solver, value_ty: &Type, ctx: &mut Co
         }
         let chosen = match resolve_var_type(solver, arg) {
             Ok(Type::Infer(_)) => accepted_position_type(solver, v, ctx),
+            Ok(mut read) if has_open_variant(&read) => {
+                // A constructor with no occurrence of this argument may take any
+                // value type its demands admit. Prefer a closed type supplied by
+                // its position. With none, the arms named by the demand give a
+                // closed candidate, which the pin checks against every bound.
+                accepted_position_type(solver, v, ctx).or_else(|| {
+                    close_variant_demands(&mut read);
+                    Some(read)
+                })
+            }
             // A demand alone determines the argument, and the walk reads it from that demand.
             // The pin makes the reading a value, so a join the argument flows into covers it:
             // `y.unwrap_or(2)` with `y = Option::none` and the result demanded `Int` reads
@@ -1168,6 +1178,17 @@ fn accepted_position_type(
     Some(position)
 }
 
+fn has_open_variant(ty: &Type) -> bool {
+    ty.holds_type(&|t| matches!(t, Type::Variant(_, openness) if openness.permits_extra_tags()))
+}
+
+fn close_variant_demands(ty: &mut Type) {
+    if let Type::Variant(_, openness) = ty {
+        *openness = crate::ccl::ty::Openness::Closed;
+    }
+    ty.walk_children_mut(close_variant_demands);
+}
+
 /// Pin `var` to `chosen` in both directions, so every occurrence of the variable reads it.
 ///
 /// `var` is a position no value reaches, so `chosen` is checked against its bounds but not
@@ -1177,6 +1198,10 @@ fn pin_both_ways(
     chosen: &Type,
     var: &Type,
 ) -> Result<(), crate::ccl::infer::solver::ConstrainError> {
+    debug_assert!(
+        !has_open_variant(chosen),
+        "a pin must choose a value type, not an open variant demand"
+    );
     let mut cache = ConstrainCache::new().without_guarded_checks();
     constrain_subtype(solver, chosen, var, &mut cache)
         .and_then(|()| constrain_subtype(solver, var, chosen, &mut cache))
@@ -1513,6 +1538,7 @@ fn position_answer(
     fn offer(t: &Type, partial: &mut Option<Type>) -> Option<Type> {
         match t {
             Type::Infer(_) => None,
+            t if has_open_variant(t) => None,
             t if !crate::ccl::subst::type_contains_infer(t) => Some(t.clone()),
             t => {
                 partial.get_or_insert_with(|| t.clone());

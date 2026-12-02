@@ -2338,3 +2338,24 @@ fn structural_variant_comparison_refuses_invalid_payloads(
 ) {
     check_compile_error(source, diagnostic);
 }
+
+#[test]
+fn variant_equality_pins_unobservable_nominal_arguments() {
+    check_scalar(
+        indoc! {"
+            type Maybe(T):
+                some(T)
+                none
+            def choose(flag: Bool):
+                Maybe::some(`present(1)) if flag else Maybe::none
+            def check(x):
+                match x:
+                    case Maybe::some(v):
+                        v == `present(1)
+                    case Maybe::none:
+                        False
+            check(choose(True)) and not check(choose(False))
+        "},
+        Value::Bool(true),
+    );
+}
