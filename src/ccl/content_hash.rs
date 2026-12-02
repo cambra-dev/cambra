@@ -207,6 +207,31 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
     }
 }
 
+fn hash_footprint_path(
+    path: &[crate::ccl::place::FootprintStep],
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::{EvaluatedKey, FootprintStep};
+    path.len().hash(state);
+    for step in path {
+        std::mem::discriminant(step).hash(state);
+        match step {
+            FootprintStep::Field(key) => key.hash(state),
+            FootprintStep::Index(Some(EvaluatedKey::Value(name))) => {
+                1u8.hash(state);
+                hash_name_ref(name, env, free, state);
+            }
+            FootprintStep::Index(Some(EvaluatedKey::Literal(lit))) => {
+                2u8.hash(state);
+                lit.hash(state);
+            }
+            FootprintStep::Index(None) => 0u8.hash(state),
+        }
+    }
+}
+
 /// Hash the requirements and effects `capabilities` states, each variable it names by its position
 /// in `env`, as any other name is, so two compilations naming one variable by different ids
 /// hash alike. An unresolved variable contributes only that it is one.
@@ -226,7 +251,7 @@ fn hash_capabilities(
         r.trait_().hash(state);
         if let Some(region) = r.footprint() {
             if !region.path.is_empty() {
-                region.path.hash(state);
+                hash_footprint_path(&region.path, env, free, state);
             }
             hash_name_ref(&region.root, env, free, state);
         }
@@ -240,7 +265,7 @@ fn hash_capabilities(
         if let Some(region) = e.footprint()
             && !region.path.is_empty()
         {
-            region.path.hash(state);
+            hash_footprint_path(&region.path, env, free, state);
         }
     }
 }

@@ -570,14 +570,12 @@ impl Telescope {
     /// Whether `name` is a binder this scope accounts for: a lexical entry, or
     /// an opaque binder the walk has entered.
     pub fn contains(&self, name: &Name) -> bool {
-        let mut cur = &self.lexical;
-        while let Some(node) = cur {
-            if node.binder == *name {
-                return true;
-            }
-            cur = &node.parent.lexical;
-        }
-        self.opaque.borrow().contains(name)
+        self.contains_lexical(name) || self.opaque.borrow().contains(name)
+    }
+
+    /// Whether this scope binds `name` lexically, not just as a retained type fact.
+    pub(crate) fn contains_lexical(&self, name: &Name) -> bool {
+        self.iter().any(|binder| binder == name)
     }
 
     /// Add to `out` every name [`contains`](Self::contains) answers for.

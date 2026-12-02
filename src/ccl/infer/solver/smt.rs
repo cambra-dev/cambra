@@ -268,6 +268,20 @@ impl Frame {
 }
 
 impl BinderScope {
+    /// A binder in the current lexical environment. A key denotes a value in this
+    /// activation; the opaque type facts retained after scope exit do not name that value.
+    pub(crate) fn lexical_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
+        self.lexical_frame(name).map(|f| f.assumed(solver)).cloned()
+    }
+
+    pub(crate) fn contains_lexical(&self, name: &Name) -> bool {
+        self.lexical_frame(name).is_some()
+    }
+
+    fn lexical_frame(&self, name: &Name) -> Option<&Frame> {
+        self.frames.iter().rev().find(|f| &f.name == name)
+    }
+
     /// Enter `name`, bound at `ty`.
     pub fn push(&mut self, name: &Name, ty: Type) {
         self.frames.push(Frame {
@@ -367,13 +381,8 @@ impl BinderScope {
 
 impl ScopeEnv for BinderScope {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        self.frames
-            .iter()
-            .rev()
-            .find(|f| &f.name == name)
-            .map(|f| f.assumed(solver))
-            .or_else(|| self.opaque_binders.get(name))
-            .cloned()
+        self.lexical_type(solver, name)
+            .or_else(|| self.opaque_binders.get(name).cloned())
     }
     fn facts(&self) -> Vec<TypedExpr> {
         self.facts

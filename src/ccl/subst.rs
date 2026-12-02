@@ -2332,6 +2332,10 @@ impl Subst {
                 let mut child = e.copied(self.ids);
                 child.map_children(|c| self.apply_expr_in(vars, &c));
                 self.apply_type_slots(vars, &mut child);
+                // The copy carries `e`'s own capabilities unsubstituted, and the wrapper adds
+                // their substituted form: a key this substitution restates would stay in the
+                // old form beside the new one.
+                child.own_capabilities = crate::ccl::capabilities::Capabilities::none();
                 return child;
             }
         };
@@ -2458,16 +2462,25 @@ impl Subst {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
-        capabilities.mapped(&|name: &Name| match self.binders.get(name) {
-            None => Some(name.clone().into()),
-            Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
-                let TypedExprNode::Borrow(place) = &term.node else {
-                    unreachable!()
-                };
-                Some(place.footprint())
-            }
-            Some(mapping) => mapping.var_target().map(Into::into),
-        })
+        use crate::ccl::place::EvaluatedKey;
+        capabilities.mapped(
+            &|name: &Name| match self.binders.get(name) {
+                None => Some(name.clone().into()),
+                Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
+                    let TypedExprNode::Borrow(place) = &term.node else {
+                        unreachable!()
+                    };
+                    Some(place.footprint())
+                }
+                Some(mapping) => mapping.var_target().map(Into::into),
+            },
+            &|name: &Name| match self.binders.get(name) {
+                None => Some(EvaluatedKey::Value(name.clone())),
+                Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
+                Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+                Some(Mapping::Join(..)) => None,
+            },
+        )
     }
 
     /// Apply this substitution to a term **in place** — the pass-level mode

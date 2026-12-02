@@ -451,9 +451,13 @@ would name the witness outside its binder. See
 `plan_loops` recognizes the point-free causal form emitted by mutation and transaction
 rewriting. It turns each supported `LetRec` group into a `let __hist = Transact { keys, writers,
 domain } in body`, then rewrites history reads to that binding. Each writer has an iteration
-source, a decision body, and read and write key sets. Operator conversion compiles a concrete
-iteration domain to the induction store and `Txn` to the commit engine. The transaction
-recognizer also retains feed taps alongside writes in the history record. Guard-free, acyclic
+source, a decision body, and read and write key sets. For transactions, the recognizer factors
+the normalized decision at its snapshot reads and independent source inputs rather than requiring
+the source to occupy a particular zip slot. See
+[Loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
+Operator conversion compiles a concrete iteration domain to the induction store and `Txn` to
+the commit engine. The transaction recognizer retains feed taps alongside writes in the history
+record. Guard-free, acyclic
 channel groups emitted by `channelize` instead flatten to dependency-ordered `Let` bindings.
 An unrecognized causal group panics at compile time; there is no fallback recognition strategy.
 
