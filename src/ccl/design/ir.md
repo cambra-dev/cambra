@@ -31,8 +31,9 @@ than strict A-normal form, leaving nested expression structure available to late
 Program nesting sets the depth of a recursive descent through expressions. A walk can use a loop
 with an explicit stack, or check the remaining thread stack at each recursive step.
 `TypedExpr::walk_children` and `walk_children_mut` perform this check for callbacks that recurse
-through them. A direct descent through `TypedExprNode` fields needs its own loop or a call to
-`util::ensure_sufficient_stack` on the recursive path.
+through them, as does `scope::for_each_scoped_item` for scope-aware walks. Duplication checks the
+stack at each expression it copies. A direct descent through `TypedExprNode` fields needs its own
+loop or a call to `util::ensure_sufficient_stack` on the recursive path.
 
 ### Structured names and α-uniquification (Barendregt convention)
 

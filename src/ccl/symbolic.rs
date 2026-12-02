@@ -377,12 +377,14 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
 
 /// Render `expr`, wrapping in `( )` if its precedence is below `min_prec`.
 fn fmt(expr: &Expr, min_prec: Precedence, opts: &SymbolicOpts) -> String {
-    let (self_prec, text) = fmt_inner(expr, opts);
-    if self_prec < min_prec {
-        format!("({text})")
-    } else {
-        text
-    }
+    crate::util::ensure_sufficient_stack(|| {
+        let (self_prec, text) = fmt_inner(expr, opts);
+        if self_prec < min_prec {
+            format!("({text})")
+        } else {
+            text
+        }
+    })
 }
 
 /// Returns `(self_prec, rendered_text)` without outer parentheses.

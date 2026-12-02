@@ -363,33 +363,37 @@ fn run_phases(
 /// and the walk below stops there.
 fn refuse_a_union_applied_at_the_input(term: &Expr) -> Result<(), String> {
     fn find(e: &Expr) -> Option<&Expr> {
-        match &e.node {
-            // A conditional chosen per row gates each leg by its arm's condition on the
-            // element, `(𝑝 ▷ filter_values) ≫ 𝑥`, so one leg answers per element.
-            TypedExprNode::Copair(legs) | TypedExprNode::DisjointJoin(legs)
-                if legs.iter().all(gated_per_element) =>
-            {
-                legs.iter().find_map(find)
-            }
-            // A realized conditional answers at each key as the conditional it realizes does.
-            TypedExprNode::Realized { .. } => None,
-            TypedExprNode::Copair(_) | TypedExprNode::DisjointJoin(_) => {
-                e.ty.is_collection().then_some(e)
-            }
-            TypedExprNode::Compose(elts) | TypedExprNode::Tuple(elts) => elts.iter().find_map(find),
-            TypedExprNode::Record(fields) => fields.iter().find_map(|entry| find(&entry.value)),
-            TypedExprNode::Cast { value, .. } => find(value),
-            TypedExprNode::Apply { argument, function } => {
-                if is_builtin(function, Builtin::Zip) {
-                    find(argument)
-                } else if iterate::builtin_at_function_position(function).is_some() {
-                    None
-                } else {
-                    find(argument).or_else(|| find(function))
+        crate::util::ensure_sufficient_stack(|| {
+            match &e.node {
+                // A conditional chosen per row gates each leg by its arm's condition on the
+                // element, `(𝑝 ▷ filter_values) ≫ 𝑥`, so one leg answers per element.
+                TypedExprNode::Copair(legs) | TypedExprNode::DisjointJoin(legs)
+                    if legs.iter().all(gated_per_element) =>
+                {
+                    legs.iter().find_map(find)
                 }
+                // A realized conditional answers at each key as the conditional it realizes does.
+                TypedExprNode::Realized { .. } => None,
+                TypedExprNode::Copair(_) | TypedExprNode::DisjointJoin(_) => {
+                    e.ty.is_collection().then_some(e)
+                }
+                TypedExprNode::Compose(elts) | TypedExprNode::Tuple(elts) => {
+                    elts.iter().find_map(find)
+                }
+                TypedExprNode::Record(fields) => fields.iter().find_map(|entry| find(&entry.value)),
+                TypedExprNode::Cast { value, .. } => find(value),
+                TypedExprNode::Apply { argument, function } => {
+                    if is_builtin(function, Builtin::Zip) {
+                        find(argument)
+                    } else if iterate::builtin_at_function_position(function).is_some() {
+                        None
+                    } else {
+                        find(argument).or_else(|| find(function))
+                    }
+                }
+                _ => None,
             }
-            _ => None,
-        }
+        })
     }
     fn gated_per_element(leg: &Expr) -> bool {
         matches!(&leg.node, TypedExprNode::Compose(elts)
@@ -425,27 +429,29 @@ pub(super) fn is_constant(expr: &Expr) -> bool {
 // Replaces the domain type of a constant expression with a new domain type.
 // Requires `is_constant(expr)` to be true.
 pub(super) fn replace_constant_domain_type(expr: &mut Expr, ty: &Type) {
-    set_domain_ty(&mut expr.ty, ty);
-    match &mut expr.node {
-        TypedExprNode::Apply { function, argument } => {
-            let output_ty = expr.ty.clone();
-            assert!(is_builtin(function, Builtin::Const));
-            let arg = argument.duplicate();
-            *expr = apply_primitive(*arg, Builtin::Const, output_ty)
-        }
-        TypedExprNode::Compose(elts) => {
-            if let Some(e) = elts.first_mut() {
-                replace_constant_domain_type(e, ty);
+    crate::util::ensure_sufficient_stack(|| {
+        set_domain_ty(&mut expr.ty, ty);
+        match &mut expr.node {
+            TypedExprNode::Apply { function, argument } => {
+                let output_ty = expr.ty.clone();
+                assert!(is_builtin(function, Builtin::Const));
+                let arg = argument.duplicate();
+                *expr = apply_primitive(*arg, Builtin::Const, output_ty)
             }
-        }
-        _ => unreachable!(),
-    };
+            TypedExprNode::Compose(elts) => {
+                if let Some(e) = elts.first_mut() {
+                    replace_constant_domain_type(e, ty);
+                }
+            }
+            _ => unreachable!(),
+        };
+    })
 }
 
 // Returns whether the given expression relies only on a single arm of its input tuple type,
 // and returns the index of that arm if so.
 pub(super) fn is_function_of_single_tuple_arm(expr: &Expr) -> Option<usize> {
-    match &expr.node {
+    crate::util::ensure_sufficient_stack(|| match &expr.node {
         TypedExprNode::Proj(ProjKey::Index(i)) => Some(*i),
         TypedExprNode::Compose(elts) => elts.first().and_then(is_function_of_single_tuple_arm),
         TypedExprNode::Apply { function, argument } if is_builtin(function, Builtin::Zip) => {
@@ -466,7 +472,7 @@ pub(super) fn is_function_of_single_tuple_arm(expr: &Expr) -> Option<usize> {
             result
         }
         _ => None,
-    }
+    })
 }
 
 pub(super) fn set_domain_ty(fun_ty: &mut Type, ty: &Type) {
@@ -485,38 +491,40 @@ pub(super) fn set_domain_ty(fun_ty: &mut Type, ty: &Type) {
 // (as determined by is_function_of_single_tuple_arm) to a function
 // of just that arm.
 pub(super) fn replace_tuple_project_with_id(expr: &mut Expr, ty: &Type) {
-    match &mut expr.node {
-        TypedExprNode::Proj(ProjKey::Index(_)) => {
-            *expr = id().with_ty(Type::fun(ty.clone(), ty.clone()))
-        }
-        TypedExprNode::Compose(elts) => {
-            set_domain_ty(&mut expr.ty, ty);
-            if let Some(first) = elts.first_mut() {
-                replace_tuple_project_with_id(first, ty);
+    crate::util::ensure_sufficient_stack(|| {
+        match &mut expr.node {
+            TypedExprNode::Proj(ProjKey::Index(_)) => {
+                *expr = id().with_ty(Type::fun(ty.clone(), ty.clone()))
             }
-        }
-        TypedExprNode::Apply { function, argument } => {
-            let mut output_ty = expr.ty.clone();
-            set_domain_ty(&mut output_ty, ty);
-            assert!(is_builtin(function, Builtin::Zip));
-            replace_tuple_project_with_id(argument, ty);
-            let arg = argument.duplicate();
-            *expr = apply_primitive(*arg, Builtin::Zip, output_ty);
-        }
-        TypedExprNode::Tuple(elts) => {
-            if let Type::Tuple(tys) = &mut expr.ty {
-                tys.iter_mut().for_each(|elt_ty| set_domain_ty(elt_ty, ty));
-            }
-            for elt in elts.iter_mut() {
-                if is_constant(elt) {
-                    replace_constant_domain_type(elt, ty);
-                } else {
-                    replace_tuple_project_with_id(elt, ty);
+            TypedExprNode::Compose(elts) => {
+                set_domain_ty(&mut expr.ty, ty);
+                if let Some(first) = elts.first_mut() {
+                    replace_tuple_project_with_id(first, ty);
                 }
             }
-        }
-        _ => {}
-    };
+            TypedExprNode::Apply { function, argument } => {
+                let mut output_ty = expr.ty.clone();
+                set_domain_ty(&mut output_ty, ty);
+                assert!(is_builtin(function, Builtin::Zip));
+                replace_tuple_project_with_id(argument, ty);
+                let arg = argument.duplicate();
+                *expr = apply_primitive(*arg, Builtin::Zip, output_ty);
+            }
+            TypedExprNode::Tuple(elts) => {
+                if let Type::Tuple(tys) = &mut expr.ty {
+                    tys.iter_mut().for_each(|elt_ty| set_domain_ty(elt_ty, ty));
+                }
+                for elt in elts.iter_mut() {
+                    if is_constant(elt) {
+                        replace_constant_domain_type(elt, ty);
+                    } else {
+                        replace_tuple_project_with_id(elt, ty);
+                    }
+                }
+            }
+            _ => {}
+        };
+    })
 }
 
 /// Shared test constructors and shape-inspection helpers for the `planning`

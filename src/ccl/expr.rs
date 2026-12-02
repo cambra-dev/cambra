@@ -1411,16 +1411,18 @@ pub type Expr = TypedExpr;
 /// hook ignores sentinel pairs. Such diagnostic throwaways must not enter live trees.
 impl Duplicate for TypedExpr {
     fn copied(&self, ids: Ids) -> Self {
-        let node_id = ids.of_copy(self.node_id);
-        TypedExpr {
-            ty: self.ty.clone(),
-            node: self.node.copied(ids),
-            user_annotation: self.user_annotation.clone(),
-            capabilities: self.capabilities.clone(),
-            own_capabilities: self.own_capabilities.clone(),
-            node_id,
-            site: self.site.clone(),
-        }
+        crate::util::ensure_sufficient_stack(|| {
+            let node_id = ids.of_copy(self.node_id);
+            TypedExpr {
+                ty: self.ty.clone(),
+                node: self.node.copied(ids),
+                user_annotation: self.user_annotation.clone(),
+                capabilities: self.capabilities.clone(),
+                own_capabilities: self.own_capabilities.clone(),
+                node_id,
+                site: self.site.clone(),
+            }
+        })
     }
 }
 
@@ -3839,6 +3841,12 @@ mod tests {
         for _ in 0..20_000 {
             tree = TypedExpr::binop(tree, BinOpKind::Concat, leaf("x"));
         }
+        let mut copied = tree.duplicate();
+        let copied_count = count(&copied);
+        while let TypedExprNode::BinOp { left, .. } = copied.node {
+            copied = *left;
+        }
+        assert_eq!(copied_count, 40_001);
         let immutable = count(&tree);
         let mutable = count_mut(&mut tree);
         // Drop the linear tree iteratively. Its destructor recurses outside the child walks.
