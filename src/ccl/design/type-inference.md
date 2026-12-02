@@ -2420,12 +2420,12 @@ A failing edge can record bounds before it fails: `x: Feed(String)` over a feed 
 type pushes `String` onto the element's variable first, and read after the edge the message says
 the feed was inferred as `Feed(String)`.
 
-The edge sets aside the bounds of each variable it writes (`Solver::set_aside_bounds`). Every write
-goes through `InferVar::bounds_mut`, which keeps a variable's bounds the first time the edge writes
-them. The message is rendered with the kept bounds swapped in and the edge's swapped back out after
-(`BoundsBefore::read`). It is rendered only when the edge fails or records a barrier bound, so an
-ascription that holds resolves nothing for its message. Only bounds are set aside: a function kind
-the edge pins, or an obligation it narrows, stays as the edge left it.
+The first write to a variable's bounds or suspension list sets aside its bounds and the length
+of that list (`Solver::set_aside_bounds`). `BoundsBefore::read` renders the message with those
+bounds and only the suspensions present before the edge. It restores the edge's bounds and
+suspensions afterwards. Rendering runs only for a failed edge or a recorded barrier bound.
+Function kinds and obligation candidates retain their post-edge state. If the edge pins a function
+to data before it fails, the inferred type in the message can therefore show a data arrow.
 
 ### Flowing In: normalizing annotations
 
