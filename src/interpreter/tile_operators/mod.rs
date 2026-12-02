@@ -2824,7 +2824,7 @@ pub(crate) mod test_helpers {
             // Pairs and other record keys keep the order the producer gave them.
             match &tile {
                 Tile::DataFunction {
-                    domain: ColumnValue::Records(_),
+                    domain: ColumnValue::RecordTile(_),
                     ..
                 } => tile,
                 _ => crate::interpreter::sort_function_by_domain(tile),

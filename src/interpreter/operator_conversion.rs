@@ -6968,7 +6968,7 @@ mod variant_ctor_tests {
         ]));
         let stream_tile = Tile::data_function(
             ColumnValue::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+            Box::new(Tile::Scalar(ColumnValue::record(HashMap::from([
                 ("time".into(), ColumnValue::Ints(vec![10, 20])),
                 (
                     "decision".into(),
@@ -7003,7 +7003,7 @@ mod variant_ctor_tests {
         assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
         // The arm body's record is element-wise over the zipped pair, so it fuses into one
         // column of records (`src/ccl/design/optimization.md`, "Element-wise chains").
-        let Tile::Scalar(ColumnValue::Records(fields)) = *codomain else {
+        let Tile::Scalar(ColumnValue::RecordTile(fields)) = *codomain else {
             panic!("expected a column of records, got {codomain:?}");
         };
         // Each row keeps its own outer `time` (10, 20) paired with its own commit

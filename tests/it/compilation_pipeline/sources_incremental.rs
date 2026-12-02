@@ -256,7 +256,7 @@ fn test_inner_join(#[case] code: &str) {
         };
         // domain  = Records { _0: UInts (src1 key), _1: UInts (src2 key) }
         // codomain = Record { _0: Scalar(Ints), _1: Scalar(Strings), _2: Scalar(Strings) }
-        let ColumnValue::Records(mut domain_fields) = domain else {
+        let ColumnValue::RecordTile(mut domain_fields) = domain else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Record {
@@ -442,7 +442,7 @@ fn test_incremental_join_simple(#[case] code: &str) {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        let ColumnValue::Records(mut df) = domain else {
+        let ColumnValue::RecordTile(mut df) = domain else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Scalar(ColumnValue::Ints(codomain)) = *codomain else {

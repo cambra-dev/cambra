@@ -464,7 +464,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ (.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip ≫ add:((0..3, 0..2) ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 21, 12, 22, 13, 23]))), Predicate::Record(HashMap::from([
@@ -475,7 +475,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x, y) for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ (.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip:((0..3, 0..2) ⤇ (Int, Int))",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
         ])), Box::new( Tile::record(HashMap::from([
@@ -489,7 +489,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x for x in [1,2,3] for y in [10,20]]",
     "iterate ≫ .0 ≫ [1, 2, 3]:((0..3, 0..2) ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1, 2, 2])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2, 3, 3]))), Predicate::Record(HashMap::from([
@@ -500,7 +500,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] if x == 2 for y in [10,20] if y == 10]",
     "iterate ▷ ((((.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ eq, (.1 ≫ [10, 20], 10 ▷ const) ▷ zip ≫ eq) ▷ zip ≫ and) ▷ restrict) ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [10, 20]) ▷ zip ≫ add):({(0..3, 0..2) | __elem ▷ (((.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ eq, (.1 ≫ [10, 20], 10 ▷ const) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![1])),
             ("_1".into(), ColumnValue::UInts(vec![0])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![12]))), Predicate::Record(HashMap::from([
@@ -537,12 +537,12 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x, x) for x in [(x, x) for x in [1,2,3]]]",
     "iterate ≫ [1, 2, 3] ≫ (id, id) ▷ zip ≫ (id, id) ▷ zip:(0..3 ⤇ ((Int, Int), (Int, Int)))",
-    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
-            ("_1".into(), ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::UInts(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::record(HashMap::from([
+            ("_1".into(), ColumnValue::record(HashMap::from([
                 ("_1".into(), ColumnValue::Ints(vec![1, 2, 3])),
                 ("_0".into(), ColumnValue::Ints(vec![1, 2, 3])),
             ]))),
-            ("_0".into(), ColumnValue::Records(HashMap::from([
+            ("_0".into(), ColumnValue::record(HashMap::from([
                 ("_1".into(), ColumnValue::Ints(vec![1, 2, 3])),
                 ("_0".into(), ColumnValue::Ints(vec![1, 2, 3])),
             ]))),
@@ -551,7 +551,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in ['a', 'b'] for y in ['c', 'd', 'e']]",
     "iterate ≫ (.0 ≫ [\"a\", \"b\"], .1 ≫ [\"c\", \"d\", \"e\"]) ▷ zip ≫ concat:((0..2, 0..3) ⤇ String)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0, 0, 0, 1, 1, 1])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
         ])), Box::new(Tile::Scalar(ColumnValue::strings(&["ac", "ad", "ae", "bc", "bd", "be"]))), Predicate::Record(HashMap::from([
@@ -582,7 +582,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] for y in [2,3,4,5] if x == y]",
     "(iterate ≫ [1, 2, 3] ≫ (iterate ≫ [2, 3, 4, 5]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ ((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![1, 2])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
@@ -593,7 +593,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y for x in [1,2,3] for y in [2,3,4,5] if y == x]",
     "(iterate ≫ [1, 2, 3] ≫ (iterate ≫ [2, 3, 4, 5]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ ((.1 ≫ [2, 3, 4, 5], .0 ≫ [1, 2, 3]) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![1, 2])),
             ("_1".into(), ColumnValue::UInts(vec![0, 1])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6]))), Predicate::Record(HashMap::from([
@@ -604,7 +604,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + 1 for x in [1,2,3] for y in [2,3,4,5] if y - 2 == x + 2]",
     "(iterate ≫ ([1, 2, 3], 2 ▷ const) ▷ zip ≫ add ≫ (iterate ≫ ([2, 3, 4, 5], 2 ▷ const) ▷ zip ≫ sub) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast(((.0 ≫ [1, 2, 3], .1 ≫ [2, 3, 4, 5]) ▷ zip ≫ add, 1 ▷ const) ▷ zip ≫ add):({(0..3, 0..4) | __elem ▷ (((.1 ≫ [2, 3, 4, 5], 2 ▷ const) ▷ zip ≫ sub, (.0 ≫ [1, 2, 3], 2 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
             ("_1".into(), ColumnValue::UInts(vec![3])),
         ])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))), Predicate::Record(HashMap::from([
@@ -615,7 +615,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == y and y == z]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ (((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
             ("_1".into(), ColumnValue::UInts(vec![0])),
             ("_2".into(), ColumnValue::UInts(vec![0])),
@@ -630,7 +630,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2, 3] ≫ (iterate ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ (((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
             ("_1".into(), ColumnValue::UInts(vec![0])),
             ("_2".into(), ColumnValue::UInts(vec![0])),
@@ -645,9 +645,9 @@ fn a_bare_groupby_tail_is_driven() {
     indoc::indoc! {r#"
         let __anf : ({(0..2, 0..3) | __elem ▷ ((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ eq)} ⤇ Int) = (iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ add)
         in (iterate ≫ [2] ≫ ((iterate ≫ [1, 2] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ __anf) ▷ converse) ▷ uncurry ▷ map_domain ≫ cast((.0 ≫ [2], .1 ≫ __anf) ▷ zip ≫ add):({(0..1, {(0..2, 0..3) | __elem ▷ ((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ eq)}) | __elem ▷ ((.0 ≫ [2], .1 ≫ cast((.0 ≫ [1, 2], .1 ≫ [1, 2, 3]) ▷ zip ≫ add)) ▷ zip ≫ eq)} ⤇ Int)"#},
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
-            ("_1".into(), ColumnValue::Records(HashMap::from([
+            ("_1".into(), ColumnValue::record(HashMap::from([
                 ("_0".into(), ColumnValue::UInts(vec![0])),
                 ("_1".into(), ColumnValue::UInts(vec![0])),
             ]))),
@@ -659,7 +659,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and x + 1 == y]",
     "((iterate ≫ [1] ≫ (iterate ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .1 ≫ [1, 2, 3] ≫ (iterate ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ ([0] ▷ flatten_domain) ▷ map_domain ▷ (((.0 ≫ ([1], 1 ▷ const) ▷ zip ≫ add, .2 ≫ [1, 2]) ▷ zip ≫ eq) ▷ restrict) ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], 1 ▷ const) ▷ zip ≫ add, .1 ≫ [1, 2]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![])),
             ("_1".into(), ColumnValue::UInts(vec![])),
             ("_2".into(), ColumnValue::UInts(vec![])),
@@ -672,7 +672,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and y < 2]",
     "(iterate ≫ [1] ≫ ((iterate ≫ [1, 2, 3] ≫ (iterate ▷ ((([1, 2], 2 ▷ const) ▷ zip ≫ lt) ▷ restrict) ≫ [1, 2]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [1, 2, 3]) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ▷ ([0, 2, 1] ▷ permute_domain) ▷ map_domain ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, (.1 ≫ [1, 2], 2 ▷ const) ▷ zip ≫ lt) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
             ("_1".into(), ColumnValue::UInts(vec![0])),
             ("_2".into(), ColumnValue::UInts(vec![0])),
@@ -685,7 +685,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[x + y + z for x in [1] for y in [1, 2] for z in [1, 2, 3] if x == z and y == z and x + y == z + 1]",
     "iterate ▷ (((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, (.2 ≫ [1, 2, 3], 1 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq) ▷ zip ≫ and) ▷ restrict) ≫ cast(((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, .2 ≫ [1, 2, 3]) ▷ zip ≫ add):({(0..1, 0..2, 0..3) | __elem ▷ ((((.0 ≫ [1], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq, (.1 ≫ [1, 2], .2 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and, ((.0 ≫ [1], .1 ≫ [1, 2]) ▷ zip ≫ add, (.2 ≫ [1, 2, 3], 1 ▷ const) ▷ zip ≫ add) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ Int)",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0])),
             ("_1".into(), ColumnValue::UInts(vec![0])),
             ("_2".into(), ColumnValue::UInts(vec![0])),
@@ -703,7 +703,7 @@ fn a_bare_groupby_tail_is_driven() {
 #[case(
     "[(x , z) for x in [1,2,3] for y in [(3, 30), (2, 20), (1, 10)] for z in [20, 10, 30] if z == y.1 and y.0 == x]",
     "(iterate ≫ [1, 2, 3] ≫ ((iterate ≫ [(3, 30), (2, 20), (1, 10)] ≫ .1 ≫ (iterate ≫ [20, 10, 30]) ▷ converse) ▷ uncurry ▷ map_domain ≫ .0 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .0) ▷ converse) ▷ uncurry ▷ ([1] ▷ flatten_domain) ▷ map_domain ≫ cast((.0 ≫ [1, 2, 3], .2 ≫ [20, 10, 30]) ▷ zip):({(0..3, 0..3, 0..3) | __elem ▷ (((.2 ≫ [20, 10, 30], .1 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .1) ▷ zip ≫ eq, (.1 ≫ [(3, 30), (2, 20), (1, 10)] ≫ .0, .0 ≫ [1, 2, 3]) ▷ zip ≫ eq) ▷ zip ≫ and)} ⤇ (Int, Int))",
-    Tile::data_function(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(vec![0, 1, 2])),
             ("_1".into(), ColumnValue::UInts(vec![2, 1, 0])),
             ("_2".into(), ColumnValue::UInts(vec![1, 0, 2])),

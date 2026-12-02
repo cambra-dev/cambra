@@ -580,7 +580,7 @@ use super::helpers::*;
                 o << x
         o"#},
     Tile::data_function(
-        ColumnValue::Records(HashMap::from([
+        ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::from_uints(vec![0, 0, 1, 1])),
             ("_1".into(), ColumnValue::from_uints(vec![0, 1, 0, 1])),
         ])),

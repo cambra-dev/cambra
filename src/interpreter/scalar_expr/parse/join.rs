@@ -1147,7 +1147,7 @@ mod tests {
                 }),
             })
             .collect();
-        let column = ColumnValue::Records(HashMap::from([
+        let column = ColumnValue::record(HashMap::from([
             ("k".into(), ColumnValue::Ints(k.clone())),
             ("o".into(), ColumnValue::from_values(o, &option_extent())),
         ]));
@@ -1302,7 +1302,7 @@ mod tests {
                 }),
             })
             .collect();
-        let column = ColumnValue::Records(HashMap::from([
+        let column = ColumnValue::record(HashMap::from([
             ("t".into(), ColumnValue::Ints(vec![1, 2, 3, 4])),
             ("w".into(), ColumnValue::from_values(w, &option_extent())),
         ]));

@@ -363,14 +363,14 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
         let (last, steps) = path.split_last().expect("a path names at least one field");
         let mut column = &mut values;
         for field in steps {
-            let ColumnValue::Records(record) = column else {
+            let ColumnValue::RecordTile(record) = column else {
                 panic!("cannot step to field {field} of source values {column:?}")
             };
             column = record
                 .get_mut(field)
                 .unwrap_or_else(|| panic!("the source's values have no field {field}"));
         }
-        let ColumnValue::Records(record) = column else {
+        let ColumnValue::RecordTile(record) = column else {
             panic!("cannot step to field {last} of source values {column:?}")
         };
         record.remove(last).unwrap_or_else(|| {
@@ -379,7 +379,7 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
     };
     match paths {
         [path] => take(path),
-        paths => ColumnValue::Records(
+        paths => ColumnValue::record(
             paths
                 .iter()
                 .enumerate()

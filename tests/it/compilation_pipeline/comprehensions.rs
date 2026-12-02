@@ -67,10 +67,10 @@ fn test_comprehensions_let_capture(#[case] code: &str, #[case] expected: Tile) {
 #[case("[y.0 for y in [(10, 'a'), (20, 'b')]]", make_int_list(&[10, 20]))]
 #[case(
     "[(y, 100) for y in [(10, 'a'), (20, 'b')]]",
-    Tile::data_function(ColumnValue::UInts(vec![0, 1]), Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+    Tile::data_function(ColumnValue::UInts(vec![0, 1]), Box::new(Tile::Scalar(ColumnValue::record(HashMap::from([
             (
                 tuple_field(0),
-                ColumnValue::Records(HashMap::from([
+                ColumnValue::record(HashMap::from([
                     (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
                     (
                         tuple_field(1),
@@ -1953,7 +1953,7 @@ fn a_conditional_joins_variant_payloads_at_the_declared_width(#[case] program: &
     assert_eq!(arm.rows(), &[0, 1, 2]);
     assert_eq!(
         arm.values(),
-        &ColumnValue::Records(HashMap::from([(
+        &ColumnValue::record(HashMap::from([(
             "a".into(),
             ColumnValue::Ints(vec![1, 0, 3])
         ),]))
@@ -2069,7 +2069,7 @@ fn a_fused_nested_record_holds_a_record_column() {
         extract_record_field(tile.clone(), "a"),
         ColumnValue::Ints(vec![2, 3, 4, 5])
     );
-    let ColumnValue::Records(b) = extract_record_field(tile, "b") else {
+    let ColumnValue::RecordTile(b) = extract_record_field(tile, "b") else {
         panic!("field b is a column of records");
     };
     assert_eq!(b["c"], ColumnValue::Ints(vec![0, 1, 2, 3]));

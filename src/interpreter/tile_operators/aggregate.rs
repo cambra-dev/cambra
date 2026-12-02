@@ -2994,10 +2994,10 @@ mod map_aggregate_projection_tests {
         );
         let values = aggregate_input_column(&mut tile);
         let buffer = |values: &ColumnValue| {
-            let ColumnValue::Records(outer) = values else {
+            let ColumnValue::RecordTile(outer) = values else {
                 unreachable!()
             };
-            let ColumnValue::Records(inner) = &outer["_2"] else {
+            let ColumnValue::RecordTile(inner) = &outer["_2"] else {
                 unreachable!()
             };
             let ColumnValue::Ints(numbers) = &inner["_0"] else {

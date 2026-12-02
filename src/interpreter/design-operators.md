@@ -1645,6 +1645,12 @@ union, and `Units` columns have no view. Taking a view or subrange does not copy
 another column. `ColumnValue::extend_from_view` copies a view into a column of the same element
 type and panics on a type mismatch.
 
+A composite key or scalar-kernel slot can hold a record as one column. Its
+`ColumnValue::RecordTile` owns the `Tile::Record` field map. Packing a nested record moves
+each record node into a column slot and preserves its leaf buffers. Field projections borrow
+those buffers. Opening the record for a pipeline moves the nodes back to the requested tiling.
+The column boundary checks that the tile has no explicitly absent cells.
+
 The binary kernels in `src/scalar_ops.rs` append results to caller-owned buffers and require equal
 operand lengths. `apply_binop_views` truncates operands to their common prefix before dispatch;
 `apply_unaryop_views` appends one result per operand row. The corresponding `*_column` entry points

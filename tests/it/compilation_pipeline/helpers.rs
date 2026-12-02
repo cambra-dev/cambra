@@ -464,7 +464,7 @@ pub(crate) fn extract_record_field(tile: Tile, field: &str) -> ColumnValue {
             Some(tile) => scalar_tile_to_column_value(tile),
             None => missing(fields.keys().collect()),
         },
-        Tile::Scalar(ColumnValue::Records(mut fields)) => match fields.remove(field) {
+        Tile::Scalar(ColumnValue::RecordTile(mut fields)) => match fields.remove(field) {
             Some(column) => column,
             None => missing(fields.keys().collect()),
         },

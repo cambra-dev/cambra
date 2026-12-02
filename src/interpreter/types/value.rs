@@ -74,7 +74,11 @@ impl ValueOrder {
             (order, ColumnValue::Variants(x), ColumnValue::Variants(y)) => {
                 order.compare(&x[i], &y[j])
             }
-            (ValueOrder::Fields(fields), ColumnValue::Records(x), ColumnValue::Records(y)) => {
+            (
+                ValueOrder::Fields(fields),
+                ColumnValue::RecordTile(x),
+                ColumnValue::RecordTile(y),
+            ) => {
                 for (field, order) in fields {
                     let cmp = order.compare_column_rows(&x[field], i, &y[field], j);
                     if !cmp.is_eq() {
@@ -138,17 +142,17 @@ impl FunctionDef {
 
     pub fn apply(&self, input: ColumnValue) -> ColumnValue {
         match (self, input) {
-            (FunctionDef::BinOp(op), ColumnValue::Records(fields)) => apply_binop_column(
+            (FunctionDef::BinOp(op), ColumnValue::RecordTile(fields)) => apply_binop_column(
                 *op,
                 fields.get(&tuple_field(0)).expect("Not a tuple"),
                 &fields[&tuple_field(1)],
             ),
             (FunctionDef::Scalar(program), cv) => program.eval(&cv),
             (FunctionDef::UnaryOp(op), cv) => apply_unaryop_column(*op, &cv),
-            (FunctionDef::RecordField(f), ColumnValue::Records(mut fields)) => fields
+            (FunctionDef::RecordField(f), ColumnValue::RecordTile(mut fields)) => fields
                 .remove(f)
                 .unwrap_or_else(|| panic!("Missing field {f}")),
-            (FunctionDef::Insert, ColumnValue::Records(mut fields)) => {
+            (FunctionDef::Insert, ColumnValue::RecordTile(mut fields)) => {
                 let maps = fields
                     .remove(&tuple_field(0))
                     .expect("insert: no collection");

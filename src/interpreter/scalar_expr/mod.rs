@@ -184,7 +184,7 @@ impl ScalarProgram {
                 Instr::Input { path } => path
                     .iter()
                     .try_fold(input, |column, name| {
-                        let ColumnValue::Records(fields) = column else {
+                        let ColumnValue::RecordTile(fields) = column else {
                             return None;
                         };
                         fields.get(name)
@@ -200,7 +200,7 @@ impl ScalarProgram {
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
                 }
-                Instr::Record(fields) => ColumnValue::Records(captures_of(fields, &shapes)?),
+                Instr::Record(fields) => ColumnValue::record(captures_of(fields, &shapes)?),
                 Instr::Wrap { tag, payload } => {
                     ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
                         tag.clone(),
@@ -219,7 +219,7 @@ impl ScalarProgram {
                         match &arm.gate {
                             CaseGate::Holds { program, .. } => {
                                 program
-                                    .checked_output(&ColumnValue::Records(inputs.clone()))?
+                                    .checked_output(&ColumnValue::record(inputs.clone()))?
                                     .view()?;
                             }
                             CaseGate::Rest => {}
@@ -235,7 +235,7 @@ impl ScalarProgram {
                                 inputs.insert(PAYLOAD.into(), arm.values().clone());
                             }
                         }
-                        arm.body.checked_output(&ColumnValue::Records(inputs))?;
+                        arm.body.checked_output(&ColumnValue::record(inputs))?;
                     }
                     shape.0.clone()
                 }

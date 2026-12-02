@@ -1675,7 +1675,7 @@ ys = [x ^+ i + j for i in [1,2] for j in [5,6] if i < j]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::Records(HashMap::from([
+            ColumnValue::record(HashMap::from([
                 ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1])),
                 ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1])),
             ])),

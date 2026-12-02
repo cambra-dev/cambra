@@ -326,7 +326,7 @@ pub fn tile_to_canonical(tile: Tile) -> String {
                 })
                 .collect();
 
-            let domain_is_opaque = matches!(domain, ColumnValue::Records(_));
+            let domain_is_opaque = matches!(domain, ColumnValue::RecordTile(_));
             if domain_is_opaque {
                 // Join output: drop the synthetic Record key, sort codomain
                 // values for stability, and present as a sequential list.

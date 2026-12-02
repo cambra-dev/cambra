@@ -153,7 +153,7 @@ fn a_record_constant_fuses() {
     let chain = vec![zip(vec![id(), pair]), eq];
     let fused = fuse(&chain, &record).expect("a closed record is a constant");
     let n = 2 * BLOCK_ROWS + 5;
-    let input = ColumnValue::Records(
+    let input = ColumnValue::record(
         [
             (
                 tuple_field(0),
@@ -200,7 +200,7 @@ fn tuples(width: usize, n: usize) -> ColumnValue {
         1 => ColumnValue::Ints(vec![2; n]),
         _ => ColumnValue::Ints(vec![7; n]),
     };
-    ColumnValue::Records((0..width).map(|i| (tuple_field(i), field(i))).collect())
+    ColumnValue::record((0..width).map(|i| (tuple_field(i), field(i))).collect())
 }
 
 /// `==` of two records is the conjunction of the fields' comparisons and `!=` their
@@ -241,7 +241,7 @@ fn a_nested_record_comparison_is_taken_apart_to_base_fields() {
             .collect(),
     );
     let n = 5;
-    let input = ColumnValue::Records(
+    let input = ColumnValue::record(
         [
             (tuple_field(0), tuples(2, n)),
             (tuple_field(1), ColumnValue::Ints(vec![7; n])),
@@ -273,7 +273,7 @@ fn a_comparison_reads_the_fields_both_records_carry() {
     let n = 7;
     let wide = tuples(3, n);
     let got = compare_to_tuple(&tuple_of_ints(3), CompareKind::Equals, &[1, 2], &wide).unwrap();
-    let columns = ColumnValue::Records(
+    let columns = ColumnValue::record(
         [
             (tuple_field(0), ColumnValue::Ints(vec![1; n])),
             (tuple_field(1), ColumnValue::Ints(vec![2; n])),
@@ -402,7 +402,7 @@ fn a_nested_record_differs_when_any_base_field_differs() {
             .collect(),
     );
     let n = 5;
-    let input = ColumnValue::Records(
+    let input = ColumnValue::record(
         [
             (tuple_field(0), tuples(2, n)),
             (tuple_field(1), ColumnValue::Ints(vec![7; n])),
@@ -450,7 +450,7 @@ fn a_comparison_leaves_out_the_fields_that_hold_only_unit() {
     let rows = 4;
     let units = || ColumnValue::Units(rows);
     let records = |fields: Vec<(&str, ColumnValue)>| {
-        ColumnValue::Records(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        ColumnValue::record(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
     };
     let l = records(vec![
         ("n", records(vec![("u", units())])),
@@ -539,7 +539,7 @@ fn a_projection_reads_a_field_of_a_record_column() {
     let add = binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
     let chain = vec![zip(vec![Expr::proj_index(0), Expr::proj_index(1)]), add];
     let fused = fuse(&chain, &record).unwrap();
-    let input = ColumnValue::Records(
+    let input = ColumnValue::record(
         [
             (tuple_field(0), ColumnValue::Ints(vec![1, 2])),
             (tuple_field(1), ColumnValue::Ints(vec![10, 20])),
@@ -632,7 +632,7 @@ pub(super) fn record_of_extents(fields: Vec<(&str, Extent)>) -> Extent {
 
 /// The column of field `name` of a column of records.
 pub(super) fn field_of<'c>(column: &'c ColumnValue, name: &str) -> &'c ColumnValue {
-    let ColumnValue::Records(fields) = column else {
+    let ColumnValue::RecordTile(fields) = column else {
         panic!("expected a column of records, got {column:?}")
     };
     &fields[name]
@@ -786,7 +786,7 @@ fn a_unit_field_of_the_input_is_copied() {
         binop(BinOpKind::Arithmetic(ArithmeticKind::Add)),
     ]);
     let fused = fuse(&[zip(vec![id(), x_plus_one])], &unit).expect("a `Unit` field is copied");
-    let input = ColumnValue::Records(HashMap::from([
+    let input = ColumnValue::record(HashMap::from([
         ("u".into(), ColumnValue::Units(3)),
         ("x".into(), ColumnValue::Ints(vec![1, 2, 3])),
     ]));
@@ -911,7 +911,7 @@ fn a_union_field_of_the_input_is_copied_across_blocks() {
         })
         .collect();
     let b = ColumnValue::from_values(options.clone(), &option_extent());
-    let column = ColumnValue::Records(HashMap::from([
+    let column = ColumnValue::record(HashMap::from([
         ("a".into(), ColumnValue::Ints((0..n).collect())),
         ("b".into(), b),
     ]));
@@ -1117,7 +1117,7 @@ fn a_wrap_of_a_copied_union_holds_the_copy() {
             }),
         })
         .collect();
-    let column = ColumnValue::Records(HashMap::from([
+    let column = ColumnValue::record(HashMap::from([
         ("a".into(), ColumnValue::Ints((0..n).collect())),
         (
             "b".into(),
@@ -1307,7 +1307,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
         if let Some(w) = w {
             fields.insert("w".into(), ColumnValue::Ints(w));
         }
-        ColumnValue::Records(fields)
+        ColumnValue::record(fields)
     };
     let wide = records(vec![1, 3, 5, 3], Some(vec![7; rows]));
     let union = |payloads| {
@@ -1332,7 +1332,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
         let threes = union(records(vec![3; rows], None));
         let unfused = apply_binop_column(op.into(), &union(wide.clone()), &threes);
         assert_eq!(bools(unfused), want, "unfused {kind:?}");
-        let field = |column| ColumnValue::Records(HashMap::from([("u".into(), column)]));
+        let field = |column| ColumnValue::record(HashMap::from([("u".into(), column)]));
         let nested = apply_binop_column(op.into(), &field(union(wide.clone())), &field(threes));
         assert_eq!(bools(nested), want, "unfused in a record field {kind:?}");
 
@@ -1342,7 +1342,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
         let boxed = ColumnValue::Variants((0..rows).map(|i| right.index_at(i)).collect());
         let domain = record_of_extents(vec![("_0", r.clone()), ("_1", r.clone())]);
         for right in [right, boxed] {
-            let inputs = ColumnValue::Records(HashMap::from([
+            let inputs = ColumnValue::record(HashMap::from([
                 (tuple_field(0), left.clone()),
                 (tuple_field(1), right),
             ]));

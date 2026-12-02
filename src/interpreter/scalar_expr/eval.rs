@@ -22,7 +22,7 @@ pub(super) const BLOCK_ROWS: usize = 1024;
 /// The column of `input` that `path` reads.
 fn field<'i>(input: &'i ColumnValue, path: &[SmolStr]) -> &'i ColumnValue {
     path.iter().fold(input, |column, name| {
-        let ColumnValue::Records(fields) = column else {
+        let ColumnValue::RecordTile(fields) = column else {
             panic!("a field of a column that is not a record column")
         };
         fields
@@ -232,7 +232,7 @@ impl Scratch<'_> {
                 apply_binop_views(*op, &a, &b, out);
             }
             Instr::Record(fields) => {
-                let ColumnValue::Records(columns) = out else {
+                let ColumnValue::RecordTile(columns) = out else {
                     panic!("a record is appended to a record column, got {out:?}")
                 };
                 for (name, field) in fields {
@@ -419,7 +419,7 @@ impl ScalarProgram {
                         .expect("an operand is a column of a base type");
                     binop_result_column(*op, &operand)
                 }
-                Instr::Record(fields) => ColumnValue::Records(
+                Instr::Record(fields) => ColumnValue::record(
                     fields
                         .iter()
                         .map(|(name, field)| (name.clone(), empties[*field as usize].clone()))
@@ -473,6 +473,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_nested_record_tile_and_a_kernel_field_share_the_same_values() {
+        use crate::interpreter::tile_operators::{
+            column_value_to_tile, scalar_tile_to_column_value,
+        };
+        use crate::interpreter::{Tile, Tiling};
+
+        let keys = vec![2, 5, 9];
+        let storage = keys.as_ptr();
+        let tile = Tile::record(
+            [(
+                "customer".into(),
+                Tile::record([("key".into(), Tile::Scalar(ColumnValue::Ints(keys)))].into()),
+            )]
+            .into(),
+        );
+        let layout = Tiling::Record(
+            [(
+                "customer".into(),
+                Tiling::Record([("key".into(), Tiling::Scalar(int()))].into()),
+            )]
+            .into(),
+        );
+        let path = ["customer".into(), "key".into()];
+        let packed = scalar_tile_to_column_value(tile);
+        let ColumnValue::Ints(borrowed) = field(&packed, &path) else {
+            unreachable!()
+        };
+        assert_eq!(storage, borrowed.as_ptr());
+        let Tile::Record { mut fields, .. } = column_value_to_tile(packed, &layout) else {
+            unreachable!()
+        };
+        let Tile::Record { fields: inner, .. } = fields.remove("customer").unwrap() else {
+            unreachable!()
+        };
+        let Tile::Scalar(ColumnValue::Ints(reopened)) = &inner["key"] else {
+            unreachable!()
+        };
+        assert_eq!(storage, reopened.as_ptr());
+    }
+
     /// A projection reads its field's rows block by block.
     #[test]
     fn a_record_column_is_evaluated_block_by_block() {
@@ -486,7 +527,7 @@ mod tests {
         let fused = fuse(&chain, &record).unwrap();
         let n = 2 * BLOCK_ROWS + 5;
         let column = |f: fn(i64) -> i64| ColumnValue::Ints((0..n as i64).map(f).collect());
-        let input = ColumnValue::Records(
+        let input = ColumnValue::record(
             [
                 (tuple_field(0), column(|i| i)),
                 (tuple_field(1), column(|i| 10 * i)),

@@ -12259,7 +12259,7 @@ mod tests {
         }
         // A column of record values, and a record of columns over the fields.
         let units = ColumnValue::from_ints(vec![2, 1]);
-        let boxed = seed(Tile::Scalar(ColumnValue::Records(field(units.clone()))));
+        let boxed = seed(Tile::Scalar(ColumnValue::record(field(units.clone()))));
         let struct_of_arrays = seed(Tile::record(field(Tile::Scalar(units))));
 
         // The seed is a map, so its bindings carry no order; compare the entries.

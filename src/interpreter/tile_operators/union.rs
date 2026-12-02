@@ -1374,11 +1374,11 @@ mod tests {
         let tiling = Tiling::Scalar(extent);
         let wide = Value::Record([("a".into(), Value::Int(7)), ("w".into(), Value::Int(8))].into());
         let mut result = restated_in(Tile::Scalar(ColumnValue::Variants(vec![wide])), &tiling);
-        let narrow = ColumnValue::Records([("a".into(), ColumnValue::Ints(vec![9]))].into());
+        let narrow = ColumnValue::record([("a".into(), ColumnValue::Ints(vec![9]))].into());
         result.merge_rows(restated_in(Tile::Scalar(narrow), &tiling));
         assert_eq!(
             result,
-            Tile::Scalar(ColumnValue::Records(
+            Tile::Scalar(ColumnValue::record(
                 [("a".into(), ColumnValue::Ints(vec![7, 9]))].into()
             ))
         );
@@ -1565,11 +1565,11 @@ mod tests {
         let ints = |v: &[i64]| ColumnValue::Ints(v.to_vec());
         let column = Tile::data_function(
             ColumnValue::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+            Box::new(Tile::Scalar(ColumnValue::record(HashMap::from([
                 ("a".into(), ints(&[1])),
                 (
                     "n".into(),
-                    ColumnValue::Records(HashMap::from([
+                    ColumnValue::record(HashMap::from([
                         ("c".into(), ints(&[2])),
                         ("d".into(), ints(&[3])),
                     ])),
@@ -1601,11 +1601,11 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = out else {
             panic!("flat merge yields a Function");
         };
-        let want = ColumnValue::Records(HashMap::from([
+        let want = ColumnValue::record(HashMap::from([
             ("a".into(), ints(&[1, 4])),
             (
                 "n".into(),
-                ColumnValue::Records(HashMap::from([
+                ColumnValue::record(HashMap::from([
                     ("c".into(), ints(&[2, 5])),
                     ("d".into(), ints(&[3, 6])),
                 ])),

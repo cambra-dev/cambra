@@ -302,7 +302,7 @@ impl RekeySortedProducer {
             "RekeySorted re-keys every row of its input"
         );
         let (keys, values) = match *codomain {
-            Tile::Scalar(ColumnValue::Records(mut columns)) => (
+            Tile::Scalar(ColumnValue::RecordTile(mut columns)) => (
                 columns.remove(&tuple_field(0)),
                 columns.remove(&tuple_field(1)).map(Tile::Scalar),
             ),
@@ -565,7 +565,7 @@ mod tests {
     fn pairs(positions: &[u64], keys: &[u64], values: &[i64], complete: Predicate) -> Tile {
         Tile::data_function(
             ColumnValue::from_uints(positions.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+            Box::new(Tile::Scalar(ColumnValue::record(HashMap::from([
                 (tuple_field(0), ColumnValue::from_uints(keys.to_vec())),
                 (tuple_field(1), ColumnValue::Ints(values.to_vec())),
             ])))),

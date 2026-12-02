@@ -16,10 +16,7 @@ use intervalsets::{
 use super::interval_sets::{holds, right_ends_ascend, single_interval_set};
 use crate::{
     ccl::{BaseType, FieldKey, TagMap},
-    interpreter::{
-        ColumnValue, Extent, HasDifference, Position, Tile, UnionArm, Value,
-        transform_hashmap_values,
-    },
+    interpreter::{ColumnValue, Extent, HasDifference, Position, Tile, UnionArm, Value},
 };
 
 /// Whether two predicates admit the same values, whatever each is spelled as.
@@ -1413,7 +1410,7 @@ impl Predicate {
             }
             ColumnValue::Strings(v) => vec_to_predicate(v),
             ColumnValue::Variants(v) => vec_to_predicate(v),
-            ColumnValue::Records(fields) => {
+            ColumnValue::RecordTile(fields) => {
                 let len = fields.values().next().map_or(0, |cv| cv.len());
                 if len == 0 {
                     return Predicate::False;
@@ -1782,12 +1779,22 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
         ))
     }
 
-    fn record_cv_to_extent(fields: &HashMap<SmolStr, ColumnValue>) -> Extent {
-        Extent::Record(transform_hashmap_values(fields, |cv| match cv {
-            ColumnValue::UInts(_) => Extent::Base(BaseType::UInt),
-            ColumnValue::Records(inner) => record_cv_to_extent(inner),
-            _ => todo!(),
-        }))
+    fn record_cv_to_extent(fields: &crate::interpreter::CompleteRecordTile) -> Extent {
+        Extent::Record(
+            fields
+                .iter()
+                .map(|(name, cv)| {
+                    (
+                        name.clone(),
+                        match cv {
+                            ColumnValue::UInts(_) => Extent::Base(BaseType::UInt),
+                            ColumnValue::RecordTile(inner) => record_cv_to_extent(inner),
+                            _ => todo!(),
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     match tile {
@@ -1812,7 +1819,7 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
                     domain_predicate.clone(),
                     ColumnValue::UInts,
                 ),
-                (Tile::Scalar(cod), r @ ColumnValue::Records(fields)) => sort_and_rebuild(
+                (Tile::Scalar(cod), r @ ColumnValue::RecordTile(fields)) => sort_and_rebuild(
                     r.clone().drain_to_value_iter().collect(),
                     cod,
                     domain_predicate.clone(),
@@ -2795,7 +2802,7 @@ mod tests {
     // ── Joining record arms ───────────────────────────────────────────────────
 
     fn pairs(outer: &[u64], inner: &[u64]) -> ColumnValue {
-        ColumnValue::Records(HashMap::from([
+        ColumnValue::record(HashMap::from([
             ("_0".into(), ColumnValue::UInts(outer.to_vec())),
             ("_1".into(), ColumnValue::UInts(inner.to_vec())),
         ]))

@@ -232,7 +232,7 @@ impl CaseFn {
                         Some(view) => Some(view.select(slots).expect("a column's view is a slice")),
                         None => {
                             let copied = values.select_indices(slots.iter().copied(), slots.len());
-                            let ColumnValue::Records(fields) = &mut *input else {
+                            let ColumnValue::RecordTile(fields) = &mut *input else {
                                 unreachable!("a `CaseFn`'s input is a record column")
                             };
                             fields.insert(PAYLOAD.into(), copied);
@@ -417,9 +417,9 @@ fn gather_into<'k>(
             })
             .collect();
         fields.insert(ROWS.into(), ColumnValue::Units(0));
-        ColumnValue::Records(fields)
+        ColumnValue::record(fields)
     });
-    let ColumnValue::Records(fields) = record else {
+    let ColumnValue::RecordTile(fields) = record else {
         unreachable!("an arm's input is a record column")
     };
     let rows = positions.map_or(len, <[RowIndex]>::len);
@@ -431,7 +431,7 @@ fn gather_into<'k>(
             fields.remove(name);
             continue;
         }
-        let column = fields.entry(name.clone()).or_insert_with(|| match capture {
+        let column = fields.get_or_insert_with(name.clone(), || match capture {
             Captured::View(view) => view.empty_like(),
             Captured::Column(column, _) => column.empty_like(),
             Captured::Owned(column) => column.empty_like(),
@@ -512,12 +512,12 @@ fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut Colum
     }
     match out {
         ColumnValue::Units(rows) => *rows = len,
-        ColumnValue::Records(fields) => {
+        ColumnValue::RecordTile(fields) => {
             for (name, field) in fields.iter_mut() {
                 let field_parts: Vec<(&ColumnValue, &[RowIndex])> = parts
                     .iter()
                     .map(|(column, positions)| {
-                        let ColumnValue::Records(fields) = column else {
+                        let ColumnValue::RecordTile(fields) = column else {
                             panic!("parts of one type")
                         };
                         (fields.get(name).expect("parts of one type"), *positions)

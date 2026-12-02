@@ -159,7 +159,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
             .collect::<Vec<_>>();
         match columns.len() {
             1 => columns.remove(0),
-            _ => ColumnValue::Records(
+            _ => ColumnValue::record(
                 columns
                     .into_iter()
                     .enumerate()
@@ -248,7 +248,7 @@ mod tests {
                 (Value::UInt(2), triple(3)),
             ]);
         let keys = || ColumnValue::UInts(vec![2, 0]);
-        let ColumnValue::Records(whole) = source
+        let ColumnValue::RecordTile(whole) = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(keys())
@@ -284,7 +284,7 @@ mod tests {
             ColumnValue::Ints(vec![31, 11])
         );
         let paths = [at(2), at(0)];
-        let ColumnValue::Records(columns) = source
+        let ColumnValue::RecordTile(columns) = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_fields(keys(), &paths)
@@ -348,7 +348,7 @@ mod tests {
                 .get_fields(keys(), std::slice::from_ref(&inner)),
             ColumnValue::Ints(vec![5, 2])
         );
-        let ColumnValue::Records(both) = source
+        let ColumnValue::RecordTile(both) = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_fields(keys(), &[vec![tuple_field(0)], inner])

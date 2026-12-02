@@ -70,7 +70,7 @@ pub enum ColumnValue {
         inputs: Box<ColumnValue>,
         outputs: Box<ColumnValue>,
     },
-    Records(HashMap<SmolStr, ColumnValue>),
+    RecordTile(super::CompleteRecordTile),
     /// A tagged union column: a partition of the row space into tag-keyed arms.
     ///
     /// Each [`UnionArm`] records *which* rows carry its tag and their payloads, so
@@ -271,6 +271,11 @@ fn union_row(arms: &TagMap<UnionArm>, row: usize) -> (&FieldKey, &ColumnValue, u
 }
 
 impl ColumnValue {
+    /// A complete record used as a single column (for example a collection key).
+    pub fn record(fields: HashMap<SmolStr, ColumnValue>) -> Self {
+        Self::RecordTile(super::CompleteRecordTile::from_columns(fields))
+    }
+
     /// Drop surplus record fields at a typed boundary, including inside union payloads.
     /// The rows and their order stay the same.
     pub(crate) fn retain_declared_fields(&mut self, extent: &Extent) {
@@ -285,7 +290,7 @@ impl ColumnValue {
 
     fn project_fields(&mut self, extent: &Extent, keep_record_rows: bool) {
         match (&mut *self, extent) {
-            (ColumnValue::Records(values), Extent::Record(fields)) => {
+            (ColumnValue::RecordTile(values), Extent::Record(fields)) => {
                 values.retain(|name, value| {
                     if let Some(field) = fields.get(name) {
                         value.project_fields(field, keep_record_rows);
@@ -350,7 +355,7 @@ impl ColumnValue {
             (Self::UInts(a), Self::UInts(b)) => a[row].partial_cmp(&b[other_row]),
             (Self::Strings(a), Self::Strings(b)) => a[row].partial_cmp(&b[other_row]),
             (Self::Variants(a), Self::Variants(b)) => a[row].partial_cmp(&b[other_row]),
-            (Self::Records(a), Self::Records(b)) => {
+            (Self::RecordTile(a), Self::RecordTile(b)) => {
                 if a.len() != b.len() || a.keys().any(|k| !b.contains_key(k)) {
                     return None;
                 }
@@ -396,7 +401,7 @@ impl ColumnValue {
                     output: outputs.index_at(i),
                 }])
             }
-            ColumnValue::Records(r) => {
+            ColumnValue::RecordTile(r) => {
                 Value::Record(r.iter().map(|(k, v)| (k.clone(), v.index_at(i))).collect())
             }
             ColumnValue::Union(arms) => {
@@ -421,8 +426,8 @@ impl ColumnValue {
             ColumnValue::UInts(v) => ColumnValue::UInts(vec![v[0]; n]),
             ColumnValue::Strings(v) => ColumnValue::Strings(vec![v[0].clone(); n]),
             ColumnValue::Variants(v) => ColumnValue::Variants(vec![v[0].clone(); n]),
-            ColumnValue::Records(r) => {
-                ColumnValue::Records(r.iter().map(|(k, v)| (k.clone(), v.repeat(n))).collect())
+            ColumnValue::RecordTile(r) => {
+                ColumnValue::record(r.iter().map(|(k, v)| (k.clone(), v.repeat(n))).collect())
             }
             // A single-element `Union` carries its one value in `variants[tag]`
             // (the other variant columns are empty). Broadcasting it (e.g.
@@ -452,7 +457,7 @@ impl ColumnValue {
             ColumnValue::UInts(v) => ColumnValue::UInts(v[range].to_vec()),
             ColumnValue::Strings(v) => ColumnValue::Strings(v[range].to_vec()),
             ColumnValue::Bools(v) => ColumnValue::Bools(v[range].to_vec()),
-            ColumnValue::Records(r) => ColumnValue::Records(
+            ColumnValue::RecordTile(r) => ColumnValue::record(
                 r.iter()
                     .map(|(k, v)| (k.clone(), v.slice(range.clone())))
                     .collect(),
@@ -480,8 +485,8 @@ impl ColumnValue {
             (ColumnValue::UInts(s), ColumnValue::UInts(o)) => s.extend_from_slice(o),
             (ColumnValue::Strings(s), ColumnValue::Strings(o)) => s.extend_from_slice(o),
             (ColumnValue::Bools(s), ColumnValue::Bools(o)) => s.extend_from_slice(o),
-            (ColumnValue::Records(s), ColumnValue::Records(o)) => {
-                for (k, v) in o {
+            (ColumnValue::RecordTile(s), ColumnValue::RecordTile(o)) => {
+                for (k, v) in o.iter() {
                     s.get_mut(k)
                         .unwrap_or_else(|| panic!("Missing field {k} in extend_from"))
                         .extend_from(v);
@@ -502,7 +507,7 @@ impl ColumnValue {
             ColumnValue::Strings(v) => v.reserve_exact(additional),
             ColumnValue::Variants(v) => v.reserve_exact(additional),
             ColumnValue::Bools(v) => v.reserve_exact(additional),
-            ColumnValue::Records(r) => r.values_mut().for_each(|v| v.reserve(additional)),
+            ColumnValue::RecordTile(r) => r.values_mut().for_each(|v| v.reserve(additional)),
             ColumnValue::Units(_)
             | ColumnValue::FunctionBindings { .. }
             | ColumnValue::Union(_) => {}
@@ -552,7 +557,7 @@ impl ColumnValue {
                         )
                     })
                     .collect();
-                ColumnValue::Records(fields)
+                ColumnValue::record(fields)
             }
             Extent::DataSourceDomain(d) => ColumnValue::from_values(
                 values,
@@ -617,9 +622,9 @@ impl ColumnValue {
                     outputs.select_indices(i.iter().cloned(), i.len()),
                 )
             }
-            ColumnValue::Records(r) => {
+            ColumnValue::RecordTile(r) => {
                 let i: Vec<_> = indices.collect();
-                ColumnValue::Records(
+                ColumnValue::record(
                     r.iter()
                         .map(|(k, v)| (k.clone(), v.select_indices(i.iter().cloned(), indices_len)))
                         .collect(),
@@ -657,7 +662,7 @@ impl ColumnValue {
             ColumnValue::UInts(v) => v.len(),
             ColumnValue::Strings(v) => v.len(),
             ColumnValue::Variants(v) => v.len(),
-            ColumnValue::Records(m) => {
+            ColumnValue::RecordTile(m) => {
                 let result = m.values().next().expect("Empty Record").len();
                 debug_assert!(
                     m.values().all(|cv| cv.len() == result),
@@ -698,7 +703,7 @@ impl ColumnValue {
             (ColumnValue::UInts(_), Extent::Base(BaseType::UInt)) => true,
             (ColumnValue::UInts(_), Extent::UIntRange(..)) => true,
             (ColumnValue::Strings(_), Extent::Base(BaseType::String)) => true,
-            (ColumnValue::Records(fields), Extent::Record(ext_fields)) => {
+            (ColumnValue::RecordTile(fields), Extent::Record(ext_fields)) => {
                 fields.len() == ext_fields.len()
                     && fields.iter().all(|(k, cv)| {
                         ext_fields
@@ -752,7 +757,7 @@ impl ColumnValue {
                         output: outputs.as_single().expect("Not single").clone(),
                     }]))
                 }
-                ColumnValue::Records(r) => Some(Value::Record(
+                ColumnValue::RecordTile(r) => Some(Value::Record(
                     r.iter()
                         .map(|e| (e.0.clone(), e.1.as_single().expect("Not single").clone()))
                         .collect(),
@@ -786,7 +791,7 @@ impl ColumnValue {
             Value::Int(i) => ColumnValue::Ints(vec![i]),
             Value::UInt(i) => ColumnValue::UInts(vec![i]),
             Value::String(s) => ColumnValue::Strings(vec![s]),
-            Value::Record(fields) => ColumnValue::Records(
+            Value::Record(fields) => ColumnValue::record(
                 fields
                     .into_iter()
                     .map(|(k, v)| (k, ColumnValue::single(v)))
@@ -821,7 +826,7 @@ impl ColumnValue {
                     .zip(outputs.drain_to_value_iter())
                     .map(|(input, output)| Value::Function(vec![FuncBinding { input, output }])),
             ),
-            ColumnValue::Records(m) => {
+            ColumnValue::RecordTile(m) => {
                 let m = take(m);
                 let n = m.values().next().map(|v| v.len()).unwrap_or(0);
                 Box::new((0..n).map(move |i| {
@@ -876,7 +881,7 @@ impl ColumnValue {
     /// `Records {"a": [1, 1, 2, 2], "b": [3, 4, 3, 4]}`.
     pub fn cartesian_product(data: HashMap<SmolStr, ColumnValue>) -> ColumnValue {
         if data.is_empty() {
-            return ColumnValue::Records(HashMap::new());
+            return ColumnValue::record(HashMap::new());
         }
         // The columns in the order their rows enumerate: a tuple's by position, the order its
         // values compare in, so the rows come out ascending; a record's by name.
@@ -897,7 +902,7 @@ impl ColumnValue {
                 (key.clone(), data[key].select_indices(indices, total))
             })
             .collect();
-        ColumnValue::Records(expanded)
+        ColumnValue::record(expanded)
     }
 
     /// Construct a `ColumnValue` containing the given string values.
@@ -959,8 +964,8 @@ impl ColumnValue {
             ColumnValue::FunctionBindings { inputs, outputs } => {
                 ColumnValue::function_bindings(inputs.empty_like(), outputs.empty_like())
             }
-            ColumnValue::Records(r) => {
-                ColumnValue::Records(r.iter().map(|(k, v)| (k.clone(), v.empty_like())).collect())
+            ColumnValue::RecordTile(r) => {
+                ColumnValue::record(r.iter().map(|(k, v)| (k.clone(), v.empty_like())).collect())
             }
             ColumnValue::Union(arms) => ColumnValue::Union(arms.map(|_, arm| arm.empty_like())),
         }
@@ -975,7 +980,7 @@ impl ColumnValue {
             ColumnValue::Strings(v) => v.clear(),
             ColumnValue::Bools(v) => v.clear(),
             ColumnValue::Variants(v) => v.clear(),
-            ColumnValue::Records(r) => r.values_mut().for_each(ColumnValue::clear),
+            ColumnValue::RecordTile(r) => r.values_mut().for_each(ColumnValue::clear),
             ColumnValue::FunctionBindings { .. } | ColumnValue::Union(_) => {
                 *self = self.empty_like();
             }
@@ -1017,7 +1022,7 @@ impl ColumnValue {
                     arm.values().debug_assert_nested_union_invariants();
                 }
             }
-            ColumnValue::Records(fields) => {
+            ColumnValue::RecordTile(fields) => {
                 for column in fields.values() {
                     column.debug_assert_nested_union_invariants();
                 }
@@ -1072,8 +1077,8 @@ impl ColumnValue {
                 si.append(*oi);
                 so.append(*oo);
             }
-            (ColumnValue::Records(s), ColumnValue::Records(o)) => {
-                for (k, v) in o {
+            (ColumnValue::RecordTile(s), ColumnValue::RecordTile(o)) => {
+                for (k, v) in o.into_fields() {
                     s.get_mut(&k)
                         .unwrap_or_else(|| panic!("Missing field {k} in append"))
                         .append(v);
@@ -1130,7 +1135,7 @@ impl ColumnValue {
                 inputs.retain(mask);
                 outputs.retain(mask);
             }
-            ColumnValue::Records(r) => {
+            ColumnValue::RecordTile(r) => {
                 for v in r.values_mut() {
                     v.retain(mask);
                 }
@@ -1204,13 +1209,13 @@ impl ColumnValue {
             }
             // A tuple key, such as a join's pair, is a record row, and a key of a `++`
             // collection is an arm's tag with that arm's index; each is matched as one value.
-            (keys @ ColumnValue::Records(_), mk @ ColumnValue::Records(_))
+            (keys @ ColumnValue::RecordTile(_), mk @ ColumnValue::RecordTile(_))
             | (keys @ ColumnValue::Union(_), mk @ ColumnValue::Union(_)) => {
                 let pos: HashMap<Value, usize> =
                     (0..mk.len()).map(|i| (mk.index_at(i), i)).collect();
                 let indices = (0..keys.len()).map(|i| pos[&keys.index_at(i)]).collect();
                 *keys = match keys {
-                    ColumnValue::Records(_) => ColumnValue::Records(HashMap::new()),
+                    ColumnValue::RecordTile(_) => ColumnValue::record(HashMap::new()),
                     _ => ColumnValue::Union(Default::default()),
                 };
                 indices
@@ -1440,7 +1445,7 @@ mod tests {
         let result = ColumnValue::cartesian_product(data);
         assert_eq!(
             result,
-            ColumnValue::Records(HashMap::from([
+            ColumnValue::record(HashMap::from([
                 ("a".into(), ColumnValue::Ints(vec![1, 1, 2, 2])),
                 ("b".into(), ColumnValue::Ints(vec![3, 4, 3, 4])),
             ]))
@@ -1450,7 +1455,7 @@ mod tests {
     #[test]
     fn test_cartesian_product_empty_map() {
         let result = ColumnValue::cartesian_product(HashMap::new());
-        assert_eq!(result, ColumnValue::Records(HashMap::new()));
+        assert_eq!(result, ColumnValue::record(HashMap::new()));
     }
 
     // --- retain_vec tests ---

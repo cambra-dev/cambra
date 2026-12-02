@@ -157,7 +157,7 @@ impl AggregateKind {
             // A tuple's identity is each position's, lexicographically least for `Max` and
             // greatest for `Min`.
             (AggregateKind::Max | AggregateKind::Min, Extent::Record(fields)) => {
-                ColumnValue::Records(
+                ColumnValue::record(
                     fields
                         .iter()
                         .map(|(name, f)| Some((name.clone(), self.identity(f)?)))
@@ -202,7 +202,7 @@ impl AggregateKind {
         // Interim, until `max` and `min` return `Option(T)`: an extreme with no identity
         // starts from no value, and the first element is the one held.
         if accumulator.is_empty()
-            && !matches!(values, ColumnValue::Records(_) | ColumnValue::Union(_))
+            && !matches!(values, ColumnValue::RecordTile(_) | ColumnValue::Union(_))
         {
             *accumulator = values.select_indices(std::iter::once(start), 1);
             start += 1;
@@ -251,8 +251,8 @@ impl AggregateKind {
             // comparison.
             (
                 kind @ (AggregateKind::Max | AggregateKind::Min),
-                acc @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
-                vs @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
+                acc @ (ColumnValue::RecordTile(_) | ColumnValue::Union(_)),
+                vs @ (ColumnValue::RecordTile(_) | ColumnValue::Union(_)),
             ) => {
                 let beyond = if *kind == AggregateKind::Max {
                     std::cmp::Ordering::Greater
@@ -323,7 +323,7 @@ impl AggregateKind {
             | (AggregateKind::Min, ColumnValue::UInts(_))
             | (AggregateKind::Min, ColumnValue::Strings(_))
             | (AggregateKind::Min, ColumnValue::Bools(_))
-            | (AggregateKind::Max | AggregateKind::Min, ColumnValue::Records(_))
+            | (AggregateKind::Max | AggregateKind::Min, ColumnValue::RecordTile(_))
             | (AggregateKind::Max | AggregateKind::Min, ColumnValue::Union(_))
             | (AggregateKind::Drain, ColumnValue::Units(_)) => accumulator,
             _ => panic!("Invalid accumulate"),

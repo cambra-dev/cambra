@@ -62,7 +62,7 @@ pub(crate) fn open_collections(cells: &ColumnValue, extent: &Extent) -> Tile {
             )
         }
         Extent::Record(fields) if extent.holds_a_collection() => {
-            let ColumnValue::Records(columns) = cells else {
+            let ColumnValue::RecordTile(columns) = cells else {
                 panic!("a record-valued column holds one column per field, got {cells:?}")
             };
             Tile::record(
@@ -189,13 +189,8 @@ pub fn scalar_tile_to_column_value(tile: Tile) -> ColumnValue {
 pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<ColumnValue> {
     match tile {
         Tile::Scalar(cv) => Some(cv),
-        Tile::Record { fields: m, absent } => {
-            assert_no_absent_cells(&absent);
-            let mut fields = HashMap::with_capacity(m.len());
-            for (name, field) in m {
-                fields.insert(name, try_scalar_tile_to_column_value(field)?);
-            }
-            Some(ColumnValue::Records(fields))
+        record @ Tile::Record { .. } => {
+            crate::interpreter::CompleteRecordTile::pack(record).map(ColumnValue::RecordTile)
         }
         _ => None,
     }
@@ -282,7 +277,7 @@ pub(crate) fn materialize_collections(tile: Tile) -> ColumnValue {
             materialize_collections(kind.extract(*accumulator))
         }
 
-        Tile::Record { fields: m, absent } => ColumnValue::Records({
+        Tile::Record { fields: m, absent } => ColumnValue::record({
             assert_no_absent_cells(&absent);
             m.into_iter()
                 .map(|(name, field)| (name, materialize_collections(field)))
@@ -347,22 +342,32 @@ pub(crate) fn column_value_to_tile(mut cv: ColumnValue, tiling: &Tiling) -> Tile
             Tile::Scalar(cv)
         }
         Tiling::Record(fields) => {
-            let ColumnValue::Records(mut cv_fields) = cv else {
-                panic!(
-                    "column_value_to_tile: expected Records ColumnValue for Record tiling, got {cv:?}"
-                );
+            let ColumnValue::RecordTile(record) = cv else {
+                panic!("expected a record column for {tiling:?}, got {cv:?}");
             };
-            Tile::record(
-                fields
-                    .iter()
-                    .map(|(k, t)| {
-                        let field_cv = cv_fields
-                            .remove(k)
-                            .unwrap_or_else(|| panic!("column_value_to_tile: missing field {k}"));
-                        (k.clone(), column_value_to_tile(field_cv, t))
-                    })
-                    .collect(),
-            )
+            let mut tile = record.into_tile();
+            let Tile::Record {
+                fields: children, ..
+            } = &mut tile
+            else {
+                unreachable!()
+            };
+            children.retain(|name, _| fields.contains_key(name));
+            for (name, field_tiling) in fields {
+                let child = children
+                    .get_mut(name)
+                    .expect("record column has each declared field");
+                let Tile::Scalar(column) = child else {
+                    unreachable!()
+                };
+                if let Tiling::Scalar(extent) = field_tiling {
+                    column.retain_scalar_tile_fields(extent);
+                } else {
+                    let value = std::mem::replace(column, ColumnValue::Units(0));
+                    *child = column_value_to_tile(value, field_tiling);
+                }
+            }
+            tile
         }
         Tiling::Union(arm_tilings) => {
             let ColumnValue::Union(arms) = cv else {
@@ -619,7 +624,7 @@ mod tests {
                 function(Extent::Base(BaseType::String), Extent::Base(BaseType::Int)),
             ),
         ]));
-        let cells = ColumnValue::Records(HashMap::from([
+        let cells = ColumnValue::record(HashMap::from([
             ("a".into(), ColumnValue::Ints(vec![5, 6])),
             (
                 "b".into(),

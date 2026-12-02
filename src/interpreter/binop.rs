@@ -123,8 +123,8 @@ fn apply_binop_into(op: BinOpKind, left: &ColumnValue, right: &ColumnValue, out:
         // equatable (`src/ccl/design/type-inference.md`, "What the tables hold").
         (
             BinOpKind::Compare(op @ (CompareKind::Equals | CompareKind::NotEquals)),
-            ColumnValue::Records(l),
-            ColumnValue::Records(r),
+            ColumnValue::RecordTile(l),
+            ColumnValue::RecordTile(r),
             ColumnValue::Bools(o),
         ) => o.extend(compare_records(op, l, r)),
         // A tuple orders lexicographically by position (`docs/chl-spec.md`, "3.4
@@ -137,8 +137,8 @@ fn apply_binop_into(op: BinOpKind, left: &ColumnValue, right: &ColumnValue, out:
                 | CompareKind::Greater
                 | CompareKind::GreaterOrEq),
             ),
-            l @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
-            r @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
+            l @ (ColumnValue::RecordTile(_) | ColumnValue::Union(_)),
+            r @ (ColumnValue::RecordTile(_) | ColumnValue::Union(_)),
             ColumnValue::Bools(o),
         ) => o.extend(order_rows(op, l, r)),
         // There is one unit, so units are equal row by row.
@@ -256,10 +256,12 @@ pub(crate) fn compared_fields<'a, L, R>(
 /// one would truncate a result the named fields already decided.
 fn compare_records(
     op: CompareKind,
-    left: &HashMap<SmolStr, ColumnValue>,
-    right: &HashMap<SmolStr, ColumnValue>,
+    left: &super::CompleteRecordTile,
+    right: &super::CompleteRecordTile,
 ) -> Vec<bool> {
-    let fields = compared_fields(left, right);
+    let fields = left
+        .iter()
+        .filter_map(|(name, l)| Some((name, l, right.get(name)?)));
     let rows = fields
         .clone()
         .flat_map(|(_, l, r)| [l.len(), r.len()])

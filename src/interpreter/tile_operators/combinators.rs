@@ -362,7 +362,7 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                             // Value is PartialOrd; pass the inner vec directly.
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
-                        ColumnValue::Records(_) => {
+                        ColumnValue::RecordTile(_) => {
                             // No native slice to borrow; materialise one Value per row for sorting.
                             // TODO: benchmark this and figure out a way to avoid if needed.
                             let n = codomain.len();
@@ -1015,7 +1015,7 @@ fn pair_two_levels(tile: Tile) -> Tile {
     );
     let expanded_domain1 = domain1.select_indices(expansion_indices.into_iter(), total_rows);
 
-    let pair_domain = ColumnValue::Records(HashMap::from([
+    let pair_domain = ColumnValue::record(HashMap::from([
         (tuple_field(0), expanded_domain1),
         (tuple_field(1), domain2),
     ]));
@@ -1710,7 +1710,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, pair: &Tiling, second: Paired) -> 
 fn pair_tile(element: Tile, second: Tile, pair: &Tiling) -> Tile {
     match pair {
         Tiling::Record(_) => Tile::tuple(vec![element, second]),
-        _ => Tile::Scalar(ColumnValue::Records(HashMap::from([
+        _ => Tile::Scalar(ColumnValue::record(HashMap::from([
             (tuple_field(0), scalar_tile_to_column_value(element)),
             (tuple_field(1), scalar_tile_to_column_value(second)),
         ]))),
@@ -2938,7 +2938,7 @@ mod tests {
             } => {
                 // Verify the domain is a Record with fields _0 and _1
                 match domain {
-                    ColumnValue::Records(fields) => {
+                    ColumnValue::RecordTile(fields) => {
                         assert_eq!(fields.len(), 2, "domain should have 2 fields");
                         assert!(
                             fields.contains_key(&tuple_field(0)),
@@ -3053,7 +3053,7 @@ mod tests {
                 ..
             } => {
                 match domain {
-                    ColumnValue::Records(fields) => {
+                    ColumnValue::RecordTile(fields) => {
                         let field_0 = &fields[&tuple_field(0)];
                         if let ColumnValue::UInts(vals) = field_0 {
                             assert_eq!(
@@ -3813,7 +3813,7 @@ mod tests {
             "the groups are the rows' own, two keys then three"
         );
         assert_eq!(domain, &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]));
-        let Tile::Scalar(ColumnValue::Records(fields)) = pairs.as_ref() else {
+        let Tile::Scalar(ColumnValue::RecordTile(fields)) = pairs.as_ref() else {
             panic!("a pair is a record of the row's value and its key")
         };
         assert_eq!(
@@ -3892,7 +3892,7 @@ mod tests {
             &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]),
             "the paired level keeps each row's own keys"
         );
-        let Tile::Scalar(ColumnValue::Records(fields)) = pairs.as_ref() else {
+        let Tile::Scalar(ColumnValue::RecordTile(fields)) = pairs.as_ref() else {
             panic!("a pair is a record of the row's value and a value of its collection")
         };
         assert_eq!(
