@@ -3898,41 +3898,35 @@ pub fn resolve_operand_requirements(
     solver: &mut Solver,
     cache: &mut ConstrainCache,
 ) -> Vec<OperandFailure> {
-    // A deposit can narrow another variable's watches, so the sweep repeats while it
-    // attempts new (variable, base) pairs. Each variable takes at most one attempt per
-    // base. The variable set grows during a sweep. In particular, a newly minted
-    // suspension whose identity-holder upper bounds reach a variable already tried for
-    // that base takes no further deposit (entails_deposit). Each continuing pass attempts
-    // a new pair. With B base types and V distinct variables eligible for deposits throughout
-    // the run, at most B * V + 1 passes occur. The bound on V depends on variable creation
-    // during constraint propagation and instance selection. A global bound requires a
-    // termination argument for substitution-bearing constraint graphs.
-    let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
-        std::collections::HashSet::new();
+    // Narrowing an obligation can determine another operand, so repeat the sweep while
+    // it attempts new (variable, base) pairs. Base deposits may mint suspended views of
+    // earlier variables (checked by OperandDeposits::ensure); instance selection can
+    // introduce new requirements. A view covered by an earlier attempt takes no new
+    // deposit. With B bases and V distinct eligible variables throughout the run, at
+    // most B * V + 1 passes occur. A bound on V requires termination of ordinary
+    // substitution-bearing constraint closure and instance selection.
+    let mut deposits = OperandDeposits::default();
     // Each failing place's variables, so a place reached again, from another root or on a
     // later pass, reports once.
     let mut failed: std::collections::HashSet<Vec<InferVarId>> = std::collections::HashSet::new();
     let mut failures = Vec::new();
     let mut reported = HashMap::new();
     loop {
-        let before = deposited.len();
-        // Re-read the solver's variables every pass rather than snapshotting once. Every variable
-        // being a root is what makes the sweep complete — it is why a function's domain
-        // needs no traversal of its own — and a deposit is an ordinary
-        // `constrain_subtype`, which mints variables: carrying the base down a lower bound
-        // composes the bound's substitutions, and a substitution reaching a variable
-        // suspends on it ([`entails_deposit`] keeps that from feeding itself).
+        let before = deposits.attempt_count();
+        // Re-read the variables every pass: narrowing can introduce new operand requirements.
+        // Every variable being a root is what makes the sweep complete, without traversing a
+        // function's domain from another place.
         let vars = solver.infer_vars().to_vec();
         resolve_pass(
             solver,
             &vars,
             cache,
-            &mut deposited,
+            &mut deposits,
             &mut failed,
             &mut failures,
             &mut reported,
         );
-        if deposited.len() == before {
+        if deposits.attempt_count() == before {
             return group_operand_failures(failures, reported);
         }
     }
@@ -4250,42 +4244,105 @@ fn conflicting_base(
         .cloned()
 }
 
-/// Whether `var` already lies below `base` because a variable it reaches through upper bounds has had
-/// `base` deposited: `var <: 𝑢‹σ›` and `𝑢 <: base` give `var <: base‹σ›`, which is `var <: base`,
-/// since a substitution leaves a base as it is. Only an edge with nothing on `var`'s side: under
-/// an elimination there, what lies below the base is the collection's codomain, not `var`.
-/// Every edge in the path must meet this condition.
-///
-/// Depositing anyway is not just redundant. A suspension `𝑣‹σ›` stands at `𝑣`'s place, so it is
-/// offered `𝑣`'s deposit, and recording it carries the base down the suspension's lower bound
-/// under `σ` composed with that bound's own substitutions. The composition suspends on the
-/// variables its terms' types hold and mints the suspensions, which the next pass finds at the
-/// same places and deposits on in turn: one more pass per level of a chain of comprehensions,
-/// each over every variable.
-fn entails_deposit(
-    solver: &Solver,
-    var: &Rc<InferVar>,
-    base: &BaseType,
-    deposited: &std::collections::HashSet<(InferVarId, BaseType)>,
-) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut pending = vec![Rc::clone(var)];
-    while let Some(current) = pending.pop() {
-        if !seen.insert(current.uid) {
-            continue;
+/// Base-deposit attempts in the operand sweep, including conflicting attempts.
+#[derive(Default)]
+struct OperandDeposits {
+    attempted: std::collections::HashSet<(InferVarId, BaseType)>,
+}
+
+impl OperandDeposits {
+    fn attempt_count(&self) -> usize {
+        self.attempted.len()
+    }
+
+    /// Ensure the operand takes the base demand at most once, directly or through an upper path.
+    /// An upper variable covers a deposit only after its own attempt; visiting its lower first
+    /// can add a redundant deposit. A failed attempt reports its conflict and covers that path
+    /// as well.
+    fn ensure(
+        &mut self,
+        solver: &mut Solver,
+        var: &Rc<InferVar>,
+        base: &BaseType,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let pair = (var.uid, base.clone());
+        if self.attempted.contains(&pair) || self.entails(solver, var, base) {
+            return Ok(());
         }
-        for bound in current.bounds(solver).upper().iter() {
-            if bound.self_subst.is_id()
-                && let Type::Infer(up) = peel_refinements(&bound.ty)
-            {
-                if deposited.contains(&(up.uid, base.clone())) {
-                    return true;
+        self.attempted.insert(pair);
+        let before = solver.infer_vars().len();
+        let result = constrain_subtype(
+            solver,
+            &Type::Infer(Rc::clone(var)),
+            &Type::Base(base.clone()),
+            cache,
+        );
+        if cfg!(debug_assertions) {
+            check_base_deposit_growth(solver, before);
+        }
+        result
+    }
+
+    /// Whether `var` is covered by an attempt on a variable it reaches through upper bounds:
+    /// `var <: 𝑢‹σ›` and `𝑢 <: base` give `var <: base‹σ›`, which is `var <: base`,
+    /// since a substitution leaves a base as it is. Only an edge with nothing on `var`'s side: under
+    /// an elimination there, what lies below the base is the collection's codomain, not `var`.
+    /// Every edge in the path must meet this condition.
+    ///
+    /// Depositing anyway is not just redundant. A suspension `𝑣‹σ›` stands at `𝑣`'s place, so it is
+    /// offered `𝑣`'s deposit, and recording it carries the base down the suspension's lower bound
+    /// under `σ` composed with that bound's own substitutions. The composition suspends on the
+    /// variables its terms' types hold and mints the suspensions, which the next pass finds at the
+    /// same places and deposits on in turn: one more pass per level of a chain of comprehensions,
+    /// each over every variable.
+    fn entails(&self, solver: &Solver, var: &Rc<InferVar>, base: &BaseType) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Rc::clone(var)];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.uid) {
+                continue;
+            }
+            for bound in current.bounds(solver).upper().iter() {
+                if bound.self_subst.is_id()
+                    && let Type::Infer(up) = peel_refinements(&bound.ty)
+                {
+                    if self.attempted.contains(&(up.uid, base.clone())) {
+                        return true;
+                    }
+                    pending.push(Rc::clone(up));
                 }
-                pending.push(Rc::clone(up));
             }
         }
+        false
     }
-    false
+}
+
+/// A bare-base upper constraint can mint suspensions, but not new operand places.
+/// A new suspension has one defining edge in each direction to an older variable,
+/// no watches of its own, and no additional upper bounds except bases.
+fn check_base_deposit_growth(solver: &Solver, before: usize) {
+    for var in &solver.infer_vars()[before..] {
+        let bounds = var.bounds(solver);
+        let mut nonbase_uppers = bounds
+            .upper()
+            .iter()
+            .filter(|b| !matches!(b.ty, Type::Base(_)));
+        let valid = var.watches(solver).is_empty()
+            && matches!(bounds.lower().as_slice(), [lower]
+                if lower.self_subst.is_id()
+                    && matches!(&lower.ty, Type::Infer(source) if source.uid < var.uid)
+                    && nonbase_uppers.next().is_some_and(|upper|
+                        upper.self_subst.is_id()
+                            && upper.ty == lower.ty
+                            && upper.ty_subst == lower.ty_subst)
+                    && nonbase_uppers.next().is_none());
+        assert!(
+            valid,
+            "a base deposit minted an independent operand variable {:?}",
+            var.uid
+        );
+    }
 }
 
 /// Queue `ty` one `step` below `path`, if it is a variable once refinements are peeled.
@@ -4301,7 +4358,7 @@ fn resolve_pass(
     solver: &mut Solver,
     vars: &[Rc<InferVar>],
     cache: &mut ConstrainCache,
-    deposited: &mut std::collections::HashSet<(InferVarId, BaseType)>,
+    deposits: &mut OperandDeposits,
     failed: &mut std::collections::HashSet<Vec<InferVarId>>,
     failures: &mut Vec<OperandFailure>,
     reported: &mut HashMap<Vec<(TraitObligationId, u8)>, usize>,
@@ -4438,21 +4495,8 @@ fn resolve_pass(
                         });
                         continue;
                     }
-                    // An upper variable covers a deposit only after its own attempt. Visiting
-                    // the lower variable first can therefore add a redundant deposit and pass.
-                    // If the upper variable's attempt failed, its place already reports the
-                    // conflicting lower bound. This place can continue narrowing its watches.
                     for var in &place.vars {
-                        if deposited.contains(&(var.uid, (*only).clone()))
-                            || entails_deposit(solver, var, only, deposited)
-                        {
-                            continue;
-                        }
-                        deposited.insert((var.uid, (*only).clone()));
-                        let deposit = Type::Base((*only).clone());
-                        if let Err(error) =
-                            constrain_subtype(solver, &Type::Infer(Rc::clone(var)), &deposit, cache)
-                        {
+                        if let Err(error) = deposits.ensure(solver, var, only, cache) {
                             failures.push(OperandFailure::Conflict {
                                 vars: blame(),
                                 error,
@@ -5405,14 +5449,11 @@ mod tests {
         else {
             panic!("the second renaming also suspends");
         };
-        let deposited = [(original.uid, BaseType::Int)].into_iter().collect();
-        assert!(entails_deposit(solver, &second, &BaseType::Int, &deposited));
-        assert!(!entails_deposit(
-            solver,
-            &second,
-            &BaseType::Bool,
-            &deposited
-        ));
+        let deposits = OperandDeposits {
+            attempted: [(original.uid, BaseType::Int)].into_iter().collect(),
+        };
+        assert!(deposits.entails(solver, &second, &BaseType::Int));
+        assert!(!deposits.entails(solver, &second, &BaseType::Bool));
     }
 
     /// `^+`'s obligation deposits the sum on its output; `+`'s deposits a bare `Int`. The

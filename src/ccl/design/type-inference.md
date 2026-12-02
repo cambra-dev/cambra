@@ -285,7 +285,9 @@ The entry points are `infer` in `infer/api.rs` and `run` in `infer/mod.rs`. Thei
 Emission returns at its first error. Coalescing can accumulate multiple errors and returns before
 the scope check if it finds any. The requirement sweep also has debug checks around it:
 `verify_narrowing_is_complete` audits eager narrowing, and `seal_emission` marks the end of
-definition-obligation narrowing. See [Requirements are read together, once](#requirements-are-read-together-once).
+definition-obligation narrowing. During the sweep, each variable minted by a base deposit must
+be an unwatched suspension of an earlier variable, with no additional nonbase upper bounds.
+See [Requirements are read together, once](#requirements-are-read-together-once).
 
 ### Pass 1: Constraint Emission
 
