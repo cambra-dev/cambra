@@ -3686,6 +3686,30 @@ fn footprint_overlapping_capture_is_rejected() {
         update(&stock[b], set_a)
     await_final(stock)
 "#})]
+#[case::compound_varying_source(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int), n: Int):
+        stock[a] += n
+        other := 9
+    for n in [2, 4]:
+        with begin():
+            update(&stock[b], n)
+    await_final(stock)
+"#})]
+#[case::compound_unused_source_item(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a] += 2
+        other := 9
+    for n in [1, 2, 3]:
+        with begin():
+            update(&stock[b])
+    await_final(stock)
+"#})]
 fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
     let value = final_mut_var_value(code);
     let Value::Function(bindings) = value else {
@@ -3739,12 +3763,9 @@ fn footprint_symbolic_compound_capture_typechecks() {
     assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
 }
 
-/// Snapshot-dependent computation can be fused into the decision's source slot. The planner
-/// must recover the writer's independent source before this program can execute.
 #[test]
-#[should_panic(expected = "writer source reads the commit-time oracle")]
-fn footprint_symbolic_compound_capture_planner_gap() {
-    let _ = final_mut_var_value(SYMBOLIC_COMPOUND_CAPTURE);
+fn footprint_symbolic_compound_capture_commits() {
+    footprint_symbolic_disjoint_capture(SYMBOLIC_COMPOUND_CAPTURE);
 }
 
 #[test]

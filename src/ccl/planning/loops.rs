@@ -17,9 +17,9 @@ use crate::ccl::Duplicate;
 use crate::ccl::{
     Builtin, Expr, F_DECISION, F_TIME, F_WRITE_TARGETS, F_WRITES, Name, ProjKey, TransactKey, Type,
     TypedBinding, TypedExprNode, WriterSite,
-    ccl_utils::{apply_primitive, count_free},
+    ccl_utils::{apply_primitive, count_free, free_names},
     letrec::{check_letrec_causal, group_has_causal},
-    mut_elim::{binding, fun_parts, tvar},
+    mut_elim::{WriterParam, binding, fun_parts, tvar},
     provenance,
     subst::Subst,
     symbolic::symbolic,
@@ -40,10 +40,9 @@ use crate::ccl::{
 ///
 /// Running post-elim is what retires the pointful/point-free double
 /// representation: one `LetRec` travels from the unified phase through
-/// `channelize` and `lambda_elim`; recognition then splits each binding into
-/// its guard scaffold and its already point-free writer body. Captured immutable inputs
-/// in a transaction decision's zip are reinstated by a projection/constant zip over the
-/// writer body's input.
+/// `channelize` and `lambda_elim`; recognition then separates each binding's
+/// guard scaffold from its decision. Transaction decisions are factored by dependence
+/// on the commit-time oracle; induction decisions retain the snapshot tuple scaffold.
 /// Planning stages the `Transact`'s writer sources (its `Transact` arm) and
 /// op-conversion picks the engine on the domain, both unchanged.
 ///
@@ -406,7 +405,7 @@ fn is_constant_decision(decision: &Expr) -> bool {
 }
 
 /// The source and body of a writer whose decision is constant — what
-/// [`split_decision_compose`] recovers for every other decision, where there is no compose
+/// [`split_induction_compose`] recovers for every other induction decision, where there is no compose
 /// left to destructure.
 ///
 /// A writer iterates its site's **extent**, which `site_dom` carries whether or not a term
@@ -436,16 +435,16 @@ fn constant_decision_writer(decision: Expr, site_dom: &Type, decision_ty: &Type)
     (source, body)
 }
 
-/// Split a post-elim writer decision into its snapshot slots, its source and its body.
+/// Split a post-elim induction decision into its snapshot slots, its source and its body.
 ///
 /// Every decision is `(⟨slot₀⟩, …, ⟨source⟩) ▷ zip ≫ ⟨body⟩` except a constant one, which
 /// has no slots and whose source [`constant_decision_writer`] recovers from the site's
 /// domain.
 ///
 /// `enclosing` is a nested writer's enclosing parameter, and the fourth part its parameter
-/// ([`split_decision_compose`]). A nested writer reads its parameter off its source term, and a
+/// ([`split_induction_compose`]). A nested writer reads its parameter off its source term, and a
 /// constant decision has none, so a constant inner loop is refused.
-fn split_decision(
+fn split_induction_decision(
     decision: Expr,
     site_dom: &Type,
     decision_ty: &Type,
@@ -461,7 +460,7 @@ fn split_decision(
         let (source, body) = constant_decision_writer(decision, site_dom, decision_ty);
         return (Vec::new(), source, body, None);
     }
-    split_decision_compose(decision, decision_ty, enclosing)
+    split_induction_compose(decision, decision_ty, enclosing)
 }
 
 /// Destructure a post-elim decision compose
@@ -470,7 +469,7 @@ fn split_decision(
 /// the writer's parameter — the `(enclosing, position)` pair for a nested `Transact`,
 /// `None` for a top-level one. The body's tuple-parameter element types (snapshot value
 /// types then the item) stamp the rebuilt body compose.
-fn split_decision_compose(
+fn split_induction_compose(
     decision: Expr,
     decision_ty: &Type,
     enclosing: Option<&Type>,
@@ -668,7 +667,7 @@ fn classify_txn_binding(def: &Expr) -> TxnBinding {
 /// source is empty, and that nest never settles. A binding also stays where its body rebinds a
 /// name it reads, anywhere, since `Subst` refuses to capture a name.
 ///
-/// It runs on a decision as `split_decision` recognizes it, and again on an induction writer's
+/// It runs on a decision as it is recognized, and again on an induction writer's
 /// once `plan_loops` has planned the loops inside it: planning an inner loop can leave a binding
 /// the first pass had to keep.
 fn inline_decision_lets(mut decision: Expr) -> Expr {
@@ -694,7 +693,7 @@ fn inline_decision_lets(mut decision: Expr) -> Expr {
                 is_a_loop(e) || matches!(e.node, TypedExprNode::Builtin(Builtin::FinalRead))
             })
             && !read_inside_a_loop(&binding.name, &body)
-            && !rebinds_any(&body, &crate::ccl::ccl_utils::free_names(&bound_expr)) =>
+            && !rebinds_any(&body, &free_names(&bound_expr)) =>
         {
             Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
             *body
@@ -738,13 +737,197 @@ fn rebinds_any(expr: &Expr, names: &std::collections::BTreeSet<Name>) -> bool {
     })
 }
 
+/// Inputs to a transaction decision, classified by whether the commit engine or the
+/// iteration source supplies them. The residual uses fresh names until its input type is known.
+struct DecisionInputs<'a> {
+    oracle: &'a Name,
+    group_bindings: &'a HashSet<Name>,
+    reads: Vec<(Name, TypedBinding)>,
+    sources: Vec<(TypedBinding, Expr)>,
+}
+
+impl DecisionInputs<'_> {
+    fn snapshot(&mut self, key: Name, ty: Type) -> Expr {
+        if let Some((_, b)) = self.reads.iter().find(|(k, _)| k == &key) {
+            assert_eq!(b.ty, ty, "a history has one snapshot type");
+            return tvar(&b.name, ty);
+        }
+        let b = binding(Name::fresh("__snapshot"), ty);
+        let value = tvar(&b.name, b.ty.clone());
+        self.reads.push((key, b));
+        value
+    }
+
+    fn source_input(&mut self, source: Expr) -> Expr {
+        let ty = source.ty.codomain().expect("a source input is a function");
+        let b = binding(Name::fresh("__source_item"), ty);
+        let value = tvar(&b.name, b.ty.clone());
+        self.sources.push((b, source));
+        value
+    }
+
+    /// Factor a morphism of the site position into a value expression. The decision's head
+    /// compose and zip are split even without oracle reads (`split_head`). Within a zip arm,
+    /// a maximal oracle-independent morphism remains intact as a source input or constant.
+    /// A history read contributes a snapshot and composition after it runs in the decision.
+    fn value(&mut self, morphism: Expr, split_head: bool) -> Expr {
+        let depends = count_free(self.oracle, &morphism) != 0;
+        let ty = morphism
+            .ty
+            .codomain()
+            .expect("a decision input is a function");
+        match morphism.node {
+            TypedExprNode::Apply { argument, function }
+                if !depends && matches!(function.node, TypedExprNode::Builtin(Builtin::Const))
+                    // In-group tap reads must remain in the source, where fed_back binds them.
+                    && free_names(&argument).iter().all(|n| !self.group_bindings.contains(n)) =>
+            {
+                *argument
+            }
+            TypedExprNode::Compose(mut steps) if depends || split_head => {
+                let first = steps.remove(0);
+                let input = if matches!(&first.node, TypedExprNode::Var(n) if n == self.oracle) {
+                    let history = steps.remove(0);
+                    let TypedExprNode::Var(key) = history.node else {
+                        panic!(
+                            "letrec recognition: commit-time oracle must be followed by a history"
+                        );
+                    };
+                    self.snapshot(key, history.ty.codomain().expect("history is a function"))
+                } else {
+                    self.value(first, split_head)
+                };
+                if steps.is_empty() {
+                    return input;
+                }
+                // Composition after the input is recovered runs at commit time, not in the
+                // source. The decision body emitted by transact_phase is independent of the
+                // oracle itself: it reads only the supplied snapshots.
+                let tail = if steps.len() == 1 {
+                    steps.pop().unwrap()
+                } else {
+                    crate::ccl::ccl_utils::typed_compose(steps)
+                };
+                assert_eq!(
+                    count_free(self.oracle, &tail),
+                    0,
+                    "letrec recognition: decision suffix reads the commit-time oracle: {}",
+                    symbolic(&tail)
+                );
+                Expr::apply(input, tail).with_ty(ty)
+            }
+            TypedExprNode::Apply { argument, function }
+                if (depends || split_head)
+                    && matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
+            {
+                match argument.node {
+                    TypedExprNode::Tuple(arms) => {
+                        Expr::tuple(arms.into_iter().map(|arm| self.value(arm, false)).collect())
+                            .with_ty(ty)
+                    }
+                    TypedExprNode::Record(arms) => Expr::new(TypedExprNode::Record(
+                        arms.into_iter()
+                            .map(|entry| RecordEntry {
+                                value: self.value(entry.value, false),
+                                ..entry
+                            })
+                            .collect(),
+                    ))
+                    .with_ty(ty),
+                    _ => panic!("letrec recognition: a decision zip takes a product"),
+                }
+            }
+            node => {
+                let morphism = Expr { node, ..morphism };
+                assert!(
+                    !depends,
+                    "letrec recognition: unrecognized commit-time oracle read: {}",
+                    symbolic(&morphism)
+                );
+                self.source_input(morphism)
+            }
+        }
+    }
+}
+
+/// Recover a transaction's source and decision from compositions and zips, not slot positions.
+/// A source-free decision iterates the site's declared extent.
+fn factor_txn_decision(
+    decision: Expr,
+    site_dom: &Type,
+    oracle: &Name,
+    group_bindings: &HashSet<Name>,
+) -> (Vec<Name>, Expr, Expr) {
+    let decision_ty = decision.ty.codomain().expect("decision is a function");
+    let _g = provenance::enter(
+        decision.node_id(),
+        "planning.factor_decision",
+        provenance::Nature::Machinery,
+    );
+    let mut factor = DecisionInputs {
+        oracle,
+        group_bindings,
+        reads: Vec::new(),
+        sources: Vec::new(),
+    };
+    let value = factor.value(decision, true);
+    let read_keys = factor.reads.iter().map(|(k, _)| k.clone()).collect();
+    let (source_bindings, mut sources): (Vec<_>, Vec<_>) = factor.sources.into_iter().unzip();
+    let n_sources = sources.len();
+    let source = match n_sources {
+        0 => Expr::builtin(Builtin::Id).with_ty(Type::data_fun(site_dom.clone(), site_dom.clone())),
+        1 => sources.pop().unwrap(),
+        _ => crate::ccl::lambda_elim::zip_of(sources, &crate::ccl::FunKind::Data(None)),
+    };
+    let item_ty = source.ty.codomain().expect("writer source is a function");
+    let param = WriterParam::new(
+        Name::fresh("__decision_inputs"),
+        factor.reads.iter().map(|(_, b)| b.ty.clone()).collect(),
+        item_ty,
+    );
+    let mut env: HashMap<Name, Expr> = factor
+        .reads
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, b))| (b.name, param.snapshot(i)))
+        .collect();
+    for (i, b) in source_bindings.into_iter().enumerate() {
+        let component = if n_sources == 1 {
+            param.item()
+        } else {
+            Expr::projection_of(&param.item(), i)
+        };
+        env.insert(b.name, component);
+    }
+    let value = Subst::discharge_env_in_place(value, &env, crate::ccl::Ids::Fresh);
+    let lambda = Expr::lambda(
+        param.name,
+        crate::ccl::Occurrence::mint(),
+        param.ty.clone(),
+        value,
+    )
+    .with_ty(Type::fun(param.ty, decision_ty));
+    let body =
+        crate::ccl::lambda_elim::run(lambda).expect("eliminate factored transaction decision");
+    assert_eq!(
+        count_free(oracle, &source),
+        0,
+        "writer source cannot read the commit-time oracle"
+    );
+    assert_eq!(
+        count_free(oracle, &body),
+        0,
+        "writer body must read snapshots instead of the commit-time oracle"
+    );
+    (read_keys, source, inline_decision_lets(body))
+}
+
 /// Recover a [`WriterSite`] (and its tap fields) from a post-elim
 /// commit-record binding `λ̸ = let __t = begin in (time: __t, write_targets:
-/// (k…) ▷ const, decision: (⟨reads…⟩, ⟨source⟩) ▷ zip ≫ ⟨body⟩) ▷ zip`.
-/// The `write_keys` come from the `write_targets` tuple's history vars, and `read_keys`
-/// from each snapshot read's trailing history var (`__t ≫ hist_k`). Constant captures
-/// are inputs of the original decision, not history reads.
-fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
+/// (k…) ▷ const, decision: ⟨decision⟩) ▷ zip`.
+/// The write keys come from the `write_targets` tuple's history variables. The decision
+/// is factored independently of that record layout ([`factor_txn_decision`]).
+fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) -> WriterSite {
     let TypedExprNode::Let {
         binding,
         bound_expr,
@@ -797,81 +980,8 @@ fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
         })
         .collect();
 
-    let decision_ty = decision
-        .ty
-        .codomain()
-        .expect("letrec recognition: decision is a function");
-    let (reads, source, body, _) = split_decision(decision, site_dom, &decision_ty, None);
-    assert_eq!(
-        count_free(&binding.name, &source),
-        0,
-        "letrec recognition: writer source reads the commit-time oracle; a snapshot-dependent decision slot has been fused into the source"
-    );
-    // Lambda elimination can put a captured immutable value beside the history reads in the
-    // decision's zip. The commit engine supplies only reads and the source item; reinsert
-    // constant captures at their original positions in the writer's body.
-    let mut read_keys = Vec::new();
-    let mut inputs = Vec::new();
-    let mut param_types = Vec::new();
-    for slot in reads {
-        let ty = slot.ty.codomain().expect("a snapshot slot is a function");
-        match slot.node {
-            TypedExprNode::Compose(elts) => {
-                let Some(TypedExprNode::Var(name)) = elts.last().map(|x| &x.node) else {
-                    panic!(
-                        "letrec recognition: snapshot read does not end in a mutable variable key var"
-                    );
-                };
-                read_keys.push(name.clone());
-                param_types.push(ty);
-                inputs.push(None);
-            }
-            TypedExprNode::Apply { argument, function }
-                if matches!(function.node, TypedExprNode::Builtin(Builtin::Const)) =>
-            {
-                assert_eq!(
-                    count_free(&binding.name, &argument),
-                    0,
-                    "letrec recognition: a captured constant reads the commit-time oracle"
-                );
-                inputs.push(Some(*argument));
-            }
-            _ => panic!(
-                "letrec recognition: snapshot read is neither `__t ≫ hist_k` nor a captured constant"
-            ),
-        }
-    }
-    param_types.push(source.ty.codomain().expect("a writer source is a function"));
-    inputs.push(None);
-    let body = if inputs.iter().any(Option::is_some) {
-        let param = Type::tuple(param_types.clone());
-        let mut index = 0;
-        let legs: Vec<Expr> = inputs
-            .into_iter()
-            .map(|input| match input {
-                Some(value) => {
-                    let ty = Type::fun(param.clone(), value.ty.clone());
-                    apply_primitive(value, Builtin::Const, ty)
-                }
-                None => {
-                    let ty = Type::fun(param.clone(), param_types[index].clone());
-                    let projection = Expr::proj_index(index).with_ty(ty);
-                    index += 1;
-                    projection
-                }
-            })
-            .collect();
-        let tuple_ty = Type::tuple(legs.iter().map(|leg| leg.ty.clone()).collect());
-        let original_param = body.ty.domain().expect("a writer body is a function");
-        let zip = apply_primitive(
-            Expr::tuple(legs).with_ty(tuple_ty),
-            Builtin::Zip,
-            Type::fun(param.clone(), original_param),
-        );
-        crate::ccl::ccl_utils::chain_typed(vec![zip, body], Type::fun(param, decision_ty))
-    } else {
-        body
-    };
+    let (read_keys, source, body) =
+        factor_txn_decision(decision, site_dom, &binding.name, group_bindings);
 
     WriterSite {
         read_keys,
@@ -926,7 +1036,7 @@ fn hist_record(fields: Vec<(Label, Type)>) -> Type {
 /// post-elim) into the `Transact{keys, writers, domain: Txn}` node. The
 /// group\'s bindings, by shape ([`classify_txn_binding`]): one **history** per
 /// key (its `init` off the guard\'s default slot), one **commit-record** per
-/// `with begin():` site ([`recover_writer`] — writer body verbatim), one
+/// `with begin():` site ([`recover_writer`]), one
 /// **tap** per in-block feed. A read of a history / tap binding in the
 /// continuation becomes a history-record projection `__hist.field`.
 fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr {
@@ -939,14 +1049,13 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     // Tap binding name → (history-record field, value type, the commit-record binding it
     // reads).
     let mut taps: Vec<(Name, Label, Type, Name)> = Vec::new();
-    // Every binding name, to assert the continuation has no dangling references.
-    let mut binding_names: Vec<Name> = Vec::with_capacity(bindings.len());
+    // Group-local references are only available in a writer's source or as snapshots.
+    let binding_names: HashSet<Name> = bindings.iter().map(|(b, _)| b.name.clone()).collect();
     // Each key's history binding with the view its guard reads, checked once every site's
     // write set is known.
     let mut histories: Vec<(Name, Expr)> = Vec::new();
 
     for (b, def) in bindings {
-        binding_names.push(b.name.clone());
         match classify_txn_binding(&def) {
             TxnBinding::History => {
                 let (view, init, _, which) = split_causal_compose(def);
@@ -988,7 +1097,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
                     b.ty.domain()
                         .expect("letrec recognition: commit binding is a function");
                 writer_of.insert(b.name.clone(), writers.len());
-                writers.push(recover_writer(&site_dom, def));
+                writers.push(recover_writer(&site_dom, def, &binding_names));
             }
             TxnBinding::Tap => {
                 // The tap's store field keeps the binding's own type, ``𝐼 ⤇ {`fired{𝑉} |
@@ -1013,8 +1122,16 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     // its source ([`WriterSite::fed_back`]); the `Transact` has no binder of its own for its
     // record to be read through.
     for (j, writer) in writers.iter_mut().enumerate() {
+        assert!(
+            free_names(&writer.body)
+                .iter()
+                .all(|n| !binding_names.contains(n)),
+            "letrec recognition: a writer decision reads a recurrence binding instead of an input"
+        );
+        let mut local_reads = free_names(&writer.source);
+        local_reads.retain(|n| binding_names.contains(n));
         for (tap, field, stream_ty, commits) in &taps {
-            if count_free(tap, &writer.source) == 0 {
+            if !local_reads.remove(tap) {
                 continue;
             }
             let from = writer_of.get(commits).unwrap_or_else(|| {
@@ -1029,6 +1146,10 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
                 .fed_back
                 .push((binding(tap.clone(), stream_ty.clone()), field.clone()));
         }
+        assert!(
+            local_reads.is_empty(),
+            "letrec recognition: a writer source reads non-tap recurrence bindings {local_reads:?}"
+        );
     }
 
     // Variable record `{key.field_key(): Fun(Txn, V), …, __to_<defer>: Fun(Txn, V)}`
@@ -1329,7 +1450,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         .collect();
 
     let (prev_slots, source, writer_body, parameter) =
-        split_decision(*applied, &domain_ty, &decision_ty, enclosing.as_ref());
+        split_induction_decision(*applied, &domain_ty, &decision_ty, enclosing.as_ref());
     // A nested writer's components are morphisms of `(enclosing, position)` where a
     // top-level writer's are morphisms of the position, and that is the whole of the
     // difference — the terms stay exactly as elimination left them, which is what lets
@@ -1928,6 +2049,67 @@ fn hist_ty_field(hist_ty: &Type, field: &Label) -> Type {
 mod tests {
     use super::*;
     use crate::ccl::{FieldKey, V_FIRED, V_IDLE};
+
+    #[test]
+    fn a_transaction_decision_factors_all_source_arms_and_deduplicates_snapshots() {
+        let oracle = Name::fresh("__t");
+        let history = Name::fresh("stock");
+        let dom = Type::UIntRange(3);
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        let read = crate::ccl::ccl_utils::typed_compose(vec![
+            tvar(&oracle, Type::data_fun(dom.clone(), Type::Txn)),
+            tvar(&history, Type::data_fun(Type::Txn, int.clone())),
+        ]);
+        let a = tvar(&Name::fresh("a"), Type::data_fun(dom.clone(), int.clone()));
+        let b = tvar(&Name::fresh("b"), Type::data_fun(dom.clone(), int.clone()));
+        let kind = crate::ccl::FunKind::Data(None);
+        let decision = crate::ccl::lambda_elim::zip_of(
+            vec![
+                a.clone_preserving_ids(),
+                read.duplicate(),
+                b.clone_preserving_ids(),
+                read,
+            ],
+            &kind,
+        );
+        let (keys, source, body) =
+            factor_txn_decision(decision, &dom, &oracle, &HashSet::from([history.clone()]));
+        assert_eq!(keys, vec![history]);
+        assert_eq!(source, crate::ccl::lambda_elim::zip_of(vec![a, b], &kind));
+        assert_eq!(
+            body.ty,
+            Type::fun(
+                Type::Tuple(vec![
+                    int.clone(),
+                    Type::Tuple(vec![int.clone(), int.clone()])
+                ]),
+                Type::Tuple(vec![int; 4]),
+            )
+        );
+        assert!(free_names(&body).is_empty());
+    }
+
+    #[test]
+    fn a_constant_source_reading_a_tap_keeps_the_dependency_in_the_source() {
+        let oracle = Name::fresh("__t");
+        let tap = Name::fresh("__to_value");
+        let dom = Type::UIntRange(1);
+        let tap_ty = Type::data_fun(dom.clone(), Type::Base(crate::ccl::BaseType::Int));
+        let source = apply_primitive(
+            tvar(&tap, tap_ty.clone()),
+            Builtin::Const,
+            Type::data_fun(dom.clone(), tap_ty),
+        );
+        let (keys, recovered, body) = factor_txn_decision(
+            source.clone_preserving_ids(),
+            &dom,
+            &oracle,
+            &HashSet::from([tap.clone()]),
+        );
+        assert!(keys.is_empty());
+        assert_eq!(recovered, source);
+        assert_eq!(count_free(&tap, &body), 0);
+    }
 
     /// `steps` after `base`, composed.
     fn view(base: &Name, steps: Vec<Expr>) -> Expr {
