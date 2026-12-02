@@ -3921,9 +3921,10 @@ fn exclusive_borrows(
                     .is_some_and(|kind| kind.is_exclusive())
             {
                 let region = place.footprint();
-                if borrowed.iter().any(|(earlier, earlier_region)| {
-                    region.overlaps(earlier_region) && indices_may_coincide(earlier, place, scope)
-                }) {
+                if borrowed
+                    .iter()
+                    .any(|(_, earlier_region)| region.overlaps_in(earlier_region, scope))
+                {
                     twice(&place.root);
                 } else {
                     borrowed.push((place, region));
@@ -3932,7 +3933,7 @@ fn exclusive_borrows(
         }
         if let Some(capabilities) = function_capabilities(&function.ty) {
             for (place, region) in &borrowed {
-                if capabilities.accesses(region) {
+                if capabilities.accesses(region, scope) {
                     twice(&place.root);
                 }
             }
@@ -3942,7 +3943,7 @@ fn exclusive_borrows(
             .filter(|p| !matches!(p.node, TypedExprNode::Borrow(_)))
         {
             if let Some((place, _)) = borrowed.iter().find(|(_, region)| {
-                find_latent_capability(&part.ty, &|c| c.accesses(region)).is_some()
+                find_latent_capability(&part.ty, &|c| c.accesses(region, scope)).is_some()
             }) {
                 twice(&place.root);
             }
@@ -4005,47 +4006,6 @@ fn exclusive_borrows(
     });
 }
 
-/// Overlapping regions can be disjoint if their shared index terms cannot all be equal.
-fn indices_may_coincide(
-    a: &crate::ccl::place::Place,
-    b: &crate::ccl::place::Place,
-    scope: &dyn crate::ccl::infer::solver::smt::ScopeEnv,
-) -> bool {
-    use crate::ccl::infer::solver::smt::{WithFacts, refuted};
-    use crate::ccl::place::Projection;
-    let equalities: Vec<_> = a
-        .path
-        .iter()
-        .zip(&b.path)
-        .filter_map(|(a, b)| match (a, b) {
-            (Projection::Index(a), Projection::Index(b)) => Some((a, b)),
-            _ => None,
-        })
-        .map(|(a, b)| {
-            Expr::throwaway(TypedExprNode::BinOp {
-                left: a.clone_preserving_ids(),
-                op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-                right: b.clone_preserving_ids(),
-            })
-            .with_ty(Type::Base(crate::ccl::BaseType::Bool))
-        })
-        .collect();
-    if equalities.is_empty() {
-        return true;
-    }
-    // Failure to encode or prove a contradiction is not a disjointness proof.
-    !matches!(
-        refuted(
-            &mut crate::ccl::infer::solver::Solver::new(),
-            &WithFacts {
-                inner: scope,
-                facts: &equalities
-            }
-        ),
-        Ok(true)
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -4092,8 +4052,12 @@ mod tests {
         }])
         .unwrap();
         let ty = Type::Nominal(decl, Vec::new());
-        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(0))).is_some());
-        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(1))).is_none());
+        assert!(
+            find_latent_capability(&ty, &|c| c.accesses(&region(0), &Default::default())).is_some()
+        );
+        assert!(
+            find_latent_capability(&ty, &|c| c.accesses(&region(1), &Default::default())).is_none()
+        );
         assert!(
             find_latent_capability(&ty, &|c| c.may_act_on_a_place(&mut Closed::default()))
                 .is_some()

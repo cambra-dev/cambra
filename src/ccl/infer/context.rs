@@ -1866,10 +1866,33 @@ impl InferCtx {
     /// `item` as a capability recorded at the current node, bound where the variable it names
     /// binds.
     fn capability(&mut self, item: Capability) -> LocatedCapability {
+        let item = item.map_keys(&|name| Some(self.access_key(name)));
         LocatedCapability {
             at: Some(self.current_node_id),
             ..self.stated_capability(item)
         }
+    }
+
+    /// A transparent binder of an atom denotes that atom wherever its key is read.
+    /// In particular a compound write names its index before its read and replacement.
+    fn access_key(&self, name: &Name) -> crate::ccl::place::FootprintKey {
+        use crate::ccl::place::FootprintKey;
+        let mut key = FootprintKey::Value(name.clone());
+        while let FootprintKey::Value(name) = &key {
+            let Some(ScopeExit::Discharge(definition)) =
+                self.scope_exits.get(name).and_then(|exits| exits.last())
+            else {
+                break;
+            };
+            let Some(restated) = FootprintKey::of(definition) else {
+                break;
+            };
+            if restated == key {
+                break;
+            }
+            key = restated;
+        }
+        key
     }
 
     /// `item`, a read or a write of a variable, as the capability of its family: `ReadCell(x)`

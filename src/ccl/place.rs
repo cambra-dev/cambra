@@ -71,7 +71,58 @@ pub struct Footprint {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FootprintStep {
     Field(ProjKey),
-    Index(Option<Lit>),
+    Index(Option<FootprintKey>),
+}
+
+/// An exact entry key: a literal or the immutable value name assigned by ANF.
+/// Names identify evaluated values, not the computations that produced them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintKey {
+    Literal(Lit),
+    Value(Name),
+}
+
+impl FootprintKey {
+    pub(crate) fn of(expr: &Expr) -> Option<Self> {
+        match &expr.node {
+            TypedExprNode::Lit(lit) => Some(Self::Literal(lit.clone())),
+            TypedExprNode::Var(name)
+                if !expr.ty.is_place()
+                    && name.pi_bound_index().is_none()
+                    && name.elem_index().is_none() =>
+            {
+                Some(Self::Value(name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn query_term(
+        &self,
+        solver: &mut crate::ccl::infer::solver::Solver,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> Option<Expr> {
+        use crate::ccl::BaseType;
+        let (node, ty) = match self {
+            Self::Literal(lit) => (
+                TypedExprNode::Lit(lit.clone()),
+                Type::Base(match lit {
+                    Lit::Int(_) => BaseType::Int,
+                    Lit::Bool(_) => BaseType::Bool,
+                    Lit::String(_) => BaseType::String,
+                    Lit::Unit => BaseType::Unit,
+                }),
+            ),
+            Self::Value(name) => {
+                let ty = scope.lexical_type(solver, name)?;
+                if ty.is_place() {
+                    return None;
+                }
+                (TypedExprNode::Var(name.clone()), ty)
+            }
+        };
+        Some(Expr::throwaway(node).with_ty(ty))
+    }
 }
 
 impl From<Name> for Footprint {
@@ -94,7 +145,25 @@ impl FootprintStep {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.covers(other) || other.covers(self)
+        match (self, other) {
+            (Self::Index(Some(FootprintKey::Value(_))), Self::Index(_))
+            | (Self::Index(_), Self::Index(Some(FootprintKey::Value(_)))) => true,
+            _ => self.covers(other) || other.covers(self),
+        }
+    }
+
+    pub(crate) fn key_name(&self) -> Option<&Name> {
+        match self {
+            Self::Index(Some(FootprintKey::Value(name))) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn map_name(&self, map: &mut dyn FnMut(&Name) -> Name) -> Self {
+        match self.key_name() {
+            Some(name) => Self::Index(Some(FootprintKey::Value(map(name)))),
+            None => self.clone(),
+        }
     }
 }
 
@@ -117,19 +186,88 @@ impl Footprint {
                 .all(|(a, b)| a.overlaps(b))
     }
 
-    /// The common region, including a literal entry selected out of a wildcard.
+    /// Whether the regions can overlap under the facts at a call. All their shared exact
+    /// index keys must coincide for an overlap. An unnameable key supplies no equality.
+    pub(crate) fn overlaps_in(
+        &self,
+        other: &Self,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> bool {
+        use crate::ccl::infer::solver::smt::{WithFacts, refuted};
+        use crate::ccl::{BaseType, BinOpKind, CompareKind};
+        if !self.overlaps(other) {
+            return false;
+        }
+        let mut solver = crate::ccl::infer::solver::Solver::new();
+        let equalities: Vec<_> = self
+            .path
+            .iter()
+            .zip(&other.path)
+            .filter_map(|(a, b)| {
+                let (FootprintStep::Index(Some(a)), FootprintStep::Index(Some(b))) = (a, b) else {
+                    return None;
+                };
+                if a == b {
+                    return None;
+                }
+                Some(
+                    Expr::throwaway(TypedExprNode::BinOp {
+                        left: Box::new(a.query_term(&mut solver, scope)?),
+                        op: BinOpKind::Compare(CompareKind::Equals),
+                        right: Box::new(b.query_term(&mut solver, scope)?),
+                    })
+                    .with_ty(Type::Base(BaseType::Bool)),
+                )
+            })
+            .collect();
+        equalities.is_empty()
+            || !matches!(
+                refuted(
+                    &mut solver,
+                    &WithFacts {
+                        inner: scope,
+                        facts: &equalities
+                    }
+                ),
+                Ok(true)
+            )
+    }
+
+    /// Restate key names in a destination scope. A name the scope cannot express becomes
+    /// a wildcard; `false` forbids widening an exclusion.
+    pub(crate) fn mapped_keys(
+        &self,
+        map: &impl Fn(&Name) -> Option<FootprintKey>,
+        widen: bool,
+    ) -> Option<Self> {
+        let mut region = self.clone();
+        for step in &mut region.path {
+            if let Some(name) = step.key_name() {
+                let to = map(name);
+                if to.is_none() && !widen {
+                    return None;
+                }
+                *step = FootprintStep::Index(to);
+            }
+        }
+        Some(region)
+    }
+
+    /// The expressible common region. Distinct symbolic keys may coincide, but without an
+    /// equality the region algebra cannot name their conditional intersection.
     pub fn intersection(&self, other: &Self) -> Option<Self> {
         if !self.overlaps(other) {
             return None;
         }
         let path = (0..self.path.len().max(other.path.len()))
             .map(|i| match (self.path.get(i), other.path.get(i)) {
-                (Some(a), Some(b)) if a.covers(b) => b.clone(),
-                (Some(a), Some(_)) => a.clone(),
-                (Some(a), None) | (None, Some(a)) => a.clone(),
+                (Some(a), Some(b)) if a.covers(b) => Some(b.clone()),
+                (Some(a), Some(b)) if b.covers(a) => Some(a.clone()),
+                (Some(_), Some(_)) => None,
+                (Some(a), None) | (None, Some(a)) => Some(a.clone()),
                 (None, None) => unreachable!(),
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         Some(Self {
             root: self.root.clone(),
             path,
@@ -143,6 +281,17 @@ impl Footprint {
         Self {
             root: prefix.root.clone(),
             path,
+        }
+    }
+
+    pub(crate) fn map_names(&self, mut map: impl FnMut(&Name) -> Name) -> Self {
+        Self {
+            root: map(&self.root),
+            path: self
+                .path
+                .iter()
+                .map(|step| step.map_name(&mut map))
+                .collect(),
         }
     }
 
@@ -160,15 +309,13 @@ impl std::fmt::Display for Footprint {
         for step in &self.path {
             match step {
                 FootprintStep::Field(key) => write!(f, ".{key}")?,
-                FootprintStep::Index(Some(key)) => {
-                    use crate::ccl::Lit;
-                    match key {
-                        Lit::Int(n) => write!(f, "[{n}]")?,
-                        Lit::String(s) => write!(f, "[{s:?}]")?,
-                        Lit::Bool(b) => write!(f, "[{b}]")?,
-                        Lit::Unit => f.write_str("[unit]")?,
-                    }
-                }
+                FootprintStep::Index(Some(FootprintKey::Value(key))) => write!(f, "[{key}]")?,
+                FootprintStep::Index(Some(FootprintKey::Literal(key))) => match key {
+                    Lit::Int(n) => write!(f, "[{n}]")?,
+                    Lit::String(s) => write!(f, "[{s:?}]")?,
+                    Lit::Bool(b) => write!(f, "[{b}]")?,
+                    Lit::Unit => f.write_str("[unit]")?,
+                },
                 FootprintStep::Index(None) => f.write_str("[*]")?,
             }
         }
@@ -230,8 +377,8 @@ impl Place {
         }
     }
 
-    /// The access region known before inference resolves key expressions. Literal
-    /// keys and product fields are exact; another key ranges over the collection.
+    /// The region named by the place's evaluated index operands. An operand that is
+    /// neither a literal nor a value name ranges over the collection.
     pub fn footprint(&self) -> Footprint {
         Footprint {
             root: self.root.clone(),
@@ -240,7 +387,7 @@ impl Place {
                 .iter()
                 .map(|p| match p {
                     Projection::Field { key, .. } => FootprintStep::Field(key.clone()),
-                    Projection::Index(key) => FootprintStep::Index(literal_key(key)),
+                    Projection::Index(key) => FootprintStep::Index(FootprintKey::of(key)),
                 })
                 .collect(),
         }
@@ -315,14 +462,6 @@ impl Place {
             Projection::Index(key) => Some(key.as_mut()),
             Projection::Field { .. } => None,
         })
-    }
-}
-
-/// The entry selected by a literal key; all other terms require a wildcard region.
-pub(crate) fn literal_key(expr: &Expr) -> Option<Lit> {
-    match &expr.node {
-        TypedExprNode::Lit(lit) => Some(lit.clone()),
-        _ => None,
     }
 }
 

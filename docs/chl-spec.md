@@ -3902,8 +3902,10 @@ footprints and `await_final` dependencies even when the body makes no assignment
   counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x` for
   these rules whether or not its body does, and one whose clause holds a top writes every variable
   the top holds. Inferred capabilities for projected reads, writes and loans retain their field
-  and literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
-  overlap a captured read or write of `x.b`. Copying the whole value requires the whole root,
+  and entry paths. A key can name a literal or an immutable value in scope; leaving that value's
+  scope widens the entry to a wildcard. A loan of `&x.a` does not overlap a captured read or write
+  of `x.b`, and distinct keys are disjoint when the facts at the call prove them unequal.
+  Copying the whole value requires the whole root,
   as does an application not established to be a collection lookup. A whole-root clause
   covers its subregions. The commit store still uses whole roots; written path clauses and
   path-sensitive commit scheduling remain unimplemented.
@@ -5513,8 +5515,9 @@ swap(&r.left, &r.right)
 ```
 
 **[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
-and an index loan needs an exact-domain collection. The compiler checks explicit loans at path
-granularity but checks captured capabilities at root granularity.
+and an index loan needs an exact-domain collection. Explicit loans and captured capabilities use
+path overlap, with a solver proof for symbolic keys in scope at the call. A captured access whose
+key cannot be named there remains conservative.
 
 Two feed shapes interact with transactions, and the difference is
 observable:
