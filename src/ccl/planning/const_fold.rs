@@ -115,50 +115,52 @@ impl Consts {
 }
 
 fn fold(expr: &mut Expr, consts: &mut Consts) {
-    let base = consts.0.len();
-    if matches!(expr.node, TypedExprNode::Let { .. }) {
-        let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } = &mut expr.node
-        else {
-            unreachable!("matched a Let above")
-        };
-        // CCL's `let` is non-recursive: the binding scopes over `body` and not over
-        // `bound_expr` (`scope::for_each_scoped_item` states every such rule). The bound
-        // expression therefore folds in the enclosing environment.
-        // **A definition the body's type reads does not fold.** The post-planning wall
-        // relates the types reading the binder through the definition as it stands, and a
-        // folded definition no longer relates them (see the module docs).
-        let discharged = crate::ccl::subst::type_free_vars(&body.ty).contains(&binding.name);
-        let lit = if discharged {
-            None
+    crate::util::ensure_sufficient_stack(|| {
+        let base = consts.0.len();
+        if matches!(expr.node, TypedExprNode::Let { .. }) {
+            let TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } = &mut expr.node
+            else {
+                unreachable!("matched a Let above")
+            };
+            // CCL's `let` is non-recursive: the binding scopes over `body` and not over
+            // `bound_expr` (`scope::for_each_scoped_item` states every such rule). The bound
+            // expression therefore folds in the enclosing environment.
+            // **A definition the body's type reads does not fold.** The post-planning wall
+            // relates the types reading the binder through the definition as it stands, and a
+            // folded definition no longer relates them (see the module docs).
+            let discharged = crate::ccl::subst::type_free_vars(&body.ty).contains(&binding.name);
+            let lit = if discharged {
+                None
+            } else {
+                fold(bound_expr, consts);
+                tail_literal(bound_expr)
+            };
+            consts.push(binding.name.clone(), lit);
+            fold(body, consts);
         } else {
-            fold(bound_expr, consts);
-            tail_literal(bound_expr)
-        };
-        consts.push(binding.name.clone(), lit);
-        fold(body, consts);
-    } else {
-        // A scope's children are consecutive and a scope is entered once, an invariant
-        // `for_each_scoped_item_mut` documents, so each `Scope` item rebuilds the frame
-        // from `base` rather than unwinding one binder at a time.
-        for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::Scope(names) => {
-                consts.0.truncate(base);
-                for name in names {
-                    consts.push(name.clone(), None);
+            // A scope's children are consecutive and a scope is entered once, an invariant
+            // `for_each_scoped_item_mut` documents, so each `Scope` item rebuilds the frame
+            // from `base` rather than unwinding one binder at a time.
+            for_each_scoped_item_mut(expr, &mut |item| match item {
+                ScopedItemMut::Scope(names) => {
+                    consts.0.truncate(base);
+                    for name in names {
+                        consts.push(name.clone(), None);
+                    }
                 }
-            }
-            ScopedItemMut::Child(child) => fold(child, consts),
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
-        });
-    }
-    consts.0.truncate(base);
-    while let Some(reduction) = reduce(expr, consts) {
-        reduction.apply(expr);
-    }
+                ScopedItemMut::Child(child) => fold(child, consts),
+                ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            });
+        }
+        consts.0.truncate(base);
+        while let Some(reduction) = reduce(expr, consts) {
+            reduction.apply(expr);
+        }
+    })
 }
 
 /// The literal `e` evaluates to where it is one, or a chain of `let`s ending in one: a function's
@@ -166,11 +168,11 @@ fn fold(expr: &mut Expr, consts: &mut Consts) {
 /// `1` to the binding, as a program's own `let g = 1 in g` is. The chain stays in the tree,
 /// whose nodes keep their ids, and the binding reads its value.
 fn tail_literal(e: &Expr) -> Option<Lit> {
-    match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(lit) => Some(lit.clone()),
         TypedExprNode::Let { body, .. } => tail_literal(body),
         _ => None,
-    }
+    })
 }
 
 /// Where a boolean gate sits in a composition and which of its two operands replaces it.

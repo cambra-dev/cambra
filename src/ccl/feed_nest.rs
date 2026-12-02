@@ -593,60 +593,62 @@ fn generator_nest(
     scope: &mut NestScope,
     generators: &mut Vec<Generator>,
 ) -> Option<bool> {
-    if levels == 0 {
-        return Some(true);
-    }
-    match &nest.node {
-        TypedExprNode::Let { binding, body, .. } => {
-            if !scope.binders.is_empty() {
-                scope.lets.push(binding.name.clone());
+    crate::util::ensure_sufficient_stack(|| {
+        if levels == 0 {
+            return Some(true);
+        }
+        match &nest.node {
+            TypedExprNode::Let { binding, body, .. } => {
+                if !scope.binders.is_empty() {
+                    scope.lets.push(binding.name.clone());
+                }
+                generator_nest(body, levels, scope, generators)
             }
-            generator_nest(body, levels, scope, generators)
+            TypedExprNode::Lambda { .. } => {
+                let parts = crate::ccl::ccl_utils::loop_parts(nest)?;
+                let (param, body) = (parts.element, parts.body);
+                let iterated = parts.source.duplicate();
+                let generator = Generator {
+                    iterated,
+                    param: param.duplicate(),
+                };
+                let reads = |names: &[Name], e: &Expr| names.iter().any(|n| count_free(n, e) > 0);
+                let independent = !reads(&scope.binders, &generator.iterated)
+                    && !reads(&scope.lets, &generator.iterated);
+                generators.push(generator);
+                scope.binders.push(param.name.clone());
+                Some(generator_nest(body, levels - 1, scope, generators)? && independent)
+            }
+            TypedExprNode::Compose(elts) => {
+                let [prefix @ .., last] = elts.as_slice() else {
+                    return None;
+                };
+                let TypedExprNode::Lambda { params, body } = &last.node else {
+                    return None;
+                };
+                let param = crate::ccl::one_param(params);
+                let iterated = match prefix {
+                    [] => return None,
+                    [one] => one.duplicate(),
+                    _ => compose_typed_or_hole(prefix.iter().map(Duplicate::duplicate).collect()),
+                };
+                let generator = Generator {
+                    iterated,
+                    param: param.duplicate(),
+                };
+                // Neither the source nor its filter may read an enclosing binder or a name bound
+                // between the loops: the loop's keys would then depend on the enclosing position,
+                // and the keys of the nest are a dependent tuple rather than a product.
+                let reads = |names: &[Name], e: &Expr| names.iter().any(|n| count_free(n, e) > 0);
+                let independent = !reads(&scope.binders, &generator.iterated)
+                    && !reads(&scope.lets, &generator.iterated);
+                generators.push(generator);
+                scope.binders.push(param.name.clone());
+                Some(generator_nest(body, levels - 1, scope, generators)? && independent)
+            }
+            _ => None,
         }
-        TypedExprNode::Lambda { .. } => {
-            let parts = crate::ccl::ccl_utils::loop_parts(nest)?;
-            let (param, body) = (parts.element, parts.body);
-            let iterated = parts.source.duplicate();
-            let generator = Generator {
-                iterated,
-                param: param.duplicate(),
-            };
-            let reads = |names: &[Name], e: &Expr| names.iter().any(|n| count_free(n, e) > 0);
-            let independent = !reads(&scope.binders, &generator.iterated)
-                && !reads(&scope.lets, &generator.iterated);
-            generators.push(generator);
-            scope.binders.push(param.name.clone());
-            Some(generator_nest(body, levels - 1, scope, generators)? && independent)
-        }
-        TypedExprNode::Compose(elts) => {
-            let [prefix @ .., last] = elts.as_slice() else {
-                return None;
-            };
-            let TypedExprNode::Lambda { params, body } = &last.node else {
-                return None;
-            };
-            let param = crate::ccl::one_param(params);
-            let iterated = match prefix {
-                [] => return None,
-                [one] => one.duplicate(),
-                _ => compose_typed_or_hole(prefix.iter().map(Duplicate::duplicate).collect()),
-            };
-            let generator = Generator {
-                iterated,
-                param: param.duplicate(),
-            };
-            // Neither the source nor its filter may read an enclosing binder or a name bound
-            // between the loops: the loop's keys would then depend on the enclosing position,
-            // and the keys of the nest are a dependent tuple rather than a product.
-            let reads = |names: &[Name], e: &Expr| names.iter().any(|n| count_free(n, e) > 0);
-            let independent = !reads(&scope.binders, &generator.iterated)
-                && !reads(&scope.lets, &generator.iterated);
-            generators.push(generator);
-            scope.binders.push(param.name.clone());
-            Some(generator_nest(body, levels - 1, scope, generators)? && independent)
-        }
-        _ => None,
-    }
+    })
 }
 
 /// The domain of a loop's source: a collection's, or, for a read of a deferred collection
@@ -674,70 +676,72 @@ fn rebuild_nest(
     levels: usize,
     level: &mut dyn FnMut(usize, Expr, TypedBinding, Expr, Option<Name>) -> Expr,
 ) -> Expr {
-    if depth == levels {
-        return nest;
-    }
-    let TypedExpr {
-        node,
-        user_annotation,
-        capabilities,
-        own_capabilities,
-        node_id,
-        site,
-        ..
-    } = nest;
-    match node {
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => rebuild_let(
-            binding,
-            bound_expr,
+    crate::util::ensure_sufficient_stack(|| {
+        if depth == levels {
+            return nest;
+        }
+        let TypedExpr {
+            node,
             user_annotation,
+            capabilities,
+            own_capabilities,
             node_id,
-            rebuild_nest(*body, depth, levels, level),
-        ),
-        TypedExprNode::Lambda { params, body } => {
-            let rebuilt = TypedExpr {
-                node: TypedExprNode::Lambda { params, body },
-                ty: Type::Hole,
+            site,
+            ..
+        } = nest;
+        match node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => rebuild_let(
+                binding,
+                bound_expr,
                 user_annotation,
-                capabilities,
-                own_capabilities,
                 node_id,
-                site,
-            };
-            let Ok((position, source, step)) = crate::ccl::ccl_utils::into_loop(rebuilt) else {
-                panic!("a loop level of a feed contribution is a loop over a source")
-            };
-            let TypedExprNode::Lambda { params, body } = step.node else {
-                unreachable!("into_loop's step is a lambda")
-            };
-            let param = crate::ccl::into_one_param(params);
-            let inner = rebuild_nest(*body, depth + 1, levels, level);
-            level(depth, source, param, inner, Some(position.name))
+                rebuild_nest(*body, depth, levels, level),
+            ),
+            TypedExprNode::Lambda { params, body } => {
+                let rebuilt = TypedExpr {
+                    node: TypedExprNode::Lambda { params, body },
+                    ty: Type::Hole,
+                    user_annotation,
+                    capabilities,
+                    own_capabilities,
+                    node_id,
+                    site,
+                };
+                let Ok((position, source, step)) = crate::ccl::ccl_utils::into_loop(rebuilt) else {
+                    panic!("a loop level of a feed contribution is a loop over a source")
+                };
+                let TypedExprNode::Lambda { params, body } = step.node else {
+                    unreachable!("into_loop's step is a lambda")
+                };
+                let param = crate::ccl::into_one_param(params);
+                let inner = rebuild_nest(*body, depth + 1, levels, level);
+                level(depth, source, param, inner, Some(position.name))
+            }
+            TypedExprNode::Compose(mut elts) => {
+                let lambda = elts
+                    .pop()
+                    .expect("a generator has a source before its lambda");
+                let TypedExprNode::Lambda { params, body } = lambda.node else {
+                    panic!("a loop level of a feed contribution is `𝑠 ≫ (λ 𝑥 → body)`")
+                };
+                let param = crate::ccl::into_one_param(params);
+                let source = match elts.len() {
+                    1 => elts.pop().expect("one element"),
+                    _ => compose_typed_or_hole(elts),
+                };
+                let inner = rebuild_nest(*body, depth + 1, levels, level);
+                level(depth, source, param, inner, None)
+            }
+            other => panic!(
+                "a loop level of a feed contribution is `𝑠 ≫ (λ 𝑥 → body)`, got {}",
+                other.kind_name()
+            ),
         }
-        TypedExprNode::Compose(mut elts) => {
-            let lambda = elts
-                .pop()
-                .expect("a generator has a source before its lambda");
-            let TypedExprNode::Lambda { params, body } = lambda.node else {
-                panic!("a loop level of a feed contribution is `𝑠 ≫ (λ 𝑥 → body)`")
-            };
-            let param = crate::ccl::into_one_param(params);
-            let source = match elts.len() {
-                1 => elts.pop().expect("one element"),
-                _ => compose_typed_or_hole(elts),
-            };
-            let inner = rebuild_nest(*body, depth + 1, levels, level);
-            level(depth, source, param, inner, None)
-        }
-        other => panic!(
-            "a loop level of a feed contribution is `𝑠 ≫ (λ 𝑥 → body)`, got {}",
-            other.kind_name()
-        ),
-    }
+    })
 }
 
 /// `(position ▷ source) ▷ (λ param → inner)`: one generator's step at `position`. The lambda's
@@ -856,51 +860,53 @@ fn loop_params(nest: &Expr, levels: usize) -> Vec<Name> {
 /// `expr` with the `let`s that open it moved inside the position lambda they open onto, if
 /// they open onto one.
 fn lets_into_position(expr: Expr) -> Expr {
-    let TypedExprNode::Let { .. } = &expr.node else {
-        return expr;
-    };
-    let TypedExpr {
-        node:
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                body,
-            },
-        user_annotation,
-        node_id,
-        ..
-    } = expr
-    else {
-        unreachable!("matched as a `let`")
-    };
-    let body = lets_into_position(*body);
-    // The position lambda moves out from under the `let`, so its type reads the binding as the
-    // `let`'s own type would.
-    let lambda_ty = crate::ccl::ccl_utils::closed_let_type(
-        &mut Closed::default(),
-        &binding,
-        &bound_expr,
-        body.ty.clone(),
-    );
-    let name = binding.name.clone();
-    let rebind = |body: Expr| rebuild_let(binding, bound_expr, user_annotation, node_id, body);
-    match body.node {
-        // A filter that reads the binding refines the positions, so the binding stays where
-        // the lambda's domain can name it.
-        TypedExprNode::Lambda { params, body: step }
-            if !crate::ccl::subst::type_free_vars(&crate::ccl::one_param(&params).ty)
-                .contains(&name) =>
-        {
-            let param = crate::ccl::into_one_param(params);
-            TypedExpr {
-                node: TypedExprNode::Lambda {
-                    params: vec![param],
-                    body: Box::new(rebind(*step)),
+    crate::util::ensure_sufficient_stack(|| {
+        let TypedExprNode::Let { .. } = &expr.node else {
+            return expr;
+        };
+        let TypedExpr {
+            node:
+                TypedExprNode::Let {
+                    binding,
+                    bound_expr,
+                    body,
                 },
-                ty: lambda_ty,
-                ..body
+            user_annotation,
+            node_id,
+            ..
+        } = expr
+        else {
+            unreachable!("matched as a `let`")
+        };
+        let body = lets_into_position(*body);
+        // The position lambda moves out from under the `let`, so its type reads the binding as the
+        // `let`'s own type would.
+        let lambda_ty = crate::ccl::ccl_utils::closed_let_type(
+            &mut Closed::default(),
+            &binding,
+            &bound_expr,
+            body.ty.clone(),
+        );
+        let name = binding.name.clone();
+        let rebind = |body: Expr| rebuild_let(binding, bound_expr, user_annotation, node_id, body);
+        match body.node {
+            // A filter that reads the binding refines the positions, so the binding stays where
+            // the lambda's domain can name it.
+            TypedExprNode::Lambda { params, body: step }
+                if !crate::ccl::subst::type_free_vars(&crate::ccl::one_param(&params).ty)
+                    .contains(&name) =>
+            {
+                let param = crate::ccl::into_one_param(params);
+                TypedExpr {
+                    node: TypedExprNode::Lambda {
+                        params: vec![param],
+                        body: Box::new(rebind(*step)),
+                    },
+                    ty: lambda_ty,
+                    ..body
+                }
             }
+            node => rebind(TypedExpr { node, ..body }),
         }
-        node => rebind(TypedExpr { node, ..body }),
-    }
+    })
 }

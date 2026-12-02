@@ -1411,16 +1411,18 @@ pub type Expr = TypedExpr;
 /// hook ignores sentinel pairs. Such diagnostic throwaways must not enter live trees.
 impl Duplicate for TypedExpr {
     fn copied(&self, ids: Ids) -> Self {
-        let node_id = ids.of_copy(self.node_id);
-        TypedExpr {
-            ty: self.ty.clone(),
-            node: self.node.copied(ids),
-            user_annotation: self.user_annotation.clone(),
-            capabilities: self.capabilities.clone(),
-            own_capabilities: self.own_capabilities.clone(),
-            node_id,
-            site: self.site.clone(),
-        }
+        crate::util::ensure_sufficient_stack(|| {
+            let node_id = ids.of_copy(self.node_id);
+            TypedExpr {
+                ty: self.ty.clone(),
+                node: self.node.copied(ids),
+                user_annotation: self.user_annotation.clone(),
+                capabilities: self.capabilities.clone(),
+                own_capabilities: self.own_capabilities.clone(),
+                node_id,
+                site: self.site.clone(),
+            }
+        })
     }
 }
 
@@ -2674,7 +2676,16 @@ impl TypedExpr {
     /// enclosing binding. That is what lets a value-returning recursion (a
     /// find-by-id that yields `Option<&TypedExpr>`) go through this form instead
     /// of needing the allocating one.
-    pub fn walk_children<'a>(&'a self, mut f: impl FnMut(&'a TypedExpr)) {
+    ///
+    /// Recursion through this method checks the remaining stack at each level. A call with
+    /// less than 512 KiB remaining continues on a new 1 MiB segment. A walk that descends
+    /// directly through `node` must bound its own stack use.
+    pub fn walk_children<'a>(&'a self, f: impl FnMut(&'a TypedExpr)) {
+        crate::util::ensure_sufficient_stack(|| self.walk_children_here(f))
+    }
+
+    /// [`walk_children`](Self::walk_children) on the current stack.
+    fn walk_children_here<'a>(&'a self, mut f: impl FnMut(&'a TypedExpr)) {
         match &self.node {
             // Each generator's `iter` then its guards, then the element — source
             // order, which is the order the binders come into scope and what lets
@@ -2891,7 +2902,14 @@ impl TypedExpr {
     /// that need to mutate a `Lambda` parameter's `ty`, `Let.binding.ty`, or the refinement
     /// predicate must handle those explicitly before (or after) calling this
     /// method.
-    pub fn walk_children_mut<'a>(&'a mut self, mut f: impl FnMut(&'a mut TypedExpr)) {
+    ///
+    /// The stack grows on demand, as in `walk_children`.
+    pub fn walk_children_mut<'a>(&'a mut self, f: impl FnMut(&'a mut TypedExpr)) {
+        crate::util::ensure_sufficient_stack(|| self.walk_children_mut_here(f))
+    }
+
+    /// [`walk_children_mut`](Self::walk_children_mut) on the current stack.
+    fn walk_children_mut_here<'a>(&'a mut self, mut f: impl FnMut(&'a mut TypedExpr)) {
         match &mut self.node {
             TypedExprNode::Comprehension {
                 generators,
@@ -3808,6 +3826,34 @@ mod tests {
 
     fn leaf(name: &str) -> TypedExpr {
         TypedExpr::var(name)
+    }
+
+    #[test]
+    fn deep_child_walks_visit_every_node() {
+        fn count(e: &TypedExpr) -> usize {
+            1 + e.fold_children(0, |n, child| n + count(child))
+        }
+        fn count_mut(e: &mut TypedExpr) -> usize {
+            1 + e.fold_children_mut(0, |n, child| n + count_mut(child))
+        }
+
+        let mut tree = leaf("x");
+        for _ in 0..20_000 {
+            tree = TypedExpr::binop(tree, BinOpKind::Concat, leaf("x"));
+        }
+        let mut copied = tree.duplicate();
+        let copied_count = count(&copied);
+        while let TypedExprNode::BinOp { left, .. } = copied.node {
+            copied = *left;
+        }
+        assert_eq!(copied_count, 40_001);
+        let immutable = count(&tree);
+        let mutable = count_mut(&mut tree);
+        // Drop the linear tree iteratively. Its destructor recurses outside the child walks.
+        while let TypedExprNode::BinOp { left, .. } = tree.node {
+            tree = *left;
+        }
+        assert_eq!((immutable, mutable), (40_001, 40_001));
     }
 
     /// `Copair([a, b])` with no nested operands is preserved as-is.

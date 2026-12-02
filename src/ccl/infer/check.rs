@@ -1016,7 +1016,7 @@ fn check_node(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedInferE
         }
         _ => None,
     };
-    let out = stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    let out = crate::util::ensure_sufficient_stack(|| {
         check_slot_predicates(expr, ctx);
         check_node_rule(expr, ctx)
     });

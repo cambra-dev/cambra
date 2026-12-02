@@ -2773,9 +2773,7 @@ fn coalesce_node(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut C
     let prev = std::mem::replace(&mut ctx.current_node, expr.node_id());
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-        coalesce_node_inner(solver, expr, level, ctx)
-    });
+    crate::util::ensure_sufficient_stack(|| coalesce_node_inner(solver, expr, level, ctx));
     ctx.current_node = prev;
 }
 

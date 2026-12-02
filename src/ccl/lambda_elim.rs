@@ -1066,9 +1066,7 @@ fn elim_lambda_kinded(
     body: Expr,
     fun_kind: FunKind,
 ) -> Result<Expr, LambdaElimError> {
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-        elim_lambda_impl(ctx, param, param_ty, body, fun_kind)
-    })
+    crate::util::ensure_sufficient_stack(|| elim_lambda_impl(ctx, param, param_ty, body, fun_kind))
 }
 
 /// Whether a value of type `ty` holds a collection whose domain reads `param`. A refinement
@@ -2631,7 +2629,7 @@ fn elim_lambda_impl(
 /// the result is recursed to handle any lambdas in sub-expressions.  Non-lambda
 /// nodes are recursed into to reach nested lambdas.
 fn elim_lambdas(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaElimError> {
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || elim_lambdas_impl(ctx, expr))
+    crate::util::ensure_sufficient_stack(|| elim_lambdas_impl(ctx, expr))
 }
 
 fn elim_lambdas_impl(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaElimError> {

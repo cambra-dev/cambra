@@ -266,16 +266,18 @@ fn split_causal_compose(guard: Expr) -> (Expr, Expr, bool, Builtin) {
 /// eliminated forms are [`peel_view_steps`]'s. `None` where `view` is no view of `h`.
 fn view_steps(view: &Expr, h: &Name) -> Option<Vec<Expr>> {
     fn flatten(e: &Expr, out: &mut Vec<Expr>) {
-        match &e.node {
-            TypedExprNode::Compose(elts) => elts.iter().for_each(|e| flatten(e, out)),
-            // A pointwise map of steps over a family's history at one enclosing position.
-            TypedExprNode::Apply { argument, function }
-                if matches!(function.node, TypedExprNode::Builtin(Builtin::Map)) =>
-            {
-                flatten(argument, out)
+        crate::util::ensure_sufficient_stack(|| {
+            match &e.node {
+                TypedExprNode::Compose(elts) => elts.iter().for_each(|e| flatten(e, out)),
+                // A pointwise map of steps over a family's history at one enclosing position.
+                TypedExprNode::Apply { argument, function }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::Map)) =>
+                {
+                    flatten(argument, out)
+                }
+                _ => out.push(e.duplicate()),
             }
-            _ => out.push(e.duplicate()),
-        }
+        })
     }
     let mut steps = Vec::new();
     match &view.node {
@@ -1039,89 +1041,91 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
 /// of `filter_values(π̂ᵢ) ≫ 𝑣ᵢ` arms; it is restated arm by arm, a filter whose predicate reads
 /// only the enclosing component becoming a filter of the enclosing position.
 fn onto_enclosing(e: Expr, enclosing: &Type) -> Option<Expr> {
-    let codomain = e.ty.codomain()?;
-    let ty = Type::fun_like(&e.ty, enclosing.clone(), codomain);
-    match e.node {
-        TypedExprNode::Proj(ProjKey::Index(0)) => Some(Expr::builtin(Builtin::Id).with_ty(ty)),
-        TypedExprNode::DisjointJoin(arms) => {
-            let arms = arms
-                .into_iter()
-                .map(|arm| onto_enclosing(arm, enclosing))
-                .collect::<Option<Vec<Expr>>>()?;
-            Some(Expr::disjoint_join(arms).with_ty(ty))
-        }
-        // `filter_values(𝑝) ≫ 𝑟` keeps the pair at the rows `𝑝` admits, so `𝑟` still reads the
-        // pair: both are restated.
-        TypedExprNode::Compose(elts)
-            if elts.first().is_some_and(|head| {
-                matches!(&head.node, TypedExprNode::Apply { function, .. }
-                    if matches!(function.node, TypedExprNode::Builtin(Builtin::FilterValues)))
-            }) =>
-        {
-            let pair = e.ty.domain()?;
-            let mut elts = elts.into_iter();
-            let TypedExprNode::Apply { argument, .. } = elts.next()?.node else {
-                unreachable!("matched as a `filter_values` application")
-            };
-            let predicate = onto_enclosing(*argument, enclosing)?;
-            let filter = apply_primitive(
-                predicate,
-                Builtin::FilterValues,
-                Type::fun(enclosing.clone(), enclosing.clone()),
-            );
-            let rest: Vec<Expr> = elts.collect();
-            if rest.is_empty() {
-                return Some(filter);
-            }
-            let rest_cod = rest.last()?.ty.codomain()?;
-            let rest =
-                crate::ccl::ccl_utils::chain_typed(rest, Type::fun_like(&e.ty, pair, rest_cod));
-            let rest = onto_enclosing(rest, enclosing)?;
-            Some(crate::ccl::ccl_utils::chain_typed(vec![filter, rest], ty))
-        }
-        TypedExprNode::Compose(elts) => {
-            let mut elts = elts.into_iter();
-            let head = onto_enclosing(elts.next()?, enclosing)?;
-            let rest: Vec<Expr> = elts.collect();
-            match (head.node, rest.is_empty()) {
-                // Reading the enclosing component and then the rest is the rest, over it.
-                (TypedExprNode::Builtin(Builtin::Id), false) if rest.len() == 1 => {
-                    rest.into_iter().next()
-                }
-                (TypedExprNode::Builtin(Builtin::Id), false) => {
-                    Some(crate::ccl::ccl_utils::chain_typed(rest, ty))
-                }
-                (node, _) => {
-                    let head = Expr::new(node).with_ty(head.ty);
-                    Some(crate::ccl::ccl_utils::chain_typed(
-                        std::iter::once(head).chain(rest).collect(),
-                        ty,
-                    ))
-                }
-            }
-        }
-        TypedExprNode::Apply { argument, function } => match &function.node {
-            TypedExprNode::Builtin(Builtin::Const) => {
-                let function = (*function).with_ty(Type::fun(argument.ty.clone(), ty.clone()));
-                Some(Expr::apply(*argument, function).with_ty(ty))
-            }
-            TypedExprNode::Builtin(Builtin::Zip) => {
-                let TypedExprNode::Tuple(legs) = argument.node else {
-                    return None;
-                };
-                let legs = legs
+    crate::util::ensure_sufficient_stack(|| {
+        let codomain = e.ty.codomain()?;
+        let ty = Type::fun_like(&e.ty, enclosing.clone(), codomain);
+        match e.node {
+            TypedExprNode::Proj(ProjKey::Index(0)) => Some(Expr::builtin(Builtin::Id).with_ty(ty)),
+            TypedExprNode::DisjointJoin(arms) => {
+                let arms = arms
                     .into_iter()
-                    .map(|leg| onto_enclosing(leg, enclosing))
+                    .map(|arm| onto_enclosing(arm, enclosing))
                     .collect::<Option<Vec<Expr>>>()?;
-                let tuple_ty = Type::Tuple(legs.iter().map(|leg| leg.ty.clone()).collect());
-                let tuple = Expr::tuple(legs).with_ty(tuple_ty.clone());
-                let function = (*function).with_ty(Type::fun(tuple_ty, ty.clone()));
-                Some(Expr::apply(tuple, function).with_ty(ty))
+                Some(Expr::disjoint_join(arms).with_ty(ty))
             }
+            // `filter_values(𝑝) ≫ 𝑟` keeps the pair at the rows `𝑝` admits, so `𝑟` still reads the
+            // pair: both are restated.
+            TypedExprNode::Compose(elts)
+                if elts.first().is_some_and(|head| {
+                    matches!(&head.node, TypedExprNode::Apply { function, .. }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::FilterValues)))
+                }) =>
+            {
+                let pair = e.ty.domain()?;
+                let mut elts = elts.into_iter();
+                let TypedExprNode::Apply { argument, .. } = elts.next()?.node else {
+                    unreachable!("matched as a `filter_values` application")
+                };
+                let predicate = onto_enclosing(*argument, enclosing)?;
+                let filter = apply_primitive(
+                    predicate,
+                    Builtin::FilterValues,
+                    Type::fun(enclosing.clone(), enclosing.clone()),
+                );
+                let rest: Vec<Expr> = elts.collect();
+                if rest.is_empty() {
+                    return Some(filter);
+                }
+                let rest_cod = rest.last()?.ty.codomain()?;
+                let rest =
+                    crate::ccl::ccl_utils::chain_typed(rest, Type::fun_like(&e.ty, pair, rest_cod));
+                let rest = onto_enclosing(rest, enclosing)?;
+                Some(crate::ccl::ccl_utils::chain_typed(vec![filter, rest], ty))
+            }
+            TypedExprNode::Compose(elts) => {
+                let mut elts = elts.into_iter();
+                let head = onto_enclosing(elts.next()?, enclosing)?;
+                let rest: Vec<Expr> = elts.collect();
+                match (head.node, rest.is_empty()) {
+                    // Reading the enclosing component and then the rest is the rest, over it.
+                    (TypedExprNode::Builtin(Builtin::Id), false) if rest.len() == 1 => {
+                        rest.into_iter().next()
+                    }
+                    (TypedExprNode::Builtin(Builtin::Id), false) => {
+                        Some(crate::ccl::ccl_utils::chain_typed(rest, ty))
+                    }
+                    (node, _) => {
+                        let head = Expr::new(node).with_ty(head.ty);
+                        Some(crate::ccl::ccl_utils::chain_typed(
+                            std::iter::once(head).chain(rest).collect(),
+                            ty,
+                        ))
+                    }
+                }
+            }
+            TypedExprNode::Apply { argument, function } => match &function.node {
+                TypedExprNode::Builtin(Builtin::Const) => {
+                    let function = (*function).with_ty(Type::fun(argument.ty.clone(), ty.clone()));
+                    Some(Expr::apply(*argument, function).with_ty(ty))
+                }
+                TypedExprNode::Builtin(Builtin::Zip) => {
+                    let TypedExprNode::Tuple(legs) = argument.node else {
+                        return None;
+                    };
+                    let legs = legs
+                        .into_iter()
+                        .map(|leg| onto_enclosing(leg, enclosing))
+                        .collect::<Option<Vec<Expr>>>()?;
+                    let tuple_ty = Type::Tuple(legs.iter().map(|leg| leg.ty.clone()).collect());
+                    let tuple = Expr::tuple(legs).with_ty(tuple_ty.clone());
+                    let function = (*function).with_ty(Type::fun(tuple_ty, ty.clone()));
+                    Some(Expr::apply(tuple, function).with_ty(ty))
+                }
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    }
+        }
+    })
 }
 
 /// Destructure the phase\'s decision-factored induction binding (post-elim)
@@ -1757,57 +1761,61 @@ fn split_view_tail(e: &Expr) -> Option<(Expr, Vec<Expr>)> {
 /// not `h` — a history that does not depend on the writer's parameter keeps the flat
 /// `h ≫ step₁ ≫ …` compose instead, which the caller matches directly.
 fn peel_view_steps(e: &Expr, h: &Name) -> Option<Vec<Expr>> {
-    if matches!(&e.node, TypedExprNode::Var(n) if n == h) {
-        return Some(Vec::new());
-    }
-    let TypedExprNode::Compose(elts) = &e.node else {
-        return None;
-    };
-    if let [base @ .., last] = elts.as_slice()
-        && let TypedExprNode::Apply { argument, function } = &last.node
-        && matches!(&function.node, TypedExprNode::Builtin(Builtin::Map))
-    {
-        let mut steps = match base {
-            [one] => peel_view_steps(one, h)?,
-            _ => return None,
-        };
-        match &argument.node {
-            TypedExprNode::Compose(mapped) => steps.extend(mapped.iter().map(Duplicate::duplicate)),
-            _ => steps.push((**argument).duplicate()),
+    crate::util::ensure_sufficient_stack(|| {
+        if matches!(&e.node, TypedExprNode::Var(n) if n == h) {
+            return Some(Vec::new());
         }
-        return Some(steps);
-    }
-    let [head, tail] = elts.as_slice() else {
-        return None;
-    };
-    if !matches!(&tail.node, TypedExprNode::Builtin(Builtin::Compose)) {
-        return None;
-    }
-    let TypedExprNode::Apply { argument, function } = &head.node else {
-        return None;
-    };
-    if !matches!(&function.node, TypedExprNode::Builtin(Builtin::Zip)) {
-        return None;
-    }
-    let TypedExprNode::Tuple(legs) = &argument.node else {
-        return None;
-    };
-    let [inner, step] = legs.as_slice() else {
-        return None;
-    };
-    let TypedExprNode::Apply {
-        argument: step_inner,
-        function: const_fn,
-    } = &step.node
-    else {
-        return None;
-    };
-    if !matches!(&const_fn.node, TypedExprNode::Builtin(Builtin::Const)) {
-        return None;
-    }
-    let mut steps = peel_view_steps(inner, h)?;
-    steps.push((**step_inner).duplicate());
-    Some(steps)
+        let TypedExprNode::Compose(elts) = &e.node else {
+            return None;
+        };
+        if let [base @ .., last] = elts.as_slice()
+            && let TypedExprNode::Apply { argument, function } = &last.node
+            && matches!(&function.node, TypedExprNode::Builtin(Builtin::Map))
+        {
+            let mut steps = match base {
+                [one] => peel_view_steps(one, h)?,
+                _ => return None,
+            };
+            match &argument.node {
+                TypedExprNode::Compose(mapped) => {
+                    steps.extend(mapped.iter().map(Duplicate::duplicate))
+                }
+                _ => steps.push((**argument).duplicate()),
+            }
+            return Some(steps);
+        }
+        let [head, tail] = elts.as_slice() else {
+            return None;
+        };
+        if !matches!(&tail.node, TypedExprNode::Builtin(Builtin::Compose)) {
+            return None;
+        }
+        let TypedExprNode::Apply { argument, function } = &head.node else {
+            return None;
+        };
+        if !matches!(&function.node, TypedExprNode::Builtin(Builtin::Zip)) {
+            return None;
+        }
+        let TypedExprNode::Tuple(legs) = &argument.node else {
+            return None;
+        };
+        let [inner, step] = legs.as_slice() else {
+            return None;
+        };
+        let TypedExprNode::Apply {
+            argument: step_inner,
+            function: const_fn,
+        } = &step.node
+        else {
+            return None;
+        };
+        if !matches!(&const_fn.node, TypedExprNode::Builtin(Builtin::Const)) {
+            return None;
+        }
+        let mut steps = peel_view_steps(inner, h)?;
+        steps.push((**step_inner).duplicate());
+        Some(steps)
+    })
 }
 
 /// The history-record read a view of the decision history resolves to, and how many of its

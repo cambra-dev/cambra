@@ -2133,7 +2133,7 @@ fn convert_impl(
     // One frame per node, sized for the union of every arm below; grow on demand as
     // the other pass-level walks do (`lambda_elim`, `check`, `constrain`,
     // `channelize`).
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    crate::util::ensure_sufficient_stack(|| {
         // A conversion with no input is a root: it starts a stream of its own, whose values
         // stand at level 1 when it is a collection and at level 0 when it is a scalar.
         let enclosing = input.is_none().then(|| {

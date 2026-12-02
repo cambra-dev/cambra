@@ -441,7 +441,7 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
 /// literals, paths, and unary and binary operators over them. An operator the encoding has no
 /// rule for still fails there, which drops the assumption.
 fn in_term_fragment(e: &TypedExpr) -> bool {
-    match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(Lit::Int(_) | Lit::Bool(_)) | TypedExprNode::Var(_) => true,
         TypedExprNode::Apply { .. } => Path::of(e).is_some(),
         TypedExprNode::UnaryOp(_, operand) => in_term_fragment(operand),
@@ -449,7 +449,7 @@ fn in_term_fragment(e: &TypedExpr) -> bool {
             in_term_fragment(left) && in_term_fragment(right)
         }
         _ => false,
-    }
+    })
 }
 
 /// An access path: a root name and the projections read through it.
@@ -513,33 +513,37 @@ impl Path {
     /// The path a term addresses: a name under zero or more projections. `None`
     /// for any other term, which is then outside the fragment.
     fn of(e: &TypedExpr) -> Option<Self> {
-        match &e.node {
-            TypedExprNode::Var(name) => Some(Path::root(name.clone())),
-            // A field or position read is `Apply(Proj(k), r)`, so a chain of them
-            // is a chain of `Apply`s and the keys accumulate innermost-first.
-            TypedExprNode::Apply { function, argument } => {
-                if let TypedExprNode::Proj(key) = &function.node
-                    && let Some(component) = literal_component(argument, key)
-                {
-                    return Path::of(component);
+        crate::util::ensure_sufficient_stack(|| {
+            match &e.node {
+                TypedExprNode::Var(name) => Some(Path::root(name.clone())),
+                // A field or position read is `Apply(Proj(k), r)`, so a chain of them
+                // is a chain of `Apply`s and the keys accumulate innermost-first.
+                TypedExprNode::Apply { function, argument } => {
+                    if let TypedExprNode::Proj(key) = &function.node
+                        && let Some(component) = literal_component(argument, key)
+                    {
+                        return Path::of(component);
+                    }
+                    if let TypedExprNode::Builtin(Builtin::CtorPayload(c)) = &function.node
+                        && let TypedExprNode::NominalCtor { ctor, payload, .. } = &argument.node
+                        && *ctor == c.ctor
+                    {
+                        return Path::of(payload);
+                    }
+                    let key = match &function.node {
+                        TypedExprNode::Proj(key) => Key::Proj(key.clone()),
+                        TypedExprNode::Builtin(Builtin::CtorPayload(c)) => {
+                            Key::Payload(c.ctor.clone())
+                        }
+                        _ => return None,
+                    };
+                    let mut path = Path::of(argument)?;
+                    path.keys.push(key);
+                    Some(path)
                 }
-                if let TypedExprNode::Builtin(Builtin::CtorPayload(c)) = &function.node
-                    && let TypedExprNode::NominalCtor { ctor, payload, .. } = &argument.node
-                    && *ctor == c.ctor
-                {
-                    return Path::of(payload);
-                }
-                let key = match &function.node {
-                    TypedExprNode::Proj(key) => Key::Proj(key.clone()),
-                    TypedExprNode::Builtin(Builtin::CtorPayload(c)) => Key::Payload(c.ctor.clone()),
-                    _ => return None,
-                };
-                let mut path = Path::of(argument)?;
-                path.keys.push(key);
-                Some(path)
+                _ => None,
             }
-            _ => None,
-        }
+        })
     }
 
     /// This path read once more through `key`.
@@ -584,7 +588,7 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
 /// inference records and the type a later check derives. It is wider than what the encoding
 /// reads ([`in_term_fragment`]): the encoding drops what it cannot read of an antecedent.
 pub(crate) fn is_term(e: &TypedExpr) -> bool {
-    match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Var(_) | TypedExprNode::Lit(_) => true,
         TypedExprNode::Tuple(elems) => elems.iter().all(is_term),
         TypedExprNode::Record(entries) => entries.iter().all(|entry| is_term(&entry.value)),
@@ -599,7 +603,7 @@ pub(crate) fn is_term(e: &TypedExpr) -> bool {
             ) && is_term(argument)
         }
         _ => false,
-    }
+    })
 }
 
 /// Whether `e` addresses a value through a name: the name, read through zero or more fields,
@@ -1127,35 +1131,37 @@ impl<'a> Encode<'a> {
     /// constant ("Antecedents outside the fragment"). The logical connectives are read
     /// through, so an atom the encoding has no rule for costs only itself.
     fn claim(&mut self, solver: &mut Solver, e: &TypedExpr) -> SExpr {
-        match &e.node {
-            TypedExprNode::UnaryOp(op, operand) if op.unrefined() == UnaryOpKind::Not => {
-                let operand = self.claim(solver, operand);
-                return self.ctx.not(operand);
+        crate::util::ensure_sufficient_stack(|| {
+            match &e.node {
+                TypedExprNode::UnaryOp(op, operand) if op.unrefined() == UnaryOpKind::Not => {
+                    let operand = self.claim(solver, operand);
+                    return self.ctx.not(operand);
+                }
+                TypedExprNode::BinOp { left, op, right }
+                    if matches!(op.unrefined(), BinOpKind::BoolLogic(_)) =>
+                {
+                    let (l, r) = (self.claim(solver, left), self.claim(solver, right));
+                    return self
+                        .binop(*op, left, right, l, r)
+                        .expect("a logical connective has an encoding");
+                }
+                _ => {}
             }
-            TypedExprNode::BinOp { left, op, right }
-                if matches!(op.unrefined(), BinOpKind::BoolLogic(_)) =>
-            {
-                let (l, r) = (self.claim(solver, left), self.claim(solver, right));
-                return self
-                    .binop(*op, left, right, l, r)
-                    .expect("a logical connective has an encoding");
+            match self.proposition(solver, e) {
+                Ok(encoded) => encoded,
+                Err(message) => {
+                    log::debug!("abstracting an antecedent atom: {message}");
+                    let symbol = format!("v!{}", self.decls.len());
+                    let atom = self.ctx.atom(symbol.as_str());
+                    self.decls.push(Decl {
+                        symbol,
+                        sort: Sort::Bool,
+                        constrained: true,
+                    });
+                    atom
+                }
             }
-            _ => {}
-        }
-        match self.proposition(solver, e) {
-            Ok(encoded) => encoded,
-            Err(message) => {
-                log::debug!("abstracting an antecedent atom: {message}");
-                let symbol = format!("v!{}", self.decls.len());
-                let atom = self.ctx.atom(symbol.as_str());
-                self.decls.push(Decl {
-                    symbol,
-                    sort: Sort::Bool,
-                    constrained: true,
-                });
-                atom
-            }
-        }
+        })
     }
 
     /// One s-expression per refinement. [`Encode::expr`] reports the part it
@@ -1221,93 +1227,97 @@ impl<'a> Encode<'a> {
     /// A predicate term as an s-expression, or a description of the part with no
     /// encoding. The caller pairs that description with the body it came from.
     fn expr(&mut self, solver: &mut Solver, e: &TypedExpr) -> Result<SExpr, String> {
-        if let Some(equal) = self.structural_equality(solver, e) {
-            return equal;
-        }
-        match &e.node {
-            TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(*n)),
-            TypedExprNode::Lit(Lit::Bool(b)) => Ok(if *b {
-                self.ctx.true_()
-            } else {
-                self.ctx.false_()
-            }),
-            // Both operands are SMT `Int`s, so the relation between an `Int` and a `UInt`
-            // is the solver's `=`.
-            TypedExprNode::Apply { function, argument }
-                if matches!(function.node, TypedExprNode::Builtin(Builtin::IntEqUint)) =>
-            {
-                let TypedExprNode::Tuple(operands) = &argument.node else {
-                    return Err(unencodable(e));
-                };
-                let [int, uint] = operands.as_slice() else {
-                    return Err(unencodable(e));
-                };
-                let (int, uint) = (self.expr(solver, int)?, self.expr(solver, uint)?);
-                Ok(self.ctx.eq(int, uint))
+        crate::util::ensure_sufficient_stack(|| {
+            if let Some(equal) = self.structural_equality(solver, e) {
+                return equal;
             }
-            // Which constructor built a nominal value: its tag ("Nominal values").
-            TypedExprNode::Apply { function, argument }
-                if matches!(function.node, TypedExprNode::Builtin(Builtin::CtorIs(_))) =>
-            {
-                let TypedExprNode::Builtin(Builtin::CtorIs(c)) = &function.node else {
-                    unreachable!("the guard matched `ctor_is`")
-                };
-                // A constructor term states which constructor built it.
-                if let TypedExprNode::NominalCtor { ctor, .. } = &argument.node {
-                    return Ok(if *ctor == c.ctor {
-                        self.ctx.true_()
-                    } else {
-                        self.ctx.false_()
-                    });
-                }
-                let value = Path::of(argument).ok_or_else(|| unencodable(e))?;
-                let value = self.reroot(value);
-                let tag = self.tag(solver, value)?;
-                Ok(self.ctx.eq(tag, self.ctx.numeral(c.index())))
-            }
-            // A name, or a read through one: a field, a position or a constructor's payload.
-            // Each addresses a leaf of the value the root denotes, and the path is what names
-            // that leaf. An `Apply` that is not such a chain addresses no leaf and falls
-            // through.
-            TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => match Path::of(e) {
-                Some(path) => self.leaf(solver, path, &e.ty),
-                None => Err(unencodable(e)),
-            },
-            TypedExprNode::UnaryOp(op, inner) => {
-                let operand = self.expr(solver, inner)?;
-                self.settled_operand(e, inner, operand)?;
-                // `^not` computes what `not` computes, as a binary `^` sibling does.
-                Ok(match op.unrefined() {
-                    UnaryOpKind::Neg => self.ctx.negate(operand),
-                    UnaryOpKind::Not => self.ctx.not(operand),
-                    UnaryOpKind::NotRefined => unreachable!("`unrefined` answers no `NotRefined`"),
-                })
-            }
-            TypedExprNode::BinOp { left, op, right } => {
-                let (l, r) = (self.expr(solver, left)?, self.expr(solver, right)?);
-                // Equality is the one operation an uninterpreted sort has; the cross-sort
-                // check below rejects comparing it with any other sort.
-                if !matches!(
-                    op.unrefined(),
-                    BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals)
-                ) {
-                    self.settled_operand(e, left, l)?;
-                    self.settled_operand(e, right, r)?;
-                }
-                if let BinOpKind::Compare(_) = op.unrefined()
-                    && let (Some(ls), Some(rs)) =
-                        (self.smt_sort_of(left, l), self.smt_sort_of(right, r))
-                    && ls != rs
+            match &e.node {
+                TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(*n)),
+                TypedExprNode::Lit(Lit::Bool(b)) => Ok(if *b {
+                    self.ctx.true_()
+                } else {
+                    self.ctx.false_()
+                }),
+                // Both operands are SMT `Int`s, so the relation between an `Int` and a `UInt`
+                // is the solver's `=`.
+                TypedExprNode::Apply { function, argument }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::IntEqUint)) =>
                 {
-                    return Err(format!(
-                        "{} compares an SMT {ls:?} with an SMT {rs:?}",
-                        symbolic(e)
-                    ));
+                    let TypedExprNode::Tuple(operands) = &argument.node else {
+                        return Err(unencodable(e));
+                    };
+                    let [int, uint] = operands.as_slice() else {
+                        return Err(unencodable(e));
+                    };
+                    let (int, uint) = (self.expr(solver, int)?, self.expr(solver, uint)?);
+                    Ok(self.ctx.eq(int, uint))
                 }
-                self.binop(*op, left, right, l, r)
+                // Which constructor built a nominal value: its tag ("Nominal values").
+                TypedExprNode::Apply { function, argument }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::CtorIs(_))) =>
+                {
+                    let TypedExprNode::Builtin(Builtin::CtorIs(c)) = &function.node else {
+                        unreachable!("the guard matched `ctor_is`")
+                    };
+                    // A constructor term states which constructor built it.
+                    if let TypedExprNode::NominalCtor { ctor, .. } = &argument.node {
+                        return Ok(if *ctor == c.ctor {
+                            self.ctx.true_()
+                        } else {
+                            self.ctx.false_()
+                        });
+                    }
+                    let value = Path::of(argument).ok_or_else(|| unencodable(e))?;
+                    let value = self.reroot(value);
+                    let tag = self.tag(solver, value)?;
+                    Ok(self.ctx.eq(tag, self.ctx.numeral(c.index())))
+                }
+                // A name, or a read through one: a field, a position or a constructor's payload.
+                // Each addresses a leaf of the value the root denotes, and the path is what names
+                // that leaf. An `Apply` that is not such a chain addresses no leaf and falls
+                // through.
+                TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => match Path::of(e) {
+                    Some(path) => self.leaf(solver, path, &e.ty),
+                    None => Err(unencodable(e)),
+                },
+                TypedExprNode::UnaryOp(op, inner) => {
+                    let operand = self.expr(solver, inner)?;
+                    self.settled_operand(e, inner, operand)?;
+                    // `^not` computes what `not` computes, as a binary `^` sibling does.
+                    Ok(match op.unrefined() {
+                        UnaryOpKind::Neg => self.ctx.negate(operand),
+                        UnaryOpKind::Not => self.ctx.not(operand),
+                        UnaryOpKind::NotRefined => {
+                            unreachable!("`unrefined` answers no `NotRefined`")
+                        }
+                    })
+                }
+                TypedExprNode::BinOp { left, op, right } => {
+                    let (l, r) = (self.expr(solver, left)?, self.expr(solver, right)?);
+                    // Equality is the one operation an uninterpreted sort has; the cross-sort
+                    // check below rejects comparing it with any other sort.
+                    if !matches!(
+                        op.unrefined(),
+                        BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals)
+                    ) {
+                        self.settled_operand(e, left, l)?;
+                        self.settled_operand(e, right, r)?;
+                    }
+                    if let BinOpKind::Compare(_) = op.unrefined()
+                        && let (Some(ls), Some(rs)) =
+                            (self.smt_sort_of(left, l), self.smt_sort_of(right, r))
+                        && ls != rs
+                    {
+                        return Err(format!(
+                            "{} compares an SMT {ls:?} with an SMT {rs:?}",
+                            symbolic(e)
+                        ));
+                    }
+                    self.binop(*op, left, right, l, r)
+                }
+                _ => Err(unencodable(e)),
             }
-            _ => Err(unencodable(e)),
-        }
+        })
     }
 
     /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product or a nominal value, which have no
@@ -1650,11 +1660,11 @@ fn unencodable(e: &TypedExpr) -> String {
 }
 
 fn is_int_literal(e: &TypedExpr) -> bool {
-    match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(Lit::Int(_)) => true,
         TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand) => is_int_literal(operand),
         _ => false,
-    }
+    })
 }
 
 /// The per-thread solver subprocess.

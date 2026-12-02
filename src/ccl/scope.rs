@@ -274,274 +274,276 @@ pub fn for_each_scoped_item<'a, F>(e: &'a TypedExpr, f: &mut F)
 where
     F: FnMut(ScopedItem<'a>) + ?Sized,
 {
-    use TypedExprNode as N;
+    crate::util::ensure_sufficient_stack(|| {
+        use TypedExprNode as N;
 
-    /// Yield a child in the node's own scope (no binder introduced).
-    fn open<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(f: &mut F, expr: &'a TypedExpr) {
-        f(ScopedItem::Child {
-            expr,
-            binders: Binders::Ambient,
-        });
-    }
-    /// Yield a child scoped by `binders`.
-    fn under<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(
-        f: &mut F,
-        expr: &'a TypedExpr,
-        binders: Binders<'a>,
-    ) {
-        f(ScopedItem::Child { expr, binders });
-    }
-
-    /// Yield a comprehension child under the targets of `open_generators`, or
-    /// in the node's own scope when no generator is open yet.
-    fn comp_child<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(
-        f: &mut F,
-        expr: &'a TypedExpr,
-        open_generators: &'a [Generator],
-    ) {
-        if open_generators.is_empty() {
-            open(f, expr);
-        } else {
-            under(f, expr, Binders::Generators(open_generators));
+        /// Yield a child in the node's own scope (no binder introduced).
+        fn open<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(f: &mut F, expr: &'a TypedExpr) {
+            f(ScopedItem::Child {
+                expr,
+                binders: Binders::Ambient,
+            });
         }
-    }
+        /// Yield a child scoped by `binders`.
+        fn under<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(
+            f: &mut F,
+            expr: &'a TypedExpr,
+            binders: Binders<'a>,
+        ) {
+            f(ScopedItem::Child { expr, binders });
+        }
 
-    match &e.node {
-        // A generator's target scopes over its own guards, every later
-        // generator, and the element; its own `iter` sits outside it. So
-        // generator 𝑘's `iter` is under the first 𝑘 targets, its guards under
-        // the first 𝑘 + 1, and the element under all of them. A generator's
-        // guards share a scope with the next generator's `iter`, and the last
-        // generator's guards with the element.
-        N::Comprehension {
-            generators,
-            element,
-        } => {
-            for (k, g) in generators.iter().enumerate() {
-                comp_child(f, &g.iter, &generators[..k]);
-                for guard in &g.guards {
-                    comp_child(f, guard, &generators[..=k]);
+        /// Yield a comprehension child under the targets of `open_generators`, or
+        /// in the node's own scope when no generator is open yet.
+        fn comp_child<'a, F: FnMut(ScopedItem<'a>) + ?Sized>(
+            f: &mut F,
+            expr: &'a TypedExpr,
+            open_generators: &'a [Generator],
+        ) {
+            if open_generators.is_empty() {
+                open(f, expr);
+            } else {
+                under(f, expr, Binders::Generators(open_generators));
+            }
+        }
+
+        match &e.node {
+            // A generator's target scopes over its own guards, every later
+            // generator, and the element; its own `iter` sits outside it. So
+            // generator 𝑘's `iter` is under the first 𝑘 targets, its guards under
+            // the first 𝑘 + 1, and the element under all of them. A generator's
+            // guards share a scope with the next generator's `iter`, and the last
+            // generator's guards with the element.
+            N::Comprehension {
+                generators,
+                element,
+            } => {
+                for (k, g) in generators.iter().enumerate() {
+                    comp_child(f, &g.iter, &generators[..k]);
+                    for guard in &g.guards {
+                        comp_child(f, guard, &generators[..=k]);
+                    }
+                }
+                comp_child(f, element, generators);
+            }
+            // ---- Leaves ---------------------------------------------------------
+            // `LoadFrom` is a leaf here, not a `VarRef`. Its name addresses a variable the
+            // *retired* version declared, so it is the source's own spelling and stays
+            // that: resolving it against this version's scope would rename it to a binder
+            // it does not refer to, and the version that retires the variable has no such
+            // binder at all.
+            N::Lit(_)
+            | N::Builtin(_)
+            | N::TraitFn { .. }
+            | N::Proj(_)
+            | N::Source(..)
+            | N::LoadFrom(_)
+            | N::Reading(_)
+            | N::Defer
+            | N::Abstract
+            | N::Error => {}
+            N::Var(n) => f(ScopedItem::VarRef(n)),
+
+            // ---- Non-binding interior nodes -------------------------------------
+            N::Apply { function, argument } => {
+                open(f, function);
+                open(f, argument);
+            }
+            // `target` is a type; its refinement predicate is reached by the
+            // caller's type walk, not here (see the module docs).
+            N::Cast { value, .. } => open(f, value),
+            N::BinOp { left, right, .. } => {
+                open(f, left);
+                open(f, right);
+            }
+            N::UnaryOp(_, inner) | N::Borrow(inner) => open(f, inner),
+            N::Aggregate { input, .. } => open(f, input),
+            N::VariantCtor { payload, .. } | N::NominalCtor { payload, .. } => open(f, payload),
+            N::Method { candidates, .. } => {
+                for c in candidates {
+                    open(f, &c.function);
                 }
             }
-            comp_child(f, element, generators);
-        }
-        // ---- Leaves ---------------------------------------------------------
-        // `LoadFrom` is a leaf here, not a `VarRef`. Its name addresses a variable the
-        // *retired* version declared, so it is the source's own spelling and stays
-        // that: resolving it against this version's scope would rename it to a binder
-        // it does not refer to, and the version that retires the variable has no such
-        // binder at all.
-        N::Lit(_)
-        | N::Builtin(_)
-        | N::TraitFn { .. }
-        | N::Proj(_)
-        | N::Source(..)
-        | N::LoadFrom(_)
-        | N::Reading(_)
-        | N::Defer
-        | N::Abstract
-        | N::Error => {}
-        N::Var(n) => f(ScopedItem::VarRef(n)),
+            N::List(elts)
+            | N::Tuple(elts)
+            | N::Arguments(elts)
+            | N::Compose(elts)
+            | N::Copair(elts)
+            | N::DisjointJoin(elts)
+            | N::Realized { legs: elts, .. } => {
+                for c in elts {
+                    open(f, c);
+                }
+            }
+            N::Record(fields) => {
+                for entry in fields {
+                    open(f, &entry.value);
+                }
+            }
+            N::ExprStmt { expr, body } => {
+                open(f, expr);
+                open(f, body);
+            }
+            // A block reads and writes the variables its capabilities name, through a call too.
+            N::Begin { body, .. } => {
+                for n in e
+                    .capabilities
+                    .known_set()
+                    .into_iter()
+                    .flat_map(|set| set.names())
+                {
+                    f(ScopedItem::VarRef(n));
+                }
+                open(f, body);
+            }
+            // A type alias binds no value; its type is a type slot, reached by the
+            // caller's type walk.
+            N::LetType { body, .. } | N::Run { body, .. } => open(f, body),
 
-        // ---- Non-binding interior nodes -------------------------------------
-        N::Apply { function, argument } => {
-            open(f, function);
-            open(f, argument);
-        }
-        // `target` is a type; its refinement predicate is reached by the
-        // caller's type walk, not here (see the module docs).
-        N::Cast { value, .. } => open(f, value),
-        N::BinOp { left, right, .. } => {
-            open(f, left);
-            open(f, right);
-        }
-        N::UnaryOp(_, inner) | N::Borrow(inner) => open(f, inner),
-        N::Aggregate { input, .. } => open(f, input),
-        N::VariantCtor { payload, .. } | N::NominalCtor { payload, .. } => open(f, payload),
-        N::Method { candidates, .. } => {
-            for c in candidates {
-                open(f, &c.function);
+            // The write target is a *use* of the binder that introduced the feed
+            // place / mutable variable, so it resolves like any variable.
+            N::Feed {
+                name_occurrence: _,
+                name,
+                value,
+                row: _,
+                site: _,
             }
-        }
-        N::List(elts)
-        | N::Tuple(elts)
-        | N::Arguments(elts)
-        | N::Compose(elts)
-        | N::Copair(elts)
-        | N::DisjointJoin(elts)
-        | N::Realized { legs: elts, .. } => {
-            for c in elts {
-                open(f, c);
+            | N::Define {
+                name_occurrence: _,
+                name,
+                value,
+            } => {
+                f(ScopedItem::VarRef(name));
+                open(f, value);
             }
-        }
-        N::Record(fields) => {
-            for entry in fields {
-                open(f, &entry.value);
-            }
-        }
-        N::ExprStmt { expr, body } => {
-            open(f, expr);
-            open(f, body);
-        }
-        // A block reads and writes the variables its capabilities name, through a call too.
-        N::Begin { body, .. } => {
-            for n in e
-                .capabilities
-                .known_set()
-                .into_iter()
-                .flat_map(|set| set.names())
-            {
-                f(ScopedItem::VarRef(n));
-            }
-            open(f, body);
-        }
-        // A type alias binds no value; its type is a type slot, reached by the
-        // caller's type walk.
-        N::LetType { body, .. } | N::Run { body, .. } => open(f, body),
 
-        // The write target is a *use* of the binder that introduced the feed
-        // place / mutable variable, so it resolves like any variable.
-        N::Feed {
-            name_occurrence: _,
-            name,
-            value,
-            row: _,
-            site: _,
-        }
-        | N::Define {
-            name_occurrence: _,
-            name,
-            value,
-        } => {
-            f(ScopedItem::VarRef(name));
-            open(f, value);
-        }
-
-        // As above, plus the key: a keyed write's key is an ordinary expression
-        // evaluated in the enclosing scope, so its free variables are uses too.
-        N::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => {
-            f(ScopedItem::VarRef(name));
-            if let Some(k) = key {
-                open(f, k);
+            // As above, plus the key: a keyed write's key is an ordinary expression
+            // evaluated in the enclosing scope, so its free variables are uses too.
+            N::MutWrite {
+                name_occurrence: _,
+                name,
+                key,
+                value,
+            } => {
+                f(ScopedItem::VarRef(name));
+                if let Some(k) = key {
+                    open(f, k);
+                }
+                open(f, value);
             }
-            open(f, value);
-        }
 
-        // ---- Binding nodes --------------------------------------------------
-        // A later parameter's type reads the parameters before it, and the body reads them
-        // all.
-        N::Lambda { params, body } => {
-            for (i, param) in params.iter().enumerate().skip(1) {
-                for ty in std::iter::once(&param.ty).chain(param.annotation_ty()) {
+            // ---- Binding nodes --------------------------------------------------
+            // A later parameter's type reads the parameters before it, and the body reads them
+            // all.
+            N::Lambda { params, body } => {
+                for (i, param) in params.iter().enumerate().skip(1) {
+                    for ty in std::iter::once(&param.ty).chain(param.annotation_ty()) {
+                        f(ScopedItem::TypeSlot {
+                            ty,
+                            binders: Binders::Params(&params[..i]),
+                        });
+                    }
+                }
+                under(f, body, Binders::Params(params));
+            }
+
+            // `bound_expr` or `init` sits outside the binder's scope; the binder scopes over
+            // `body`. A `MutDecl`'s seed cannot reference the variable it seeds.
+            N::Let {
+                binding,
+                bound_expr: e,
+                body,
+            }
+            | N::MutDecl {
+                binding,
+                init: e,
+                body,
+            } => {
+                open(f, e);
+                under(f, body, Binders::One(binding));
+            }
+
+            // Mutual recursion: the whole group is in scope throughout the group.
+            N::LetRec { bindings, body } | N::DefGroup { bindings, body } => {
+                let group = Binders::Group(bindings);
+                for (_, def) in bindings {
+                    under(f, def, group);
+                }
+                under(f, body, group);
+            }
+
+            // The source sits outside the loop; the position and target scope over `body`.
+            N::For {
+                position,
+                target,
+                iter,
+                body,
+            } => {
+                for ty in std::iter::once(&target.ty).chain(target.annotation_ty()) {
                     f(ScopedItem::TypeSlot {
                         ty,
-                        binders: Binders::Params(&params[..i]),
+                        binders: Binders::Position(position),
                     });
                 }
+                open(f, iter);
+                under(f, body, Binders::Loop(position, target));
             }
-            under(f, body, Binders::Params(params));
-        }
 
-        // `bound_expr` or `init` sits outside the binder's scope; the binder scopes over
-        // `body`. A `MutDecl`'s seed cannot reference the variable it seeds.
-        N::Let {
-            binding,
-            bound_expr: e,
-            body,
-        }
-        | N::MutDecl {
-            binding,
-            init: e,
-            body,
-        } => {
-            open(f, e);
-            under(f, body, Binders::One(binding));
-        }
-
-        // Mutual recursion: the whole group is in scope throughout the group.
-        N::LetRec { bindings, body } | N::DefGroup { bindings, body } => {
-            let group = Binders::Group(bindings);
-            for (_, def) in bindings {
-                under(f, def, group);
-            }
-            under(f, body, group);
-        }
-
-        // The source sits outside the loop; the position and target scope over `body`.
-        N::For {
-            position,
-            target,
-            iter,
-            body,
-        } => {
-            for ty in std::iter::once(&target.ty).chain(target.annotation_ty()) {
-                f(ScopedItem::TypeSlot {
-                    ty,
-                    binders: Binders::Position(position),
-                });
-            }
-            open(f, iter);
-            under(f, body, Binders::Loop(position, target));
-        }
-
-        N::Case {
-            scrutinee,
-            branches,
-            ..
-        } => {
-            if let Some(s) = scrutinee {
-                open(f, s);
-            }
-            for b in branches {
-                match &b.pattern {
-                    Some(p) => {
-                        let bound = Binders::One(&p.binding);
-                        under(f, &b.guard, bound);
-                        under(f, &b.body, bound);
-                    }
-                    None => {
-                        open(f, &b.guard);
-                        open(f, &b.body);
+            N::Case {
+                scrutinee,
+                branches,
+                ..
+            } => {
+                if let Some(s) = scrutinee {
+                    open(f, s);
+                }
+                for b in branches {
+                    match &b.pattern {
+                        Some(p) => {
+                            let bound = Binders::One(&p.binding);
+                            under(f, &b.guard, bound);
+                            under(f, &b.body, bound);
+                        }
+                        None => {
+                            open(f, &b.guard);
+                            open(f, &b.body);
+                        }
                     }
                 }
             }
-        }
 
-        N::Raise { value } => open(f, value),
-        N::Try { body, handlers } => {
-            open(f, body);
-            for h in handlers {
-                under(f, &h.body, Binders::One(&h.binding));
+            N::Raise { value } => open(f, value),
+            N::Try { body, handlers } => {
+                open(f, body);
+                for h in handlers {
+                    under(f, &h.body, Binders::One(&h.binding));
+                }
             }
-        }
 
-        // Post-planning `Transact`. A writer body is already point-free and receives its
-        // mutable variable snapshots positionally, so the keys are field labels rather than
-        // binders (see the module docs). A writer's source is under the names it reads
-        // earlier writers' item taps through.
-        N::Transact { keys, writers, .. } => {
-            for k in keys {
-                f(ScopedItem::KeyRef(&k.name));
-                open(f, &k.init);
-            }
-            for w in writers {
-                for k in w.read_keys.iter().chain(&w.write_keys) {
-                    f(ScopedItem::KeyRef(k));
+            // Post-planning `Transact`. A writer body is already point-free and receives its
+            // mutable variable snapshots positionally, so the keys are field labels rather than
+            // binders (see the module docs). A writer's source is under the names it reads
+            // earlier writers' item taps through.
+            N::Transact { keys, writers, .. } => {
+                for k in keys {
+                    f(ScopedItem::KeyRef(&k.name));
+                    open(f, &k.init);
                 }
-                if w.fed_back.is_empty() {
-                    open(f, &w.source);
-                } else {
-                    under(f, &w.source, Binders::Fed(&w.fed_back));
+                for w in writers {
+                    for k in w.read_keys.iter().chain(&w.write_keys) {
+                        f(ScopedItem::KeyRef(k));
+                    }
+                    if w.fed_back.is_empty() {
+                        open(f, &w.source);
+                    } else {
+                        under(f, &w.source, Binders::Fed(&w.fed_back));
+                    }
+                    open(f, &w.body);
                 }
-                open(f, &w.body);
             }
         }
-    }
+    })
 }
 
 /// One item of a node's scope structure, mutably — the `&mut` counterpart of
