@@ -4,6 +4,7 @@ mod column_value;
 mod column_view;
 mod extent;
 mod row_index;
+mod row_order;
 mod value;
 
 pub use column_value::*;

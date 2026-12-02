@@ -306,14 +306,24 @@ impl AggregateKind {
                 } else {
                     std::cmp::Ordering::Less
                 };
+                let mut candidates = start..end;
                 let mut chosen = None;
-                for i in start..end {
-                    let wins = match chosen {
-                        Some(best) => vs.compare_rows(i, vs, best) == Some(beyond),
-                        None if acc.is_empty() => true,
-                        None => vs.compare_rows(i, acc, 0) == Some(beyond),
-                    };
-                    if wins {
+                if acc.is_empty()
+                    && let Some(first) = candidates.next()
+                {
+                    assert!(
+                        vs.has_complete_row(first),
+                        "an extreme needs a complete input row"
+                    );
+                    chosen = Some(first);
+                }
+                for i in candidates {
+                    let ordering = match chosen {
+                        Some(best) => vs.compare_rows(i, vs, best),
+                        None => vs.compare_rows(i, acc, 0),
+                    }
+                    .expect("an extreme compares complete rows of one orderable type");
+                    if ordering == beyond {
                         chosen = Some(i);
                     }
                 }

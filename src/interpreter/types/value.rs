@@ -60,39 +60,6 @@ pub enum ValueOrder {
 }
 
 impl ValueOrder {
-    pub(super) fn compare_column_rows(&self, a: &Tile, i: usize, b: &Tile, j: usize) -> Ordering {
-        match (self, a, b) {
-            (ValueOrder::Natural, a, b) => a
-                .compare_rows(i, b, j)
-                .expect("two values of one orderable type compare"),
-            (
-                order,
-                Tile::Scalar(ColumnValue::Variants(x)),
-                Tile::Scalar(ColumnValue::Variants(y)),
-            ) => order.compare(&x[i], &y[j]),
-            (
-                ValueOrder::Fields(fields),
-                Tile::Record {
-                    fields: x,
-                    absent: left,
-                },
-                Tile::Record {
-                    fields: y,
-                    absent: right,
-                },
-            ) if left.is_empty() && right.is_empty() => {
-                for (field, order) in fields {
-                    let cmp = order.compare_column_rows(&x[field], i, &y[field], j);
-                    if !cmp.is_eq() {
-                        return cmp;
-                    }
-                }
-                Ordering::Equal
-            }
-            (order, a, b) => order.compare(&a.index_at(i), &b.index_at(j)),
-        }
-    }
-
     /// `a` against `b`, two payloads of the constructor this order was recorded for.
     pub fn compare(&self, a: &Value, b: &Value) -> Ordering {
         match (self, a, b) {
