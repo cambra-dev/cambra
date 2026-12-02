@@ -2657,7 +2657,7 @@ pub fn check_module(
                         if ty.is_unresolved() {
                             collect_type_errors(
                                 ty,
-                                at,
+                                Checked::Binder(at),
                                 Strictness::Strict,
                                 errors,
                                 &mut HashSet::new(),
@@ -3208,7 +3208,7 @@ fn collect_expr_errors(
 ) {
     collect_type_errors(
         &expr.ty,
-        &symbolic(expr),
+        Checked::Expr(expr),
         strictness,
         &mut NodeErrors::new(errors, expr.node_id()),
         seen_refinements,
@@ -3220,7 +3220,7 @@ fn collect_expr_errors(
             for param in params {
                 collect_type_errors(
                     &param.ty,
-                    param.name.base(),
+                    Checked::Binder(param.name.base()),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3231,7 +3231,7 @@ fn collect_expr_errors(
         TypedExprNode::Let { binding, .. } => {
             collect_type_errors(
                 &binding.ty,
-                binding.name.base(),
+                Checked::Binder(binding.name.base()),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3255,7 +3255,7 @@ fn collect_expr_errors(
                 if let Some(p) = &b.pattern {
                     collect_type_errors(
                         &p.binding.ty,
-                        p.binding.name.base(),
+                        Checked::Binder(p.binding.name.base()),
                         strictness,
                         &mut NodeErrors::new(errors, expr.node_id()),
                         seen_refinements,
@@ -3271,7 +3271,7 @@ fn collect_expr_errors(
             for (b, _) in bindings {
                 collect_type_errors(
                     &b.ty,
-                    b.name.base(),
+                    Checked::Binder(b.name.base()),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3284,7 +3284,7 @@ fn collect_expr_errors(
         TypedExprNode::For { target, .. } => {
             collect_type_errors(
                 &target.ty,
-                target.name.base(),
+                Checked::Binder(target.name.base()),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3313,16 +3313,35 @@ impl<'a> NodeErrors<'a> {
     }
 }
 
-/// Collect all holes and unresolved inference variables in `ty` into `errors`.
+/// What holds a type [`collect_type_errors`] checks: an expression, or a binder by its name. An
+/// error names it, rendering an expression symbolically.
 ///
-/// `context_sym` is the symbolic representation of the expression whose type
-/// is being checked, used as the context string in any error pushed.
+/// Rendered only where an error is built: rendering is linear in the expression's size, and the
+/// check visits every node of a tree, so rendering each node's expression up front costs the square
+/// of the tree's depth.
+#[derive(Clone, Copy)]
+enum Checked<'a> {
+    Expr(&'a Expr),
+    Binder(&'a str),
+}
+
+impl std::fmt::Display for Checked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Checked::Expr(e) => f.write_str(&symbolic(e)),
+            Checked::Binder(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Collect all holes and unresolved inference variables in `ty` into `errors`, each naming
+/// `checked`, what holds `ty`.
 ///
 /// `seen_refinements` breaks cycles through `Type::Refinement` predicates
 /// whose expression type slots contain the same refinement.
 fn collect_type_errors(
     ty: &Type,
-    context_sym: &str,
+    checked: Checked<'_>,
     strictness: Strictness,
     errors: &mut NodeErrors<'_>,
     seen_refinements: &mut HashSet<crate::ccl::PredicateId>,
@@ -3335,7 +3354,7 @@ fn collect_type_errors(
         // An output annotation's barrier is handled the same way.
         Type::Hole | Type::BarrierHole(_) | Type::SharedHole(_) => {
             errors.push(InferError::UnresolvedHole {
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             })
         }
         // A bounded annotation inference never normalized. Reported at every
@@ -3344,12 +3363,12 @@ fn collect_type_errors(
         // A surviving marker is reported once, not again for each type inside it.
         Type::BoundedHole(_) => {
             errors.push(InferError::UnresolvedBoundedHole {
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             });
             return;
         }
         Type::Infer(var) => panic!(
-            "the inference variable ?{} outlived its run at `{context_sym}`: a run closes every \
+            "the inference variable ?{} outlived its run at `{checked}`: a run closes every \
              variable it hands back",
             var.uid
         ),
@@ -3361,7 +3380,7 @@ fn collect_type_errors(
             if strictness.rejects_transients() {
                 errors.push(InferError::UnresolvedInfer {
                     id: *id,
-                    at: context_sym.to_string(),
+                    at: checked.to_string(),
                 });
             }
         }
@@ -3371,7 +3390,7 @@ fn collect_type_errors(
         Type::ChanDom(name, _) => {
             if strictness.rejects_transients() {
                 errors.push(InferError::Unsupported(format!(
-                    "channel domain chan({name}) survived channelize at `{context_sym}`"
+                    "channel domain chan({name}) survived channelize at `{checked}`"
                 )));
             }
         }
@@ -3386,18 +3405,18 @@ fn collect_type_errors(
         // A generalized family stays as its `Poly` does.
         Type::FamilyApp(app) if app.param.generalized => {}
         Type::Param(param) => errors.push(InferError::Unsupported(format!(
-            "type parameter `{}` survived inference at `{context_sym}`",
+            "type parameter `{}` survived inference at `{checked}`",
             param.spelling
         ))),
         Type::FamilyApp(app) => errors.push(InferError::Unsupported(format!(
-            "family parameter `{}` survived inference at `{context_sym}`",
+            "family parameter `{}` survived inference at `{checked}`",
             app.param.spelling
         ))),
         Type::Poly(poly) if poly.is_generalized() => {}
         // Reported once, like `BoundedHole`: its body and bounds are not walked.
         Type::Poly(_) => {
             errors.push(InferError::Unsupported(format!(
-                "polymorphic type `{ty}` survived inference at `{context_sym}`"
+                "polymorphic type `{ty}` survived inference at `{checked}`"
             )));
             return;
         }
@@ -3421,7 +3440,7 @@ fn collect_type_errors(
             // loudly rather than letting the wrong default ride downstream.
             debug_assert!(
                 !matches!(fun_kind, crate::ccl::ty::FunKind::Var(_)),
-                "unresolved FunKind::Var survived coalesce at `{context_sym}`"
+                "unresolved FunKind::Var survived coalesce at `{checked}`"
             );
         }
         // A product with no fields is `Unit` — the one empty-product type
@@ -3433,7 +3452,7 @@ fn collect_type_errors(
         Type::Tuple(elems) => {
             debug_assert!(
                 !elems.is_empty(),
-                "empty Tuple type at `{context_sym}`: the empty product is Unit \
+                "empty Tuple type at `{checked}`: the empty product is Unit \
                  (build products with Type::tuple)"
             );
         }
@@ -3452,7 +3471,7 @@ fn collect_type_errors(
             hole_for_undetermined(&mut open);
             errors.push(InferError::UnresolvedTupleWidth {
                 open: chl_type(&open),
-                at: context_sym.to_string(),
+                at: checked.to_string(),
             });
             return;
         }
@@ -3462,13 +3481,13 @@ fn collect_type_errors(
                     crate::ccl::subst::references_binder_within(t, k as u32)
                 }),
                 "a dependent tuple with no component reading an earlier one at \
-                 `{context_sym}`: it is the plain tuple (build with Type::dep_tuple)"
+                 `{checked}`: it is the plain tuple (build with Type::dep_tuple)"
             );
         }
         Type::Record(fields) => {
             debug_assert!(
                 !fields.is_empty(),
-                "empty Record type at `{context_sym}`: the empty product is Unit \
+                "empty Record type at `{checked}`: the empty product is Unit \
                  (build products with Type::record)"
             );
         }
@@ -3481,9 +3500,7 @@ fn collect_type_errors(
                     HistoryKind::Append => "feed place type survived channelize",
                     HistoryKind::Overwrite => "mutable place type survived the unified phase",
                 };
-                errors.push(InferError::Unsupported(format!(
-                    "{what} at `{context_sym}`"
-                )));
+                errors.push(InferError::Unsupported(format!("{what} at `{checked}`")));
             }
         }
         Type::Refinement(_, refinements) => {
@@ -3525,7 +3542,7 @@ fn collect_type_errors(
         | Type::DataSource(_)
         | Type::Txn => {}
     }
-    ty.walk_children(|c| collect_type_errors(c, context_sym, strictness, errors, seen_refinements));
+    ty.walk_children(|c| collect_type_errors(c, checked, strictness, errors, seen_refinements));
 }
 
 /// Check that the types in a fully-annotated expression tree are semantically
