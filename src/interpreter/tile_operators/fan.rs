@@ -701,11 +701,13 @@ impl ZipProducer {
                 // Preserve the skeleton's order. Complementary scalar releases can leave
                 // a flat pair present without any one arm holding every matched key.
                 let mut rows = std::borrow::Cow::Borrowed(skeleton_rows);
-                let mut seen: HashSet<_> = skeleton_rows.iter().collect();
+                let mut seen = None;
                 for (arm, paths) in arm_rows.iter().enumerate() {
                     if arm == skeleton_at || paths == skeleton_rows {
                         continue;
                     }
+                    let seen =
+                        seen.get_or_insert_with(|| skeleton_rows.iter().collect::<HashSet<_>>());
                     for path in paths {
                         if seen.insert(path) {
                             assert_eq!(
