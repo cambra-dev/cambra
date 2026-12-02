@@ -1541,6 +1541,30 @@ mod tests {
     use super::*;
     use crate::ccl::BaseType;
 
+    #[test]
+    fn entered_from_matches_entering_every_lexical_entry() {
+        let root = Telescope::empty();
+        let shared = root.extended(Name::raw("a"));
+        let left = shared.extended(Name::raw("b"));
+        let right = shared.extended(Name::raw("c"));
+        let deep = right.extended(Name::raw("b"));
+        let independent = Telescope::empty().extended(Name::raw("a"));
+        let scopes = [root, shared, left, right, deep, independent];
+
+        for site in &scopes {
+            for original in &scopes {
+                let mut entries: Vec<_> = original.iter().cloned().collect();
+                entries.reverse();
+                let expected = site.entered(entries);
+                let actual = site.entered_from(original);
+                assert!(
+                    actual.iter().eq(expected.iter()),
+                    "site {site:?}, original {original:?}"
+                );
+            }
+        }
+    }
+
     /// A telescope is a scope path: membership sees every enclosing entry, a
     /// shadowing binder is a separate entry, and extension shares the tail
     /// rather than copying it.
