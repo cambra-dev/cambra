@@ -5536,7 +5536,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let source = indoc! {r#"
         out = test_sink()
         for i in [1, 2]:
-            for q in map(["a" -> 1, "b" -> 2]):
+            for q in map(["a": 1, "b": 2]):
                 out << q
     "#};
     let written = |workers: usize| {

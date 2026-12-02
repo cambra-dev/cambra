@@ -395,8 +395,8 @@ two cases, which differ in whether the access goes through a `Ref`:
   binds an entry's halves with a tuple target, `for k, v in m`. The key is an expression without a
   one-line `match`, and a `forall … requires` type inside brackets is parenthesized, because both
   forms contain their own `:`.
-- **`->` is the field access through a `Ref` and the lambda's separator.** It is no longer the pair
-  arrow ([spec 2.4](../../../docs/chl-spec.md#24-atoms)). A lambda keeps `\x -> body`. The parse is
+- **`->` is the field access through a `Ref` and the lambda's separator.** A lambda keeps
+  `\x -> body`. The parse is
   unambiguous, because a lambda's binders are names and type annotations, and no type uses `->`.
 
 `to_mut` is a projection, not an ordinary function. Rule 2 of [The rules](#the-rules) forbids a
@@ -1538,9 +1538,9 @@ that land with it. Work not listed here is in [Future work](#future-work).
    `ReadCell(𝑝)` and `WriteCell(𝑝)` ([Footprints and elision](#footprints-and-elision)). Spec 8.2
    changes.
 4. **`Ref`, with reference counting.** `Ref::new`, `ref(x)`, `*` and `->` reach cells allocated at
-   run time, and `Pin` hands them outside the program ([Operations](#operations)). Map entries
-   become `k: v` first, which frees `->` (spec 2.4). The collector counts the `Ref`s stored in cells
-   and scans the roots, and a cycle in the type graph of cells is a compile error ([Garbage
+   run time, and `Pin` hands them outside the program ([Operations](#operations)). The collector
+   counts the `Ref`s stored in cells and scans the roots. A cycle in the type graph of cells is a
+   compile error ([Garbage
    collection](#garbage-collection)). Footprints name allocation sites, and a transaction that
    reads a `Ref` from a cell needs a reconnaissance step ([References read from
    cells](#references-read-from-cells)).
@@ -1561,7 +1561,7 @@ that land with it. Work not listed here is in [Future work](#future-work).
 | Transactional variables only at a module's top level | Root cells at the top level, and cells allocated with `Ref::new` anywhere a transaction is supplied |
 | A `Mut` argument written like a copy, with the call shape taken from the callee's type ([spec 9.6](../../../docs/chl-spec.md#96-qualified-references)) | `&x` at the call; an unmarked argument is always a copy |
 | `to_mut` inserted wherever a `Mut` is expected and a cell or a `Ref` is given | Inserted for a root cell named directly; a `Ref` is dereferenced with `*` or `->`, never implicitly |
-| `k -> v`, the pair arrow | `[k: v]` in a map literal or comprehension, `for k, v in m` in a loop, and the tuple `(k, v)` elsewhere; `->` is the field access through a `Ref` |
+| `->` separates a lambda's parameters from its body | `->` also accesses a field through a `Ref` |
 | `Mut(_, Txn)` parameters | `Ref(𝑉, 𝑅)` parameters, effects on captured cells, or a cell passed to a `Mut(𝑉)` parameter through `to_mut` |
 | `requires ReadTxn(x)`, `causes WriteTxn(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
 | `causes Append(x)` on a feed, from any module | `causes Append(x)` only from the feed's declaring scope ([Which contributions participate](#which-contributions-participate)) |
@@ -1591,12 +1591,9 @@ Proposals for the owners of each part.
   removed. A parameter's borrow mode is inferred from the body where it is not written. A method
   that takes `self: Mut(Self)` is called on a marked receiver, `&xs.push(v)`, where `&` binds
   tighter than `.` and `[ ]`. Prefix `&` leaves infix `&` (logical and) unchanged.
-- **[Spec 2.4](../../../docs/chl-spec.md#24-atoms) and the precedence table.** The pair arrow
-  is removed. A map literal is `[k: v, …]`, a map comprehension is `[k: v for …]`, and a loop over
-  entries binds `for k, v in m`. The note in spec 2.4 that records `[k: v, …]` as superseded is
-  reversed. `->` becomes a postfix operator beside `.`, the field access through a `Ref`, and
-  prefix `*` is the dereference, binding looser than the postfix operators. A lambda keeps
-  `\x -> body`.
+- **[Expression precedence](../../../docs/chl-spec.md#23-expression-precedence).** `->` becomes a
+  postfix operator beside `.` for field access through a `Ref`. Prefix `*` dereferences a `Ref`
+  and binds looser than the postfix operators. A lambda keeps `\x -> body`.
 - **[Spec 8.4](../../../docs/chl-spec.md#84-deferred-collections).** "Feeds are
   the second form of mutability" becomes: a feed is a deferred collection, an immutable place with
   no history ([Deferred collections](#deferred-collections)).

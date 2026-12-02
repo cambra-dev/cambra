@@ -8,7 +8,7 @@
 #
 # Example, a price that falls back to zero for an unknown item:
 #
-#     prices: Map(String, Int) = map(["tea" -> 3])
+#     prices: Map(String, Int) = map(["tea": 3])
 #
 #     def price(item: String) => Int:
 #         match prices[item]:

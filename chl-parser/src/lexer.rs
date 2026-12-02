@@ -228,9 +228,7 @@ pub enum Token {
     CaretEq,
     #[token("-=")]
     MinusEq,
-    /// Lambda body arrow `->`. Also the planned pair / map-entry arrow — `a -> b`
-    /// for a two-tuple, `[k -> v, …]` for a map literal (`docs/chl-spec.md`,
-    /// "2.4 Atoms").
+    /// Lambda body separator `->`.
     /// Two chars, so maximal munch takes it over `-` then `>`.
     #[token("->")]
     Arrow,

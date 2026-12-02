@@ -151,9 +151,8 @@ Key shape choices:
   Its operands are expressions; lowering validates their use as types.
   A `def` return annotation consumes its delimiter before this production runs, so its
   return type may itself contain `=>`.
-- `k -> v` constructs `Expr::Tuple`, the same node as `(k, v)`. No map-literal node is
-  introduced. Pair-arrow precedence places `k -> v if c else w` around the conditional
-  value, and `m << k -> v` feeds the pair. Chaining `->` reports a custom error.
+- In a list element, `k: v` constructs `Expr::Tuple`, the same node as `(k, v)`.
+  The same element parser serves lists and bracketed comprehensions.
 - `Expr::Feed` and `Stmt::Define` directly represent `<<` and `<<=`. They are not
   shift-operator variants requiring later reclassification.
 - **Type parameters are split out of the parameter list.** A capitalized `def` parameter is a
@@ -599,9 +598,7 @@ runs after them. An unrecovered grammar failure returns no AST. Recovery can ret
 containing `Expr::Error` or `Stmt::Error`. A `validate` rule can instead report a custom error while
 retaining an ordinary node; a nonempty error list does not imply that the AST contains a hole.
 
-For example, `parse_expression(file, "1 +")` has no AST, whereas
-`parse_expression(file, "1 -> 2 -> 3")`
-retains a pair node and reports that the pair arrow does not chain.
+For example, `parse_expression(file, "1 +")` has no AST.
 `is_ok()` requires both a value and no errors. `into_result()` rejects any recorded error;
 if both outputs are empty, it synthesizes a parse error at `0..0`.
 

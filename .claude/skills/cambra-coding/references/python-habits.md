@@ -17,7 +17,7 @@ rule.
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
-| `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is written `[k -> v]` `` |
+| `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is written `[k: v]` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
 | `s[0]` on a string | no string indexing; strings support `==` and `+` only | `Expected a function, found {String where …}` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
@@ -30,7 +30,7 @@ rule.
 | `class Bill:` and `Bill(bill_id="42")` | `type Bill = {bill_id: String}`, built with `Bill::new(bill_id="42")` and read with `b.extract().bill_id`; `type Shape:` with one constructor per line for several, each written `circle(Int)` or `rect(Int, Int)` and built `Shape::circle(2)` ([6.8 Nominal types and methods](../../../../docs/chl-spec.md#68-nominal-types-and-methods-decided)) | parse error |
 | `LIMIT = 3` | a capitalized name declares a type alias; name a constant in `snake_case` | `` `LIMIT` is capitalized, so `LIMIT = …` declares a type alias `` |
 | `xs: List[int] = [1, 2]` | `xs: List(Int) = box([1, 2])`; a literal is an `Array` until boxed (spec [7.4 `box`](../../../../docs/chl-spec.md#74-box)) | `Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)` |
-| `m: dict = {…}` as a `Map` | `box(map([k -> v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
+| `m: dict = {…}` as a `Map` | `box(map([k: v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
 | `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Mut(Map(String, Int), Txn) := empty_map()`. The annotation gives the key and value types, which `map([])` has none of | `Nothing determines the type of this expression` |
 | `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
 | `` `some(v) `` as an `Option` | `Option` is a nominal type: build `Option::some(1)`, `Option::none`; the variant `` `some(1) `` is a different type (spec [3.15 Variant constructors](../../../../docs/chl-spec.md#315-variant-constructors)) | `Type mismatch for the matched value: expected Option(…)` with a hint |
@@ -58,7 +58,7 @@ rule.
 | --- | --- | --- |
 | `total = 0` then `total = total + x` in a loop | `total := 0` then `total += x` (spec [8.1 Mutation](../../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)) | ``assignment to `total` is mutation: … `=` binds immutably`` |
 | a variable that should carry across iterations, first assigned inside the loop | declare it before the loop with `:=`. A `:=` inside a loop body introduces a variable that restarts each iteration ([4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration)); main refuses one in a loop that writes no variable declared outside it | `` `acc` is a mutable variable introduced inside a for-loop body, which is not supported `` |
-| `for k, v in m.items()`, `for k -> v in m` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values, so carry the key in the value (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note) | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
+| `for k, v in m.items()` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values, so carry the key in the value (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note) | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
 | `{k: sum(...) for k, g in groupby(...)}` | `[sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]`; the result is a map keyed by the group key (spec [7.2 `groupby`](../../../../docs/chl-spec.md#72-groupby)) | — |
 | `[[x] for x in xs]` | list literal elements are constants; build with a comprehension, e.g. `[(x, 1) for x in xs]` | ``a list element must be a constant, but this one varies with `x` `` |
 | `if k in m`, `x in xs` | `not m[k].is_none()`, or `sum([1 for y in xs if y == x]) > 0` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided) is `[Decided]`) | parse error at `in` |

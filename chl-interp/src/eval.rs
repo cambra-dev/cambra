@@ -3821,7 +3821,7 @@ mod tests {
         let why = refused(indoc! {"
             out = test_sink()
             r = try:
-                    for v in map([\"a\" -> 1, \"b\" -> 2]):
+                    for v in map([\"a\": 1, \"b\": 2]):
                         raise v
                     0
                 except Int as e:
@@ -4184,7 +4184,7 @@ mod tests {
     fn a_binder_pattern_binds_each_position() {
         let v = out(indoc! {r#"
             out = test_sink()
-            for k -> (_, v) in [(1, (0, 10)), (2, (0, 20))]:
+            for k, (_, v) in [(1, (0, 10)), (2, (0, 20))]:
                 out << k + v
             out << sum([a * b for a, b in [(1, 10), (2, 20)]])
         "#});

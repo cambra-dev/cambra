@@ -15,7 +15,7 @@ fn a_failed_projection_with_a_held_answer_reports_a_type_mismatch() {
     check_compile_error(
         indoc! {r#"
             def add(K, V: K => Type, W: K => Type, left: (k: K) |=> V(k), right: (k: K) |=> W(k)) => Int requires forall (k: K) (V(k) <: Int, W(k) <: Int, a: Addable(V(k), W(k)), a::Output <: Int):
-                sum([x + right[k]! for k -> x in left])
+                sum([x + right[k]! for k, x in left])
             add([1, 2], [3, 4])
         "#},
         "Type mismatch for projection `.0`",

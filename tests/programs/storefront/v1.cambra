@@ -29,9 +29,9 @@ Qty = {Int where _ >= 0}
 ItemPricing = {{price: Dollars, cost: Dollars} where _.price >= _.cost}
 
 catalog: Map(String, ItemPricing) = [
-    "tee-black" -> (price=25, cost=11),
-    "hoodie"    -> (price=60, cost=34),
-    "poster"    -> (price=10, cost=9),   # low margin: the discount clamps here
+    "tee-black": (price=25, cost=11),
+    "hoodie": (price=60, cost=34),
+    "poster": (price=10, cost=9),   # low margin: the discount clamps here
 ]
 
 # The type of catalog keys.
@@ -42,9 +42,9 @@ SKU = {String where _ in catalog.keys()}
 # so lookups are statically guaranteed to never miss.
 # Negative stock is prevented by the type checker on `Qty`.
 inventory: Mut(FullMap(SKU, Qty), Txn) := [
-    "tee-black" -> 500,
-    "hoodie"    -> 200,
-    "poster"    -> 1000,
+    "tee-black": 500,
+    "hoodie": 200,
+    "poster": 1000,
 ]
 
 import std::http
@@ -127,7 +127,7 @@ for req in order_reqs:
 for req in stats_reqs:
     with txn = begin():
         paid = orders.filter(\o -> o.time < txn::now())
-        revenue = [key -> sum([o.price for o in g])
-            for key -> g in groupby(paid, \o -> o.sku)]
+        revenue = [key: sum([o.price for o in g])
+            for key, g in groupby(paid, \o -> o.sku)]
 
     stats_resps[req.id] = revenue
