@@ -1412,7 +1412,7 @@ mod tests {
             let tag = crate::ccl::FieldKey::Name("sale".into());
             item = Tile::Union(TagMap::from_arms(vec![(
                 tag.clone(),
-                UnionArmTile {
+                UnionArm {
                     rows: vec![0],
                     tile: item,
                 },

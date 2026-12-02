@@ -6,13 +6,12 @@ use std::sync::PoisonError;
 
 use super::*;
 use crate::ccl::FieldKey;
+use crate::interpreter::live_keys;
 use crate::interpreter::operator_graph::value_at;
-use crate::interpreter::{UnionArmTile, live_keys};
 use crate::{
     ccl::TagMap,
     interpreter::{
-        ColumnValue, Consumer, Extent, Projection, SubscribeContext, UnionArm, Value,
-        shared_consumer,
+        Consumer, Extent, Projection, SubscribeContext, UnionArm, Value, shared_consumer,
     },
 };
 
@@ -235,11 +234,6 @@ impl UnionOperator {
                                         at.push(t.clone());
                                     }
                                 }
-                                Tiling::Scalar(Extent::Union(ts)) => {
-                                    if let Some(e) = ts.get(tag) {
-                                        at.push(Tiling::from_extent(e));
-                                    }
-                                }
                                 _ => return None,
                             }
                         }
@@ -408,11 +402,11 @@ fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
         (Tile::Union(arms), Tiling::Union(tilings)) => {
             let mut arms: std::collections::BTreeMap<_, _> = arms.into_iter().collect();
             Tile::Union(tilings.map(|tag, t| match arms.remove(tag) {
-                Some(arm) => UnionArmTile {
+                Some(arm) => UnionArm {
                     tile: restated_in(arm.tile, t),
                     ..arm
                 },
-                None => UnionArmTile {
+                None => UnionArm {
                     rows: Vec::new(),
                     tile: t.empty_at_no_rows(),
                 },
@@ -793,7 +787,7 @@ impl UnionProducer {
         // Build the discriminated-union domain column. Each arm occupies a
         // contiguous run of rows, in arm order.
         let mut next_row = 0usize;
-        let union_domain = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(
+        let union_domain = Tile::Union(TagMap::from_arms(
             self.tags
                 .iter()
                 .cloned()
@@ -804,7 +798,7 @@ impl UnionProducer {
                     (tag, UnionArm::new(rows, d))
                 })
                 .collect(),
-        )));
+        ));
         union_domain.debug_assert_union_invariants();
 
         // The arms' values stand one after another over the concatenated keys, in arm order
@@ -1809,7 +1803,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = tile else {
             panic!("a union of functions is a function");
         };
-        let Tile::Scalar(ColumnValue::Union(arms)) = *domain else {
+        let Tile::Union(arms) = *domain else {
             panic!("the union domain is a discriminated union, got {domain:?}");
         };
         let variants = arms.into_values();
@@ -2288,10 +2282,10 @@ mod tests {
                 BitSet::new(),
             )
         };
-        let empty = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+        let empty = Tile::Union(TagMap::from_arms(vec![(
             none.clone(),
             UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Units(1))),
-        )])));
+        )]));
         let payload = Tile::grouped(
             vec![0],
             Tile::Scalar(ColumnValue::UInts(vec![0])),
@@ -2301,7 +2295,7 @@ mod tests {
         );
         let present = Tile::Union(TagMap::from_arms(vec![(
             some.clone(),
-            UnionArmTile {
+            UnionArm {
                 rows: vec![0],
                 tile: payload,
             },

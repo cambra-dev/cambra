@@ -982,10 +982,7 @@ fn a_wrap_yields_a_union_column_of_one_arm() {
     );
     assert_eq!(
         out,
-        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("some"),
-            some
-        )])))
+        Tile::Union(TagMap::from_arms(vec![(tag("some"), some)]))
     );
 }
 
@@ -1012,10 +1009,7 @@ fn a_variant_constant_is_a_field() {
     );
     assert_eq!(
         field_of(&out, "b"),
-        &Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("none"),
-            none
-        )])))
+        &Tile::Union(TagMap::from_arms(vec![(tag("none"), none)]))
     );
 }
 
@@ -1102,7 +1096,7 @@ fn wrapping_int_to_uint_builds_a_uint_payload_column() {
     let out = fused
         .program
         .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])));
-    let Tile::Scalar(ColumnValue::Union(arms)) = out else {
+    let Tile::Union(arms) = out else {
         panic!("expected a union")
     };
     assert_eq!(
@@ -1134,17 +1128,11 @@ fn a_wrap_of_a_wrap_nests_union_columns() {
         .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
     let rows = || (0..n as usize).collect::<Vec<_>>();
     let inner = UnionArm::new(rows(), Tile::Scalar(ColumnValue::Ints((1..=n).collect())));
-    let inner = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-        tag("inner"),
-        inner,
-    )])));
+    let inner = Tile::Union(TagMap::from_arms(vec![(tag("inner"), inner)]));
     let outer = UnionArm::new(rows(), inner);
     assert_eq!(
         out,
-        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("outer"),
-            outer
-        )])))
+        Tile::Union(TagMap::from_arms(vec![(tag("outer"), outer)]))
     );
 }
 
@@ -1164,7 +1152,7 @@ fn a_wrap_of_a_product_holds_a_column_of_records() {
     let out = fused
         .program
         .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
-    let Tile::Scalar(ColumnValue::Union(arms)) = &out else {
+    let Tile::Union(arms) = &out else {
         panic!("expected a union column, got {out:?}")
     };
     let arm = arms.get(&tag("r")).expect("the `r` arm");
@@ -1214,10 +1202,7 @@ fn a_record_constant_holding_a_variant_is_a_field() {
     let none = UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Units(2)));
     assert_eq!(
         field_of(c, "b"),
-        &Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("none"),
-            none
-        )])))
+        &Tile::Union(TagMap::from_arms(vec![(tag("none"), none)]))
     );
     assert_eq!(
         field_of(&out, "d"),
@@ -1235,10 +1220,7 @@ fn a_wrap_over_no_rows_is_an_empty_union_column() {
         fused
             .program
             .eval(&Tile::Scalar(ColumnValue::Ints(Vec::new()))),
-        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("some"),
-            some
-        )])))
+        Tile::Union(TagMap::from_arms(vec![(tag("some"), some)]))
     );
 }
 
@@ -1302,7 +1284,7 @@ fn a_wrap_of_a_copied_union_holds_the_copy() {
         ),
     ]));
     let out = fused.program.eval(&column);
-    let Tile::Scalar(ColumnValue::Union(arms)) = &out else {
+    let Tile::Union(arms) = &out else {
         panic!("expected a union column, got {out:?}")
     };
     let arm = arms.get(&tag("w")).expect("the `w` arm");
@@ -1505,7 +1487,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
     let wide = records(vec![1, 3, 5, 3], Some(vec![7; rows]));
     let union = |payloads| {
         let arm = UnionArm::new((0..rows).collect(), payloads);
-        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(tag("r"), arm)])))
+        Tile::Union(TagMap::from_arms(vec![(tag("r"), arm)]))
     };
     for (kind, want) in [
         (CompareKind::Equals, vec![false, true, false, true]),

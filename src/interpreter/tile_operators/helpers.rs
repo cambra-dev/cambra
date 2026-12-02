@@ -12,8 +12,7 @@ use std::collections::HashMap;
 
 use super::{Predicate, Tile, TilePathStep, Tiling};
 use crate::interpreter::{
-    ColumnValue, Extent, FuncBinding, UnionArm, UnionArmTile, Value, bindings_are_list,
-    transform_hashmap_values,
+    ColumnValue, Extent, FuncBinding, UnionArm, Value, bindings_are_list, transform_hashmap_values,
 };
 
 /// A column of values as the tile [`Tiling::from_extent`] gives `extent`: each map value
@@ -82,15 +81,15 @@ pub(crate) fn open_collections(cells: &Tile, extent: &Extent) -> Tile {
         }
         // Each arm's payloads open into their own tile, over the rows carrying the arm.
         Extent::Union(arm_extents) if extent.holds_a_collection() => {
-            let Tile::Scalar(ColumnValue::Union(arms)) = cells else {
+            let Tile::Union(arms) = cells else {
                 panic!("a variant-valued column is a union column, got {cells:?}")
             };
             Tile::Union(arm_extents.map(|tag, arm_extent| match arms.get(tag) {
-                Some(arm) => UnionArmTile {
+                Some(arm) => UnionArm {
                     rows: arm.rows().to_vec(),
                     tile: open_collections(arm.values(), arm_extent),
                 },
-                None => UnionArmTile {
+                None => UnionArm {
                     rows: Vec::new(),
                     tile: Tiling::from_extent(arm_extent).empty_at_no_rows(),
                 },
@@ -301,9 +300,16 @@ pub(crate) fn materialize_collections(tile: Tile) -> Tile {
                     .collect(),
             ))
         }
-        Tile::Union(arms) => Tile::Scalar(ColumnValue::Union(arms.map(|_, arm| {
-            UnionArm::new(arm.rows.clone(), materialize_collections(arm.tile.clone()))
-        }))),
+        Tile::Union(arms) => Tile::Union(
+            arms.into_iter()
+                .map(|(tag, arm)| {
+                    (
+                        tag,
+                        UnionArm::new(arm.rows, materialize_collections(arm.tile)),
+                    )
+                })
+                .collect(),
+        ),
         other => panic!("materialize_collections: not a value-shaped tile: {other:?}"),
     }
 }
@@ -326,7 +332,9 @@ pub(crate) fn materialized_row(tile: Tile) -> Value {
 /// Open a fully materialized value. Nested collections are complete for every supplied row;
 /// a caller fetching only some source rows qualifies their completion by those fetched rows.
 pub(crate) fn column_value_to_tile(mut cv: Tile, tiling: &Tiling) -> Tile {
-    if let (Tile::Scalar(ColumnValue::Variants(rows)), Tiling::Record(_)) = (&mut cv, tiling) {
+    if let (Tile::Scalar(ColumnValue::Variants(rows)), Tiling::Record(_) | Tiling::Union(_)) =
+        (&mut cv, tiling)
+    {
         cv = Tile::from_values(std::mem::take(rows), &tiling.extent());
     }
     match tiling {
@@ -355,17 +363,17 @@ pub(crate) fn column_value_to_tile(mut cv: Tile, tiling: &Tiling) -> Tile {
             Tile::Record { fields, absent }
         }
         Tiling::Union(arm_tilings) => {
-            let Tile::Scalar(ColumnValue::Union(arms)) = cv else {
+            let Tile::Union(arms) = cv else {
                 panic!(
                     "column_value_to_tile: expected a union column for a union tiling, got {cv:?}"
                 );
             };
             Tile::Union(arm_tilings.map(|tag, tiling| match arms.get(tag) {
-                Some(arm) => UnionArmTile {
+                Some(arm) => UnionArm {
                     rows: arm.rows().to_vec(),
                     tile: column_value_to_tile(arm.values().clone(), tiling),
                 },
-                None => UnionArmTile {
+                None => UnionArm {
                     rows: Vec::new(),
                     tile: tiling.empty_at_no_rows(),
                 },
