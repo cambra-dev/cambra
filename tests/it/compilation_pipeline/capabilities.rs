@@ -181,8 +181,8 @@ fn clauses_of(code: &str, member: &str) -> String {
             t
     "},
     "total",
-    "requires r: Iterable(A), r::Elements <: C |=> D, r1: Addable(B ∨ Int, D), r1::Output <: B, \
-     Orderable(C, C)"
+    "requires r: Iterable(A), r::Elements <: D |=> E, r1: Addable(C, E), r1::Output <: B, \
+     Orderable(D, D), B <: C, Int <: C"
 )]
 #[case(
     indoc! {"

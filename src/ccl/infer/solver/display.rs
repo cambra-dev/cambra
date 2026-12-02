@@ -25,28 +25,11 @@ use super::simplify_type::simplify_type_pinning;
 use super::traits::TraitObligation;
 
 /// An inferred type written as the polymorphic type an annotation would state: a
-/// [`PolyType`] over declared parameters, as lowering writes one, with the joins and
-/// meets the notation cannot write recorded beside it.
+/// [`PolyType`] over declared parameters, as lowering writes one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferredPoly {
     /// The type. Without parameters it is its body alone.
     pub poly: PolyType,
-    /// The parameters that stand for a join or meet rather than for a variable. Each
-    /// occurs in [`poly`](Self::poly) where the join or meet stands, and is not one of
-    /// its parameters.
-    pub joins: Vec<Join>,
-}
-
-/// A join or meet the notation cannot write, which a diagnostic writes as its
-/// operands: `A ∨ Int`, `A ∨ B`, `A ∧ B`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Join {
-    /// The parameter standing where the join or meet does.
-    pub at: Rc<TypeParam>,
-    /// `true` for a join (at a positive position), `false` for a meet.
-    pub join: bool,
-    /// The parameters and the type that meet there.
-    pub operands: Vec<Type>,
 }
 
 impl InferredPoly {
@@ -55,56 +38,18 @@ impl InferredPoly {
         for t in self.poly.types_mut() {
             f(t);
         }
-        for join in &mut self.joins {
-            join.operands.iter_mut().for_each(&mut *f);
-        }
-    }
-
-    /// The text each join or meet is written as, given how a type is written.
-    pub fn join_texts(&self, mut write: impl FnMut(&Type) -> String) -> Vec<(TypeParamId, String)> {
-        self.joins
-            .iter()
-            .map(|j| {
-                let operands: Vec<String> = j.operands.iter().map(&mut write).collect();
-                (j.at.id, operands.join(if j.join { " ∨ " } else { " ∧ " }))
-            })
-            .collect()
     }
 }
 
 impl std::fmt::Display for InferredPoly {
-    /// In the checker's notation, as [`Display for Type`](Type) writes the `Poly`, with
-    /// each join or meet written as its operands.
+    /// In the checker's notation, as [`Display for Type`](Type) writes the `Poly`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let texts = self.join_texts(|t| t.to_string());
-        let mut shown = self.poly.clone();
-        // `Display for Type` writes a parameter by its spelling, so each join's stand-in
-        // is written as one spelled as its text, for this rendering only.
-        for t in shown.types_mut() {
-            replace_params(t, &|p| {
-                texts
-                    .iter()
-                    .find(|(id, _)| *id == p.id)
-                    .map(|(_, text)| Type::Param(TypeParam::declared(text.as_str())))
-            });
-        }
-        if shown.params.is_empty() {
-            write!(f, "{}", shown.body)
+        if self.poly.params.is_empty() {
+            write!(f, "{}", self.poly.body)
         } else {
-            write!(f, "{}", Type::Poly(Rc::new(shown)))
+            write!(f, "{}", Type::Poly(Rc::new(self.poly.clone())))
         }
     }
-}
-
-/// `ty` with each parameter `with` maps replaced.
-fn replace_params(ty: &mut Type, with: &impl Fn(&TypeParam) -> Option<Type>) {
-    if let Type::Param(p) = ty
-        && let Some(replacement) = with(p)
-    {
-        *ty = replacement;
-        return;
-    }
-    ty.walk_children_mut(|child| replace_params(child, with));
 }
 
 /// `ty` as a polymorphic type over its variables above `cutoff`, with a parameter
@@ -112,13 +57,11 @@ fn replace_params(ty: &mut Type, with: &impl Fn(&TypeParam) -> Option<Type>) {
 ///
 /// The variables are named `A`, `B`, … in order, skipping a spelling a type parameter
 /// in `ty` already has. The order puts each parameter after the ones its bound names,
-/// as a written `forall` must, and is otherwise the order of first appearance. A part
-/// the notation cannot write is a [`Join`]:
-///
-/// - `A ∨ Int` at a positive position, where a variable and a concrete type meet
-///   (`a if c else 1`), and `A ∨ B` where two variables do;
-/// - `A ∧ B` at a negative position, where two variables meet, and `A ∧ C` where a
-///   variable's second negative occurrence meets another upper bound than its first.
+/// as a written `forall` must, and is otherwise the order of first appearance. A join is a
+/// parameter its operands are stated below, after them: where a variable and a concrete type meet
+/// at a positive position (`a if c else 1`), `B` under `A <: B, Int <: B`. A meet is dually one
+/// stated below its operands: where two variables meet at a negative position, `C` under
+/// `C <: A, C <: B`.
 ///
 /// `None` when `ty` does not materialize, as [`coalesce_compact`] reports: the
 /// caller renders it the way it renders any type.
@@ -211,16 +154,25 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
         .order
         .iter()
         .map(|v| {
-            PolyParam::with_bound(
+            let mut param = PolyParam::with_bound(
                 names.param(*v),
                 match v {
                     Named::Var(_) | Named::Fresh(_) => names.bound(*v).map(|b| names.rename(b)),
-                    Named::Meet(_) => {
-                        unreachable!("a join or meet is not a parameter of its own")
-                    }
+                    Named::Meet(_) => None,
                 },
                 None,
-            )
+            );
+            // A join is the parameter its operands are stated below, `A <: B, Int <: B`, and a
+            // meet the one they are stated above.
+            if let Some((join, operands)) = names.meet_operands(*v) {
+                let stated = operands.into_iter().map(|t| (t, None)).collect();
+                if join {
+                    param.lower = stated;
+                } else {
+                    param.upper = stated;
+                }
+            }
+            param
         })
         .collect();
     let mut requires: Vec<Rc<TraitRequirement>> = Vec::new();
@@ -353,7 +305,6 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
             requires,
             body,
         },
-        joins: names.joins.into_inner(),
     })
 }
 
@@ -920,23 +871,21 @@ impl Parametrize<'_> {
                 .collect();
             match (content, quantified.as_slice()) {
                 (Some(_), _) if bipolar.is_empty() => return Some(()),
-                (Some(c), _) => self.mint(Placeholder::Meet(true, bipolar, Some(c))),
+                (Some(c), _) => self.meet(true, bipolar, Some(c)),
                 (None, [v]) => self.var(*v),
-                (None, _) => self.mint(Placeholder::Meet(true, quantified, None)),
+                (None, _) => self.meet(true, quantified, None),
             }
         } else {
             match (content, quantified.as_slice()) {
                 (Some(c), [v]) => match self.bounds.get(v) {
-                    Some(bound) if *bound != c => {
-                        self.mint(Placeholder::Meet(false, vec![*v], Some(c)))
-                    }
+                    Some(bound) if *bound != c => self.meet(false, vec![*v], Some(c)),
                     _ => {
                         self.bounds.insert(*v, c);
                         self.var(*v)
                     }
                 },
                 (None, [v]) => self.var(*v),
-                (c, _) => self.mint(Placeholder::Meet(false, quantified, c)),
+                (c, _) => self.meet(false, quantified, c),
             }
         };
         *ct = Self::param_position(placeholder);
@@ -956,6 +905,25 @@ impl Parametrize<'_> {
         let p = self.mint(Placeholder::Var(v));
         self.var_placeholders.insert(v, Rc::clone(&p));
         p
+    }
+
+    /// The placeholder of the join or meet of `vars` and `content`, one for each such join or
+    /// meet however many positions hold it, so it is one parameter.
+    fn meet(
+        &mut self,
+        join: bool,
+        mut vars: Vec<InferVarId>,
+        content: Option<Type>,
+    ) -> Rc<TypeParam> {
+        vars.sort();
+        vars.dedup();
+        let same = self.placeholders.values().find(|(_, p)| {
+            matches!(p, Placeholder::Meet(j, v, c) if *j == join && *v == vars && *c == content)
+        });
+        if let Some((p, _)) = same {
+            return Rc::clone(p);
+        }
+        self.mint(Placeholder::Meet(join, vars, content))
     }
 
     fn mint(&mut self, placeholder: Placeholder) -> Rc<TypeParam> {
@@ -979,8 +947,6 @@ struct Naming<'a> {
     /// The final parameter each named one becomes, minted once so every occurrence is
     /// the same parameter.
     params: std::cell::RefCell<HashMap<Named, Rc<TypeParam>>>,
-    /// The joins and meets [`rename`](Self::rename) has met, each once.
-    joins: std::cell::RefCell<Vec<Join>>,
     /// The variables standing for an associated type, each spelled as its member, `_::Output`,
     /// rather than with a letter ([`associated_members`]).
     members: HashMap<InferVarId, SmolStr>,
@@ -1018,7 +984,6 @@ impl<'a> Naming<'a> {
             order: Vec::new(),
             names: HashMap::new(),
             params: std::cell::RefCell::new(HashMap::new()),
-            joins: std::cell::RefCell::new(Vec::new()),
             members,
         }
     }
@@ -1030,7 +995,7 @@ impl<'a> Naming<'a> {
     }
 
     /// The parameters `ty` names, in order of first appearance: a join or meet names its
-    /// operands.
+    /// operands, then itself.
     fn mentioned(&self, ty: &Type) -> Vec<Named> {
         let mut found = Vec::new();
         visit_params(ty, &mut |p| found.push(p.id));
@@ -1044,6 +1009,8 @@ impl<'a> Naming<'a> {
                     if let Some(c) = content {
                         out.extend(self.mentioned(c));
                     }
+                    // A join or meet is a parameter its operands are stated beside, after them.
+                    out.push(Named::Meet(id));
                 }
                 None => {}
             }
@@ -1062,7 +1029,7 @@ impl<'a> Naming<'a> {
                 .position(|n| {
                     self.bound(*n).is_none_or(|bound| {
                         self.mentioned(bound).iter().all(|m| placed.contains(m))
-                    })
+                    }) && self.operands(*n).iter().all(|m| placed.contains(m))
                 })
                 .expect(
                     "bounds naming each other in a cycle are a recursive type, which \
@@ -1116,6 +1083,42 @@ impl<'a> Naming<'a> {
         }
     }
 
+    /// What a join or meet is stated beside, its operands, before renaming: the variables and
+    /// what the content names. Nothing for any other parameter.
+    fn operands(&self, named: Named) -> Vec<Named> {
+        let Named::Meet(id) = named else {
+            return Vec::new();
+        };
+        match self.st.placeholders.get(&id) {
+            Some((_, Placeholder::Meet(_, vars, content))) => {
+                let mut out: Vec<Named> = vars.iter().map(|v| Named::Var(*v)).collect();
+                if let Some(c) = content {
+                    out.extend(self.mentioned(c));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `named` is a join, `true`, or a meet, and its operands renamed, the types its
+    /// parameter is stated above or below. `None` for any other parameter.
+    fn meet_operands(&self, named: Named) -> Option<(bool, Vec<Type>)> {
+        let Named::Meet(id) = named else {
+            return None;
+        };
+        let Some((_, Placeholder::Meet(join, vars, content))) = self.st.placeholders.get(&id)
+        else {
+            return None;
+        };
+        let mut out: Vec<Type> = vars
+            .iter()
+            .map(|v| Type::Param(self.param(Named::Var(*v))))
+            .collect();
+        out.extend(content.iter().map(|c| self.rename(c)));
+        Some((*join, out))
+    }
+
     fn name(&mut self, named: Named) {
         if !self.order.contains(&named) {
             self.order.push(named);
@@ -1126,24 +1129,17 @@ impl<'a> Naming<'a> {
         self.names[&named].clone()
     }
 
-    /// The final parameter `named` becomes, minted once: a variable's or a fresh
-    /// position's spelled by its name, a join's or meet's spelled `_`, its text being
-    /// its [`Join`]'s.
+    /// The final parameter `named` becomes, minted once and spelled by its name.
     fn param(&self, named: Named) -> Rc<TypeParam> {
         if let Some(p) = self.params.borrow().get(&named) {
             return Rc::clone(p);
         }
-        let spelling = match named {
-            Named::Var(_) | Named::Fresh(_) => self.spelling(named),
-            Named::Meet(_) => SmolStr::new_static("_"),
-        };
-        let p = TypeParam::declared(spelling);
+        let p = TypeParam::declared(self.spelling(named));
         self.params.borrow_mut().insert(named, Rc::clone(&p));
         p
     }
 
-    /// `ty` with every placeholder replaced by the parameter it names, a join or
-    /// meet's recorded as a [`Join`].
+    /// `ty` with every placeholder replaced by the parameter it names.
     fn rename(&self, ty: &Type) -> Type {
         let mut out = ty.clone();
         self.rename_in(&mut out);
@@ -1159,21 +1155,7 @@ impl<'a> Naming<'a> {
                 Placeholder::Fresh(_) => Named::Fresh(p.id),
                 Placeholder::Meet(..) => Named::Meet(p.id),
             };
-            let fresh = !self.params.borrow().contains_key(&named);
-            let at = self.param(named);
-            if fresh && let Placeholder::Meet(join, vars, content) = placeholder {
-                let mut operands: Vec<Type> = vars
-                    .iter()
-                    .map(|v| Type::Param(self.param(Named::Var(*v))))
-                    .collect();
-                operands.extend(content.iter().map(|c| self.rename(c)));
-                self.joins.borrow_mut().push(Join {
-                    at: Rc::clone(&at),
-                    join: *join,
-                    operands,
-                });
-            }
-            *ty = Type::Param(at);
+            *ty = Type::Param(self.param(named));
             return;
         }
         ty.walk_children_mut(|child| self.rename_in(child));

@@ -1746,11 +1746,6 @@ pub(super) fn close_outputs(
         for ty in scheme.poly.types_mut() {
             ty.rewrite_held(&mut settler);
         }
-        for join in &mut scheme.joins {
-            for ty in &mut join.operands {
-                ty.rewrite_held(&mut settler);
-            }
-        }
     }
     for capability in top_level {
         capability.item.rewrite_held(&mut settler);

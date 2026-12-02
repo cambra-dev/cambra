@@ -1513,11 +1513,6 @@ fn run_once(
             for ty in scheme.poly.types() {
                 solve::assert_settled(ty, &mut seen);
             }
-            for join in &scheme.joins {
-                for ty in &join.operands {
-                    solve::assert_settled(ty, &mut seen);
-                }
-            }
         }
         for ty in &types {
             solve::assert_settled(ty, &mut seen);

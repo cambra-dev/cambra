@@ -4844,7 +4844,7 @@ belongs to the whole program.
   associated type: whether every instance its module reaches agreeing on one, as every
   `Addable(_, Int)` instance gives an `Int`, holds at every use. A type stated or printed without
   that agreement keeps the associated type open: `def inc(a): a + 1` prints as
-  `forall (A, B) A => B ∨ Int requires r: Addable(A, Int), r::Output <: B`.
+  `forall (A, B, C) A => C requires r: Addable(A, Int), r::Output <: B, B <: C, Int <: C`.
 - **[Open] — a trait as a member of a Module type.** A Module type names no trait, so a module
   reaches the traits of a module it takes as an argument only through an import.
 
@@ -4894,8 +4894,9 @@ pick: forall (T) (T, T) => T = first
   requirement, named where it has an associated type. The associated type is written where the
   type is that associated type alone, and otherwise bounded in the clause by what it is.
   `def add(a, b): a + b` prints as `forall (A, B) (A, B) => r::Output requires r: Addable(A, B)`.
-  A part of the type the notation cannot write, such as a parameter joined with another type, is
-  marked in the printed type (`A ∨ Int`), not dropped.
+  A join is a parameter its operands are stated below: `def pick(x, c): x if c else 1` prints
+  as `forall (A, B) (A, Bool) => B requires A <: B, {Int where _ == 1} <: B`. A meet is a
+  parameter its operands are stated above.
 
 #### A use that checks compiles
 
