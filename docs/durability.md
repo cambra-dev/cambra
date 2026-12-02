@@ -1040,7 +1040,10 @@ release that reaches a breaker or a root, or a borrow of a store. It runs betwee
 and then its state, or the changes to its state. Where the copy differs from the breaker's latest
 record, the end writes it as a batch. The end then resolves the token to the LSN of the batch
 that holds the copy. An end that cannot take the breaker exclusively defers the copy to the
-breaker's next copy or to the run's step.
+breaker's next copy or to the run's step. A breaker the run drops with a copy deferred is copied as
+it drops (`Capture::end_dropped`), and that copy resolves the deferred tokens. Recovery restores a
+dropped breaker from its latest record like any other breaker of the recompiled graph. Resolving its
+tokens without a copy would let a holder reclaim a region the recovered breaker still needs.
 
 A gate tags each release with the tokens of the operations it rests on: the operation that issued
 it, and for a fan-out's release upstream, the latest release through every slot and the store's
@@ -1061,7 +1064,9 @@ attempted. A writer record older than the store's would number a recovered propo
 count, and the recovered store would skip the proposal as attempted. So an operation on a group
 member leaves its token with the store, and the end of the store's next borrow copies the store and
 every member as one batch. Where a member is held elsewhere at that end, the copy waits for the next
-borrow or the run's step.
+borrow or the run's step. A store the run drops while tokens wait on its group ends one last borrow
+as it drops. That copy does not wait for a member's lock, so a member whose lock is held at the
+drop leaves the tokens unresolved.
 
 Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
 operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store

@@ -2740,14 +2740,34 @@ pub type BreakerHandle = Arc<BreakerCell<dyn BreakingProducer>>;
 ///
 /// [`Capture::touch`]: crate::interpreter::durability::Capture::touch
 // shared-state-ok: the lock of a `BreakerHandle`; no tile passes between operators through it.
-pub struct BreakerCell<T: ?Sized> {
+pub struct BreakerCell<T: BreakingProducer + ?Sized> {
     lock: RwLock<T>,
 }
 
-impl<T> BreakerCell<T> {
+impl<T: BreakingProducer> BreakerCell<T> {
     pub fn new(breaker: T) -> Self {
         Self {
             lock: RwLock::new(breaker),
+        }
+    }
+}
+
+/// A durable run copies the breaker as it drops where an operation deferred its copy
+/// ([`Capture::end_dropped`]). An unwind skips the copy: an operation a panic cuts short leaves
+/// its token unresolved too.
+///
+/// [`Capture::end_dropped`]: crate::interpreter::durability::Capture::end_dropped
+impl<T: BreakingProducer + ?Sized> Drop for BreakerCell<T> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        let breaker = self.lock.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(capture) = breaker.base().capture.clone() {
+            let breaker = breaker
+                .as_breaking_mut()
+                .expect("a breaker handle holds a breaker");
+            capture.end_dropped(breaker);
         }
     }
 }

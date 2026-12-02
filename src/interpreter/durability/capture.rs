@@ -402,14 +402,40 @@ impl Capture {
     }
 
     /// Whether an operation's copy of this breaker waits for a retry.
-    pub(super) fn deferred(&self) -> bool {
+    pub(crate) fn deferred(&self) -> bool {
         !self.last().deferred.is_empty()
+    }
+
+    /// Copy `breaker`, which the run is dropping, where an operation deferred its copy, and
+    /// resolve the deferred tokens to that record. `BreakerCell`'s drop calls it and holds the
+    /// breaker exclusively. After the drop no retry can take the breaker, so a token left
+    /// deferred would hold every release resting on it for good. A store's deferred tokens are its
+    /// group's, and the store's drop copies the group through a last borrow (`Store`'s drop).
+    ///
+    /// The copy is the record recovery restores the breaker from. The recompiled graph holds the
+    /// breaker at its key whether or not the run had dropped it. So a release the breaker issued
+    /// passes only once a durable record holds the state that the release rests on, as for a live
+    /// breaker.
+    pub(crate) fn end_dropped(self: &Arc<Self>, breaker: &dyn BreakingProducer) {
+        if !self.deferred() {
+            return;
+        }
+        debug_assert!(
+            self.group.get().is_none(),
+            "a member of a store's group defers to the store, and a store drops through its cell, \
+             never through a breaker handle"
+        );
+        self.write_copies(
+            vec![(self.clone(), copy_touched(self, breaker))],
+            Vec::new(),
+            Drain::Deferred,
+        );
     }
 
     /// Retry the copy of this breaker that an operation deferred: the run's step does, holding
     /// nothing else. A store's copy is its group's, which a borrow of the store ends with. A copy
     /// that still cannot take its breaker waits for the next step. A breaker the run has dropped
-    /// keeps its deferred tokens unresolved (the gaps in the `durability` module docs).
+    /// copied itself at its drop ([`end_dropped`](Self::end_dropped)).
     pub(super) fn retry(self: &Arc<Self>) {
         if let Some(group) = self.group.get() {
             debug_assert!(
@@ -1059,6 +1085,7 @@ mod tests {
 
     use super::{Capture, Recorded, Shared, all_covered, as_issued, current};
     use crate::interpreter::dispatcher::BreakerHandle;
+    use crate::interpreter::durability::gate::ReleaseGate;
     use crate::interpreter::durability::{CheckpointStore, MemoryStore, identity_of};
     use crate::interpreter::tile_operators::checkpoint::{decode, encode};
     use crate::interpreter::tile_operators::test_helpers::two_levels_of_ints;
@@ -1413,6 +1440,115 @@ mod tests {
         group.values[0].fetch_add(1, Ordering::SeqCst);
         drop(member);
         group.idle_borrow();
+    }
+
+    /// The state `capture`'s latest record holds.
+    fn recorded_value(capture: &Capture) -> u64 {
+        let Recorded::Breaker(recorded) = &capture.last().record else {
+            unreachable!("a counter's record is a breaker's")
+        };
+        let state = recorded
+            .state
+            .as_ref()
+            .expect("a whole copy keeps its state");
+        u64::from_le_bytes(state.as_slice().try_into().unwrap())
+    }
+
+    /// The handle of the breaker `reader` reads.
+    fn handle_of(reader: &dyn TileProducer) -> BreakerHandle {
+        let mut handle = None;
+        reader.visit_input_producers(&mut |_, breaker| {
+            handle = breaker
+                .base()
+                .breaker_handle
+                .clone()
+                .and_then(|handle| handle.upgrade());
+        });
+        handle.expect("the reader owns its breaker")
+    }
+
+    /// A gate over a counter's tiling holding a release that rests on the innermost operation.
+    fn gate_on_current() -> (ReleaseGate, TileGuard) {
+        let (_, tiling) = two_levels_of_ints();
+        let gate = ReleaseGate::new(tiling.clone(), tiling.empty_guard());
+        gate.issue(&tiling.universal_guard(), current());
+        (gate, tiling.universal_guard())
+    }
+
+    /// An operation on a shared breaker that another reader holds defers its copy. The run then
+    /// drops the breaker. The drop copies it, so the operation's token resolves to a record that
+    /// holds its change, and a gate passes on the release that rests on the token.
+    #[test]
+    fn dropping_a_breaker_resolves_the_tokens_deferred_on_it() {
+        let (store, shared) = shared();
+        let shared = Arc::new(shared);
+        let counter = Counter::over(Vec::new());
+        let value = counter.value.clone();
+        let reader = share_breaker(counter);
+        let handle = handle_of(&*reader);
+        let capture = {
+            let mut breaker = handle.write_untouched().unwrap();
+            let capture = capture(&shared, 0, &*breaker);
+            breaker.base_mut().capture = Some(capture.clone());
+            capture
+        };
+        let held = handle.read().unwrap();
+        let operation = super::begin(&*held).expect("the run captures the breaker");
+        value.fetch_add(1, Ordering::SeqCst);
+        let (gate, released) = gate_on_current();
+        operation.end_shared(&handle);
+        assert!(
+            capture.deferred(),
+            "the other reader's hold defers the copy"
+        );
+        drop(held);
+        drop(handle);
+        drop(reader);
+        capture.retry();
+        store.flush();
+        assert_eq!(
+            gate.durable(|token| shared.covered(token)),
+            Some(released),
+            "the dropped breaker's token resolves to a durable record"
+        );
+        assert_eq!(recorded_value(&capture), 1, "the record holds the change");
+    }
+
+    /// An operation on a store's member leaves its token with the store, and the group's copy
+    /// cannot take the member while another reader holds it. The run then drops the store. The
+    /// drop copies the group, so the token resolves.
+    #[test]
+    fn dropping_a_store_resolves_the_tokens_deferred_on_its_group() {
+        let Group {
+            store,
+            shared,
+            cell,
+            handles,
+            values,
+        } = Group::of(1);
+        let head = cell.read().base().capture.clone().unwrap();
+        let member = handles[0].write_untouched().unwrap().base().capture.clone();
+        let member = member.unwrap();
+        let held = handles[0].read().unwrap();
+        let operation = super::begin(&*held).expect("the run captures the member");
+        values[0].fetch_add(1, Ordering::SeqCst);
+        let (gate, released) = gate_on_current();
+        operation.end_shared(&handles[0]);
+        assert!(
+            head.deferred(),
+            "the held member keeps the group's copy waiting"
+        );
+        drop(held);
+        drop(handles);
+        drop(cell);
+        head.retry();
+        store.flush();
+        assert_eq!(
+            gate.durable(|token| shared.covered(token)),
+            Some(released),
+            "the dropped group's token resolves to a durable record"
+        );
+        assert_eq!(recorded_value(&member), 1, "the record holds the change");
     }
 
     /// A breaker whose state is a map from keys to counts over a collection of ints, and whose

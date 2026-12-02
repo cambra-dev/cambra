@@ -27,7 +27,11 @@
 //! tags each release with the tokens of the operations it rests on, and the step passes on to each
 //! holder the releases whose tokens resolve to durable LSNs. So no holder reclaims a region
 //! that a breaker's or a root's release reached before a durable batch holds that breaker's or
-//! root's record.
+//! root's record. An end that cannot take its breaker exclusively defers the copy, and the step
+//! retries it. A breaker the run drops with a copy deferred is copied as it drops, and a store
+//! with tokens waiting on its group ends one last borrow as it drops
+//! ([`Capture::end_dropped`]). Recovery restores a dropped breaker from its latest record like any
+//! other, so a release it issued passes only once a durable record holds that breaker's copy.
 //!
 //! A store and the breakers beneath it, down to the next store, are one group, written as one
 //! batch. A breaker's state can change with no release: a transaction writer numbers its proposals
@@ -167,8 +171,9 @@
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
 //!   breaker's or root's release covers it, a recovered holder keeps the region until a later
 //!   release does: for a `Converse`, its first release after a pull that reads the region.
-//! - An operation on a breaker that the run has dropped since it deferred its copy leaves its
-//!   token unresolved, so a gate holding a release that rests on it holds it for good.
+//! - A store's drop copies its group without waiting for a member's lock. Where a member's lock
+//!   is held at that moment, the tokens waiting on the group stay unresolved, and a gate holding a
+//!   release that rests on one holds it for good.
 //! - A copy encodes each breaker that something touched since its last copy, and each group member
 //!   that another producer owns, to compare it with its latest record ([`Capture::touch`]). A touch
 //!   does not mean a change: taking a breaker handle's lock touches the breaker, and any use of the
@@ -643,7 +648,21 @@ pub(crate) fn touch(base: &ProducerBase) {
 /// Gate `breaker`'s publication where it is a transaction store with no gate yet
 /// ([`BreakingProducer::gate_publication`]), and touch it where this installs a gate.
 fn gate_publication(breaker: &mut dyn BreakingProducer) -> Option<Arc<PublicationGate>> {
+    let ungated = breaker.publishes_ungated();
     let publication = breaker.gate_publication();
+    // The step's check of a store reads `publishes_ungated`, so it agrees with what
+    // `gate_publication` installs.
+    debug_assert_eq!(
+        ungated,
+        publication.is_some(),
+        "a breaker publishes ungated exactly where it installs a publication gate: {}",
+        breaker.name()
+    );
+    debug_assert!(
+        !breaker.publishes_ungated(),
+        "a gated breaker publishes through its gate: {}",
+        breaker.name()
+    );
     if publication.is_some() {
         touch(breaker.base());
     }
