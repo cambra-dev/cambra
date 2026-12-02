@@ -1904,9 +1904,11 @@ is present with an empty changelog. Two consequences follow. A key carries its o
 where one shared codomain could only name the union of what the keys hold. And two renders of one
 store carry the same fields, which is what lets `merge` append them field by field.
 
-A key's tiling is `Tiling::Scalar` of its value extent, so each change holds the key's whole value
-as one cell, a collection included. A collection's entries do not yet stand as a level beneath the
-change (`TODO(store-key-levels)`).
+A key's changelog holds one scalar cell per write. A collection-valued key uses a tagged cell
+that holds either a replacement or entry edits. An entry edit sets or removes a binding.
+Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
+the edits over the latest replacement or the seed. Entry validation searches backward for the
+requested key and ends at the first edit of that entry, a replacement, or the seed.
 
 A proposal's `reads` and `writes` ride one `map_to_value` cell each, and their key sets vary
 from one decision to the next. A write set holds every carry key of the store consuming it and
@@ -2355,15 +2357,15 @@ and runs the slices together, so that slot's tiling is the source's own (`source
 `column_of_rows`). Deriving it from the item's extent instead reads a record of columns as one
 column of records, which is a store read's rule and not a source's.
 
-A body's writes go the other way, because a store holds each key's value as one cell per change
-([One changelog per key](#one-changelog-per-key)). A keyed write's `insert` takes the level, at
-any depth, and the payload materializes where it becomes the decision's value
-(`FunctionDef::apply_tile`, `materialize_collections`). The written value reopens into the shape
-the collection's values take, so the rebuilt level is one gather over the collection's entries
-followed by the written ones, and a keyed write costs the size of the whole collection. An
-accumulator's seed and the stand-in an absent snapshot slot takes are values for the same reason,
-read out of the row their producer delivered (`materialized_row`). A collection's entries standing
-as a level beneath each change would make a keyed write one entry (`TODO(store-key-levels)`).
+A keyed write's `insert` takes the collection level. It gathers the previous entries and the
+written entry into a new level (`FunctionDef::apply_tile`), which the writer materializes for its
+decision. The proposal carries the whole collection, and `StoreChange::between_entries` diffs it
+against the snapshot to the edits the commit engine stores in the changelog (see
+[One changelog per key](#one-changelog-per-key)). So the changelog holds one edit per write while
+the writer still pays for the size of the whole collection: a keyed write costs the size of the
+collection. A seed and a proposal snapshot carry the whole collection as well. Carrying a
+collection's entries as a level beneath the writer's inputs and outputs would make a keyed write
+one entry (`TODO(store-key-levels)`).
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
@@ -2652,19 +2654,32 @@ store, so it passes on a row's release only once that row's value is released wh
 (`through_shared_levels`).
 
 **A reclaim keeps the carry source a live position reads.** For each key the entry kept from the
-released prefix is its latest write at or below the boundary, and it is kept only where some
-position can still fold back to it:
+released prefix is the prefix folded to one replacement (`CommitEngine::gc_released_prefix`), and
+it is kept only where some position can still fold back to it:
 
-- where the key has no write above the boundary, since every later position reads this entry,
+- where the key has no change above the boundary, since every later position reads this entry,
   including positions the store has not run yet; or
-- where the earliest live position lies below the key's next write above the boundary.
+- where the key's next change above the boundary is a replacement and the earliest live position
+  lies below it; or
+- where the key's next change above the boundary is an entry edit, which folds over whatever
+  stands beneath it, so the prefix is always kept.
 
-Otherwise every live position reads a write of its own and the entry goes. Keeping each key's
-latest write overall instead is wrong: a key written at positions 1 and 5 and released through 3
-still answers position 4 from the write at 1, and without it position 4 folds back to the seed, a
-value the recurrence never held there. The drive, and the current slot a flat `StoreFinalRead` reads
-through, both release through the frontier, and the read then folds at it, which the first case
-keeps safe.
+Otherwise every live position reads a change of its own and the entry goes. The kept entry is
+a replacement holding the folded value, not a copy of the prefix's latest write: for a scalar the
+two are the same value, and for a collection the fold of the prefix's replacements and edits is
+what the later positions read. Keeping each key's latest write overall instead is wrong: a key
+written at positions 1 and 5 and released through 3 still answers position 4 from the write at 1,
+and without it position 4 folds back to the seed, a value the recurrence never held there. The
+drive, and the current slot a flat `StoreFinalRead` reads through, both release through the
+frontier, and the read then folds at it, which the first case keeps safe.
+
+The replacement is stored at the position of the prefix's last change, so a reclaim rewrites the
+cell at a position that already has one: an edit there becomes a replacement. That is the one place
+a producer changes a value at a known position, an exception to the rule in
+`src/interpreter/CLAUDE.md`, and it is sound because the fold at every position still live is
+unchanged. It is also why `completion_view` checks a store's changelogs by their positions and by
+the folded value at each, and not by their cells: two renders of one store, before and after a
+reclaim, agree on those and may differ in the cells.
 
 **A reclaim trims the domain and leaves the frontier.** A release says a position will not be read
 at again, not that the store never ran it, and where each row has got to is its own entry of the

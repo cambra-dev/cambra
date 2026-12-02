@@ -807,15 +807,37 @@ fn sorted_store_keys(store: &Tile) -> Vec<&SmolStr> {
     names
 }
 
-/// Store key `name`'s changelog as `[position ↦ value, …]`.
+/// Store key `name`'s changelog as `[position ↦ change, …]`: a change is the value written, or
+/// for a collection's entry edit its puts and removals, `edit(+k ↦ v, -k)`, as the changelog
+/// holds it and not the collection it folds to.
 fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
+    use crate::interpreter::store_change::StoreChange;
     let (positions, values) = store
         .store_changelog(name)
         .unwrap_or_else(|| unreachable!("{name} is one of the store's own keys"));
     write_entries(0..positions.len(), out, |j, out| {
         write_cell(positions, j, out)?;
         out.write_str(" ↦ ")?;
-        write_position(values, j, out)
+        let cell = values.index_at(j);
+        if !StoreChange::encoded(&cell) {
+            return write_position(values, j, out);
+        }
+        match StoreChange::from_tile(cell) {
+            StoreChange::Replace(value) => write!(out, "{value}"),
+            StoreChange::Entries(edits) => {
+                out.write_str("edit(")?;
+                for (n, (key, value)) in edits.iter().enumerate() {
+                    if n > 0 {
+                        out.write_str(", ")?;
+                    }
+                    match value {
+                        Some(value) => write!(out, "+{key} ↦ {value}")?,
+                        None => write!(out, "-{key}")?,
+                    }
+                }
+                out.write_str(")")
+            }
+        }
     })
 }
 
@@ -1233,6 +1255,53 @@ mod tests {
         probes.observe(None, 1, "Sink#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(values(reading), vec!["(acc: [u0 ↦ \"a\", u2 ↦ \"b\"])"]);
+    }
+
+    /// A collection's changelog shows each change as it is stored: a replacement as the
+    /// collection it writes, an entry edit as its puts and removals, not the map it folds to.
+    #[test]
+    fn a_collection_changelog_renders_its_edits() {
+        use crate::interpreter::store_change::StoreChange;
+        use crate::interpreter::types::{BaseType, Extent};
+        let map = Extent::Function {
+            domain: Box::new(Extent::Base(BaseType::Int)),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        let int_map = |pairs: &[(i64, i64)]| {
+            Value::Function(
+                pairs
+                    .iter()
+                    .map(|(k, v)| crate::interpreter::types::FuncBinding {
+                        input: Value::Int(*k),
+                        output: Value::Int(*v),
+                    })
+                    .collect(),
+            )
+        };
+        let changes = [
+            StoreChange::Replace(int_map(&[(0, 10), (1, 20)])),
+            StoreChange::Entries(vec![
+                (Value::Int(2), Some(Value::Int(30))),
+                (Value::Int(0), None),
+            ]),
+        ];
+        // The changelog's cell tiling, as `Tiling::store_state` derives it.
+        let cells = Tile::from_values(
+            changes.iter().map(|c| c.to_tile(&map)).collect(),
+            &crate::interpreter::tiling::Tiling::cells(StoreChange::extent(&map)).extent(),
+        );
+        let store = one_key_store("m", vec![0, 1], cells, Some(1), false);
+
+        let mut probes = ProbeTable::with_defaults();
+        probes.observe(None, 1, "Commit#1", &store, &unreleased());
+        let reading = newest(&probes, None, 1);
+        assert_eq!(
+            reading.rows[0].value,
+            format!(
+                "[u0 ↦ {}, u1 ↦ edit(+2 ↦ 30, -0)]",
+                int_map(&[(0, 10), (1, 20)])
+            ),
+        );
     }
 
     #[test]

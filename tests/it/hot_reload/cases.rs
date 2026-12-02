@@ -5265,3 +5265,37 @@ fn tuple_cell_state_is_inherited_and_loaded_as_one_tuple() {
         .expect("load the retired cell at its declared tuple type");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
 }
+
+/// A map cell whose commits are entry edits hands over the map its edits fold to.
+#[test]
+fn map_cell_entry_edits_are_inherited_and_loaded_as_one_map() {
+    let original = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        with begin():
+            stock[2] := 22
+        sum(await_final(stock))
+    "#};
+    let fewer_writers = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        sum(await_final(stock))
+    "#};
+    let load = indoc! {r#"
+        @LoadFrom(stock)
+        old: Map(Int, Int)
+        sum(old)
+    "#};
+    let mut ctx = GlobalContext::default();
+    let mut live =
+        LiveProgram::start_text(&mut ctx, original, &no_main).expect("start the map cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+    live.reload_text(&mut ctx, MAIN_BRANCH, fewer_writers, &no_main)
+        .expect("inherit the map after removing an entry writer");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+    live.reload_text(&mut ctx, MAIN_BRANCH, load, &no_main)
+        .expect("load the retired map cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+}
