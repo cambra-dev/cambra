@@ -1688,9 +1688,23 @@ home, which is the solver that minted it and the variable's slot in that solver'
 run learns is the state at that slot: an inference variable's bounds, trait watches and
 suspensions, a funkind variable's facts, a barrier variable's bounds, and a capability variable's
 capabilities, the edges into it and its upper bounds. A function that records takes `&mut Solver`,
-and so does one that resolves a type or a capability variable, which records as it reads: a
-suspension, a funkind variable's binder ids, a memoized answer. A read that records nothing takes
-`&Solver`.
+and so does one that resolves a type or a capability variable, which can record as it reads: a
+suspension, a funkind variable's binder ids. A read that records nothing takes `&Solver`.
+
+Every write to state a cached answer reads goes through an accessor that moves that state's count
+of facts: a solver variable's `Solver::var_state_mut`, through its sort's `Recorded::note_write`,
+`Solver::funkind_names_mut` for the binder names a funkind variable settles on, and
+`Solver::capability_run_mut` for the run's own record of capabilities (`state::Revisions`). No
+write is counted by a line of its own beside it. A cached answer records the revision of each kind of
+state it reads. The solver reuses the answer while those revisions hold. A funkind variable's
+resolution reads only funkind state (`Solver::funkind_revision`). Its binder positions and a
+component's names also read the binder names (`Solver::funkind_names_revision`). Capability
+resolution reads capability state and funkind state because an edge's filter can depend on a kind
+being data. It reads inference and barrier state because bounds and catches compare exception and
+position types. It also reads the run's capability record, including whether the exception types a
+`try` reads are settled (`Solver::capability_revision`). A funkind variable's resolution survives
+every capability write. Each cache entry (`state::Stamped`) carries the revisions taken before
+computing its answer. Storing an entry through `&Solver` leaves the revisions unchanged.
 
 Bounds and watches form cycles. A bound names another variable, and a variable watches an obligation
 whose output type names a variable. Each cycle runs through the solver's tables rather than through
@@ -4015,18 +4029,17 @@ Freshening preserves an obligation's operand separately from the watches propaga
 only if the original variable was that operand. Redelivery reads the copied operand's bounds in
 its own frame.
 
-A kind-component walk tracks visited kind identities in a hash set while retaining discovery
-order in its result. Each related kind is tested once per edge rather than against every kind
-already reached.
-The component is cached at the current kind-fact count through weak references. Its binder names
-are cached separately at the name-allocation count, so a new binder is visible without changing
+A kind-component walk tracks visited kind identities in a hash set while retaining discovery order
+in its result. Each related kind is tested once per edge rather than against every kind already
+reached. The component is cached at the current funkind revision through weak references. Its binder
+names are cached separately at the binder-name revision, so a new binder is visible without changing
 a kind edge. A content query that already finds a mapped term name, or whose content reads no
 witness, need not enumerate those binder names.
 
 Witness-position lookups cache the position of each reachable binder, including binders on
 concrete sum bounds and on originals a kind was copied from. Collection preserves the lookup's
-existing depth-first precedence and visits each kind identity once. Both the kind-fact and
-name-allocation counts invalidate the cache, including negative lookups. A freshened kind
+existing depth-first precedence and visits each kind identity once. Both the funkind and
+binder-name revisions invalidate the cache, including negative lookups. A freshened kind
 starts without its original's cache.
 
 ### Implementation limits
