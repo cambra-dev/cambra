@@ -1008,9 +1008,9 @@ fn key_go(
                 match ctx.walk.exit(&acc, uniform) {
                     Exit::Done { index, memoizable } => break (acc, index, memoizable),
                     Exit::Rerun => {}
-                    Exit::Unsettled => panic!(
+                    Exit::Unsettled { limit } => panic!(
                         "a specialization key's values round a cycle of bounds did not settle \
-                         in the allowed rounds"
+                         in {limit} rounds"
                     ),
                 }
             };

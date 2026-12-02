@@ -32,9 +32,8 @@
 //! unchanged ([`ComponentWalk::exit`]'s caller says which keys are). In a component of uniform
 //! keys every member reaches every contribution the root's first round merged and adds
 //! nothing. The second round starts every back edge from the root's value, so each member's
-//! value holds all of it. The second round checks those values against the seed. They are each member's
-//! own merge rather than a copy of the root's: a merge that records which contribution it met
-//! first records the member's own first.
+//! value holds all of it. The second round checks each member's own merge against the seed. A
+//! merge that records which contribution it met first keeps that member's first contribution.
 //!
 //! A back edge through a structural intermediary is a recursive type rather than a cycle of
 //! one value, and the walk does not iterate over it: the caller answers it with a placeholder
@@ -79,7 +78,7 @@ pub(super) enum Exit {
     Rerun,
     /// The key is the root of a cyclic component still changing after the walk's bound on
     /// rounds. Its members' values are discarded.
-    Unsettled,
+    Unsettled { limit: usize },
 }
 
 /// The state of one walk ([`self`](self)).
@@ -88,7 +87,9 @@ pub(super) struct ComponentWalk<K, V, C = ()> {
     frames: Vec<Frame<K>>,
     expanding: HashMap<K, (usize, usize)>,
     /// The contexts in which a variable has been expanded. Interned per variable because
-    /// substitutions have equality but no hash.
+    /// substitutions have equality but no hash. Entering a key scans its contexts, so entering
+    /// one key under N distinct contexts takes O(N²) comparisons. Context IDs must stay stable
+    /// across rounds while an open component can still refer to them.
     contexts: HashMap<K, Vec<C>>,
     /// Finished keys in open components, in entry order, each with whether it is uniform:
     /// Tarjan's stack.
@@ -256,7 +257,8 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
         *rounds += 1;
         // A contribution can cross only one back edge per round. A long component
         // needs its own length in rounds before the bound on additional rounds applies.
-        let unsettled = !settled && *rounds >= self.max_rounds.saturating_add(members.len());
+        let limit = self.max_rounds.saturating_add(members.len());
+        let unsettled = !settled && *rounds >= limit;
         let settles = if settled {
             Status::Final
         } else {
@@ -282,7 +284,7 @@ impl<K: Clone + Eq + Hash, V: Clone + PartialEq, C: Clone + PartialEq> Component
         if settled {
             Exit::Done { index, memoizable }
         } else if unsettled {
-            Exit::Unsettled
+            Exit::Unsettled { limit }
         } else {
             Exit::Rerun
         }
@@ -339,7 +341,7 @@ mod tests {
                         return value;
                     }
                     Exit::Rerun => {}
-                    Exit::Unsettled => panic!("the toy graph's values settle"),
+                    Exit::Unsettled { .. } => panic!("the toy graph's values settle"),
                 }
             }
         }

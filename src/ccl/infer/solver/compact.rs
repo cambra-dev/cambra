@@ -4435,9 +4435,9 @@ fn compact_go_inner(
                         memoizable: complete,
                     } => break (bound, index, complete),
                     Exit::Rerun => {}
-                    Exit::Unsettled => panic!(
+                    Exit::Unsettled { limit } => panic!(
                         "compaction's values round a cycle of bounds did not settle in \
-                         the allowed rounds"
+                         {limit} rounds"
                     ),
                 }
             };
