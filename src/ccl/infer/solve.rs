@@ -353,10 +353,6 @@ struct Plan {
     /// The nodes whose walk the write pass ended at the node, having reported why: the stamp
     /// pass ends there too.
     stopped: std::collections::HashSet<NodeId>,
-    /// The tags each `match` pinned an unreachable payload for, by its node, which the stamp
-    /// pass checks against the scrutinee's resolved type. Debug builds only.
-    #[cfg(debug_assertions)]
-    pinned_tags: HashMap<NodeId, Vec<Label>>,
 }
 
 /// What the write pass did for one use of a generalized binding ([`Plan::uses`]).
@@ -641,8 +637,8 @@ fn with_shadows<R>(
 /// [`coalesce_node`]). The pin is recorded on the variable, not merely on the binding
 /// slot, so the scrutinee and enclosing function types observe it too.
 ///
-/// Returns whether a pin was recorded. After resolving the scrutinee, call
-/// `assert_pinned_tags_are_unreachable` to check the reachability premise in debug builds.
+/// Returns whether a pin was recorded. Call `assert_pinned_payloads_received_no_value` after
+/// the `match`'s pins to check the premise in debug builds.
 /// Choice order and bound-resolution requirements are specified in
 /// `src/ccl/design/type-inference.md`, "An unobservable arm payload is pinned to
 /// what its uses require".
@@ -2271,32 +2267,39 @@ fn assert_resolves_in_scope(v: &crate::ccl::InferVar, resolved: &Type) {
     );
 }
 
-/// Hold [`pin_unobservable_arm_payload`] to its premise: a tag it pinned is one the
-/// scrutinee cannot carry.
+/// Hold [`pin_unobservable_arm_payload`] to its premise: no value reached a payload it pinned.
 ///
-/// A pinned payload on a tag the scrutinee carries would mean the width rule's
-/// `scrut.cᵢ <: αᵢ` edge went missing. That failure is silent without this check: the
-/// pin supplies a type either way, so the arm's binder ends up with the wrong one.
-/// Checked here rather than inside the pin because it reads the scrutinee's resolved
-/// tags, and the pin precedes the scrutinee's walk.
+/// The width rule's `scrut.cᵢ <: αᵢ` edge carries a value at the scrutinee's payload for tag `cᵢ`
+/// to the arm's payload `αᵢ`. A pinned tag whose payload in the scrutinee holds a value therefore
+/// means the edge went missing. That failure is silent without this check: the pin supplies a type
+/// either way, so the arm's binder ends up with the wrong one. The check reads the scrutinee as the
+/// values that reached it make it ([`coalesce_positive`]), not as it resolves: a written variant
+/// domain carries every tag it lists, whether or not a value reaches that tag at this use.
 #[cfg(debug_assertions)]
-fn assert_pinned_tags_are_unreachable(
+fn assert_pinned_payloads_received_no_value(
     solver: &mut Solver,
     scrutinee: Option<&Expr>,
     pinned_tags: &[Label],
 ) {
-    let Some(Type::Variant(tags, _)) =
-        scrutinee.map(|s| crate::ccl::ccl_utils::strip_refinements_in(solver, &s.ty))
+    if pinned_tags.is_empty() {
+        return;
+    }
+    let Some(Ok(reached)) = scrutinee.map(|s| coalesce_positive(solver, &s.ty)) else {
+        return;
+    };
+    let Type::Variant(tags, _) = crate::ccl::ccl_utils::strip_refinements_in(solver, &reached)
     else {
         return;
     };
     for tag in pinned_tags {
+        let payload = tags
+            .iter()
+            .find(|(k, _)| *k == crate::ccl::FieldKey::Name(tag.clone()))
+            .map(|(_, payload)| crate::ccl::ccl_utils::strip_refinements_in(solver, payload));
         debug_assert!(
-            !tags
-                .iter()
-                .any(|(k, _)| *k == crate::ccl::FieldKey::Name(tag.clone())),
-            "Case arm `{tag} had no value reach its payload, but the scrutinee carries \
-             that tag — the width rule should have constrained it from the scrutinee",
+            payload.is_none_or(|payload| matches!(payload, Type::Infer(_))),
+            "Case arm `{tag} had no value reach its payload, but a value reached the scrutinee's \
+             payload there — the width rule should have constrained it from the scrutinee",
         );
     }
 }
@@ -3051,17 +3054,16 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                     .map(|p| p.tag())
                     .collect();
                 #[cfg(debug_assertions)]
-                ctx.plan.pinned_tags.insert(expr_id, pinned_tags);
+                assert_pinned_payloads_received_no_value(
+                    solver,
+                    scrutinee.as_deref(),
+                    &pinned_tags,
+                );
                 #[cfg(not(debug_assertions))]
                 let _ = pinned_tags;
             }
             if let Some(s) = scrutinee {
                 coalesce_node(solver, s, level, ctx);
-            }
-            #[cfg(debug_assertions)]
-            if ctx.pass == Pass::Stamp {
-                let pinned_tags = ctx.plan.pinned_tags.remove(&expr_id).unwrap_or_default();
-                assert_pinned_tags_are_unreachable(solver, scrutinee.as_deref(), &pinned_tags);
             }
             // An arm knows which constructor built the value it matched, and a default arm
             // which ones did not (`src/ccl/design/type-inference.md`, "Arm facts").
