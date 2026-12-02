@@ -11,9 +11,8 @@ use crate::ccl::{BaseType, BinOpKind, CompareKind, PredicateId, Refinement};
 
 /// The spelling of the placeholder a module's chain holds where the code below
 /// a run of it goes. While the chain is built, a statement is lowered around it,
-/// where the chain below the statement goes (`lower_around_hole`, in `lower/stmts.rs`).
-/// User code cannot bind a double-underscore name, so no reference in the module
-/// resolves to it.
+/// where the chain below the statement goes (`lower_around_module_body`, in `lower/stmts.rs`).
+/// The linker finds the placeholder at the end of the spine.
 pub const MODULE_BODY: &str = "__module_body";
 
 /// The placeholder [`MODULE_BODY`] as an expression.

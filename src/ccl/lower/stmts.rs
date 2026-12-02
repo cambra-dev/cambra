@@ -4,6 +4,7 @@
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
+use crate::ccl::provenance::NodeId;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::module_type::{AliasType, ModuleEntry, ModuleType, TypeEntry, TypeEntryForm};
 use std::{collections::HashSet, rc::Rc};
@@ -51,7 +52,7 @@ pub(super) fn lower_chain_recovering(
     let body = contributing_stmts(stmts)
         .rev()
         .fold(placeholder, |acc, (i, stmt)| {
-            match lower_around_hole(stmt, &stmts[..i], &outer_bindings, ctx) {
+            match lower_around_module_body(stmt, &stmts[..i], &outer_bindings, ctx) {
                 Ok(e) => fill_module_body(e, acc),
                 Err(e) => {
                     errors.push(e.with_stand_in());
@@ -80,11 +81,11 @@ pub(super) fn lower_chain_recovering(
 /// The top-level statement `stmt` lowered around [`MODULE_BODY`](super::modules::MODULE_BODY),
 /// which stands for the chain lowered from the statements after it.
 ///
-/// A statement's lowering places its continuation once, at the end of its spine, and reads
-/// nothing of it. So the chain takes the placeholder's place
-/// ([`fill_module_body`](super::modules::fill_module_body)) to give the statement lowered over
-/// it, and a failure leaves the chain as it was, with no copy taken to recover it.
-fn lower_around_hole(
+/// Lowering places the continuation once, at the end of the statement's spine. [`Expr::new`]
+/// reads its capabilities when building a parent. Inference recomputes them on every node.
+/// On success, [`fill_module_body`] replaces the placeholder with the chain below the statement.
+/// On failure, that chain is available for recovery.
+fn lower_around_module_body(
     stmt: &Spanned<ChlStmt>,
     preceding: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
@@ -102,7 +103,7 @@ fn lower_around_hole(
 
 /// How many [`MODULE_BODY`](super::modules::MODULE_BODY) placeholders `e` holds.
 fn placeholders_in(e: &Expr) -> usize {
-    let mut count = usize::from(is_module_body(e));
+    let mut count = usize::from(e.node_id() == NodeId::PLACEHOLDER && is_module_body(e));
     e.walk_children(|child| count += placeholders_in(child));
     count
 }
@@ -264,12 +265,12 @@ pub(super) fn lower_stmts_recovering(
         }
     };
 
-    // Middle statements, each over the chain below it ([`lower_around_hole`]); a failed one
+    // Middle statements, each over the chain below it ([`lower_around_module_body`]); a failed one
     // is a stand-in over that chain.
     let body = contributing_stmts(rest)
         .rev()
         .fold(final_expr, |acc, (i, stmt)| {
-            match lower_around_hole(stmt, &rest[..i], &outer_bindings, ctx) {
+            match lower_around_module_body(stmt, &rest[..i], &outer_bindings, ctx) {
                 Ok(e) => fill_module_body(e, acc),
                 Err(e) => {
                     errors.push(e.with_stand_in());
@@ -6527,6 +6528,25 @@ mod tests {
     use crate::ccl::symbolic::symbolic;
     use indoc::indoc;
     use rstest::rstest;
+
+    #[test]
+    fn a_source_reference_with_the_module_body_spelling_survives_lowering() {
+        let module = parse_module(indoc! {"
+            x = __module_body
+            x
+        "});
+        let expr = lower_stmts(&module, &mut LoweringContext::default())
+            .into_result()
+            .expect("the source reference lowers");
+        let TypedExprNode::Let {
+            bound_expr, body, ..
+        } = expr.node
+        else {
+            panic!("the assignment lowers to a let");
+        };
+        assert_eq!(symbolic(&bound_expr), "__module_body");
+        assert_eq!(symbolic(&body), "x");
+    }
 
     /// The funkind of each data-function type in `ty`, outermost first: `Some(true)` for a
     /// funkind hole, `Some(false)` for a plain collection.
