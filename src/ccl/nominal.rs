@@ -38,6 +38,9 @@ pub const OPTION_MODULE: [&str; 1] = ["std"];
 /// (`stdlib/src/std/txn.cambra`).
 pub const REALM_MODULE: [&str; 2] = ["std", "txn"];
 
+/// The name of the compiler-supplied type of a reference to a cell ([`NominalDecl::reference`]).
+pub const REF: &str = "Ref";
+
 /// The name `std::txn` gives the realm that a cell, a `with begin():` block and a `Transaction`
 /// requirement are in when they name none (`docs/chl-spec.md`, "Named realms"). The compiler
 /// recognizes it by [`REALM_MODULE`] and this name, as it recognizes [`OPTION`].
@@ -499,6 +502,8 @@ pub struct NominalDecl {
     /// its values, and reaches neither `new` nor `extract` (`docs/chl-spec.md`, "9.5
     /// Visibility").
     pub is_abstract: bool,
+    /// Whether the compiler supplies the declaration as `Ref` ([`NominalDecl::reference`]).
+    is_reference: bool,
 }
 
 /// A declaration's `requires` clause (`docs/chl-spec.md`, "Declaring a nominal type"): its type
@@ -769,6 +774,51 @@ impl NominalDecl {
             requirements: Rc::new(OnceCell::new()),
             prelude_shadowed: false,
             is_abstract: false,
+            is_reference: false,
+        })
+    }
+
+    /// The compiler-supplied `Ref(V, R)`, the type of a reference to a cell holding a `V` in the
+    /// realm `R` (`docs/chl-spec.md`, "References to root cells"). An anonymous third parameter
+    /// is its address type: a variant with one tag per allocation site the reference may name.
+    /// Its one constructor, `address`, holds the address, and only the compiler builds it.
+    ///
+    /// No module declares it, so no constructor's parameter type reads its content and realm,
+    /// and its variances are stated, as a builtin's are (`docs/chl-spec.md`, "Collection
+    /// operations"): invariant in `V` and `R`, and covariant in the address, so that a join of
+    /// two references unions their sites.
+    pub fn reference() -> Rc<NominalDecl> {
+        let content = TypeParam::declared("V");
+        let realm = TypeParam::declared("R");
+        let address = TypeParam::anonymous("A");
+        let span = Span::new(chl_parser::FileId::ROOT, 0, 0);
+        let params = vec![content, realm, Rc::clone(&address)];
+        let ctor =
+            NominalCtor::unwritten("address".into(), span, vec![(None, Type::Param(address))]);
+        Rc::new(NominalDecl {
+            module: Vec::new(),
+            name: REF.into(),
+            declared_params: params.clone(),
+            params: Rc::new(OnceCell::from(params)),
+            span,
+            declares_extract: false,
+            body: Rc::new(OnceCell::from(NominalBody {
+                ctors: vec![ctor],
+                variances: vec![
+                    Variance::Invariant,
+                    Variance::Invariant,
+                    Variance::Covariant,
+                ],
+            })),
+            family_domains: Rc::new(OnceCell::from(vec![Vec::new(); 3])),
+            implicit: Rc::new(OnceCell::from(Vec::new())),
+            implicit_args: None,
+            implicit_consts: Rc::new(OnceCell::from(Vec::new())),
+            const_args: None,
+            requirements: Rc::new(OnceCell::from(DeclRequirements::default())),
+            prelude_shadowed: false,
+            is_abstract: true,
+            is_reference: true,
         })
     }
 
@@ -976,6 +1026,7 @@ impl NominalDecl {
             requirements: Rc::clone(&self.requirements),
             prelude_shadowed: self.prelude_shadowed,
             is_abstract: self.is_abstract,
+            is_reference: self.is_reference,
         }
     }
 
@@ -1229,6 +1280,11 @@ impl NominalDecl {
     /// Whether the declaration is `std::txn`'s default realm ([`DEFAULT_REALM`]).
     pub fn is_default_realm(&self) -> bool {
         self.name == DEFAULT_REALM && self.module.iter().map(SmolStr::as_str).eq(REALM_MODULE)
+    }
+
+    /// Whether the declaration is the compiler-supplied `Ref` ([`Self::reference`]).
+    pub(crate) fn is_reference(&self) -> bool {
+        self.is_reference
     }
 
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.

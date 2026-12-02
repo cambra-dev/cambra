@@ -71,6 +71,7 @@ use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
@@ -86,6 +87,53 @@ use crate::ccl::{
     provenance::{Located, NodeId},
     subst::Subst,
 };
+
+/// Replace each root cell's address ([`Builtin::CellAddress`], what inference leaves of `ref(x)`)
+/// with its opaque value of the compiler's `Ref`: the variant of the cell's declaration site with
+/// a `Unit` key.
+pub(crate) fn materialize_root_refs(mut expr: Expr) -> Expr {
+    use crate::ccl::ccl_utils::{PredMemo, walk_held_terms_mut};
+    fn materialize(expr: &mut Expr, memo: &PredMemo) -> bool {
+        use TypedExprNode as Node;
+        let mut changed = false;
+        if let Node::Apply { function, .. } = &expr.node
+            && let Node::Builtin(Builtin::CellAddress(cell)) = &function.node
+        {
+            let cell = Rc::clone(cell);
+            let _recording = provenance::enter(
+                expr.node_id(),
+                "transact.root_ref",
+                provenance::Nature::Machinery,
+            );
+            let key = crate::ccl::ccl_utils::unit_expr();
+            let address = Expr::variant_ctor(cell.site.clone(), Occurrence::mint(), key).with_ty(
+                crate::ccl::place::address_type(&cell.site, Type::Base(BaseType::Unit)),
+            );
+            expr.node = Node::NominalCtor {
+                decl: cell.decl.clone(),
+                ctor: "address".into(),
+                payload: Box::new(address),
+            };
+            changed = true;
+        }
+        debug_assert!(
+            !matches!(&expr.node, Node::Apply { function, .. }
+                if matches!(function.node, Node::Builtin(Builtin::CellRef(_)))),
+            "inference leaves every `ref(x)` as its cell's address"
+        );
+        expr.walk_children_mut(|child| changed |= materialize(child, memo));
+        expr.walk_type_slots_mut(|ty| {
+            changed |=
+                walk_held_terms_mut(ty, memo, &(), &mut |term, memo| materialize(term, memo));
+        });
+        changed
+    }
+
+    if !crate::ccl::place::root_cells(&expr).is_empty() {
+        materialize(&mut expr, &PredMemo::new());
+    }
+    expr
+}
 
 /// The value type `V` of a mutable variable reference. A root cell's binding and
 /// its references inside a transaction are `Mut(V, Txn)`-typed after inference, but the
@@ -4020,7 +4068,7 @@ struct MutVarDecl {
     value_ty: Type,
     /// Where the key is declared, which names its store (`src/ccl/design/sites.md`,
     /// "Stores").
-    site: Option<std::rc::Rc<crate::ccl::site::Site>>,
+    site: Option<Rc<crate::ccl::site::Site>>,
 }
 
 /// Locate each mutable variable key's `let` binding and record it (keeping the outermost
@@ -4207,7 +4255,7 @@ struct HoistedFeed {
     /// eliminated.
     value_ty: Type,
     /// The site of the feed the tap carries ([`crate::ccl::site`]).
-    fed_at: Option<std::rc::Rc<crate::ccl::site::Site>>,
+    fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
 /// Assemble the transaction `letrec` from the built writers/keys/feeds and

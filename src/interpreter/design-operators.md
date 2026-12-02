@@ -625,7 +625,11 @@ The operations follow the record's:
   within its rows. With no level above, an arm named whole is cleared, since a row cannot keep its
   tag without its payload. A row's tag is fixed, so `to_guard` has each arm also name, as whole,
   the rows the other tags carry. A row is released by its key where every arm names it whole,
-  which its own arm decides (`lift_union` in `tiling/guard.rs`).
+  which its own arm decides (`lift_union` in `tiling/guard.rs`). A union guard names every tag of
+  its tiling. A wrapped payload whose type is a width-subtype of its arm's, such as a reference to
+  one cell in an arm holding references to two, lacks tags the arm names. `VariantWrap` widens the
+  payload's guard with an empty arm for each such tag (`TileGuard::widened_to`) and narrows a
+  release to the payload's tags (`TileGuard::narrowed_to`).
 - **Materialization.** `materialize_collections` turns a `Tile::Union` into a union column whose
   arms hold map cells, and `open_collections` opens one back. A store holds each write as one
   value, so a writer's decision is read once it is whole: positions whose decision payload is still

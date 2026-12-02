@@ -1060,6 +1060,85 @@ impl TileGuard {
         }
     }
 
+    /// This guard, over the tiling of a value whose type is a width-subtype of `tiling`'s,
+    /// restated over `tiling`, which a consumer reads that value as. A union arm the
+    /// narrower value has no tag for holds nothing of it, so the guard names it empty, as a
+    /// [`VariantWrap`](crate::interpreter::tile_operators::VariantWrap) names its
+    /// other arms. [`Self::narrowed_to`] is the inverse.
+    pub fn widened_to(self, tiling: &Tiling) -> TileGuard {
+        match (self, tiling) {
+            (TileGuard::Or(arms), _) => {
+                TileGuard::flatten_or(arms.into_iter().map(|g| g.widened_to(tiling)).collect())
+            }
+            (TileGuard::Union(arms), Tiling::Union(layouts)) => {
+                assert!(
+                    arms.iter().all(|(tag, _)| layouts.get(tag).is_some()),
+                    "a width-subtype's tags are a subset of the wider union's: {arms:?} vs \
+                     {layouts:?}"
+                );
+                TileGuard::Union(layouts.map(|tag, layout| match arms.get(tag) {
+                    Some(g) => g.clone().widened_to(layout),
+                    None => layout.empty_guard(),
+                }))
+            }
+            (TileGuard::Record(fields), Tiling::Record(layouts)) => TileGuard::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, g)| {
+                        let layout = layouts
+                            .get(&name)
+                            .unwrap_or_else(|| panic!("no field `{name}` in {layouts:?}"));
+                        (name, g.widened_to(layout))
+                    })
+                    .collect(),
+            ),
+            (
+                TileGuard::Function(FunctionGuard::Codomain(g)),
+                Tiling::DataFunction { codomain, .. },
+            ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(g.widened_to(codomain)))),
+            (g, _) => g,
+        }
+    }
+
+    /// This guard, over `tiling`'s width-supertype, restated over `tiling`: the inverse of
+    /// [`Self::widened_to`]. A union arm `tiling` has no tag for holds nothing of a value of
+    /// `tiling`, so dropping it loses nothing.
+    pub fn narrowed_to(self, tiling: &Tiling) -> TileGuard {
+        match (self, tiling) {
+            (TileGuard::Or(arms), _) => {
+                TileGuard::flatten_or(arms.into_iter().map(|g| g.narrowed_to(tiling)).collect())
+            }
+            (TileGuard::Union(arms), Tiling::Union(layouts)) => {
+                TileGuard::Union(layouts.map(|tag, layout| {
+                    arms.get(tag)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "a union guard names every tag of its tiling's subtype: {arms:?}"
+                            )
+                        })
+                        .clone()
+                        .narrowed_to(layout)
+                }))
+            }
+            (TileGuard::Record(fields), Tiling::Record(layouts)) => TileGuard::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, g)| {
+                        let layout = layouts
+                            .get(&name)
+                            .unwrap_or_else(|| panic!("no field `{name}` in {layouts:?}"));
+                        (name, g.narrowed_to(layout))
+                    })
+                    .collect(),
+            ),
+            (
+                TileGuard::Function(FunctionGuard::Codomain(g)),
+                Tiling::DataFunction { codomain, .. },
+            ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(g.narrowed_to(codomain)))),
+            (g, _) => g,
+        }
+    }
+
     /// Check whether this guard is structurally compatible with `tiling`.
     ///
     /// A guard is compatible when its variant matches the shape of the tiling
@@ -1646,6 +1725,40 @@ mod tests {
         );
         assert!(!nothing.is_empty(), "{nothing:?}");
         assert!(nothing.closed_over(&tiling).is_empty());
+    }
+
+    /// A guard over a width-subtype names the wider union's other tags empty, nested unions
+    /// included, and narrowing it back recovers it.
+    #[test]
+    fn a_widened_guard_names_the_tags_it_lacks_empty() {
+        let unit = || Tiling::cells(Extent::Base(BaseType::Unit));
+        let site = |tags: &[&str]| {
+            Tiling::Union(TagMap::from_arms(
+                tags.iter().map(|tag| (name(tag), unit())).collect(),
+            ))
+        };
+        let reference =
+            |address: Tiling| Tiling::Union(TagMap::from_arms(vec![(name("address"), address)]));
+        let narrow = reference(site(&["reserve"]));
+        let wide = reference(site(&["reserve", "stock"]));
+        let released = narrow.universal_guard();
+        let widened = released.clone().widened_to(&wide);
+        assert!(widened.check_from(&wide), "{widened:?}");
+        let expected = TileGuard::Union(TagMap::from_arms(vec![(
+            name("address"),
+            TileGuard::Union(TagMap::from_arms(vec![
+                (name("reserve"), TileGuard::Scalar(Predicate::True)),
+                (name("stock"), TileGuard::Scalar(Predicate::False)),
+            ])),
+        )]));
+        assert_eq!(widened, expected);
+        assert_eq!(widened.narrowed_to(&narrow), released);
+        // Over equal tilings both are the identity.
+        assert_eq!(released.clone().widened_to(&narrow), released);
+        assert_eq!(
+            wide.universal_guard().narrowed_to(&wide),
+            wide.universal_guard()
+        );
     }
 
     /// A guard with one tag named in part is answered as it is.

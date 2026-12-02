@@ -711,6 +711,64 @@ fn a_contract_qualifies_only_another_modules_types() {
     );
 }
 
+/// A reference's address that only a parameter bounds is a parameter of the contract: the
+/// function takes a reference to any cell. A reference in a predicate is written as the program
+/// wrote it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_references() {
+    let program = program(
+        indoc! {"
+            stock: Cell(Int) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
+            pub def same(x: Ref(Int)) => Bool:
+                x == ref(stock)
+            pub def keep(xs: List(Int)):
+                [x for x in xs if ref(a) != ref(b)]
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        interface.contains("pub same: forall (A) Ref(Int; A) => Bool\n"),
+        "{interface}"
+    );
+    assert!(
+        interface.contains(
+            "pub keep: (xs: List(Int)) => {‹the keys of xs› where ref(a) != ref(b)} |=> Int\n"
+        ),
+        "{interface}"
+    );
+}
+
+/// The interface writes a nominal type's anonymous arguments after its written ones, past a
+/// `;`, and a declaration's head its anonymous parameters, so each parameter of a contract
+/// appears where the contract uses it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_anonymous_arguments() {
+    let program = program(
+        indoc! {"
+            pub type Holder = Ref(Int)
+            pub def pick(flag: Bool, a: Holder, b: Holder) => Holder:
+                a if flag else b
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub type Holder(; _1) = Ref(Int; _1)  # covariant in _1
+            pub pick: forall (A) (Bool, Holder(; A), Holder(; A)) => Holder(; A)
+        "}
+    );
+}
+
 /// A member declared after a statement that binds no member, a loop, a feed or an
 /// `impl` block, has its contract.
 #[rstest]

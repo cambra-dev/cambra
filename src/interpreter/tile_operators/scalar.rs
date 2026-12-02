@@ -551,9 +551,10 @@ fn onto_wrapped_arm(
                 .map(|arm| onto_wrapped_arm(arm, depth, level, tag, payload))
                 .collect(),
         ),
-        TileGuard::Union(arms) if depth == level => {
-            arms.get(tag).cloned().unwrap_or_else(|| at().empty_guard())
-        }
+        // The payload may be a width-subtype of the arm, which names tags it has none of.
+        TileGuard::Union(arms) if depth == level => arms
+            .get(tag)
+            .map_or_else(|| at().empty_guard(), |g| g.clone().narrowed_to(at())),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if depth < level => {
             TileGuard::Function(FunctionGuard::Codomain(Box::new(onto_wrapped_arm(
                 *inner,
@@ -579,7 +580,9 @@ fn in_union_arm(guard: TileGuard, level: usize, tag: &FieldKey, union: &Tiling) 
     let mut embed = |payload: TileGuard| {
         TileGuard::Union(arms.map(|name, layout| {
             if name == tag {
-                payload.clone()
+                // The arm may be wider than the payload's type: it names tags the payload
+                // has none of.
+                payload.clone().widened_to(layout)
             } else {
                 layout.empty_guard()
             }

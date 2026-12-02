@@ -2314,7 +2314,18 @@ fn resolve_member(
     ctx: &LoweringContext,
 ) -> Result<Option<(Named, Member)>, LoweringError> {
     let Some(named) = resolve_type(&q.qualifier, ctx).map_err(|e| {
-        if q.qualifier.len() == 1 {
+        if let [ty] = q.qualifier.as_slice()
+            && ty.node == crate::ccl::nominal::REF
+        {
+            LoweringError::unsupported(
+                ty.span,
+                format!(
+                    "`Ref::{}` names nothing: `Ref` is the compiler's type of a reference to a \
+                     cell, which a program makes with `ref(x)`",
+                    q.name.node
+                ),
+            )
+        } else if q.qualifier.len() == 1 {
             let ty = &q.qualifier[0];
             LoweringError::unsupported(
                 ty.span,

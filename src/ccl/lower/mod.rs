@@ -474,6 +474,15 @@ pub(super) struct TypeParamScope {
     families: usize,
 }
 
+/// The compiler-supplied `Ref` declaration, one per compilation ([`NominalDecl::reference`]).
+pub(super) struct RefDecl(pub(super) Rc<NominalDecl>);
+
+impl Default for RefDecl {
+    fn default() -> Self {
+        Self(NominalDecl::reference())
+    }
+}
+
 /// Context for CHL → CCL lowering that carries registered data sources and sinks.
 ///
 /// Zero-argument function calls whose name appears in `sources` are lowered to
@@ -710,6 +719,8 @@ pub struct LoweringContext {
     /// `c[k]` answers, which [`exprs::lower_subscript`] stamps on the lookup it builds
     /// (`docs/chl-spec.md`, "9.16 The std root").
     pub(super) std_option: Option<Rc<NominalDecl>>,
+    /// The compiler-supplied `Ref`, which `Ref(V)` and `ref(x)` name.
+    pub(super) ref_decl: RefDecl,
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —
