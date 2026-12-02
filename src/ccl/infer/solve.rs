@@ -3473,9 +3473,10 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     {
         match obligation.get().map(|o| o.answer()) {
             Some(Answer::Instance(instance)) => build_instance_function(solver, expr, &instance),
-            _ => ctx.push_error(InferError::Unsupported(format!(
-                "The operand types do not determine an instance for {trait_}::{function}"
-            ))),
+            _ => ctx.push_error(InferError::UnresolvedTraitFunction {
+                trait_: trait_.to_string(),
+                function: function.to_string(),
+            }),
         }
     }
     if !ctx.discarding {

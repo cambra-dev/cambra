@@ -664,6 +664,8 @@ pub enum InferError {
         /// The operator or trait function that needs the requirement, printed in the message.
         at: String,
     },
+    /// The call's operand types leave the choice of a trait function's implementation open.
+    UnresolvedTraitFunction { trait_: String, function: String },
     /// An operator was used at operand types no instance of its trait
     /// accepts — `1 > "a"`, `"a" - "b"`, or a polymorphic function applied at a type
     /// its body's operators cannot handle.
@@ -850,6 +852,7 @@ impl InferError {
             InferError::UnresolvedInfer { .. }
                 | InferError::UnresolvedTupleWidth { .. }
                 | InferError::UnresolvedMethod { receiver: None, .. }
+                | InferError::UnresolvedTraitFunction { .. }
         )
     }
 
@@ -1114,6 +1117,7 @@ impl InferError {
             | InferError::EscapesItsVariable { .. }
             | InferError::HandsOutItsVariable { .. }
             | InferError::HandsOutAWriter { .. }
+            | InferError::UnresolvedTraitFunction { .. }
             | InferError::Unsupported(_)
             | InferError::Place { .. }
             | InferError::EmptyCase { .. }
@@ -2167,6 +2171,10 @@ impl std::fmt::Debug for InferError {
                     w.inferred_poly(inferred)
                 )
             }
+            InferError::UnresolvedTraitFunction { trait_, function } => write!(
+                f,
+                "The operand types do not determine an instance for {trait_}::{function}"
+            ),
             InferError::Unsupported(msg) => write!(f, "Unsupported: {}", msg),
             InferError::EmptyCase { .. } => {
                 write!(f, "A `match` must have at least one `case`")

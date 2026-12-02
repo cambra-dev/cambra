@@ -4930,6 +4930,9 @@ A repeated parameter in an instance head constrains several argument positions t
 Once the operands resolve, the solver compares the types at matching occurrences of each head
 parameter. Independent deliveries check the base and nominal heads on each path. For example, `Duo(T, T)` accepts `Duo(Int, Int)` and refuses
 `Duo(Int, String)`.
+A surviving trait function whose operands leave its instance open reports an undetermined call.
+During recovery a missing statement can supply those operands, so this diagnostic is suppressed
+with the other undetermined types.
 
 A copy of the node holds the same obligation, so a predicate a resolution copies reads the answers
 its original does. A specialization's clone holds the use's copies: `freshen_expr_type_slots` maps
