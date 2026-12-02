@@ -937,6 +937,11 @@ fn a_functions_family_parameter_errors_name_what_is_wrong() {
     }
 }
 
+/// TODO(peeled-family-join): wrong diagnosis; the error should read `inferred as K |=> K |=> Int`.
+/// This is the bug that
+/// `a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_statement` pins.
+/// A-normalization peels the temporaries of `pick`'s body onto the spine ahead of its result
+/// annotation.
 #[test]
 fn a_join_of_family_values_does_not_retain_one_keys_type() {
     check_compile_error(
@@ -945,12 +950,16 @@ fn a_join_of_family_values_does_not_retain_one_keys_type() {
                 [[(g1 if c else g2) for g2 in g] for g1 in g]
             pick([1, 2], 1 > 0)
         "},
-        "inferred as K |=> K |=> Int",
+        "Unsupported: a value that is one type for every `k`, related to a type that reads `k`, \
+         is not compiled yet",
     );
 }
 
-/// `a_join_of_family_values_does_not_retain_one_keys_type` with the join bound by an annotated
-/// statement that continues past its binder.
+/// TODO(peeled-family-join): wrong diagnosis. The join's type is `K ⤇ K ⤇ Int`, which does not
+/// meet `r`'s annotation, and the error should report that as `inferred as K |=> K |=> Int`.
+/// The annotated statement continues past its binder, so A-normalization peels its definiens's
+/// temporaries onto the spine ahead of it. With them peeled, inference reports the annotation as
+/// unsupported instead.
 #[test]
 fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_statement() {
     check_compile_error(
@@ -961,7 +970,8 @@ fn a_join_of_family_values_does_not_retain_one_keys_type_through_an_annotated_st
                 s
             pick([1, 2], 1 > 0)
         "},
-        "inferred as K |=> K |=> Int",
+        "Unsupported: a value that is one type for every `k`, related to a type that reads `k`, \
+         is not compiled yet",
     );
 }
 

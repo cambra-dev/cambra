@@ -2747,6 +2747,9 @@ record time, both reported before the bound is recorded:
   `set([(x ^+ 1, 0) for x in xs])` bounds the set's element below by `(?𝑒, Int@0)`, with `?𝑒` in
   the scope of `x`, and the element's first component is `Int`. An upper bound is a meet, which
   the solver does not compute. It is reported as not compiled yet (`codomain_binder_gap`).
+  When closing a variable's bounds, including guarded bounds, a definite mismatch takes
+  precedence over a not-compiled-yet edge. If no definite failure occurs, the first
+  not-compiled-yet edge is reported.
 
 `InferCtx::fresh` passes the current telescope to `InferVar::fresh_in`. Emission extends that
 telescope for term binders, and normalization extends it when descending dependent annotations.

@@ -1209,21 +1209,41 @@ fn joined_keys(domain: &Type, subst: &Subst) -> Option<ConstrainError> {
     None
 }
 
-/// One closing step of a variable's bounds, where a definite failure outranks
-/// [`ConstrainError::NotCompiledYet`]: an edge the solver cannot compile yet is held in
-/// `not_compiled` while the remaining bounds are closed, so a mismatch among them is what the
-/// edge reports. A program that fails a judgment is wrong whatever the solver can compile, and
-/// reporting that it is not compiled yet would say it is a program the compiler should accept.
-fn defer_not_compiled(
-    closed: Result<(), ConstrainError>,
-    not_compiled: &mut Option<ConstrainError>,
-) -> Result<(), ConstrainError> {
-    match closed {
-        Err(e @ ConstrainError::NotCompiledYet(_)) => {
-            not_compiled.get_or_insert(e);
-            Ok(())
+/// Hold the first unsupported edge while closing the remaining bounds. A definite failure
+/// takes precedence, including its origins; if none occurs, report the unsupported edge.
+#[derive(Default)]
+struct DeferredNotCompiled {
+    error: Option<ConstrainError>,
+    origins: Option<(Option<Origin>, Option<Origin>)>,
+}
+
+impl DeferredNotCompiled {
+    fn check(
+        &mut self,
+        closed: Result<(), ConstrainError>,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        match closed {
+            Err(e @ ConstrainError::NotCompiledYet(_)) => {
+                let origins = cache.failure.take();
+                if self.error.is_none() {
+                    self.error = Some(e);
+                    self.origins = origins;
+                }
+                Ok(())
+            }
+            other => other,
         }
-        other => other,
+    }
+
+    fn finish(self, cache: &mut ConstrainCache) -> Result<(), ConstrainError> {
+        match self.error {
+            Some(error) => {
+                cache.failure = self.origins;
+                Err(error)
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -2672,7 +2692,7 @@ fn constrain_go_impl(
                 let into = edge_into_holder(solver, sl, sr);
                 link_watches(solver, lv, rv, &into, cache)?;
             }
-            let mut not_compiled = None;
+            let mut not_compiled = DeferredNotCompiled::default();
             for low in lows.iter() {
                 let Some((tau_l, tau_u)) = bridge_holder_gap(solver, &low.self_subst, sl, Some(lv))
                 else {
@@ -2683,9 +2703,9 @@ fn constrain_go_impl(
                     let right = Subst::then(solver, sr, &tau_u);
                     constrain_go(solver, &low.ty, rhs, &left, &right, cache, scope)
                 });
-                defer_not_compiled(closed, &mut not_compiled)?;
+                not_compiled.check(closed, cache)?;
             }
-            not_compiled.map_or(Ok(()), Err)
+            not_compiled.finish(cache)
         }
 
         // Variable on rhs, lhs has compatible level: record the lower edge in
@@ -2800,7 +2820,7 @@ fn constrain_go_impl(
                 Type::BarrierVar(barrier) => link_barrier_watches(solver, barrier, rv, cache)?,
                 _ => {}
             }
-            let mut not_compiled = None;
+            let mut not_compiled = DeferredNotCompiled::default();
             for up in ups.iter() {
                 let Some((tau_l, tau_u)) = bridge_holder_gap(solver, sr, &up.self_subst, Some(rv))
                 else {
@@ -2811,20 +2831,18 @@ fn constrain_go_impl(
                     let right = Subst::then(solver, &up.ty_subst, &tau_u);
                     constrain_go(solver, lhs, &up.ty, &left, &right, cache, scope)
                 });
-                defer_not_compiled(closed, &mut not_compiled)?;
-            }
-            if let Some(e) = not_compiled {
-                return Err(e);
+                not_compiled.check(closed, cache)?;
             }
             let guarded = rv.bounds(solver).guarded_upper.clone();
             if !guarded.is_empty() && cache.checks_guarded {
                 let low = Bound::edge(solver, sr.clone(), lhs.clone(), sl.clone())
                     .with_origin(cache.origins.0);
                 for entry in &guarded {
-                    close_guarded(solver, rv, &low, entry, cache, scope)?;
+                    let closed = close_guarded(solver, rv, &low, entry, cache, scope);
+                    not_compiled.check(closed, cache)?;
                 }
             }
-            Ok(())
+            not_compiled.finish(cache)
         }
 
         // Level mismatch: variable's level is below the other side's.
@@ -3213,10 +3231,12 @@ fn record_guarded_upper(
         bounds.guarded_upper.push(entry.clone());
         Rc::clone(bounds.lower())
     };
+    let mut not_compiled = DeferredNotCompiled::default();
     for low in lows.iter() {
-        close_guarded(solver, lv, low, &entry, cache, scope)?;
+        let closed = close_guarded(solver, lv, low, &entry, cache, scope);
+        not_compiled.check(closed, cache)?;
     }
-    Ok(())
+    not_compiled.finish(cache)
 }
 
 /// The closure step for a guarded bound: the lower bound `low.ty‹low.ty_subst› <:
@@ -5670,6 +5690,47 @@ mod tests {
             constrain_subtype(solver, &prim(BaseType::Int), &m, &mut cache),
             Err(ConstrainError::Mismatch { .. })
         ));
+    }
+
+    #[test]
+    fn a_definite_closure_failure_takes_precedence_over_an_unsupported_edge() {
+        let first = Some(Origin::Node(crate::ccl::provenance::NodeId::fresh()));
+        let second = Some(Origin::Node(crate::ccl::provenance::NodeId::fresh()));
+        let mut cache = ConstrainCache::new();
+        for mismatch in [false, true] {
+            let mut deferred = DeferredNotCompiled::default();
+            cache.note_failure_with(None, first);
+            deferred
+                .check(
+                    Err(ConstrainError::NotCompiledYet("first".into())),
+                    &mut cache,
+                )
+                .unwrap();
+            if mismatch {
+                cache.note_failure_with(None, second);
+                let err = deferred.check(
+                    Err(ConstrainError::Mismatch {
+                        lhs: Box::new(prim(BaseType::Int)),
+                        rhs: Box::new(prim(BaseType::Bool)),
+                    }),
+                    &mut cache,
+                );
+                assert!(matches!(err, Err(ConstrainError::Mismatch { .. })));
+                assert_eq!(cache.take_failure().1, second);
+            } else {
+                cache.note_failure_with(None, second);
+                deferred
+                    .check(
+                        Err(ConstrainError::NotCompiledYet("second".into())),
+                        &mut cache,
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(deferred.finish(&mut cache), Err(ConstrainError::NotCompiledYet(s)) if s == "first")
+                );
+                assert_eq!(cache.take_failure().1, first);
+            }
+        }
     }
 
     /// A value that is one type for every value of a binder, below a type that reads the binder,
