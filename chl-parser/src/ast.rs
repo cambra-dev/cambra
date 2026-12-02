@@ -1326,13 +1326,33 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The expression at the root of a field or index path.
+    fn path_root(&self) -> &Self {
+        match self {
+            Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
+                target.node.path_root()
+            }
+            other => other,
+        }
+    }
+
     /// The root of a name-rooted field or index path, if this expression is one.
     pub fn place_root_name(&self) -> Option<&str> {
-        match self {
+        match self.path_root() {
             Expr::Name(name) => Some(name.as_str()),
-            Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
-                target.node.place_root_name()
-            }
+            _ => None,
+        }
+    }
+
+    /// Whether the source marks the root of this path with `&`.
+    pub fn is_borrowed_path(&self) -> bool {
+        matches!(self.path_root(), Expr::Borrow(_))
+    }
+
+    /// The expression the `&` at the root of this path marks, where the source marks one.
+    pub fn borrowed_root(&self) -> Option<&Spanned<Expr>> {
+        match self.path_root() {
+            Expr::Borrow(place) => Some(place),
             _ => None,
         }
     }

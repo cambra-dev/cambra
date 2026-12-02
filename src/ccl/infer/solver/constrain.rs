@@ -4067,11 +4067,6 @@ fn extrude_capability_set(
     cache: &mut ExtrudeCache,
 ) -> crate::ccl::capabilities::CapabilitySet {
     let mut set = set.clone();
-    set.requires = set
-        .requires
-        .iter()
-        .map(|r| extrude_requirement(solver, r, level, cache))
-        .collect();
     set.causes = set
         .causes
         .iter()
@@ -4102,18 +4097,6 @@ fn extrude_capability_set(
         })
         .collect();
     set
-}
-
-fn extrude_requirement(
-    solver: &mut Solver,
-    requirement: &crate::ccl::capabilities::Requirement,
-    level: Level,
-    cache: &mut ExtrudeCache,
-) -> crate::ccl::capabilities::Requirement {
-    if requirement.ordering().is_some() {
-        return requirement.clone();
-    }
-    requirement.map_trait_types(|ty| extrude_invariant(solver, ty, level, cache))
 }
 
 fn extrude_effect(
@@ -4153,9 +4136,7 @@ fn extrude_exclusions(
     exclusions
         .iter()
         .map(|item| match item {
-            Capability::Requires(r) => {
-                Capability::Requires(extrude_requirement(solver, r, level, cache))
-            }
+            Capability::Requires(r) => Capability::Requires(r.clone()),
             Capability::Causes(e) => {
                 Capability::Causes(extrude_effect(solver, e, &[true, false], level, cache))
             }

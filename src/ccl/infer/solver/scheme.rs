@@ -764,7 +764,7 @@ impl FreshenCache {
     /// for it ([`Self::instance_renames`]).
     fn renamed_capability(&mut self, item: &Capability) -> Capability {
         let names: Vec<crate::ccl::Name> = match item {
-            Capability::Requires(r) => r.requirement().terms.clone(),
+            Capability::Requires(r) => r.footprint().map(|f| f.root.clone()).into_iter().collect(),
             Capability::Causes(e) => e.variable().cloned().into_iter().collect(),
             Capability::Param(_) | Capability::Every(_) => Vec::new(),
         };
@@ -884,7 +884,7 @@ fn freshen_requirement(
     cache: &mut FreshenCache,
 ) -> crate::ccl::capabilities::Requirement {
     if r.ordering().is_none() {
-        return r.map_trait_types(|t| freshen_above(solver, lim, t, target, cache));
+        return r.clone();
     }
     freshen_handle(solver, lim, r, target, cache)
 }
@@ -910,11 +910,7 @@ fn copy_ordering(
         Repr::Var(v) => Capabilities::var(freshen_handle(solver, lim, v, target, cache)),
         _ => order.capabilities.clone(),
     };
-    let assumptions = order
-        .assumptions(solver)
-        .iter()
-        .map(|r| Rc::new(r.map_types(|t| freshen_above(solver, lim, t, target, cache))))
-        .collect();
+    let assumptions = order.assumptions(solver).to_vec();
     let (node, source) = cache
         .use_at
         .map_or((order.node, order.source), |at| (at, at));
@@ -3056,7 +3052,7 @@ mod tests {
                 .into_iter()
                 .collect(),
                 except: [Capability::Every(Every {
-                    except: [Capability::Causes(Effect::Write(place.clone()))]
+                    except: [Capability::Causes(Effect::Write(place.clone().into()))]
                         .into_iter()
                         .collect(),
                     ..Every::of_direction(true)
@@ -3082,7 +3078,7 @@ mod tests {
         };
         assert!(
             top.except
-                .contains(&Capability::Causes(Effect::Write(renamed.clone())))
+                .contains(&Capability::Causes(Effect::Write(renamed.clone().into())))
         );
         let Some(Capability::Causes(Effect::Raise(raised))) = copied.stated.first() else {
             panic!("a stated exception")

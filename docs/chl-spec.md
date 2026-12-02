@@ -3963,14 +3963,29 @@ footprints and `await_final` dependencies even when the body makes no assignment
   transaction's, while a function's clause holds those of every transaction it runs. A written
   clause counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x`
   for these rules whether or not its body does, and one whose clause holds a top writes every
-  variable the top holds.
+  variable the top holds. Inferred capabilities for projected reads, writes and loans retain their
+  field and literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
+  overlap a captured read or write of `x.b`. A read requires the parts its uses select: a copy
+  selects through its uses, and a copy used whole, an unused copy and any other operand require the
+  whole region. Applying a stored function requires the entry it is applied at. A whole-root clause
+  covers its subregions. The commit store still uses whole roots; written path clauses and
+  path-sensitive commit scheduling remain unimplemented.
+- **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
+  that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
+  by weakening or by substitution, that place's effects leave the top as an explicit `except`
+  item, so a top never reaches a variable its function declares. This holds for every kind of
+  effect, for example `Effect except Effect(acc)`, where `Effect(acc)` is every effect indexed by
+  `acc`; the spelling is open. A generic function's place checks then no longer depend on the
+  tops its callers substitute. Until it is implemented, a top substituted into a generic function
+  reaches that function's own variables.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a
   `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadCell(a)` and `WriteCell(a)` for
-  a transactional `a`, and one passing `&a` to a `Feed` parameter causes `Append(a)`, whether or not
-  the callee reads or writes it. The callee's reads and writes of its own `Mut` or `Feed` parameter
-  are not in its type, since the parameter's type states them.
+  a transactional `a`. A projected loan names its lent region in those capabilities. One passing
+  `&a` to a `Feed` parameter causes `Append(a)`, whether or not the callee reads or writes it. The
+  callee's reads and writes of its own `Mut` or `Feed` parameter are not in its type, since the
+  parameter's type states them.
 - **Nothing that leaves a scope names a variable whose history the scope ends.** A scope drops the
   capabilities of a variable `x` it binds only where nothing it hands outward names `x`: no function
   in the type of its result, of an exception it raises out of the scope, or of a value it writes or
@@ -5833,9 +5848,9 @@ swap(&r.left, &r.right)
 ```
 
 **[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
-and an index loan needs an exact-domain collection. The compiler checks explicit loans at path
-granularity but checks captured capabilities, and the accesses of a statement's parts, at root
-granularity: `r.a += bump(&r.b)` is not compiled yet.
+and an index loan needs an exact-domain collection. Explicit loans, captured capabilities and the
+accesses of a statement's parts use path overlap. A captured access at a key other than a literal
+ranges over all entries.
 
 Two feed shapes interact with transactions, and the difference is
 observable:
