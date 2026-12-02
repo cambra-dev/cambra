@@ -819,7 +819,7 @@ fn declared_option(
         .map(|ctor| (ctor.name.as_str(), ctor.params.len()))
         .collect();
     assert!(
-        option.params.len() == 1
+        option.params().len() == 1
             && ctors
                 == [
                     (crate::ccl::V_NONE.name(), 0),

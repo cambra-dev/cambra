@@ -2015,8 +2015,8 @@ pub struct TypeParam {
     /// For a parameter standing for a clause, what its bound's `except` takes away:
     /// `E <: Effect except RunTransaction` (`docs/chl-spec.md`, "Kinds and bounds").
     pub clause_except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
-    /// Whether lowering made the parameter for a `_` in a written bound, so no source spells it
-    /// ([`TypeParam::anonymous`]).
+    /// Whether a parameter is anonymous in surface applications, as a hole in a bound or an
+    /// omitted nominal argument ([`TypeParam::anonymous`]).
     pub anonymous: bool,
 }
 
@@ -2026,8 +2026,8 @@ impl TypeParam {
         TypeParam::declared_except(spelling, Default::default(), None)
     }
 
-    /// A declared parameter lowering makes for a `_` in a written bound: `spelling` names it in
-    /// diagnostics, and no source writes it.
+    /// A parameter lowering introduces for a hole in a bound or an omitted nominal argument.
+    /// Its spelling names it in diagnostics; an application does not write it.
     pub fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)

@@ -3133,9 +3133,9 @@ impl InferCtx {
             // A family argument's domains are the index types at the other arguments, so they
             // take those arguments' variables rather than minting their own for a hole.
             Type::Nominal(decl, args) => {
-                let mut out: Vec<Type> = args
-                    .iter()
-                    .map(|t| self.normalize_annotation_in(t, telescope))
+                debug_assert!(args.len() <= decl.params().len());
+                let mut out: Vec<Type> = decl.params().iter().enumerate()
+                    .map(|(i, _)| self.normalize_annotation_in(args.get(i).unwrap_or(&Type::Hole), telescope))
                     .collect();
                 for i in 0..out.len() {
                     let domains = decl.family_domains_at(i, &out);
@@ -3148,7 +3148,7 @@ impl InferCtx {
                         if binders.iter().all(|(n, _)| n.is_none()) {
                             mark_constant_family_holes(&mut self.solver,
                                 body,
-                                &decl.params[i].spelling,
+                                &decl.params()[i].spelling,
                             );
                         }
                     }
