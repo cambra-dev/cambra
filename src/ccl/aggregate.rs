@@ -62,7 +62,7 @@ impl AggregateKind {
     pub fn output_tiling(&self, input: &Tiling) -> Option<Tiling> {
         match self {
             AggregateKind::Sole => Some(input.clone()),
-            _ => self.output_extent(&input.extent()).map(Tiling::Scalar),
+            _ => self.output_extent(&input.extent()).map(Tiling::cells),
         }
     }
 
@@ -126,10 +126,9 @@ impl AggregateKind {
         // Interim, until `max` and `min` return `Option(T)` (`docs/chl-spec.md`, "7.1
         // Aggregates"): an extreme with no identity at the element type starts from no
         // value, and its first element seeds it ([`accumulate`](Self::accumulate)).
-        Tile::Scalar(
-            self.identity(&extent)
-                .unwrap_or_else(|| ColumnValue::from_values(Vec::new(), &extent)),
-        )
+
+        self.identity(&extent)
+            .unwrap_or_else(|| Tile::from_values(Vec::new(), &extent))
     }
 
     /// The identity of this fold at `accumulator_extent`, the value its accumulator starts
@@ -137,35 +136,45 @@ impl AggregateKind {
     /// neither has an extreme over a tuple holding one. Until `max` and `min` return
     /// `Option(T)` (`docs/chl-spec.md`, "7.1 Aggregates"), such an extreme is seeded by its
     /// first element instead.
-    fn identity(&self, accumulator_extent: &Extent) -> Option<ColumnValue> {
+    fn identity(&self, accumulator_extent: &Extent) -> Option<Tile> {
         Some(match (self, accumulator_extent) {
-            (AggregateKind::Sum, Extent::Base(BaseType::Int)) => ColumnValue::Ints(vec![0]),
-            (AggregateKind::Max, Extent::Base(BaseType::Int)) => ColumnValue::Ints(vec![i64::MIN]),
-            (AggregateKind::Min, Extent::Base(BaseType::Int)) => ColumnValue::Ints(vec![i64::MAX]),
-            (AggregateKind::Max, Extent::Base(BaseType::UInt)) => ColumnValue::UInts(vec![0]),
+            (AggregateKind::Sum, Extent::Base(BaseType::Int)) => {
+                Tile::Scalar(ColumnValue::Ints(vec![0]))
+            }
+            (AggregateKind::Max, Extent::Base(BaseType::Int)) => {
+                Tile::Scalar(ColumnValue::Ints(vec![i64::MIN]))
+            }
+            (AggregateKind::Min, Extent::Base(BaseType::Int)) => {
+                Tile::Scalar(ColumnValue::Ints(vec![i64::MAX]))
+            }
+            (AggregateKind::Max, Extent::Base(BaseType::UInt)) => {
+                Tile::Scalar(ColumnValue::UInts(vec![0]))
+            }
             (AggregateKind::Min, Extent::Base(BaseType::UInt)) => {
-                ColumnValue::UInts(vec![u64::MAX])
+                Tile::Scalar(ColumnValue::UInts(vec![u64::MAX]))
             }
             (AggregateKind::Max, Extent::Base(BaseType::String)) => {
-                ColumnValue::Strings(vec![SmolStr::default()])
+                Tile::Scalar(ColumnValue::Strings(vec![SmolStr::default()]))
             }
             (AggregateKind::Max, Extent::Base(BaseType::Bool)) => {
-                ColumnValue::Bools(vec![false; 1])
+                Tile::Scalar(ColumnValue::Bools(vec![false; 1]))
             }
-            (AggregateKind::Min, Extent::Base(BaseType::Bool)) => ColumnValue::Bools(vec![true; 1]),
+            (AggregateKind::Min, Extent::Base(BaseType::Bool)) => {
+                Tile::Scalar(ColumnValue::Bools(vec![true; 1]))
+            }
             // A tuple's identity is each position's, lexicographically least for `Max` and
             // greatest for `Min`.
-            (AggregateKind::Max | AggregateKind::Min, Extent::Record(fields)) => {
-                ColumnValue::Records(
-                    fields
-                        .iter()
-                        .map(|(name, f)| Some((name.clone(), self.identity(f)?)))
-                        .collect::<Option<_>>()?,
-                )
-            }
+            (AggregateKind::Max | AggregateKind::Min, Extent::Record(fields)) => Tile::record(
+                fields
+                    .iter()
+                    .map(|(name, f)| Some((name.clone(), self.identity(f)?)))
+                    .collect::<Option<_>>()?,
+            ),
             // The single `unit` a drained group collapses to; further elements
             // fold in as no-ops (see `accumulate`).
-            (AggregateKind::Drain, Extent::Base(BaseType::Unit)) => ColumnValue::Units(1),
+            (AggregateKind::Drain, Extent::Base(BaseType::Unit)) => {
+                Tile::Scalar(ColumnValue::Units(1))
+            }
             (AggregateKind::Min, Extent::Base(BaseType::String)) => return None,
             // A nominal value's extreme has none either: its declaration bounds nothing.
             (AggregateKind::Max | AggregateKind::Min, Extent::Union(_)) => return None,
@@ -202,12 +211,6 @@ impl AggregateKind {
         if start == end {
             return;
         }
-        let values = as_column(values).unwrap_or_else(|| {
-            panic!("{self:?} reduces a column, so its values are a column, got {values:?}")
-        });
-        let Tile::Scalar(accumulator) = accumulator else {
-            panic!("{self:?} reduces a column, so its accumulator is a column");
-        };
         let mut start = start;
         // Interim, until `max` and `min` return `Option(T)`: an extreme with no identity
         // starts from no value, and the first element is the one held.
@@ -215,42 +218,77 @@ impl AggregateKind {
             *accumulator = values.select_indices(std::iter::once(start), 1);
             start += 1;
         }
-        let values = &values;
         match (self, accumulator, values) {
             // Workers fold disjoint packages into one accumulator in any order. A wrapping add
             // makes the sum independent of that order and the same in every build profile, as a
             // release build's `+` already is.
-            (AggregateKind::Sum, ColumnValue::Ints(acc), ColumnValue::Ints(vs)) => {
+            (
+                AggregateKind::Sum,
+                Tile::Scalar(ColumnValue::Ints(acc)),
+                Tile::Scalar(ColumnValue::Ints(vs)),
+            ) => {
                 acc[0] = vs[start..end]
                     .iter()
                     .fold(acc[0], |sum, value| sum.wrapping_add(*value))
             }
-            (AggregateKind::Max, ColumnValue::Ints(acc), ColumnValue::Ints(vs)) => {
+            (
+                AggregateKind::Max,
+                Tile::Scalar(ColumnValue::Ints(acc)),
+                Tile::Scalar(ColumnValue::Ints(vs)),
+            ) => {
                 accumulate_max(acc, &vs[start..end]);
             }
-            (AggregateKind::Max, ColumnValue::UInts(acc), ColumnValue::UInts(vs)) => {
+            (
+                AggregateKind::Max,
+                Tile::Scalar(ColumnValue::UInts(acc)),
+                Tile::Scalar(ColumnValue::UInts(vs)),
+            ) => {
                 accumulate_max(acc, &vs[start..end]);
             }
-            (AggregateKind::Max, ColumnValue::Strings(acc), ColumnValue::Strings(vs)) => {
+            (
+                AggregateKind::Max,
+                Tile::Scalar(ColumnValue::Strings(acc)),
+                Tile::Scalar(ColumnValue::Strings(vs)),
+            ) => {
                 accumulate_max(acc, &vs[start..end]);
             }
             // `False < True`, so the maximum is whether any element is `True`.
-            (AggregateKind::Max, ColumnValue::Bools(acc), ColumnValue::Bools(vs)) => {
+            (
+                AggregateKind::Max,
+                Tile::Scalar(ColumnValue::Bools(acc)),
+                Tile::Scalar(ColumnValue::Bools(vs)),
+            ) => {
                 if (start..end).any(|i| vs[i]) {
                     acc[0] = true;
                 }
             }
-            (AggregateKind::Min, ColumnValue::Ints(acc), ColumnValue::Ints(vs)) => {
+            (
+                AggregateKind::Min,
+                Tile::Scalar(ColumnValue::Ints(acc)),
+                Tile::Scalar(ColumnValue::Ints(vs)),
+            ) => {
                 accumulate_min(acc, &vs[start..end]);
             }
-            (AggregateKind::Min, ColumnValue::UInts(acc), ColumnValue::UInts(vs)) => {
+            (
+                AggregateKind::Min,
+                Tile::Scalar(ColumnValue::UInts(acc)),
+                Tile::Scalar(ColumnValue::UInts(vs)),
+            ) => {
                 accumulate_min(acc, &vs[start..end]);
             }
-            (AggregateKind::Min, ColumnValue::Strings(acc), ColumnValue::Strings(vs)) => {
+            (
+                AggregateKind::Min,
+                Tile::Scalar(ColumnValue::Strings(acc)),
+                Tile::Scalar(ColumnValue::Strings(vs)),
+            ) => {
                 accumulate_min(acc, &vs[start..end]);
             }
             // `False < True`, so the minimum is whether every element is `True`.
-            (AggregateKind::Min, ColumnValue::Bools(acc), ColumnValue::Bools(vs)) => {
+            (
+                AggregateKind::Min,
+                Tile::Scalar(ColumnValue::Bools(acc)),
+                Tile::Scalar(ColumnValue::Bools(vs)),
+            ) => {
                 if (start..end).any(|i| !vs[i]) {
                     acc[0] = false;
                 }
@@ -260,8 +298,8 @@ impl AggregateKind {
             // comparison.
             (
                 kind @ (AggregateKind::Max | AggregateKind::Min),
-                acc @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
-                vs @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
+                acc @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
+                vs @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
             ) => {
                 let beyond = if *kind == AggregateKind::Max {
                     std::cmp::Ordering::Greater
@@ -284,7 +322,7 @@ impl AggregateKind {
             // `Drain`: the accumulator already holds the single `unit` the group
             // collapses to; folding in more elements is a no-op (any positive
             // multiplicity yields one `unit`). The values column is ignored.
-            (AggregateKind::Drain, ColumnValue::Units(_), _) => {}
+            (AggregateKind::Drain, Tile::Scalar(ColumnValue::Units(_)), _) => {}
             _ => panic!("Invalid accumulate"),
         };
     }
@@ -317,41 +355,21 @@ impl AggregateKind {
         if let AggregateKind::Sole = self {
             return accumulator;
         }
-        let Tile::Scalar(column) = &accumulator else {
-            panic!("{self:?} reduces a column, so its accumulator is a column");
-        };
-        match (self, column) {
-            (AggregateKind::Sum, ColumnValue::Ints(_))
-            | (AggregateKind::Max, ColumnValue::Ints(_))
-            | (AggregateKind::Max, ColumnValue::UInts(_))
-            | (AggregateKind::Max, ColumnValue::Strings(_))
-            | (AggregateKind::Max, ColumnValue::Bools(_))
-            | (AggregateKind::Min, ColumnValue::Ints(_))
-            | (AggregateKind::Min, ColumnValue::UInts(_))
-            | (AggregateKind::Min, ColumnValue::Strings(_))
-            | (AggregateKind::Min, ColumnValue::Bools(_))
-            | (AggregateKind::Max | AggregateKind::Min, ColumnValue::Records(_))
-            | (AggregateKind::Max | AggregateKind::Min, ColumnValue::Union(_))
-            | (AggregateKind::Drain, ColumnValue::Units(_)) => accumulator,
+        match (self, &accumulator) {
+            (AggregateKind::Sum, Tile::Scalar(ColumnValue::Ints(_)))
+            | (AggregateKind::Max, Tile::Scalar(ColumnValue::Ints(_)))
+            | (AggregateKind::Max, Tile::Scalar(ColumnValue::UInts(_)))
+            | (AggregateKind::Max, Tile::Scalar(ColumnValue::Strings(_)))
+            | (AggregateKind::Max, Tile::Scalar(ColumnValue::Bools(_)))
+            | (AggregateKind::Min, Tile::Scalar(ColumnValue::Ints(_)))
+            | (AggregateKind::Min, Tile::Scalar(ColumnValue::UInts(_)))
+            | (AggregateKind::Min, Tile::Scalar(ColumnValue::Strings(_)))
+            | (AggregateKind::Min, Tile::Scalar(ColumnValue::Bools(_)))
+            | (AggregateKind::Max | AggregateKind::Min, Tile::Record { .. })
+            | (AggregateKind::Max | AggregateKind::Min, Tile::Scalar(ColumnValue::Union(_)))
+            | (AggregateKind::Drain, Tile::Scalar(ColumnValue::Units(_))) => accumulator,
             _ => panic!("Invalid accumulate"),
         }
-    }
-}
-
-/// The column `tile` is: a scalar's, or the column of records a record of scalar fields holding
-/// a cell at every row is. A tuple element reaches a fold as either.
-fn as_column(tile: &Tile) -> Option<ColumnValue> {
-    match tile {
-        Tile::Scalar(column) => Some(column.clone()),
-        Tile::Record { fields, absent } if absent.values().all(|a| a.is_empty()) => {
-            Some(ColumnValue::Records(
-                fields
-                    .iter()
-                    .map(|(name, field)| Some((name.clone(), as_column(field)?)))
-                    .collect::<Option<_>>()?,
-            ))
-        }
-        _ => None,
     }
 }
 

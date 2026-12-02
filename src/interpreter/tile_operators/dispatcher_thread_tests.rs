@@ -33,7 +33,7 @@ const THREADS: [usize; 5] = [1, 2, 4, 8, 16];
 fn keys_tiling(positions: u64) -> Tiling {
     Tiling::data_function(
         Extent::uint_range(positions),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 

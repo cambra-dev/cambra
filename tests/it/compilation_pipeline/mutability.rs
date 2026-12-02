@@ -194,9 +194,9 @@ use super::helpers::*;
         // feed of `x = 0`) → variant 0; indices 1-3 (loop1 running sums) →
         // variant 1; indices 4-5 (loop2 running sums) → variant 2.
         channel_union(&["o<<", "o<<#1", "o<<#2"], &[0, 1, 1, 1, 2, 2], vec![
-            ColumnValue::Units(1),
-            ColumnValue::UInts(vec![0, 1, 2]),
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::Units(1)),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
         ]),
         Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 3, 6, 10, 15]))),
         channel_predicate(&["o<<", "o<<#1", "o<<#2"]),
@@ -300,8 +300,8 @@ use super::helpers::*;
             o << x + 100
         o"#},
     Tile::data_function(channel_union(&["o<<", "o<<#1"], &[0, 0, 0, 1, 1, 1], vec![
-                ColumnValue::UInts(vec![0, 1, 2]),
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3, 6, 101, 103, 106]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
 )]
 // Feeds in every part of the loop body: a pre-loop feed, an in-loop
@@ -323,9 +323,9 @@ use super::helpers::*;
             o << x * 10
         o"#},
     Tile::data_function(channel_union(&["o<<", "o<<#1", "o<<#2"], &[0, 1, 1, 1, 2, 2, 2], vec![
-                ColumnValue::Units(1),
-                ColumnValue::UInts(vec![0, 1, 2]),
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0, 1, 3, 10, 30, 60]))), channel_predicate(&["o<<", "o<<#1", "o<<#2"]), BitSet::new())
 )]
 // Borrowed `Mut` param, driven by a loop: `bump(c)` writes its
@@ -466,7 +466,7 @@ use super::helpers::*;
             if i > 15:
                 o << i
         o"#},
-    Tile::data_function(ColumnValue::from_uints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 30]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 30]))), Predicate::True, BitSet::new())
 )]
 // A **conditional write** with an unconditional feed after it: `cnt` increments
 // only when `i > 15`, and `o << cnt` fires every position. The feed after the `if`
@@ -482,7 +482,7 @@ use super::helpers::*;
                 cnt := cnt + 1
             o << cnt
         o"#},
-    Tile::data_function(ColumnValue::from_uints(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2]))), Predicate::True, BitSet::new())
 )]
 // A full `if/else` write with a trailing feed: each position takes exactly one
 // arm (`i < 2` → `x += i`, else `x += 100`) and feeds the merged `x` on the loop
@@ -499,7 +499,7 @@ use super::helpers::*;
                 x := x + 100
             o << x
         o"#},
-    Tile::data_function(ColumnValue::from_uints(vec![0, 1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 101, 201]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![0, 1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 101, 201]))), Predicate::True, BitSet::new())
 )]
 // A `mut` accumulator over a **filtered** source. `restrict` keeps an element at
 // its original position, so `kept`'s domain is the subset `{1, 2}` of the
@@ -564,7 +564,7 @@ use super::helpers::*;
             n := n + l
             o << n
         o"#},
-    Tile::data_function(ColumnValue::UInts(vec![2, 3, 4]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 7, 12]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 7, 12]))), Predicate::True, BitSet::new())
 )]
 // The same nest with a feed after the write. A `<<` appends at the site it is written, so
 // the channel is keyed by the **position pair** the nest names — one value per innermost
@@ -580,9 +580,9 @@ use super::helpers::*;
                 o << x
         o"#},
     Tile::data_function(
-        ColumnValue::Records(HashMap::from([
-            ("_0".into(), ColumnValue::from_uints(vec![0, 0, 1, 1])),
-            ("_1".into(), ColumnValue::from_uints(vec![0, 1, 0, 1])),
+        Tile::record(HashMap::from([
+            ("_0".into(), Tile::from_uints(vec![0, 0, 1, 1])),
+            ("_1".into(), Tile::from_uints(vec![0, 1, 0, 1])),
         ])),
         Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 32, 44, 66]))),
         Predicate::Record(HashMap::from([
@@ -1290,7 +1290,7 @@ fn a_refinement_may_depend_on_a_read(#[case] code: &str, #[case] expected: Vec<i
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::uints_from_rows(0..expected.len()),
+            Tile::uints_from_rows(0..expected.len()),
             Box::new(Tile::Scalar(ColumnValue::Ints(expected))),
             Predicate::True,
             BitSet::new(),

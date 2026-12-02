@@ -1,6 +1,7 @@
 //! The dispatcher of `crate::interpreter::dispatcher` driving real breakers and scripted ones over
 //! scripted inputs.
 
+use crate::interpreter::Tile;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -62,7 +63,7 @@ fn memo_reading(read: &BreakerHandle) -> Held<MemoProducer> {
 fn sum_tiling() -> Tiling {
     Tiling::Aggregation {
         kind: AggregateKind::Sum,
-        accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+        accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
     }
 }
 
@@ -593,7 +594,7 @@ impl Positions {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         Positions {
@@ -701,7 +702,7 @@ fn sums_tiling() -> Tiling {
 }
 
 fn int() -> Tiling {
-    Tiling::Scalar(Extent::Base(BaseType::Int))
+    Tiling::cells(Extent::Base(BaseType::Int))
 }
 
 /// The guards a pipeline consumed, in order.
@@ -861,11 +862,7 @@ fn an_aggregate_over_a_memo_becomes_terminal_at_every_morsel_size() {
         };
         let total = SPARSE.iter().copied().map(value).sum();
         assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
-        assert_eq!(
-            terminal,
-            ColumnValue::Bools(vec![true]),
-            "at morsels of {rows}"
-        );
+        assert_eq!(terminal, vec![true], "at morsels of {rows}");
     }
 }
 
@@ -1495,7 +1492,7 @@ fn pushes_dropped_with_morsels_are_refused() {
 fn an_aggregate_pushes_its_value_once_it_is_final() {
     let memo: BreakerHandle = memo_over_rows(0..6);
     let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling());
-    let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+    let scalar = Tiling::cells(Extent::Base(BaseType::Int));
     let extract = extract_aggregate_over(
         Box::new(ReadsBreaker::of(&sum)),
         &scalar,
@@ -1548,7 +1545,7 @@ fn keyed_by_two_tags() -> Tiling {
             (FieldKey::Index(0), uint()),
             (FieldKey::Index(1), uint()),
         ])),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 

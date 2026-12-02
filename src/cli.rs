@@ -14,7 +14,7 @@ use crate::{
     control_port::{ControlMessage, ControlPort, ControlReply, ControlRequest, service},
     inspector_server::{ServedSnapshot, live::LiveChannel, serve_compiled},
     interpreter::{
-        ColumnValue, Consumer, DataSink, SourceRegistry,
+        Consumer, DataSink, SourceRegistry,
         dispatcher::{self, Ended, RunObserver},
         operator_graph::source_nodes,
         tile_operators::Tile,
@@ -440,7 +440,7 @@ fn run_program(
 
 fn tile_is_empty(tile: &Tile) -> bool {
     match tile {
-        Tile::Scalar(cv) => cv.is_empty(),
+        cv @ Tile::Scalar(_) => cv.is_empty(),
         Tile::DataFunction { domain, .. } => domain.is_empty(),
         Tile::Record { fields, .. } => fields.values().all(tile_is_empty),
         _ => false,
@@ -551,9 +551,8 @@ impl Inspection {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let window = source.retained_window()?;
-                let keys = ColumnValue::from_uints(
-                    window_tail(window.clone(), ROWS_PER_READING).collect(),
-                );
+                let keys =
+                    Tile::from_uints(window_tail(window.clone(), ROWS_PER_READING).collect());
                 let values = source.get(keys.clone());
                 Some(render_source_window(
                     self.source_node_ids.get(name).cloned().unwrap_or_default(),

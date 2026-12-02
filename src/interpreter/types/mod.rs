@@ -1,4 +1,4 @@
-//! Core types for the CCL interpreter: Guard, Extent, BaseType, Value, FuncBinding, ColumnValue.
+//! Core types for the CCL interpreter: Guard, Extent, BaseType, Value, FuncBinding, Tile.
 
 mod column_value;
 mod column_view;

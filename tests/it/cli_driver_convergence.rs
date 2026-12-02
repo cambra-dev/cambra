@@ -20,7 +20,7 @@ fn drive_main_output(code: &str) -> Tile {
 /// Extract the single integer a scalar `main` output resolved to.
 fn drive_scalar_int(code: &str) -> i64 {
     match drive_main_output(code) {
-        Tile::Scalar(cv) => match cv.as_single() {
+        cv @ Tile::Scalar(_) => match cv.as_single() {
             Some(Value::Int(n)) => n,
             other => panic!("expected a single Int, got {other:?}"),
         },

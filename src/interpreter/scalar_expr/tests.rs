@@ -2,6 +2,7 @@
 //! internals sit in that module.
 
 use super::*;
+use crate::interpreter::Tile;
 use std::collections::HashMap;
 
 use super::eval::BLOCK_ROWS;
@@ -58,8 +59,8 @@ pub(super) fn conjunction() -> Vec<Expr> {
     ]
 }
 
-pub(super) fn bools(column: ColumnValue) -> Vec<bool> {
-    let ColumnValue::Bools(bits) = column else {
+pub(super) fn bools(column: Tile) -> Vec<bool> {
+    let Tile::Scalar(ColumnValue::Bools(bits)) = column else {
         panic!("expected a Bool column, got {column:?}")
     };
     bits
@@ -70,9 +71,9 @@ fn a_conjunction_of_comparisons_is_one_expression() {
     let fused = fuse(&conjunction(), &int()).expect("every arm is element-wise");
     assert_eq!(fused.consumed, 2);
     assert_eq!(fused.codomain, Extent::Base(BaseType::Bool));
-    let out = fused
-        .program
-        .eval(&ColumnValue::Ints(vec![100, 600, 1499, 1500, 2000]));
+    let out = fused.program.eval(&Tile::Scalar(ColumnValue::Ints(vec![
+        100, 600, 1499, 1500, 2000,
+    ])));
     assert_eq!(bools(out), [false, true, true, false, false]);
 }
 
@@ -90,8 +91,10 @@ fn an_expression_may_read_the_input_more_than_once() {
     ];
     let fused = fuse(&chain, &int()).unwrap();
     assert_eq!(
-        fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3])),
-        ColumnValue::Ints(vec![2, 6, 12])
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+        Tile::Scalar(ColumnValue::Ints(vec![2, 6, 12]))
     );
 }
 
@@ -112,8 +115,10 @@ fn a_shared_computed_subterm_is_one_slot() {
     // The input, the constant, the sum and the product.
     assert_eq!(fused.program.instrs.len(), 4, "{}", fused.program);
     assert_eq!(
-        fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3])),
-        ColumnValue::Ints(vec![4, 9, 16])
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+        Tile::Scalar(ColumnValue::Ints(vec![4, 9, 16]))
     );
 }
 
@@ -153,13 +158,13 @@ fn a_record_constant_fuses() {
     let chain = vec![zip(vec![id(), pair]), eq];
     let fused = fuse(&chain, &record).expect("a closed record is a constant");
     let n = 2 * BLOCK_ROWS + 5;
-    let input = ColumnValue::Records(
+    let input = Tile::record(
         [
             (
                 tuple_field(0),
-                ColumnValue::Ints((0..n as i64).map(|i| i % 2).collect()),
+                Tile::Scalar(ColumnValue::Ints((0..n as i64).map(|i| i % 2).collect())),
             ),
-            (tuple_field(1), ColumnValue::Ints(vec![2; n])),
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![2; n]))),
         ]
         .into_iter()
         .collect(),
@@ -184,7 +189,7 @@ fn compare_to_tuple(
     input_extent: &Extent,
     op: CompareKind,
     ns: &[i64],
-    input: &ColumnValue,
+    input: &Tile,
 ) -> Option<Vec<bool>> {
     let chain = vec![
         zip(vec![id(), closed_tuple(ns)]),
@@ -194,13 +199,13 @@ fn compare_to_tuple(
 }
 
 /// `n` rows of `(i % 2, 2, 7)` as a record column of `width` fields.
-fn tuples(width: usize, n: usize) -> ColumnValue {
+fn tuples(width: usize, n: usize) -> Tile {
     let field = |i: usize| match i {
-        0 => ColumnValue::Ints((0..n as i64).map(|i| i % 2).collect()),
-        1 => ColumnValue::Ints(vec![2; n]),
-        _ => ColumnValue::Ints(vec![7; n]),
+        0 => Tile::Scalar(ColumnValue::Ints((0..n as i64).map(|i| i % 2).collect())),
+        1 => Tile::Scalar(ColumnValue::Ints(vec![2; n])),
+        _ => Tile::Scalar(ColumnValue::Ints(vec![7; n])),
     };
-    ColumnValue::Records((0..width).map(|i| (tuple_field(i), field(i))).collect())
+    Tile::record((0..width).map(|i| (tuple_field(i), field(i))).collect())
 }
 
 /// `==` of two records is the conjunction of the fields' comparisons and `!=` their
@@ -241,10 +246,10 @@ fn a_nested_record_comparison_is_taken_apart_to_base_fields() {
             .collect(),
     );
     let n = 5;
-    let input = ColumnValue::Records(
+    let input = Tile::record(
         [
             (tuple_field(0), tuples(2, n)),
-            (tuple_field(1), ColumnValue::Ints(vec![7; n])),
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![7; n]))),
         ]
         .into_iter()
         .collect(),
@@ -273,10 +278,10 @@ fn a_comparison_reads_the_fields_both_records_carry() {
     let n = 7;
     let wide = tuples(3, n);
     let got = compare_to_tuple(&tuple_of_ints(3), CompareKind::Equals, &[1, 2], &wide).unwrap();
-    let columns = ColumnValue::Records(
+    let columns = Tile::record(
         [
-            (tuple_field(0), ColumnValue::Ints(vec![1; n])),
-            (tuple_field(1), ColumnValue::Ints(vec![2; n])),
+            (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1; n]))),
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![2; n]))),
         ]
         .into_iter()
         .collect(),
@@ -286,7 +291,7 @@ fn a_comparison_reads_the_fields_both_records_carry() {
         &wide,
         &columns,
     );
-    assert_eq!(ColumnValue::Bools(got), want);
+    assert_eq!(Tile::Scalar(ColumnValue::Bools(got)), want);
 }
 
 /// A record against a base value, two records with no field in common, and an ordering of two
@@ -360,10 +365,12 @@ fn a_product_built_in_the_chain_is_compared_field_by_field() {
         .filter(|instr| matches!(instr, Instr::Record(_)))
         .count();
     assert_eq!(records, 1, "{}", fused.program);
-    let out = fused.program.eval(&ColumnValue::Ints(vec![0, 1, 2]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])));
     assert_eq!(
         field_of(&out, "a"),
-        &ColumnValue::Bools(vec![false, true, false])
+        &Tile::Scalar(ColumnValue::Bools(vec![false, true, false]))
     );
 }
 
@@ -402,10 +409,10 @@ fn a_nested_record_differs_when_any_base_field_differs() {
             .collect(),
     );
     let n = 5;
-    let input = ColumnValue::Records(
+    let input = Tile::record(
         [
             (tuple_field(0), tuples(2, n)),
-            (tuple_field(1), ColumnValue::Ints(vec![7; n])),
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![7; n]))),
         ]
         .into_iter()
         .collect(),
@@ -448,25 +455,25 @@ fn a_comparison_leaves_out_the_fields_that_hold_only_unit() {
     let side = |n| record_of_extents(vec![("n", n), ("u", unit()), ("x", int())]);
     let input = record_of_extents(vec![("l", side(narrow)), ("r", side(wide))]);
     let rows = 4;
-    let units = || ColumnValue::Units(rows);
-    let records = |fields: Vec<(&str, ColumnValue)>| {
-        ColumnValue::Records(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    let units = || Tile::Scalar(ColumnValue::Units(rows));
+    let records = |fields: Vec<(&str, Tile)>| {
+        Tile::record(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
     };
     let l = records(vec![
         ("n", records(vec![("u", units())])),
         ("u", units()),
-        ("x", ColumnValue::Ints(vec![1, 2, 3, 4])),
+        ("x", Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
     ]);
     let r = records(vec![
         (
             "n",
             records(vec![
                 ("u", units()),
-                ("w", ColumnValue::Ints(vec![9; rows])),
+                ("w", Tile::Scalar(ColumnValue::Ints(vec![9; rows]))),
             ]),
         ),
         ("u", units()),
-        ("x", ColumnValue::Ints(vec![1, 0, 3, 0])),
+        ("x", Tile::Scalar(ColumnValue::Ints(vec![1, 0, 3, 0]))),
     ]);
     let column = records(vec![("l", l.clone()), ("r", r.clone())]);
     for kind in [CompareKind::Equals, CompareKind::NotEquals] {
@@ -523,10 +530,10 @@ fn operand_order_survives_the_zip() {
     let sub = binop(BinOpKind::Arithmetic(ArithmeticKind::Sub));
     let left = vec![zip(vec![constant(7), id()]), sub.duplicate()];
     let right = vec![zip(vec![id(), constant(7)]), sub];
-    let input = || ColumnValue::Ints(vec![1, 10]);
+    let input = || Tile::Scalar(ColumnValue::Ints(vec![1, 10]));
     let eval = |chain: &[Expr]| fuse(chain, &int()).unwrap().program.eval(&input());
-    assert_eq!(eval(&left), ColumnValue::Ints(vec![6, -3]));
-    assert_eq!(eval(&right), ColumnValue::Ints(vec![-6, 3]));
+    assert_eq!(eval(&left), Tile::Scalar(ColumnValue::Ints(vec![6, -3])));
+    assert_eq!(eval(&right), Tile::Scalar(ColumnValue::Ints(vec![-6, 3])));
 }
 
 #[test]
@@ -539,15 +546,21 @@ fn a_projection_reads_a_field_of_a_record_column() {
     let add = binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
     let chain = vec![zip(vec![Expr::proj_index(0), Expr::proj_index(1)]), add];
     let fused = fuse(&chain, &record).unwrap();
-    let input = ColumnValue::Records(
+    let input = Tile::record(
         [
-            (tuple_field(0), ColumnValue::Ints(vec![1, 2])),
-            (tuple_field(1), ColumnValue::Ints(vec![10, 20])),
+            (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            (
+                tuple_field(1),
+                Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+            ),
         ]
         .into_iter()
         .collect(),
     );
-    assert_eq!(fused.program.eval(&input), ColumnValue::Ints(vec![11, 22]));
+    assert_eq!(
+        fused.program.eval(&input),
+        Tile::Scalar(ColumnValue::Ints(vec![11, 22]))
+    );
 }
 
 /// Fusing one operation would replace one operator with one.
@@ -559,8 +572,10 @@ fn adding_a_constant_fuses_and_a_lone_unary_operation_does_not() {
     let fused = fuse(&[zip(vec![id(), constant(1)]), add], &int()).unwrap();
     assert_eq!(fused.consumed, 2);
     assert_eq!(
-        fused.program.eval(&ColumnValue::Ints(vec![1, 2])),
-        ColumnValue::Ints(vec![2, 3])
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
     );
     assert!(fuse(&[Expr::builtin(Builtin::Neg)], &int()).is_none());
     let bools = Extent::Base(BaseType::Bool);
@@ -580,16 +595,20 @@ fn a_chain_of_unary_operations_fuses_without_a_zip() {
     let fused = fuse(&chain, &int()).expect("two operations");
     assert_eq!(fused.consumed, 2);
     assert_eq!(
-        fused.program.eval(&ColumnValue::Ints(vec![1, -2, 3])),
-        ColumnValue::Ints(vec![1, -2, 3])
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, -2, 3]))),
+        Tile::Scalar(ColumnValue::Ints(vec![1, -2, 3]))
     );
     let bools = Extent::Base(BaseType::Bool);
     let chain = vec![Expr::builtin(Builtin::NotFn), Expr::builtin(Builtin::NotFn)];
     let fused = fuse(&chain, &bools).expect("two operations");
     let input = vec![true, false, true];
     assert_eq!(
-        fused.program.eval(&ColumnValue::Bools(input.clone())),
-        ColumnValue::Bools(input)
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Bools(input.clone()))),
+        Tile::Scalar(ColumnValue::Bools(input))
     );
 }
 
@@ -631,8 +650,8 @@ pub(super) fn record_of_extents(fields: Vec<(&str, Extent)>) -> Extent {
 }
 
 /// The column of field `name` of a column of records.
-pub(super) fn field_of<'c>(column: &'c ColumnValue, name: &str) -> &'c ColumnValue {
-    let ColumnValue::Records(fields) = column else {
+pub(super) fn field_of<'c>(column: &'c Tile, name: &str) -> &'c Tile {
+    let Tile::Record { fields, .. } = column else {
         panic!("expected a column of records, got {column:?}")
     };
     &fields[name]
@@ -646,10 +665,21 @@ fn a_tuple_result_is_one_column_of_records() {
     let fused = fuse(&chain, &int()).expect("every arm is element-wise");
     assert_eq!(fused.consumed, 1);
     assert_eq!(fused.codomain, tuple_of_ints(3));
-    let out = fused.program.eval(&ColumnValue::Ints(vec![1, 2]));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![2, 3]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![1, 2]));
-    assert_eq!(field_of(&out, "_2"), &ColumnValue::Ints(vec![7, 7]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+    );
+    assert_eq!(
+        field_of(&out, "_2"),
+        &Tile::Scalar(ColumnValue::Ints(vec![7, 7]))
+    );
 }
 
 /// A record `zip` names its fields, and an arm that is itself a `zip` is a column of records
@@ -672,11 +702,22 @@ fn a_nested_record_result_is_a_record_column_inside_one() {
         fused.codomain,
         record_of_extents(vec![("a", int()), ("b", inner)])
     );
-    let out = fused.program.eval(&ColumnValue::Ints(vec![5, 10]));
-    assert_eq!(field_of(&out, "a"), &ColumnValue::Ints(vec![6, 11]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![5, 10])));
+    assert_eq!(
+        field_of(&out, "a"),
+        &Tile::Scalar(ColumnValue::Ints(vec![6, 11]))
+    );
     let b = field_of(&out, "b");
-    assert_eq!(field_of(b, "c"), &ColumnValue::Ints(vec![4, 9]));
-    assert_eq!(field_of(b, "d"), &ColumnValue::Ints(vec![1, 1]));
+    assert_eq!(
+        field_of(b, "c"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 9]))
+    );
+    assert_eq!(
+        field_of(b, "d"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 1]))
+    );
 }
 
 /// A field that holds a record read from the input is a record column of its base fields,
@@ -696,8 +737,14 @@ fn a_record_field_read_from_the_input_is_copied_field_by_field() {
     );
     let out = fused.program.eval(&tuples(2, 3));
     assert_eq!(field_of(&out, "_0"), &tuples(2, 3));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![1, 2, 1]));
-    assert_eq!(field_of(&out, "_2"), &ColumnValue::Ints(vec![100; 3]));
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1]))
+    );
+    assert_eq!(
+        field_of(&out, "_2"),
+        &Tile::Scalar(ColumnValue::Ints(vec![100; 3]))
+    );
 }
 
 /// A field that holds a closed record is a record column of its base values, each repeated.
@@ -715,10 +762,13 @@ fn a_record_constant_field_is_repeated_field_by_field() {
     let n = BLOCK_ROWS + 3;
     let out = fused.program.eval(&ramp(n));
     let constant = field_of(&out, "_1");
-    assert_eq!(field_of(constant, "_0"), &ColumnValue::Ints(vec![1; n]));
+    assert_eq!(
+        field_of(constant, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1; n]))
+    );
     assert_eq!(
         field_of(constant, "_1"),
-        &ColumnValue::Strings(vec!["s".into(); n])
+        &Tile::Scalar(ColumnValue::Strings(vec!["s".into(); n]))
     );
 }
 
@@ -739,10 +789,13 @@ fn a_nested_computed_record_spans_blocks() {
     let xs: Vec<i64> = (0..n as i64).map(|i| i * 7 % 3000).collect();
     let out = fused.program.eval(&input);
     let plus_one = xs.iter().map(|x| x + 1).collect();
-    assert_eq!(field_of(&out, "a"), &ColumnValue::Ints(plus_one));
+    assert_eq!(
+        field_of(&out, "a"),
+        &Tile::Scalar(ColumnValue::Ints(plus_one))
+    );
     let b = field_of(&out, "b");
     let doubled = xs.iter().map(|x| x * 2).collect();
-    assert_eq!(field_of(b, "c"), &ColumnValue::Ints(doubled));
+    assert_eq!(field_of(b, "c"), &Tile::Scalar(ColumnValue::Ints(doubled)));
     assert_eq!(field_of(b, "d"), &input);
 }
 
@@ -753,9 +806,17 @@ fn a_nested_computed_record_spans_blocks() {
 fn a_product_of_reads_and_constants_fuses() {
     let chain = vec![zip(vec![id(), constant(1)])];
     let fused = fuse(&chain, &int()).expect("a zip is two operations");
-    let out = fused.program.eval(&ColumnValue::Ints(vec![4, 5]));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![4, 5]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![1, 1]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![4, 5])));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 5]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 1]))
+    );
     let pair = tuple_of_ints(2);
     let swapped = vec![zip(vec![
         Expr::proj_index(1),
@@ -764,16 +825,35 @@ fn a_product_of_reads_and_constants_fuses() {
     ])];
     let fused = fuse(&swapped, &pair).expect("two projections and a constant");
     let out = fused.program.eval(&tuples(2, 3));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![2; 3]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![0, 1, 0]));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2; 3]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![0, 1, 0]))
+    );
     let fused = fuse(&[zip(vec![id(), id()])], &int()).expect("a zip of identities");
-    let out = fused.program.eval(&ColumnValue::Ints(vec![4, 5]));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![4, 5]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![4, 5]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![4, 5])));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 5]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 5]))
+    );
     let one_field = [zip_record(vec![("a", id())])];
     let fused = fuse(&one_field, &int()).expect("a zip of one arm");
-    let out = fused.program.eval(&ColumnValue::Ints(vec![4, 5]));
-    assert_eq!(field_of(&out, "a"), &ColumnValue::Ints(vec![4, 5]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![4, 5])));
+    assert_eq!(
+        field_of(&out, "a"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 5]))
+    );
 }
 
 /// A `Unit` field read from the input is copied into the result: `(p, p.x + 1)` over
@@ -786,13 +866,16 @@ fn a_unit_field_of_the_input_is_copied() {
         binop(BinOpKind::Arithmetic(ArithmeticKind::Add)),
     ]);
     let fused = fuse(&[zip(vec![id(), x_plus_one])], &unit).expect("a `Unit` field is copied");
-    let input = ColumnValue::Records(HashMap::from([
-        ("u".into(), ColumnValue::Units(3)),
-        ("x".into(), ColumnValue::Ints(vec![1, 2, 3])),
+    let input = Tile::record(HashMap::from([
+        ("u".into(), Tile::Scalar(ColumnValue::Units(3))),
+        ("x".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
     ]));
     let out = fused.program.eval(&input);
     assert_eq!(field_of(&out, "_0"), &input);
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![2, 3, 4]));
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4]))
+    );
 }
 
 pub(super) fn tag(name: &str) -> FieldKey {
@@ -852,14 +935,19 @@ fn a_wrap_yields_a_union_column_of_one_arm() {
     assert_eq!(fused.consumed, 2);
     assert_eq!(fused.codomain, option_extent());
     let n = 2_500;
-    let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
     let some = UnionArm::new(
         (0..n as usize).collect(),
-        ColumnValue::Ints((1..=n).collect()),
+        Tile::Scalar(ColumnValue::Ints((1..=n).collect())),
     );
     assert_eq!(
         out,
-        ColumnValue::Union(TagMap::from_arms(vec![(tag("some"), some)]))
+        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("some"),
+            some
+        )])))
     );
 }
 
@@ -873,15 +961,23 @@ fn a_variant_constant_is_a_field() {
     ])];
     let fused = fuse_options(&chain, &int()).expect("an operation and a constant");
     let n = 2_500;
-    let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
     assert_eq!(
         field_of(&out, "a"),
-        &ColumnValue::Ints((0..n).map(|x| x * 2).collect())
+        &Tile::Scalar(ColumnValue::Ints((0..n).map(|x| x * 2).collect()))
     );
-    let none = UnionArm::new((0..n as usize).collect(), ColumnValue::Units(n as usize));
+    let none = UnionArm::new(
+        (0..n as usize).collect(),
+        Tile::Scalar(ColumnValue::Units(n as usize)),
+    );
     assert_eq!(
         field_of(&out, "b"),
-        &ColumnValue::Union(TagMap::from_arms(vec![(tag("none"), none)]))
+        &Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("none"),
+            none
+        )])))
     );
 }
 
@@ -910,9 +1006,12 @@ fn a_union_field_of_the_input_is_copied_across_blocks() {
             }),
         })
         .collect();
-    let b = ColumnValue::from_values(options.clone(), &option_extent());
-    let column = ColumnValue::Records(HashMap::from([
-        ("a".into(), ColumnValue::Ints((0..n).collect())),
+    let b = Tile::from_values(options.clone(), &option_extent());
+    let column = Tile::record(HashMap::from([
+        (
+            "a".into(),
+            Tile::Scalar(ColumnValue::Ints((0..n).collect())),
+        ),
         ("b".into(), b),
     ]));
     let out = fused.program.eval(&column);
@@ -921,7 +1020,10 @@ fn a_union_field_of_the_input_is_copied_across_blocks() {
         (0..n as usize).map(|i| c.index_at(i)).collect::<Vec<_>>(),
         options
     );
-    assert_eq!(field_of(&out, "d"), &ColumnValue::Ints((1..=n).collect()));
+    assert_eq!(
+        field_of(&out, "d"),
+        &Tile::Scalar(ColumnValue::Ints((1..=n).collect()))
+    );
 }
 
 /// [`fuse_prefix`] where each type read is one of `types`, with its extent.
@@ -959,13 +1061,15 @@ fn wrapping_int_to_uint_builds_a_uint_payload_column() {
         wrap_into("r", uint, union_ty.clone()),
     ];
     let fused = fuse_typed(&chain, &int(), &[(union_ty, extent)]).unwrap();
-    let out = fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3]));
-    let ColumnValue::Union(arms) = out else {
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])));
+    let Tile::Scalar(ColumnValue::Union(arms)) = out else {
         panic!("expected a union")
     };
     assert_eq!(
         arms.get(&tag("r")).unwrap().values(),
-        &ColumnValue::UInts(vec![1, 2, 3])
+        &Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3]))
     );
 }
 
@@ -987,14 +1091,22 @@ fn a_wrap_of_a_wrap_nests_union_columns() {
     assert_eq!(fused.consumed, 3);
     assert_eq!(fused.codomain, outer);
     let n = 2_500;
-    let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
     let rows = || (0..n as usize).collect::<Vec<_>>();
-    let inner = UnionArm::new(rows(), ColumnValue::Ints((1..=n).collect()));
-    let inner = ColumnValue::Union(TagMap::from_arms(vec![(tag("inner"), inner)]));
+    let inner = UnionArm::new(rows(), Tile::Scalar(ColumnValue::Ints((1..=n).collect())));
+    let inner = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+        tag("inner"),
+        inner,
+    )])));
     let outer = UnionArm::new(rows(), inner);
     assert_eq!(
         out,
-        ColumnValue::Union(TagMap::from_arms(vec![(tag("outer"), outer)]))
+        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("outer"),
+            outer
+        )])))
     );
 }
 
@@ -1011,14 +1123,22 @@ fn a_wrap_of_a_product_holds_a_column_of_records() {
         wrap_into("r", pair_ty, r_ty.clone()),
     ];
     let fused = fuse_typed(&chain, &int(), &[(r_ty, r)]).expect("a product and a wrap");
-    let out = fused.program.eval(&ColumnValue::Ints(vec![1, 2]));
-    let ColumnValue::Union(arms) = &out else {
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+    let Tile::Scalar(ColumnValue::Union(arms)) = &out else {
         panic!("expected a union column, got {out:?}")
     };
     let arm = arms.get(&tag("r")).expect("the `r` arm");
     assert_eq!(arm.rows(), [0, 1]);
-    assert_eq!(field_of(arm.values(), "a"), &ColumnValue::Ints(vec![2, 3]));
-    assert_eq!(field_of(arm.values(), "b"), &ColumnValue::Ints(vec![1, 2]));
+    assert_eq!(
+        field_of(arm.values(), "a"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
+    assert_eq!(
+        field_of(arm.values(), "b"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+    );
 }
 
 /// A record constant holding a variant is a record column whose variant field is a wrap of
@@ -1045,15 +1165,26 @@ fn a_record_constant_holding_a_variant_is_a_field() {
         ("d", arith(ArithmeticKind::Add, 1)),
     ])];
     let fused = fuse_typed(&chain, &int(), &[(record_ty, record)]).expect("a record constant");
-    let out = fused.program.eval(&ColumnValue::Ints(vec![5, 6]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![5, 6])));
     let c = field_of(&out, "c");
-    assert_eq!(field_of(c, "a"), &ColumnValue::Ints(vec![1, 1]));
-    let none = UnionArm::new(vec![0, 1], ColumnValue::Units(2));
+    assert_eq!(
+        field_of(c, "a"),
+        &Tile::Scalar(ColumnValue::Ints(vec![1, 1]))
+    );
+    let none = UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Units(2)));
     assert_eq!(
         field_of(c, "b"),
-        &ColumnValue::Union(TagMap::from_arms(vec![(tag("none"), none)]))
+        &Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("none"),
+            none
+        )])))
     );
-    assert_eq!(field_of(&out, "d"), &ColumnValue::Ints(vec![6, 7]));
+    assert_eq!(
+        field_of(&out, "d"),
+        &Tile::Scalar(ColumnValue::Ints(vec![6, 7]))
+    );
 }
 
 /// An empty input yields an empty union column with the wrapped arm.
@@ -1061,10 +1192,15 @@ fn a_record_constant_holding_a_variant_is_a_field() {
 fn a_wrap_over_no_rows_is_an_empty_union_column() {
     let chain = vec![arith(ArithmeticKind::Add, 1), wrap("some")];
     let fused = fuse_options(&chain, &int()).expect("an operation and a wrap");
-    let some = UnionArm::new(Vec::new(), ColumnValue::Ints(Vec::new()));
+    let some = UnionArm::new(Vec::new(), Tile::Scalar(ColumnValue::Ints(Vec::new())));
     assert_eq!(
-        fused.program.eval(&ColumnValue::Ints(Vec::new())),
-        ColumnValue::Union(TagMap::from_arms(vec![(tag("some"), some)]))
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(Vec::new()))),
+        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("some"),
+            some
+        )])))
     );
 }
 
@@ -1117,15 +1253,18 @@ fn a_wrap_of_a_copied_union_holds_the_copy() {
             }),
         })
         .collect();
-    let column = ColumnValue::Records(HashMap::from([
-        ("a".into(), ColumnValue::Ints((0..n).collect())),
+    let column = Tile::record(HashMap::from([
+        (
+            "a".into(),
+            Tile::Scalar(ColumnValue::Ints((0..n).collect())),
+        ),
         (
             "b".into(),
-            ColumnValue::from_values(options.clone(), &option_extent()),
+            Tile::from_values(options.clone(), &option_extent()),
         ),
     ]));
     let out = fused.program.eval(&column);
-    let ColumnValue::Union(arms) = &out else {
+    let Tile::Scalar(ColumnValue::Union(arms)) = &out else {
         panic!("expected a union column, got {out:?}")
     };
     let arm = arms.get(&tag("w")).expect("the `w` arm");
@@ -1160,7 +1299,11 @@ fn variants_of_one_tag_compare_their_payloads() {
             fused.program
         );
         assert_eq!(
-            bools(fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3]))),
+            bools(
+                fused
+                    .program
+                    .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])))
+            ),
             want
         );
     }
@@ -1204,7 +1347,11 @@ fn a_field_decided_as_the_identity_drops_out() {
         ];
         let fused = fuse_options(&chain, &int()).expect("`b` is compared");
         assert_eq!(fused.consumed, 2, "{kind:?}");
-        let got = bools(fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3])));
+        let got = bools(
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+        );
         assert_eq!(got, want, "{kind:?}");
     }
 }
@@ -1243,7 +1390,11 @@ fn a_comparison_recurses_through_variant_payloads() {
     let fused = fuse_typed(&computed, &int(), &types).expect("the payloads are compared");
     assert_eq!(fused.consumed, 2);
     assert_eq!(
-        bools(fused.program.eval(&ColumnValue::Ints(vec![2, 3, 4]))),
+        bools(
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4])))
+        ),
         vec![false, true, false]
     );
     let other = outer_of("other", Expr::lit(Lit::Unit));
@@ -1275,7 +1426,11 @@ fn a_comparison_recurses_through_variant_payloads() {
         fused.program
     );
     assert_eq!(
-        bools(fused.program.eval(&ColumnValue::Ints(vec![1, 2, 3]))),
+        bools(
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])))
+        ),
         vec![false, true, false]
     );
 }
@@ -1303,16 +1458,16 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
     .with_ty(Type::fun(a_ty.clone(), r_ty.clone()));
     let rows = 4;
     let records = |a: Vec<i64>, w: Option<Vec<i64>>| {
-        let mut fields = HashMap::from([(SmolStr::from("a"), ColumnValue::Ints(a))]);
+        let mut fields = HashMap::from([(SmolStr::from("a"), Tile::Scalar(ColumnValue::Ints(a)))]);
         if let Some(w) = w {
-            fields.insert("w".into(), ColumnValue::Ints(w));
+            fields.insert("w".into(), Tile::Scalar(ColumnValue::Ints(w)));
         }
-        ColumnValue::Records(fields)
+        Tile::record(fields)
     };
     let wide = records(vec![1, 3, 5, 3], Some(vec![7; rows]));
     let union = |payloads| {
         let arm = UnionArm::new((0..rows).collect(), payloads);
-        ColumnValue::Union(TagMap::from_arms(vec![(tag("r"), arm)]))
+        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(tag("r"), arm)])))
     };
     for (kind, want) in [
         (CompareKind::Equals, vec![false, true, false, true]),
@@ -1332,17 +1487,19 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
         let threes = union(records(vec![3; rows], None));
         let unfused = apply_binop_column(op.into(), &union(wide.clone()), &threes);
         assert_eq!(bools(unfused), want, "unfused {kind:?}");
-        let field = |column| ColumnValue::Records(HashMap::from([("u".into(), column)]));
+        let field = |column| Tile::record(HashMap::from([("u".into(), column)]));
         let nested = apply_binop_column(op.into(), &field(union(wide.clone())), &field(threes));
         assert_eq!(bools(nested), want, "unfused in a record field {kind:?}");
 
         // Both operands carry `w`, with different values. Only `a` is declared.
         let left = union(wide.clone());
         let right = union(records(vec![3; rows], Some(vec![8; rows])));
-        let boxed = ColumnValue::Variants((0..rows).map(|i| right.index_at(i)).collect());
+        let boxed = Tile::Scalar(ColumnValue::Variants(
+            (0..rows).map(|i| right.index_at(i)).collect(),
+        ));
         let domain = record_of_extents(vec![("_0", r.clone()), ("_1", r.clone())]);
         for right in [right, boxed] {
-            let inputs = ColumnValue::Records(HashMap::from([
+            let inputs = Tile::record(HashMap::from([
                 (tuple_field(0), left.clone()),
                 (tuple_field(1), right),
             ]));
@@ -1366,9 +1523,17 @@ fn equal_computations_share_a_slot() {
         fused.program.to_string(),
         "s0 = _; s1 = 1; s2 = +(s0, s1); s3 = (_0: s2, _1: s2); => s3"
     );
-    let out = fused.program.eval(&ColumnValue::Ints(vec![1, 2]));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![2, 3]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![2, 3]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
 }
 
 /// A computed value that two fields and an operation read is one slot, computed once and copied
@@ -1388,10 +1553,21 @@ fn a_value_two_fields_name_is_computed_once() {
         .filter(|instr| matches!(instr, Instr::Bin(InterpreterBinOp::Arithmetic(_), ..)))
         .count();
     assert_eq!(adds, 2, "one `add` and one `mul`: {}", fused.program);
-    let out = fused.program.eval(&ColumnValue::Ints(vec![1, 2]));
-    assert_eq!(field_of(&out, "_0"), &ColumnValue::Ints(vec![2, 3]));
-    assert_eq!(field_of(&out, "_1"), &ColumnValue::Ints(vec![2, 3]));
-    assert_eq!(field_of(&out, "_2"), &ColumnValue::Ints(vec![4, 6]));
+    let out = fused
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+    assert_eq!(
+        field_of(&out, "_0"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
+    assert_eq!(
+        field_of(&out, "_1"),
+        &Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+    );
+    assert_eq!(
+        field_of(&out, "_2"),
+        &Tile::Scalar(ColumnValue::Ints(vec![4, 6]))
+    );
 }
 
 /// A product the chain goes on to read is not an output, so the reads its fields would make
@@ -1444,18 +1620,32 @@ fn a_record_result_is_evaluated_block_by_block() {
         BLOCK_ROWS + 1,
         3 * BLOCK_ROWS + 37,
     ] {
-        let ColumnValue::Ints(xs) = ramp(n) else {
+        let Tile::Scalar(ColumnValue::Ints(xs)) = ramp(n) else {
             unreachable!()
         };
-        let out = fused.program.eval(&ColumnValue::Ints(xs.clone()));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(xs.clone())));
         let plus: Vec<i64> = xs.iter().map(|x| x + 1).collect();
         let big: Vec<bool> = xs.iter().map(|&x| x > 1000).collect();
-        assert_eq!(field_of(&out, "plus"), &ColumnValue::Ints(plus), "n = {n}");
-        assert_eq!(field_of(&out, "same"), &ColumnValue::Ints(xs), "n = {n}");
-        assert_eq!(field_of(&out, "big"), &ColumnValue::Bools(big), "n = {n}");
+        assert_eq!(
+            field_of(&out, "plus"),
+            &Tile::Scalar(ColumnValue::Ints(plus)),
+            "n = {n}"
+        );
+        assert_eq!(
+            field_of(&out, "same"),
+            &Tile::Scalar(ColumnValue::Ints(xs)),
+            "n = {n}"
+        );
+        assert_eq!(
+            field_of(&out, "big"),
+            &Tile::Scalar(ColumnValue::Bools(big)),
+            "n = {n}"
+        );
         assert_eq!(
             field_of(&out, "seven"),
-            &ColumnValue::Ints(vec![7; n]),
+            &Tile::Scalar(ColumnValue::Ints(vec![7; n])),
             "n = {n}"
         );
     }
@@ -1578,9 +1768,14 @@ fn a_record_result_lists_its_fields_in_name_order() {
     };
     let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["a", "b"]);
-    let out = listed.program.eval(&ColumnValue::Ints(vec![3]));
+    let out = listed
+        .program
+        .eval(&Tile::Scalar(ColumnValue::Ints(vec![3])));
     assert_eq!(
-        reversed.unwrap().program.eval(&ColumnValue::Ints(vec![3])),
+        reversed
+            .unwrap()
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![3]))),
         out
     );
 }
@@ -1622,14 +1817,16 @@ fn an_abandoned_attempt_leaves_the_same_program() {
     let abandoned = fuse(&abandoned, &int()).unwrap().program;
     assert_eq!(abandoned, plain);
     assert_eq!(
-        plain.eval(&ColumnValue::Ints(vec![1, 2])),
-        ColumnValue::Ints(vec![2, 3])
+        plain.eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
     );
 }
 
 /// A column of `n` rows, longer than one block when `n` is.
-pub(super) fn ramp(n: usize) -> ColumnValue {
-    ColumnValue::Ints((0..n as i64).map(|i| i * 7 % 3000).collect())
+pub(super) fn ramp(n: usize) -> Tile {
+    Tile::Scalar(ColumnValue::Ints(
+        (0..n as i64).map(|i| i * 7 % 3000).collect(),
+    ))
 }
 
 /// `{name: inner}`.

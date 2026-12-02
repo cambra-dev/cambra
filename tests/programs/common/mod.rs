@@ -72,8 +72,7 @@ use cambra::ccl::load::LoadedProgram;
 use cambra::{
     ccl::context::{CompileResultExt, GlobalContext, compile_program},
     interpreter::{
-        ColumnValue, FuncBinding, Tile, Value, bindings_are_list,
-        tile_operators::scalar_tile_to_column_value,
+        FuncBinding, Tile, Value, bindings_are_list, tile_operators::scalar_tile_to_column_value,
     },
 };
 
@@ -300,7 +299,7 @@ fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
 /// shape.
 pub fn tile_to_canonical(tile: Tile) -> String {
     match tile {
-        Tile::Scalar(cv) => {
+        cv @ Tile::Scalar(_) => {
             let v = cv
                 .as_single()
                 .unwrap_or_else(|| panic!("scalar tile must hold exactly one element, got {cv:?}"));
@@ -326,7 +325,7 @@ pub fn tile_to_canonical(tile: Tile) -> String {
                 })
                 .collect();
 
-            let domain_is_opaque = matches!(domain, ColumnValue::Records(_));
+            let domain_is_opaque = matches!(*domain, Tile::Record { .. });
             if domain_is_opaque {
                 // Join output: drop the synthetic Record key, sort codomain
                 // values for stability, and present as a sequential list.

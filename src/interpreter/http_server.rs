@@ -460,11 +460,11 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
         unreachable!("`{}` was never opened, so it yields nothing", self.id)
     }
 
-    fn get_elements(&self, _producer: &str) -> ColumnValue {
+    fn get_elements(&self, _producer: &str) -> Tile {
         unreachable!("`{}` was never opened, so it holds no elements", self.id)
     }
 
-    fn get(&self, _keys: ColumnValue) -> ColumnValue {
+    fn get(&self, _keys: Tile) -> Tile {
         unreachable!("`{}` was never opened, so it answers no key", self.id)
     }
 
@@ -808,7 +808,7 @@ impl DataSink for HttpServerSharedState {
             debug!("HttpServerSharedState::process: expected a collection, got {tile:?}");
             return;
         };
-        let ColumnValue::UInts(indices) = domain else {
+        let Tile::Scalar(ColumnValue::UInts(indices)) = &**domain else {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
             return;
         };
@@ -977,7 +977,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
         self.buf.get_yield_predicate()
     }
 
-    fn get_elements(&self, producer: &str) -> ColumnValue {
+    fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
     }
 
@@ -985,9 +985,9 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
         Extent::Base(BaseType::UInt)
     }
 
-    fn get(&self, key: ColumnValue) -> ColumnValue {
+    fn get(&self, key: Tile) -> Tile {
         match key {
-            ColumnValue::UInts(v) => ColumnValue::from_values(
+            Tile::Scalar(ColumnValue::UInts(v)) => Tile::from_values(
                 v.iter().map(|i| self.buf.get(*i)).cloned().collect(),
                 &request_extent(),
             ),
@@ -1113,7 +1113,7 @@ mod tests {
             ]))
         };
         let tiling = Tiling::from_extent(&response);
-        let replies = ColumnValue::from_values(
+        let replies = Tile::from_values(
             vec![value("slow", headers), value("fast", vec![])],
             &response,
         );
@@ -1123,7 +1123,7 @@ mod tests {
                 Predicate::qualified(closed.clone(), Predicate::True)
             });
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(payload),
                 Predicate::False,
                 Default::default(),

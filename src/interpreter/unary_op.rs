@@ -1,5 +1,6 @@
 //! UnaryOp operator: unary arithmetic and boolean operations on dataflow values.
 
+use crate::interpreter::Tile;
 use std::iter::repeat_n;
 
 use crate::view::View;
@@ -32,10 +33,10 @@ impl UnaryOpKind {
 }
 
 /// The empty column that holds the result of `op` over an operand shaped like `operand`.
-pub fn unaryop_result_column(op: UnaryOpKind, operand: &ColumnView) -> ColumnValue {
+pub fn unaryop_result_column(op: UnaryOpKind, operand: &ColumnView) -> Tile {
     match op {
         UnaryOpKind::Neg | UnaryOpKind::Not => operand.empty_like(),
-        UnaryOpKind::IntToUint => ColumnValue::UInts(Vec::new()),
+        UnaryOpKind::IntToUint => Tile::Scalar(ColumnValue::UInts(Vec::new())),
     }
 }
 
@@ -50,48 +51,50 @@ fn int_to_uint(x: i64) -> u64 {
 /// `out` is a column of the result's element type ([`unaryop_result_column`]). One row is appended per row of the operand.
 /// The caller owns the rest of the column's state: it clears the rows it does not keep and
 /// reserves room for the new ones, and the call writes each result once into that room.
-pub fn apply_unaryop_views(op: UnaryOpKind, operand: &ColumnView, out: &mut ColumnValue) {
+pub fn apply_unaryop_views(op: UnaryOpKind, operand: &ColumnView, out: &mut Tile) {
     match (op, operand, out) {
-        (UnaryOpKind::Neg, ColumnView::Ints(v), ColumnValue::Ints(o)) => match *v {
+        (UnaryOpKind::Neg, ColumnView::Ints(v), Tile::Scalar(ColumnValue::Ints(o))) => match *v {
             View::Slice(values) => o.extend(values.iter().map(|&x| -x)),
             View::Selected { values, positions } => o.extend(positions.iter().map(|&p| -values[p])),
             View::Constant { value, len } if len > 0 => o.extend(repeat_n(-*value, len)),
             View::Constant { .. } => {}
         },
-        (UnaryOpKind::Not, ColumnView::Bools(v), ColumnValue::Bools(o)) => match *v {
+        (UnaryOpKind::Not, ColumnView::Bools(v), Tile::Scalar(ColumnValue::Bools(o))) => match *v {
             View::Slice(values) => o.extend(values.iter().map(|&x| !x)),
             View::Selected { values, positions } => o.extend(positions.iter().map(|&p| !values[p])),
             View::Constant { value, len } if len > 0 => o.extend(repeat_n(!*value, len)),
             View::Constant { .. } => {}
         },
-        (UnaryOpKind::IntToUint, ColumnView::Ints(v), ColumnValue::UInts(o)) => match *v {
-            View::Slice(values) => o.extend(values.iter().map(|&x| int_to_uint(x))),
-            View::Selected { values, positions } => {
-                o.extend(positions.iter().map(|&p| int_to_uint(values[p])))
+        (UnaryOpKind::IntToUint, ColumnView::Ints(v), Tile::Scalar(ColumnValue::UInts(o))) => {
+            match *v {
+                View::Slice(values) => o.extend(values.iter().map(|&x| int_to_uint(x))),
+                View::Selected { values, positions } => {
+                    o.extend(positions.iter().map(|&p| int_to_uint(values[p])))
+                }
+                View::Constant { value, len } if len > 0 => {
+                    o.extend(repeat_n(int_to_uint(*value), len))
+                }
+                View::Constant { .. } => {}
             }
-            View::Constant { value, len } if len > 0 => {
-                o.extend(repeat_n(int_to_uint(*value), len))
-            }
-            View::Constant { .. } => {}
-        },
+        }
         (op, operand, out) => {
             panic!("Unsupported unary op: {op:?} on {operand:?}, into a column {out:?}")
         }
     }
 }
 
-/// Apply a unary operation element-wise to a [`ColumnValue`], appending the result to `out`.
-pub fn apply_unaryop_into(op: UnaryOpKind, operand: &ColumnValue, out: &mut ColumnValue) {
+/// Apply a unary operation element-wise to a [`Tile`], appending the result to `out`.
+pub fn apply_unaryop_into(op: UnaryOpKind, operand: &Tile, out: &mut Tile) {
     match operand.view() {
         Some(view) => apply_unaryop_views(op, &view, out),
         None => panic!("Unsupported unary op: {op:?} on {operand:?}, into a column {out:?}"),
     }
 }
 
-/// Apply a unary operation element-wise to a [`ColumnValue`], into a newly allocated column.
+/// Apply a unary operation element-wise to a [`Tile`], into a newly allocated column.
 ///
 /// The operand's buffer is not reused.
-pub fn apply_unaryop_column(op: UnaryOpKind, operand: &ColumnValue) -> ColumnValue {
+pub fn apply_unaryop_column(op: UnaryOpKind, operand: &Tile) -> Tile {
     let Some(view) = operand.view() else {
         panic!("Unsupported unary op: {op:?} on {operand:?}")
     };
@@ -116,48 +119,58 @@ mod tests {
                 positions: &at,
             })
         };
-        let mut negated = ColumnValue::Ints(Vec::new());
+        let mut negated = Tile::Scalar(ColumnValue::Ints(Vec::new()));
         apply_unaryop_views(UnaryOpKind::Neg, &selected(&ints), &mut negated);
-        assert_eq!(negated, ColumnValue::Ints(vec![-4, -3]));
-        let mut uints = ColumnValue::UInts(Vec::new());
+        assert_eq!(negated, Tile::Scalar(ColumnValue::Ints(vec![-4, -3])));
+        let mut uints = Tile::Scalar(ColumnValue::UInts(Vec::new()));
         apply_unaryop_views(UnaryOpKind::IntToUint, &selected(&ints), &mut uints);
-        assert_eq!(uints, ColumnValue::UInts(vec![4, 3]));
-        let mut nots = ColumnValue::Bools(Vec::new());
+        assert_eq!(uints, Tile::Scalar(ColumnValue::UInts(vec![4, 3])));
+        let mut nots = Tile::Scalar(ColumnValue::Bools(Vec::new()));
         let one_zero = [1, 0];
         let view = ColumnView::Bools(View::Selected {
             values: &bools,
             positions: &one_zero,
         });
         apply_unaryop_views(UnaryOpKind::Not, &view, &mut nots);
-        assert_eq!(nots, ColumnValue::Bools(vec![true, false]));
+        assert_eq!(nots, Tile::Scalar(ColumnValue::Bools(vec![true, false])));
     }
 
     /// The call appends to the caller's column, which the caller has cleared for reuse.
     #[test]
     fn a_unary_result_is_appended_to_the_callers_column() {
-        let mut out = ColumnValue::Ints(vec![7; 4]);
+        let mut out = Tile::Scalar(ColumnValue::Ints(vec![7; 4]));
         out.clear();
-        apply_unaryop_into(UnaryOpKind::Neg, &ColumnValue::Ints(vec![1, -2]), &mut out);
-        assert_eq!(out, ColumnValue::Ints(vec![-1, 2]));
-        let mut out = ColumnValue::Bools(vec![true; 4]);
+        apply_unaryop_into(
+            UnaryOpKind::Neg,
+            &Tile::Scalar(ColumnValue::Ints(vec![1, -2])),
+            &mut out,
+        );
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![-1, 2])));
+        let mut out = Tile::Scalar(ColumnValue::Bools(vec![true; 4]));
         out.clear();
         apply_unaryop_into(
             UnaryOpKind::Not,
-            &ColumnValue::Bools(vec![true, false]),
+            &Tile::Scalar(ColumnValue::Bools(vec![true, false])),
             &mut out,
         );
-        assert_eq!(out, ColumnValue::Bools(vec![false, true]));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Bools(vec![false, true])));
     }
 
     #[test]
     fn int_to_uint_converts_a_non_negative_int() {
-        let out = apply_unaryop_column(UnaryOpKind::IntToUint, &ColumnValue::Ints(vec![0, 3]));
-        assert_eq!(out, ColumnValue::UInts(vec![0, 3]));
+        let out = apply_unaryop_column(
+            UnaryOpKind::IntToUint,
+            &Tile::Scalar(ColumnValue::Ints(vec![0, 3])),
+        );
+        assert_eq!(out, Tile::Scalar(ColumnValue::UInts(vec![0, 3])));
     }
 
     #[test]
     #[should_panic(expected = "int_to_uint applied to the negative Int -1")]
     fn int_to_uint_panics_on_a_negative_int() {
-        apply_unaryop_column(UnaryOpKind::IntToUint, &ColumnValue::Ints(vec![2, -1]));
+        apply_unaryop_column(
+            UnaryOpKind::IntToUint,
+            &Tile::Scalar(ColumnValue::Ints(vec![2, -1])),
+        );
     }
 }

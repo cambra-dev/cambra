@@ -72,15 +72,15 @@ fn test_test_source(#[case] code: &str) {
     else {
         panic!("expected DataFunction tile");
     };
-    let Tile::Scalar(codomain_cv) = *codomain else {
+    let codomain_cv @ Tile::Scalar(_) = *codomain else {
         panic!("expected Scalar codomain");
     };
-    let keys = match domain {
-        ColumnValue::UInts(v) => v,
+    let keys = match *domain {
+        Tile::Scalar(ColumnValue::UInts(v)) => v,
         other => panic!("expected UInts domain, got {other:?}"),
     };
     let vals = match codomain_cv {
-        ColumnValue::Strings(v) => v,
+        Tile::Scalar(ColumnValue::Strings(v)) => v,
         other => panic!("expected Strings codomain, got {other:?}"),
     };
     let mut pairs: Vec<(u64, SmolStr)> = keys.into_iter().zip(vals).collect();
@@ -132,7 +132,7 @@ fn test_source_filter_nonterminal() {
     assert_eq!(
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
             Predicate::at_or_below(Value::UInt(1)),
             BitSet::new()
@@ -174,7 +174,11 @@ fn a_main_output_holds_no_row_its_filter_rejects() {
         panic!("a collection: {main:?}")
     };
     assert!(deleted.is_empty(), "{main:?}");
-    assert_eq!(*domain, ColumnValue::UInts(vec![0]), "{main:?}");
+    assert_eq!(
+        *domain,
+        Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
+        "{main:?}"
+    );
     assert!(main.is_terminal(), "{main:?}");
 }
 
@@ -256,7 +260,11 @@ fn test_inner_join(#[case] code: &str) {
         };
         // domain  = Records { _0: UInts (src1 key), _1: UInts (src2 key) }
         // codomain = Record { _0: Scalar(Ints), _1: Scalar(Strings), _2: Scalar(Strings) }
-        let ColumnValue::Records(mut domain_fields) = domain else {
+        let Tile::Record {
+            fields: mut domain_fields,
+            ..
+        } = *domain
+        else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Record {
@@ -266,13 +274,15 @@ fn test_inner_join(#[case] code: &str) {
         else {
             panic!("expected Record codomain, got {codomain:?}");
         };
-        let ColumnValue::UInts(d0) = domain_fields.remove("_0").expect("domain._0") else {
+        let Tile::Scalar(ColumnValue::UInts(d0)) = domain_fields.remove("_0").expect("domain._0")
+        else {
             panic!(
                 "expected UInts in domain._0, got {:?}",
                 domain_fields.get("_0")
             );
         };
-        let ColumnValue::UInts(d1) = domain_fields.remove("_1").expect("domain._1") else {
+        let Tile::Scalar(ColumnValue::UInts(d1)) = domain_fields.remove("_1").expect("domain._1")
+        else {
             panic!(
                 "expected UInts in domain._1, got {:?}",
                 domain_fields.get("_1")
@@ -442,16 +452,16 @@ fn test_incremental_join_simple(#[case] code: &str) {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        let ColumnValue::Records(mut df) = domain else {
+        let Tile::Record { fields: mut df, .. } = *domain else {
             panic!("expected Records domain, got {domain:?}");
         };
         let Tile::Scalar(ColumnValue::Ints(codomain)) = *codomain else {
             panic!("expected Ints codomain");
         };
-        let ColumnValue::UInts(d0) = df.remove("_0").unwrap() else {
+        let Tile::Scalar(ColumnValue::UInts(d0)) = df.remove("_0").unwrap() else {
             panic!("domain._0 not UInts");
         };
-        let ColumnValue::UInts(d1) = df.remove("_1").unwrap() else {
+        let Tile::Scalar(ColumnValue::UInts(d1)) = df.remove("_1").unwrap() else {
             panic!("domain._1 not UInts");
         };
         let mut rows: Vec<((u64, u64), i64)> = d0.into_iter().zip(d1).zip(codomain).collect();
@@ -695,7 +705,7 @@ fn test_a_projection_after_a_source_is_read_from_the_source() {
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::from_ints(vec![2 * 66 + 12 * 12])),
+        Tile::from_ints(vec![2 * 66 + 12 * 12]),
         "the sum of a + b.0 over the twelve matches"
     );
 }
@@ -748,7 +758,7 @@ fn test_two_projections_of_a_source_are_read_from_the_source_together() {
     let expected: i64 = (0..8i64).map(|k| k * 9 - k * 3).sum();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::from_ints(vec![expected])),
+        Tile::from_ints(vec![expected]),
         "the sum of b.2 - b.0 over the eight keys"
     );
 }
@@ -822,11 +832,7 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
         let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
         let result = producer.run();
-        assert_eq!(
-            result,
-            Tile::Scalar(ColumnValue::from_ints(vec![expected])),
-            "`{code}`"
-        );
+        assert_eq!(result, Tile::from_ints(vec![expected]), "`{code}`");
     }
 }
 
@@ -914,11 +920,7 @@ fn test_a_source_reads_the_nested_leaves_its_planned_chain_projects() {
         let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
         let result = producer.run();
-        assert_eq!(
-            result,
-            Tile::Scalar(ColumnValue::from_ints(vec![expected])),
-            "`{code}`"
-        );
+        assert_eq!(result, Tile::from_ints(vec![expected]), "`{code}`");
     }
 }
 
@@ -1017,7 +1019,7 @@ fn test_incremental_tap_loop() {
     assert_eq!(
         sort_function_by_domain(result),
         Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new()
@@ -1495,7 +1497,7 @@ fn test_incremental_aggregates() {
     assert_eq!(
         result,
         Tile::data_function(
-            ColumnValue::Ints(vec![]),
+            Tile::Scalar(ColumnValue::Ints(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::False,
             BitSet::new()
@@ -1513,7 +1515,7 @@ fn test_incremental_aggregates() {
     assert_eq!(
         result,
         Tile::data_function(
-            ColumnValue::Ints(vec![]),
+            Tile::Scalar(ColumnValue::Ints(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::False,
             BitSet::new()
@@ -1529,7 +1531,7 @@ fn test_incremental_aggregates() {
     assert_eq!(
         sort_function_by_domain(result),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 20, 30]))),
             Predicate::True,
             BitSet::new()
@@ -1642,7 +1644,7 @@ fn test_a_collection_component_grows_with_its_source(#[case] code: &str) {
             Predicate::at_or_below(Value::UInt(*keys.last().expect("a delivered row")))
         };
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(keys),
+            Tile::Scalar(ColumnValue::UInts(keys)),
             Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
             complete,
             BitSet::new(),
@@ -1707,7 +1709,7 @@ fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
     let delivered = |keys: Vec<u64>, vals: Vec<i64>| {
         let complete = Predicate::at_or_below(Value::UInt(*keys.last().expect("a delivered row")));
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::UInts(keys),
+            Tile::Scalar(ColumnValue::UInts(keys)),
             Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
             complete,
             BitSet::new(),
@@ -2012,7 +2014,7 @@ fn a_constant_arm_waits_for_its_constant_after_a_filtered_batch(#[case] code: &s
     assert_eq!(
         sort_function_by_domain(tile),
         Tile::data_function(
-            ColumnValue::UInts(vec![1]),
+            Tile::Scalar(ColumnValue::UInts(vec![1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![6]))),
             Predicate::True,
             BitSet::new(),
@@ -2045,7 +2047,7 @@ fn a_group_arriving_below_one_held_is_not_released_early() {
     assert_eq!(
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
             Predicate::True,
             BitSet::new(),

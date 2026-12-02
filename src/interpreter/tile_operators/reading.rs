@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 use bit_set::BitSet;
 use std::sync::PoisonError;
 use std::sync::RwLock;
@@ -320,7 +321,7 @@ impl Readings {
     /// The reading at the one position outside every loop.
     pub fn once(source: Arc<RwLock<ReadingSource>>) -> Self {
         Self {
-            base: OperatorBase::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            base: OperatorBase::new(Tiling::cells(Extent::Base(BaseType::Int))),
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
@@ -336,7 +337,7 @@ impl Readings {
         let tiling = with_values_at(
             input.tiling(),
             level,
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         Self {
             base: OperatorBase::new(tiling),
@@ -454,7 +455,7 @@ impl TileProducer for ReadingsProducer {
                 BitSet::new(),
             ),
         };
-        let operands = scalar_tile_to_column_value(output.values_at(self.level).clone());
+        let operands = output.values_at(self.level);
         let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
         let readings: Vec<i64> = rows
             .iter()

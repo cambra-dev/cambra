@@ -1873,7 +1873,7 @@ mod tests {
         compiled
             .execution
             .close_on_reads(&mut compiled.dispatcher, request);
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (input, _, _) =
             ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);

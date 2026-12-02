@@ -1,6 +1,7 @@
 #[cfg(test)]
-use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
+use crate::interpreter::ColumnValue;
 #[cfg(test)]
+use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -15,7 +16,7 @@ use crate::interpreter::nest_levels;
 use crate::interpreter::operator_graph::value;
 use crate::{
     ccl::AggregateKind,
-    interpreter::{ColumnValue, Consumer, Projection, SubscribeContext, Value},
+    interpreter::{Consumer, Projection, SubscribeContext, Value},
 };
 
 /// Folds a collection's values into one [`Tile::Aggregation`].
@@ -148,7 +149,7 @@ impl AggregateProducer {
                 Tile::Aggregation {
                     kind: *kind,
                     accumulator: Box::new(kind.initial_accumulator(acc_tiling)),
-                    terminal: ColumnValue::Bools(vec![false; 1]),
+                    terminal: vec![false; 1],
                 },
             ),
             other => panic!("AggregateProducer created with non-Aggregation tiling: {other:?}"),
@@ -195,7 +196,7 @@ impl AggregateProducer {
             .unwrap_or_else(PoisonError::into_inner);
         let Tile::Aggregation {
             accumulator,
-            terminal: ColumnValue::Bools(terminal),
+            terminal,
             ..
         } = &*shared
         else {
@@ -263,10 +264,7 @@ impl TileProducer for AggregateProducer {
 impl AggregateProducer {
     /// State the accumulator terminal: its input is released whole, so no element is left to fold.
     fn mark_terminal(&self) {
-        if let Tile::Aggregation {
-            terminal: ColumnValue::Bools(terminal),
-            ..
-        } = &mut *self
+        if let Tile::Aggregation { terminal, .. } = &mut *self
             .accumulator
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -369,7 +367,7 @@ pub struct ExtractAggregate {
 impl ExtractAggregate {
     pub fn new(input: Arc<dyn TileOperator>, kind: AggregateKind, only_terminal: bool) -> Self {
         assert!(only_terminal, "partial aggregate extraction is unsupported");
-        let tiling = Tiling::Scalar(input.extent());
+        let tiling = Tiling::cells(input.extent());
         Self {
             base: OperatorBase::new(tiling),
             input,
@@ -458,7 +456,7 @@ impl ExtractAggregateProducer {
             );
         };
         // An empty tile has no terminal flag; it is not the completed fold of an empty input.
-        if terminal.is_empty() || !terminal.index_at(0).as_bool() {
+        if terminal.is_empty() || !terminal[0] {
             return self.tiling().empty_tile();
         }
         self.kind.extract(*accumulator)
@@ -689,9 +687,7 @@ impl TileProducer for MapExtractAggregateProducer {
             panic!("MapExtractAggregate expected an aggregation under the keys, got {folded:?}")
         };
         // Emit only the elements whose aggregation is terminal.
-        let mask = terminal
-            .as_bools()
-            .unwrap_or_else(|| panic!("Expected bools"));
+        let mask = terminal.as_slice();
         *slot = self.kind.extract(*accumulator);
         // One bool per accumulator, so the mask is over the innermost collection's keys.
         let keys = CurryLevel::new(self.input.tiling().levels() - 1);
@@ -809,10 +805,10 @@ fn build_levels_from_paths(
             }
         }
     }
-    let mut domains: Vec<ColumnValue> = columns
+    let mut domains: Vec<Tile> = columns
         .into_iter()
         .zip(extents)
-        .map(|(values, extent)| ColumnValue::from_values(values, extent))
+        .map(|(values, extent)| Tile::from_values(values, extent))
         .collect();
     if depth == 1 {
         return Tile::data_function(
@@ -1164,7 +1160,7 @@ impl MapAggregateState {
         let aggregation = Tile::Aggregation {
             kind: self.kind,
             accumulator: Box::new(accumulator),
-            terminal: ColumnValue::Bools(terminal),
+            terminal,
         };
         let mut paths: Vec<&[Value]> = entries.iter().map(|&(path, _)| path).collect();
         paths.extend(
@@ -1530,7 +1526,7 @@ mod tests {
     use crate::interpreter::{BaseType, Extent, Predicate, Tile};
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
-            ColumnValue::from_uints(domain),
+            Tile::from_uints(domain),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             Predicate::True,
             BitSet::new(),
@@ -1547,17 +1543,17 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let through_two = Predicate::at_or_below(Value::UInt(2));
         // Group 0's elements, stated complete through `stated` beneath it.
         let group = |keys: Vec<u64>, values: Vec<i64>, stated: Predicate| {
             Tile::data_function(
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::from_uints(keys),
+                    Tile::from_uints(keys),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                     Predicate::qualified(point(0), stated),
                     BitSet::new(),
@@ -1574,7 +1570,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
             },
         );
         let mut sums = MapAggregateProducer::new(
@@ -1606,17 +1602,17 @@ mod tests {
             uints(),
             Tiling::data_function(
                 uints(),
-                Tiling::data_function(uints(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                Tiling::data_function(uints(), Tiling::cells(Extent::Base(BaseType::Int))),
             ),
         );
         // Row 0 holds groups 0 and 1, each of elements 0 and 1; group 0 is stated whole and
         // group 1 through element 1.
         let groups = Tile::grouped(
             vec![0],
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
                 Predicate::qualified(
                     Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
@@ -1632,7 +1628,7 @@ mod tests {
             BitSet::new(),
         );
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(groups),
             Predicate::False,
             BitSet::new(),
@@ -1644,7 +1640,7 @@ mod tests {
                 uints(),
                 Tiling::Aggregation {
                     kind: AggregateKind::Sum,
-                    accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                 },
             ),
         );
@@ -1692,12 +1688,12 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // The second claim covers every position past element 2, including an empty tail.
         let whole = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(int_function(
                 (0..count).collect(),
                 (1..=count as i64).collect(),
@@ -1710,7 +1706,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
             },
         );
         let mut sums = MapAggregateProducer::new(
@@ -1778,13 +1774,13 @@ mod tests {
     fn aggregate_goes_quiet_after_a_universal_release() {
         let in_tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (spy, _released) =
             ReleaseSpy::new(int_function(vec![0, 1], vec![10, 20]), in_tiling.clone());
         let tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
         };
         let mut producer = AggregateProducer::new(
             ProducerBase::unowned(AggregateProducer::alloc_id(), &tiling),
@@ -1817,12 +1813,12 @@ mod tests {
     fn aggregate_releases_its_input_universally() {
         let in_tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (spy, released) = ReleaseSpy::new(int_function(vec![0], vec![10]), in_tiling.clone());
         let tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
         };
         let producer = AggregateProducer::new(
             ProducerBase::unowned(AggregateProducer::alloc_id(), &tiling),
@@ -1857,15 +1853,15 @@ mod tests {
             key_extent.clone(),
             Tiling::data_function(
                 Extent::Base(BaseType::Int),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // Keys 1 and 2, each with two values: 1 -> [10, 20], 2 -> [30, 40].
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::Ints(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
                 Predicate::False,
                 BitSet::new(),
@@ -1878,7 +1874,7 @@ mod tests {
             key_extent,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
             },
         );
         let mut producer = MapAggregateProducer::new(
@@ -1940,15 +1936,15 @@ mod tests {
             key_extent.clone(),
             Tiling::data_function(
                 Extent::Base(BaseType::Int),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // Key 1 holds its whole group; key 2 has delivered the first of its two.
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::Ints(vec![0, 1, 0]),
+                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
                 Predicate::False,
                 BitSet::new(),
@@ -1961,7 +1957,7 @@ mod tests {
             key_extent,
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
             },
         );
         let mut producer = MapAggregateProducer::new(
@@ -2006,12 +2002,12 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0, 2, 1]),
+                Tile::from_uints(vec![0, 2, 1]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 120, 110]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2024,7 +2020,7 @@ mod tests {
             uint(),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(int())),
+                accumulator: Box::new(Tiling::cells(int())),
             },
         );
         let mut producer = MapAggregateProducer::new(
@@ -2119,12 +2115,12 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let in_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let mut tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2145,7 +2141,7 @@ mod tests {
             uint(),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(int())),
+                accumulator: Box::new(Tiling::cells(int())),
             },
         );
         let mut producer = MapAggregateProducer::new(
@@ -2180,18 +2176,18 @@ mod tests {
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int()))),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
         // Outer row 0 is open; the level beneath calls key 0 under row 0 complete, so the
         // group at (0, 0) is whole.
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::from_uints(vec![0, 1]),
+                    Tile::from_uints(vec![0, 1]),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
@@ -2209,7 +2205,7 @@ mod tests {
                 uint(),
                 Tiling::Aggregation {
                     kind: AggregateKind::Sum,
-                    accumulator: Box::new(Tiling::Scalar(int())),
+                    accumulator: Box::new(Tiling::cells(int())),
                 },
             ),
         );
@@ -2225,8 +2221,8 @@ mod tests {
             panic!("the fold sits beneath two levels, got {out:?}")
         };
         assert_eq!(
-            terminal,
-            &ColumnValue::Bools(vec![true; 1]),
+            terminal.as_slice(),
+            &[true],
             "the any-level rule settles the group: {out:?}"
         );
         let Tile::DataFunction {
@@ -2251,16 +2247,16 @@ mod tests {
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int()))),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::from_uints(vec![0, 1]),
+                    Tile::from_uints(vec![0, 1]),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
@@ -2278,7 +2274,7 @@ mod tests {
                 uint(),
                 Tiling::Aggregation {
                     kind: AggregateKind::Sum,
-                    accumulator: Box::new(Tiling::Scalar(int())),
+                    accumulator: Box::new(Tiling::cells(int())),
                 },
             ),
         );
@@ -2295,8 +2291,8 @@ mod tests {
                 panic!("the output is a collection, got {out:?}")
             };
             assert_eq!(
-                domain,
-                &ColumnValue::from_uints(vec![0, 1]),
+                domain.as_ref(),
+                &Tile::from_uints(vec![0, 1]),
                 "both outer keys stand after the {consume} consume: {out:?}"
             );
             let groups = out.values_at(CurryLevel::new(1));
@@ -2318,13 +2314,13 @@ mod aggregate_projection_tests {
     fn sum_of_finished_stream() -> (AggregateProducer, GuardLog) {
         let in_tiling = Tiling::data_function(
             Extent::uint_range(4),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (stream, pulled, _) =
             ProjectionSpy::new(ints_by_position(&[1, 2, 3, 4], true), in_tiling);
         let tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
         };
         (
             AggregateProducer::new(
@@ -2347,7 +2343,7 @@ mod aggregate_projection_tests {
 
         let stream = Tiling::data_function(
             Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
             unreachable!("keys_between names a key region")
@@ -2390,7 +2386,7 @@ mod aggregate_projection_tests {
             };
             (*accumulator, terminal)
         };
-        let open = || ColumnValue::Bools(vec![false]);
+        let open = || vec![false];
 
         // The odd arm has decided `0..=3` only, so the sum is a running one.
         let (first, terminal) = total(consume_and_read());
@@ -2417,7 +2413,7 @@ mod aggregate_projection_tests {
             int_column(vec![1, 3, 5, 7], Predicate::True);
         let (last, terminal) = total(consume_and_read());
         assert_eq!(last, Tile::Scalar(ColumnValue::Ints(vec![(0..8).sum()])));
-        assert_eq!(terminal, ColumnValue::Bools(vec![true]));
+        assert_eq!(terminal, vec![true]);
     }
 
     /// The fold reads the whole stream, and what it answers is one terminal accumulator.
@@ -2437,7 +2433,7 @@ mod aggregate_projection_tests {
             panic!("an aggregation")
         };
         assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![10])));
-        assert_eq!(terminal, ColumnValue::Bools(vec![true]));
+        assert_eq!(terminal, vec![true]);
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
             1
@@ -2474,7 +2470,7 @@ mod extract_aggregate_projection_tests {
 
     /// `sum(xs)` extracted once the aggregation is terminal: an accumulator holding `10`.
     fn extract_of_finished_sum() -> (ExtractAggregateProducer, GuardLog) {
-        let accumulator = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let accumulator = Tiling::cells(Extent::Base(BaseType::Int));
         let in_tiling = Tiling::Aggregation {
             kind: AggregateKind::Sum,
             accumulator: Box::new(accumulator.clone()),
@@ -2482,10 +2478,10 @@ mod extract_aggregate_projection_tests {
         let finished = Tile::Aggregation {
             kind: AggregateKind::Sum,
             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
-            terminal: ColumnValue::Bools(vec![true]),
+            terminal: vec![true],
         };
         let (input, pulled, _) = ProjectionSpy::new(finished, in_tiling);
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         (
             ExtractAggregateProducer::new(
                 ProducerBase::unowned(ExtractAggregateProducer::alloc_id(), &tiling),
@@ -2545,7 +2541,7 @@ mod map_aggregate_nested_projection_tests {
                 Extent::uint_range(3),
                 Tiling::data_function(
                     Extent::uint_range(2),
-                    Tiling::Scalar(Extent::Base(BaseType::Int)),
+                    Tiling::cells(Extent::Base(BaseType::Int)),
                 ),
             ),
         );
@@ -2553,13 +2549,13 @@ mod map_aggregate_nested_projection_tests {
             .flat_map(|k| (0..3).flat_map(move |j| (0..2).map(move |z| 100 * k + 10 * j + z)))
             .collect();
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
                 Box::new(Tile::grouped(
                     vec![0, 2, 4, 6, 8, 10],
-                    ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                     Predicate::True,
                     BitSet::new(),
@@ -2679,11 +2675,12 @@ mod map_aggregate_nested_projection_tests {
     /// `1000k + 100j + 10z + w`, every level stated complete.
     fn four_levels_of_ints() -> Arc<dyn TileOperator> {
         let level = |inner: Tiling| Tiling::data_function(Extent::uint_range(2), inner);
-        let tiling = level(level(level(level(Tiling::Scalar(Extent::Base(
+        let tiling = level(level(level(level(Tiling::cells(Extent::Base(
             BaseType::Int,
         ))))));
         let values = (0..16).map(|i| 1000 * (i / 8) + 100 * (i / 4 % 2) + 10 * (i / 2 % 2) + i % 2);
-        let positions = |n: usize| ColumnValue::UInts((0..n as u64).map(|i| i % 2).collect());
+        let positions =
+            |n: usize| Tile::Scalar(ColumnValue::UInts((0..n as u64).map(|i| i % 2).collect()));
         let offsets = |groups: usize| (0..groups).map(|g| 2 * g).collect::<Vec<_>>();
         let tile = Tile::data_function(
             positions(2),
@@ -2760,7 +2757,7 @@ mod map_extract_aggregate_nested_projection_tests {
     fn the_levels_of_a_sole_collection_are_not_restated() {
         let element = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let in_tiling = Tiling::data_function(
             Extent::uint_range(2),
@@ -2800,13 +2797,13 @@ mod map_aggregate_projection_tests {
         let int = || Extent::Base(BaseType::Int);
         let in_tiling = Tiling::data_function(
             Extent::uint_range(GROUPS),
-            Tiling::data_function(uint(), Tiling::Scalar(int())),
+            Tiling::data_function(uint(), Tiling::cells(int())),
         );
         let groups = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2, 3]),
+            Tile::from_uints(vec![0, 1, 2, 3]),
             Box::new(Tile::grouped(
                 vec![0, 2, 3, 5],
-                ColumnValue::from_uints(vec![0, 1, 0, 0, 1, 0]),
+                Tile::from_uints(vec![0, 1, 0, 0, 1, 0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5, 6]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2819,7 +2816,7 @@ mod map_aggregate_projection_tests {
             Extent::uint_range(GROUPS),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(int())),
+                accumulator: Box::new(Tiling::cells(int())),
             },
         );
         (
@@ -2855,7 +2852,7 @@ mod map_aggregate_projection_tests {
     fn a_sole_member_accepts_a_late_scalar_while_its_collection_grows(
         #[values(false, true)] tagged: bool,
     ) {
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let element = Tiling::Record(
             [
                 (
@@ -2878,7 +2875,7 @@ mod map_aggregate_projection_tests {
                     (
                         "history".into(),
                         Tile::data_function(
-                            ColumnValue::UInts(keys),
+                            Tile::Scalar(ColumnValue::UInts(keys)),
                             Box::new(Tile::Scalar(ColumnValue::Ints(items))),
                             Predicate::False,
                             BitSet::new(),
@@ -2914,9 +2911,9 @@ mod map_aggregate_projection_tests {
         // Both deliveries name member 1 of group 0.
         let delivery = |value: Tile, complete: Predicate| {
             Tile::data_function(
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::data_function(
-                    ColumnValue::UInts(vec![1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![1])),
                     Box::new(value),
                     complete.clone(),
                     BitSet::new(),
@@ -2950,7 +2947,7 @@ mod map_aggregate_projection_tests {
     fn a_sole_group_waiting_for_its_member_does_not_shift_a_ready_groups_row() {
         let keys = Extent::uint_range(2);
         let element =
-            Tiling::data_function(keys.clone(), Tiling::Scalar(Extent::Base(BaseType::Int)));
+            Tiling::data_function(keys.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
         let output = Tiling::data_function(
             keys,
             Tiling::Aggregation {
@@ -2960,10 +2957,10 @@ mod map_aggregate_projection_tests {
         );
         // Group 0 has no member yet. Group 1 already holds one member, an empty collection.
         let groups = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 0],
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(element.empty_tile()),
                 Predicate::False,
                 BitSet::new(),
@@ -2997,7 +2994,7 @@ mod map_aggregate_projection_tests {
     #[test]
     #[should_panic(expected = "sole: 2 elements under one key")]
     fn a_second_member_beside_the_held_members_growth_is_rejected() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let uint = || Extent::uint_range(2);
         let element = Tiling::data_function(uint(), int());
         let input_tiling =
@@ -3019,13 +3016,15 @@ mod map_aggregate_projection_tests {
                 ints.extend(values.iter());
             }
             Tile::data_function(
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(members.iter().map(|(member, _)| *member).collect()),
+                    Tile::Scalar(ColumnValue::UInts(
+                        members.iter().map(|(member, _)| *member).collect(),
+                    )),
                     Box::new(Tile::grouped(
                         starts,
-                        ColumnValue::UInts(keys),
+                        Tile::Scalar(ColumnValue::UInts(keys)),
                         Box::new(Tile::Scalar(ColumnValue::Ints(ints))),
                         Predicate::False,
                         BitSet::new(),
@@ -3051,7 +3050,7 @@ mod map_aggregate_projection_tests {
 
     #[test]
     fn small_morsels_preserve_an_empty_enclosing_group() {
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let uint = || Extent::uint_range(2);
         let input_tiling = Tiling::data_function(
             uint(),
@@ -3068,13 +3067,13 @@ mod map_aggregate_projection_tests {
             ),
         );
         let source = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 0],
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(vec![0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                     Predicate::True,
                     BitSet::new(),
@@ -3178,7 +3177,7 @@ mod map_extract_aggregate_projection_tests {
 
     #[test]
     fn small_morsels_bound_a_collections_extracted_completeness() {
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let element = Tiling::data_function(Extent::uint_range(2), int);
         let input_tiling = Tiling::data_function(
             Extent::uint_range(2),
@@ -3188,17 +3187,17 @@ mod map_extract_aggregate_projection_tests {
             },
         );
         let source = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sole,
                 accumulator: Box::new(Tile::grouped(
                     vec![0, 2],
-                    ColumnValue::UInts(vec![0, 1, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
-                terminal: ColumnValue::Bools(vec![true, true]),
+                terminal: vec![true, true],
             }),
             Predicate::True,
             BitSet::new(),
@@ -3246,22 +3245,22 @@ mod map_extract_aggregate_projection_tests {
             Extent::uint_range(GROUPS),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(int())),
+                accumulator: Box::new(Tiling::cells(int())),
             },
         );
         let sums = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2, 3]),
+            Tile::from_uints(vec![0, 1, 2, 3]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sum,
                 accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 3, 9, 6]))),
-                terminal: ColumnValue::Bools(vec![true, true, false, true]),
+                terminal: vec![true, true, false, true],
             }),
             // Groups 0 and 1 are stated settled. Group 3 is terminal but not yet stated.
             Predicate::at_or_below(Value::UInt(1)),
             BitSet::new(),
         );
         let (input, pulled, _) = ProjectionSpy::new(sums, in_tiling);
-        let out_tiling = Tiling::data_function(Extent::uint_range(GROUPS), Tiling::Scalar(int()));
+        let out_tiling = Tiling::data_function(Extent::uint_range(GROUPS), Tiling::cells(int()));
         (
             MapExtractAggregateProducer {
                 base: ProducerBase::unowned(MapExtractAggregateProducer::alloc_id(), &out_tiling),
@@ -3382,7 +3381,7 @@ mod aggregate_consuming_tests {
     fn sum_tiling() -> Tiling {
         Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
         }
     }
 
@@ -3397,7 +3396,7 @@ mod aggregate_consuming_tests {
     fn held(aggregate: &AggregateProducer) -> (i64, bool) {
         let Tile::Aggregation {
             accumulator,
-            terminal: ColumnValue::Bools(terminal),
+            terminal,
             ..
         } = &*aggregate.accumulator.read().unwrap()
         else {
@@ -3845,7 +3844,7 @@ mod aggregate_consuming_tests {
     }
 
     fn scalar_tiling() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     fn extract_over_input(input: Box<dyn TileProducer>) -> ExtractAggregateProducer {
@@ -4214,7 +4213,7 @@ mod map_aggregate_consuming_tests {
             Extent::uint_range(KEYS),
             Tiling::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
             },
         )
     }
@@ -4281,7 +4280,7 @@ mod map_aggregate_consuming_tests {
         };
         let Tile::Aggregation {
             accumulator,
-            terminal: ColumnValue::Bools(terminal),
+            terminal,
             ..
         } = &**codomain
         else {

@@ -1,6 +1,9 @@
 //! Recognize a conditional, a `DisjointJoin`, as a `Case` applying a [`CaseFn`]. The arms' gates
 //! are proved to split the rows, and each arm is outlined into programs of its own.
 
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
+use crate::interpreter::Tile;
 use std::collections::HashMap;
 
 use smol_str::SmolStr;
@@ -11,7 +14,7 @@ use super::super::{Instr, ScalarProgram, Slot};
 use super::{Parser, Val, is_plain};
 use crate::ccl::{Builtin, Expr, FieldKey, TypedExprNode};
 use crate::interpreter::{
-    BaseType, BinOpKind as InterpreterBinOp, ColumnValue, Extent, LogicKind, UnaryOpKind, Value,
+    BaseType, BinOpKind as InterpreterBinOp, Extent, LogicKind, UnaryOpKind, Value,
 };
 
 /// A `DisjointJoin` operand as parsed in the enclosing program: what selects its rows, and the
@@ -177,7 +180,7 @@ impl Parser<'_> {
                 (capture_name(i), slot)
             })
             .collect();
-        let shape = Shape(ColumnValue::from_values(Vec::new(), &codomain));
+        let shape = Shape(Tile::from_values(Vec::new(), &codomain));
         let case = CaseFn { arms: case_arms };
         debug_assert!(
             case.reads_only(&captures),
@@ -620,7 +623,7 @@ mod tests {
                     }),
                     captures: vec![("c0".into(), 0)],
                     constructs: false,
-                    shape: Shape(ColumnValue::Bools(Vec::new())),
+                    shape: Shape(Tile::Scalar(ColumnValue::Bools(Vec::new()))),
                 },
             ],
         };
@@ -700,7 +703,9 @@ mod tests {
             fuse_typed(&chain, &int(), &[(int_ty(), int())]).expect("the gates split the rows");
         assert_eq!(fused.consumed, 1);
         let n = 2_500;
-        let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
         let want = (0..n)
             .map(|x| {
                 if x > 1000 {
@@ -710,7 +715,12 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(out, ColumnValue::Ints(want), "{}", fused.program);
+        assert_eq!(
+            out,
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
     }
 
     /// A conditional answers every row when its gates select all of a block's rows left, none of
@@ -756,11 +766,18 @@ mod tests {
         let fused = fuse_typed(&chain, &int(), &[(int_ty(), int())]).expect("first-match gates");
         let n = 3 * BLOCK_ROWS as i64;
         assert!(1500 < BLOCK_ROWS as i64 * 2 && 1500 >= BLOCK_ROWS as i64);
-        let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
         let want = (0..n)
             .map(|x| if x > 1500 { x - 1500 } else { -x })
             .collect::<Vec<_>>();
-        assert_eq!(out, ColumnValue::Ints(want), "{}", fused.program);
+        assert_eq!(
+            out,
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
     }
 
     /// A conditional reuses its arms' inputs, programs' scratch columns, positions and results
@@ -787,11 +804,11 @@ mod tests {
         )];
         let fused = fuse_typed(&chain, &int(), &[(int_ty(), int())]).expect("the gates split");
         let allocations_over = |blocks: usize| {
-            let input = ColumnValue::Ints(
+            let input = Tile::Scalar(ColumnValue::Ints(
                 (0..(blocks * BLOCK_ROWS) as i64)
                     .map(|i| (i * 7919) % 2000)
                     .collect(),
-            );
+            ));
             allocations(|| {
                 fused.program.eval(&input);
             })
@@ -816,7 +833,9 @@ mod tests {
         )];
         let fused = fuse_options(&chain, &int()).expect("the gates split the rows");
         let n = 2_500;
-        let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
         let want: Vec<Value> = (0..n)
             .map(|x| match x > 1 {
                 true => Value::Union {
@@ -886,7 +905,7 @@ mod tests {
                     }),
                 })
                 .collect();
-            let input = ColumnValue::from_values(options, &option_extent());
+            let input = Tile::from_values(options, &option_extent());
             allocations(|| {
                 fused.program.eval(&input);
             })
@@ -947,10 +966,10 @@ mod tests {
                 None => 0,
             })
             .collect::<Vec<_>>();
-        let input = ColumnValue::from_values(options, &option_extent());
+        let input = Tile::from_values(options, &option_extent());
         assert_eq!(
             fused.program.eval(&input),
-            ColumnValue::Ints(want),
+            Tile::Scalar(ColumnValue::Ints(want)),
             "{}",
             fused.program
         );
@@ -986,7 +1005,7 @@ mod tests {
                 }),
             })
             .collect();
-        let input = ColumnValue::from_values(options, &option_extent());
+        let input = Tile::from_values(options, &option_extent());
         let fused = fuse_typed(
             &chain,
             &option_extent(),
@@ -1001,7 +1020,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             fused.program.eval(&input),
-            ColumnValue::Ints(want),
+            Tile::Scalar(ColumnValue::Ints(want)),
             "{}",
             fused.program
         );
@@ -1079,10 +1098,23 @@ mod tests {
                 x => -x,
             })
             .collect::<Vec<_>>();
-        let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
-        assert_eq!(out, ColumnValue::Ints(want), "{}", fused.program);
-        let empty = fused.program.eval(&ColumnValue::Ints(Vec::new()));
-        assert_eq!(empty, ColumnValue::Ints(Vec::new()), "an empty input");
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
+        assert_eq!(
+            out,
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
+        let empty = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(Vec::new())));
+        assert_eq!(
+            empty,
+            Tile::Scalar(ColumnValue::Ints(Vec::new())),
+            "an empty input"
+        );
         // Scrambled, every block splits at both levels, so the inner conditional's capture is a
         // selection the inner arms read gathered.
         let scrambled: Vec<i64> = (0..3 * n).map(|i| (i * 7919) % 2500).collect();
@@ -1094,8 +1126,10 @@ mod tests {
                 x => -x,
             })
             .collect::<Vec<_>>();
-        let out = fused.program.eval(&ColumnValue::Ints(scrambled));
-        assert_eq!(out, ColumnValue::Ints(want), "scrambled");
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(scrambled)));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(want)), "scrambled");
     }
 
     /// A `match` inside an `if` arm reads the union narrowed to the arm: over `{k: Int, o: {`none |
@@ -1147,9 +1181,9 @@ mod tests {
                 }),
             })
             .collect();
-        let column = ColumnValue::Records(HashMap::from([
-            ("k".into(), ColumnValue::Ints(k.clone())),
-            ("o".into(), ColumnValue::from_values(o, &option_extent())),
+        let column = Tile::record(HashMap::from([
+            ("k".into(), Tile::Scalar(ColumnValue::Ints(k.clone()))),
+            ("o".into(), Tile::from_values(o, &option_extent())),
         ]));
         let want = (0..n)
             .map(|i| match (k[i as usize] > 0, i % 3 == 0) {
@@ -1159,7 +1193,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let out = fused.program.eval(&column);
-        assert_eq!(out, ColumnValue::Ints(want), "{}", fused.program);
+        assert_eq!(
+            out,
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
     }
 
     /// A conditional of records merges field by field, and one of `Unit` merges to a `Units`
@@ -1190,9 +1229,17 @@ mod tests {
             pair_ty.clone(),
         )];
         let fused = fuse_typed(&chain, &int(), &[(pair_ty, pair)]).expect("the gates split");
-        let out = fused.program.eval(&ColumnValue::Ints(vec![0, 5, 1, 9]));
-        assert_eq!(field_of(&out, "a"), &ColumnValue::Ints(vec![0, 5, 0, 9]));
-        assert_eq!(field_of(&out, "b"), &ColumnValue::Ints(vec![0, 10, 1, 18]));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1, 9])));
+        assert_eq!(
+            field_of(&out, "a"),
+            &Tile::Scalar(ColumnValue::Ints(vec![0, 5, 0, 9]))
+        );
+        assert_eq!(
+            field_of(&out, "b"),
+            &Tile::Scalar(ColumnValue::Ints(vec![0, 10, 1, 18]))
+        );
 
         let unit = || Type::Base(BaseType::Unit);
         let unit_const = || {
@@ -1208,8 +1255,10 @@ mod tests {
         )];
         let types = [(unit(), Extent::Base(BaseType::Unit))];
         let fused = fuse_typed(&units, &int(), &types).expect("the gates split");
-        let out = fused.program.eval(&ColumnValue::Ints(vec![0, 5, 1]));
-        assert_eq!(out, ColumnValue::Units(3));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1])));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Units(3)));
 
         let a_ty = Type::Record(vec![("a".into(), Type::Base(BaseType::Int))]);
         let a = record_of_extents(vec![("a", int())]);
@@ -1261,10 +1310,19 @@ mod tests {
         let fused =
             fuse_typed(&chain, &option_extent(), &option_types()).expect("the arms name every tag");
         let n = 2_500;
-        let some = UnionArm::new((0..n).collect(), ColumnValue::Ints((0..n as i64).collect()));
-        let column = ColumnValue::Union(TagMap::from_arms(vec![(tag("some"), some)]));
+        let some = UnionArm::new(
+            (0..n).collect(),
+            Tile::Scalar(ColumnValue::Ints((0..n as i64).collect())),
+        );
+        let column = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+            tag("some"),
+            some,
+        )])));
         let want = (0..n as i64).map(|i| i * 2).collect::<Vec<_>>();
-        assert_eq!(fused.program.eval(&column), ColumnValue::Ints(want));
+        assert_eq!(
+            fused.program.eval(&column),
+            Tile::Scalar(ColumnValue::Ints(want))
+        );
     }
 
     /// An operand that pairs the element with the payload, ``(.t, .w ≫ variant_project(`some)) ▷
@@ -1302,13 +1360,16 @@ mod tests {
                 }),
             })
             .collect();
-        let column = ColumnValue::Records(HashMap::from([
-            ("t".into(), ColumnValue::Ints(vec![1, 2, 3, 4])),
-            ("w".into(), ColumnValue::from_values(w, &option_extent())),
+        let column = Tile::record(HashMap::from([
+            (
+                "t".into(),
+                Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4])),
+            ),
+            ("w".into(), Tile::from_values(w, &option_extent())),
         ]));
         assert_eq!(
             fused.program.eval(&column),
-            ColumnValue::Ints(vec![1, 0, 23, 0]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 0, 23, 0])),
             "{}",
             fused.program
         );
@@ -1347,8 +1408,10 @@ mod tests {
             fused.program
         );
         assert_eq!(
-            fused.program.eval(&ColumnValue::Ints(vec![1, 2])),
-            ColumnValue::Ints(vec![2, 4])
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Tile::Scalar(ColumnValue::Ints(vec![2, 4]))
         );
     }
 
@@ -1439,10 +1502,10 @@ mod tests {
         let fused = fuse_typed(&chain, &int(), &[(int_ty(), int())]).expect("the search proves it");
         let out = fused
             .program
-            .eval(&ColumnValue::Ints(vec![3, 7, 12, 5, 9, 10]));
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![3, 7, 12, 5, 9, 10])));
         assert_eq!(
             out,
-            ColumnValue::Ints(vec![0, 1, 2, 0, 1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0, 1, 2])),
             "{}",
             fused.program
         );
@@ -1496,8 +1559,10 @@ mod tests {
                 "else"
             ]
         );
-        let out = fused.program.eval(&ColumnValue::Ints(vec![3, 7, 12]));
-        assert_eq!(out, ColumnValue::Ints(vec![0, 1, 2]));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![3, 7, 12])));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])));
     }
 
     /// A `match` inside a `match` arm reads the outer arm's payload as its union: over
@@ -1567,7 +1632,7 @@ mod tests {
                 inner: Box::new(Value::Unit),
             },
         };
-        let column = ColumnValue::from_values((0..n).map(value).collect(), &outer);
+        let column = Tile::from_values((0..n).map(value).collect(), &outer);
         let want = (0..n)
             .map(|i| match i % 3 {
                 0 => i * 2,
@@ -1577,7 +1642,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             fused.program.eval(&column),
-            ColumnValue::Ints(want),
+            Tile::Scalar(ColumnValue::Ints(want)),
             "{}",
             fused.program
         );
@@ -1602,10 +1667,12 @@ mod tests {
         ];
         let fused = fuse_typed(&chain, &int(), &[(int_ty(), int())]).expect("the gates split");
         assert_eq!(fused.consumed, 2);
-        let out = fused.program.eval(&ColumnValue::Ints(vec![3, 4, 5, 9]));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![3, 4, 5, 9])));
         assert_eq!(
             out,
-            ColumnValue::Ints(vec![0, 0, 12, 20]),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 0, 12, 20])),
             "{}",
             fused.program
         );
@@ -1630,7 +1697,9 @@ mod tests {
             option_type(),
         )];
         let fused = fuse_options(&chain, &int()).expect("the gates split");
-        let out = fused.program.eval(&ColumnValue::Ints(vec![0, 5, 1, 9]));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1, 9])));
         let some = |n| Value::Union {
             tag: tag("some"),
             inner: Box::new(Value::Int(n)),
@@ -1695,7 +1764,9 @@ mod tests {
         )];
         let fused = fuse_options(&chain, &int()).expect("both conditionals split the rows");
         let n = 2_500;
-        let out = fused.program.eval(&ColumnValue::Ints((0..n).collect()));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints((0..n).collect())));
         let want = |x: i64| match x {
             x if x > 2000 => Value::Union {
                 tag: tag("some"),
@@ -1717,9 +1788,14 @@ mod tests {
             "{}",
             fused.program
         );
-        let empty = fused.program.eval(&ColumnValue::Ints(Vec::new()));
+        let empty = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(Vec::new())));
         assert_eq!(empty.len(), 0, "an empty input");
-        assert!(matches!(empty, ColumnValue::Union(_)), "{empty:?}");
+        assert!(
+            matches!(empty, Tile::Scalar(ColumnValue::Union(_))),
+            "{empty:?}"
+        );
     }
 
     /// A `match` over no rows yields an empty column of its result's type, and a conditional of
@@ -1744,8 +1820,11 @@ mod tests {
         )];
         let fused =
             fuse_typed(&chain, &option_extent(), &option_types()).expect("the arms name every tag");
-        let empty = ColumnValue::from_values(Vec::new(), &option_extent());
-        assert_eq!(fused.program.eval(&empty), ColumnValue::Ints(Vec::new()));
+        let empty = Tile::from_values(Vec::new(), &option_extent());
+        assert_eq!(
+            fused.program.eval(&empty),
+            Tile::Scalar(ColumnValue::Ints(Vec::new()))
+        );
 
         let string_ty = || Type::Base(BaseType::String);
         let word = |w: &str| {
@@ -1765,8 +1844,10 @@ mod tests {
         )];
         let types = [(string_ty(), Extent::Base(BaseType::String))];
         let fused = fuse_typed(&chain, &int(), &types).expect("the gates split");
-        let out = fused.program.eval(&ColumnValue::Ints(vec![0, 5, 1]));
+        let out = fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1])));
         let words = ["small", "big", "small"].map(SmolStr::from).to_vec();
-        assert_eq!(out, ColumnValue::Strings(words));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Strings(words)));
     }
 }

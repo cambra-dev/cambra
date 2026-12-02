@@ -534,7 +534,7 @@ fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
 /// transaction ran for, so a denied transaction contributes no entry.
 fn reply_stream(positions: &[u64], values: &[i64]) -> Tile {
     Tile::data_function(
-        ColumnValue::UInts(positions.to_vec()),
+        Tile::Scalar(ColumnValue::UInts(positions.to_vec())),
         Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
         Predicate::True,
         BitSet::new(),
@@ -908,13 +908,13 @@ fn two_reply_feeds_one_transaction() {
         // collection of pairs, which is what zipping the two would have made.
         Tile::tuple(vec![
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3, 6]))),
                 Predicate::True,
                 BitSet::new(),
             ),
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 14]))),
                 Predicate::True,
                 BitSet::new(),
@@ -947,7 +947,7 @@ fn reply_feed_under_one_route_does_not_overfire() {
             out
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -984,7 +984,10 @@ fn both_arms_feed_in_committing_block() {
             channel_union(
                 &["out<<", "out<<#1"],
                 &[0, 0, 1],
-                vec![ColumnValue::UInts(vec![1, 2]), ColumnValue::UInts(vec![0])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                ],
             ),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
             channel_predicate(&["out<<", "out<<#1"]),
@@ -1012,7 +1015,7 @@ fn ryw_of_conditionally_written_key_after_case() {
             out
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 10, 20]))),
             Predicate::True,
             BitSet::new(),
@@ -1038,7 +1041,7 @@ fn conditional_reply_in_readonly_block() {
             resp
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 100]))),
             Predicate::True,
             BitSet::new(),
@@ -1068,7 +1071,10 @@ fn conditional_if_else_reply_in_readonly_block() {
             channel_union(
                 &["resp<<", "resp<<#1"],
                 &[0, 0, 1],
-                vec![ColumnValue::UInts(vec![1, 2]), ColumnValue::UInts(vec![0])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                ],
             ),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
             channel_predicate(&["resp<<", "resp<<#1"]),
@@ -5682,9 +5688,9 @@ fn a_block_value_replies_while_its_source_is_open() {
         unreachable!("checked above")
     };
     assert_eq!(
-        (domain, *codomain),
+        (*domain, *codomain),
         (
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Tile::Scalar(ColumnValue::Ints(vec![70, 20]))
         ),
         "each request is answered while the source is open"

@@ -1,4 +1,6 @@
 #[cfg(test)]
+use crate::interpreter::ColumnValue;
+#[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::Announce as _;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
@@ -1714,7 +1716,7 @@ impl MemoProducer {
 /// Where to cut a published memo delta into packages.
 enum MemoCut {
     Single,
-    InputKeys(ColumnValue),
+    InputKeys(Tile),
     Positions,
 }
 
@@ -1821,7 +1823,7 @@ fn flat_answer_keys<'a>(
     input: &'a Tile,
     requested: &TileGuard,
     completed: &TileGuard,
-) -> Option<&'a ColumnValue> {
+) -> Option<&'a Tile> {
     let Tile::DataFunction {
         domain,
         codomain,
@@ -2078,27 +2080,24 @@ mod nested_projection_tests {
         let collection = |n, values| Tiling::data_function(Extent::uint_range(n), values);
         let tiling = collection(
             2,
-            collection(
-                1,
-                collection(2, Tiling::Scalar(Extent::Base(BaseType::Int))),
-            ),
+            collection(1, collection(2, Tiling::cells(Extent::Base(BaseType::Int)))),
         );
         // 0 -> {0 -> {0 -> 7, 1 -> 8}}, 1 -> {}
         let leaves = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
             Predicate::True,
             Default::default(),
         );
         let groups = Tile::grouped(
             vec![0, 1],
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(leaves),
             Predicate::True,
             Default::default(),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(groups),
             Predicate::True,
             Default::default(),
@@ -2150,7 +2149,7 @@ mod nested_projection_tests {
 
         let tiling = Tiling::data_function(
             Extent::uint_range(4),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut tile = int_column(vec![1, 2], Predicate::False);
         tile.remove_guarded(keys_between(2, 2));
@@ -2190,16 +2189,16 @@ mod nested_projection_tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // Each row holds its positions 0 and 1. Row 0 is complete, its position 2 included,
         // and of row 1 the positions 0 and 1 are.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 10, 11]))),
                 Predicate::qualified(point(1), point(0).union(&point(1))),
                 BitSet::new(),
@@ -2286,7 +2285,7 @@ mod tests {
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();
-        let tiling = Tiling::Scalar(extent);
+        let tiling = Tiling::cells(extent);
 
         let first =
             fan.slot()
@@ -2330,7 +2329,7 @@ mod tests {
     fn positions() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -2798,7 +2797,7 @@ mod tests {
     /// announced key, and a release of the key ends its announcement.
     #[test]
     fn an_announcement_names_the_keys_a_release_of_cells_leaves_whole() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
@@ -2926,7 +2925,7 @@ mod tests {
                     .map(|name| (tag(name), Extent::Base(BaseType::Unit)))
                     .into(),
             )),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let at = |names: &[&'static str]| {
             Predicate::tagged(
@@ -2998,7 +2997,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
         // The input decided positions 0 through 4, which the first reader then released.
         let decided = Tile::data_function(
-            ColumnValue::UInts((0..=4).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..=4).collect())),
             Box::new(Tile::Scalar(ColumnValue::Ints((0..=4).collect()))),
             Predicate::at_or_below(Value::UInt(4)),
             BitSet::new(),
@@ -3109,10 +3108,10 @@ mod tests {
     fn a_release_of_everything_stands_at_the_ranges_last_position(#[case] first: Predicate) {
         let tiling = Tiling::data_function(
             Extent::uint_range(3),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -3267,7 +3266,7 @@ mod tests {
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();
-        let tiling = Tiling::Scalar(extent);
+        let tiling = Tiling::cells(extent);
 
         let first =
             fan.slot()
@@ -3429,7 +3428,7 @@ mod tests {
                     else {
                         unreachable!("a tile that stated completeness is a collection")
                     };
-                    Tile::grouped(row_starts, domain, codomain, complete.clone(), deleted)
+                    Tile::grouped(row_starts, *domain, codomain, complete.clone(), deleted)
                 }
                 (None, None) => self.tiling().empty_tile(),
             }
@@ -3442,7 +3441,7 @@ mod tests {
     fn partial_tiling() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3450,7 +3449,7 @@ mod tests {
     /// it — so the tile is not the whole function and the input is not drained.
     fn one_row(key: u64, value: i64) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![key]),
+            Tile::Scalar(ColumnValue::UInts(vec![key])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![value]))),
             Predicate::at_or_below(Value::UInt(key)),
             BitSet::new(),
@@ -3500,7 +3499,7 @@ mod tests {
     /// "one more position", and one value would silently become two, then three.
     #[test]
     fn memo_holds_one_value_across_repeated_pulls() {
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (upstream, _released) =
             QuietSpy::new(Tile::Scalar(ColumnValue::Ints(vec![-5])), tiling.clone());
         let mut memo = MemoProducer::new(
@@ -3542,7 +3541,7 @@ mod projection_tests {
     fn ints() -> Tiling {
         Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3987,11 +3986,11 @@ mod projection_tests {
     /// input, as a package of the whole row does: the release already took the row.
     #[test]
     fn a_field_package_of_a_released_row_reads_nothing() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let fields = || HashMap::from([(SmolStr::new("a"), int()), (SmolStr::new("b"), int())]);
         let tiling = Tiling::data_function(Extent::uint_range(ROWS), Tiling::Record(fields()));
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("a"),
@@ -4159,7 +4158,10 @@ mod projection_tests {
         };
         assert_eq!(*row_starts, vec![0, 3]);
         // The members follow the cache's order of positions.
-        assert_eq!(*members, ColumnValue::UInts(vec![0, 2, 6, 1, 3, 7]));
+        assert_eq!(
+            *members,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 2, 6, 1, 3, 7])))
+        );
         // The memo pulls the stream once, whole, and both legs read its cache.
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -4577,15 +4579,15 @@ mod consuming_tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         // 0 ↦ {0 ↦ 1, 1 ↦ 2}, 1 ↦ {0 ↦ 3, 1 ↦ 4}, every level stated complete.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
                 Predicate::True,
                 BitSet::new(),
@@ -4632,14 +4634,14 @@ mod consuming_tests {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
         use crate::interpreter::{BaseType, ColumnValue, Extent};
         use bit_set::BitSet;
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Record(HashMap::from([("_0".into(), int()), ("_1".into(), int())])),
         );
         // 0 ↦ (_0: 1, _1: 3), 1 ↦ (_0: 2, _1: 4).
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Record {
                 fields: HashMap::from([
                     ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
@@ -4997,7 +4999,7 @@ mod cycle_tests {
     use crate::interpreter::{BaseType, ColumnValue, Extent};
 
     fn ints() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     fn int(value: i64) -> Tile {

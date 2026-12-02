@@ -96,7 +96,7 @@ fn converse_holds_no_deleted_row() {
     );
     let guard = producer.tiling().universal_guard();
     cambra::interpreter::dispatcher::read_for_test(&mut *producer, guard);
-    let value_two = Predicate::from_column_value(&ColumnValue::from_uints(vec![2]));
+    let value_two = Predicate::from_column_value(&Tile::from_uints(vec![2]));
     producer.release(TileGuard::Function(FunctionGuard::Domain(value_two)));
     assert_eq!(
         src.read()

@@ -1,6 +1,9 @@
 use super::*;
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
+use crate::interpreter::Tile;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value, tuple_field};
+use crate::interpreter::{BaseType, Consumer, Extent, Value, tuple_field};
 #[cfg(test)]
 use std::sync::PoisonError;
 
@@ -80,21 +83,14 @@ fn rekeyed_tiling(input: &Tiling) -> Tiling {
     let Tiling::DataFunction { codomain, .. } = input else {
         panic!("RekeySorted expected a collection, got {input:?}")
     };
-    let (key, value) = match codomain.as_ref() {
-        // A pair of scalars is one scalar column of records.
-        Tiling::Scalar(Extent::Record(fields)) => (
-            fields.get(&tuple_field(0)).cloned(),
-            fields.get(&tuple_field(1)).cloned().map(Tiling::Scalar),
-        ),
-        Tiling::Record(fields) => (
-            match fields.get(&tuple_field(0)) {
-                Some(Tiling::Scalar(key)) => Some(key.clone()),
-                _ => None,
-            },
-            fields.get(&tuple_field(1)).cloned(),
-        ),
-        _ => (None, None),
+    let Tiling::Record(fields) = codomain.as_ref() else {
+        panic!("RekeySorted expected a pair, got {input:?}")
     };
+    let key = fields
+        .get(&tuple_field(0))
+        .filter(|key| key.is_scalar())
+        .map(Tiling::extent);
+    let value = fields.get(&tuple_field(1)).cloned();
     let (Some(key), Some(value)) = (key, value) else {
         panic!("RekeySorted expected pairs of a scalar key and a value, got {input:?}")
     };
@@ -301,26 +297,12 @@ impl RekeySortedProducer {
             deleted.is_empty(),
             "RekeySorted re-keys every row of its input"
         );
-        let (keys, values) = match *codomain {
-            Tile::Scalar(ColumnValue::Records(mut columns)) => (
-                columns.remove(&tuple_field(0)),
-                columns.remove(&tuple_field(1)).map(Tile::Scalar),
-            ),
-            Tile::Record { mut fields, absent } => {
-                assert!(absent.is_empty(), "RekeySorted reads whole pairs");
-                (
-                    match fields.remove(&tuple_field(0)) {
-                        Some(Tile::Scalar(keys)) => Some(keys),
-                        _ => None,
-                    },
-                    fields.remove(&tuple_field(1)),
-                )
-            }
-            other => panic!("RekeySorted expected pairs, got {other:?}"),
+        let Tile::Record { mut fields, absent } = *codomain else {
+            panic!("RekeySorted expected pairs")
         };
-        let (Some(keys), Some(mut values)) = (keys, values) else {
-            panic!("RekeySorted expected pairs of a scalar key and a value")
-        };
+        assert!(absent.is_empty(), "RekeySorted reads whole pairs");
+        let keys = fields.remove(&tuple_field(0)).expect("a pair has a key");
+        let mut values = fields.remove(&tuple_field(1)).expect("a pair has a value");
         let rows: Vec<(Value, Value)> = (0..positions.len())
             .map(|row| (keys.index_at(row), positions.index_at(row)))
             .collect();
@@ -400,7 +382,7 @@ impl RekeySortedProducer {
             // Nested statements name the input positions. Extracting each value removes
             // that position; placing it under its new key qualifies the statements there.
             let source_values = Tile::data_function(
-                positions,
+                *positions,
                 Box::new(values),
                 domain_predicate.clone(),
                 deleted.clone(),
@@ -564,11 +546,14 @@ mod tests {
     /// Commits at `positions`, each carrying the pair `(key, value)`.
     fn pairs(positions: &[u64], keys: &[u64], values: &[i64], complete: Predicate) -> Tile {
         Tile::data_function(
-            ColumnValue::from_uints(positions.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
-                (tuple_field(0), ColumnValue::from_uints(keys.to_vec())),
-                (tuple_field(1), ColumnValue::Ints(values.to_vec())),
-            ])))),
+            Tile::from_uints(positions.to_vec()),
+            Box::new(Tile::record(HashMap::from([
+                (tuple_field(0), Tile::from_uints(keys.to_vec())),
+                (
+                    tuple_field(1),
+                    Tile::Scalar(ColumnValue::Ints(values.to_vec())),
+                ),
+            ]))),
             complete,
             BitSet::new(),
         )
@@ -577,7 +562,7 @@ mod tests {
     fn pair_tiling() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Record(HashMap::from([
+            Tiling::cells(Extent::Record(HashMap::from([
                 (tuple_field(0), Extent::Base(BaseType::UInt)),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ]))),
@@ -739,7 +724,7 @@ mod tests {
         else {
             panic!("expected a collection")
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1, 2]));
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30])));
         assert_eq!(domain_predicate, Predicate::at_or_below(uint(1)));
     }
@@ -760,13 +745,13 @@ mod tests {
         let input_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
             Tiling::Record(HashMap::from([
-                (tuple_field(0), Tiling::Scalar(Extent::Base(BaseType::UInt))),
+                (tuple_field(0), Tiling::cells(Extent::Base(BaseType::UInt))),
                 (tuple_field(1), value_tiling),
             ])),
         );
         let nested = Tile::grouped(
             vec![0, 1],
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
             Predicate::qualified(Predicate::point(uint(7)), Predicate::point(uint(0))).union(
                 &Predicate::qualified(Predicate::point(uint(9)), Predicate::point(uint(1))),
@@ -774,7 +759,7 @@ mod tests {
             BitSet::new(),
         );
         let input = Tile::data_function(
-            ColumnValue::UInts(vec![7, 9]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 9])),
             Box::new(Tile::record(HashMap::from([
                 (tuple_field(0), Tile::Scalar(ColumnValue::UInts(vec![0, 2]))),
                 (
@@ -903,7 +888,7 @@ mod tests {
         else {
             panic!("expected a collection")
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![1]));
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![1])));
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![20])));
     }
 
@@ -1042,7 +1027,7 @@ mod tests {
         else {
             panic!("expected a collection")
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1, 2]));
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20])));
         assert_eq!(
             domain_predicate,
