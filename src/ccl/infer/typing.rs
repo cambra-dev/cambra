@@ -438,6 +438,7 @@ pub(super) trait Typing {
     fn function_body<R>(
         &mut self,
         recorded: &Type,
+        _binder: &crate::ccl::FunBinder,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, crate::ccl::capabilities::Capabilities)
     where

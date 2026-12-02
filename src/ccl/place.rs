@@ -83,6 +83,13 @@ pub enum FootprintKey {
 }
 
 impl FootprintKey {
+    pub(crate) fn mapped_names(&self, map: &impl Fn(&Name) -> Option<Self>) -> Option<Self> {
+        match self {
+            Self::Value(name) => map(name),
+            Self::Literal(_) => Some(self.clone()),
+        }
+    }
+
     pub(crate) fn of(expr: &Expr) -> Option<Self> {
         match &expr.node {
             TypedExprNode::Lit(lit) => Some(Self::Literal(lit.clone())),
@@ -235,15 +242,15 @@ impl Footprint {
 
     /// Restate key names in a destination scope. A name the scope cannot express becomes
     /// a wildcard; `false` forbids widening an exclusion.
-    pub(crate) fn mapped_keys(
+    pub(crate) fn mapped_key_terms(
         &self,
-        map: &impl Fn(&Name) -> Option<FootprintKey>,
+        map: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
         widen: bool,
     ) -> Option<Self> {
         let mut region = self.clone();
         for step in &mut region.path {
-            if let Some(name) = step.key_name() {
-                let to = map(name);
+            if let FootprintStep::Index(Some(key)) = step {
+                let to = map(key);
                 if to.is_none() && !widen {
                     return None;
                 }

@@ -1121,11 +1121,16 @@ pub(super) fn emit_lambda<C: Typing>(
     // (`docs/chl-spec.md`, "8.3 Reads").
     // Where the body's labels go depends on the lambda's kind, which a lowering stamp
     // states where there is one, as `emit_node` applies to this result.
-    let (emitted, capabilities) = ctx.function_body(stamped.unwrap_or(recorded), |ctx| {
-        let mut domain = Vec::with_capacity(params.len());
-        let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, ctx)?;
-        Ok::<_, LocatedInferError>((domain, body_ty))
-    });
+    let signature = match &*params {
+        [param] => FunBinder::Whole(param.name.clone()),
+        params => FunBinder::Parameters(params.iter().map(|p| Some(p.name.clone())).collect()),
+    };
+    let (emitted, capabilities) =
+        ctx.function_body(stamped.unwrap_or(recorded), &signature, |ctx| {
+            let mut domain = Vec::with_capacity(params.len());
+            let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, ctx)?;
+            Ok::<_, LocatedInferError>((domain, body_ty))
+        });
     let (domain, body_ty) = emitted?;
     ctx.note_result(&body_ty, returned_node(body));
 
@@ -1154,41 +1159,23 @@ pub(super) fn emit_lambda<C: Typing>(
     // variable that nothing would constrain.
     // A lambda of any other number of parameters than one takes their list
     // ([`FunBinder::Parameters`]), the empty one included.
-    let (binder, domain) = match (params, domain.as_slice()) {
-        ([param], [ty]) => (FunBinder::Whole(param.name.clone()), ty.clone()),
-        // The empty list's domain is unit, the product of no components.
-        ([], []) => (
-            FunBinder::Parameters(Vec::new()),
-            Type::Base(BaseType::Unit),
-        ),
-        // The domain names the parameters whether or not a later one's type reads an earlier
-        // one yet: a type the solve settles may, as a written dependent domain meeting it does,
-        // and compaction collapses it to the plain tuple where none does, as it does
-        // `uncurry`'s.
-        (params, tys) => {
-            let names: Vec<Name> = params.iter().map(|p| p.name.clone()).collect();
-            let mut components: Vec<(Option<Name>, Type)> = names
-                .iter()
-                .cloned()
-                .map(Some)
-                .zip(tys.iter().cloned())
-                .collect();
-            // Closed as `Type::dep_tuple` closes it, a later component's written read of an
-            // earlier one an index, without collapsing to the plain tuple.
+    let domain = match (&signature, domain.as_slice()) {
+        (FunBinder::Whole(_), [ty]) => ty.clone(),
+        (FunBinder::Parameters(names), []) if names.is_empty() => Type::Base(BaseType::Unit),
+        (FunBinder::Parameters(names), tys) => {
+            let mut components: Vec<(Option<Name>, Type)> =
+                names.iter().cloned().zip(tys.iter().cloned()).collect();
             crate::ccl::subst::close_tuple_components(
                 ctx.solver(),
                 &mut components,
                 crate::ccl::Ids::Fresh,
             );
-            let domain = Type::DepTuple(components);
-            (
-                FunBinder::Parameters(names.into_iter().map(Some).collect()),
-                domain,
-            )
+            Type::DepTuple(components)
         }
+        _ => unreachable!("a signature binds the emitted parameter types"),
     };
     let ty = Type::Fun {
-        binder,
+        binder: signature,
         fun_kind: match recorded {
             Type::Fun { fun_kind, .. } => fun_kind.clone(),
             _ => FunKind::Compute,

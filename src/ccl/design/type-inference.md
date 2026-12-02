@@ -5431,20 +5431,38 @@ below it.
 A transaction's footprint is the union of the regions named by its read requirements and write
 effects, including capabilities held by tops. A concrete region is a root and a path.
 `place::Footprint` excludes source occurrences and inference slots so it is stable in an ordered
-capability set. `FootprintKey` retains a literal or the name of an immutable value. ANF names
-computed index operands, so the footprint does not carry their expression trees or inference
+capability set. `FootprintKey` retains a literal or an immutable value reference, including a
+bound parameter reference in a function's capability type. ANF names computed index operands, so the footprint does not carry their expression trees or inference
 slots. An index whose key is unnameable ranges over all entries. Steps after a wildcard still
 name a part of each entry.
 
-A positive access crossing a capability edge retains the storage root by the existing place
-scope rule. Each key value has its own lexical scope. `CapabilityVar::record` and its incoming
-edges widen a key absent from the receiving telescope to a wildcard. Leaving an opaque binder's
-lexical scope also widens the key: its retained type fact does not denote the same evaluated
-value across calls or iterations. Emission restates a transparent name bound to a literal or
-another name through the existing scope-exit definition, including a compound write's key alias.
-An exclusion mentioning an unavailable key is dropped, not widened. Substitution restates key names at literal or named arguments and widens unrepresentable
-arguments. A callee-local key, including a parameter not bound outside the function, therefore
-has a wildcard in the outward clause.
+A capability edge retains the storage root according to the place's scope rule. Each key value
+has its own lexical scope. A positive access whose key leaves that scope widens to a wildcard.
+An exclusion mentioning an unavailable key is dropped instead. An opaque retained type fact
+does not establish the identity of a value across calls or iterations.
+
+A function's capability variable binds its own parameter keys without binding its place
+parameters. The body's edge replaces a formal's name by the reference to that parameter at
+Pi depth zero. A call edge discharges that reference to the actual argument, using the same
+parameter positions and substitution as the result type. An actual not representable by a
+literal or immutable name widens the key. A local computed key that cannot be named outside
+its binding also widens. Emission follows transparent atom aliases, including a compound
+assignment's generated key alias.
+
+A nested function type may capture an enclosing parameter. At compaction the key closes under
+the existing Pi scope, one crossing deeper than its own parameter references. Type
+correspondences restate captured key names on capability edges, and opening, discharge and
+shifting traverse known capability keys with the other dependent type references. A live
+capability variable can acquire keys from its telescope, so a later parameter type containing
+such a variable is dependent if the telescope includes an earlier parameter. Parameter-list
+renames accompany the domain constraint; they apply to its capability edges as to its types.
+A key on an edge is first expressed in the two sides' common frame, then restated at a
+formal of the receiving variable whose actual is that same key (a value name or literal).
+If no such formal exists, the key must denote the same value in the receiving scope.
+The compaction substitution summary includes the key names the capability graph reads, so it
+retains discharges on a returning function's type even when no refinement predicate reads
+the parameter. A composition that cannot express its component's parameter-relative key
+widens that access. The place root's lifetime is unchanged.
 
 Inference records the written or lent region of a projected write or explicit loan. A value read
 records the region selected from its snapshot. `mut_read::ReadFootprints` follows the
