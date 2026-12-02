@@ -2088,7 +2088,6 @@ pub(crate) struct CapabilityRun {
     bounded: Vec<Rc<CapabilityVar>>,
     /// Each edge out of a `try` body: a definition's own, and each use's copy.
     try_edges: Vec<TryEdge>,
-    /// What [`partly_caught`] has answered, so each is reported once.
     /// Whether the exceptions' types are settled ([`exceptions_settled`]).
     settled: bool,
 }

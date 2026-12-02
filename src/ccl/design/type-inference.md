@@ -1695,18 +1695,16 @@ Every write to state a cached answer reads goes through an accessor that moves t
 of facts: a solver variable's `Solver::var_state_mut`, through its sort's `Recorded::note_write`,
 `Solver::funkind_names_mut` for the binder names a funkind variable settles on, and
 `Solver::capability_run_mut` for the run's own record of capabilities (`state::Revisions`). No
-write is counted by a line of its own beside it. A cached answer records the counts of every kind of
-state it reads and is
-reused only while they stand. A funkind variable's resolution reads funkind state alone
-(`Solver::funkind_revision`), and not its binder names, which only its binder positions and a
-component's names read (`Solver::funkind_names_revision`). A capability variable's reads capability
-state, funkind state, since an edge's filter can hold only while a kind is data, inference and
-barrier state, since a bound or catch compares exception and position types, and the run's record of capabilities, among
-them whether the exceptions' types a `try` reads are settled (`Solver::capability_revision`). A
-write to state an answer does not read leaves it standing: a funkind variable's resolution survives
-every capability write. Caches live apart from the facts (`state::Stamped`), in cells read through
-`&Solver`, since storing an answer records nothing, and each is stored at the counts taken before it
-was computed.
+write is counted by a line of its own beside it. A cached answer records the revision of each kind of
+state it reads. The solver reuses the answer while those revisions hold. A funkind variable's
+resolution reads only funkind state (`Solver::funkind_revision`). Its binder positions and a
+component's names also read the binder names (`Solver::funkind_names_revision`). Capability
+resolution reads capability state and funkind state because an edge's filter can depend on a kind
+being data. It reads inference and barrier state because bounds and catches compare exception and
+position types. It also reads the run's capability record, including whether the exception types a
+`try` reads are settled (`Solver::capability_revision`). A funkind variable's resolution survives
+every capability write. Each cache entry (`state::Stamped`) carries the revisions taken before
+computing its answer. Storing an entry through `&Solver` leaves the revisions unchanged.
 
 Bounds and watches form cycles. A bound names another variable, and a variable watches an obligation
 whose output type names a variable. Each cycle runs through the solver's tables rather than through

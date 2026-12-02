@@ -11,7 +11,7 @@
 //! on it, and what this run records stays with this run. See
 //! `src/ccl/design/type-inference.md`, "3.2 The solver: who owns inference variables".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +21,7 @@ use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarTable};
 use crate::ccl::infer_var::{
     Barrier, BarrierState, BarrierVar, InferState, InferVar, InferVarId, SuspendedMemberships,
 };
+use crate::ccl::provenance::NodeId;
 use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
 
 /// Identity of a [`Solver`], so a handle can tell the solver that minted it from any other.
@@ -186,8 +187,8 @@ pub struct Solver {
     capabilities: VarTable<Capabilities>,
     /// What the run records about capabilities beyond each variable's state.
     capability_run: CapabilityRun,
-    pub(crate) partly_reported:
-        std::collections::HashSet<(crate::ccl::provenance::NodeId, String, String)>,
+    /// Partial catches already reported by [`crate::ccl::capabilities::partly_caught`].
+    pub(crate) partly_reported: HashSet<(NodeId, String, String)>,
     /// How many facts the run has recorded, by what holds them ([`Revisions`]).
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
@@ -201,7 +202,7 @@ pub struct Solver {
         Vec<Vec<crate::ccl::infer::solver::coalesce::PendingMembership>>,
     /// The variables whose sums are being read, so a cycle through them answers no
     /// (`compact`'s `projects_a_uint_range`).
-    pub(crate) reading_sums: std::collections::HashSet<InferVarId>,
+    pub(crate) reading_sums: HashSet<InferVarId>,
     /// The distinct closed atoms met with each hash, in the order met, which tells apart two
     /// unequal atoms whose hashes collide ([`crate::ccl::infer::solver::compact::ClosedAtom`]).
     pub(crate) closed_atoms: HashMap<u64, Vec<Type>>,
