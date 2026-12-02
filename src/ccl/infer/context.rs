@@ -185,7 +185,9 @@ pub(super) struct InferCtx {
     /// as an exception ([`InferCtx::uncompiled_exceptions`]).
     effect_raises: Vec<(NodeId, Type)>,
     /// What lowering marks each marked node as: an expression statement, which an inert one
-    /// is refused among, or a sink binding, which causes `AffectWorld`.
+    /// is refused among; a sink binding, which causes `AffectWorld`; or a call's or a proven
+    /// lookup's application, which decides the kind of the function it applies
+    /// ([`Typing::kind_by_use`]).
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
     /// Each public member of the module, with its type and its `let`.
     capability_public: Vec<(Name, Type, NodeId)>,
@@ -3754,6 +3756,27 @@ impl TelescopeWalk for InferCtx {
 }
 
 impl InferCtx {
+    /// The domain and codomain of `t`, demanded to be a function of `kind`: under the binders of
+    /// the demand's kind, which the edge relates to `t`'s.
+    fn as_function_of(
+        &mut self,
+        t: &Type,
+        kind: crate::ccl::ty::FunKind,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        let d = self.fresh_part(&kind);
+        let c = self.fresh_part(&kind);
+        let shape = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: kind,
+            domain: Box::new(d.clone()),
+            codomain: Box::new(c.clone()),
+            capabilities: Capabilities::none(),
+        };
+        self.require_sub(t, &shape, at)?;
+        Ok((d, c))
+    }
+
     /// `sub <: sup`, with `sup` read under `discharge`: an argument against its parameter, the
     /// parameters before it discharged at their arguments ([`Typing::apply`]).
     fn require_sub_discharged(
@@ -5222,25 +5245,35 @@ impl Typing for InferCtx {
         t: &Type,
         at: &dyn Fn() -> String,
     ) -> Result<(Type, Type), LocatedInferError> {
-        // The parts of whatever function `t` is, a sum's included: under the binders of the
-        // demand's kind, which the edge relates to `t`'s.
+        // The parts of whatever function `t` is, a sum's included. Destructuring is
+        // kind-agnostic: `Data` and `Compute` are incomparable, so the demand's kind stays a
+        // fresh variable that `t`'s own kind pins through `require_sub`. Stamping the demand
+        // `Compute` would make "what is this function's domain?" reject every collection.
         let kind =
             crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope);
-        let d = self.fresh_part(&kind);
-        let c = self.fresh_part(&kind);
-        // Destructuring is kind-agnostic: `Data` and `Compute` are incomparable, so the
-        // demand's kind stays a fresh variable that `t`'s own kind pins through
-        // `require_sub`. Stamping the demand `Compute` would make "what is this function's
-        // domain?" reject every collection.
-        let shape = Type::Fun {
-            binder: crate::ccl::FunBinder::None,
-            fun_kind: kind,
-            domain: Box::new(d.clone()),
-            codomain: Box::new(c.clone()),
-            capabilities: Capabilities::none(),
-        };
-        self.require_sub(t, &shape, at)?;
-        Ok((d, c))
+        self.as_function_of(t, kind, at)
+    }
+
+    fn as_collection(
+        &mut self,
+        t: &Type,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        let kind =
+            crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level, &self.telescope);
+        self.as_function_of(t, kind, at)
+    }
+
+    fn kind_by_use(&mut self) -> Option<crate::ccl::ty::FunKind> {
+        match self.marks.get(&self.current_node_id)? {
+            crate::ccl::lower::Mark::Call => Some(crate::ccl::ty::FunKind::Compute),
+            crate::ccl::lower::Mark::Lookup => Some(crate::ccl::ty::FunKind::fresh_data_at(
+                &mut self.solver,
+                self.level,
+                &self.telescope,
+            )),
+            crate::ccl::lower::Mark::ExpressionStatement | crate::ccl::lower::Mark::Sink => None,
+        }
     }
 
     fn as_function_at(
@@ -5355,6 +5388,8 @@ impl Typing for InferCtx {
         // second variable describes one consumption twice; see [`Typing::apply`].
         let demand_kind = match kind {
             Some(k @ crate::ccl::ty::FunKind::Var(_)) => k.clone(),
+            // A call demands a compute function ([`Typing::kind_by_use`]).
+            Some(crate::ccl::ty::FunKind::Compute) => crate::ccl::ty::FunKind::Compute,
             _ => crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope),
         };
         // A call of one argument expects a function of one parameter, its binder the whole

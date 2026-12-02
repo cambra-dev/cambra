@@ -128,6 +128,20 @@ fn a_callee_chosen_by_a_conditional_is_refused() {
     );
 }
 
+/// A call applies a function, not a collection, even where the collection's keys fit the
+/// argument (`docs/chl-spec.md`, "3.8 Function calls"): a collection is looked up.
+#[test]
+fn calling_a_collection_is_refused() {
+    check_compile_error(
+        indoc! {"
+            pub def go(c: Int |=> Int) => Int:
+                c(1)
+            1
+        "},
+        "a compute function ⇒ and a data collection ⤇ met at one position",
+    );
+}
+
 // A callee lowering accepts by its shape still refers to a function chosen at run time when
 // the function it reaches depends on data: the inliner leaves a conditional, or an element
 // of a collection, in call position. The refusal underlines the call.

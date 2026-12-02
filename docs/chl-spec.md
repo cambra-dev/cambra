@@ -1198,6 +1198,9 @@ The callee is a name, a field of a product (`(r.f)(x)`), a call
 (`add(1)(2)`), or a lambda (`(\x -> x + 1)(41)`). Any other callee
 expression, such as `(f if c else g)(x)`, is a compile-time error.
 
+The callee is a function, not a collection: a collection's values are read by lookup, `c[k]` or
+`c[k]!` ([3.9](#39-subscript-and-attribute-access)), and calling one is a compile-time error.
+
 A function is a value: it may be bound, passed as an argument, and held
 in a tuple or record field. Every call must resolve to one function at
 compile time. A program in which the function a call reaches depends on

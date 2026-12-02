@@ -840,6 +840,24 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         at: &dyn Fn() -> String,
     ) -> Result<(Type, Type), LocatedInferError>;
 
+    /// [`Typing::as_function`] demanding a collection: an operand of `++`. Check destructures
+    /// as [`Typing::as_function`] does.
+    fn as_collection(
+        &mut self,
+        t: &Type,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        self.as_function(t, at)
+    }
+
+    /// The kind the operation at the current node demands of the function it applies, where
+    /// the operation decides it: a call's is `Compute`, a proven lookup's a collection's
+    /// (`src/ccl/design/type-inference.md`, "4.6 Data vs compute functions"). Check decides
+    /// none.
+    fn kind_by_use(&mut self) -> Option<crate::ccl::ty::FunKind> {
+        None
+    }
+
     /// [`Typing::as_function`] for a consumer binding `binder` to each position: the
     /// codomain is spelled at `binder`, so an element type that reads its position reads
     /// `binder`. The consumer puts `binder` in scope over the codomain.

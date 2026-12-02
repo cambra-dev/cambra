@@ -3708,8 +3708,16 @@ Concrete `Data` and `Compute` kinds are not interchangeable through subtyping.
 Lowering supplies kinds from constructs. Lists, comprehensions, groupings, and collection union
 are data functions. A lambda or `def` is a compute function, including a generator definition
 whose result is a collection. A function-valued parameter can carry a funkind variable until its
-argument determines the kind. Inference must preserve those declarations rather than infer kind
-solely from the domain's shape or a later consumer's intent.
+argument or a use determines the kind. Inference must preserve those declarations rather than
+infer kind solely from the domain's shape or a later consumer's intent.
+
+Uses decide kinds as well, so no value an operation consumes is left undecided between data and
+compute. A call the program writes applies a compute function, and its demand is `Compute`. A
+proven lookup `c[k]!` applies a collection, and each operand of `++` is one, so their demands carry
+a funkind variable pinned to data (`FunKind::fresh_data_at`). Lowering labels a call's root
+`lower.call` and a proven lookup's `lower.lookup`, every copy keeps the label, and inference reads
+it at the application (`Typing::kind_by_use`). A parameter a call applies is therefore a compute
+function, and one that is looked up in or joined with `++` is a collection.
 
 An annotation carries a funkind variable in one form: the **funkind hole** of a data-function type
 whose domain is a bare `_` (`_ |=> 𝑉`, `FunKind::data_hole`), which admits a plain collection and

@@ -1995,7 +1995,7 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
         pub def go(a, b) => Int:
             loop_over(\\y -> y, a ++ b)
     "},
-    "pub go: forall (A, B) (A => Int, B => Int) => Int causes Append(*)"
+    "pub go: forall (A, B) (A |=> Int, B |=> Int) => Int causes Append(*)"
 )]
 #[case::a_block_discharging_from_context(
     indoc! {"
@@ -2068,7 +2068,7 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
         pub def go(a, b) => Int:
             loop_over(\\y -> y, a ++ b)
     "},
-    "pub go: forall (A, B) (A => Int, B => Int) => Int causes Effect except (Write(*), Raise(*))"
+    "pub go: forall (A, B) (A |=> Int, B |=> Int) => Int causes Effect except (Write(*), Raise(*))"
 )]
 #[case::returned_raising(
     indoc! {"

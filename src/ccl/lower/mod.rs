@@ -1186,14 +1186,14 @@ impl LoweringContext {
         std::mem::take(&mut self.sink_bindings)
     }
 
-    /// Tag the returned root of a lowered source expression as Source.
+    /// Tag the returned root of a lowered source expression as Source, under `label`.
     /// Called by `lower_expr` after its arm; the later leaf replaces any interim
     /// root tag when folded. Interior and statement-level images do not qualify.
     ///
     /// No effect without a lowering session. See `src/ccl/design/provenance.md`,
     /// "Lowering attribution".
-    pub(super) fn tag_source(&mut self, expr: Expr, span: Span) -> Expr {
-        crate::ccl::provenance::lowering_leaf(expr.node_id(), span, Nature::Source, "lower.image");
+    pub(super) fn tag_source(&mut self, expr: Expr, span: Span, label: RewriteLabel) -> Expr {
+        crate::ccl::provenance::lowering_leaf(expr.node_id(), span, Nature::Source, label);
         tag_held_occurrences(&expr, span, "lower.image");
         expr
     }
@@ -1549,6 +1549,16 @@ pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statemen
 /// binding keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
 pub(crate) const SINK_BINDING: RewriteLabel = "lower.sink_binding";
 
+/// The rewrite label of the root a call the program writes lowers to, an application of a
+/// compute function. Every copy of the call keeps its label, so inference finds it
+/// ([`marked_nodes`]).
+pub(crate) const CALL: RewriteLabel = "lower.call";
+
+/// The rewrite label of the root a proven lookup `c[k]!` lowers to, an application of a
+/// collection. Every copy of the lookup keeps its label, so inference finds it
+/// ([`marked_nodes`]).
+pub(crate) const LOOKUP: RewriteLabel = "lower.lookup";
+
 /// What lowering marks a node as, for inference, which reads the node by the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mark {
@@ -1556,6 +1566,10 @@ pub(crate) enum Mark {
     ExpressionStatement,
     /// A sink binding's `Defer` ([`SINK_BINDING`]).
     Sink,
+    /// A call's application ([`CALL`]).
+    Call,
+    /// A proven lookup's application ([`LOOKUP`]).
+    Lookup,
 }
 
 /// The mark of each marked node in the trees `projection` attributes.
@@ -1567,6 +1581,8 @@ pub(crate) fn marked_nodes(
         .filter_map(|(&id, attribution)| match attribution.rewritten.label {
             EXPRESSION_STATEMENT => Some((id, Mark::ExpressionStatement)),
             SINK_BINDING => Some((id, Mark::Sink)),
+            CALL => Some((id, Mark::Call)),
+            LOOKUP => Some((id, Mark::Lookup)),
             _ => None,
         })
         .collect()
@@ -1629,7 +1645,15 @@ pub fn lower_expr(
 ) -> Result<Expr, LoweringError> {
     // One frame per nested expression; the stack grows on demand, as the other deep walks do.
     let lowered = stacker::maybe_grow(512 * 1024, 1024 * 1024, || lower_expr_inner(expr, ctx))?;
-    Ok(ctx.tag_source(lowered, expr.span))
+    // A call and a proven lookup decide the kind of the function they apply, which inference
+    // reads off the root's label (`src/ccl/design/type-inference.md`, "4.6 Data vs compute
+    // functions").
+    let label = match &expr.node {
+        ChlExpr::Call { .. } => CALL,
+        ChlExpr::Subscript { checked: false, .. } => LOOKUP,
+        _ => "lower.image",
+    };
+    Ok(ctx.tag_source(lowered, expr.span, label))
 }
 
 fn lower_expr_inner(
