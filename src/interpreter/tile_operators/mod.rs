@@ -3795,7 +3795,7 @@ mod tests {
                     (0..2)
                         .map(|i| {
                             let present = i == tag;
-                            crate::interpreter::UnionArmTile {
+                            crate::interpreter::UnionArm {
                                 rows: if present { vec![0] } else { vec![] },
                                 tile: Tile::Scalar(ColumnValue::Ints(if present {
                                     vec![42]

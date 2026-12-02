@@ -1420,7 +1420,7 @@ impl Predicate {
                 )
             }
             // Union domains: build one predicate per variant, tracking tags separately.
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 if arms.values().all(UnionArm::is_empty) {
                     return Predicate::False;
                 }
@@ -1816,10 +1816,7 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
                 // canonical tag order and each arm's rows ascend by slot — so
                 // concatenating the arms in order **is** the canonical sequence, and
                 // the codomain just follows the same permutation.
-                (
-                    Tile::Scalar(ColumnValue::Ints(cod_ints)),
-                    Tile::Scalar(ColumnValue::Union(arms)),
-                ) => {
+                (Tile::Scalar(ColumnValue::Ints(cod_ints)), Tile::Union(arms)) => {
                     let mut sorted_cod: Vec<i64> = Vec::with_capacity(cod_ints.len());
                     let mut next_row = 0usize;
                     let canonical = arms.map(|_, arm| {
@@ -1830,7 +1827,7 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
                         next_row += arm.len();
                         UnionArm::new(rows, arm.values().clone())
                     });
-                    let domain = Tile::Scalar(ColumnValue::Union(canonical));
+                    let domain = Tile::Union(canonical);
                     domain.debug_assert_union_invariants();
                     Tile::data_function(
                         domain,

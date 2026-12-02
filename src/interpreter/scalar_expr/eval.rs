@@ -254,7 +254,7 @@ impl Scratch<'_> {
                 }
             }
             Instr::Wrap { tag, payload } => {
-                let Tile::Scalar(ColumnValue::Union(arms)) = out else {
+                let Tile::Union(arms) = out else {
                     panic!("a wrap is appended to a union column, got {out:?}")
                 };
                 let arm = arms
@@ -436,12 +436,10 @@ impl ScalarProgram {
                         .map(|(name, field)| (name.clone(), empties[*field as usize].clone()))
                         .collect(),
                 ),
-                Instr::Wrap { tag, payload } => {
-                    Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-                        tag.clone(),
-                        UnionArm::new(Vec::new(), empties[*payload as usize].clone()),
-                    )])))
-                }
+                Instr::Wrap { tag, payload } => Tile::Union(TagMap::from_arms(vec![(
+                    tag.clone(),
+                    UnionArm::new(Vec::new(), empties[*payload as usize].clone()),
+                )])),
                 Instr::Case { shape, .. } => shape.0.clone(),
             };
             empties.push(empty);

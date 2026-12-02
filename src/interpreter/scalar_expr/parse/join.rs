@@ -1314,10 +1314,7 @@ mod tests {
             (0..n).collect(),
             Tile::Scalar(ColumnValue::Ints((0..n as i64).collect())),
         );
-        let column = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
-            tag("some"),
-            some,
-        )])));
+        let column = Tile::Union(TagMap::from_arms(vec![(tag("some"), some)]));
         let want = (0..n as i64).map(|i| i * 2).collect::<Vec<_>>();
         assert_eq!(
             fused.program.eval(&column),
@@ -1792,10 +1789,7 @@ mod tests {
             .program
             .eval(&Tile::Scalar(ColumnValue::Ints(Vec::new())));
         assert_eq!(empty.len(), 0, "an empty input");
-        assert!(
-            matches!(empty, Tile::Scalar(ColumnValue::Union(_))),
-            "{empty:?}"
-        );
+        assert!(matches!(empty, Tile::Union(_)), "{empty:?}");
     }
 
     /// A `match` over no rows yields an empty column of its result's type, and a conditional of

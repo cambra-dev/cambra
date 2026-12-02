@@ -350,7 +350,7 @@ impl CaseArm {
                     Captured::Owned(column) => (column, 0),
                     Captured::View(_) => unreachable!("a union has no view"),
                 };
-                let Tile::Scalar(ColumnValue::Union(arms)) = union else {
+                let Tile::Union(arms) = union else {
                     unreachable!("a `Tag` gate reads a union column, got {union:?}")
                 };
                 let arm = arms.get(tag)?;
@@ -524,13 +524,13 @@ fn merge_into(parts: &[(&Tile, &[RowIndex])], len: usize, out: &mut Tile) {
                 merge_into(&field_parts, len, field);
             }
         }
-        Tile::Scalar(ColumnValue::Union(_)) => {
+        Tile::Union(_) => {
             // Each part's union rows are numbered within the part; a row's position in the
             // merged column is the part's position for it. An arm's payloads are the parts'
             // payloads for that tag, concatenated and then taken in position order.
             let mut by_tag: Vec<MergedArm> = Vec::new();
             for (column, positions) in parts {
-                let Tile::Scalar(ColumnValue::Union(arms)) = column else {
+                let Tile::Union(arms) = column else {
                     panic!("parts of one type")
                 };
                 for (tag, arm) in arms.iter() {
@@ -552,7 +552,7 @@ fn merge_into(parts: &[(&Tile, &[RowIndex])], len: usize, out: &mut Tile) {
                     values.append_column(arm.values().clone());
                 }
             }
-            *out = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(
+            *out = Tile::Union(TagMap::from_arms(
                 by_tag
                     .into_iter()
                     .map(|(tag, values, mut rows)| {
@@ -563,7 +563,7 @@ fn merge_into(parts: &[(&Tile, &[RowIndex])], len: usize, out: &mut Tile) {
                         (tag, UnionArm::new(rows, values))
                     })
                     .collect(),
-            )));
+            ));
         }
         other => panic!("a `Case` merges columns of base types, records and unions, got {other:?}"),
     }
