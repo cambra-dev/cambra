@@ -311,8 +311,8 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
 #[case("map([(3, 30), (1, 10), (2, 20)])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20)), (Value::Int(3), Value::Int(30))])]
 #[case("map([('a', 1), ('b', 2)])", vec![(Value::String("a".into()), Value::Int(1)), (Value::String("b".into()), Value::Int(2))])]
 #[case("map([(1, 10)])", vec![(Value::Int(1), Value::Int(10))])]
-#[case::arrow_literal("map([1 -> 10, 2 -> 20])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
-#[case::arrow_comprehension("map([k -> k * 10 for k in [1, 2]])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
+#[case::entry_literal("map([1: 10, 2: 20])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
+#[case::entry_comprehension("map([k: k * 10 for k in [1, 2]])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
 fn test_map(#[case] code: &str, #[case] expected: Vec<(Value, Value)>) {
     check_map_entries(code, expected);
 }

@@ -10,7 +10,7 @@
 //! guard shape, no HTTP.
 //!
 //! **Currently blocked at parsing.**  The store type's refinement brace, the
-//! store literal's `->` entry pair, and `reserve`'s `requires Transaction` clause
+//! store literal's `:` entry pair, and `reserve`'s `requires Transaction` clause
 //! all parse now (`docs/chl-spec.md`, "6.4 Refinement syntax", "2.4 Atoms" and
 //! "Trait requirements"), so the first unsupported construct is the
 //! `assert` statement, which is not lexed.  Behind it: `Map(…)` as an annotation

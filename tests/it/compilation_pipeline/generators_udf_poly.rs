@@ -303,7 +303,7 @@ fn a_parameter_list_is_not_a_tuple(#[case] code: &str, #[case] expected: Value) 
     f((1, 2))
 "}, "annotated as {Int, Int} => Int, but inferred as (Int, Int) => Int")]
 #[case::a_list_keying_a_collection(indoc! {"
-    m: (Int, Int) |=> Int = [(1, 2) -> 3]
+    m: (Int, Int) |=> Int = [(1, 2): 3]
     1
 "}, "a collection is keyed by one value, not a parameter list")]
 fn a_call_passes_its_function_s_parameter_list(#[case] code: &str, #[case] needle: &str) {

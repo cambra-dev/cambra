@@ -206,11 +206,22 @@ where
         // arguments, a subscript index, a record field, a brace item, a
         // refinement predicate, a comprehension clause. `match` is a keyword, so
         // no `expr` can start with one and the choice needs no backtracking.
-        let bracketed_expr = choice((oneline_match, expr.clone())).boxed();
+        let bracketed_expr = choice((oneline_match.clone(), expr.clone())).boxed();
 
-        // List literal / list comprehension. We parse the first element,
-        // then peek for `for` (comprehension) vs `,` / `]` (list).
-        let list_elements = bracketed_expr
+        let list_element = oneline_match
+            .or(expr
+                .clone()
+                .then(
+                    just(Token::Colon)
+                        .ignore_then(bracketed_expr.clone())
+                        .or_not(),
+                )
+                .map_with(|(key, value), e| match value {
+                    Some(value) => Spanned::new(e.span(), Expr::Tuple(vec![key, value])),
+                    None => key,
+                }))
+            .boxed();
+        let list_elements = list_element
             .clone()
             .separated_by(just(Token::Comma))
             .allow_trailing()
@@ -240,37 +251,35 @@ where
         let list_or_listcomp = just(Token::LBracket)
             .ignore_then(
                 // Empty list `[]`.
-                just(Token::RBracket)
-                    .to(Expr::List(vec![]))
-                    .or(bracketed_expr
-                        .clone()
-                        .then(choice((
-                            // Comprehension: first element, then `for ...`
-                            comp_clauses.clone().map(Some),
-                            // List: more elements (with optional leading comma)
-                            empty().to(None),
-                        )))
-                        .then(
-                            // After first element + optional comp, allow `, more...` for list
-                            just(Token::Comma)
-                                .ignore_then(list_elements.clone())
-                                .or_not(),
-                        )
-                        .then_ignore(just(Token::RBracket))
-                        .map(|((first, comp), rest)| {
-                            if let Some(clauses) = comp {
-                                Expr::ListComp(Comprehension {
-                                    element: Box::new(first),
-                                    clauses,
-                                })
-                            } else {
-                                let mut elts = vec![first];
-                                if let Some(rest) = rest {
-                                    elts.extend(rest);
-                                }
-                                Expr::List(elts)
+                just(Token::RBracket).to(Expr::List(vec![])).or(list_element
+                    .clone()
+                    .then(choice((
+                        // Comprehension: first element, then `for ...`
+                        comp_clauses.clone().map(Some),
+                        // List: more elements (with optional leading comma)
+                        empty().to(None),
+                    )))
+                    .then(
+                        // After first element + optional comp, allow `, more...` for list
+                        just(Token::Comma)
+                            .ignore_then(list_elements.clone())
+                            .or_not(),
+                    )
+                    .then_ignore(just(Token::RBracket))
+                    .map(|((first, comp), rest)| {
+                        if let Some(clauses) = comp {
+                            Expr::ListComp(Comprehension {
+                                element: Box::new(first),
+                                clauses,
+                            })
+                        } else {
+                            let mut elts = vec![first];
+                            if let Some(rest) = rest {
+                                elts.extend(rest);
                             }
-                        })),
+                            Expr::List(elts)
+                        }
+                    })),
             )
             .map_with(|node, e| Spanned::new(e.span(), node))
             .boxed();
@@ -370,7 +379,7 @@ where
             .boxed();
 
         // Brace literal `{ … }` — always **type** syntax (record values are
-        // `(x=1)`, §2.4; maps are `[k -> v]`). One production covers every
+        // `(x=1)`, §2.4; maps are `[k: v]`). One production covers every
         // brace form, classified after the fact by whether its items carry a
         // `: value`:
         //
@@ -522,7 +531,7 @@ where
                     emitter.emit(Rich::custom(
                         span,
                         "`{…}` is type syntax: a record type `{field: T}` or a \
-                         tuple type `{T, U}`; a map is written `[k -> v]`",
+                         tuple type `{T, U}`; a map is written `[k: v]`",
                     ));
                     (Spanned::new(span, Expr::Error), false)
                 }
@@ -1119,10 +1128,8 @@ where
         // ---- Ternary `then if cond else else_` ----------------------
         // The else-branch is a **ternary**, not the whole expression: that is what chains
         // (`a if c else b if d else e`, right-associative) while leaving anything looser to
-        // the levels above. Recursing into `expr` here instead put `pair` inside the else,
-        // so `k if hot else base -> price` read as a conditional between a scalar and a
-        // pair rather than as the entry whose key is the conditional — the grouping
-        // `docs/chl-spec.md`, "2.3 Expression precedence" states.
+        // the levels above. For example, `a if c else m << v` feeds to the whole conditional
+        // (`docs/chl-spec.md`, "2.3 Expression precedence").
         let ternary = recursive(|ternary| {
             bool_or
                 .clone()
@@ -1147,12 +1154,11 @@ where
         })
         .boxed();
 
-        // ---- Lambda (a pair's value, and a top-level expression form) ---
+        // ---- Lambda (a top-level expression form) ----------------------
         //
         // A lambda is `\params -> body`: `\` introduces the binders, `->`
         // separates them from the body. A parameter may state its type, `\x: T -> body`,
-        // as a `def`'s does. The annotation is a ternary, below `pair`, so the `->` that
-        // ends the binders is not read as a pair inside it.
+        // as a `def`'s does. Parenthesize a function type in the annotation.
         let lambda_param = ident_only
             .then(
                 annotation_mode()
@@ -1243,55 +1249,10 @@ where
             })
             .boxed();
 
-        // ---- Pair `k -> v` (single, not chainable) ------------------
-        //
-        // `a -> b` builds the `Expr::Tuple` the parenthesised spelling builds
-        // (`docs/chl-spec.md`, "2.4 Atoms"), so nothing below the parser tells the two
-        // apart: a map literal is an ordinary list of pairs, and `for k -> v in m` an
-        // ordinary tuple target.
-        //
-        // The value also admits a lambda, which the ladder does not reach: a map of
-        // functions is the ordinary reason to write one, and the value is the last thing on
-        // the line, so there is nothing after it for the lambda body to swallow. The key
-        // cannot, a lambda there having the pair's own `->` as its binder terminator.
-        //
-        // A pair has two components, so a chain names nothing. Collecting the tail rather
-        // than taking one operand is what lets the third arrow report that instead of
-        // leaving `-> c` unconsumed for the enclosing bracket to reject.
-        let pair = ternary
-            .clone()
-            .then(
-                just(Token::Arrow)
-                    .ignore_then(choice((lambda.clone(), ternary.clone())))
-                    .repeated()
-                    .collect::<Vec<_>>(),
-            )
-            .validate(|(key, mut values), e, emitter| {
-                if values.is_empty() {
-                    return key;
-                }
-                // Reported rather than failed, so the arrow is what the diagnostic names. A
-                // failure here backtracks out of the whole expression production and the
-                // top-level `choice` reports "expected expression" at the second arrow.
-                if values.len() > 1 {
-                    emitter.emit(Rich::custom(
-                        e.span(),
-                        "`->` does not chain: a pair has two components. Parenthesise to \
-                         nest one pair inside another.",
-                    ));
-                    values.truncate(1);
-                }
-                Spanned::new(
-                    e.span(),
-                    Expr::Tuple(vec![key, values.pop().expect("a value")]),
-                )
-            })
-            .boxed();
-
         // ---- Feed `x << y` (single, not chainable) -----------------
-        let feed = pair
+        let feed = ternary
             .clone()
-            .then(just(Token::LShift).ignore_then(pair.clone()).or_not())
+            .then(just(Token::LShift).ignore_then(ternary.clone()).or_not())
             .map_with(|(lhs, rhs), e| match rhs {
                 None => lhs,
                 Some(value) => Spanned::new(
@@ -3990,15 +3951,10 @@ mod tests {
             .unwrap_or_else(|errs| panic!("parse errors: {errs:#?}"))
     }
 
-    /// A ternary on the **key** side of a pair is the key.
-    ///
-    /// `->` is looser than the ternary at both operands, so the conditional completes and
-    /// the arrow pairs it. An else-branch reaching the whole expression would put the arrow
-    /// inside the conditional instead, reading `k if hot else base -> price` as a branch
-    /// between a scalar and a pair — two shapes no conditional relates.
+    /// An entry's key can be a conditional.
     #[test]
     fn a_ternary_on_the_key_side_is_the_key() {
-        let Expr::List(items) = parse_e("[k if hot else base -> price]").node else {
+        let Expr::List(items) = parse_e("[k if hot else base: price]").node else {
             panic!("expected a list")
         };
         let Expr::Tuple(parts) = &items[0].node else {
@@ -4011,7 +3967,7 @@ mod tests {
         );
         assert!(
             matches!(&parts[1].node, Expr::Name(n) if n.as_str() == "price"),
-            "and the value is what follows the arrow, got {:?}",
+            "and the value is what follows the colon, got {:?}",
             parts[1].node
         );
     }
@@ -4030,7 +3986,7 @@ mod tests {
         );
     }
 
-    /// An `<<` right operand is a pair, and its left operand is the whole conditional.
+    /// A feed can target a conditional.
     ///
     /// `<<` is looser than the ternary, so narrowing the else-branch to `ternary` regrouped
     /// `1 if c else m << 2` from a conditional whose else-branch feeds to a feed whose
@@ -4065,10 +4021,9 @@ mod tests {
         );
     }
 
-    /// A pair's **value** admits a lambda, so a map of functions is writable with the arrow.
     #[test]
-    fn a_pair_value_admits_a_lambda() {
-        let Expr::List(items) = parse_e(r#"["inc" -> \x -> x + 1]"#).node else {
+    fn an_entry_value_admits_a_lambda() {
+        let Expr::List(items) = parse_e(r#"["inc": \x -> x + 1]"#).node else {
             panic!("expected a list")
         };
         let Expr::Tuple(parts) = &items[0].node else {
@@ -4081,17 +4036,32 @@ mod tests {
         );
     }
 
-    /// A chain of arrows reports the chain rather than the token after the second pair.
     #[test]
-    fn a_pair_does_not_chain() {
-        let errs = parse_expr("a -> b -> c")
-            .into_result()
-            .expect_err("`->` does not chain");
-        assert!(
-            errs.iter()
-                .any(|e| e.to_string().contains("does not chain")),
-            "the error names the chain, got {errs:#?}"
-        );
+    fn an_entry_value_admits_a_one_line_match() {
+        let Expr::List(items) = parse_e("[a: match x: case _: 0]").node else {
+            panic!("expected a list");
+        };
+        let Expr::Tuple(parts) = &items[0].node else {
+            panic!("expected an entry pair");
+        };
+        assert!(matches!(parts[1].node, Expr::Block(_)));
+    }
+
+    #[test]
+    fn entry_colons_are_confined_to_list_elements() {
+        for expr in ["a: b", "f(a: b)", "m[a: b]"] {
+            assert!(parse_expr(expr).into_result().is_err(), "parsed {expr}");
+        }
+    }
+
+    #[test]
+    fn pair_arrows_are_refused() {
+        for expr in ["a -> b", "[a -> b]", r"\x -> x -> 1"] {
+            assert!(parse_expr(expr).into_result().is_err(), "parsed {expr}");
+        }
+        for src in ["for a -> b in m: pass", "[a for a -> b in m]"] {
+            assert!(parse_mod(src).into_result().is_err(), "parsed {src}");
+        }
     }
 
     fn parse_m(src: &str) -> Module {
@@ -4771,7 +4741,7 @@ mod tests {
         assert!(matches!(parse_e("(x)").node, Expr::Name(_)));
         // Brace with bare-ident keys is a record *type* (`BraceRecord`).
         assert!(matches!(parse_e("{x: 1, y: 2}").node, Expr::BraceRecord(_)));
-        // Expression-key braces are not a valid type — a map is `[k -> v]`.
+        // Expression-key braces are not a valid type — a map is `[k: v]`.
         assert!(
             !parse_expr(r#"{"name": "alice"}"#).errors.is_empty(),
             "expression-key braces should be a parse error"
@@ -5088,67 +5058,18 @@ mod tests {
         assert!(matches!(e, Expr::Feed { .. }));
     }
 
-    /// `a -> b` is the two-tuple `(a, b)`, so it parses to the node the
-    /// parenthesised spelling builds.
-    #[test]
-    fn pair_arrow_is_a_two_tuple() {
-        let Expr::Tuple(elts) = parse_e("1 -> 2").node else {
-            panic!("expected a Tuple");
-        };
-        let [key, value] = elts.as_slice() else {
-            panic!("expected two components");
-        };
-        assert_eq!(key.node, Expr::Lit(Lit::Int(1)));
-        assert_eq!(value.node, Expr::Lit(Lit::Int(2)));
-    }
-
-    /// Both operands take a whole operator expression, so neither half of a
-    /// pair needs parentheses.
-    #[test]
-    fn pair_arrow_binds_looser_than_the_operators() {
-        let Expr::Tuple(elts) = parse_e("1 + 1 -> 2 * 3").node else {
-            panic!("expected a Tuple");
-        };
-        let [key, value] = elts.as_slice() else {
-            panic!("expected two components");
-        };
-        assert!(matches!(key.node, Expr::BinOp { op: BinOp::Add, .. }));
-        assert!(matches!(value.node, Expr::BinOp { op: BinOp::Mul, .. }));
-    }
-
-    /// The pair is a value and `<<` an effect on one, so `m << k -> v` feeds
-    /// the entry rather than pairing the feed with `v`.
     #[test]
     fn a_feed_takes_a_whole_pair_as_its_value() {
-        let Expr::Feed { target, value } = parse_e("m << k -> v").node else {
+        let Expr::Feed { target, value } = parse_e("m << (k, v)").node else {
             panic!("expected a Feed");
         };
         assert_eq!(target.node, Expr::Name("m".into()));
         assert!(matches!(value.node, Expr::Tuple(ref kv) if kv.len() == 2));
     }
 
-    /// The ternary binds tighter, so a conditional value is the pair's second
-    /// component rather than the pair being the conditional's first branch.
-    #[test]
-    fn a_pair_value_may_be_a_ternary() {
-        let Expr::Tuple(elts) = parse_e("k -> v if c else w").node else {
-            panic!("expected a Tuple");
-        };
-        assert!(matches!(elts[1].node, Expr::IfExp { .. }));
-    }
-
-    /// The pair carries two components and nothing associates a third, so
-    /// `a -> b -> c` is rejected rather than nested.
-    #[test]
-    fn pair_arrow_does_not_chain() {
-        assert!(parse_expr("1 -> 2 -> 3").into_result().is_err());
-    }
-
-    /// The first `->` closes the binder list and the rest is the body
-    /// (`docs/chl-spec.md`, "3.10 Lambda").
     #[test]
     fn a_lambda_body_can_be_a_pair() {
-        let Expr::Lambda { params, body, .. } = parse_e("\\x -> x -> 1").node else {
+        let Expr::Lambda { params, body, .. } = parse_e(r"\x -> (x, 1)").node else {
             panic!("expected a Lambda");
         };
         assert_eq!(params.len(), 1);
@@ -5159,12 +5080,14 @@ mod tests {
     /// (`docs/chl-spec.md`, "3.11 List, tuple, record literals").
     #[test]
     fn a_map_literal_is_a_list_of_pairs() {
-        let Expr::List(elts) = parse_e("[1 -> 10, 2 -> 20]").node else {
-            panic!("expected a List");
-        };
-        assert_eq!(elts.len(), 2);
-        for elt in &elts {
-            assert!(matches!(elt.node, Expr::Tuple(ref kv) if kv.len() == 2));
+        for code in ["[(1, 10), (2, 20)]", "[1: 10, 2: 20]"] {
+            let Expr::List(elts) = parse_e(code).node else {
+                panic!("expected a List");
+            };
+            assert_eq!(elts.len(), 2);
+            for elt in &elts {
+                assert!(matches!(elt.node, Expr::Tuple(ref kv) if kv.len() == 2));
+            }
         }
     }
 
@@ -5172,11 +5095,13 @@ mod tests {
     /// pair (`docs/chl-spec.md`, "3.12 Comprehensions").
     #[test]
     fn a_map_comprehension_is_a_comprehension_of_pairs() {
-        let Expr::ListComp(comp) = parse_e("[k -> k * 10 for k in ks]").node else {
-            panic!("expected a ListComp");
-        };
-        assert!(matches!(comp.element.node, Expr::Tuple(ref kv) if kv.len() == 2));
-        assert_eq!(comp.clauses.len(), 1);
+        for code in ["[(k, k * 10) for k in ks]", "[k: k * 10 for k in ks]"] {
+            let Expr::ListComp(comp) = parse_e(code).node else {
+                panic!("expected a ListComp");
+            };
+            assert!(matches!(comp.element.node, Expr::Tuple(ref kv) if kv.len() == 2));
+            assert_eq!(comp.clauses.len(), 1);
+        }
     }
 
     /// A `for` binder and a comprehension binder take a tuple pattern without its parentheses,
@@ -5240,34 +5165,6 @@ mod tests {
             panic!("expected a for clause");
         };
         assert!(matches!(&target.node, AssignTarget::Tuple(parts) if parts.len() == 1));
-    }
-
-    /// A `for` binder reads the pair as the tuple target it is, so entry
-    /// iteration needs no target form of its own.
-    #[test]
-    fn a_pair_arrow_binds_a_for_target() {
-        let m = parse_m(indoc! {r#"
-            for k -> v in m:
-                k
-        "#});
-        let Stmt::For { target, .. } = &m.body[0].node else {
-            panic!("expected a For");
-        };
-        let AssignTarget::Tuple(parts) = &target.node else {
-            panic!("expected a tuple target, got {:?}", target.node);
-        };
-        let bound: Vec<&str> = parts
-            .iter()
-            .map(|p| match &p.node {
-                AssignTarget::Name(n) => n.as_str(),
-                other => panic!("expected a name target, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            bound,
-            ["k", "v"],
-            "the key binds first and the value second, which only the order pins"
-        );
     }
 
     #[test]

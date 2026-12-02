@@ -1000,10 +1000,10 @@ param region: String
 param decode_order: String => {sku: String, qty: Int}
 
 items: Map(String, catalog::Item) = [
-    "tee" -> (catalog::price=25, catalog::cost=11),
-    "mug" -> (catalog::price=12, catalog::cost=5),
+    "tee": (catalog::price=25, catalog::cost=11),
+    "mug": (catalog::price=12, catalog::cost=5),
 ]
-stock: Mut(Map(String, Int), Txn) := ["tee" -> 500, "mug" -> 200]
+stock: Mut(Map(String, Int), Txn) := ["tee": 500, "mug": 200]
 _events: Feed(Event)
 pub events = _events
 

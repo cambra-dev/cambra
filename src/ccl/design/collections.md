@@ -342,7 +342,7 @@ the group would leave the source without the consumer through which planning ass
 site. Duplicate set elements are absorbed by the drain; duplicate map keys reach `Sole`.
 
 Neither constructor inserts `box`. A sum annotation requires explicit boxing, for example
-`m: Map(Int, Int) = box(map([1 -> 10, 2 -> 20]))`.
+`m: Map(Int, Int) = box(map([1: 10, 2: 20]))`.
 `list(...)` is not a surface builtin; use `box` to introduce a list sum.
 Annotation-driven insertion of these constructors remains planned.
 
@@ -365,7 +365,7 @@ semantics.
 A query-local fault channel and compile-time checking of constant collections are separate work.
 
 `set([1, 1])` instead consumes the repeated group with `Drain` and produces one key.
-Explicit `map([k -> v for ...])` uses the same constructor path. Implicit re-keying selected
+Explicit `map([k: v for ...])` uses the same constructor path. Implicit re-keying selected
 only by an annotation or lookup remains planned.
 Literals are not the fault boundary: a map comprehension built from request data inherits this
 process fault. The appropriate failure behavior for that case remains an open decision.

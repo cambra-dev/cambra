@@ -21,7 +21,7 @@ orders = [
 ]
 
 # A list of pairs is still a list: `map(…)` re-keys it by each pair's first component.
-prices = map(["pen" -> 150, "ink" -> 900])
+prices = map(["pen": 150, "ink": 900])
 
 # A nominal type. `type N = R` declares one constructor, `N::new(r)`, and `n.extract()`.
 # `type Shape:` with one constructor per line declares several. A value of either is matched with
