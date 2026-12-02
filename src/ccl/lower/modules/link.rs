@@ -1258,6 +1258,11 @@ impl<'a> ProgramLowering<'a> {
         }
         if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
             ctx.declare_std_traits();
+            ctx.std_ref = ctx
+                .nominal_types
+                .iter()
+                .find(|decl| decl.is_std_ref())
+                .cloned();
         }
         if module.segments() == crate::ccl::nominal::REALM_MODULE && lowered.errors.is_empty() {
             ctx.declare_std_realms();

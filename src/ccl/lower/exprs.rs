@@ -308,6 +308,35 @@ pub(super) fn lower_call(
             let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
             Ok(Expr::apply(mut_var, await_fn))
         }
+        Some(SurfaceBuiltin::Ref) => {
+            let [arg] = args else {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "`ref` takes one root cell",
+                ));
+            };
+            let ChlExpr::Name(name) = &arg.node else {
+                return Err(LoweringError::unsupported(
+                    arg.span,
+                    "`ref` takes a root cell by name",
+                ));
+            };
+            if !ctx.is_root_cell(name) {
+                return Err(LoweringError::unsupported(
+                    arg.span,
+                    format!("`{name}` must name a root cell to take its reference"),
+                ));
+            }
+            let Some(decl) = ctx.std_ref.clone() else {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "`ref` requires `std::Ref`",
+                ));
+            };
+            let cell = ctx.tag_image(Expr::var(name.to_string()), arg.span);
+            let make_ref = ctx.tag_image(Expr::builtin(Builtin::CellRef(decl)), func.span);
+            Ok(Expr::apply(cell, make_ref))
+        }
         // `box(x)` — the only way into a dependent sum
         // (`src/ccl/design/type-inference.md`, "Only a term builds a sum"). Subtyping has
         // no `𝑇 <: Σ` rule, so this is what a program writes when two collections meet

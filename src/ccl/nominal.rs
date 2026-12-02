@@ -38,6 +38,14 @@ pub const OPTION_MODULE: [&str; 1] = ["std"];
 /// (`stdlib/src/std/txn.cambra`).
 pub const REALM_MODULE: [&str; 2] = ["std", "txn"];
 
+/// The name `std` gives the type of a reference to a cell (`docs/chl-spec.md`, "References to
+/// root cells"). The compiler recognizes it by [`REF_MODULE`] and this name, as it recognizes
+/// [`OPTION`].
+pub const REF: &str = "Ref";
+
+/// The path of the module that declares [`REF`] (`stdlib/src/std.cambra`).
+pub const REF_MODULE: [&str; 1] = ["std"];
+
 /// The name `std::txn` gives the realm that a cell, a `with begin():` block and a `Transaction`
 /// requirement are in when they name none (`docs/chl-spec.md`, "Named realms"). The compiler
 /// recognizes it by [`REALM_MODULE`] and this name, as it recognizes [`OPTION`].
@@ -1233,6 +1241,11 @@ impl NominalDecl {
     /// Whether the declaration is `std::txn`'s default realm ([`DEFAULT_REALM`]).
     pub fn is_default_realm(&self) -> bool {
         self.name == DEFAULT_REALM && self.module.iter().map(SmolStr::as_str).eq(REALM_MODULE)
+    }
+
+    /// Whether the declaration is `std`'s `Ref` ([`REF`]).
+    pub(crate) fn is_std_ref(&self) -> bool {
+        self.name == REF && self.module.iter().map(SmolStr::as_str).eq(REF_MODULE)
     }
 
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.

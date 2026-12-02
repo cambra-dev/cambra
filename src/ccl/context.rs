@@ -3424,6 +3424,7 @@ fn run_passes(
         Unsupported(Located<String>),
     }
     expr = recorded(capture_provenance, Phase::Inline, || {
+        let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
@@ -3465,7 +3466,7 @@ fn run_passes(
     // beta-reduced to name `a`/`b`) are seen, and an unrelated local merely spelled
     // like a mutable variable is not (its binder is a distinct `Name`). This replaces the
     // lowering-time base-name registry.
-    let mut root_cells = crate::ccl::place::root_cells(&expr);
+    let mut root_cells: HashSet<Name> = crate::ccl::place::root_cells(&expr).into_keys().collect();
     // Before the user-facing checks: after exception elimination, a write following a
     // statement that may raise sits under the arm where it did not, which
     // `check_no_guarded_induction_write_in_block` would report as a branch the user wrote.

@@ -365,8 +365,8 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
             TypedExprNode::Apply { function, argument } => {
                 **function = place_operand(std::mem::take(function), muts, open, minted);
                 if !matches!(
-                    function.node,
-                    TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+                    &function.node,
+                    TypedExprNode::Builtin(op) if op.takes_cell_name()
                 ) {
                     **argument = operand(std::mem::take(argument), muts, open, minted);
                 }

@@ -32,6 +32,7 @@ pub enum SurfaceBuiltin {
     TestSink,
     Stdin,
     Summon,
+    Ref,
 }
 
 /// The number of arguments a [`SurfaceBuiltin`] call takes.
@@ -141,6 +142,7 @@ pub const SURFACE_BUILTINS: &[SurfaceBuiltinEntry] = {
         entry("test_sink", B::TestSink, Exact(0), SinkDeclaration),
         entry("stdin", B::Stdin, Exact(0), Source),
         entry("summon", B::Summon, Exact(1), Qualifier),
+        entry("ref", B::Ref, Exact(1), Function),
     ]
 };
 
@@ -199,7 +201,8 @@ mod tests {
             | B::Begin
             | B::TestSink
             | B::Stdin
-            | B::Summon => b,
+            | B::Summon
+            | B::Ref => b,
         };
         [
             B::Sum,
@@ -216,6 +219,7 @@ mod tests {
             B::TestSink,
             B::Stdin,
             B::Summon,
+            B::Ref,
         ]
         .into_iter()
         .map(every)

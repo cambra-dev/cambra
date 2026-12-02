@@ -706,6 +706,7 @@ pub struct LoweringContext {
     /// `c[k]` answers, which [`exprs::lower_subscript`] stamps on the lookup it builds
     /// (`docs/chl-spec.md`, "9.16 The std root").
     pub(super) std_option: Option<Rc<NominalDecl>>,
+    pub(super) std_ref: Option<Rc<NominalDecl>>,
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —

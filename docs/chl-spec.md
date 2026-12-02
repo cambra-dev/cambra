@@ -3276,12 +3276,20 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   `type Capped = {Int where _ <= limit}` under `limit = 10`
   ([9.19 Constants](#919-constants)). **[Planned]** — a constant whose value is a tuple, a record
   or a list, and a call to a function that may be called in a constant.
+- **An omitted nominal argument in a constructor type introduces an anonymous type parameter.**
+  For example, `type Holder = Ref(Int)` introduces parameters for the realm and address type that
+  `Ref(Int)` infers. A use of `Holder` infers those arguments; a construction takes them from its
+  argument. Each omission introduces a separate parameter, including omissions in an alias or
+  another nominal type's application. Variance is computed from the constructor types as for
+  written parameters. An explicit `_` in a constructor's type remains an error. A family
+  parameter's index type must name its types in full, through a named index parameter if needed.
 - **Each type parameter's variance is computed from the parameter types of the constructors.** A
   parameter that appears only in covariant positions, such as `some(T)` or a field of a product, is
   covariant. One that appears only in contravariant positions, such as the domain of
   `on(T => Int)`, is contravariant. One that appears in both, or under an invariant constructor
   such as `Mut(T)`, is invariant. `Option`'s `T` is covariant, so `Option({a: Int, b: Int})` is a
-  subtype of `Option({a: Int})`. A parameter's kind is `Type`, written or not, or a family's,
+  subtype of `Option({a: Int})`. An abstract type may declare an invariant type parameter
+  that its representation does not use. A parameter's kind is `Type`, written or not, or a family's,
   `K => Type` ([Family parameters](#family-parameters)). A bound on a declaration's parameter is
   **[Open]**.
   - **A position inside a position composes their variances.** Covariant inside contravariant is
@@ -5347,6 +5355,25 @@ balance: Cell(Int) := 0        # run-owned cell over the default realm's commit 
   immutable binding and writing through it (`b += 1`) is the type error
   §8.1 already gives. To seed a *new* mutable from one, use `:=`
   (`b := a`); no annotation is required.
+
+#### References to root cells
+
+`ref(x)` returns a reference to the root cell named by `x`. It can be called outside a transaction
+and leaves the cell's contents untouched. A reference is an opaque value. It can be passed to
+a function, returned, or stored in data.
+
+```python
+balance: Cell(Int) := 0
+reserve: Cell(Int) := 0
+saved: Ref(Int) = ref(balance)
+saved == ref(balance) and saved != ref(reserve)
+```
+
+`Ref(V, R)` states the content type and named realm. `Ref(V)` infers the realm. Both forms infer
+the possible allocation sites. Two references of the same content type and realm compare equal
+when they name the same cell. Each run has its own root cells.
+A store that holds a reference is subject to the nominal-state reload rule.
+See [Reloading a nominal type](#reloading-a-nominal-type).
 
 #### Projected writes
 

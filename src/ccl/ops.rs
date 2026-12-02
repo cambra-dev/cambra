@@ -774,6 +774,9 @@ pub enum Builtin {
     /// deliberate error like [`Self::BeginTxn`]'s.
     AwaitFinal,
 
+    /// Names a declared cell without reading its content. Inlining materializes its address.
+    CellRef(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+
     /// `copair : (Fun(A, B), Fun(C, D)) → Fun(Variant({.0: A, .1: C}), dedup(B, D))`
     ///
     /// Merges two function-typed (collection) values into a single collection whose
@@ -1069,6 +1072,10 @@ impl fmt::Display for ReadingKind {
 }
 
 impl Builtin {
+    pub(crate) fn takes_cell_name(&self) -> bool {
+        matches!(self, Self::AwaitFinal | Self::CellRef(_))
+    }
+
     /// Stable, source-style display name for this built-in, used by
     /// [`crate::ccl::symbolic`] and the pretty-printer when rendering
     /// applied primitives.
@@ -1107,6 +1114,7 @@ impl Builtin {
             Self::GetPrevTxn => "get_prev_txn",
             Self::BeginTxn => "begin",
             Self::AwaitFinal => "await_final",
+            Self::CellRef(_) => "ref",
             Self::Copair => "copair",
             Self::FinalRead => "final_read",
             // The arm index is rendered by `symbolic` (a `&'static str` cannot
