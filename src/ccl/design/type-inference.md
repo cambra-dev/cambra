@@ -5957,7 +5957,10 @@ relates the clone to its use's instantiation for capabilities as for types (`spe
 the use's arguments bring where the definition's effect parameters stand reaches the clone's copies
 through it. Uses whose arguments bring different capabilities therefore share no clone: the
 specialization key holds, at each function position of the use's type, what the function there
-requires and causes, resolved (`spec_key`'s `KeyView::capabilities`).
+requires and causes, resolved (`spec_key`'s `KeyView::capabilities`). The key holds a raised
+exception by its site and resolved type, not by which copy it is (`KeyCapabilities`). Each use
+raises a copy of its own ([Exceptions](#exceptions)), so a key reading the copy would give every
+use of a raising definition a clone of its own, and a clone compiles an exception by its type.
 
 #### Settling capabilities
 

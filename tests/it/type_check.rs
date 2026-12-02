@@ -6629,3 +6629,41 @@ fn an_unrelated_defect_of_the_same_content_is_reported() {
         .count();
     assert!(at_r > 0, "`r`'s own conflict must be reported: {errs:?}");
 }
+
+/// Two calls of a raising definition at one argument type share a specialization. Each call
+/// raises its own copy of the definition's exception, and a specialization key reads an
+/// exception by its site and type, which is all a clone compiles from it.
+#[test]
+fn calls_raising_one_exception_type_share_a_specialization() {
+    let code = indoc! {r#"
+        def f(x):
+            if x < 0:
+                raise 0
+            x + 1
+        try:
+            f(1) + f(1)
+        except Int as e:
+            e
+    "#};
+    let mut lctx = LoweringContext::default();
+    let mut ictx = TypeInferenceContext::new();
+    let mut expr = lower_uniquified(code, &mut lctx);
+    infer(&mut expr, &mut ictx).expect("inference failed");
+    // `f`'s are the program's only calls, each naming the specialization it was given.
+    fn callees(e: &Expr, out: &mut Vec<cambra::ccl::Name>) {
+        if let TypedExprNode::Apply { function, .. } = &e.node
+            && let TypedExprNode::Var(name) = &function.node
+            && !out.contains(name)
+        {
+            out.push(name.clone());
+        }
+        e.walk_children(|c| callees(c, out));
+    }
+    let mut named = Vec::new();
+    callees(&expr, &mut named);
+    assert_eq!(
+        named.len(),
+        1,
+        "both calls of `f` name one specialization: {named:?}"
+    );
+}
