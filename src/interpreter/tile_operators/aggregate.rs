@@ -1051,7 +1051,7 @@ impl MapAggregateState {
         // complete ([`Tile::completion_at`]). `Stated::settled` adds the held groups whose every
         // element the folded level calls complete.
         let complete = input_tile.completion_at(CurryLevel::new(depth - 1));
-        let values = (**codomain).clone();
+        let values = codomain.as_ref();
         // A `Sole` group keeps its one element, and an accumulator states a collection it holds
         // over the paths within it, so the element's statements are restated within the
         // element's own path (`Predicate::within`).
@@ -1082,7 +1082,7 @@ impl MapAggregateState {
                         acc.add_element(*kind, element, element_path);
                     }
                 }
-                None => acc.fold(*kind, &values, start, end),
+                None => acc.fold(*kind, values, start, end),
             }
         }
 
@@ -2941,6 +2941,48 @@ mod map_aggregate_projection_tests {
             panic!("expected one Sole group")
         };
         assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+    }
+
+    #[test]
+    fn folding_groups_does_not_clone_the_input_record_fields() {
+        use crate::it::alloc_probe::allocations;
+
+        // Drain ignores its values. Widening the input record should only cost
+        // allocations when constructing the fixture, outside the fold.
+        let fold_allocations = |width: usize| {
+            let values = Tile::record(
+                (0..width)
+                    .map(|field| (format!("f{field}").into(), Tile::from_uints(vec![1, 2])))
+                    .collect(),
+            );
+            let groups = Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![0, 0]),
+                    Box::new(values),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            );
+            let output = Tiling::data_function(
+                Extent::uint_range(2),
+                Tiling::Aggregation {
+                    kind: AggregateKind::Drain,
+                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Unit))),
+                },
+            );
+            let obsolete = output.empty_guard();
+            let mut state = MapAggregateState::new(AggregateKind::Drain);
+            let count = allocations(|| {
+                state.fold(&groups, &output, &obsolete);
+            });
+            assert_eq!(state.accumulators.len(), 2);
+            count
+        };
+        assert_eq!(fold_allocations(1), fold_allocations(64));
     }
 
     #[test]
