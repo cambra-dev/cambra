@@ -662,7 +662,9 @@ fn interacting(
     // A write to a variable the iteration declares stays in it. `Effect` and `Write(*)` hold a
     // write to every variable, the accumulators outside the loop's too.
     var.resolved(solver).into_iter().find(|l| match &l.item {
-        Capability::Causes(Effect::Write(x)) => !declared.contains(&x.root),
+        Capability::Causes(Effect::Write(x)) => {
+            x.binding().is_none_or(|name| !declared.contains(name))
+        }
         // `Effect` and `Write(*)` hold a write to every variable, the accumulators outside the
         // loop's too, and `Raise(*)` an exception of every type.
         item => item.orders_a_loop(solver),
@@ -1941,9 +1943,9 @@ impl InferCtx {
             Capability::Causes(Effect::Write(x)) if transactional => {
                 Capability::Causes(Effect::WriteTxn(x))
             }
-            Capability::Requires(r) if transactional && r.requirement().trait_ == Trait::read() => {
+            Capability::Requires(r) if transactional && *r.trait_() == Trait::read() => {
                 Capability::Requires(Requirement::read_txn_region(
-                    r.footprint().expect("a read names a region"),
+                    r.footprint().expect("a read names a region").clone(),
                 ))
             }
             item => item,
@@ -4900,7 +4902,7 @@ impl Typing for InferCtx {
                 Capability::Causes(Effect::WriteTxn(_)) => {
                     binder.is_some_and(|b| b.transaction_domain.is_some())
                 }
-                Capability::Requires(r) if r.requirement().trait_ == Trait::read_txn() => {
+                Capability::Requires(r) if *r.trait_() == Trait::read_txn() => {
                     binder.is_some_and(|b| b.transaction_domain.is_some())
                 }
                 Capability::Causes(_) | Capability::Requires(_) => {

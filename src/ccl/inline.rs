@@ -584,7 +584,7 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(&x.root),
+            crate::ccl::capabilities::Effect::Write(x) => x.binding(),
             _ => None,
         })
         .collect();
@@ -612,6 +612,16 @@ fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
     free_names_in_value(definiens)
         .iter()
         .any(|name| is_mut_written(name, body))
+        || {
+            use crate::ccl::capabilities::{Capability, Effect};
+            let body = body.capabilities.set();
+            definiens.capabilities.set().requires.iter().any(|r| {
+                r.footprint().is_some_and(|region| {
+                    region.binding().is_none()
+                        && body.may_include(&Capability::Causes(Effect::WriteTxn(region.clone())))
+                })
+            })
+        }
 }
 
 /// Whether `definiens` writes a variable `body` reads or writes, by their capabilities: moved
@@ -622,11 +632,11 @@ fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
 fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
     use crate::ccl::capabilities::{Capability, Effect, Family};
     let writes = definiens.capabilities.set();
-    let written: Vec<&Name> = writes
+    let written: Vec<&crate::ccl::place::Footprint> = writes
         .causes
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(x) | Effect::WriteTxn(x) => Some(&x.root),
+            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
             _ => None,
         })
         .collect();
@@ -641,9 +651,13 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
     }
     body.capabilities.set().items().any(|item| match &item {
         Capability::Every(_) | Capability::Param(_) => true,
-        item => item
-            .variable()
-            .is_some_and(|x| writes_any || written.contains(&x)),
+        item => {
+            item.footprint()
+                .is_some_and(|p| writes_any || written.iter().any(|w| w.root_overlaps(p)))
+                || item
+                    .variable()
+                    .is_some_and(|x| writes_any || written.iter().any(|w| w.binding() == Some(x)))
+        }
     })
 }
 

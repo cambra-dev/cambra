@@ -47,7 +47,7 @@ impl Record {
 pub(super) fn footprint(key: &Name) -> Footprint {
     match key.cell_field() {
         Some((root, label)) => Footprint {
-            root: root.clone(),
+            root: root.clone().into(),
             path: vec![FootprintStep::Field(ProjKey::Field(label.clone()))],
         },
         None => key.clone().into(),

@@ -280,7 +280,7 @@ pub fn run(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Located<Str
         match item {
             Capability::Causes(e) => matches!(e, Effect::WriteTxn(_) | Effect::RunTransaction),
             Capability::Requires(r) => {
-                let t = &r.requirement().trait_;
+                let t = r.trait_();
                 *t == Trait::transaction() || *t == Trait::read_txn()
             }
             Capability::Every(top) => matches!(

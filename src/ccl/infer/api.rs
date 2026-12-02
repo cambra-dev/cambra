@@ -4052,7 +4052,7 @@ mod tests {
         use crate::ccl::place::{Footprint, FootprintStep};
 
         let region = |n| Footprint {
-            root: Name::from("stock"),
+            root: Name::from("stock").into(),
             path: vec![FootprintStep::Field(ProjKey::Index(n))],
         };
         let mut set = CapabilitySet::default();

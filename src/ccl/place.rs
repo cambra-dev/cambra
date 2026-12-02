@@ -88,12 +88,207 @@ pub struct PlaceType<'a> {
     pub value: &'a Type,
 }
 
-/// A region of a place named by a capability. Unlike a `Place`, it carries
-/// neither source occurrences nor mutable inference slots.
+/// A region of a place named by a capability. Type operands identify their
+/// inference variables independently of the variables' bounds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Footprint {
-    pub root: Name,
+    pub root: FootprintRoot,
     pub path: Vec<FootprintStep>,
+}
+
+/// A lexical place or a cell region. A directly named cell retains its lexical
+/// name for scope and substitution; the address type identifies its storage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FootprintRoot {
+    Binding(Name),
+    Cell {
+        binding: Option<Name>,
+        addresses: Box<Type>,
+        key: Option<FootprintKey>,
+    },
+}
+
+impl From<Name> for FootprintRoot {
+    fn from(name: Name) -> Self {
+        Self::Binding(name)
+    }
+}
+
+impl PartialOrd for FootprintRoot {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FootprintRoot {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Binding(a), Self::Binding(b)) => a.cmp(b),
+            (Self::Binding(_), Self::Cell { .. }) => Ordering::Less,
+            (Self::Cell { .. }, Self::Binding(_)) => Ordering::Greater,
+            (
+                Self::Cell {
+                    binding: an,
+                    addresses: a,
+                    key: ak,
+                },
+                Self::Cell {
+                    binding: bn,
+                    addresses: b,
+                    key: bk,
+                },
+            ) => crate::ccl::ty::cmp_type_for_term(a, b)
+                .then_with(|| ak.cmp(bk))
+                .then_with(|| an.cmp(bn)),
+        }
+    }
+}
+
+impl FootprintRoot {
+    fn binding(&self) -> Option<&Name> {
+        match self {
+            Self::Binding(name) => Some(name),
+            Self::Cell { binding, .. } => binding.as_ref(),
+        }
+    }
+
+    fn reference_key(&self) -> Option<&FootprintKey> {
+        match self {
+            Self::Cell { key, .. } => key.as_ref(),
+            Self::Binding(_) => None,
+        }
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        self.covers_with(other, &address_covers)
+    }
+
+    fn covers_with(&self, other: &Self, addresses_cover: &impl Fn(&Type, &Type) -> bool) -> bool {
+        match (self, other) {
+            (
+                Self::Cell {
+                    addresses: a,
+                    key: ak,
+                    ..
+                },
+                Self::Cell {
+                    addresses: b,
+                    key: bk,
+                    ..
+                },
+            ) => addresses_cover(a, b) && key_covers(ak, bk),
+            _ => self
+                .binding()
+                .zip(other.binding())
+                .is_some_and(|(a, b)| a == b),
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Option<Self> {
+        if self.covers(other) {
+            return Some(other.clone());
+        }
+        if other.covers(self) {
+            return Some(self.clone());
+        }
+        let (
+            Self::Cell {
+                addresses: a,
+                key: ak,
+                ..
+            },
+            Self::Cell {
+                addresses: b,
+                key: bk,
+                ..
+            },
+        ) = (self, other)
+        else {
+            return None;
+        };
+        let key = if key_covers(ak, bk) {
+            bk.clone()
+        } else if key_covers(bk, ak) {
+            ak.clone()
+        } else {
+            return None;
+        };
+        let (a, b) = (closed_addresses(a)?, closed_addresses(b)?);
+        let arms: Vec<_> = a.iter().filter(|arm| b.contains(arm)).cloned().collect();
+        // The address type of one site is fixed. An unequal payload type would
+        // need a type intersection, not a set intersection of the tags.
+        if arms.is_empty()
+            || a.iter().any(|(tag, ty)| {
+                b.iter()
+                    .any(|(other, other_ty)| tag == other && ty != other_ty)
+            })
+        {
+            return None;
+        }
+        Some(Self::Cell {
+            binding: None,
+            addresses: Box::new(Type::variant(arms)),
+            key,
+        })
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Cell {
+                    addresses: a,
+                    key: ak,
+                    ..
+                },
+                Self::Cell {
+                    addresses: b,
+                    key: bk,
+                    ..
+                },
+            ) => addresses_overlap(a, b) && keys_overlap(ak, bk),
+            // A lexical loan can denote a cell whose address is not known here.
+            _ => self
+                .binding()
+                .zip(other.binding())
+                .is_none_or(|(a, b)| a == b),
+        }
+    }
+}
+
+fn closed_addresses(ty: &Type) -> Option<&[(crate::ccl::FieldKey, Type)]> {
+    match ty {
+        Type::Variant(arms, crate::ccl::ty::Openness::Closed) => Some(arms),
+        _ => None,
+    }
+}
+
+fn address_covers(a: &Type, b: &Type) -> bool {
+    a == b
+        || match (closed_addresses(a), closed_addresses(b)) {
+            (Some(a), Some(b)) => b.iter().all(|arm| a.contains(arm)),
+            _ => false,
+        }
+}
+
+fn addresses_overlap(a: &Type, b: &Type) -> bool {
+    match (closed_addresses(a), closed_addresses(b)) {
+        (Some(a), Some(b)) => a
+            .iter()
+            .any(|(tag, _)| b.iter().any(|(other, _)| tag == other)),
+        _ => true,
+    }
+}
+
+fn key_covers(a: &Option<FootprintKey>, b: &Option<FootprintKey>) -> bool {
+    a.is_none() || a == b
+}
+
+fn keys_overlap(a: &Option<FootprintKey>, b: &Option<FootprintKey>) -> bool {
+    matches!(a, Some(FootprintKey::Value(_)))
+        || matches!(b, Some(FootprintKey::Value(_)))
+        || key_covers(a, b)
+        || key_covers(b, a)
 }
 
 /// One step in an access region. An unknown index ranges over every entry;
@@ -165,7 +360,7 @@ impl FootprintKey {
 impl From<Name> for Footprint {
     fn from(root: Name) -> Self {
         Self {
-            root,
+            root: root.into(),
             path: Vec::new(),
         }
     }
@@ -175,16 +370,14 @@ impl FootprintStep {
     fn covers(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Field(a), Self::Field(b)) => same_field(a, b),
-            (Self::Index(None), Self::Index(_)) => true,
-            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
+            (Self::Index(a), Self::Index(b)) => key_covers(a, b),
             _ => false,
         }
     }
 
     fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Index(Some(FootprintKey::Value(_))), Self::Index(_))
-            | (Self::Index(_), Self::Index(Some(FootprintKey::Value(_)))) => true,
+            (Self::Index(a), Self::Index(b)) => keys_overlap(a, b),
             _ => self.covers(other) || other.covers(self),
         }
     }
@@ -205,9 +398,68 @@ impl FootprintStep {
 }
 
 impl Footprint {
+    pub fn reference(addresses: Type, key: Option<FootprintKey>) -> Self {
+        Self {
+            root: FootprintRoot::Cell {
+                binding: None,
+                addresses: Box::new(addresses),
+                key,
+            },
+            path: Vec::new(),
+        }
+    }
+
+    pub fn binding(&self) -> Option<&Name> {
+        self.root.binding()
+    }
+
+    pub(crate) fn key_names(&self) -> impl Iterator<Item = &Name> {
+        self.root
+            .reference_key()
+            .and_then(|key| match key {
+                FootprintKey::Value(name) => Some(name),
+                _ => None,
+            })
+            .into_iter()
+            .chain(self.path.iter().filter_map(FootprintStep::key_name))
+    }
+
+    pub(crate) fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> Self {
+        let root = match &self.root {
+            FootprintRoot::Cell {
+                binding,
+                addresses,
+                key,
+            } => FootprintRoot::Cell {
+                binding: binding.clone(),
+                addresses: Box::new(f(addresses)),
+                key: key.clone(),
+            },
+            FootprintRoot::Binding(_) => self.root.clone(),
+        };
+        Self {
+            root,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn has_wildcard(&self) -> bool {
+        matches!(
+            self.root,
+            FootprintRoot::Cell {
+                binding: None,
+                key: None,
+                ..
+            }
+        ) || self
+            .path
+            .iter()
+            .any(|step| matches!(step, FootprintStep::Index(None)))
+    }
+
     /// Every part of `other` lies within this region.
     pub fn covers(&self, other: &Self) -> bool {
-        self.root == other.root
+        self.root.covers(&other.root)
             && self.path.len() <= other.path.len()
             && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
     }
@@ -215,12 +467,16 @@ impl Footprint {
     /// The regions may reach the same part. Prefixes overlap descendants;
     /// unrecognized key expressions are never evidence of disjointness.
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.root == other.root
+        self.root_overlaps(other)
             && self
                 .path
                 .iter()
                 .zip(&other.path)
                 .all(|(a, b)| a.overlaps(b))
+    }
+
+    pub(crate) fn root_overlaps(&self, other: &Self) -> bool {
+        self.root.overlaps(&other.root)
     }
 
     /// Whether the regions can overlap under the facts at a call. All their shared exact
@@ -236,14 +492,20 @@ impl Footprint {
             return false;
         }
         let mut solver = crate::ccl::infer::solver::Solver::new();
-        let equalities: Vec<_> = self
-            .path
-            .iter()
-            .zip(&other.path)
+        let root_keys = self
+            .root
+            .reference_key()
+            .zip(other.root.reference_key())
+            .into_iter();
+        let path_keys = self.path.iter().zip(&other.path).filter_map(|(a, b)| {
+            let (FootprintStep::Index(Some(a)), FootprintStep::Index(Some(b))) = (a, b) else {
+                return None;
+            };
+            Some((a, b))
+        });
+        let equalities: Vec<_> = root_keys
+            .chain(path_keys)
             .filter_map(|(a, b)| {
-                let (FootprintStep::Index(Some(a)), FootprintStep::Index(Some(b))) = (a, b) else {
-                    return None;
-                };
                 if a == b {
                     return None;
                 }
@@ -278,6 +540,15 @@ impl Footprint {
         widen: bool,
     ) -> Option<Self> {
         let mut region = self.clone();
+        if let FootprintRoot::Cell { key, .. } = &mut region.root
+            && let Some(original) = key
+        {
+            let to = map(original);
+            if to.is_none() && !widen {
+                return None;
+            }
+            *key = to;
+        }
         for step in &mut region.path {
             if let FootprintStep::Index(Some(key)) = step {
                 let to = map(key);
@@ -296,6 +567,7 @@ impl Footprint {
         if !self.overlaps(other) {
             return None;
         }
+        let root = self.root.intersection(&other.root)?;
         let path = (0..self.path.len().max(other.path.len()))
             .map(|i| match (self.path.get(i), other.path.get(i)) {
                 (Some(a), Some(b)) if a.covers(b) => Some(b.clone()),
@@ -305,25 +577,49 @@ impl Footprint {
                 (None, None) => unreachable!(),
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self {
-            root: self.root.clone(),
-            path,
-        })
+        Some(Self { root, path })
     }
 
     /// A region relative to a parameter, restated at the argument lent to it.
     pub fn under(&self, prefix: &Self) -> Self {
         let mut path = prefix.path.clone();
         path.extend(self.path.iter().cloned());
-        Self {
-            root: prefix.root.clone(),
-            path,
-        }
+        let root = match (&self.root, &prefix.root) {
+            (
+                FootprintRoot::Cell {
+                    binding: Some(_),
+                    addresses,
+                    key,
+                },
+                FootprintRoot::Binding(name),
+            ) => FootprintRoot::Cell {
+                binding: Some(name.clone()),
+                addresses: addresses.clone(),
+                key: key.clone(),
+            },
+            _ => prefix.root.clone(),
+        };
+        Self { root, path }
     }
 
     pub(crate) fn map_names(&self, mut map: impl FnMut(&Name) -> Name) -> Self {
+        let root = match &self.root {
+            FootprintRoot::Binding(name) => FootprintRoot::Binding(map(name)),
+            FootprintRoot::Cell {
+                binding,
+                addresses,
+                key,
+            } => FootprintRoot::Cell {
+                binding: binding.as_ref().map(&mut map),
+                addresses: addresses.clone(),
+                key: key.as_ref().map(|k| match k {
+                    FootprintKey::Value(name) => FootprintKey::Value(map(name)),
+                    _ => k.clone(),
+                }),
+            },
+        };
         Self {
-            root: map(&self.root),
+            root,
             path: self
                 .path
                 .iter()
@@ -334,7 +630,7 @@ impl Footprint {
 
     pub fn renamed(&self, root: Name) -> Self {
         Self {
-            root,
+            root: root.into(),
             path: self.path.clone(),
         }
     }
@@ -342,7 +638,18 @@ impl Footprint {
 
 impl std::fmt::Display for Footprint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.root)?;
+        match &self.root {
+            FootprintRoot::Binding(name)
+            | FootprintRoot::Cell {
+                binding: Some(name),
+                ..
+            } => write!(f, "{name}")?,
+            FootprintRoot::Cell {
+                key: Some(FootprintKey::Value(name)),
+                ..
+            } => write!(f, "(*{name})")?,
+            FootprintRoot::Cell { addresses, .. } => write!(f, "(*{addresses})")?,
+        }
         for step in &self.path {
             match step {
                 FootprintStep::Field(key) => write!(f, ".{key}")?,
@@ -418,7 +725,7 @@ impl Place {
     /// neither a literal nor a value name ranges over the collection.
     pub fn footprint(&self) -> Footprint {
         Footprint {
-            root: self.root.clone(),
+            root: self.root.clone().into(),
             path: self
                 .path
                 .iter()

@@ -6537,12 +6537,7 @@ fn cmp_capabilities_for_term(
         a.requires
             .len()
             .cmp(&b.requires.len())
-            .then_with(|| {
-                first_unequal(a.requires.iter().zip(&b.requires).map(|(x, y)| {
-                    cmp_trait_for_term(x.requirement(), y.requirement())
-                        .then_with(|| x.ordering().map(|r| r.id).cmp(&y.ordering().map(|r| r.id)))
-                }))
-            })
+            .then_with(|| a.requires.cmp(&b.requires))
             .then_with(|| a.causes.cmp(&b.causes))
             .then_with(|| a.params.cmp(&b.params))
             .then_with(|| {

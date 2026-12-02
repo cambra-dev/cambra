@@ -57,7 +57,7 @@ fn entries(
 ) -> Option<BTreeSet<Option<FootprintKey>>> {
     set.items()
         .filter(|item| item.may_include(&mut crate::ccl::infer::solver::Closed::default(), query))
-        .map(|item| entry(region, &item.footprint()?))
+        .map(|item| entry(region, item.footprint()?))
         .collect()
 }
 

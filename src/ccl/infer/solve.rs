@@ -2157,9 +2157,19 @@ impl Closer {
         item: &mut crate::ccl::capabilities::Capability,
         memo: &PredMemo,
     ) {
-        use crate::ccl::capabilities::{Capability, Effect};
+        use crate::ccl::capabilities::Capability;
         match item {
-            Capability::Causes(Effect::Raise(raised)) => self.ty(&mut raised.ty, memo),
+            Capability::Causes(effect) => {
+                let before = self.closed;
+                let mapped = effect.map_types(&mut |ty| {
+                    let mut ty = ty.clone();
+                    self.ty(&mut ty, memo);
+                    ty
+                });
+                if self.closed != before {
+                    *effect = mapped;
+                }
+            }
             Capability::Requires(requirement) => {
                 let before = self.closed;
                 let mapped = requirement
@@ -2185,7 +2195,6 @@ impl Closer {
             Capability::Param(param) => {
                 param.except = self.capability_items(std::mem::take(&mut param.except), memo);
             }
-            _ => {}
         }
     }
 
