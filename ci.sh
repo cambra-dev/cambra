@@ -17,7 +17,7 @@ ci_clippy() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -
 # release, so a `#[cfg(debug_assertions)]`-gated item referenced by ungated code
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
-ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets -- -D warnings; }
+ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
 # The library with `test-helpers` on, and the differential oracle, the one target that turns
 # it on. The passes above compile the library without features, as a consumer builds it, and
 # under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
@@ -306,6 +306,24 @@ ci_shared_state() {
   python3 .github/scripts/shared-state/check_shared_state.py || return 1
 }
 
+# Peak RSS of the ordinary release compiler is independent of the test build's
+# assertions and parallel test load. The release Clippy pass lints the driver.
+ci_compiler_scaling() {
+  if ! python3 tools/compiler-scaling/run.py --check-platform; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_compiler_scaling: unsupported measurement platform under CI" >&2
+      return 1
+    fi
+    echo "ci_compiler_scaling: compiler scaling not checked on this platform" >&2
+    return 0
+  fi
+  python3 -m unittest discover -s tools/compiler-scaling -p 'test_*.py' || return 1
+  cargo build --release --features compiler-scaling --example compiler-scaling || return 1
+  local target="${CARGO_TARGET_DIR:-target}"
+  python3 tools/compiler-scaling/run.py --binary "${target}/release/examples/compiler-scaling" \
+    --output "${target}/compiler-scaling.tsv"
+}
+
 # Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
 # the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
 # cost is compile-bound and rarely relevant mid-iteration — the release clippy
@@ -388,6 +406,9 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_test_no_assertions || failed="${failed} test_no_assertions"
+  # shellcheck disable=SC2310
+  # intentional: || captures failure without exiting
+  ci_compiler_scaling || failed="${failed} compiler_scaling"
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_web || failed="${failed} web"

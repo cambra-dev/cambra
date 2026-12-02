@@ -120,6 +120,15 @@ jobs:
       - uses: ./.github/actions/rust
       - name: Clippy (release)
         run: ./ci.sh clippy_release
+      - name: Compiler scaling guard
+        if: success() || failure()
+        run: ./ci.sh compiler_scaling
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: compiler-scaling
+          path: target/compiler-scaling.tsv
+          if-no-files-found: ignore
 
   # The checks that finish in seconds, kept together because three more runners
   # would cost more setup than the work they do.

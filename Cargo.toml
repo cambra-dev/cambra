@@ -34,6 +34,8 @@ test-helpers = []
 # result as that sibling does. Temporary scaffolding, removed with the `^` siblings
 # (`src/ccl/design/type-inference.md`, "An operator is refined by the operation it computes").
 refine-ops = []
+# Enable the developer-only compiler scaling driver.
+compiler-scaling = []
 
 [dev-dependencies]
 # The differential interpreter, for the differential suite. A dev-dependency because only the
@@ -130,3 +132,11 @@ test = false
 name = "differential_oracle"
 test = false
 required-features = ["test-helpers"]
+
+# Links the ordinary release library to measure each compiler phase in its own process.
+# The driver is not built by the normal test suite or installed as a command.
+[[example]]
+name = "compiler-scaling"
+path = "tools/compiler-scaling/driver.rs"
+required-features = ["compiler-scaling"]
+test = false
