@@ -635,7 +635,7 @@ fn imply_declaration_requirements(
             unreachable!("collected as an application of a nominal type")
         };
         let passed: Option<Vec<Rc<crate::ccl::ty::TypeParam>>> = decl
-            .params
+            .written_params()
             .iter()
             .zip(args)
             .map(|(p, a)| passed_param(p, a, declared))
@@ -646,13 +646,35 @@ fn imply_declaration_requirements(
         let stated = decl
             .requirements()
             .expect("collected as a declaration with requirements");
-        let mut renames: Renames = decl
+        // An omitted parameter in the annotation is inferred at emission. A clause
+        // that names it is checked at that application rather than respelled here.
+        let hidden: HashSet<_> = decl.params()[decl.written_params().len()..]
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        let reads_hidden =
+            |ty: &Type| ty.holds_type(&|t| matches!(t, Type::Param(p) if hidden.contains(&p.id)));
+        if stated
             .params
+            .iter()
+            .any(|p| p.kind.children().iter().any(reads_hidden))
+            || stated.requires.iter().any(|r| {
+                r.args
+                    .iter()
+                    .chain(r.assoc.iter().map(|(_, t)| t))
+                    .chain(r.binders.iter().map(|(_, t)| t))
+                    .any(reads_hidden)
+            })
+        {
+            continue;
+        }
+        let mut renames: Renames = decl
+            .written_params()
             .iter()
             .zip(&passed)
             .map(|(p, to)| (p.id, Rc::clone(to)))
             .collect();
-        for m in stated.params.iter().skip(decl.params.len()) {
+        for m in stated.params.iter().skip(decl.params().len()) {
             let fresh = if m.param.arity > 0 {
                 crate::ccl::ty::TypeParam::declared_family(m.param.spelling.clone(), m.param.arity)
             } else {
@@ -675,7 +697,7 @@ fn imply_declaration_requirements(
             slot.kind = crate::ccl::ty::TypeKind::family(domains, Some(respell(bound, &renames)));
             slot.bound_at = p.bound_at;
         }
-        for m in stated.params.iter().skip(decl.params.len()) {
+        for m in stated.params.iter().skip(decl.params().len()) {
             declared.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&renames[&m.param.id]),
                 kind: m.kind.map_children(|t| respell(t, &renames)),

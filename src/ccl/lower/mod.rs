@@ -648,6 +648,10 @@ pub struct LoweringContext {
     /// [`Type::Nominal`] naming its declaration. Declared only at the top level, so never
     /// snapshotted.
     pub(super) nominal_types: Vec<Rc<NominalDecl>>,
+    /// Applications may omit trailing arguments while nominal declarations are
+    /// elaborated. Their anonymous parameters are not settled until their
+    /// constructor dependency graph is known.
+    pub(super) declaring_nominal_types: bool,
     /// The name of each public method of each public type of the modules lowered so far.
     /// Linking lowers a module after every module it reaches, so a method call naming none
     /// of these, and none the module declares or its qualifiers reach, names no method a

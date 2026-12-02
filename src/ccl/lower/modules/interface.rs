@@ -351,7 +351,7 @@ impl NominalMember {
         // A family parameter is written with its kind, `V: K => Type`, and a family over
         // several values with a tuple domain, `V: {A, B} => Type`.
         let params: Vec<String> = decl
-            .params
+            .written_params()
             .iter()
             .enumerate()
             .map(|(i, p)| match decl.family_domains(i) {
@@ -368,7 +368,7 @@ impl NominalMember {
             params => format!("{}({})", decl.name, params.join(", ")),
         };
         let mut notes: Vec<String> = decl
-            .params
+            .params()
             .iter()
             .zip(&body.variances)
             .map(|(p, v)| {
@@ -1200,7 +1200,7 @@ impl Interface {
             if let Some(nominal) = self.nominal.get(name) {
                 if !nominal.public {
                     missing.push(format!("`{name}` is private to module `{module}`"));
-                } else if !nominal.decl.params.is_empty() {
+                } else if !nominal.decl.written_params().is_empty() {
                     missing.push(format!(
                         "`{name}` in module `{module}` takes type arguments, and the entry names \
                          a type"

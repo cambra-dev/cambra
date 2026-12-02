@@ -810,7 +810,7 @@ impl InstanceHead {
             InstanceHead::Base(b) => Type::Base(b.clone()),
             InstanceHead::Nominal(decl) => Type::Nominal(
                 Rc::clone(decl),
-                decl.params.iter().map(|_| Type::Hole).collect(),
+                decl.params().iter().map(|_| Type::Hole).collect(),
             ),
             InstanceHead::Any => Type::Hole,
         }
@@ -1196,24 +1196,38 @@ pub fn compares_by_value(
     requires: &[Rc<TraitRequirement>],
     instances: &InstanceTable,
 ) -> bool {
+    compares_by_value_given(solver, trait_, ty, instances, &mut |tr, p| {
+        requires
+            .iter()
+            .any(|r| r.trait_ == *tr && r.args == [p.clone(), p.clone()])
+    })
+}
+
+/// Read a comparison by value, delegating its requirements on type parameters
+/// to the enclosing declaration.
+pub(crate) fn compares_by_value_given(
+    solver: &mut Solver,
+    trait_: &Trait,
+    ty: &Type,
+    instances: &InstanceTable,
+    parameter: &mut impl FnMut(&Trait, &Type) -> bool,
+) -> bool {
     let ty = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
     let pair = [ty.clone(), ty.clone()];
-    let mut each = |t: &Type| compares_by_value(solver, trait_, t, requires, instances);
+    let mut each = |t: &Type| compares_by_value_given(solver, trait_, t, instances, parameter);
     match &ty {
         Type::Tuple(_) | Type::Record(_) if !trait_.admits_product(&ty) => false,
         Type::Tuple(elems) => elems.iter().all(each),
         Type::Record(fields) => fields.iter().all(|(_, t)| each(t)),
         Type::Variant(arms, _) => trait_.admits_variant() && arms.iter().all(|(_, t)| each(t)),
-        Type::Param(_) => requires
-            .iter()
-            .any(|r| r.trait_ == *trait_ && r.args == pair),
+        Type::Param(_) => parameter(trait_, &ty),
         _ => instances.instances(trait_).iter().any(|i| {
             i.bind(solver, &pair).is_some_and(|bound| {
                 i.requires.iter().all(|r| {
                     let r = r.map_types(|t| replace_params(t, &bound));
                     r.args.first().is_some_and(|t| {
                         r.args.iter().all(|a| a == t)
-                            && compares_by_value(solver, &r.trait_, t, requires, instances)
+                            && compares_by_value_given(solver, &r.trait_, t, instances, parameter)
                     })
                 })
             })
@@ -1890,7 +1904,7 @@ impl TraitObligation {
                         crate::ccl::Expr::var(n).with_ty(ty)
                     })];
                     Rc::new(TraitInstance {
-                        params: row.decl.params.clone(),
+                        params: row.decl.params().to_vec(),
                         heads: operands.iter().map(InstanceHead::of_pattern).collect(),
                         operands,
                         assoc: Vec::new(),
@@ -2426,7 +2440,7 @@ impl TraitObligation {
         let mut at = pos;
         while at >= arity {
             let (parent, index, decl) = &slots[(at - arity) as usize];
-            let args = (0..decl.params.len())
+            let args = (0..decl.params().len())
                 .map(|i| {
                     if i == *index as usize {
                         inner.clone()

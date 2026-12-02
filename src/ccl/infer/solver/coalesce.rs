@@ -932,7 +932,7 @@ fn coalesce_compact_go(
     // into one argument (`nominal::split`).
     for (decl, args) in &ct.nominal {
         let mut sides = args.iter().zip(decl.sided_variances());
-        let mut slots = Vec::with_capacity(decl.params.len());
+        let mut slots = Vec::with_capacity(decl.params().len());
         for v in &decl.body().variances {
             let mut next = || {
                 let (arg, side) = sides.next().expect("one side per sided variance");
