@@ -3641,31 +3641,27 @@ fn debug_assert_no_mut_var_let(expr: &Expr) {
     expr.walk_children(debug_assert_no_mut_var_let);
 }
 
-/// The first effect on a place, an append to a feed or a write of a mutable variable, that a
-/// function type in `ty` causes. A collection type's own capabilities state what ran where the
-/// collection was built, so they are not read; the function types inside it are.
-fn effect_on_a_place(ty: &Type) -> Option<crate::ccl::capabilities::Capability> {
+/// Find a capability of a compute function nested in a type, including nominal payloads.
+/// A data function's capabilities describe its construction, not its later use.
+fn find_latent_capability(
+    ty: &Type,
+    matches: &impl Fn(&crate::ccl::capabilities::Capability) -> bool,
+) -> Option<crate::ccl::capabilities::Capability> {
+    use crate::ccl::capabilities::Capability;
     fn go(
         ty: &Type,
+        matches: &impl Fn(&Capability) -> bool,
         visiting: &mut HashSet<usize>,
-    ) -> Option<crate::ccl::capabilities::Capability> {
-        if let Type::Fun {
-            capabilities,
-            fun_kind,
-            ..
-        } = ty
-            && !fun_kind.resolved().is_data()
-            && let Some(effect) = capabilities
-                .set()
-                .items()
-                .find(|c| c.may_act_on_a_place(&mut Closed::default()))
+    ) -> Option<Capability> {
+        if let Some(capabilities) = function_capabilities(ty)
+            && let Some(capability) = capabilities.set().items().find(matches)
         {
-            return Some(effect);
+            return Some(capability);
         }
         let mut found = None;
         ty.walk_children(|part| {
             if found.is_none() {
-                found = go(part, visiting);
+                found = go(part, matches, visiting);
             }
         });
         if found.is_none()
@@ -3673,13 +3669,17 @@ fn effect_on_a_place(ty: &Type) -> Option<crate::ccl::capabilities::Capability> 
         {
             let identity = Rc::as_ptr(decl) as usize;
             if visiting.insert(identity) {
-                found = go(&decl.representation(&mut Closed::default(), args), visiting);
+                found = go(
+                    &decl.representation(&mut Closed::default(), args),
+                    matches,
+                    visiting,
+                );
                 visiting.remove(&identity);
             }
         }
         found
     }
-    go(ty, &mut HashSet::new())
+    go(ty, matches, &mut HashSet::new())
 }
 
 /// Rule 2 on a type: a place type stands only where [`crate::ccl::place::visit_places`]
@@ -3701,7 +3701,9 @@ fn check_no_nested_place(
         // A place's value type is well-formed only where no function type in it causes an
         // effect on a place, so no place is inside a place.
         let (_, value, kind) = place.history_parts().expect("visits a history");
-        if let Some(effect) = effect_on_a_place(value) {
+        if let Some(effect) =
+            find_latent_capability(value, &|c| c.may_act_on_a_place(&mut Closed::default()))
+        {
             errors.push(InferError::PlaceValueActsOnPlace {
                 at: at(),
                 feed: kind == HistoryKind::Append,
@@ -3915,22 +3917,11 @@ fn exclusive_borrows(
             _ => vec![argument],
         }
     }
-    /// The variables the functions nested in `ty` require or cause something of.
-    fn reached(ty: &Type, out: &mut Vec<Name>) {
-        if let Some(capabilities) = function_capabilities(ty) {
-            out.extend(
-                capabilities
-                    .set()
-                    .items()
-                    .filter_map(|c| c.variable().cloned()),
-            );
-        }
-        ty.walk_children(|t| reached(t, out));
-    }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
         let mut pushed = 0;
         let parts = parts(argument, scope, indexed, &mut pushed);
-        let mut borrowed: Vec<&crate::ccl::place::Place> = Vec::new();
+        let mut borrowed: Vec<(&crate::ccl::place::Place, crate::ccl::place::Footprint)> =
+            Vec::new();
         let mut twice = |name: &Name| {
             errors.push(LocatedInferError::new(
                 InferError::Place {
@@ -3946,19 +3937,19 @@ fn exclusive_borrows(
                     .get(&place.root)
                     .is_some_and(|kind| kind.is_exclusive())
             {
-                if borrowed
-                    .iter()
-                    .any(|earlier| loans_overlap(earlier, place, scope))
-                {
+                let region = place.footprint();
+                if borrowed.iter().any(|(earlier, earlier_region)| {
+                    region.overlaps(earlier_region) && indices_may_coincide(earlier, place, scope)
+                }) {
                     twice(&place.root);
                 } else {
-                    borrowed.push(place);
+                    borrowed.push((place, region));
                 }
             }
         }
         if let Some(capabilities) = function_capabilities(&function.ty) {
-            for place in &borrowed {
-                if capabilities.names(&place.root) {
+            for (place, region) in &borrowed {
+                if capabilities.accesses(region) {
                     twice(&place.root);
                 }
             }
@@ -3967,9 +3958,9 @@ fn exclusive_borrows(
             .iter()
             .filter(|p| !matches!(p.node, TypedExprNode::Borrow(_)))
         {
-            let mut names = Vec::new();
-            reached(&part.ty, &mut names);
-            if let Some(place) = borrowed.iter().find(|b| names.contains(&b.root)) {
+            if let Some((place, _)) = borrowed.iter().find(|(_, region)| {
+                find_latent_capability(&part.ty, &|c| c.accesses(region)).is_some()
+            }) {
                 twice(&place.root);
             }
         }
@@ -4031,31 +4022,35 @@ fn exclusive_borrows(
     });
 }
 
-/// A structural overlap is possible exactly when its shared index terms can all be equal.
-fn loans_overlap(
+/// Overlapping regions can be disjoint if their shared index terms cannot all be equal.
+fn indices_may_coincide(
     a: &crate::ccl::place::Place,
     b: &crate::ccl::place::Place,
     scope: &dyn crate::ccl::infer::solver::smt::ScopeEnv,
 ) -> bool {
     use crate::ccl::infer::solver::smt::{WithFacts, refuted};
-    let Some(keys) = a.overlap_keys(b) else {
-        return false;
-    };
-    if keys.is_empty() {
-        return true;
-    }
-    let equalities: Vec<_> = keys
-        .into_iter()
+    use crate::ccl::place::Projection;
+    let equalities: Vec<_> = a
+        .path
+        .iter()
+        .zip(&b.path)
+        .filter_map(|(a, b)| match (a, b) {
+            (Projection::Index(a), Projection::Index(b)) => Some((a, b)),
+            _ => None,
+        })
         .map(|(a, b)| {
             Expr::throwaway(TypedExprNode::BinOp {
-                left: Box::new(a.clone_preserving_ids()),
+                left: a.clone_preserving_ids(),
                 op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-                right: Box::new(b.clone_preserving_ids()),
+                right: b.clone_preserving_ids(),
                 obligation: Default::default(),
             })
             .with_ty(Type::Base(crate::ccl::BaseType::Bool))
         })
         .collect();
+    if equalities.is_empty() {
+        return true;
+    }
     // Failure to encode or prove a contradiction is not a disjointness proof.
     !matches!(
         refuted(
@@ -4311,14 +4306,18 @@ fn check_statement(
         before[x].push(y);
     }
     let reach = reachability(&before);
-    let writes: Vec<Vec<Name>> = nodes.iter().map(|n| written(&n.accesses)).collect();
+    let summaries: Vec<Summary> = nodes.iter().map(|n| Summary::of(&n.accesses)).collect();
     let mut reported = HashSet::new();
     for y in 0..nodes.len() {
         for x in (0..y).filter(|&x| !reach[x].contains(&y) && !reach[y].contains(&x)) {
-            let touches =
-                |side: usize, place: &&Name| nodes[side].accesses.iter().any(|c| c.names(place));
-            let Some((place, writer)) = (writes[x].iter().find(|w| touches(y, w)).map(|w| (w, x)))
-                .or_else(|| writes[y].iter().find(|w| touches(x, w)).map(|w| (w, y)))
+            let Some((place, writer)) = summaries[x]
+                .writes_into(&nodes[y].accesses, &summaries[y])
+                .map(|p| (p, x))
+                .or_else(|| {
+                    summaries[y]
+                        .writes_into(&nodes[x].accesses, &summaries[x])
+                        .map(|p| (p, y))
+                })
             else {
                 continue;
             };
@@ -4351,17 +4350,59 @@ fn reachability(before: &[Vec<usize>]) -> Vec<HashSet<usize>> {
         .collect()
 }
 
-/// The places `accesses` write.
-fn written(accesses: &[&crate::ccl::capabilities::Capabilities]) -> Vec<Name> {
-    use crate::ccl::capabilities::Effect;
-    accesses
-        .iter()
-        .flat_map(|c| c.set().causes)
-        .filter_map(|effect| match effect {
-            Effect::Write(x) | Effect::WriteCell(x) => Some(x),
-            _ => None,
-        })
-        .collect()
+/// The regions a node's capabilities write and touch, and the tops that may write anything.
+struct Summary {
+    writes: Vec<crate::ccl::place::Footprint>,
+    touches: Vec<crate::ccl::place::Footprint>,
+    may_write: Vec<crate::ccl::capabilities::Capability>,
+}
+
+impl Summary {
+    fn of(accesses: &[&crate::ccl::capabilities::Capabilities]) -> Self {
+        use crate::ccl::capabilities::{Capability, Effect};
+        let mut summary = Summary {
+            writes: Vec::new(),
+            touches: Vec::new(),
+            may_write: Vec::new(),
+        };
+        for item in accesses
+            .iter()
+            .flat_map(|c| c.set().items().collect::<Vec<_>>())
+        {
+            match &item {
+                Capability::Causes(Effect::Write(region) | Effect::WriteCell(region)) => {
+                    summary.writes.push(region.clone());
+                    summary.touches.push(region.clone());
+                }
+                Capability::Requires(requirement) => {
+                    summary.touches.extend(requirement.footprint().cloned());
+                }
+                Capability::Every(_) | Capability::Param(_) if item.of_causes() => {
+                    summary.may_write.push(item);
+                }
+                _ => {}
+            }
+        }
+        summary
+    }
+
+    /// The root of a region this writes and `other` reads or writes.
+    fn writes_into(
+        &self,
+        other: &[&crate::ccl::capabilities::Capabilities],
+        other_summary: &Summary,
+    ) -> Option<Name> {
+        self.writes
+            .iter()
+            .find(|region| other.iter().any(|c| c.accesses(region)))
+            .or_else(|| {
+                other_summary
+                    .touches
+                    .iter()
+                    .find(|region| self.may_write.iter().any(|top| top.accesses(region)))
+            })
+            .map(|region| region.root.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4386,6 +4427,60 @@ mod tests {
     };
 
     #[test]
+    fn nominal_callback_payloads_retain_latent_access() {
+        use crate::ccl::ProjKey;
+        use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect};
+        use crate::ccl::nominal::{NominalCtor, NominalDecl, WrittenOrder};
+        use crate::ccl::place::{Footprint, FootprintStep};
+
+        let region = |n| Footprint {
+            root: Name::from("stock"),
+            path: vec![FootprintStep::Field(ProjKey::Index(n))],
+        };
+        let mut set = CapabilitySet::default();
+        set.causes.insert(Effect::WriteCell(region(0)));
+        let callback = Type::fun(Type::Base(BaseType::Int), Type::Base(BaseType::Int))
+            .with_capabilities(Capabilities::known(set));
+        let span = chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0);
+        let decl = NominalDecl::declared_in(Vec::new(), "Action".into(), Vec::new(), span, false);
+        decl.define(vec![NominalCtor {
+            name: "new".into(),
+            span,
+            params: vec![(None, callback)],
+            orders: vec![WrittenOrder::Whole],
+        }])
+        .unwrap();
+        let ty = Type::Nominal(decl, Vec::new());
+        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(0))).is_some());
+        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(1))).is_none());
+        assert!(
+            find_latent_capability(&ty, &|c| c.may_act_on_a_place(&mut Closed::default()))
+                .is_some()
+        );
+
+        use crate::ccl::place::{Place, PlaceKind, Projection};
+        let root = Name::from("stock");
+        let places = HashMap::from([(root.clone(), PlaceKind::Cell)]);
+        for (field, conflicts) in [(0, true), (1, false)] {
+            let place = Place {
+                path: vec![Projection::Field {
+                    key: ProjKey::Index(field),
+                    occurrence: Occurrence::mint(),
+                }],
+                ..Place::whole(&root, Occurrence::mint())
+            };
+            let argument = Expr::tuple(vec![
+                Expr::borrow(place),
+                Expr::var("action").with_ty(ty.clone()),
+            ]);
+            let call = Expr::apply(argument, Expr::var("invoke"));
+            let mut errors = Vec::new();
+            exclusive_borrows(&call, &places, &mut errors, &mut Default::default(), false);
+            assert_eq!(errors.len(), usize::from(conflicts));
+        }
+    }
+
+    #[test]
     fn a_returned_functions_capabilities_do_not_overlap_the_callees_loan() {
         use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect};
         let counter = Name::fresh("counter");
@@ -4393,7 +4488,9 @@ mod tests {
         let unit = || Expr::lit(Lit::Unit).with_ty(Type::Base(BaseType::Unit));
         let history = Type::history(Type::Txn, int.clone(), HistoryKind::Overwrite);
         let mut effects = CapabilitySet::default();
-        effects.causes.insert(Effect::WriteCell(counter.clone()));
+        effects
+            .causes
+            .insert(Effect::WriteCell(counter.clone().into()));
         let mut callback = Expr::lambda(
             Name::fresh("amount"),
             Occurrence::mint(),

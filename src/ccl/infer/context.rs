@@ -193,6 +193,13 @@ pub(super) struct InferCtx {
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, which causes `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
+    /// Each `let` binder in scope holding a copy of a read's selection ([`super::selection`]).
+    pub(super) read_copies: HashMap<Name, super::selection::Copy>,
+    /// The operands whose read selections the nodes under emission take.
+    pub(super) taking: crate::ccl::mut_read::selections::Taking<super::selection::Selection>,
+    /// The selection the rule of the node under emission began, at a read's mention.
+    pub(super) selection: Option<super::selection::Selection>,
+
     /// Each public member of the module, with its type and its `let`.
     capability_public: Vec<(Name, Type, NodeId)>,
     /// Each generalized `def` whose `requires` clause is an upper bound: its type, the level
@@ -649,7 +656,7 @@ fn interacting(
     // A write to a variable the iteration declares stays in it. `Effect` and `Write(*)` hold a
     // write to every variable, the accumulators outside the loop's too.
     var.resolved(solver).into_iter().find(|l| match &l.item {
-        Capability::Causes(Effect::Write(x)) => !declared.contains(x),
+        Capability::Causes(Effect::Write(x)) => !declared.contains(&x.root),
         // `Effect` and `Write(*)` hold a write to every variable, the accumulators outside the
         // loop's too, and `Raise(*)` an exception of every type.
         item => item.orders_a_loop(solver),
@@ -1012,6 +1019,9 @@ impl InferCtx {
             effect_raises: Vec::new(),
             capability_calls_of_variables: Vec::new(),
             marks: HashMap::new(),
+            read_copies: HashMap::new(),
+            taking: Default::default(),
+            selection: None,
             capability_calls: HashSet::new(),
             capability_public: Vec::new(),
             bounded_requires: Vec::new(),
@@ -1323,6 +1333,16 @@ impl InferCtx {
             .1
     }
 
+    /// Record `item` on `var`, a node's own capability variable, located at the node under
+    /// emission.
+    pub(super) fn record_capability_on(&mut self, var: &Rc<CapabilityVar>, item: Capability) {
+        if let Capability::Requires(r) = &item {
+            r.record(&mut self.solver);
+        }
+        let capability = self.capability(self.of_family(item));
+        var.record(&mut self.solver, capability);
+    }
+
     /// Record where `name` is bound, at the innermost function body, when `ty` is a
     /// mutable variable's or a feed's. `declares` is false for a parameter, whose history
     /// is its argument's.
@@ -1375,7 +1395,7 @@ impl InferCtx {
             );
             // Declaring transactional state writes it; its capability outlives this scope.
             if run_owned {
-                self.record_capability(Capability::Causes(Effect::Write(name.clone())));
+                self.record_capability(Capability::Causes(Effect::Write(name.clone().into())));
             }
         }
     }
@@ -1845,8 +1865,10 @@ impl InferCtx {
             Capability::Causes(Effect::Write(x)) if transactional => {
                 Capability::Causes(Effect::WriteCell(x))
             }
-            Capability::Requires(r) if transactional && r.requirement().trait_ == Trait::read() => {
-                Capability::Requires(Requirement::read_cell(r.requirement().terms[0].clone()))
+            Capability::Requires(r) if transactional && *r.trait_() == Trait::read() => {
+                Capability::Requires(Requirement::read_cell_region(
+                    r.footprint().expect("a read names a region").clone(),
+                ))
             }
             item => item,
         }
@@ -4664,7 +4686,7 @@ impl Typing for InferCtx {
             let fits = match &item {
                 Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed),
                 Capability::Causes(Effect::WriteCell(_)) => binder.is_some_and(|b| b.transactional),
-                Capability::Requires(r) if r.requirement().trait_ == Trait::read_cell() => {
+                Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
                     binder.is_some_and(|b| b.transactional)
                 }
                 Capability::Causes(_) | Capability::Requires(_) => {
@@ -4685,15 +4707,11 @@ impl Typing for InferCtx {
     }
 
     fn record_capability(&mut self, item: Capability) {
-        if let Capability::Requires(r) = &item {
-            r.record(&mut self.solver);
-        }
         // Recorded on the node, whatever binds the variable: a node's capabilities are what
         // evaluating it does. What names a variable stops at the first capability variable
         // minted outside its binder ([`CapabilityVar::in_scope`]).
-        let capability = self.capability(self.of_family(item));
         let node = self.node_own_capability_var();
-        node.record(&mut self.solver, capability);
+        self.record_capability_on(&node, item);
     }
 
     fn record_cell_access(&mut self, name: &Name) {
@@ -4719,9 +4737,36 @@ impl Typing for InferCtx {
         // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
         let version_only = place.transactional && self.written_type_predicates > 0;
         self.record_cell_access(name);
-        if !version_only {
-            self.record_capability(Capability::Requires(Requirement::read(name.clone())));
+        if version_only {
+            return;
         }
+        // A written type's predicate reads its variables whole, where the type stands. Any
+        // other read requires the parts its uses select.
+        if self.written_type_predicates > 0 {
+            self.record_capability(Capability::Requires(Requirement::read_region(
+                name.clone().into(),
+            )));
+        } else {
+            let var = self.node_own_capability_var();
+            self.selection = Some(super::selection::Selection::of_variable(var, name));
+        }
+    }
+
+    fn take_selection_from(&mut self, operand: NodeId) {
+        self.taking.take_from(operand);
+    }
+
+    fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        self.taking.taken()
+    }
+
+    fn with_read_copy<R>(
+        &mut self,
+        binding: &TypedBinding,
+        selection: Option<super::selection::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_copy(binding, selection, f)
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -4836,7 +4881,7 @@ impl Typing for InferCtx {
                 except: body
                     .declared
                     .iter()
-                    .map(|x| Capability::Causes(Effect::Write(x.clone())))
+                    .map(|x| Capability::Causes(Effect::Write(x.clone().into())))
                     .collect(),
                 ..Filter::default()
             },

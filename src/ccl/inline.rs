@@ -552,10 +552,10 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     if expr.capabilities.set().items().any(|c| {
         c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::Write(name.clone())),
+            &Capability::Causes(Effect::Write(name.clone().into())),
         ) || c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::WriteCell(name.clone())),
+            &Capability::Causes(Effect::WriteCell(name.clone().into())),
         )
     }) {
         return true;
@@ -584,7 +584,7 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(x),
+            crate::ccl::capabilities::Effect::Write(x) => Some(&x.root),
             _ => None,
         })
         .collect();
@@ -626,7 +626,7 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(x) | Effect::WriteCell(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) => Some(&x.root),
             _ => None,
         })
         .collect();

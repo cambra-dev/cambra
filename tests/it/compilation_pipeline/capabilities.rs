@@ -1670,6 +1670,205 @@ fn a_specialization_has_its_uses_effects() {
     );
 }
 
+#[test]
+fn footprint_inference_preserves_writes_and_loans() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(p: Mut(Int)):
+            p := 9
+        with begin():
+            stock.a := 7
+            update(&stock.b)
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let inferred = compile_to(&loaded, Phase::Infer).expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1);
+    assert!(clauses[0].contains("WriteCell(stock.a)"), "{clauses:?}");
+    assert!(clauses[0].contains("WriteCell(stock.b)"), "{clauses:?}");
+    assert!(clauses[0].contains("ReadCell(stock.b)"), "{clauses:?}");
+    assert!(!clauses[0].contains("WriteCell(stock)"), "{clauses:?}");
+}
+
+#[test]
+fn footprint_inference_preserves_literal_and_unknown_keys() {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    let code = indoc! {r#"
+        store: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        def update(k: Int, v: Int):
+            store[k] := v
+        with begin():
+            store[1] := 5
+            update(2, 7)
+        await_final(store)
+    "#};
+    fn writes(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::MutWrite { .. }) {
+            out.push(e.own_capabilities.to_string());
+        }
+        e.walk_children(|c| writes(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    writes(&inferred, &mut clauses);
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[1])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteCell(store[*])")),
+        "{clauses:?}"
+    );
+}
+
+/// A read's capability is its mention's, and names the regions its uses select, through any
+/// `let` copying it. A copy used whole, or a place declared from the read, takes it whole. A stored
+/// function applied at a key reads its entry there, which only a whole write overlaps.
+#[rstest]
+#[case::field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        stock.b := stock.a
+    await_final(stock)
+"#}, &["ReadCell(stock.a)"], &["ReadCell(stock)"])]
+#[case::nested_field(indoc! {r#"
+    stock: Cell({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+    with begin():
+        stock.b := stock.a.x
+    await_final(stock)
+"#}, &["ReadCell(stock.a.x)"], &["ReadCell(stock.a)", "ReadCell(stock)"])]
+#[case::two_regions(indoc! {r#"
+    stock: Cell({a: Int, b: Int, c: Int}) := (a=1, b=2, c=3)
+    with begin():
+        stock.c := stock.a + stock.b
+    await_final(stock)
+"#}, &["ReadCell(stock.a)", "ReadCell(stock.b)"], &["ReadCell(stock)"])]
+#[case::named_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := snapshot.a
+    await_final(stock)
+"#}, &["ReadCell(stock.a)"], &["ReadCell(stock)"])]
+#[case::copy_of_a_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int, c: Int}) := (a=1, b=2, c=3)
+    with begin():
+        first = stock.a
+        snapshot = stock
+        again = snapshot
+        stock.c := first + again.b
+    await_final(stock)
+"#}, &["ReadCell(stock.a)", "ReadCell(stock.b)"], &["ReadCell(stock)"])]
+#[case::copy_used_whole(indoc! {r#"
+    def total(p: {a: Int, b: Int}) => Int:
+        p.a + p.b
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := snapshot.a + total(snapshot)
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.a)"])]
+#[case::unused_copy(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        snapshot = stock
+        stock.b := 3
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &[])]
+#[case::copy_named_in_a_type(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update():
+        snapshot = stock
+        n: {Int where snapshot.a == snapshot.a} = snapshot.b
+        stock.a := n
+    with begin():
+        update()
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.b)"])]
+#[case::place_declared_from_a_read(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update():
+        local: Mut({a: Int, b: Int}) := stock
+        stock.b := local.a
+    with begin():
+        update()
+    await_final(stock)
+"#}, &["ReadCell(stock)"], &["ReadCell(stock.a)"])]
+#[case::checked_lookup(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[1]
+    out
+"#}, &["ReadCell(stock[1])"], &["ReadCell(stock)"])]
+#[case::key_read(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    key: Cell(Int) := 1
+    out: Feed(Option(Int))
+    with begin():
+        out << stock[key]
+    out
+"#}, &["ReadCell(stock[*])", "ReadCell(key)"], &["ReadCell(stock)"])]
+#[case::array_lookup(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    with begin():
+        stock[int_to_uint(1)] := stock[int_to_uint(0)]!
+    await_final(stock)
+"#}, &["ReadCell(stock[*])"], &["ReadCell(stock)"])]
+#[case::entry_field(indoc! {r#"
+    stock: Cell(Array(2, {a: Int, b: Int})) := [(a=1, b=2), (a=3, b=4)]
+    out: Feed(Int)
+    with begin():
+        out << stock[int_to_uint(0)]!.b
+    out
+"#}, &["ReadCell(stock[*].b)"], &["ReadCell(stock[*])", "ReadCell(stock)"])]
+#[case::stored_function(indoc! {r#"
+    stock: Cell(Int => Int) := \x -> x + 1
+    out: Feed(Int)
+    with begin():
+        out << stock(2)
+    out
+"#}, &["ReadCell(stock[2])"], &["ReadCell(stock)"])]
+fn footprint_projected_value_reads(
+    #[case] code: &str,
+    #[case] expected: &[&str],
+    #[case] absent: &[&str],
+) {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::{Expr, TypedExprNode};
+    fn blocks(e: &Expr, out: &mut Vec<String>) {
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
+        }
+        e.walk_children(|c| blocks(c, out));
+    }
+    let inferred = compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("program typechecks");
+    let mut clauses = Vec::new();
+    blocks(&inferred, &mut clauses);
+    assert_eq!(clauses.len(), 1, "{clauses:?}");
+    let clause = &clauses[0];
+    for required in expected {
+        assert!(clause.contains(required), "expected {required} in {clause}");
+    }
+    for broad in absent {
+        assert!(!clause.contains(broad), "unexpected {broad} in {clause}");
+    }
+}
+
 /// A read of a mutable variable is its mention's own capability, so it stays with the mention
 /// wherever a pass moves it (`src/ccl/design/type-inference.md`, "Capabilities on every
 /// expression").

@@ -194,7 +194,7 @@ pub fn run(expr: Expr) -> Expr {
         match item {
             Capability::Causes(e) => matches!(e, Effect::Write(_)),
             Capability::Requires(r) => {
-                r.requirement().trait_ == crate::ccl::infer::solver::traits::Trait::read()
+                *r.trait_() == crate::ccl::infer::solver::traits::Trait::read()
             }
             Capability::Every(top) => matches!(top.family, Some(Family::Write | Family::Read)),
             Capability::Param(_) => false,
@@ -381,7 +381,7 @@ impl Spine {
         use crate::ccl::capabilities::Effect;
         self.statement(e)
             || causes_past(e, |c| match c {
-                Effect::Write(x) => Some(x),
+                Effect::Write(x) => Some(&x.root),
                 Effect::Append(f) if self == Spine::LoopBody => Some(f),
                 _ => None,
             })
