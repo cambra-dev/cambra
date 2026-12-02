@@ -872,14 +872,16 @@ fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::WitnessProject
     let Type::Infer(v) = p.term.ty.peel_refinements() else {
         return false;
     };
-    // The variables whose sums are being read, so a cycle through them answers no. A
-    // `compact_type` that unwinds leaves its entry behind in a run that is ending.
+    // A projection reached again on the same path cannot establish a dense range.
     if !solver.reading_sums.insert(v.uid) {
         return false;
     }
-    // This query runs while `reading_sums` holds `v`, which answers a cycle through it.
-    let term = compact_type_with(solver, &p.term.ty, true, false, false).term;
-    solver.reading_sums.remove(&v.uid);
+    let term = solver.with_cleanup(
+        |solver| {
+            solver.reading_sums.remove(&v.uid);
+        },
+        |solver| compact_type_with(solver, &p.term.ty, true, false, false).term,
+    );
     term.fun
         .and_then(|f| f.binders.get(p.position).map(|w| w.type_kind.clone()))
         .is_some_and(|k| match k {
@@ -2472,8 +2474,8 @@ pub(crate) struct FixedGraph(CompactState);
 
 /// Run `f` as one read of a graph it does not change, every [`compact_type`] in it sharing one
 /// walk state ([`FixedGraph`]): the stamp pass (`src/ccl/design/type-inference.md`,
-/// "Coalescing in two passes"). Debug builds check that `f` records on no variable minted
-/// before it began.
+/// "Coalescing in two passes"). Debug builds check writes to inference variables minted before
+/// the pass began.
 pub(crate) fn reading_fixed_graph<R>(solver: &mut Solver, f: impl FnOnce(&mut Solver) -> R) -> R {
     solver.read(|solver| {
         assert!(
@@ -2482,10 +2484,13 @@ pub(crate) fn reading_fixed_graph<R>(solver: &mut Solver, f: impl FnOnce(&mut So
         );
         solver.fix_graph();
         solver.fixed_graph = Some(Box::new(FixedGraph(CompactState::new(true))));
-        let out = f(solver);
-        solver.fixed_graph = None;
-        solver.unfix_graph();
-        out
+        solver.with_cleanup(
+            |solver| {
+                solver.fixed_graph = None;
+                solver.unfix_graph();
+            },
+            f,
+        )
     })
 }
 
@@ -2502,6 +2507,8 @@ fn compact_type_reading(
     if collapse
         && !capability_vars
         && !origins
+        // A range projection cuts cycles at the variables on its current path.
+        && solver.reading_sums.is_empty()
         && let Some(mut fixed) = solver.fixed_graph.take()
     {
         let term = compact_walk(solver, ty, &mut fixed.0);
@@ -4917,6 +4924,20 @@ mod expansions_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unwinding_ends_a_fixed_graph_read() {
+        let solver = &mut Solver::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reading_fixed_graph(solver, |solver| {
+                solver.write(|solver| solver.read(|_| panic!("end the nested read")));
+            });
+        }));
+        assert!(unwound.is_err());
+        assert!(!solver.is_reading());
+        assert!(solver.fixed_graph.is_none());
+        reading_fixed_graph(solver, |solver| assert!(solver.fixed_graph.is_some()));
+    }
+
     #[test]
     fn only_diagnostic_compaction_collects_contribution_origins() {
         use crate::ccl::infer_var::{Bound, InferVar, Origin};

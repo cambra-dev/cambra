@@ -272,7 +272,7 @@ impl<T> IntoIterator for TagMap<T> {
 /// rendering keeps the two apart with a trailing `| …`.
 ///
 /// Nothing else reads it. [`Extent`](crate::interpreter::Extent) has no counterpart. A
-/// node's coalesced type can still carry it: a function whose domain demands an arm set
+/// node's coalesced type can carry it: a function whose domain demands an arm set
 /// is stamped with that demand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Openness {

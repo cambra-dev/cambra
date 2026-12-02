@@ -17,6 +17,17 @@ use cambra::ccl::{
 use cambra::chl_parser::{self, FileId};
 use cambra::interpreter::{BaseType, ColumnValue, Predicate, Tile, Value};
 
+#[test]
+fn a_failed_open_key_membership_reports_the_collection_annotation() {
+    check_compile_error(
+        indoc! {r#"
+            g: Map(List(_), _) = box(groupby([1, 2, 3], \x -> x))
+            sum([sum(v) for v in g])
+        "#},
+        "Type mismatch for collection annotation",
+    );
+}
+
 /// A later parameter's annotation reads an earlier one, at the argument the call passes for it:
 /// `f(𝑥, 𝑦)` takes `𝑦` at `{Int where _ >= 𝑥}`, whatever `𝑥`'s type has resolved to when the
 /// argument meets its parameter.

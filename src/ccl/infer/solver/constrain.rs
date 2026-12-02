@@ -1554,19 +1554,18 @@ pub fn admits_resolved(
 /// [`admits`] for a resolved position whose kind is bounded by a type still open, run as
 /// solving: `d <: b` is recorded, which is what determines an unannotated `b`. The write pass
 /// settles these before the stamp pass reads the graph (`src/ccl/design/type-inference.md`,
-/// "Coalescing in two passes"); a failure is left to [`admits_resolved`] to report at the
-/// position.
+/// "Coalescing in two passes"). The caller keeps a refusal for the position that reports it.
 pub fn settle_open_membership(
     solver: &mut Solver,
     d: &Type,
     k: &TypeKind,
     in_scope: &[crate::ccl::ty::Witness],
     scope: &dyn ScopeEnv,
-) {
+) -> bool {
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
     cache.lctx = cache.lctx.extended(in_scope);
     let id = Subst::id();
-    let _ = admits(
+    admits(
         solver,
         d,
         k,
@@ -1577,7 +1576,8 @@ pub fn settle_open_membership(
         &mut cache,
         scope,
         Membership::Solve,
-    );
+    )
+    .is_ok()
 }
 
 /// [`admits_resolved`] under a walk's whole witness context rather than a list of binders.

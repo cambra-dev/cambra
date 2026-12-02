@@ -326,6 +326,8 @@ enum Pass {
 /// What the write pass decided, for the stamp pass ([`CoalesceCtx::plan`]).
 #[derive(Default)]
 struct Plan {
+    /// Memberships refused by the write pass that a check on a still-open bound would skip.
+    refused_memberships: Vec<crate::ccl::infer::solver::coalesce::PendingMembership>,
     /// Each use the write pass reached, by its node, and what was done for it.
     uses: HashMap<NodeId, UseDecision>,
     /// Every specialization the write pass made, indexed by [`Specialization::plan`].
@@ -1448,7 +1450,7 @@ pub(super) fn coalesce_pass(
         "coalesce scope must be balanced: every frame/shadow pushed during the \
          walk is popped when its binder's subtree completes"
     );
-    settle_open_memberships(solver, &ctx);
+    settle_open_memberships(solver, &mut ctx);
     // The write pass's errors are reported where the stamp pass reaches their nodes.
     for error in std::mem::take(&mut ctx.errors) {
         ctx.replay.entry(error.node_id).or_default().push(error);
@@ -2408,6 +2410,11 @@ fn decide_memberships(
     let mut with_origins: Option<Vec<crate::ccl::infer::solver::coalesce::PendingMembership>> =
         None;
     for (i, mut m) in pending.into_iter().enumerate() {
+        let refused = ctx
+            .plan
+            .refused_memberships
+            .iter()
+            .any(|other| m.same_membership(other));
         coalesce_type_predicates(solver, &mut m.found, level, ctx);
         let kind = resolved_kind(solver, &m.kind, level, ctx);
         let admitted = crate::ccl::infer::solver::constrain::admits_resolved(
@@ -2417,7 +2424,13 @@ fn decide_memberships(
             &m.witnesses,
             &ResolvingScope(&ctx.binders),
         );
-        if !admitted {
+        if !admitted
+            || (refused
+                && kind
+                    .children()
+                    .iter()
+                    .any(crate::ccl::subst::type_contains_infer))
+        {
             if with_origins.is_none() {
                 let (_, again) =
                     crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -2481,8 +2494,8 @@ fn resolved_kind(
 /// ([`settle_open_membership`](crate::ccl::infer::solver::constrain::settle_open_membership)). A
 /// recording can open another, so the sweep runs until one records nothing. See
 /// `src/ccl/design/type-inference.md`, "Membership is decided at materialization".
-fn settle_open_memberships(solver: &mut Solver, ctx: &CoalesceCtx) {
-    let mut settled: Vec<(Type, crate::ccl::ty::TypeKind)> = Vec::new();
+fn settle_open_memberships(solver: &mut Solver, ctx: &mut CoalesceCtx) {
+    let mut settled = Vec::new();
     loop {
         let mut recorded = false;
         for var in solver.infer_vars().to_vec() {
@@ -2499,18 +2512,25 @@ fn settle_open_memberships(solver: &mut Solver, ctx: &CoalesceCtx) {
             }
             for m in pending {
                 if !bound_is_open(solver, &m.kind)
-                    || settled.iter().any(|(f, k)| *f == m.found && *k == m.kind)
+                    || settled
+                        .iter()
+                        .chain(&ctx.plan.refused_memberships)
+                        .any(|other| m.same_membership(other))
                 {
                     continue;
                 }
-                crate::ccl::infer::solver::constrain::settle_open_membership(
+                let admitted = crate::ccl::infer::solver::constrain::settle_open_membership(
                     solver,
                     &m.found,
                     &m.kind,
                     &m.witnesses,
                     &ResolvingScope(&ctx.binders),
                 );
-                settled.push((m.found, m.kind));
+                if admitted {
+                    settled.push(m);
+                } else {
+                    ctx.plan.refused_memberships.push(m);
+                }
                 recorded = true;
             }
         }

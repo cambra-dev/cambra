@@ -466,6 +466,28 @@ impl Solver {
         &mut self.capability_run
     }
 
+    /// Restore a scoped change to this solver when `f` returns or unwinds.
+    pub(super) fn with_cleanup<R>(
+        &mut self,
+        restore: impl FnOnce(&mut Solver),
+        f: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        struct Restore<'a, F: FnOnce(&mut Solver)> {
+            solver: &'a mut Solver,
+            action: Option<F>,
+        }
+        impl<F: FnOnce(&mut Solver)> Drop for Restore<'_, F> {
+            fn drop(&mut self) {
+                self.action.take().expect("the guard drops once")(self.solver);
+            }
+        }
+        let guard = Restore {
+            solver: self,
+            action: Some(restore),
+        };
+        f(guard.solver)
+    }
+
     /// Run `f` as a read of the graph: a compaction or a materialization. A read may apply a
     /// substitution to a variable, and so suspend on it ([`crate::ccl::subst::Subst`]'s
     /// `suspended`). A suspension a read mints serves the rest of the outermost read, so a walk
@@ -474,12 +496,15 @@ impl Solver {
     /// a read leaves behind does not depend on which reads came before it.
     pub(crate) fn read<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
         self.reading += 1;
-        let out = f(self);
-        self.reading -= 1;
-        if self.reading == 0 {
-            self.read_suspensions.clear();
-        }
-        out
+        self.with_cleanup(
+            |solver| {
+                solver.reading -= 1;
+                if solver.reading == 0 {
+                    solver.read_suspensions.clear();
+                }
+            },
+            f,
+        )
     }
 
     /// Draw an edge even when called by a read. The read's private suspensions are not
@@ -490,15 +515,21 @@ impl Solver {
         }
         let reading = std::mem::take(&mut self.reading);
         let suspensions = std::mem::take(&mut self.read_suspensions);
-        let result = f(self);
-        assert_eq!(self.reading, 0, "nested reads end before their write");
-        assert!(
-            self.read_suspensions.is_empty(),
-            "nested read suspensions are discarded"
-        );
-        self.reading = reading;
-        self.read_suspensions = suspensions;
-        result
+        self.with_cleanup(
+            |solver| {
+                solver.reading = reading;
+                solver.read_suspensions = suspensions;
+            },
+            |solver| {
+                let result = f(solver);
+                assert_eq!(solver.reading, 0, "nested reads end before their write");
+                assert!(
+                    solver.read_suspensions.is_empty(),
+                    "nested read suspensions are discarded"
+                );
+                result
+            },
+        )
     }
 
     /// Mark every inference variable minted so far as fixed: until [`Self::unfix_graph`], none
