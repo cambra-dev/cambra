@@ -220,11 +220,14 @@ impl Tile {
         {
             return false;
         }
-        // A wider completion region may cover an old row absent from this delivery.
-        if let [key] = added.as_slice()
-            && keys == &Predicate::point(Value::UInt(*key))
-        {
-            return !held.contains(key);
+        // A finished region can include keys absent from the incoming tile.
+        if let Some(range) = keys.as_uint_range() {
+            if range.start() == range.end() {
+                let key = range.start();
+                return added.iter().all(|added| added == key) && !held.contains(key);
+            }
+            return added.iter().all(|key| range.contains(key))
+                && !held.iter().any(|key| range.contains(key));
         }
         added.iter().all(|&key| keys.contains(&Value::UInt(key)))
             && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
@@ -1175,6 +1178,44 @@ mod tests {
             assert_eq!(actual, reference);
             assert!(!actual.can_concatenate_finished_rows(&row, &projection));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::disjoint(&[12, 7], &[11, 9], &[9, 10, 11], true)]
+    #[case::withheld_middle(&[7, 10], &[11, 9], &[9, 10, 11], false)]
+    #[case::wider_than_single_row(&[7], &[9], &[7, 8, 9], false)]
+    #[case::incoming_outside(&[7], &[9, 12], &[9, 10, 11], false)]
+    #[case::sparse_gap(&[10], &[11, 9], &[9, 11], true)]
+    #[case::left_edge(&[0], &[1], &[0, 1], false)]
+    #[case::right_edge(&[u64::MAX], &[u64::MAX - 1], &[u64::MAX - 1, u64::MAX], false)]
+    fn memo_checks_the_entire_finished_region(
+        #[case] held: &[u64],
+        #[case] incoming: &[u64],
+        #[case] finished: &[u64],
+        #[case] disjoint: bool,
+    ) {
+        let rows = |keys: &[u64], stated| {
+            Tile::data_function(
+                ColumnValue::UInts(keys.to_vec()),
+                Box::new(Tile::grouped(
+                    (0..keys.len()).collect(),
+                    ColumnValue::UInts(vec![1; keys.len()]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![11; keys.len()]))),
+                    Predicate::False,
+                    BitSet::new(),
+                )),
+                stated,
+                BitSet::new(),
+            )
+        };
+        let keys = Predicate::from_column_value(&ColumnValue::UInts(finished.to_vec()));
+        let cache = rows(held, Predicate::False);
+        let batch = rows(incoming, keys.clone());
+        let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys);
+        assert_eq!(
+            cache.can_concatenate_finished_rows(&batch, &projection),
+            disjoint
+        );
     }
 
     #[test]
