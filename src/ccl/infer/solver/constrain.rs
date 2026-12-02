@@ -1678,7 +1678,7 @@ fn constrain_go(
 
     // Structural descent over two types at once, one frame per constructor pair;
     // grow on demand as the other deep walks do.
-    let out = stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    let out = crate::util::ensure_sufficient_stack(|| {
         constrain_go_impl(solver, lhs, rhs, sl, sr, cache, scope)
     });
     if out.is_err() {

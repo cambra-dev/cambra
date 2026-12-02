@@ -2058,7 +2058,7 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
 fn channelize_expr(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located<DeferError>> {
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do. A node rebuilt over channelized children does what they do.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || channelize_inner(expr, ctx))
+    crate::util::ensure_sufficient_stack(|| channelize_inner(expr, ctx))
         .map(Expr::absorbing_children_capabilities)
 }
 
@@ -2994,7 +2994,7 @@ fn extract_for_defer(
     // (one `match` over every node kind, so it is sized for the union of all arms)
     // — deep enough trees overflow a test thread's default stack. Every level goes
     // through this wrapper, so each one checks the remaining headroom.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    crate::util::ensure_sufficient_stack(|| {
         extract_for_defer_impl(expr, cx, feeds, define, in_inner_scope, None)
     })
     // A node rebuilt over what extraction left of its children does what they do.

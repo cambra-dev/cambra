@@ -4658,7 +4658,7 @@ impl<'a> PiWalk<'a> {
     // per nesting level of the type and of every term inside it; grow on demand, as
     // the other pass-level walks do.
     fn ty(&mut self, vars: &mut dyn Vars, ty: &mut Type, depth: u32) {
-        stacker::maybe_grow(512 * 1024, 1024 * 1024, || self.ty_inner(vars, ty, depth))
+        crate::util::ensure_sufficient_stack(|| self.ty_inner(vars, ty, depth))
     }
 
     fn ty_inner(&mut self, vars: &mut dyn Vars, ty: &mut Type, depth: u32) {
@@ -4878,7 +4878,7 @@ impl<'a> PiWalk<'a> {
     }
 
     fn expr(&mut self, vars: &mut dyn Vars, e: &mut TypedExpr, depth: u32) {
-        stacker::maybe_grow(512 * 1024, 1024 * 1024, || self.expr_inner(vars, e, depth))
+        crate::util::ensure_sufficient_stack(|| self.expr_inner(vars, e, depth))
     }
 
     fn expr_inner(&mut self, vars: &mut dyn Vars, e: &mut TypedExpr, depth: u32) {

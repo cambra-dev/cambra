@@ -3793,7 +3793,7 @@ fn compact_go(
     pos: Position<'_>,
     st: &mut CompactState,
 ) -> CompactType {
-    let mut ct = stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+    let mut ct = crate::util::ensure_sufficient_stack(|| {
         compact_go_inner(solver, ty, pol, subst_acc, pos, st)
     });
     // A type a variable's bound holds is born where the bound says; the variable's arm

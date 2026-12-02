@@ -1032,7 +1032,7 @@ fn anf_chain_builds_a_product(e: &Expr) -> bool {
 /// which renames a fed-to place when a defer-mediating UDF is inlined. The
 /// defer-returning lift itself lives in `channelize::lift_defer`.
 fn inline_impl(expr: Expr, scope: &mut BinderScope) -> Expr {
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || inline_node(expr, scope))
+    crate::util::ensure_sufficient_stack(|| inline_node(expr, scope))
 }
 
 fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {

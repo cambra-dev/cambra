@@ -71,9 +71,7 @@ pub(super) fn emit_node_reading(
     ctx.enter_node_capabilities(&expr.node);
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    let result = stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-        emit_node_inner(expr, reads, ctx)
-    });
+    let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx));
     // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
     // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
     (expr.capabilities, expr.own_capabilities) = ctx.leave_node_capabilities();

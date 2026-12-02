@@ -468,7 +468,7 @@ pub(crate) fn is_atomic_term(e: &Expr) -> bool {
 fn normalize(e: Expr, muts: &Muts) -> Expr {
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || match &e.node {
+    crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Let { .. } => normalize_let(e, muts),
         TypedExprNode::ExprStmt { .. } => normalize_expr_stmt(e, muts),
         _ => normalize_node(e, muts),

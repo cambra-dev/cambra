@@ -1643,8 +1643,8 @@ pub fn lower_expr(
     expr: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    // One frame per nested expression; the stack grows on demand, as the other deep walks do.
-    let lowered = stacker::maybe_grow(512 * 1024, 1024 * 1024, || lower_expr_inner(expr, ctx))?;
+    // Nested CHL operands call lower_expr directly.
+    let lowered = crate::util::ensure_sufficient_stack(|| lower_expr_inner(expr, ctx))?;
     Ok(ctx.tag_source(lowered, expr.span))
 }
 
@@ -2343,6 +2343,21 @@ fn tag_held_occurrences(expr: &Expr, span: Span, label: RewriteLabel) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deep_sum_lowers() {
+        let source = vec!["1"; 1_600].join(" + ");
+        let parsed = super::test_helpers::parse_expr(&source);
+        let mut ctx = super::test_helpers::std_context();
+        let lowered = super::lower_expr(&parsed, &mut ctx).expect("the sum lowers");
+        let mut pending = vec![&lowered];
+        let mut nodes = 0;
+        while let Some(node) = pending.pop() {
+            nodes += 1;
+            node.walk_children(|child| pending.push(child));
+        }
+        assert!(nodes >= 3_199, "1,600 literals and 1,599 additions");
+    }
+
     /// Constructs that CHL deliberately doesn't support, rejected at parse time
     /// because they aren't in the grammar: bare `yield`, decorators, `for/else`,
     /// and an attribute assignment target (`AssignTarget` admits names, tuple
