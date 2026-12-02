@@ -1270,7 +1270,7 @@ fn erase_chan_domains_in_type(
         else {
             unreachable!("a history's function is an unrefined function")
         };
-        let fun_kind = match domain.peel_refinements() {
+        let fun_kind = match domain.lets_distributed().peel_refinements() {
             Type::ChanDom(n, _) => kinds.get(n).cloned(),
             _ => None,
         };
@@ -1561,7 +1561,10 @@ fn erase_chan_domains(
         // mutable variable's read, is not discharged: a type lifted past it keeps the
         // binder (`crate::ccl::BindingTransparency`).
         if binding.transparency == BindingTransparency::Transparent {
-            let discharge = Subst::discharge(&binding.name, bound_expr.clone_preserving_ids());
+            let discharge = Subst::let_exit(
+                &binding.name,
+                crate::ccl::HeldTerm::new(*bound_expr.clone_preserving_ids()),
+            );
             // Only a domain naming the binder is rewritten. A `let` under a loop's position
             // lambda can read the position, and a domain built from that loop names a binder
             // after it, which a discharge passing under it would report as a capture.
@@ -2948,7 +2951,7 @@ fn combine_feed_values(
 fn copair_type(feeds: &[Expr], sites: &[FieldKey], element: Option<&Type>) -> Type {
     let mut tags: Vec<(FieldKey, Type)> = Vec::with_capacity(feeds.len());
     for (site, f) in sites.iter().zip(feeds) {
-        match f.ty.peel_refinements() {
+        match f.ty.lets_distributed().peel_refinements() {
             Type::Fun { domain, .. } => {
                 tags.push((site.clone(), (**domain).clone()));
             }
@@ -3519,7 +3522,11 @@ fn extract_for_defer_impl(
                                     let pred = under_lets(&lets, condition.duplicate());
                                     let elem = Expr::var(Name::elem()).with_ty(src_domain.clone());
                                     // The item at the element: a family's item reads its key.
-                                    let item_at_elem = match source_prefix.ty.peel_refinements() {
+                                    let item_at_elem = match source_prefix
+                                        .ty
+                                        .lets_distributed()
+                                        .peel_refinements()
+                                    {
                                         Type::Fun {
                                             binder: crate::ccl::FunBinder::Whole(key),
                                             codomain,
@@ -3576,8 +3583,9 @@ fn extract_for_defer_impl(
                                                 value,
                                             )
                                         } else {
-                                            let refinement_struct =
-                                                Refinement::born(Rc::new(pred_on_source));
+                                            let refinement_struct = Refinement::born(
+                                                crate::ccl::ty::HeldTerm::new(pred_on_source),
+                                            );
                                             let mut refined_prefix = source_prefix.duplicate();
                                             refine_source_domain(
                                                 &mut refined_prefix,
@@ -3837,7 +3845,10 @@ fn extract_for_defer_impl(
                     {
                         unit_ty.clone()
                     } else {
-                        Type::refined_one(unit_ty.clone(), Refinement::born(Rc::new(pred)))
+                        Type::refined_one(
+                            unit_ty.clone(),
+                            Refinement::born(crate::ccl::ty::HeldTerm::new(pred)),
+                        )
                     };
                     for Contribution {
                         value: v,
@@ -4408,7 +4419,7 @@ mod tests {
         // predicate referencing `outer_n`:
         //   `Var("__chan")` with user_annotation = Fun(Refinement(Hole, pred(outer_n)), Hole)
         let pred = var("outer_n");
-        let refinement = Refinement::born(Rc::new(pred));
+        let refinement = Refinement::born(crate::ccl::ty::HeldTerm::new(pred));
         let annotated = Expr::var(Name::raw("__chan")).with_user_annotation(Type::fun(
             Type::refined_one(Type::Hole, refinement),
             Type::Hole,
@@ -4431,7 +4442,7 @@ mod tests {
     #[test]
     fn free_reads_descends_into_ty_refinement_predicates() {
         let pred = var("inner_k");
-        let refinement = Refinement::born(Rc::new(pred));
+        let refinement = Refinement::born(crate::ccl::ty::HeldTerm::new(pred));
         let typed = Expr::lit(Lit::Unit).with_ty(Type::Fun {
             binder: crate::ccl::FunBinder::None,
             fun_kind: FunKind::Compute,

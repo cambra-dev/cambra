@@ -3004,6 +3004,23 @@ fn a_boxed_payload_reads_back_as_its_collection() {
     );
 }
 
+/// Planning reads the definitions held by each specialization, which bind different values
+/// even though the source definition of `b` is the same.
+#[test]
+fn two_specializations_bind_their_own_held_definitions() {
+    check_scalar(
+        indoc! {"
+            type Bag = List(Int)
+            def f(k):
+                b = Bag::new(box([x * k for x in [1, 2]]))
+                c = Bag::new(box([x + sum(b.extract()) for x in b.extract()]))
+                sum(c.extract())
+            f(1) * 100 + f(3)
+        "},
+        Value::Int(927),
+    );
+}
+
 /// An instance function that recurses through a value nested six deep, reading its argument's
 /// `.extract()` twice at each level. Each call's result is read through every bound its
 /// variable has gathered, and constraining one variable below another copies the lower one's

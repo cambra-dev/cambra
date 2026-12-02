@@ -4,7 +4,6 @@
 
 use crate::ccl::Occurrence;
 use crate::ccl::infer::solver::Closed;
-use std::rc::Rc;
 
 use super::*;
 use crate::ccl::Duplicate;
@@ -751,7 +750,10 @@ fn present_key_domain(
     // is what records them, exactly as the group predicate is swept in [`lower_groupby`].
     let predicate = Expr::apply(Expr::var(Name::elem()), characteristic);
     ctx.tag_predicate(&predicate, span, "lower.present_key_domain");
-    Type::refined_one(key, Refinement::born(Rc::new(predicate)))
+    Type::refined_one(
+        key,
+        Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+    )
 }
 
 /// Lower `target[index]!` as application and `target[index]` as checked lookup.
@@ -908,7 +910,7 @@ fn pow_with_checked_exponent(
     // refinement predicate a `**` is written in, where the demand belongs to the operand.
     exponent.user_annotation = Some(Type::refined_one(
         Type::Base(BaseType::Int),
-        Refinement::born(Rc::new(predicate)),
+        Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
     ));
     ctx.tag_machinery(
         Expr::binop(base, BinOpKind::Arithmetic(ArithmeticKind::Pow), exponent),

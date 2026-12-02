@@ -1304,6 +1304,37 @@ mod tests {
         );
     }
 
+    /// Two equal definitions written in two places keep their own type `let`s, each resolving
+    /// to the source it was written at (`src/ccl/design/type-inference.md`, "Copies of one held
+    /// term share after coalesce").
+    #[test]
+    fn equal_type_let_definitions_written_apart_resolve_to_their_own_source() {
+        let program = compile_ok("set([(1, 10), (1, 10)])");
+        let projection = &program.materialize_panes().projections[1];
+        fn tuple_definitions(ty: &crate::ccl::Type, out: &mut Vec<NodeId>) {
+            if let crate::ccl::Type::Let(l) = ty
+                && matches!(l.definition.node, TypedExprNode::Tuple(_))
+            {
+                out.push(l.definition.node_id());
+            }
+            ty.walk_children(|c| tuple_definitions(c, out));
+        }
+        let ty = &program.post_inference_ir.ty;
+        let mut definitions = Vec::new();
+        tuple_definitions(ty, &mut definitions);
+        assert_eq!(definitions.len(), 2, "one type `let` per tuple, in {ty}");
+        let spans: HashSet<(usize, usize)> = definitions
+            .iter()
+            .filter_map(|id| projection.get(id))
+            .flat_map(|a| a.spans.iter().map(|s| (s.start, s.end)))
+            .collect();
+        assert_eq!(
+            spans.len(),
+            2,
+            "each tuple's type `let` resolves to that tuple alone, got {spans:?} in {ty}",
+        );
+    }
+
     /// Check distinct-predicate and predicate/main-tree ID collisions on the three
     /// explicitly listed snapshots. Shared occurrences of one predicate Rc are valid.
     /// The traversal's limits are specified in `src/ccl/design/provenance.md`,

@@ -225,7 +225,7 @@ pub fn ctor_refinements(
     let elem = || {
         TypedExpr::var(Name::elem()).with_ty(Type::Nominal(Rc::clone(&ctor.decl), args.to_vec()))
     };
-    let born = |predicate: TypedExpr| Refinement::born(Rc::new(predicate));
+    let born = |predicate: TypedExpr| Refinement::born(crate::ccl::ty::HeldTerm::new(predicate));
     let mut refinements = vec![born(ctor_is(elem(), ctor, args))];
     let takes_argument = ctor
         .decl
@@ -349,7 +349,8 @@ pub fn typed_case_facts(
     else {
         return none();
     };
-    let Type::Nominal(scrutinee_decl, args) = scrutinee.ty.peel_refinements() else {
+    let scrutinee_ty = scrutinee.ty.lets_distributed();
+    let Type::Nominal(scrutinee_decl, args) = scrutinee_ty.peel_refinements() else {
         return none();
     };
     if scrutinee_decl != decl {
@@ -526,7 +527,7 @@ impl WrittenOrder {
     /// The order of `ty` where no declaration writes it: a tuple by position, and a record
     /// none.
     pub fn of_type(ty: &Type) -> WrittenOrder {
-        match ty.peel_refinements() {
+        match ty.lets_distributed().peel_refinements() {
             Type::Tuple(elems) => WrittenOrder::Fields(
                 elems
                     .iter()
@@ -906,7 +907,7 @@ impl NominalDecl {
                     .collect();
                 let terms = binders
                     .iter()
-                    .map(|(n, d)| Rc::new(mint(n.clone(), d.clone())))
+                    .map(|(n, d)| crate::ccl::HeldTerm::new(mint(n.clone(), d.clone())))
                     .collect();
                 Type::family(
                     vars,
@@ -1544,6 +1545,8 @@ fn replace_params(
         Type::FamilyApp(app) if map.contains_key(&app.param.id) => {
             let (input, output) = map[&app.param.id];
             let family = if pol { output } else { input };
+            // The type `let`s around the family stand around its application.
+            let (family_lets, family) = crate::ccl::ty::TypeLet::peel(family);
             let Type::Family { binders, body } = family else {
                 panic!(
                     "family parameter `{}` takes a family as its argument, got {family}",
@@ -1561,9 +1564,12 @@ fn replace_params(
                 |j| crate::ccl::subst::Mapping::Rename(names[j].clone()),
                 ids,
             );
-            let terms: Vec<Rc<crate::ccl::TypedExpr>> =
+            let terms: Vec<Rc<crate::ccl::ty::HeldTerm>> =
                 app.args.iter().map(|a| Rc::clone(&a.term)).collect();
-            *ty = crate::ccl::subst::discharge_binders(vars, &names, &opened, &terms);
+            *ty = crate::ccl::ty::TypeLet::innermost_each(
+                &family_lets,
+                crate::ccl::subst::discharge_binders(vars, &names, &opened, &terms),
+            );
         }
         Type::Fun {
             fun_kind,
@@ -1648,7 +1654,10 @@ mod tests {
                 BinOpKind::Compare(CompareKind::Equals),
                 record,
             );
-            Type::refined_one(int(), Refinement::born(Rc::new(predicate)))
+            Type::refined_one(
+                int(),
+                Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+            )
         };
         let instance = |argument: Type| {
             decl.substituted(&mut |arg| {
@@ -1685,7 +1694,10 @@ mod tests {
                 BinOpKind::Compare(CompareKind::Greater),
                 Expr::lit(Lit::Int(0)),
             );
-            Type::refined_one(int(), Refinement::born(Rc::new(predicate)))
+            Type::refined_one(
+                int(),
+                Refinement::born(crate::ccl::ty::HeldTerm::new(predicate)),
+            )
         };
         let instance = |argument: Type| {
             decl.substituted(&mut |arg| {
@@ -1863,7 +1875,9 @@ mod tests {
             let bool_ty = Type::Base(BaseType::Bool);
             Type::refined(
                 base,
-                RefinementSet::one(Refinement::born(Rc::new(Expr::var(by).with_ty(bool_ty)))),
+                RefinementSet::one(Refinement::born(crate::ccl::ty::HeldTerm::new(
+                    Expr::var(by).with_ty(bool_ty),
+                ))),
             )
         };
         let span = Span::new(FileId::ROOT, 0, 0);

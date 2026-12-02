@@ -1260,7 +1260,6 @@ mod tests {
         RefinementSet, Type, TypedBinding, TypedExpr, TypedExprNode,
     };
     use indoc::indoc;
-    use std::rc::Rc;
 
     use TypedExprNode as N;
 
@@ -2617,7 +2616,7 @@ mod tests {
                 fun_kind: FunKind::Compute,
                 domain: Box::new(Type::Refinement(
                     Box::new(Type::Base(BaseType::Int)),
-                    RefinementSet::one(Refinement::born(Rc::new(pred()))),
+                    RefinementSet::one(Refinement::born(crate::ccl::ty::HeldTerm::new(pred()))),
                 )),
                 codomain: Box::new(Type::Base(BaseType::Int)),
                 capabilities: crate::ccl::capabilities::Capabilities::none(),
@@ -2677,7 +2676,7 @@ mod tests {
                     fun_kind: FunKind::Compute,
                     domain: Box::new(Type::Refinement(
                         Box::new(Type::Base(BaseType::Int)),
-                        RefinementSet::one(Refinement::born(Rc::new(pred))),
+                        RefinementSet::one(Refinement::born(crate::ccl::ty::HeldTerm::new(pred))),
                     )),
                     codomain: Box::new(Type::Base(BaseType::Int)),
                     capabilities: crate::ccl::capabilities::Capabilities::none(),

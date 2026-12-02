@@ -277,6 +277,31 @@ fn a_parameter_list_is_not_a_tuple(#[case] code: &str, #[case] expected: Value) 
     check_scalar(code, expected);
 }
 
+/// A type outside a function's scope holds the function as a type `let`
+/// (`src/ccl/design/type-inference.md`, "A type `let`"): the group keys' refinement reads
+/// `lines`, whose definition calls `add`. Inlining discharges that `let` as it substitutes `add`
+/// in the tree, so the call in the type reduces as well. Before, the call was left there naming
+/// `add`'s parameter list, and the program was refused.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_function_called_in_a_type_outside_its_scope() {
+    check_tile(
+        indoc! {r#"
+            customers = [(name="cy", n=1)]
+            def add(a, b):
+                a + b
+            lines = [(name=c.name, total=add(c.n, 150)) for c in customers]
+            [sum([l.total for l in g]) for g in groupby(lines, \l -> l.name)]
+        "#},
+        Tile::data_function(
+            ColumnValue::Strings(vec!["cy".into()]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![151]))),
+            Predicate::True,
+            BitSet::new(),
+        ),
+    );
+}
+
 /// A call passes exactly as many arguments as its function has parameters, so a tuple does not
 /// spread over a parameter list and a list does not pack into a tuple.
 #[rstest]

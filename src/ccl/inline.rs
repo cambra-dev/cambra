@@ -83,7 +83,7 @@ use crate::ccl::{
         PredMemo, count_free, discharge_transparent_lets, free_names, free_names_in_value, is_free,
         refresh_let_binder, spelled_in_a_type, walk_held_terms_mut,
     },
-    lambda_elim::substitute,
+    lambda_elim::{inline_let, substitute},
     provenance,
     site::Site,
 };
@@ -110,9 +110,34 @@ use std::collections::HashSet;
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
 pub fn inline_compute_lambdas(expr: Expr) -> Expr {
     let mut expr = inline_impl(expr, &mut BinderScope::default());
+    discharge_function_type_lets(&mut expr);
     reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);
     inline_list_element_reads(expr, &PredMemo::new()).0
+}
+
+/// Discharge each type `let` whose definition is a compute function ([`should_inline`]) at
+/// the reads of its binder ([`crate::ccl::ty::TypeLet::discharged`]). [`inline_impl`]
+/// substitutes such a function throughout its `let`'s scope, so the only reads left are in
+/// the types outside that scope, which hold the definition as a type `let`. A call there then
+/// reduces as any call of a lambda in a type does ([`reduce_parameter_list_calls_in_types`]).
+fn discharge_function_type_lets(expr: &mut Expr) {
+    fn in_type(ty: &mut Type) -> bool {
+        let mut changed = false;
+        while let Type::Let(l) = ty
+            && should_inline(&l.definition.ty)
+        {
+            *ty = l.discharged();
+            changed = true;
+        }
+        ty.walk_children_mut(|child| changed |= in_type(child));
+        changed
+    }
+    crate::ccl::ccl_utils::walk_nodes_mut(expr, &PredMemo::new(), &|_| true, &mut |node| {
+        let mut changed = false;
+        node.walk_type_slots_mut(|ty| changed |= in_type(ty));
+        changed
+    });
 }
 
 /// Beta-reduce each call of a lambda of a parameter list in the predicates `expr`'s types
@@ -236,7 +261,7 @@ pub(crate) fn check_calls_resolved(expr: &Expr) -> Result<(), provenance::Locate
 /// each use. This pass has no cost model to choose between those tradeoffs; see
 /// `src/ccl/design/optimization.md`, "Collection sharing".
 fn should_inline(bound_ty: &Type) -> bool {
-    match bound_ty.peel_refinements() {
+    match bound_ty.lets_distributed().peel_refinements() {
         Type::Fun { fun_kind, .. } => !matches!(fun_kind, FunKind::Data(..)),
         _ => false,
     }
@@ -692,7 +717,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
             let (rewritten, pred_moved) = inline_list_element_reads(old, memo);
             *pred = rewritten;
             moved |= pred_moved;
-            // An unchanged predicate is reported as such, so it keeps its origin
+            // An unchanged predicate is reported as such, so it keeps its original
             // `Rc` and stays pointer-shared with its occurrences on other nodes
             // rather than being reallocated at each one this walk passes.
             pred_moved
@@ -854,7 +879,7 @@ fn move_into_list_elements(
         body.walk_type_slots_mut(|ty| {
             walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
                 // A predicate the binder does not occur in is reported unchanged, so
-                // it keeps its origin `Rc` and stays pointer-shared with its
+                // it keeps its original `Rc` and stays pointer-shared with its
                 // occurrences on other nodes rather than being reallocated at each.
                 if !is_free(name, pred) {
                     return false;
@@ -943,7 +968,7 @@ fn flatten_anf_bindings(mut elt: Expr) -> Expr {
     else {
         unreachable!("matched above");
     };
-    substitute(*body, &binding.name, &bound_expr)
+    inline_let(*body, &binding.name, &bound_expr)
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,7 +1315,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 // the substitution and land between the projection and the
                 // former again, one level in.
                 let former = flatten_anf_bindings(bound_expr);
-                return inline_impl(substitute(body, &binding.name, &former), scope);
+                return inline_impl(inline_let(body, &binding.name, &former), scope);
             }
 
             if !binder_spelled_in_a_type && should_inline(&bound_expr.ty) {
@@ -1316,7 +1341,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     // predicate rebuilt at one node is re-pointed at (not
                     // re-derived for) its occurrences on every other node this
                     // sweep touches. Scoped to *this* rewrite, not the `inline`
-                    // pass: a different binder's rewrite maps the same origin
+                    // pass: a different binder's rewrite maps the same original
                     // `Rc` to a different result.
                     &PredMemo::new(),
                 );
@@ -2008,7 +2033,7 @@ fn inline_in_type_predicates(
 ) {
     walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
         // A predicate the inlined binder does not occur in is reported
-        // *unchanged*, so it keeps its origin `Rc` and stays pointer-shared with
+        // *unchanged*, so it keeps its original `Rc` and stays pointer-shared with
         // its occurrences on other nodes rather than being reallocated at each
         // one the sweep walks past.
         if !is_free(name, pred) {
@@ -2056,11 +2081,11 @@ fn is_name_in_function_position(expr: &Expr, name: &Name) -> bool {
 /// `restrict` lift.
 fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeEnv) -> bool {
     let arg_ty = &argument.ty;
-    if param_ty.refinements().is_empty() {
+    if param_ty.standalone_refinements().is_empty() {
         return true;
     }
     let demanded: Vec<Refinement> = param_ty
-        .refinements()
+        .standalone_refinements()
         .iter()
         .map(discharge_transparent_lets)
         .collect();
@@ -2073,12 +2098,17 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // against the parameter would ask a place type to entail a fact about a value. See
     // `src/ccl/design/mutability.md`, "`Mut` is a CCL type".
     let mut supplied: Vec<Refinement> = arg_ty
-        .refinements()
+        .standalone_refinements()
         .iter()
         .map(discharge_transparent_lets)
         .collect();
     if let Some(value) = arg_ty.mut_value_type() {
-        supplied.extend(value.refinements().iter().map(discharge_transparent_lets));
+        supplied.extend(
+            value
+                .standalone_refinements()
+                .iter()
+                .map(discharge_transparent_lets),
+        );
     }
 
     if demanded.iter().all(|d| supplied.contains(d)) {
@@ -2143,7 +2173,7 @@ mod tests {
         assert!(check_parameter_lists_eliminated(&value).is_err());
         let quoted = Expr::lit(Lit::Unit).with_ty(Type::refined_one(
             Type::Base(BaseType::Unit),
-            Refinement::born(std::rc::Rc::new(lambda())),
+            Refinement::born(crate::ccl::ty::HeldTerm::new(lambda())),
         ));
         assert!(check_parameter_lists_eliminated(&quoted).is_err());
         let single = Expr::lambda("a", Occurrence::mint(), Type::Hole, Expr::var("a"));
@@ -2192,8 +2222,8 @@ mod tests {
         // Int → Refinement(Int → Int, pred): a compute function, so inlined —
         // the refined codomain makes no difference.
         use crate::ccl::Refinement;
-        use std::rc::Rc;
-        let pred = Rc::new(TypedExpr::lit(Lit::Bool(true)));
+
+        let pred = crate::ccl::HeldTerm::new(TypedExpr::lit(Lit::Bool(true)));
         let refinement = Refinement::born(pred);
         let inner_fun = Type::Fun {
             binder: crate::ccl::FunBinder::None,

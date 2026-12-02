@@ -155,6 +155,8 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             Type::Record(fields) => fields.iter().any(|(_, t)| mentions(t, uid)),
             Type::Variant(arms, _) => arms.iter().any(|(_, t)| mentions(t, uid)),
             Type::WitnessRef(_) | Type::WitnessProjection(_) | Type::FamilyApp(_) => false,
+            // The definition is a held term, which a node's type is not written in terms of.
+            Type::Let(l) => mentions(&l.body, uid),
             Type::Base(_)
             | Type::UIntRange(_)
             | Type::Hole
@@ -383,16 +385,27 @@ pub(super) fn resolve_predicate_types(solver: &mut Solver, ty: &mut Type) {
                 let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
                 let mut predicate = (*r.predicate).duplicate();
                 resolve_expr(solver, &mut predicate);
-                *r = Refinement::born(Rc::new(predicate));
+                *r = Refinement::born(crate::ccl::ty::HeldTerm::derived(predicate, &r.predicate));
             });
         }
         // A projection holds the sum it reads, which a loop source reads through its
         // `elements` call.
         Type::WitnessProjection(p) => {
             let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
-            let mut term = (*p.term).duplicate();
+            let mut term = p.term.term().duplicate();
             resolve_expr(solver, &mut term);
-            *p = crate::ccl::ty::WitnessProjection::new(Rc::new(term), p.position);
+            *p = crate::ccl::ty::WitnessProjection::new(
+                crate::ccl::ty::HeldTerm::derived(term, &p.term),
+                p.position,
+            );
+        }
+        // A type `let`'s definition is a term the type holds, read as a projection's is.
+        Type::Let(l) => {
+            let l = Rc::make_mut(l);
+            let _frame = crate::ccl::provenance::copy_frame("infer.error_predicate_types");
+            let mut definition = l.definition.term().duplicate();
+            resolve_expr(solver, &mut definition);
+            l.definition = crate::ccl::ty::HeldTerm::derived(definition, &l.definition);
         }
         _ => {}
     }
@@ -531,7 +544,7 @@ pub(super) fn map_constrain_err(
         } => InferError::NoJoinOverBinder {
             binders,
             reads: Vec::new(),
-            predicate: refinement.predicate,
+            predicate: Rc::new(refinement.predicate.clone_preserving_ids()),
             position: solver::compact::JoinedPosition::Keys,
             site,
             fed_elsewhere: false,
@@ -658,7 +671,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
         } => InferError::NoJoinOverBinder {
             binders,
             reads: Vec::new(),
-            predicate: refinement.predicate,
+            predicate: Rc::new(refinement.predicate.clone_preserving_ids()),
             position,
             site,
             fed_elsewhere: false,
@@ -723,12 +736,12 @@ pub fn lit_singleton(lit: &Lit) -> Type {
 /// literal value (`InferCtx::lit_singleton`) — nothing about an occurrence can
 /// make its singleton resolve differently, because there is nothing left to
 /// resolve.
-pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<TypedExpr>> {
+pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<crate::ccl::HeldTerm>> {
     if matches!(lit, Lit::Unit) {
         return None;
     }
     let base = lit_base(lit);
-    Some(Rc::new(
+    Some(crate::ccl::HeldTerm::new(
         TypedExpr::binop(
             TypedExpr::var(Name::elem()).with_ty(base.clone()),
             BinOpKind::Compare(CompareKind::Equals),
@@ -1404,7 +1417,7 @@ fn values_ending_function_blocks(expr: &TypedExpr) -> Vec<NodeId> {
                     }
                 }
                 N::Raise { .. } => {}
-                _ if !matches!(expr.ty.peel_refinements(), Type::Base(BaseType::Unit)) => {
+                _ if !matches!(expr.ty.former(), Type::Base(BaseType::Unit)) => {
                     out.push(e.node_id());
                 }
                 _ => {}
@@ -2057,13 +2070,16 @@ pub(crate) mod test_helpers {
     /// Used by scope-validation and type-comparison tests.
     pub(crate) fn refined_int(rhs: TypedExpr) -> Type {
         use crate::ccl::{BinOpKind, CompareKind, Refinement};
-        use std::rc::Rc;
+
         let pred = TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Greater),
             rhs,
         );
-        Type::refined_one(Type::Base(BaseType::Int), Refinement::born(Rc::new(pred)))
+        Type::refined_one(
+            Type::Base(BaseType::Int),
+            Refinement::born(crate::ccl::ty::HeldTerm::new(pred)),
+        )
     }
 
     /// Walk `expr`, counting `Let` bindings minted by specialization (their
