@@ -42,11 +42,11 @@ pub struct Requirement {
     operands: RequirementOperands,
 }
 
-/// What a requirement is over: nothing beyond its trait, the region a read names, or the
+/// What a requirement is over: its trait's type arguments, the region a read names, or the
 /// operands and scope of a conditional ordering requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RequirementOperands {
-    Plain,
+    Types(Vec<crate::ccl::Type>),
     Region(Footprint),
     Ordering(Rc<OrderableIfRequiredBy>),
 }
@@ -189,16 +189,16 @@ pub(crate) fn order_requirements(solver: &Solver) -> Vec<Requirement> {
 }
 
 impl Requirement {
-    fn plain(trait_: Trait) -> Requirement {
+    fn of_types(trait_: Trait, args: Vec<crate::ccl::Type>) -> Requirement {
         debug_assert!(
             trait_.supplied_by != Supplier::Instances
-                && trait_.arity() == 0
+                && trait_.arity() == args.len()
                 && trait_.term_params.is_empty(),
-            "a plain requirement's trait takes no arguments"
+            "a context requirement matches its trait arity"
         );
         Requirement {
             trait_,
-            operands: RequirementOperands::Plain,
+            operands: RequirementOperands::Types(args),
         }
     }
 
@@ -340,6 +340,18 @@ impl Requirement {
         }
     }
 
+    /// This requirement with `f` applied to each type operand. A region is kept, and an
+    /// ordering requirement's own state is its copy's ([`Self::with_ordering`]).
+    pub(crate) fn map_types(&self, f: impl FnMut(&crate::ccl::Type) -> crate::ccl::Type) -> Self {
+        match &self.operands {
+            RequirementOperands::Types(args) => Self {
+                trait_: self.trait_.clone(),
+                operands: RequirementOperands::Types(args.iter().map(f).collect()),
+            },
+            RequirementOperands::Region(_) | RequirementOperands::Ordering(_) => self.clone(),
+        }
+    }
+
     pub(crate) fn with_ordering(
         &self,
         positions: crate::ccl::Type,
@@ -388,14 +400,38 @@ impl Requirement {
         !capabilities.iter().any(|c| c.item.may_order_a_loop(vars))
     }
 
-    /// The snapshot of a transaction, which a `with begin():` block supplies to its body.
-    pub fn transaction() -> Requirement {
-        Requirement::plain(Trait::transaction())
+    /// The snapshot of a transaction in the realm `realm`, which a `with begin(realm):` block
+    /// supplies to its body.
+    pub fn transaction_in(realm: &crate::ccl::Type) -> Requirement {
+        debug_assert!(
+            !realm.is_txn(),
+            "a transaction requirement names its realm, not its commit domain"
+        );
+        Self::of_types(Trait::transaction(), vec![realm.clone()])
+    }
+
+    /// The transaction a block whose commit domain is `domain` supplies to its body.
+    pub fn transaction_of_domain(domain: &crate::ccl::Type) -> Requirement {
+        Self::transaction_in(
+            domain
+                .transaction_realm()
+                .expect("a block's domain is a commit domain"),
+        )
+    }
+
+    /// The realm of the transaction this requires, if it requires one.
+    pub fn transaction_realm(&self) -> Option<&crate::ccl::Type> {
+        match &self.operands {
+            RequirementOperands::Types(args) if self.trait_ == Trait::transaction() => {
+                Some(&args[0])
+            }
+            _ => None,
+        }
     }
 
     /// An input from outside the program: opening a source, or a reading.
     pub fn observe_world() -> Requirement {
-        Requirement::plain(Trait::observe_world())
+        Requirement::of_types(Trait::observe_world(), Vec::new())
     }
 
     /// The history of the root cell `x` binds, which the run supplies and a read
@@ -479,6 +515,12 @@ impl Ord for Requirement {
         key(self)
             .cmp(&key(other))
             .then_with(|| self.footprint().cmp(&other.footprint()))
+            .then_with(
+                || match (self.transaction_realm(), other.transaction_realm()) {
+                    (Some(a), Some(b)) if a != b => crate::ccl::ty::cmp_type_for_term(a, b),
+                    _ => std::cmp::Ordering::Equal,
+                },
+            )
             .then_with(|| {
                 self.ordering()
                     .map(|r| r.id)
@@ -906,8 +948,10 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
         theirs
             .causes
             .retain(|e| !names_bound(Capability::Causes(e.clone())));
-        if matches!(expr.node, N::Begin { .. }) {
-            theirs.requires.remove(&Requirement::transaction());
+        if let N::Begin { domain, .. } = &expr.node {
+            theirs
+                .requires
+                .remove(&Requirement::transaction_of_domain(domain));
         }
         if let N::Try { body, handlers } = &expr.node
             && std::ptr::eq(child, &**body)
@@ -1192,10 +1236,11 @@ pub fn of_children(vars: &mut dyn Vars, expr: &crate::ccl::Expr) -> Capabilities
         };
         parts.push((child.capabilities.clone(), catches));
     });
-    Capabilities::of(
-        vars,
-        Children::new(parts, matches!(expr.node, N::Begin { .. })),
-    )
+    let transaction = match &expr.node {
+        N::Begin { domain, .. } => Some(Rc::new(Requirement::transaction_of_domain(domain))),
+        _ => None,
+    };
+    Capabilities::of(vars, Children::new(parts, transaction))
 }
 
 /// What a node whose children's capabilities are `parts` requires and causes, when the node itself
@@ -1203,7 +1248,7 @@ pub fn of_children(vars: &mut dyn Vars, expr: &crate::ccl::Expr) -> Capabilities
 pub fn of_parts_in(vars: &mut dyn Vars, parts: &[&Capabilities]) -> Capabilities {
     let children = Children::new(
         parts.iter().map(|part| ((*part).clone(), None)).collect(),
-        false,
+        None,
     );
     if children.is_pending() {
         Capabilities(Rc::new(Repr::Children(children)))
@@ -2019,8 +2064,8 @@ pub(crate) type ReadValues = HashMap<*const Repr, (Capabilities, CapabilitySet)>
 pub struct Children {
     /// Each part, with the clauses of the `try` whose body it is: what they catch stays out.
     parts: Vec<(Capabilities, Option<Rc<[crate::ccl::Type]>>)>,
-    /// Whether the node is a `with begin():` block, which supplies `Transaction`.
-    begin: bool,
+    /// The transaction requirement the block supplies to its body.
+    transaction: Option<Rc<Requirement>>,
     /// The set the parts union, at the solver and its revision it was read at, as for
     /// [`CapabilityVar::resolved`]. The node holding the union can be shared, and each solver
     /// counts its own facts, so the revision alone names no reading.
@@ -2036,7 +2081,7 @@ pub struct Children {
 /// Equality and hashing read the parts, not what reading them answered.
 impl PartialEq for Children {
     fn eq(&self, other: &Self) -> bool {
-        self.parts == other.parts && self.begin == other.begin
+        self.parts == other.parts && self.transaction == other.transaction
     }
 }
 
@@ -2045,7 +2090,7 @@ impl Eq for Children {}
 impl Hash for Children {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.parts.hash(state);
-        self.begin.hash(state);
+        self.transaction.hash(state);
     }
 }
 
@@ -2071,8 +2116,8 @@ impl Children {
                 set = set.union(vars, &theirs);
             }
         }
-        if self.begin {
-            set.requires.remove(&Requirement::transaction());
+        if let Some(required) = &self.transaction {
+            set.requires.remove(required.as_ref());
         }
         set
     }
@@ -2084,11 +2129,12 @@ impl Children {
                 .iter()
                 .map(|(part, catches)| (f(part), catches.clone()))
                 .collect(),
-            self.begin,
+            self.transaction.clone(),
         )
     }
 
-    /// These parts with what each holds rewritten, the types a part's `try` catches included
+    /// These parts with what each holds rewritten, the types a part's `try` catches and the
+    /// transaction requirement included
     /// ([`crate::ccl::infer::solver::held::HoldsSolverState::rewrite_held`]); `None` where none changed.
     fn rewrite_parts(
         &self,
@@ -2112,13 +2158,21 @@ impl Children {
                 (part, catches)
             })
             .collect();
-        changed.then(|| Children::new(parts, self.begin))
+        let transaction = self.transaction.as_ref().map(|required| {
+            let mut rewritten = (**required).clone();
+            changed |= rewritten.rewrite_held(m);
+            Rc::new(rewritten)
+        });
+        changed.then(|| Children::new(parts, transaction))
     }
 
-    fn new(parts: Vec<(Capabilities, Option<Rc<[crate::ccl::Type]>>)>, begin: bool) -> Self {
+    fn new(
+        parts: Vec<(Capabilities, Option<Rc<[crate::ccl::Type]>>)>,
+        transaction: Option<Rc<Requirement>>,
+    ) -> Self {
         Children {
             parts,
-            begin,
+            transaction,
             read_at: Default::default(),
         }
     }
@@ -4030,7 +4084,7 @@ impl Capabilities {
                 .iter()
                 .map(|(part, catches)| f(part, catches.as_deref()))
                 .collect(),
-            children.begin,
+            children.transaction.clone(),
         ))))
     }
 
@@ -4070,6 +4124,11 @@ impl Requirement {
             );
         }
         let out = self.trait_.to_string();
+        if let Some(realm) = self.transaction_realm()
+            && !realm.is_default_realm()
+        {
+            return format!("{out}({realm})");
+        }
         if let Some(region) = self.footprint() {
             return format!("{out}({region})");
         }
@@ -4525,6 +4584,9 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Capabilities {
                         ty.walk_held(v);
                     }
                 }
+                if let Some(required) = &children.transaction {
+                    required.walk_held(v);
+                }
             }
         }
     }
@@ -4668,7 +4730,12 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
     fn walk_held(&self, v: &mut dyn crate::ccl::infer::solver::held::HeldVisitor) {
         use crate::ccl::infer::solver::held::Held;
         match &self.operands {
-            RequirementOperands::Plain | RequirementOperands::Region(_) => {}
+            RequirementOperands::Types(args) => {
+                for ty in args {
+                    ty.walk_held(v);
+                }
+            }
+            RequirementOperands::Region(_) => {}
             RequirementOperands::Ordering(order) => {
                 v.held(Held::Ordering(self.clone()));
                 if !v.enter_ordering(self) {
@@ -4687,7 +4754,14 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
     }
     fn rewrite_held(&mut self, m: &mut dyn crate::ccl::infer::solver::held::HeldRewriter) -> bool {
         match &mut self.operands {
-            RequirementOperands::Plain | RequirementOperands::Region(_) => false,
+            RequirementOperands::Types(args) => {
+                let mut changed = false;
+                for ty in args {
+                    changed |= ty.rewrite_held(m);
+                }
+                changed
+            }
+            RequirementOperands::Region(_) => false,
             RequirementOperands::Ordering(_) => {
                 if let Some(replaced) = m.ordering(self) {
                     *self = replaced;
@@ -4823,7 +4897,7 @@ mod tests {
         let mut requirements = [
             Requirement::read(x),
             Requirement::observe_world(),
-            Requirement::transaction(),
+            Requirement::transaction_of_domain(&crate::ccl::Type::default_txn_for_tests()),
         ];
         requirements.sort();
         let written: Vec<String> = requirements.iter().map(ToString::to_string).collect();
@@ -4993,6 +5067,35 @@ mod tests {
 
         kind.stamp_data(solver);
         assert!(downstream.resolved(solver).contains(&appended));
+    }
+
+    #[test]
+    fn a_known_set_freshens_its_requirements_type_arguments() {
+        use crate::ccl::infer::solver::scheme::PolyScheme;
+        use crate::ccl::{BaseType, InferVar, Type};
+        let solver = &mut Solver::new();
+        let v = InferVar::fresh(solver, 1);
+        let r = Requirement::transaction_in(&Type::Infer(Rc::clone(&v)));
+        let ty = Type::Fun {
+            binder: crate::ccl::FunBinder::None,
+            fun_kind: crate::ccl::FunKind::Compute,
+            domain: Box::new(Type::Base(BaseType::Int)),
+            codomain: Box::new(Type::Base(BaseType::Int)),
+            capabilities: Capabilities::known(CapabilitySet {
+                requires: BTreeSet::from([r]),
+                ..CapabilitySet::default()
+            }),
+        };
+        let Type::Fun { capabilities, .. } = PolyScheme::poly(0, ty).instantiate(solver, 0) else {
+            panic!("expected a function")
+        };
+        let set = capabilities.known_set().expect("known capabilities");
+        let requirement = set.requires.iter().next().expect("the requirement's copy");
+        let Some(Type::Infer(copy)) = requirement.transaction_realm() else {
+            panic!("expected a quantified variable's copy")
+        };
+        assert!(!Rc::ptr_eq(copy, &v));
+        assert_eq!(copy.level(solver), 0);
     }
 
     #[test]
@@ -5497,11 +5600,12 @@ mod tests {
         );
         assert!(context.holds(solver, &top(Family::Read)));
         assert!(Family::Read.top().holds(solver, &read));
-        assert!(
-            !Family::Read
-                .top()
-                .holds(solver, &Capability::Requires(Requirement::transaction()))
-        );
+        assert!(!Family::Read.top().holds(
+            solver,
+            &Capability::Requires(Requirement::transaction_of_domain(
+                &crate::ccl::Type::default_txn_for_tests()
+            ))
+        ));
         assert!(!effect().holds(solver, &read));
         assert!(!context.holds(solver, &write("x")));
     }

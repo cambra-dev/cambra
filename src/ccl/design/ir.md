@@ -513,11 +513,11 @@ Its decision is the record `{writes: {𝑘: …}, __to_<defer>*}`, each write an
 scheduling belong to the compiled operator, while the node denotes the resulting history record.
 
 `planning::plan_loops` constructs `Transact` from a recognized causal `LetRec` after lambda
-elimination. An induction group has one writer with the accumulator footprint; a transaction
-group can have multiple writers with separate read and write sets. Operator conversion selects
-the position-driven induction store for a concrete iteration domain and the concurrent commit
-store for `Type::Txn`. The node carries the domain so conversion can choose the engine without
-reconstructing it from the writer expressions.
+elimination. An induction group has one writer with the accumulator footprint; a transaction group
+can have multiple writers with separate read and write sets. Operator conversion selects the
+position-driven induction store for a concrete iteration domain and the concurrent commit store for
+a commit domain `Type::Txn(R)`. The node carries the domain so conversion can choose the engine
+without reconstructing it from the writer expressions.
 
 `parameter` is `None` for a top-level `Transact`, whose writers take the snapshot tuple alone. A
 **nested** `Transact`, an inner loop's, sets it to the `(enclosing, position)` pair `lambda_elim`

@@ -92,7 +92,7 @@ for req in order_reqs:
         case `none:
             http.not_found("no such sku")
         case `some(item):
-            with txn = begin():
+            with t = begin():
                 # `req.body.sku` is refined to the SKU type by the enclosing conditional.
                 if reserve(req.body.sku, req.body.qty):
                     price = quote(item, req.body.qty)
@@ -102,7 +102,7 @@ for req in order_reqs:
                         qty = req.body.qty,
                         price = price,
                         discount = item.price * req.body.qty - price,
-                        time = txn::now(),
+                        time = t::now(),
                     )
                     http.ok(str(price))
                 else:
@@ -112,8 +112,8 @@ for req in order_reqs:
 
 # Revenue per SKU, as of this request's own transaction time.
 for req in stats_reqs:
-    with txn = begin():
-        paid = orders.filter(\o -> o.time < txn::now())
+    with t = begin():
+        paid = orders.filter(\o -> o.time < t::now())
         revenue = [key: sum([o.price for o in g])
             for key, g in groupby(paid, \o -> o.sku)]
 

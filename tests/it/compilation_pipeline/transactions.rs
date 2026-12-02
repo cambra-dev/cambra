@@ -3563,11 +3563,14 @@ fn a_cell_loan_is_not_the_cells_history() {
     };
 
     let code = indoc! {"
-        a: Cell(Int) := 0
+        import std::txn
+        type Billing = {}
+        instance txn::Realm(Billing)
+        a: Cell(Int, Billing) := 0
         b: Cell({n: Int}) := (n=0)
         def bump(p: Mut(Int)):
             p += 1
-        with begin():
+        with begin(Billing):
             bump(&a)
         with begin():
             bump(&b.n)
@@ -3577,13 +3580,13 @@ fn a_cell_loan_is_not_the_cells_history() {
     fn check_loans(expr: &Expr, count: &mut usize) {
         if let TypedExprNode::Borrow(place) = &expr.node {
             let (domain, value, _) = expr.ty.history_parts().expect("typed loan");
-            assert_ne!(domain, &Type::Txn, "a loan is not the cell's history");
+            assert!(!domain.is_txn(), "a loan is not the cell's history");
             assert_eq!(value, &Type::Base(BaseType::Int));
             let root = place
                 .root_ty
                 .as_deref()
                 .expect("loan retains its storage root");
-            assert_eq!(root.history_parts().unwrap().0, &Type::Txn);
+            assert!(root.history_parts().unwrap().0.is_txn());
             *count += 1;
         }
         expr.walk_children(|child| check_loans(child, count));
@@ -3666,12 +3669,173 @@ fn a_cell_loan_is_not_the_cells_history() {
     store <: Cell(Int) := 0
     0
 "#}, "exact type")]
-#[case::realm_not_yet_supported(indoc! {r#"
+#[case::unmarked_realm(indoc! {r#"
+    type Other = Int
     store: Cell(Int, Other) := 0
     0
-"#}, "default realm")]
+"#}, "std::txn::Realm")]
+#[case::realm_with_values(indoc! {r#"
+    import std::txn
+    type Other = Int
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
+#[case::realm_of_constructors(indoc! {r#"
+    import std::txn
+    type Other:
+        first
+        second
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
+#[case::realm_of_a_unit_constructor(indoc! {r#"
+    import std::txn
+    type Other:
+        one({})
+    instance txn::Realm(Other)
+    0
+"#}, "declared as the unit type")]
 fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
     check_compile_error(code, expected);
+}
+
+#[test]
+fn named_realm_cells_compile_and_run() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = {}
+            type Audit = {}
+            instance txn::Realm(Billing)
+            instance txn::Realm(Audit)
+            stock: Cell({n: Int, held: Int}, Billing) := (n=0, held=10)
+            log: Cell(Int, Audit) := 0
+            def bump(p: Mut(Int), by: Int):
+                p += by
+            def charge(by: Int) requires Transaction(Billing):
+                bump(&stock.n, by)
+            for n in [1, 2]:
+                with begin(Billing):
+                    charge(n)
+                with begin(Audit):
+                    log += n
+            final = await_final(stock)
+            final.held + final.n * 10 + await_final(log)
+        "},
+        Value::Int(43),
+    );
+}
+
+#[rstest]
+#[case::write("with begin(Audit):\n    stock := 1\n0")]
+#[case::loan("with begin(Audit):\n    bump(&stock)\n0")]
+#[case::valued("with begin(Audit):\n    stock")]
+#[case::declared("with begin(Audit):\n    charge()\n0")]
+#[case::default_block("with begin():\n    stock := 1\n0")]
+#[case::outside_block("charge()\n0")]
+fn named_realm_requires_matching_transaction(#[case] use_cell: &str) {
+    let prefix = indoc! {"
+        import std::txn
+        type Billing = {}
+        type Audit = {}
+        instance txn::Realm(Billing)
+        instance txn::Realm(Audit)
+        stock: Cell(Int, Billing) := 0
+        def bump(p: Mut(Int)):
+            p += 1
+        def charge() requires Transaction(Billing):
+            stock := 1
+    "};
+    check_compile_error(
+        &format!("{prefix}{use_cell}\n"),
+        "requires `Transaction(Billing)`",
+    );
+}
+
+/// The default realm is `std::txn::Default`: naming it is the same realm as naming none, so a
+/// cell declared in it commits through both a `begin(txn::Default)` block and a bare `begin()`.
+#[test]
+fn the_default_realm_is_the_one_std_txn_declares() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            stock: Cell(Int, txn::Default) := 0
+            def add(n: Int) requires Transaction:
+                stock += n
+            with begin(txn::Default):
+                add(2)
+            with begin():
+                stock += 3
+            await_final(stock)
+        "},
+        Value::Int(5),
+    );
+}
+
+#[test]
+fn named_realm_valued_block_reads_the_committed_domain() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Inventory = {}
+            instance txn::Realm(Inventory)
+            stock: Cell(Int, Inventory) := 0
+            current = with begin(Inventory):
+                stock += 2
+                stock
+            current + await_final(stock)
+        "},
+        Value::Int(4),
+    );
+}
+
+/// A declared `WriteCell(*)` names every cell, but a block reaches only its own realm's: each
+/// access requires its cell's `Transaction(R)`, which only that realm's block discharges. So a
+/// top naming another realm's cell neither refuses the block nor joins that cell to its store.
+#[rstest]
+#[case::named_block(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add(n: Int) causes WriteCell(*):
+        stock += n
+    with begin(Inventory):
+        add(1)
+    await_final(stock) + await_final(other)
+"}, 1)]
+#[case::default_block(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add(n: Int) causes WriteCell(*):
+        other += n
+    with begin():
+        add(1)
+    await_final(other) * 10 + await_final(stock)
+"}, 10)]
+#[case::both_realms(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+    stock: Cell(Int, Inventory) := 0
+    other: Cell(Int) := 0
+    def add_stock(n: Int) causes WriteCell(*):
+        stock += n
+    def add_other(n: Int) causes WriteCell(*):
+        other += n
+    for n in [1, 2]:
+        with begin(Inventory):
+            add_stock(n)
+        with begin():
+            add_other(n * 10)
+    await_final(stock) + await_final(other)
+"}, 33)]
+fn a_declared_top_reaches_only_its_blocks_realm(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
 }
 
 /// A transaction's disjoint captured write and explicit loan share one root

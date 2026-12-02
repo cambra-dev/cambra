@@ -1968,9 +1968,9 @@ fn constrain_go_impl(
                 Err(mismatch(solver, lhs, rhs, sl, sr))
             }
         }
-        // `Txn` is a nullary leaf: reflexively equal to itself, incomparable
-        // to every other type (the catch-all `Mismatch` below).
-        (Type::Txn, Type::Txn) => Ok(()),
+        // A commit domain is equal to its own realm's alone, and incomparable to every other
+        // type (the catch-all `Mismatch` below). Its realm is concrete, so equality decides.
+        (Type::Txn(a), Type::Txn(b)) if a == b => Ok(()),
 
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
@@ -3609,7 +3609,7 @@ pub fn extrude(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         // A domain is an index type and extrudes as an invariant argument does; the body at
@@ -4075,6 +4075,11 @@ fn extrude_capability_set(
     cache: &mut ExtrudeCache,
 ) -> crate::ccl::capabilities::CapabilitySet {
     let mut set = set.clone();
+    set.requires = set
+        .requires
+        .iter()
+        .map(|r| extrude_requirement(solver, r, level, cache))
+        .collect();
     set.causes = set
         .causes
         .iter()
@@ -4105,6 +4110,18 @@ fn extrude_capability_set(
         })
         .collect();
     set
+}
+
+fn extrude_requirement(
+    solver: &mut Solver,
+    requirement: &crate::ccl::capabilities::Requirement,
+    level: Level,
+    cache: &mut ExtrudeCache,
+) -> crate::ccl::capabilities::Requirement {
+    if requirement.ordering().is_some() {
+        return requirement.clone();
+    }
+    requirement.map_types(|ty| extrude_invariant(solver, ty, level, cache))
 }
 
 fn extrude_effect(
@@ -4144,7 +4161,9 @@ fn extrude_exclusions(
     exclusions
         .iter()
         .map(|item| match item {
-            Capability::Requires(r) => Capability::Requires(r.clone()),
+            Capability::Requires(r) => {
+                Capability::Requires(extrude_requirement(solver, r, level, cache))
+            }
             Capability::Causes(e) => {
                 Capability::Causes(extrude_effect(solver, e, &[true, false], level, cache))
             }

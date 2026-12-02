@@ -29,6 +29,7 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | `std::hash` | [src/std/hash.cambra](src/std/hash.cambra) | `import std::hash` | SHA-256 and HMAC-SHA-256 in hexadecimal, and an `Int` from SHA-256 |
 | `std::math` | [src/std/math.cambra](src/std/math.cambra) | `import std::math` | `abs`, `sign`, `max_of`, `min_of`, `clamp` and `mod` on `Int`s |
 | `std::time` | [src/std/time.cambra](src/std/time.cambra) | `import std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time |
+| `std::txn` | [src/std/txn.cambra](src/std/txn.cambra) | `import std::txn` | The `Realm` trait and `Default`, the realm of a cell, block or `Transaction` that names none |
 
 - **A module whose top level requires or causes something is run; every other module is imported.**
   Importing asserts that a module is shareable: its top level reads nothing from outside the program
