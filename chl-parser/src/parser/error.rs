@@ -287,6 +287,15 @@ impl ParseErrorInfo {
 // Conversion from chumsky's `Rich` to our `ParseError` (with categorisation)
 // ---------------------------------------------------------------------------
 
+/// The report for a parse that fails at a `->` the grammar did not expect there.
+///
+/// `->` ends a lambda's binders and has no other use, so an unexpected one is a function type,
+/// a `def`'s return type, or a pair, written with another language's arrow.
+pub(crate) const STRAY_ARROW: &str = "`->` only separates a lambda's parameters from its body: \
+                                      write `=>` for a function type `T => U` or a `def`'s return \
+                                      type, and write a pair as `(k, v)`, or as `k: v` in a list \
+                                      or comprehension";
+
 /// Non-overlapping expected-token categories, collapsed only when every member is present.
 /// Partial categories and tokens outside the table remain individual entries.
 /// See `chl-parser/design-chl-parser.md`, "Error message quality".
@@ -348,8 +357,12 @@ const CATEGORIES: &[(&str, &[Token])] = &[
 fn rich_to_info(err: Rich<'_, Token, Span>) -> ParseErrorInfo {
     let span = *err.span();
     let found = err.found().cloned();
+    let expects_arrow = err
+        .expected()
+        .any(|pat| matches!(pat, RichPattern::Token(t) if **t == Token::Arrow));
     let custom = match err.reason() {
         RichReason::Custom(msg) => Some(msg.clone()),
+        _ if found == Some(Token::Arrow) && !expects_arrow => Some(STRAY_ARROW.to_string()),
         _ => None,
     };
 

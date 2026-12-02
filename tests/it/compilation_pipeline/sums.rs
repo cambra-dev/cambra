@@ -309,11 +309,11 @@ fn a_jagged_nested_collection_is_consumed_at_each_rows_own_domain(
 #[timeout(Duration::from_secs(30))]
 #[case::correlated(
     "out << [[sum([y for y in g if y > x]) for x in g] for g in [box([1, 2, 3]), box([4, 5])]]",
-    "[() -> [[5, 3, 0], [5, 0]]]"
+    "[(): [[5, 3, 0], [5, 0]]]"
 )]
 #[case::correlated_over_a_row_filtered_to_empty(
     "out << [[sum([y for y in g if y > x]) for x in g if x > 3] for g in [box([1, 2, 3]), box([4, 5])]]",
-    "[() -> [[], [5, 0]]]"
+    "[(): [[], [5, 0]]]"
 )]
 fn a_comprehension_over_each_jagged_row(#[case] row: &str, #[case] expected: &str) {
     check_sink(
@@ -328,8 +328,7 @@ fn a_comprehension_over_each_jagged_row(#[case] row: &str, #[case] expected: &st
 }
 
 /// A collection per element of each jagged row, each holding the row's elements greater than
-/// the element. It panics in substitution. It answers `[[[1 -> 2, 2 -> 3], [2 -> 3], []], [[1 ->
-/// 5], []]]`.
+/// the element. It panics in substitution. It answers `[[[1: 2, 2: 3], [2: 3], []], [[1: 5], []]]`.
 #[test]
 #[should_panic(
     expected = "Barendregt violation: substitution range mentions binder `Synthetic { kind: Pair"
@@ -340,7 +339,7 @@ fn a_collection_per_element_of_each_jagged_row_not_compiled_yet() {
             out = test_sink()
             out << [[[y for y in g if y > x] for x in g] for g in [box([1, 2, 3]), box([4, 5])]]
         "},
-        "[() -> [[[1 -> 2, 2 -> 3], [2 -> 3], []], [[1 -> 5], []]]]",
+        "[(): [[[1: 2, 2: 3], [2: 3], []], [[1: 5], []]]]",
     );
 }
 
@@ -767,7 +766,7 @@ fn a_match_arm_building_a_list_from_its_payload_is_refused(#[case] scrutinee: &s
             for q in (box([1, 2]) if i > 1 else box([3, 4, 5])):
                 out << q * 10
     "#},
-    "[(_0: 0, _1: 0) -> 30, (_0: 0, _1: 1) -> 40, (_0: 0, _1: 2) -> 50, (_0: 1, _1: 0) -> 10, (_0: 1, _1: 1) -> 20]"
+    "[(_0: 0, _1: 0): 30, (_0: 0, _1: 1): 40, (_0: 0, _1: 2): 50, (_0: 1, _1: 0): 10, (_0: 1, _1: 1): 20]"
 )]
 #[case::same_domain(
     indoc! {r#"
@@ -776,7 +775,7 @@ fn a_match_arm_building_a_list_from_its_payload_is_refused(#[case] scrutinee: &s
             for q in ([1, 2] if i > 1 else [3, 4]):
                 out << q
     "#},
-    "[(_0: 0, _1: 0) -> 3, (_0: 0, _1: 1) -> 4, (_0: 1, _1: 0) -> 1, (_0: 1, _1: 1) -> 2]"
+    "[(_0: 0, _1: 0): 3, (_0: 0, _1: 1): 4, (_0: 1, _1: 0): 1, (_0: 1, _1: 1): 2]"
 )]
 fn a_feed_over_a_conditional_chosen_per_row_is_keyed_by_its_arm(
     #[case] code: &str,
@@ -903,7 +902,7 @@ fn a_group_by_nested_in_a_group_by_over_a_box_comprehension() {
             b = box([1, 2, 3, 4, 5, 6])
             out << [sum([sum(h) for h in groupby(g, \y -> y > 4)]) for g in groupby([x for x in b], \x -> x > 2)]
         "},
-        "[() -> [false -> 3, true -> 18]]",
+        "[(): [false: 3, true: 18]]",
     );
 }
 
@@ -918,7 +917,7 @@ fn a_set_takes_a_comprehension_over_a_box() {
             b = box([1, 2, 2])
             out << set([x for x in b])
         "},
-        "[() -> [1 -> (), 2 -> ()]]",
+        "[(): [1: (), 2: ()]]",
     );
 }
 

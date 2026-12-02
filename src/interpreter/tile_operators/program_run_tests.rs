@@ -381,7 +381,7 @@ fn a_union_written_out_whole() {
             xs = [1, 2, 3]
             out << [x * 2 for x in xs] ++ [7, 8]
         "},
-        "Function [ `0(u0) -> 2, `0(u1) -> 4, `0(u2) -> 6, `1(u0) -> 7, `1(u1) -> 8 ]",
+        "Function [ `0(u0): 2, `0(u1): 4, `0(u2): 6, `1(u0): 7, `1(u1): 8 ]",
         &["Memo"],
     );
 }
@@ -3611,23 +3611,20 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
 #[rstest_log::rstest]
 #[case::a_map(
     "[x * 10 for x in source1()]",
-    "[u0 -> 10, u1 -> 20, u2 -> 30, u3 -> 40, u4 -> 50]"
+    "[u0: 10, u1: 20, u2: 30, u3: 40, u4: 50]"
 )]
-#[case::a_filter(
-    "[x for x in source1() if x != 2]",
-    "[u0 -> 1, u2 -> 3, u3 -> 4, u4 -> 5]"
-)]
+#[case::a_filter("[x for x in source1() if x != 2]", "[u0: 1, u2: 3, u3: 4, u4: 5]")]
 #[case::a_group_by("sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])", "15")]
 #[case::a_sum("sum(source1())", "15")]
 #[case::a_live_product("sum([x * y for x in source1() for y in source1()])", "225")]
 #[case::a_live_static_product("sum([x * y for x in source1() for y in [10, 20]])", "450")]
 #[case::a_static_read(
     "[x + sum([1, 2]) for x in source1()]",
-    "[u0 -> 4, u1 -> 5, u2 -> 6, u3 -> 7, u4 -> 8]"
+    "[u0: 4, u1: 5, u2: 6, u3: 7, u4: 8]"
 )]
 #[case::a_live_read(
     "[x + sum(source1()) for x in source1()]",
-    "[u0 -> 16, u1 -> 17, u2 -> 18, u3 -> 19, u4 -> 20]"
+    "[u0: 16, u1: 17, u2: 18, u3: 19, u4: 20]"
 )]
 #[case::a_loop(indoc! {"
     total := 0
@@ -3658,26 +3655,26 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
 "}, "45")]
 #[case::an_equality_join(
     "[x for x in source1() for y in [2, 4] if x == y]",
-    "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]"
+    "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]"
 )]
 #[case::a_collection_per_row(
     "[[y * x for y in source1()] for x in [1, 2]]",
-    "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]"
+    "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]"
 )]
 #[case::a_record_component(indoc! {"
     r = (n=1, xs=source1())
     r.xs
-"}, "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]")]
+"}, "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]")]
 #[case::a_field_of_a_bound_tuple_row(indoc! {"
     xs = [(x, [y * x for y in source1()]) for x in [1, 2]]
     [p.0 for p in xs]
-"}, "[u0 -> 1, u1 -> 2]")]
+"}, "[u0: 1, u1: 2]")]
 #[case::a_bound_tuple_row(indoc! {"
     xs = [(x, [y * x for y in source1()]) for x in [1, 2]]
     [p.1 for p in xs]
-"}, "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]")]
+"}, "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]")]
 #[case::a_transaction_over_a_concatenation(indoc! {"
     pool: Mut(Int, Txn) := 100
     for r in [x for x in source1()] ++ [5]:
@@ -3758,17 +3755,17 @@ fn one_key_batches_then_empty(batches: u64) -> Vec<Batch> {
 
 /// Main-output packages produce the expected values and a terminal completion statement.
 #[rstest_log::rstest]
-#[case::a_map("[x * 10 for x in source1()]", "[u0 -> 10, u1 -> 20, u2 -> 30]")]
-#[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0 -> 1, u2 -> 3]")]
+#[case::a_map("[x * 10 for x in source1()]", "[u0: 10, u1: 20, u2: 30]")]
+#[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0: 1, u2: 3]")]
 #[case::a_sum("sum(source1())", "6")]
 #[case::a_filter_reading_a_sum(
     "[x for x in source1() if sum([1, 2, 3]) > 5]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3]"
+    "[u0: 1, u1: 2, u2: 3]"
 )]
-#[case::a_map_reading_a_sum("[x + sum([1, 2]) for x in source1()]", "[u0 -> 4, u1 -> 5, u2 -> 6]")]
+#[case::a_map_reading_a_sum("[x + sum([1, 2]) for x in source1()]", "[u0: 4, u1: 5, u2: 6]")]
 #[case::a_filter_reading_a_live_sum(
     "[x for x in source1() if sum(source1()) > 2]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3]"
+    "[u0: 1, u1: 2, u2: 3]"
 )]
 fn the_main_output_delivers_its_complete_value(
     #[case] source: &str,
@@ -4054,7 +4051,7 @@ fn a_sum_over_a_live_source_reading_a_sum_over_it(#[values(1, usize::MAX)] rows:
 #[rstest_log::rstest]
 #[case::a_static_arm_reading_a_sum(
     "[x for x in source1()] ++ [y + sum([10, 20]) for y in [0]]",
-    "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 30]"
+    "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 30]"
 )]
 #[case::a_sum_of_a_static_arm_reading_a_sum(
     "sum([x for x in source1()] ++ [y + sum([10, 20]) for y in [0]])",
@@ -4070,7 +4067,7 @@ fn a_sum_over_a_live_source_reading_a_sum_over_it(#[values(1, usize::MAX)] rows:
         ys = [y * 10 for y in [1, 2]]
         [x for x in source1()] ++ ys
     "},
-    "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, `1(u1) -> 20]"
+    "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, `1(u1): 20]"
 )]
 #[case::a_field_of_a_let_bound_record(
     indoc! {"
@@ -4100,7 +4097,7 @@ fn rendered_in_key_order(value: &Value) -> String {
             entries.sort();
             let entries: Vec<String> = entries
                 .into_iter()
-                .map(|(key, value)| format!("{key} -> {value}"))
+                .map(|(key, value)| format!("{key}: {value}"))
                 .collect();
             format!("[{}]", entries.join(", "))
         }
@@ -4662,30 +4659,30 @@ fn a_writer_over_another_concatenation_with_a_live_source(
 #[case::the_source_first(
     "[x for x in source1()] ++ [5]",
     &[
-        "[`1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `1(u0) -> 5]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 5]",
+        "[`1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `1(u0): 5]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 5]",
     ],
 )]
 #[case::two_live_arms(
     "[x for x in source1()] ++ [x * 10 for x in source1()]",
     &[
         "",
-        "[`0(u0) -> 1, `0(u1) -> 2, `1(u0) -> 10, `1(u1) -> 20]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `1(u0) -> 10, `1(u1) -> 20, \
-          `1(u2) -> 30, `1(u3) -> 40]",
-        "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, \
-          `1(u1) -> 20, `1(u2) -> 30, `1(u3) -> 40, `1(u4) -> 50]",
+        "[`0(u0): 1, `0(u1): 2, `1(u0): 10, `1(u1): 20]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `1(u0): 10, `1(u1): 20, \
+          `1(u2): 30, `1(u3): 40]",
+        "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, \
+          `1(u1): 20, `1(u2): 30, `1(u3): 40, `1(u4): 50]",
     ],
 )]
 #[case::the_list_first(
     "[5] ++ [x for x in source1()]",
     &[
-        "[`0(u0) -> 5]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2, `1(u2) -> 3, `1(u3) -> 4]",
-        "[`0(u0) -> 5, `1(u0) -> 1, `1(u1) -> 2, `1(u2) -> 3, `1(u3) -> 4, `1(u4) -> 5]",
+        "[`0(u0): 5]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2, `1(u2): 3, `1(u3): 4]",
+        "[`0(u0): 5, `1(u0): 1, `1(u1): 2, `1(u2): 3, `1(u3): 4, `1(u4): 5]",
     ],
 )]
 fn a_writer_over_a_concatenation_replies_each_available_item_before_the_source_closes(
@@ -4735,7 +4732,7 @@ fn a_writer_over_a_concatenation_replies_each_available_item_before_the_source_c
 #[case::at_main(indoc! {"
     ys = [y * 10 for y in source1()]
     [x for x in source1()] ++ ys
-"}, "[`0(u0) -> 1, `0(u1) -> 2, `0(u2) -> 3, `0(u3) -> 4, `0(u4) -> 5, `1(u0) -> 10, `1(u1) -> 20, `1(u2) -> 30, `1(u3) -> 40, `1(u4) -> 50]")]
+"}, "[`0(u0): 1, `0(u1): 2, `0(u2): 3, `0(u3): 4, `0(u4): 5, `1(u0): 10, `1(u1): 20, `1(u2): 30, `1(u3): 40, `1(u4): 50]")]
 fn an_arm_of_a_live_concatenation_reading_a_live_map(
     #[case] source: &str,
     #[case] expected: &str,
@@ -5300,12 +5297,12 @@ fn small_morsels_refresh_transaction_sources(
 #[rstest_log::rstest]
 #[case::rows_of_a_list(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]",
-    "[u0 -> 1, u1 -> 2]",
+    "[u0: 1, u1: 2]",
     true
 )]
 #[case::rows_of_a_live_source(
     "xs = [(x, [y * x for y in [1, 2]]) for x in source1()]",
-    "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]",
+    "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]",
     false
 )]
 fn a_plain_field_of_rows_whose_other_field_grows_is_complete_once_held(
@@ -5342,7 +5339,7 @@ fn canonical(value: &Value) -> String {
                 .iter()
                 .map(|binding| {
                     format!(
-                        "{} -> {}",
+                        "{}: {}",
                         canonical(&binding.input),
                         canonical(&binding.output)
                     )
@@ -5372,18 +5369,18 @@ fn canonical(value: &Value) -> String {
 #[case::equality_join(
     "out << [x for x in source1() for y in [2, 4] if x == y]",
     &[
-        "[(_0: u1, _1: u0) -> 2]",
-        "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]",
-        "[(_0: u1, _1: u0) -> 2, (_0: u3, _1: u1) -> 4]",
+        "[(_0: u1, _1: u0): 2]",
+        "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]",
+        "[(_0: u1, _1: u0): 2, (_0: u3, _1: u1): 4]",
     ],
 )]
 #[case::collection_per_row(
     "out << [[y * x for y in source1()] for x in [1, 2]]",
     &[
-        "[u0 -> [u0 -> 1, u1 -> 2], u1 -> [u0 -> 2, u1 -> 4]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4], u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-          u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]",
+        "[u0: [u0: 1, u1: 2], u1: [u0: 2, u1: 4]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4], u1: [u0: 2, u1: 4, u2: 6, u3: 8]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+          u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]",
     ],
 )]
 #[case::record_component(
@@ -5392,9 +5389,9 @@ fn canonical(value: &Value) -> String {
         out << r.xs
     "},
     &[
-        "[u0 -> 1, u1 -> 2]",
-        "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]",
-        "[u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]",
+        "[u0: 1, u1: 2]",
+        "[u0: 1, u1: 2, u2: 3, u3: 4]",
+        "[u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]",
     ],
 )]
 fn a_sink_over_a_widened_live_read_holds_each_delivery_before_the_next(
@@ -5432,7 +5429,7 @@ fn a_sink_over_a_widened_live_read_holds_each_delivery_before_the_next(
 #[rstest_log::rstest]
 #[case::a_concurrent_breaker(
     "out << [sum([y * x for y in source1()]) for x in [1, 2]]",
-    "[u0 -> 15, u1 -> 30]"
+    "[u0: 15, u1: 30]"
 )]
 #[case::an_ordered_store(
     indoc! {"
@@ -5470,31 +5467,31 @@ fn a_live_inner_range_cut_into_morsels_answers_as_a_whole_push(
 #[case::collection_in_a_tuple_row(
     "out << [(x, [y * x for y in source1()]) for x in [1, 2]]",
     &[
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2]), u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4])]",
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]), \
-          u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2]), u1: (_0: 2, _1: [u0: 2, u1: 4])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4]), \
+          u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8])]",
     ],
-    "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]), \
-      u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10])]"
+    "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]), \
+      u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10])]"
 )]
 #[case::a_bound_tuple_row(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]\nout << xs",
     &[
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2]), u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4])]",
-        "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4]), \
-          u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2]), u1: (_0: 2, _1: [u0: 2, u1: 4])]",
+        "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4]), \
+          u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8])]",
     ],
-    "[u0 -> (_0: 1, _1: [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5]), \
-      u1 -> (_0: 2, _1: [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10])]"
+    "[u0: (_0: 1, _1: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5]), \
+      u1: (_0: 2, _1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10])]"
 )]
 #[case::the_collection_field_of_a_bound_tuple_row(
     "xs = [(x, [y * x for y in source1()]) for x in [1, 2]]\nout << [p.1 for p in xs]",
     &[
-        "[u0 -> [u0 -> 1, u1 -> 2], u1 -> [u0 -> 2, u1 -> 4]]",
-        "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4], u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8]]",
+        "[u0: [u0: 1, u1: 2], u1: [u0: 2, u1: 4]]",
+        "[u0: [u0: 1, u1: 2, u2: 3, u3: 4], u1: [u0: 2, u1: 4, u2: 6, u3: 8]]",
     ],
-    "[u0 -> [u0 -> 1, u1 -> 2, u2 -> 3, u3 -> 4, u4 -> 5], \
-      u1 -> [u0 -> 2, u1 -> 4, u2 -> 6, u3 -> 8, u4 -> 10]]"
+    "[u0: [u0: 1, u1: 2, u2: 3, u3: 4, u4: 5], \
+      u1: [u0: 2, u1: 4, u2: 6, u3: 8, u4: 10]]"
 )]
 fn a_sink_over_live_tuple_rows_writes_each_delivery_before_the_source_closes(
     #[case] body: &str,
@@ -5553,7 +5550,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let one = written(1);
     assert_eq!(
         one.to_string(),
-        r#"Function [ {u0, "a"} -> 1, {u0, "b"} -> 2, {u1, "a"} -> 1, {u1, "b"} -> 2 ]"#
+        r#"Function [ {u0, "a"}: 1, {u0, "b"}: 2, {u1, "a"}: 1, {u1, "b"}: 2 ]"#
     );
     for workers in [2, 4] {
         assert_eq!(written(workers), one, "{workers} workers");

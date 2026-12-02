@@ -3,7 +3,7 @@
 # Shows: records, variant tags, `map`, an `Option` lookup, a nominal type with a method, a refined
 # parameter, a join, `groupby` and a generator.
 #
-# Result: (by_customer: Function [ "ada" -> 1215, "bo" -> 1500, "cy" -> 0 ], largest: 1500)
+# Result: (by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)
 
 # A record value is `(field=value)`. Braces are type syntax only: `{name: String}` is the type of
 # `(name="ada")`. A tag (`gold) is a variant arm; it needs no declaration.

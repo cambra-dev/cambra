@@ -3599,7 +3599,7 @@ impl Interp {
         })
     }
 
-    /// Walk a comprehension's clauses, collecting `key -> element` for each surviving
+    /// Walk a comprehension's clauses, collecting `(key, element)` for each surviving
     /// binding. The key is the position the element came from — the tuple of positions
     /// under several `for` clauses — so a filter keeps the positions of its survivors
     /// rather than renumbering them.
@@ -3845,7 +3845,7 @@ mod tests {
             out = test_sink()
             out << take(10)
         "});
-        assert_eq!(v.to_string(), "[() -> 90]");
+        assert_eq!(v.to_string(), "[(): 90]");
     }
 
     #[test]
@@ -3932,7 +3932,7 @@ mod tests {
                 b::sum(a) + f(a)
             out << twice(M::new(0))
         "#});
-        assert_eq!(v.to_string(), "[() -> 24]");
+        assert_eq!(v.to_string(), "[(): 24]");
         let refused = run(indoc! {r#"
             out = test_sink()
             type M = Int
@@ -4003,7 +4003,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: 6, _1: 12, _2: 7, _3: 0, _4: 102)]"
+            "[(): (_0: 6, _1: 12, _2: 7, _3: 0, _4: 102)]"
         );
     }
 
@@ -4031,7 +4031,7 @@ mod tests {
             o = One::new(One::new(Circle::new(1)))
             out << (summon(Area(_))::area(o), summon(Area(_))::twice(Circle::new(4)))
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 8)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 8)]");
     }
 
     /// Instances of one nominal type at different arguments: the arguments are read off the
@@ -4067,7 +4067,7 @@ mod tests {
                 summon(Describe(_))::code(Bag::bag([True]))
             )
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 2, _2: 3, _3: 5)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 2, _2: 3, _3: 5)]");
     }
 
     /// A type variable standing as a whole operand admits any value, so its method is every
@@ -4087,7 +4087,7 @@ mod tests {
                     summon(Scales(_, _))::scale(v, f)
             out << summon(Scales(_, _))::times(3, Vec2::new((1, 2))).extract().1
         "#});
-        assert_eq!(v.to_string(), "[() -> 6]");
+        assert_eq!(v.to_string(), "[(): 6]");
     }
 
     /// An arithmetic operator on nominal values calls its instance's function, and a
@@ -4112,7 +4112,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: 3, _1: -3, _2: true, _3: false, _4: 9)]"
+            "[(): (_0: 3, _1: -3, _2: true, _3: false, _4: 9)]"
         );
     }
 
@@ -4135,7 +4135,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> (_0: true, _1: \"a\", _2: true, _3: true)]"
+            "[(): (_0: true, _1: \"a\", _2: true, _3: true)]"
         );
     }
 
@@ -4157,7 +4157,7 @@ mod tests {
                     2
             out << (summon(Area(_))::area(Circle::new(2)), summon(Area(_))::area(Square::new(3)))
         "#});
-        assert_eq!(v.to_string(), "[() -> (_0: 1, _1: 2)]");
+        assert_eq!(v.to_string(), "[(): (_0: 1, _1: 2)]");
     }
 
     #[test]
@@ -4166,7 +4166,7 @@ mod tests {
             out = test_sink()
             out << 2 ** 10 + 0 ** 0 + (-3) ** 3
         "#});
-        assert_eq!(v.to_string(), "[() -> 998]");
+        assert_eq!(v.to_string(), "[(): 998]");
         let e = refused(indoc! {r#"
             out = test_sink()
             out << 2 ** 64
@@ -4190,7 +4190,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(0) -> 11, `out<<(1) -> 22, `out<<#1(()) -> 50]"
+            "[`out<<(0): 11, `out<<(1): 22, `out<<#1(()): 50]"
         );
     }
 
@@ -4238,7 +4238,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(()) -> 9, `out<<#1(()) -> 12, `out<<#2(()) -> 15]"
+            "[`out<<(()): 9, `out<<#1(()): 12, `out<<#2(()): 15]"
         );
     }
 
@@ -4253,7 +4253,7 @@ mod tests {
                 total += c
             out << total
         "#});
-        assert_eq!(v.to_string(), "[() -> 7]");
+        assert_eq!(v.to_string(), "[(): 7]");
     }
 
     /// A tuple pattern binds each name to its position, reading every element before any name
@@ -4266,7 +4266,7 @@ mod tests {
             b, a = (a, b)
             out << a * 100 + b * 10 + c
         "#});
-        assert_eq!(v.to_string(), "[() -> 213]");
+        assert_eq!(v.to_string(), "[(): 213]");
         let e = refused(indoc! {r#"
             out = test_sink()
             a, b = (1, 2, 3)
@@ -4287,7 +4287,7 @@ mod tests {
             (Price::new(p), q) = (Price::new(3), 4)
             out << p * 10 + q
         "#});
-        assert_eq!(v.to_string(), "[() -> 34]");
+        assert_eq!(v.to_string(), "[(): 34]");
     }
 
     /// An exponent past `u32` still has a value where the power does not overflow.
@@ -4297,7 +4297,7 @@ mod tests {
             out = test_sink()
             out << 1 ** 5000000000 + (-1) ** 5000000001 + 0 ** 5000000000
         "#});
-        assert_eq!(v.to_string(), "[() -> 0]");
+        assert_eq!(v.to_string(), "[(): 0]");
     }
 
     #[test]
@@ -4317,8 +4317,8 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[() -> [(_0: 0, _1: 0) -> 11, (_0: 0, _1: 1) -> 12, \
-             (_0: 1, _1: 0) -> 21, (_0: 1, _1: 1) -> 22]]"
+            "[(): [(_0: 0, _1: 0): 11, (_0: 0, _1: 1): 12, \
+             (_0: 1, _1: 0): 21, (_0: 1, _1: 1): 22]]"
         );
     }
 
@@ -4354,7 +4354,7 @@ mod tests {
             if 1 > 2:
                 out << 2
         "#});
-        assert_eq!(v.to_string(), "[`out<<(()) -> 1]");
+        assert_eq!(v.to_string(), "[`out<<(()): 1]");
     }
 
     #[test]
@@ -4396,7 +4396,7 @@ mod tests {
         "});
         assert_eq!(
             got.to_string(),
-            "[`out<<(()) -> 20, `out<<#1(()) -> 90, `y.out<<(0) -> 90]"
+            "[`out<<(()): 20, `out<<#1(()): 90, `y.out<<(0): 90]"
         );
     }
 
@@ -4445,7 +4445,7 @@ mod tests {
         "#});
         assert_eq!(
             v.to_string(),
-            "[`out<<(()) -> 1, `out<<#1(()) -> 3, `y.out<<(()) -> 2]"
+            "[`out<<(()): 1, `out<<#1(()): 3, `y.out<<(()): 2]"
         );
     }
 
@@ -4505,7 +4505,7 @@ mod tests {
                 t := t * 10
                 out << t
         "#});
-        assert_eq!(v.to_string(), "[\"a\" -> 20, \"b\" -> 10]");
+        assert_eq!(v.to_string(), "[\"a\": 20, \"b\": 10]");
     }
 
     /// Integer keys run in ascending order whatever order the entries were written in, so two
@@ -4521,8 +4521,8 @@ mod tests {
                 out << acc
             "#}
         };
-        assert_eq!(out(&program("(2, 6), (1, 5)")).to_string(), "[() -> 56]");
-        assert_eq!(out(&program("(1, 5), (2, 6)")).to_string(), "[() -> 56]");
+        assert_eq!(out(&program("(2, 6), (1, 5)")).to_string(), "[(): 56]");
+        assert_eq!(out(&program("(1, 5), (2, 6)")).to_string(), "[(): 56]");
     }
 
     /// A declaration opens a channel each time it runs: one per call and one per iteration,
@@ -4545,7 +4545,7 @@ mod tests {
         "#};
         assert_eq!(
             out(program).to_string(),
-            "[`out<<(0) -> 111, `out<<(1) -> 122, `out<<#1(()) -> 70]"
+            "[`out<<(0): 111, `out<<(1): 122, `out<<#1(()): 70]"
         );
     }
 
@@ -4564,7 +4564,7 @@ mod tests {
             out = test_sink()
             out << f(3)
         "#});
-        assert_eq!(v.to_string(), "[() -> 1]");
+        assert_eq!(v.to_string(), "[(): 1]");
     }
 
     /// A feed reached through two calls of one function is two sites, so the channel is the
@@ -4580,7 +4580,7 @@ mod tests {
             out = test_sink()
             out << sum(h)
         "#});
-        assert_eq!(v.to_string(), "[() -> 7]");
+        assert_eq!(v.to_string(), "[(): 7]");
     }
 
     /// A feed that never runs adds nothing, so a read before it sees the whole collection.
@@ -4593,7 +4593,7 @@ mod tests {
             if 1 > 2:
                 ch << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 0]");
+        assert_eq!(v.to_string(), "[(): 0]");
     }
 
     /// The first block writes `pool` through a call.
@@ -4623,7 +4623,7 @@ mod tests {
             out << sum(ch)
             ch <<= [1, 2]
         "#});
-        assert_eq!(v.to_string(), "[() -> 3]");
+        assert_eq!(v.to_string(), "[(): 3]");
     }
 
     #[test]
@@ -4635,7 +4635,7 @@ mod tests {
             for x in [1, 2, 3]:
                 ch << x
         "#});
-        assert_eq!(v.to_string(), "[() -> 6]");
+        assert_eq!(v.to_string(), "[(): 6]");
     }
 
     /// The feed runs when `push` is called, after the read, and is part of what the read
@@ -4651,7 +4651,7 @@ mod tests {
             out << sum(ch)
             out << push(5)
         "#});
-        assert_eq!(v.to_string(), "[`out<<(()) -> 5, `out<<#1(()) -> 0]");
+        assert_eq!(v.to_string(), "[`out<<(()): 5, `out<<#1(()): 0]");
     }
 
     /// A channel whose contents depend on a read of itself has no one answer: any `n` solves
@@ -4707,7 +4707,7 @@ mod tests {
             b << x
             a << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 5]");
+        assert_eq!(v.to_string(), "[(): 5]");
     }
 
     /// Whether the branch writes `x` depends on a read of `ch`, which is fed later; the read of
@@ -4723,7 +4723,7 @@ mod tests {
             out << x
             ch << 5
         "#});
-        assert_eq!(v.to_string(), "[() -> 10]");
+        assert_eq!(v.to_string(), "[(): 10]");
     }
 
     #[test]
@@ -4738,7 +4738,7 @@ mod tests {
             out = test_sink()
             out << n
         "#});
-        assert_eq!(v.to_string(), "[() -> 3]");
+        assert_eq!(v.to_string(), "[(): 3]");
     }
 
     #[test]
@@ -4778,7 +4778,7 @@ mod tests {
             out = test_sink()
             out << f(0)
         "#});
-        assert_eq!(v.to_string(), "[() -> 1]");
+        assert_eq!(v.to_string(), "[(): 1]");
     }
 
     #[test]

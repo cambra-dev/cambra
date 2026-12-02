@@ -1344,8 +1344,8 @@ A parameter may state its type, `\x: T -> body` or `\x <: T -> body`, as a `def`
 does (§4.1), refinements included: an argument outside it is refused at the call. The annotation
 ends at the `->` that ends the binder list, so a function type in it is parenthesised,
 `\f: (Int => Int) -> f(1)`. In a type, a lambda is a family
-([Family parameters](#family-parameters)). `\x -> x -> 1` (a lambda returning a pair, §2.4) is
-unambiguous: the first `->` closes the binder list, and the rest is the body.
+([Family parameters](#family-parameters)). A lambda returning a pair writes an ordinary tuple,
+`\x -> (x, 1)`.
 
 A capitalized lambda binder is an error. A capitalized name is a type, bound only by an alias
 ([6.7 Type-alias statements](#67-type-alias-statements)), a `def`'s type parameter, or a

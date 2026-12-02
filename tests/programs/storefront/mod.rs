@@ -102,7 +102,7 @@
 //! refuses them.
 //!
 //! `/stats`'s rollup shape is pinned by `entry_pair_rollup_from_the_storefront` in
-//! `tests/it/chl_parser_roundtrip.rs`. The `found '->'` exclusion checks that the parser
+//! `tests/it/chl_parser_roundtrip.rs`. The two `->` exclusions check that the parser
 //! accepts the lambda separators in these files. The rollup still needs entry iteration:
 //! `for key, g in groupby(…)` binds a pair only once a keyed collection iterates entries
 //! (`src/ccl/design/collections.md`, "Telling `Set` and `Map` apart [Decided]").
@@ -111,6 +111,9 @@ use super::common::expect_compile_error_past;
 
 #[test]
 fn storefront_currently_blocked_in_the_front_end() {
-    expect_compile_error_past(include_str!("v0.cambra"), "found 'in'", "found '->'");
-    expect_compile_error_past(include_str!("v1.cambra"), "found 'in'", "found '->'");
+    for program in [include_str!("v0.cambra"), include_str!("v1.cambra")] {
+        for cleared in ["found '->'", "write `=>` for a function type"] {
+            expect_compile_error_past(program, "found 'in'", cleared);
+        }
+    }
 }

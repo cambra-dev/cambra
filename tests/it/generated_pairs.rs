@@ -1867,7 +1867,7 @@ fn shape(v: &Value) -> String {
             let entries: std::collections::BTreeSet<String> = c
                 .entries()
                 .iter()
-                .map(|(k, v)| format!("{} -> {}", shape(k), shape(v)))
+                .map(|(k, v)| format!("{}: {}", shape(k), shape(v)))
                 .collect();
             format!("[{}]", entries.into_iter().collect::<Vec<_>>().join(", "))
         }

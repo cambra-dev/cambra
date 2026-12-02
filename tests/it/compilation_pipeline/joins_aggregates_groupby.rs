@@ -302,7 +302,7 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
     assert_eq!(got, expected, "keyed entries");
 }
 
-// The arrow cases spell with `k -> v` what the parenthesised cases spell with `(k, v)`:
+// The entry cases spell with `k: v` what the parenthesised cases spell with `(k, v)`:
 // the entry pair is the two-tuple (`docs/chl-spec.md`, "2.4 Atoms"), so both reach `map`
 // as the same list and nothing below the parser reads them differently.
 #[rstest]
@@ -360,7 +360,7 @@ fn a_set_nested_as_a_comprehension_source_is_driven(#[case] code: &str, #[case] 
 // variables in the domain's lambda bodies (`Subst::under_binder` sees no binder behind a
 // variable). They later resolve to types naming the binder, so the feed's type names it outside
 // its scope. A literal's error then panics while its types are respelled. Expected:
-// `[() -> [() -> ()]]` for both.
+// `[(): [(): ()]]` for both.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
 #[should_panic(expected = "Barendregt violation")]
@@ -370,7 +370,7 @@ fn a_set_of_a_literal_s_set_fed_to_a_sink_does_not_compile_yet() {
             out = test_sink()
             out << set(set([1, 2, 2, 3]))
         "#},
-        "[() -> [() -> ()]]",
+        "[(): [(): ()]]",
     );
 }
 
@@ -385,7 +385,7 @@ fn a_set_of_a_named_set_fed_to_a_sink_does_not_compile_yet() {
             t = [1, 2, 2, 3]
             out << set(set(t))
         "#},
-        "[() -> [() -> ()]]",
+        "[(): [(): ()]]",
     );
 }
 
@@ -1662,13 +1662,13 @@ fn a_filtered_per_group_aggregate_in_a_product_keeps_its_filter(
 #[rstest]
 #[case::in_a_tuple(
     "(sum([z for z in g if z > 1]), sum(g))",
-    "[() -> [(_0: 5, _1: 6), (_0: 15, _1: 15)]]"
+    "[(): [(_0: 5, _1: 6), (_0: 15, _1: 15)]]"
 )]
-#[case::added_to_the_unfiltered_sum("sum([z for z in g if z > 1]) + sum(g)", "[() -> [11, 30]]")]
-#[case::added_to_the_maximum("sum([z for z in g if z > 1]) + max(g)", "[() -> [8, 21]]")]
+#[case::added_to_the_unfiltered_sum("sum([z for z in g if z > 1]) + sum(g)", "[(): [11, 30]]")]
+#[case::added_to_the_maximum("sum([z for z in g if z > 1]) + max(g)", "[(): [8, 21]]")]
 #[case::a_collection_in_a_tuple(
     "([z for z in g if z > 1], sum(g))",
-    "[() -> [(_0: [1 -> 2, 2 -> 3], _1: 6), (_0: [4, 5, 6], _1: 15)]]"
+    "[(): [(_0: [1: 2, 2: 3], _1: 6), (_0: [4, 5, 6], _1: 15)]]"
 )]
 fn a_filtered_comprehension_beside_another_over_each_row_keeps_its_filter(
     #[case] row: &str,
@@ -1761,43 +1761,43 @@ fn a_group_by_in_a_guard(#[case] program: &str) {
 #[rstest]
 #[case::filtered(
     r"out << [[y for y in g if y > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 2], [2 -> 3, 3 -> 4, 4 -> 5], [5 -> 6, 6 -> 7, 7 -> 8]]]"
+    "[(): [[1: 2], [2: 3, 3: 4, 4: 5], [5: 6, 6: 7, 7: 8]]]"
 )]
 #[case::filtered_beside_the_sum(
     r"out << [([y for y in g if y > 1], sum(g)) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [(_0: [1 -> 2], _1: 3), (_0: [2 -> 3, 3 -> 4, 4 -> 5], _1: 12), (_0: [5 -> 6, 6 -> 7, 7 -> 8], _1: 21)]]"
+    "[(): [(_0: [1: 2], _1: 3), (_0: [2: 3, 3: 4, 4: 5], _1: 12), (_0: [5: 6, 6: 7, 7: 8], _1: 21)]]"
 )]
 #[case::summed_per_element(
     r"out << [[sum([y for y in g]) for x in g] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[3, 3], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[3, 3], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::summed_per_filtered_element(
     r"out << [[sum([y for y in g]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 3], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[1: 3], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::correlated(
     r"out << [[sum([y for y in g if y > x]) for x in g] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[2, 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[2, 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::correlated_over_filtered_elements(
     r"out << [[sum([y for y in g if y > x]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::summed_per_element_of_a_group_filtered_to_empty(
     r"out << [[sum([y for y in g]) for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 12, 3 -> 12, 4 -> 12], [5 -> 21, 6 -> 21, 7 -> 21]]]"
+    "[(): [[], [2: 12, 3: 12, 4: 12], [5: 21, 6: 21, 7: 21]]]"
 )]
 #[case::correlated_over_a_group_filtered_to_empty(
     r"out << [[sum([y for y in g if y > x]) for x in g if x > 2] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::reading_only_the_filtered_element(
     r"out << [[sum([x for y in g]) for x in g if x > 1] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 4], [2 -> 9, 3 -> 12, 4 -> 15], [5 -> 18, 6 -> 21, 7 -> 24]]]"
+    "[(): [[1: 4], [2: 9, 3: 12, 4: 15], [5: 18, 6: 21, 7: 24]]]"
 )]
 #[case::reading_only_the_element_beside_a_record_field(
     r"out << [[sum([x for y in r.g]) for x in [1, 2]] for r in [(g=g, n=1) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]]",
-    "[() -> [[2, 4], [3, 6], [3, 6]]]"
+    "[(): [[2, 4], [3, 6], [3, 6]]]"
 )]
 fn a_comprehension_over_each_group_of_a_group_by(#[case] row: &str, #[case] expected: &str) {
     check_sink(
@@ -1822,7 +1822,7 @@ fn a_comprehension_reading_only_the_element_under_a_further_level() {
             out = test_sink()
             out << [[[sum([x for y in g]) for x in g if x > 1] for z in [1]] for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]
         "},
-        "[() -> [[[1 -> 4]], [[2 -> 9, 3 -> 12, 4 -> 15]], [[5 -> 18, 6 -> 21, 7 -> 24]]]]",
+        "[(): [[[1: 4]], [[2: 9, 3: 12, 4: 15]], [[5: 18, 6: 21, 7: 24]]]]",
     );
 }
 
@@ -1853,20 +1853,20 @@ fn a_group_by_held_twice_is_iterated(#[case] program: &str, #[case] expected: Va
 #[case::a_filter_reading_the_element(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> sum([z for z in [1, 2, 3] if z > e]))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_conditional_on_the_element(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> (e if e > 1 else 0))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_union(indoc! {r#"
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> sum([1, 2] ++ [3, 4]))])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::a_conditional_collection(indoc! {r#"
     c: Bool = True
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 2, 3, 4], \e -> e // sum(box([1, 2]) if c else box([3, 4, 5])))])
-"#}, "[() -> 10]")]
+"#}, "[(): 10]")]
 #[case::a_filter_in_the_key_reads_the_binder(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:

@@ -645,7 +645,7 @@ possible errors were discovered. Regressions include `multiple_parse_errors_all_
 
 `ParseErrorInfo` owns source-independent diagnostic data: a primary span, optional custom
 message, found token, categorized expected entries, and context labels with spans.
-Four mechanisms construct that information:
+Five mechanisms construct that information:
 
 1. `Token::Display` supplies source-like token names, such as `(` or `integer literal`,
    rather than enum debug names.
@@ -654,6 +654,10 @@ Four mechanisms construct that information:
 3. `rich_to_info` collapses complete expected-token categories from `CATEGORIES`.
 4. A validation rule can emit `Rich::custom`. Its message replaces the derived
    found/expected text in both single-line and source-context rendering.
+5. `rich_to_info` gives a failure at a `->` that the expected set lacks the custom message
+   `STRAY_ARROW`. That message names `=>` for function and return types, and `(k, v)` or `k: v`
+   for pairs. `->` ends a lambda's binders and has no other use. The grammar has no production
+   for a misplaced arrow, so expected sets never list `->` outside a lambda.
 
 The labeled productions include atoms and the outer expression choice (`expression`),
 attribute/lambda names (`identifier`), function and parameter names, the block opener

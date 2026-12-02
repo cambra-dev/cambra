@@ -92,7 +92,7 @@ use super::panic_message::panic_message;
 /// brief:
 /// - Scalars: `10`, `"hello"`, `true`, `()`.
 /// - Lists (sequential-UInt-domain functions): `Function [ a, b, c ]`.
-/// - GroupBy-style maps: `Function [ k0 -> v0, k1 -> v1 ]`, sorted by key.
+/// - GroupBy-style maps: `Function [ k0: v0, k1: v1 ]`, sorted by key.
 /// - Joins (Record-domain functions): `Function [ r0, r1, … ]`, sorted by
 ///   the codomain record's natural order (alphabetical fields).
 pub fn expect_scalar(source: &str, expected: &str) {
@@ -288,7 +288,7 @@ fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
 /// - `Tile::DataFunction` with a scalar or record codomain →
 ///   `Function [ … ]`.  The list contents depend on the domain shape:
 ///   - Sequential UInt domain (plain list): `[v0, v1, …]` in domain order.
-///   - Scalar non-sequential domain (GroupBy key column): `[k -> v, …]`
+///   - Scalar non-sequential domain (GroupBy key column): `[k: v, …]`
 ///     sorted by key.  GroupBy emits in HashMap iteration order, which
 ///     varies run-to-run.
 ///   - Record domain (synthetic join cross-product index, opaque to the

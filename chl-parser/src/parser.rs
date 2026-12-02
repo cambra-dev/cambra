@@ -4121,12 +4121,44 @@ mod tests {
 
     #[test]
     fn pair_arrows_are_refused() {
-        for expr in ["a -> b", "[a -> b]", r"\x -> x -> 1"] {
-            assert!(parse_expr(expr).into_result().is_err(), "parsed {expr}");
+        let named_once = |src: &str, errors: Vec<ParseError>| {
+            let messages: Vec<String> = errors
+                .iter()
+                .map(|error| match error {
+                    ParseError::Parse(info) => info.message(),
+                    ParseError::Lex(error) => format!("lex error: {error}"),
+                })
+                .collect();
+            assert_eq!(messages, [STRAY_ARROW], "{src}");
+        };
+        for expr in [
+            "a -> b",
+            "a -> b -> c",
+            "[a -> b]",
+            "[1: 2, 3 -> 4]",
+            r"\x -> x -> 1",
+            r#"["inc" -> \x -> x + 1]"#,
+        ] {
+            named_once(expr, parse_expr(expr).into_result().expect_err(expr));
         }
-        for src in ["for a -> b in m: pass", "[a for a -> b in m]"] {
-            assert!(parse_mod(src).into_result().is_err(), "parsed {src}");
+        for src in [
+            "for a -> b in m:\n    a\n",
+            "[a for a -> b in m]\n",
+            "f: (Int -> Int) = \\x -> x\n",
+            "def f(g: Int -> Int):\n    g(1)\n",
+            "def f(x: Int) -> Int:\n    x\n",
+        ] {
+            named_once(src, parse_mod(src).into_result().expect_err(src));
         }
+    }
+
+    /// A lambda parameter's annotation ends at the arrow that ends the binders.
+    #[test]
+    fn a_lambda_arrow_after_a_typed_parameter_ends_the_binders() {
+        let Expr::Lambda { params, .. } = parse_e(r"\x: Int -> x").node else {
+            panic!("expected a Lambda");
+        };
+        assert!(params[0].annotation.is_some());
     }
 
     fn parse_m(src: &str) -> Module {

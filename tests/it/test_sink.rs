@@ -60,7 +60,7 @@ fn a_scalar_feed_is_one_contribution_keyed_by_unit() {
         out = test_sink()
         out << 1 + 2
     "#});
-    assert_eq!(format!("{}", v.expect("a value")), "Function [ () -> 3 ]");
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): 3 ]");
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn reading_a_sink_feed_leaves_its_registered_output_writable() {
         moved = packet.channel
         out << packet.label
     "#});
-    assert_eq!(value.expect("a value").to_string(), "Function [ () -> 7 ]");
+    assert_eq!(value.expect("a value").to_string(), "Function [ (): 7 ]");
 }
 
 /// A collection fed at a site that does not iterate is one contribution keyed by unit, holding
@@ -85,7 +85,7 @@ fn a_collection_feed_is_one_contribution_keyed_by_unit() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ 2, 4, 6 ] ]"
+        "Function [ (): Function [ 2, 4, 6 ] ]"
     );
 }
 
@@ -104,7 +104,7 @@ fn two_sinks_are_observed_independently() {
         .into_iter()
         .map(|v| format!("{}", v.expect("a value")))
         .collect();
-    assert_eq!(rendered, ["Function [ () -> 1 ]", "Function [ () -> 2 ]"]);
+    assert_eq!(rendered, ["Function [ (): 1 ]", "Function [ (): 2 ]"]);
 }
 
 /// A sink nobody wrote and an empty collection must not read alike: a registered sink the
@@ -121,7 +121,7 @@ fn an_unwritten_sink_says_so_rather_than_answering_empty() {
     assert_eq!(observed[0], Err(SinkReadError::NothingWritten));
     assert_eq!(
         format!("{}", observed[1].clone().expect("a value")),
-        "Function [ () -> Function [  ] ]"
+        "Function [ (): Function [  ] ]"
     );
 }
 
@@ -135,7 +135,7 @@ fn a_filtered_collection_keeps_the_keys_of_its_survivors() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ u2 -> 3, u3 -> 4 ] ]"
+        "Function [ (): Function [ u2: 3, u3: 4 ] ]"
     );
 }
 
@@ -152,7 +152,7 @@ fn a_record_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> {a: 1, b: 2} ]"
+        "Function [ (): {a: 1, b: 2} ]"
     );
 }
 
@@ -164,7 +164,7 @@ fn a_collection_of_records() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ {id: 1, sq: 1}, {id: 2, sq: 4} ] ]"
+        "Function [ (): Function [ {id: 1, sq: 1}, {id: 2, sq: 4} ] ]"
     );
 }
 
@@ -178,7 +178,7 @@ fn a_record_holding_a_collection() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> {n: 3, xs: Function [ 1, 2 ]} ]"
+        "Function [ (): {n: 3, xs: Function [ 1, 2 ]} ]"
     );
 }
 
@@ -192,7 +192,7 @@ fn a_collection_of_collections() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [ Function [ 1, 2 ], Function [ 2, 4 ] ] ]"
+        "Function [ (): Function [ Function [ 1, 2 ], Function [ 2, 4 ] ] ]"
     );
 }
 
@@ -205,7 +205,7 @@ fn an_empty_collection_is_a_value() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> Function [  ] ]"
+        "Function [ (): Function [  ] ]"
     );
 }
 
@@ -217,7 +217,7 @@ fn a_string_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        r#"Function [ () -> "hi" ]"#
+        r#"Function [ (): "hi" ]"#
     );
 }
 
@@ -227,10 +227,7 @@ fn a_bool_feed() {
         out = test_sink()
         out << 1 < 2
     "#});
-    assert_eq!(
-        format!("{}", v.expect("a value")),
-        "Function [ () -> true ]"
-    );
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): true ]");
 }
 
 /// One contribution per iteration, keyed by the loop's index — the shape a handler loop
@@ -256,7 +253,7 @@ fn a_variant_feed() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ () -> `some(1) ]"
+        "Function [ (): `some(1) ]"
     );
 }
 
@@ -581,12 +578,12 @@ fn a_sink_accumulates_across_a_reload() {
     };
     let mut bindings: Vec<String> = bindings
         .iter()
-        .map(|b| format!("{} -> {}", b.input, b.output))
+        .map(|b| format!("({}, {})", b.input, b.output))
         .collect();
     bindings.sort();
     assert_eq!(
         bindings,
-        ["u0 -> 10", "u1 -> 20", "u2 -> 300", "u3 -> 400"],
+        ["(u0, 10)", "(u1, 20)", "(u2, 300)", "(u3, 400)"],
         "the sink holds v1's writes and then v2's"
     );
 }
@@ -688,7 +685,7 @@ fn a_sink_below_a_type_alias_is_read() {
         x: Small = 3
         out << x
     "#});
-    assert_eq!(format!("{}", v.expect("a value")), "Function [ () -> 3 ]");
+    assert_eq!(format!("{}", v.expect("a value")), "Function [ (): 3 ]");
 }
 
 /// A `LiveProgram` run that unwinds puts each branch's `main` producer back into its branch, where

@@ -656,7 +656,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
             except Int as e:
                 out << e
         "},
-        "[`out<<#1(()) -> 7]",
+        "[`out<<#1(()): 7]",
     );
 }
 
@@ -1192,8 +1192,8 @@ fn escaping_a_reading_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 110, `got.d.out<<(2) -> 105, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 110, `got.d.out<<(2): 105, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
@@ -1221,8 +1221,8 @@ fn escaping_a_block_sends_no_output() {
                         0 - e
                 out << got
         "},
-        "[`got.d.out<<(0) -> 90, `got.d.out<<(2) -> 85, `out<<(0) -> 10, `out<<(1) -> -20, \
-         `out<<(2) -> 5]",
+        "[`got.d.out<<(0): 90, `got.d.out<<(2): 85, `out<<(0): 10, `out<<(1): -20, \
+         `out<<(2): 5]",
     );
 }
 
@@ -1238,7 +1238,7 @@ fn escaping_a_block_sends_no_output() {
                 check(r)
         except Int as e:
             out << e
-"}, "[1 -> 20]")]
+"}, "[1: 20]")]
 #[case::a_clause_and_the_value_both_feed(indoc! {"
     for r in [10, 20, 5]:
         try:
@@ -1249,7 +1249,7 @@ fn escaping_a_block_sends_no_output() {
             out << d
         except Int as e:
             out << 0 - e
-"}, "[`out<<(0) -> 90, `out<<(2) -> 85, `out<<#1(1) -> -20]")]
+"}, "[`out<<(0): 90, `out<<(2): 85, `out<<#1(1): -20]")]
 fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: &str) {
     let defs = indoc! {"
         def check(v):
@@ -1278,7 +1278,7 @@ fn a_clause_inside_a_block_feeds() {
                     except Int as e:
                         out << e
         "},
-        "[1 -> 40, 2 -> 60]",
+        "[1: 40, 2: 60]",
     );
 }
 

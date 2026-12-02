@@ -14,6 +14,6 @@ use super::common::expect_scalar;
 fn groupby_rollup() {
     expect_scalar(
         include_str!("program.cambra"),
-        r#"Function [ "east" -> 200, "south" -> 75, "west" -> 300 ]"#,
+        r#"Function [ "east": 200, "south": 75, "west": 300 ]"#,
     );
 }
