@@ -581,13 +581,16 @@ impl LoweringContext {
                     .map_err(no_value)
             }
             ChlExpr::UnaryOp { op, operand } => {
-                let operand = Box::new(self.const_term(operand, at)?);
-                match op.unrefined() {
-                    UnaryOp::Neg => ConstTerm::Neg(operand),
-                    UnaryOp::Not | UnaryOp::NotRefined => ConstTerm::Not(operand),
-                }
-                .normalized()
-                .map_err(no_value)
+                let make_term = match op.unrefined() {
+                    UnaryOp::Neg => ConstTerm::Neg,
+                    UnaryOp::Not | UnaryOp::NotRefined => ConstTerm::Not,
+                    UnaryOp::Deref => {
+                        return Err(refused(span, "a constant cannot read a cell").into());
+                    }
+                };
+                make_term(Box::new(self.const_term(operand, at)?))
+                    .normalized()
+                    .map_err(no_value)
             }
             ChlExpr::BoolOp { op, operands } => {
                 let op = op.unrefined();

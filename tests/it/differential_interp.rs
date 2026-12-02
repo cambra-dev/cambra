@@ -1071,6 +1071,21 @@ fn a_cell_ref_is_a_value_in_a_commit_history() {
 }
 
 #[test]
+fn a_direct_cell_ref_dereference_is_a_place() {
+    agree(indoc! {"
+        stock: Cell(Int) := 0
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            *ref(stock) := 1
+            add(&*ref(stock))
+            stock := *ref(stock) + 1
+        out = test_sink()
+        out << await_final(stock)
+    "});
+}
+
+#[test]
 fn a_terminal_read_of_a_root_cell() {
     agree(indoc! {r#"
         pool: Cell({a: Int, b: Int}) := (a=100, b=2)

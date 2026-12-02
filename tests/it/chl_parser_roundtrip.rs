@@ -488,11 +488,11 @@ fn statement_recovery_collects_multiple_errors_in_one_pass() {
 #[test]
 fn statement_recovery_reads_the_binders_of_the_head() {
     let cases: &[(&str, &[&str], bool)] = &[
-        ("x = 1 +* 2\n", &["x"], false),
-        ("x ^= 1 +* 2\n", &["x"], false),
-        ("a, b = 1 +* 2\n", &["a", "b"], false),
-        ("x: Int = 1 +* 2\n", &["x"], false),
-        ("x := 1 +* 2\n", &["x"], true),
+        ("x = 1 +// 2\n", &["x"], false),
+        ("x ^= 1 +// 2\n", &["x"], false),
+        ("a, b = 1 +// 2\n", &["a", "b"], false),
+        ("x: Int = 1 +// 2\n", &["x"], false),
+        ("x := 1 +// 2\n", &["x"], true),
         (
             indoc! {"
             x = if c d:
@@ -514,10 +514,10 @@ fn statement_recovery_reads_the_binders_of_the_head() {
             true,
         ),
         ("def f(a:\n    a\n", &["f"], false),
-        ("pub y = 1 +* 2\n", &["y"], false),
-        ("param p: Int = 1 +* 2\n", &["p"], false),
-        ("const param p: Int = 1 +* 2\n", &["p"], false),
-        ("1 +* 2\n", &[], false),
+        ("pub y = 1 +// 2\n", &["y"], false),
+        ("param p: Int = 1 +// 2\n", &["p"], false),
+        ("const param p: Int = 1 +// 2\n", &["p"], false),
+        ("1 +// 2\n", &[], false),
     ];
     for (src, binds, mut_assign) in cases {
         let result = parse_mod(src);
@@ -569,7 +569,12 @@ fn statement_recovery_reads_the_module_a_head_binds() {
     let cases: &[(&str, &[&str], &[&str], bool)] = &[
         ("import lib as l use f +\n", &["l"], &["f"], false),
         ("import lib as l use f as g +\n", &["l"], &["g"], false),
-        ("import lib(x=1 +* 2) as l use f +\n", &["l"], &["f"], false),
+        (
+            "import lib(x=1 +// 2) as l use f +\n",
+            &["l"],
+            &["f"],
+            false,
+        ),
         ("import shop::cart +\n", &["cart"], &[], false),
         ("run lib(x=1) as a +\n", &["a"], &[], false),
         ("run lib as\n", &[], &[], true),

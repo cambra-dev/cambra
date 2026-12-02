@@ -476,10 +476,10 @@ symbols:
 folds:
 == editors/sample-lexes-only.cambra
 diagnostics:
-  5:5-5:6 found '>', expected expression, '-', or '&'
+  5:5-5:6 found '>', expected expression, '-', '*', or '&'
     5:1-5:8 while parsing statement
     5:1-5:5 while parsing expression
-  6:5-6:6 found '>', expected expression, '-', or '&'
+  6:5-6:6 found '>', expected expression, '-', '*', or '&'
     6:1-6:8 while parsing statement
     6:1-6:5 while parsing expression
 symbols:

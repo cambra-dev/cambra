@@ -468,8 +468,9 @@ noted:
 | 14 | `*` `//` | multiplicative |
 | 15 | unary `-` | prefix |
 | 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
-| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
-| 18 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
+| 17 | unary `*`, `&*` | dereference and borrow of a dereference ([References to root cells](#references-to-root-cells)) |
+| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
+| 19 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
 its right, which is why one level cannot place it: `-2 ** 2` is `-(2 ** 2)`,
@@ -486,7 +487,9 @@ rejection is about rather than the associativity.
 expression ::= lambda_expr | yield_expr | fun_type | feed_expr
              | ternary | bool_or | bool_and | bool_not
              | comparison | log_or | log_xor | log_and | collection_union
-             | sum_expr | product | unary | power | postfix | atom
+             | sum_expr | product | unary | power | dereference | postfix | atom
+
+dereference ::= ["&"] "*" postfix
 
 -- Every position a bracket encloses: a list or tuple element, a call argument,
 -- a subscript index, a record field, a brace item, a refinement predicate, a
@@ -5316,6 +5319,18 @@ the possible allocation sites. Two references of the same content type and realm
 when they name the same cell. Each run has its own root cells.
 A store that holds a reference is subject to the nominal-state reload rule.
 See [Reloading a nominal type](#reloading-a-nominal-type).
+
+`*ref(x)` names the cell place inside a transaction in the cell's realm. It can be
+read, written to, or borrowed. Field and index paths from the cell place start
+with a parenthesized dereference, as in `(*ref(stock)).quantity`.
+Dereferencing a reference from a variable or other expression is **[Planned]**.
+
+```python
+balance: Cell(Int) := 0
+with begin():
+    *ref(balance) += 5
+await_final(balance)
+```
 
 #### Projected writes
 

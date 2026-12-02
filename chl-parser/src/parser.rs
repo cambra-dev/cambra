@@ -946,7 +946,23 @@ where
         // One layer, because the two interleave: `**` binds tighter than the
         // minus on its *left* (`-2 ** 2` is `-(2 ** 2)`) and looser than the
         // minus on its *right* (`2 ** -1` needs no parens), so the exponent is
-        // the whole layer and the base is only a `postfix`.
+        // the whole layer and the base is a `postfix` or a dereference.
+        let dereference = just(Token::Star)
+            .ignore_then(postfix.clone())
+            .map_with(|operand, e| {
+                Spanned::new(
+                    e.span(),
+                    Expr::UnaryOp {
+                        op: UnaryOp::Deref,
+                        operand: Box::new(operand),
+                    },
+                )
+            })
+            .boxed();
+        let borrowed_dereference = just(Token::Amp)
+            .ignore_then(dereference.clone())
+            .map_with(|place, e| Spanned::new(e.span(), Expr::Borrow(Box::new(place))));
+        let power_base = choice((dereference, borrowed_dereference, postfix.clone())).boxed();
         let unary = recursive(|unary| {
             let neg = just(Token::Minus)
                 .ignore_then(unary.clone())
@@ -961,7 +977,7 @@ where
                 });
             // Right-associative: the exponent recurses through this layer, so
             // `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
-            let power = postfix
+            let power = power_base
                 .clone()
                 .then(just(Token::StarStar).ignore_then(unary.clone()).or_not())
                 .map_with(|(base, exponent), e| match exponent {
@@ -3924,9 +3940,11 @@ fn expr_to_assign_target(spanned: Spanned<Expr>) -> Result<Spanned<AssignTarget>
         // lowering: `m[k]! := v` asks for a proof that `k` is present before the
         // write, and a write establishes presence rather than reading it, so there
         // is nothing for the `!` to mean.
-        node @ (Expr::Attribute { .. } | Expr::Subscript { checked: true, .. }) => {
-            AssignTarget::Projected(Box::new(Spanned::new(span, node)))
-        }
+        node @ (Expr::Attribute { .. }
+        | Expr::Subscript { checked: true, .. }
+        | Expr::UnaryOp {
+            op: UnaryOp::Deref, ..
+        }) => AssignTarget::Projected(Box::new(Spanned::new(span, node))),
         Expr::Qualified(q) => AssignTarget::Qualified(q),
         // `Price::new(r)`: a call of a name qualified by a type, whose arguments are the
         // binders a constructor pattern takes.
@@ -4714,6 +4732,26 @@ mod tests {
             }
             other => panic!("expected Add, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dereference_binds_between_postfix_and_power() {
+        let Expr::BinOp {
+            op: BinOp::Pow,
+            left,
+            ..
+        } = parse_e("*row.ref ** 2").node
+        else {
+            panic!("expected power");
+        };
+        let Expr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } = left.node
+        else {
+            panic!("expected dereference");
+        };
+        assert!(matches!(operand.node, Expr::Attribute { .. }));
     }
 
     /// `**` binds tighter than `*` and groups to the right, and its two

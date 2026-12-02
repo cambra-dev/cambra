@@ -4407,6 +4407,54 @@ fn cell_ref_can_be_passed_beside_a_borrow_of_its_cell() {
     );
 }
 
+#[test]
+fn direct_cell_ref_dereference_supports_reads_writes_and_projected_borrows() {
+    check_scalar(
+        indoc! {"
+            stock: Cell({available: Int, reserved: Int}) := (available=0, reserved=0)
+            def add(p: Mut(Int)):
+                p += 2
+            with begin():
+                *ref(stock) := (available=1, reserved=5)
+                (*ref(stock)).available += 1
+                add(&(*ref(stock)).reserved)
+                snapshot = *ref(stock)
+                (*ref(stock)).available := snapshot.available * 10 + snapshot.reserved
+            await_final(stock).available
+        "},
+        Value::Int(27),
+    );
+}
+
+#[rstest]
+#[case::outside_transaction(indoc! {"
+    stock: Cell(Int) := 0
+    *ref(stock)
+"}, "requires `Transaction` outside")]
+#[case::overlap(indoc! {"
+    stock: Cell(Int) := 0
+    def add(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    with begin():
+        add(&stock, &*ref(stock))
+    await_final(stock)
+"}, "reached twice")]
+#[case::local(indoc! {"
+    stock: Mut(Int) := 0
+    *ref(stock)
+"}, "must name a root cell")]
+#[case::stored_ref(indoc! {"
+    stock: Cell(Int) := 0
+    saved = ref(stock)
+    with begin():
+        *saved += 1
+    await_final(stock)
+"}, "requires `*ref(root_cell)`")]
+fn direct_cell_ref_dereference_checks_the_place(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
+}
+
 #[rstest]
 #[case::local(indoc! {"
     stock: Mut(Int) := 0

@@ -537,7 +537,7 @@ as `def f(x:)`, so the parser meets the line's end where a `:` or `=>` belongs. 
 inside a bracket a zero-width closer closes, on a line after the bracket's: the lexer kept that
 line inside the bracket by indentation alone ([Later: parser-driven recovery for unclosed
 brackets](#later-parser-driven-recovery-for-unclosed-brackets)). An error inside the bracket on its
-own line is kept, since the line the bracket opens on is the source's, `f(1 +* 2` included.
+own line is kept, since the line the bracket opens on is the source's, `f(1 +// 2` included.
 
 The dropped error can be a second mistake at the same place. In `x = f(a if`, the parser expects
 an expression at the zero-width `)`, and only the `UnclosedBracket` is reported.

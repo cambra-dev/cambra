@@ -4200,7 +4200,7 @@ Error: parse error
    │      │ │
    │      ╰──── while parsing expression
    │        │
-   │        ╰── found 'newline', expected expression, '-', or '&'
+   │        ╰── found 'newline', expected expression, '-', '*', or '&'
 ───╯
 Error: lowering error
    ╭─[<test>:2:5]
