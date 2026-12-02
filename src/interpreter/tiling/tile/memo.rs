@@ -213,10 +213,19 @@ impl Tile {
         else {
             return false;
         };
-        level.index() == 0
-            && !added.is_empty()
-            && matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
-            && added.iter().all(|&key| keys.contains(&Value::UInt(key)))
+        if level.index() != 0
+            || added.is_empty()
+            || !matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
+        {
+            return false;
+        }
+        // A wider completion region may cover an old row absent from this delivery.
+        if let [key] = added.as_slice()
+            && keys == &Predicate::point(Value::UInt(*key))
+        {
+            return !held.contains(key);
+        }
+        added.iter().all(|&key| keys.contains(&Value::UInt(key)))
             && held.iter().all(|&key| !keys.contains(&Value::UInt(key)))
     }
 
@@ -1174,6 +1183,36 @@ mod tests {
             assert_eq!(delta, expected);
             assert_eq!(actual, reference);
             assert!(!actual.can_concatenate_finished_rows(&row, &projection));
+        }
+    }
+
+    #[test]
+    fn finishing_a_partially_cached_row_keeps_its_earlier_item() {
+        let ty = keyed(keyed(integer()));
+        let mut cache = ty.empty_tile();
+        let mut reference = ty.empty_tile();
+        // Interleave distinct deliveries before closing row 7 with its final item.
+        for (outer, item, done) in [(0, 1, true), (7, 3, false), (9, 2, true), (7, 4, true)] {
+            let keys = Predicate::point(Value::UInt(outer));
+            let projection = if done {
+                Projection::keys_at(CurryLevel::OUTERMOST, keys.clone())
+            } else {
+                Projection::Everything
+            };
+            let row = Tile::data_function(
+                Tile::from_uints(vec![outer]),
+                Box::new(ints(&[item], &[item as i64])),
+                if done { keys } else { Predicate::False },
+                BitSet::new(),
+            );
+            let expected = reference.append_unreleased(row.clone(), &Projection::Everything, &ty);
+            let delta = cache.append_unreleased(row, &projection, &ty);
+            assert_eq!(delta, expected);
+            assert_eq!(cache, reference);
+        }
+        let paths = cache.paths_at(CurryLevel::new(1));
+        for item in [3, 4] {
+            assert!(paths.contains(&vec![Value::UInt(7), Value::UInt(item)]));
         }
     }
 
