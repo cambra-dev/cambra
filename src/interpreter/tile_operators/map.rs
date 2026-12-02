@@ -190,16 +190,12 @@ fn restate_gathered(
     )
 }
 
-/// Keep the enclosing keys aligned with the arguments that can be read now.
-fn withhold_missing_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool]) {
+/// Keep the enclosing keys aligned with the readable arguments and preserve the input's
+/// completion. A missing operand at an open key can still arrive. At a complete key, as
+/// after a field release, there can be no result for that key.
+fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool]) {
     if let Some(keys) = level.enclosing() {
-        let paths = input.row_paths_at(level.index());
-        let missing: Vec<_> = paths
-            .iter()
-            .zip(keep)
-            .filter_map(|(path, ready)| (!ready).then_some(path.as_slice()))
-            .collect();
-        input.withhold(keys, keep, &missing);
+        input.values_at_mut(keys).retain_keys(keep);
     } else {
         input.retain_rows(keep);
     }
@@ -525,7 +521,7 @@ impl MapResultProducer {
         {
             let ready: Vec<_> = (0..keys.rows()).map(|row| keys.has_value_at(row)).collect();
             if ready.contains(&false) {
-                withhold_missing_arguments(&mut input_tile, self.level, &ready);
+                retain_readable_arguments(&mut input_tile, self.level, &ready);
             }
         }
         let function_guard = match projection {
@@ -805,7 +801,7 @@ impl MapResultProducer {
             && let [Value::ComputableFunction(f)] = functions.as_slice()
             && let Some(keep) = f.input_selection(input_tile.values_at(level))
         {
-            withhold_missing_arguments(&mut input_tile, level, &keep);
+            retain_readable_arguments(&mut input_tile, level, &keep);
         }
         // The rows above `level` the input calls complete, which bound what a computed value
         // beneath them states.
@@ -1979,7 +1975,7 @@ mod tests {
             let rows = Tile::data_function(
                 Tile::from_uints(keys),
                 Box::new(input),
-                Predicate::True,
+                Predicate::point(Value::UInt(8)),
                 BitSet::new(),
             );
             let out = read_test_map(
@@ -2004,7 +2000,9 @@ mod tests {
                 Tile::from_uints(if common { vec![10] } else { vec![] })
             );
             assert_eq!(*codomain, wanted);
-            assert!(!domain_predicate.contains(&Value::UInt(8)));
+            // Both rows lack an operand. Only key 8 has been decided.
+            assert!(domain_predicate.contains(&Value::UInt(8)));
+            assert!(!domain_predicate.contains(&Value::UInt(9)));
         }
     }
 
