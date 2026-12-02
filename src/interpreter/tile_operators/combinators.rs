@@ -1588,7 +1588,7 @@ impl TileProducer for RestrictProducer {
 /// far and left open, so a later tile adds to its group
 /// ([`Tile::append_open_level_beneath`]). The pairs state what the inner side states of the
 /// keys under each paired row.
-fn pair_one_level(outer: &Tile, inner: &Tile, pair: &Tiling, second: Paired) -> Tile {
+fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     let (
         Tile::DataFunction {
             domain: outer_keys, ..
@@ -1691,25 +1691,11 @@ fn pair_one_level(outer: &Tile, inner: &Tile, pair: &Tiling, second: Paired) -> 
         Tile::grouped(
             starts,
             keys.clone(),
-            Box::new(pair_tile(outer_values, second, pair)),
+            Box::new(Tile::tuple(vec![outer_values, second])),
             Predicate::False,
             BitSet::new(),
         )
     })
-}
-
-/// The pair `{_0: element, _1: second}` in the representation `pair` names.
-///
-/// One rule, stated in [`Product`]'s constructor and read here: a materialized record column
-/// unless a component carries a level, which a column has nowhere to put.
-fn pair_tile(element: Tile, second: Tile, pair: &Tiling) -> Tile {
-    match pair {
-        Tiling::Record(_) => Tile::tuple(vec![element, second]),
-        _ => Tile::Scalar(ColumnValue::Records(HashMap::from([
-            (tuple_field(0), scalar_tile_to_column_value(element)),
-            (tuple_field(1), scalar_tile_to_column_value(second)),
-        ]))),
-    }
 }
 
 /// What a [`Product`] pair holds beside the outer row's value: the key of the row's inner
@@ -1831,17 +1817,7 @@ impl Product {
                 (**codomain).clone()
             }
         };
-        // The pair rides materialized in one column unless a component carries a level, which
-        // a column has nowhere to put: a nest whose elements are collections pairs each of
-        // them against its own keys, so the pair is a struct of arrays there.
-        let pair = if element.holds_a_level() || second_tiling.holds_a_level() {
-            Tiling::tuple(&[element, second_tiling])
-        } else {
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), element.extent()),
-                (tuple_field(1), second_tiling.extent()),
-            ])))
-        };
+        let pair = Tiling::tuple(&[element, second_tiling]);
         let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain, pair);
         Self {
             base: OperatorBase::new(tiling),
@@ -1948,7 +1924,6 @@ impl TileOperator for Product {
             inner,
             level,
             empty_level,
-            pair: self.tiling().deepest_values().clone(),
             second: self.second,
         })
     }
@@ -1968,8 +1943,6 @@ struct ProductProducer {
     /// The paired level, empty — what an enclosing row that neither side has reached
     /// contributes to the regrouped result.
     empty_level: Tile,
-    /// The pair's own tiling, which says whether it rides materialized in one column.
-    pair: Tiling,
     /// What each pair holds beside the outer row's value.
     second: Paired,
 }
@@ -2030,7 +2003,7 @@ impl TileProducer for ProductProducer {
                     // pulled from their own branches, so either may be ahead.
                     return self.empty_level.clone();
                 };
-                pair_one_level(&outer, &inner, &self.pair, self.second)
+                pair_one_level(&outer, &inner, self.second)
             });
         // Beneath a standing level both sides fill the row, so a row there is complete
         // where both call it complete; the outer side's statement alone is about half of it.
@@ -3775,10 +3748,10 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), Extent::Base(BaseType::Int)),
-                (tuple_field(1), Extent::Base(BaseType::UInt)),
-            ]))),
+            Tiling::tuple(&[
+                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            ]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -3786,7 +3759,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -3808,17 +3780,17 @@ mod tests {
             "the groups are the rows' own, two keys then three"
         );
         assert_eq!(domain, &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]));
-        let Tile::Scalar(ColumnValue::Records(fields)) = pairs.as_ref() else {
+        let Tile::Record { fields, .. } = pairs.as_ref() else {
             panic!("a pair is a record of the row's value and its key")
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            ColumnValue::Ints(vec![100, 100, 200, 200, 200]),
+            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 200, 200, 200])),
             "each row's value repeats across its own group"
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            ColumnValue::from_uints(vec![0, 1, 0, 1, 2])
+            Tile::Scalar(ColumnValue::from_uints(vec![0, 1, 0, 1, 2]))
         );
     }
 
@@ -3887,16 +3859,16 @@ mod tests {
             &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]),
             "the paired level keeps each row's own keys"
         );
-        let Tile::Scalar(ColumnValue::Records(fields)) = pairs.as_ref() else {
+        let Tile::Record { fields, .. } = pairs.as_ref() else {
             panic!("a pair is a record of the row's value and a value of its collection")
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            ColumnValue::Ints(vec![100, 100, 200, 200, 200])
+            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 200, 200, 200]))
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            ColumnValue::Ints(vec![7, 8, 9, 10, 11])
+            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))
         );
     }
 
@@ -3929,10 +3901,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -3940,7 +3909,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let _ = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4006,10 +3974,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4017,7 +3982,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(2),
             empty_level: out_tiling.values_at(CurryLevel::new(2)).empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4063,10 +4027,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4074,7 +4035,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -4140,10 +4100,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4151,7 +4108,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::new(1),
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let row_zero = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -4197,10 +4153,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4208,7 +4161,6 @@ mod tests {
             inner: Box::new(TestTileProducer::new(inner, inner_tiling)),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
@@ -5368,10 +5320,10 @@ mod product_projection_tests {
         );
         let out_tiling = outer_tiling.append_level(
             Extent::uint_range(4),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), Extent::Base(BaseType::Int)),
-                (tuple_field(1), Extent::uint_range(4)),
-            ]))),
+            Tiling::tuple(&[
+                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::Scalar(Extent::uint_range(4)),
+            ]),
         );
         let (outer, outer_pulled, _) = ProjectionSpy::new(outer, outer_tiling);
         let (inner, inner_pulled, _) = ProjectionSpy::new(inner, inner_tiling);
@@ -5382,7 +5334,6 @@ mod product_projection_tests {
                 inner: Box::new(inner),
                 level: CurryLevel::OUTERMOST,
                 empty_level: out_tiling.empty_at_no_rows(),
-                pair: out_tiling.deepest_values().clone(),
                 second: Paired::Key,
             },
             outer_pulled,
@@ -5417,11 +5368,7 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        let pair = Tiling::Scalar(Extent::Record(HashMap::from([
-            (tuple_field(0), Extent::Base(BaseType::Int)),
-            (tuple_field(1), Extent::Base(BaseType::UInt)),
-        ])));
-        let paired = pair_one_level(&outer, &inner, &pair, Paired::Key);
+        let paired = pair_one_level(&outer, &inner, Paired::Key);
         let Tile::DataFunction {
             domain_predicate, ..
         } = paired.values_at(CurryLevel::new(1))
@@ -5464,16 +5411,6 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        let pair = Tiling::Record(HashMap::from([
-            (
-                tuple_field(0),
-                Tiling::data_function(
-                    Extent::Base(BaseType::UInt),
-                    Tiling::Scalar(Extent::Base(BaseType::Int)),
-                ),
-            ),
-            (tuple_field(1), Tiling::Scalar(Extent::Base(BaseType::UInt))),
-        ]));
         // Row 0's value is a collection of one element, stated open or whole by `row`.
         let outer = |row: Predicate| {
             Tile::data_function(
@@ -5490,7 +5427,7 @@ mod product_projection_tests {
             )
         };
         let pairs_stated = |outer: Tile| {
-            let paired = pair_one_level(&outer, &inner, &pair, Paired::Key);
+            let paired = pair_one_level(&outer, &inner, Paired::Key);
             let Tile::DataFunction {
                 domain_predicate, ..
             } = paired.values_at(CurryLevel::new(1))
@@ -5567,10 +5504,7 @@ mod product_projection_tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::Scalar(Extent::Record(HashMap::from([
-                (tuple_field(0), int()),
-                (tuple_field(1), uint()),
-            ]))),
+            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -5578,7 +5512,6 @@ mod product_projection_tests {
             inner: Box::new(ProjectionSpy::new(inner, inner_tiling).0),
             level: CurryLevel::OUTERMOST,
             empty_level: out_tiling.empty_at_no_rows(),
-            pair: out_tiling.deepest_values().clone(),
             second: Paired::Key,
         };
         let out = producer.read_in_pipeline(out_tiling.universal_guard());
