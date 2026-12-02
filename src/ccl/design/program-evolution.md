@@ -871,7 +871,9 @@ same identity takes the value it held, whether or not anything names it. Identit
 the scope the variable's store stands in, read off the site that names the store
 ([sites.md](sites.md#stores)): the run, each call that reached it and the author-written bindings
 around it, outermost first. Then come the variable's own spelling and the store's position among the
-stores sharing both.
+stores sharing both. A [record cell](mutability.md#record-cell-keys) has one identity for its
+whole value. Its store hands over the record assembled from the field keys, and the successor
+seeds each field from that record.
 
 **Load** is `@LoadFrom(x)`, which decorates a declaration and binds it to the value the predecessor
 held for `x`, read once when the replacement takes over ([chl-spec, "8.8

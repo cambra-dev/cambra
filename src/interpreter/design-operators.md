@@ -1788,6 +1788,11 @@ the store to completion. A drained live writer waits for its source to gain item
 
 A `with begin():` block that reads or writes a `Txn` mutable variable is a site of its store, a block that only reads included, so every read of one is a snapshot read at the tick the `CommitEngine` places that transaction at, and a reply the block feeds is a tap keyed by the item it answers ([mutability.md](../ccl/design/mutability.md#every-transaction-takes-a-tick), "Every transaction takes a tick"). A bare read *outside* a block never reaches here: lowering rejects it (`lower_expr`'s read gate). The **terminal** read, `await_final(x)` (see `src/ccl/design/mutability.md`, "`await_final`"), is a `StoreFinalRead`, which samples the key once its own writers have drained.
 
+The fields of a [record cell](../ccl/design/mutability.md#record-cell-keys) are separate commit
+keys. `CommitOperator::with_completion_keys` gives those keys the cell's common completion
+condition. The proposal's write set and snapshot still contain only the keys the transaction
+writes and reads.
+
 ### Bounding a long-lived store
 
 Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: committed prefixes are compacted away, and superseded proposals are dropped. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).

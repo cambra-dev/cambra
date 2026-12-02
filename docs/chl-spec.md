@@ -3914,7 +3914,8 @@ footprints and `await_final` dependencies even when the body makes no assignment
   be a literal or the name of an immutable value, including a named function parameter.
   Each path is checked in the scope of the signature. These regions can occur in clauses
   on definitions, in exact function types, and in exclusions from a capability top.
-  The commit store still uses whole roots.
+  The commit planner uses separate keys for the fields of an ordinary record cell. A whole-cell
+  read or write uses a single transaction snapshot or commit across its fields.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a

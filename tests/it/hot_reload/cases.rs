@@ -5195,3 +5195,38 @@ fn a_filter_edit_over_a_live_source_folds_each_row_once() {
     );
     assert_eq!(value, 1200);
 }
+
+#[test]
+fn record_cell_state_is_inherited_and_loaded_as_one_record() {
+    let original = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a := 7
+        with begin():
+            stock.b := 9
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    let fewer_writers = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a := 7
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    let load = indoc! {r#"
+        @LoadFrom(stock)
+        old: {a: Int, b: Int}
+        old.a * 10 + old.b
+    "#};
+    let mut ctx = GlobalContext::default();
+    let mut live =
+        LiveProgram::start_text(&mut ctx, original, &no_main).expect("start the record cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, fewer_writers, &no_main)
+        .expect("inherit both fields after removing a writer");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, load, &no_main)
+        .expect("load the retired cell at its declared record type");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+}

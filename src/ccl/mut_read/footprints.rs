@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crate::ccl::{
     Builtin, Expr, Name, ProjKey, Type, TypedExprNode,
     mut_scope::{self, Muts},
-    place::{Footprint, FootprintKey, FootprintStep, ParameterMode},
+    place::{Footprint, FootprintKey, FootprintStep},
     provenance::NodeId,
 };
 
@@ -177,9 +177,7 @@ impl Walk {
                 let origin = self.visit(bound_expr);
                 // A source binding is a value copy, even if all its readers
                 // select one field. Only naming machinery forwards demands.
-                let synthetic = (binding.name.is_anf_temp() || binding.name.is_mut_read())
-                    && binding.user_annotation.is_none()
-                    && binding.parameter_mode == ParameterMode::Value;
+                let synthetic = super::is_snapshot_alias(binding);
                 if let Some(origin) = origin {
                     if synthetic {
                         let previous = self.aliases.insert(

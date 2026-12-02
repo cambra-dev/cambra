@@ -62,6 +62,9 @@
 //! cross-function variables whose writers were inlined to their call site (see
 //! `src/ccl/design/mutability.md`, "`Mut` is a CCL type").
 
+mod record_cells;
+pub(crate) use record_cells::split as split_record_cells;
+
 use crate::ccl::Label;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
@@ -211,15 +214,8 @@ type StoreWriters = (
     Vec<Option<BlockValue>>,
 );
 
-/// Rewrite every `with begin():` writer of a `Mut(_, Txn)` mutable variable into one shared
-/// commit `Transact`. A no-op (returns the input untouched) on programs that
-/// write no transactional mutable variable.
-///
-/// `txn_mut_vars` is the set of α-unique mutable variable [`Name`]s — the `Mut(_, Txn)`
-/// bindings on the inlined, typed tree (see
-/// [`collect_txn_mut_vars`]). Keying on the exact binder identity (not the surface
-/// base name) makes the fold immune to an unrelated local variable merely
-/// *spelled* like a mutable variable.
+/// Compile transaction blocks and their cells into guarded histories and commit records.
+/// Record fields have separate histories in their cell's store.
 pub fn run(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Located<String>> {
     let mut out = compile_blocks(expr, txn_mut_vars)?;
     // Every block is a commit site and every transactional variable a store's history, so
@@ -307,17 +303,25 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
         s.read_keys.sort_by_key(|k| position(k));
         s.write_keys.sort_by_key(|k| position(k));
     }
-    // Mutable variable keys: the union of every writer's footprint (read ∪ write), in
-    // declaration order. These are exact (α-unique) `Name`s.
-    let mut key_names: Vec<Name> = Vec::new();
-    for s in &sites {
-        for k in s.read_keys.iter().chain(s.write_keys.iter()) {
-            if !key_names.contains(k) {
-                key_names.push(k.clone());
-            }
-        }
-    }
-    key_names.sort_by_key(|k| position(k));
+    let mentioned: HashSet<_> = sites
+        .iter()
+        .flat_map(|s| s.read_keys.iter().chain(&s.write_keys))
+        .collect();
+    // Every field of a cell with a store contributes to the cell's state.
+    let record_roots: HashSet<_> = mentioned
+        .iter()
+        .filter_map(|k| k.cell_field().map(|(root, _)| root))
+        .collect();
+    let key_names: Vec<_> = order
+        .iter()
+        .filter(|key| {
+            mentioned.contains(key)
+                || key
+                    .cell_field()
+                    .is_some_and(|(root, _)| record_roots.contains(root))
+        })
+        .cloned()
+        .collect();
     // A mutable variable **no site touches** has no commit history to complete, so its final
     // value is its seed — the empty-history case of `final_or_default`, with the
     // history known empty statically. Resolving those awaits here (rather than at the
@@ -328,9 +332,14 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
     // Gated on the **write** footprints, not on `key_names`: a key some block only
     // reads is a footprint key (`{reads ∪ writes}` is one store) yet nothing can write
     // it, so its final value is statically its seed just as an untouched variable's is.
-    let written_keys: Vec<Name> = sites
+    let written_roots: HashSet<_> = sites
         .iter()
-        .flat_map(|s| s.write_keys.iter().cloned())
+        .flat_map(|s| s.write_keys.iter().map(storage_root))
+        .collect();
+    let written_keys: Vec<Name> = key_names
+        .iter()
+        .filter(|key| written_roots.contains(storage_root(key)))
+        .cloned()
         .collect();
     resolve_writer_free_awaits(&mut stripped, &written_keys);
 
@@ -360,7 +369,7 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
         for key in site.read_keys.iter().chain(&site.write_keys) {
             let domain = &key_init[key].domain;
             if *domain != site.domain {
-                let cell = key;
+                let cell = storage_root(key);
                 let requirement = crate::ccl::capabilities::Requirement::transaction_for(domain);
                 return Err(Located::new(
                     format!(
@@ -494,6 +503,10 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
     Ok(out)
 }
 
+fn storage_root(key: &Name) -> &Name {
+    key.cell_field().map_or(key, |(root, _)| root)
+}
+
 /// Partition the mutable variable keys into **commit stores**: one store per set of keys
 /// that must commit and be sampled together.
 ///
@@ -536,6 +549,13 @@ fn partition_keys(key_names: &[Name], sites: &[RawSite]) -> Vec<Vec<Name>> {
                 .chain(s.write_keys.iter())
                 .map(|k| index_of(k).expect("a site's footprint key is a mutable variable key")),
         );
+    }
+    let mut first_for_root = HashMap::new();
+    for (i, key) in key_names.iter().enumerate() {
+        if let Some(first) = first_for_root.insert(storage_root(key), i) {
+            let (a, b) = (find(&mut parent, first), find(&mut parent, i));
+            parent[a] = b;
+        }
     }
     // Group in `key_names` order, so each store's keys — and the stores
     // themselves — come out in first-occurrence order.
@@ -1798,6 +1818,18 @@ fn gated_source(source: Expr, target: &TypedBinding, condition: Expr) -> Expr {
 /// site in source order (the commit serialization order). `path` is where `expr` stands in the loop
 /// body or branch around it ([`Path`]).
 fn strip(
+    expr: Expr,
+    txn_mut_vars: &HashSet<Name>,
+    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
+    path: &mut Path,
+    out: &mut Stripped,
+) -> Expr {
+    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+        strip_node(expr, txn_mut_vars, enclosing, path, out)
+    })
+}
+
+fn strip_node(
     expr: Expr,
     txn_mut_vars: &HashSet<Name>,
     enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
@@ -3623,17 +3655,9 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
     out
 }
 
-/// The keys a block reads and writes: each of `txn_mut_vars` whose read or write `footprint`,
-/// the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"),
-/// each in name order until `run` orders them as declared. A top in it holds every key it holds
-/// of its family, `WriteCell(*)` every key and `WriteCell(inv::*)` each of `inv`'s.
-///
-/// A key the block writes joins the read set where the block reads it, which its type may not
-/// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared
-/// to `m := insert(m, k, v)` (`mut_elim::prepare_mutable_writes`), which commits the whole
-/// collection, whose other keys come from the snapshot. `block`, the block's transactional
-/// remainder, decides it. A key the block writes and never reads needs no snapshot: a path that
-/// leaves it alone writes nothing to it (`mut_elim::WriterWalk::held_as_taps`).
+/// Select the storage keys overlapping the block's read and write capabilities.
+/// A key also needs a snapshot if the lowered block reads its value to reconstruct a
+/// projected write. A whole-record reconstruction reads its component keys.
 fn block_keys(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
@@ -3649,20 +3673,23 @@ fn block_keys(
     );
     let mut keys: Vec<&Name> = txn_mut_vars.iter().collect();
     keys.sort();
-    let writes: Vec<Name> = keys
-        .iter()
-        .filter(|k| set.may_include(&Capability::Causes(Effect::WriteTxn((**k).clone().into()))))
-        .map(|k| (*k).clone())
-        .collect();
     let read_by_block = free_reads(block);
-    let reads = keys
-        .iter()
-        .filter(|k| {
-            set.may_include(&Capability::Requires(Requirement::read_txn((**k).clone())))
-                || (writes.contains(k) && read_by_block.contains(**k))
-        })
-        .map(|k| (*k).clone())
-        .collect();
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for key in keys {
+        let region = record_cells::footprint(key);
+        let writes_key = set.may_include(&Capability::Causes(Effect::WriteTxn(region.clone())));
+        let uses_snapshot =
+            (writes_key || key.cell_field().is_some()) && read_by_block.contains(key);
+        if uses_snapshot
+            || set.may_include(&Capability::Requires(Requirement::read_txn_region(region)))
+        {
+            reads.push(key.clone());
+        }
+        if writes_key {
+            writes.push(key.clone());
+        }
+    }
     (reads, writes)
 }
 

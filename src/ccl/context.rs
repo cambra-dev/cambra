@@ -3466,7 +3466,7 @@ fn run_passes(
     // beta-reduced to name `a`/`b`) are seen, and an unrelated local merely spelled
     // like a mutable variable is not (its binder is a distinct `Name`). This replaces the
     // lowering-time base-name registry.
-    let txn_mut_vars = transact_phase::collect_txn_mut_vars(&expr);
+    let mut txn_mut_vars = transact_phase::collect_txn_mut_vars(&expr);
     // Before the user-facing checks: after exception elimination, a write following a
     // statement that may raise sits under the arm where it did not, which
     // `check_no_guarded_induction_write_in_block` would report as a branch the user wrote.
@@ -3485,14 +3485,10 @@ fn run_passes(
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
 
-    // The two rewrites the transactional slice runs before its own: both mint expression
-    // nodes, so both sit inside the phase's recording — outside it their nodes reach the
-    // audit span opened above as `Leak::Unrecorded`, and the span's floor stops being
-    // reachable.
+    // The sum source bindings belong to transaction lowering's provenance recording.
     expr = recorded(capture_provenance, Phase::Transact, || {
-        let mut expr = mut_elim::bind_sum_loop_sources(expr);
-        // A mutable variable's seed and writes enter the value type its binder declares — a
-        // concrete collection reaches an abstract one only through an introduction.
+        let expr = mut_elim::bind_sum_loop_sources(expr);
+        let mut expr = transact_phase::split_record_cells(expr, &mut txn_mut_vars);
         mut_elim::prepare_mutable_writes(&mut expr);
         transact_phase::run(expr, &txn_mut_vars)
     })

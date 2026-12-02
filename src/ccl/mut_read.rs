@@ -154,6 +154,12 @@ use crate::ccl::{
     symbolic::symbolic,
 };
 
+pub(crate) fn is_snapshot_alias(binding: &TypedBinding) -> bool {
+    (binding.name.is_anf_temp() || binding.name.is_mut_read())
+        && binding.user_annotation.is_none()
+        && binding.parameter_mode == crate::ccl::place::ParameterMode::Value
+}
+
 /// Bind every block's mutable-variable reads. See the module docs.
 pub fn run(expr: Expr) -> Expr {
     // One recording covers every binding this pass mints: they are all the same
