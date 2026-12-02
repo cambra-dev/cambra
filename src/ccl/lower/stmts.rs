@@ -2596,7 +2596,12 @@ fn with_written_clauses(
     }
     let written = clauses::lower_clauses(requires, causes, clauses::Site::Type, at, ctx)?
         .expect("a function type's clauses are always stated");
-    Ok(ty.with_capabilities(crate::ccl::capabilities::Capabilities::written(written)))
+    let Type::Fun { binder, .. } = &ty else {
+        unreachable!("clauses annotate a function")
+    };
+    let capabilities =
+        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(binder);
+    Ok(ty.with_capabilities(capabilities))
 }
 
 /// Refuses a clause on a data-function type `D |=> V`, a collection, which requires and causes

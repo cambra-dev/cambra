@@ -3640,6 +3640,36 @@ fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
     final = await_final(stock)
     final.a * 10 + final.pair.b
 "#})]
+#[case::declared_field_bound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int), n: Int) requires Transaction, ReadCell(stock.a) causes only WriteCell(stock.a):
+        stock.a += n
+        other := 9
+    with begin():
+        update(&stock.b, 6)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_field_exclusion(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int) causes only (WriteCell(*) except WriteCell(stock.b)):
+        stock.a := n
+    with begin():
+        set_a(7)
+        stock.b := 9
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_list(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) requires Transaction, ReadCell(stock.a, stock.b) causes only WriteCell(stock.a, stock.b):
+        stock.a += n
+        stock.b += n + 1
+    with begin():
+        update(6)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
 fn footprint_disjoint_capture(#[case] code: &str) {
     check_scalar(code, Value::Int(79));
 }
@@ -3786,6 +3816,41 @@ fn footprint_overlapping_capture_is_rejected() {
     update = factory(6, a)
     with begin():
         update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::declared_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)) causes only WriteCell(stock[k]):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::declared_captured_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    alias = a
+    b = int_to_uint(1)
+    def update(other: Mut(Int)) causes only WriteCell(stock[alias]):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::declared_shadowing_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    k: Cell(UInt) := int_to_uint(0)
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)) causes only WriteCell(stock[k]):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
     await_final(stock)
 "#})]
 fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
