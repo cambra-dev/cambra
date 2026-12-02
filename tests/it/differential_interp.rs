@@ -1058,6 +1058,19 @@ fn a_terminal_read_of_a_transactional_store() {
 }
 
 #[test]
+fn a_cell_ref_is_a_value_in_a_commit_history() {
+    agree(indoc! {"
+        destination: Cell(Int) := 0
+        fallback: Cell(Int) := 0
+        saved: Cell(Ref(Int)) := ref(fallback)
+        with begin():
+            saved := ref(destination)
+        out = test_sink()
+        out << (await_final(saved) == ref(destination))
+    "});
+}
+
+#[test]
 fn a_terminal_read_of_a_root_cell() {
     agree(indoc! {r#"
         pool: Cell({a: Int, b: Int}) := (a=100, b=2)

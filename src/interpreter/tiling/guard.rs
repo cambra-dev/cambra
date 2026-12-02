@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use intervalsets::{Bounding, Interval, IntervalSet};
 
-use crate::ccl::TagMap;
+use crate::ccl::{FieldKey, TagMap};
 use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
 
 /// Specifies a sub-region of interest within a [`Tile`](crate::interpreter::Tile), used for
@@ -787,24 +787,43 @@ fn zip_fields(
         .collect()
 }
 
-/// Combine two union guards arm by arm, as [`zip_fields`] combines record guards: both describe
-/// the same `Tiling::Union`, so they name the same tags.
-fn zip_arms(
+/// Accumulate two union guards arm by arm. A guard may name fewer tags than its tiling: a
+/// producer typed at a narrower variant than its consumer, as one cell's reference is where a
+/// reference to either of two cells is expected, releases only the tags its values can carry,
+/// and a tag a guard does not name cannot occur there, so it holds nothing to release. Each arm
+/// in both is combined, and an arm in one is kept as it is.
+fn union_arms(
     a: &TagMap<TileGuard>,
     b: &TagMap<TileGuard>,
     combine: impl Fn(&TileGuard, &TileGuard) -> TileGuard,
 ) -> TagMap<TileGuard> {
-    assert_eq!(
-        a.len(),
-        b.len(),
-        "Incompatible union guards: {a:?} vs {b:?}"
+    let mut arms: Vec<(FieldKey, TileGuard)> = a
+        .iter()
+        .map(|(tag, g)| match b.get(tag) {
+            Some(other) => (tag.clone(), combine(g, other)),
+            None => (tag.clone(), g.clone()),
+        })
+        .collect();
+    arms.extend(
+        b.iter()
+            .filter(|(tag, _)| a.get(tag).is_none())
+            .map(|(tag, g)| (tag.clone(), g.clone())),
     );
-    a.map(|tag, g| {
-        let other = b
-            .get(tag)
-            .unwrap_or_else(|| panic!("Incompatible union guards: {a:?} vs {b:?}"));
-        combine(g, other)
-    })
+    TagMap::from_arms(arms)
+}
+
+/// Intersect two union guards arm by arm. A tag a guard does not name holds nothing there
+/// ([`union_arms`]), so only the arms both name remain, each the intersection of the two.
+fn intersect_arms(
+    a: &TagMap<TileGuard>,
+    b: &TagMap<TileGuard>,
+    intersect: impl Fn(&TileGuard, &TileGuard) -> TileGuard,
+) -> TagMap<TileGuard> {
+    TagMap::from_arms(
+        a.iter()
+            .filter_map(|(tag, g)| b.get(tag).map(|other| (tag.clone(), intersect(g, other))))
+            .collect(),
+    )
 }
 
 impl TileGuard {
@@ -892,7 +911,7 @@ impl TileGuard {
                 TileGuard::Record(zip_fields(m1, m2, |a, b| a.intersect_at(b, level)))
             }
             (TileGuard::Union(a1), TileGuard::Union(a2)) => {
-                TileGuard::Union(zip_arms(a1, a2, |a, b| a.intersect_at(b, level)))
+                TileGuard::Union(intersect_arms(a1, a2, |a, b| a.intersect_at(b, level)))
             }
             // Or distributes over intersect: (A | B) & C = (A & C) | (B & C).
             (TileGuard::Or(arms), g) | (g, TileGuard::Or(arms)) => {
@@ -928,7 +947,7 @@ impl TileGuard {
             // Arm regions combine independently, as fields do; whole rows lift through the
             // canonical form ([`lift_union`]).
             (TileGuard::Union(a1), TileGuard::Union(a2)) => {
-                TileGuard::flatten_or(vec![TileGuard::Union(zip_arms(a1, a2, TileGuard::union))])
+                TileGuard::flatten_or(vec![TileGuard::Union(union_arms(a1, a2, TileGuard::union))])
             }
             // Or: accumulate all arms, flattening nested Ors.
             (TileGuard::Or(arms), g) | (g, TileGuard::Or(arms)) => {
@@ -1461,7 +1480,7 @@ impl Parts {
                 }
                 TileGuard::Union(arms) => {
                     parts.union = Some(match parts.union.take() {
-                        Some(held) => zip_arms(&held, arms, TileGuard::union),
+                        Some(held) => union_arms(&held, arms, TileGuard::union),
                         None => arms.clone(),
                     });
                 }
@@ -1669,6 +1688,44 @@ mod tests {
             &Tile::Scalar(ColumnValue::Ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
+    }
+
+    /// A union guard naming fewer tags than another keeps what the other names beside its own
+    /// arms: a tag a narrower producer cannot carry holds nothing to release there.
+    #[test]
+    fn union_of_guards_naming_different_tags_keeps_each_arm() {
+        let narrow = TileGuard::Union(TagMap::from_arms(vec![(
+            name("a"),
+            TileGuard::Scalar(Predicate::True),
+        )]));
+        let wide = TileGuard::Union(TagMap::from_arms(vec![
+            (name("a"), TileGuard::Scalar(Predicate::False)),
+            (name("b"), TileGuard::Scalar(Predicate::True)),
+        ]));
+        let expected = TileGuard::Union(TagMap::from_arms(vec![
+            (name("a"), TileGuard::Scalar(Predicate::True)),
+            (name("b"), TileGuard::Scalar(Predicate::True)),
+        ]));
+        for joined in [narrow.union(&wide), wide.union(&narrow)] {
+            assert_eq!(TileGuard::flatten_or(vec![joined]), expected);
+        }
+    }
+
+    /// The intersection of union guards naming different tags keeps the arms both name: a tag
+    /// one of them does not name holds nothing there.
+    #[test]
+    fn intersection_of_guards_naming_different_tags_keeps_the_arms_both_name() {
+        let narrow = TileGuard::Union(TagMap::from_arms(vec![(
+            name("a"),
+            TileGuard::Scalar(Predicate::True),
+        )]));
+        let wide = TileGuard::Union(TagMap::from_arms(vec![
+            (name("a"), TileGuard::Scalar(Predicate::True)),
+            (name("b"), TileGuard::Scalar(Predicate::True)),
+        ]));
+        for met in [narrow.intersect(&wide), wide.intersect(&narrow)] {
+            assert_eq!(met, narrow);
+        }
     }
 
     /// A record arm one level in, naming a field's key only beneath a key a domain arm names whole,

@@ -3280,6 +3280,16 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   `type Capped = {Int where _ <= limit}` under `limit = 10`
   ([9.19 Constants](#919-constants)). **[Planned]** — a constant whose value is a tuple, a record
   or a list, and a call to a function that may be called in a constant.
+- **An omitted nominal argument in a constructor type introduces an anonymous type parameter.**
+  For example, `type Holder = Ref(Int)` introduces parameters for the realm and address type that
+  `Ref(Int)` infers. A use of `Holder` infers those arguments; a construction takes them from its
+  argument. Each omission introduces a separate parameter, including omissions in an alias or
+  another nominal type's application. Variance is computed from the constructor types as for
+  written parameters. An explicit `_` in a constructor's type remains an error. A family
+  parameter's index type must name its types in full, through a named index parameter if needed.
+  The interface `cambra check` prints writes anonymous parameters and arguments after the written
+  ones, past a `;`: `pub type Holder(; _1, _2) = Ref(Int, _1; _2)`
+  ([9.14 Checking a module on its own](#914-checking-a-module-on-its-own)).
 - **Each type parameter's variance is computed from the parameter types of the constructors.** A
   parameter that appears only in covariant positions, such as `some(T)` or a field of a product, is
   covariant. One that appears only in contravariant positions, such as the domain of
@@ -5616,6 +5626,32 @@ balance: Cell(Int) := 0        # run-owned cell over the default realm's commit 
   §8.1 already gives. To seed a *new* mutable from one, use `:=`
   (`b := a`); no annotation is required.
 
+#### References to root cells
+
+`ref(x)` returns a reference to the root cell named by `x`. It can be called outside a transaction
+and leaves the cell's contents untouched. A reference is an opaque value. It can be passed to
+a function, returned, or stored in data.
+
+```python
+balance: Cell(Int) := 0
+reserve: Cell(Int) := 0
+saved: Ref(Int) = ref(balance)
+saved == ref(balance) and saved != ref(reserve)
+```
+
+`Ref(V, R)` states the content type and named realm. `Ref(V)` infers the realm. Both forms infer
+the possible allocation sites. Two references of the same content type and realm compare equal
+when they name the same cell, by `std`'s instance of `Equatable`. Each run has its own root cells.
+A store that holds a reference is subject to the nominal-state reload rule.
+See [Reloading a nominal type](#reloading-a-nominal-type).
+
+`Ref` is a nominal type the compiler supplies, as it supplies `Cell`. No module declares it, and no
+program declares or aliases its name. A program makes a reference only with `ref`, and no pattern
+matches one. Its variances are stated, as a builtin's are
+([Collection operations](#collection-operations)): it is invariant in its content type and its
+realm, and covariant in its allocation sites. A reference that may name either of two cells is a
+supertype of a reference to each.
+
 #### Projected writes
 
 A write to a path from a mutable variable replaces that part of the value and preserves its
@@ -6969,7 +7005,7 @@ modules are CHL source the compiler embeds (`stdlib/src/`). A diagnostic in one 
 
 | Module | Holds |
 | -- | -- |
-| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types |
+| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types and `Ref` |
 | `std::random` | `next()`, a random `Int` read once per position and call path ([Inputs from outside the program](#inputs-from-outside-the-program)) |
 | `std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time ([7.5 Time [Decided]](#75-time-decided)) |
 

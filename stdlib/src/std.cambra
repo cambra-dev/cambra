@@ -58,6 +58,11 @@ instance Orderable(UInt, UInt)
 instance Orderable(String, String)
 instance Orderable(Bool, Bool)
 
+# Two references are equal when they name the same cell (docs/chl-spec.md, "References to root
+# cells"). `Ref` is the compiler's type, and the instance compares its address, the argument the
+# head leaves out.
+instance forall (V, R) Equatable(Ref(V, R), Ref(V, R))
+
 # --- Option -------------------------------------------------------------------------------------
 
 # A value that is present, `some(v)`, or absent, `none`.

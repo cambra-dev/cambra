@@ -711,6 +711,32 @@ fn a_contract_qualifies_only_another_modules_types() {
     );
 }
 
+/// The interface writes a nominal type's anonymous arguments after its written ones, past a
+/// `;`, and a declaration's head its anonymous parameters, so each parameter of a contract
+/// appears where the contract uses it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_anonymous_arguments() {
+    let program = program(
+        indoc! {"
+            pub type Holder = Ref(Int)
+            pub def pick(flag: Bool, a: Holder, b: Holder) => Holder:
+                a if flag else b
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub type Holder(; _1, _2) = Ref(Int, _1; _2)  # invariant in _1; covariant in _2
+            pub pick: forall (A, B) (Bool, Holder(; A, B), Holder(; A, B)) => Holder(; A, B)
+        "}
+    );
+}
+
 /// A member declared after a statement that binds no member, a loop, a feed or an
 /// `impl` block, has its contract.
 #[rstest]
