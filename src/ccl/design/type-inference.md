@@ -4921,17 +4921,24 @@ Coalescing carries out an instance and the collection rule, before anything read
 - A method call becomes the candidate its selected row reaches
   ([nominal-types.md, "Method calls"](nominal-types.md#method-calls)).
 
-Any other answer leaves the node. A walk whose types are dropped carries out no answer: the
+A surviving trait function with no chosen implementation reports a diagnostic. A walk whose
+types are dropped carries out no answer: the
 definition's own obligations are answered by its assumptions, and each use's clone carries out its
 copies' answers.
+
+A repeated parameter in an instance head constrains several argument positions to the same type.
+Once the operands resolve, the solver matches the remaining rows against all operands with one
+binding per head parameter. For example, `Duo(T, T)` accepts `Duo(Int, Int)` and refuses
+`Duo(Int, String)`.
 
 A copy of the node holds the same obligation, so a predicate a resolution copies reads the answers
 its original does. A specialization's clone holds the use's copies: `freshen_expr_type_slots` maps
 the node's obligation as it maps the node's types, to the copy freshening a watched variable makes
 (`freshen_obligation`). An obligation watching no variable above the cutoff was minted by the
-enclosing scope and is its own. An operator lets go of its obligation once the stamp pass has run
-its primitive, and no `TraitFn` or `Method` node survives inference, so no node holds solver state
-after it.
+enclosing scope and is its own. An operator releases its obligation when coalescing reads its
+primitive. The final walk also clears obligations from retained nodes on error paths and from
+terms held by types. A successful run leaves each trait function and method replaced by its
+implementation.
 
 ### Trait functions
 

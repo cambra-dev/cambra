@@ -4787,7 +4787,13 @@ impl Type {
     pub fn names_no_variable(&self) -> bool {
         if matches!(
             self,
-            Type::Infer(_) | Type::Param(_) | Type::BarrierVar(_) | Type::Hole
+            Type::Infer(_)
+                | Type::Param(_)
+                | Type::FamilyApp(_)
+                | Type::BarrierVar(_)
+                | Type::Hole
+                | Type::SharedHole(_)
+                | Type::Undetermined(_)
         ) {
             return false;
         }

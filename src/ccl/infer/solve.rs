@@ -1522,6 +1522,13 @@ pub(super) fn assert_capabilities_settled(expr: &Expr) {
 /// [`assert_capabilities_settled`] of one node and what is below it.
 #[cfg(debug_assertions)]
 fn assert_expr_closed(e: &Expr, seen: &mut std::collections::HashSet<*const Expr>) {
+    debug_assert!(
+        e.node
+            .call_obligation()
+            .and_then(|slot| slot.get())
+            .is_none(),
+        "a node leaving inference still holds a trait obligation"
+    );
     for c in [&e.capabilities, &e.own_capabilities] {
         assert_capabilities_closed(c, &|| format!("the node `{}`", symbolic(e)));
     }
@@ -1587,7 +1594,10 @@ fn settle_capabilities_reading(
 /// Close `expr`'s own function types ([`close_function_capabilities`]) and give its own
 /// slots what they resolve to, reading through `read`. Whether anything changed.
 fn settle_node(solver: &mut Solver, expr: &mut Expr, memo: &PredMemo, read: &mut ReadSets) -> bool {
-    let mut changed = false;
+    let mut changed = expr
+        .node
+        .call_obligation_mut()
+        .is_some_and(|slot| slot.0.take().is_some());
     expr.walk_type_slots_mut(|ty| changed |= close_function_capabilities(solver, ty, memo, read));
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         let set = slot
@@ -3453,11 +3463,20 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
 
     // A compiler instance builds its function at the type the call resolved to, so it is
     // built once that type is.
-    if let TypedExprNode::TraitFn { obligation, .. } = &expr.node
+    if let TypedExprNode::TraitFn {
+        trait_,
+        function,
+        obligation,
+        ..
+    } = &expr.node
         && !ctx.discarding
-        && let Some(Answer::Instance(instance)) = obligation.get().map(|o| o.answer())
     {
-        build_instance_function(solver, expr, &instance);
+        match obligation.get().map(|o| o.answer()) {
+            Some(Answer::Instance(instance)) => build_instance_function(solver, expr, &instance),
+            _ => ctx.push_error(InferError::Unsupported(format!(
+                "The operand types do not determine an instance for {trait_}::{function}"
+            ))),
+        }
     }
     if !ctx.discarding {
         run_instance_primitive(expr, &ctx.instances);
@@ -4645,15 +4664,20 @@ pub(super) fn specialize_use(
     // offered its resolution, as emission offers the program's (`src/ccl/design/type-inference.md`,
     // "An operand nothing reaches is judged by its resolution"): the pin can bound it from above
     // alone, and coalescing reads the obligation's answer.
+    let mut failure_at = (use_expr.node_id(), PIN_LABEL);
     let pinned = pinned.and_then(|()| {
-        let vars: Vec<_> = fresh.vars.values().cloned().collect();
+        let mut vars: Vec<_> = fresh.vars.values().cloned().collect();
+        vars.sort_unstable_by_key(|v| v.uid);
         crate::ccl::infer::solver::traits::deliver_resolutions(
             solver,
             &vars,
             &mut cache,
             |solver, ty| resolve_var_type(solver, ty).ok(),
         )
-        .map_err(|(error, _)| error)
+        .map_err(|(error, node)| {
+            failure_at = (node, "a value a trait requires");
+            error
+        })
     });
     cache.report_recorded(solver, || EdgeReport::Labeled(PIN_LABEL.to_string()));
     // The pin added bounds to the clone's copies of the definition's barrier variables,
@@ -4663,12 +4687,10 @@ pub(super) fn specialize_use(
     }
     if let Err(e) = &pinned {
         let e = e.clone();
-        // Blamed on the use site, which is the node whose demanded type the pin
-        // failed to satisfy, and the node this specialization's recording names.
         ctx.errors.push(
             LocatedInferError {
-                error: map_constrain_err(solver, e, PIN_LABEL),
-                node_id: use_expr.node_id(),
+                error: map_constrain_err(solver, e, failure_at.1),
+                node_id: failure_at.0,
                 also: Box::default(),
                 related: RelatedPositions::default(),
             }

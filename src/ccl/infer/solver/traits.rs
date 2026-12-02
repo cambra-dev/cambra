@@ -896,6 +896,22 @@ impl TraitInstance {
         !self.params.is_empty()
     }
 
+    fn repeats_parameter(&self) -> bool {
+        fn repeated(ty: &Type, seen: &mut Vec<TypeParamId>) -> bool {
+            match ty {
+                Type::Param(param) if seen.contains(&param.id) => true,
+                Type::Param(param) => {
+                    seen.push(param.id);
+                    false
+                }
+                Type::Nominal(_, args) => args.iter().any(|arg| repeated(arg, seen)),
+                _ => false,
+            }
+        }
+        let mut seen = Vec::new();
+        self.has_type_variables() && self.operands.iter().any(|ty| repeated(ty, &mut seen))
+    }
+
     /// Whether this instance accepts `ty` at operand position `pos`, judged on `ty`'s head
     /// as [`offered`] reads it.
     pub fn accepts(&self, pos: u8, ty: &Type) -> bool {
@@ -3317,6 +3333,57 @@ impl TraitObligation {
         }
     }
 
+    /// Independent argument deliveries cannot compare two occurrences of one head parameter.
+    /// Once the operands are determined, match all their positions with one parameter binding.
+    fn check_repeated_parameters(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        cache: &mut ConstrainCache,
+        resolve: &impl Fn(&mut Solver, &Type) -> Option<Type>,
+    ) -> Result<(), ConstrainError> {
+        if !self.assumptions.borrow().is_empty() || self.answered_structurally() {
+            return Ok(());
+        }
+        let operands = self.operands.borrow();
+        let Some(slots) = operands.get(..self.trait_.arity()) else {
+            return Ok(());
+        };
+        let Some(resolved) = slots
+            .iter()
+            .map(|slot| resolve(solver, slot.as_ref()?).filter(Type::names_no_variable))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        drop(operands);
+        let matches: Vec<_> = self
+            .candidates
+            .borrow()
+            .iter()
+            .filter(|row| row.matches(solver, &resolved))
+            .cloned()
+            .collect();
+        if matches.is_empty() {
+            let position = resolved
+                .iter()
+                .enumerate()
+                .find(|(i, ty)| {
+                    !self
+                        .candidates
+                        .borrow()
+                        .iter()
+                        .any(|row| row.accepts(*i as u8, ty))
+                })
+                .map_or(0, |(i, _)| i);
+            self.failed.set(true);
+            cache.note_failure_with(None, Some(self.required_at()));
+            return self.reject(position as u8, &resolved[position]);
+        }
+        *self.candidates.borrow_mut() = matches;
+        self.narrowed.set(true);
+        self.try_deposit(solver, cache)
+    }
+
     /// Whether a structural rule answers this obligation.
     pub(super) fn answered_structurally(&self) -> bool {
         self.structural_rule.get() == StructuralRule::Applied
@@ -4053,8 +4120,26 @@ pub fn deliver_resolutions<'v>(
     cache: &mut ConstrainCache,
     resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
+    let mut repeated = BTreeMap::new();
     for var in vars {
         deliver_resolution(solver, var, cache, &resolve)?;
+        for (obligation, _) in var.watches(solver) {
+            if obligation
+                .candidates
+                .borrow()
+                .iter()
+                .any(|row| row.repeats_parameter())
+            {
+                repeated
+                    .entry(obligation.uid)
+                    .or_insert_with(|| Rc::clone(obligation));
+            }
+        }
+    }
+    for obligation in repeated.into_values() {
+        obligation
+            .check_repeated_parameters(solver, cache, &resolve)
+            .map_err(|e| (e, obligation.operator_node_id))?;
     }
     Ok(())
 }

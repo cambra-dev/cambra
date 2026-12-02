@@ -1781,11 +1781,15 @@ fn attempt_run(
             let what = match find_node(expr, node).map(|e| &e.node) {
                 Some(crate::ccl::TypedExprNode::For { .. }) => {
                     "the positions of a loop whose iterations interact, which runs in their order"
+                        .to_owned()
                 }
-                _ => "a value a trait requires",
+                Some(crate::ccl::TypedExprNode::TraitFn {
+                    trait_, function, ..
+                }) => format!("{trait_}::{function}"),
+                _ => "a value a trait requires".to_owned(),
             };
             return Err(failed(vec![
-                LocatedInferError::new(map_constrain_err(&mut sub_ctx.solver, error, what), node)
+                LocatedInferError::new(map_constrain_err(&mut sub_ctx.solver, error, &what), node)
                     .with_failure(failure),
             ]));
         }
