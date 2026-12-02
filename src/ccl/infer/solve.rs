@@ -1461,7 +1461,16 @@ pub(super) fn coalesce_pass(
     crate::ccl::infer::solver::compact::reading_fixed_graph(solver, |solver| {
         coalesce_node(solver, expr, 0, &mut ctx)
     });
-    // A node the stamp pass did not reach keeps its errors.
+    debug_assert!(
+        ctx.plan.specs.iter().all(|spec| spec.clone.is_none()),
+        "the stamp pass left a planned specialization unstamped"
+    );
+    debug_assert!(
+        ctx.replay.is_empty(),
+        "the stamp pass missed errors at nodes {:?}",
+        ctx.replay.keys().collect::<Vec<_>>()
+    );
+    // Preserve the original errors if a release build misses a node carrying one.
     let mut unreached: Vec<_> = std::mem::take(&mut ctx.replay)
         .into_values()
         .flatten()
