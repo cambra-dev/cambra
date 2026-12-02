@@ -1061,7 +1061,7 @@ impl InductionStoreProducer {
     /// that receives rows from its parent gets the row again next round, so only positions
     /// already waiting when the request began need a retry there.
     fn keep_undecided(&mut self, covers: &TileGuard, waited: bool) {
-        let undecided = guard_minus(covers, &self.input_released(InputId::ONLY));
+        let undecided = self.unreleased_input(InputId::ONLY, covers);
         let done = if !matches!(self.tiling(), Tiling::Store { .. })
             && self.run().body.takes_parent_rows()
         {
@@ -1086,7 +1086,7 @@ impl InductionStoreProducer {
         match outcome {
             RoundOutcome::Start | RoundOutcome::PositionComplete => {}
             RoundOutcome::Park => {
-                let waiting = guard_minus(&request.covers, &self.input_released(InputId::ONLY));
+                let waiting = self.unreleased_input(InputId::ONLY, &request.covers);
                 self.wait_for_inputs(waiting);
                 return (Some(request.package), RoundWork::default());
             }
@@ -1102,7 +1102,7 @@ impl InductionStoreProducer {
         };
         let mut position_guard = rerun
             .take()
-            .filter(|guard| !guard_minus(guard, &self.input_released(InputId::ONLY)).is_empty());
+            .filter(|guard| !self.unreleased_input(InputId::ONLY, guard).is_empty());
         while position_guard.is_none() && !self.terminal() {
             if let Some(position) = self.next_round_position() {
                 if request.covers.covers_path(&position) {
@@ -1129,10 +1129,10 @@ impl InductionStoreProducer {
             };
             return (None, work);
         }
-        let closing = rows
-            || (matches!(outcome, RoundOutcome::Start)
-                && !self.terminal()
-                && !guard_minus(&request.covers, &self.input_released(InputId::ONLY)).is_empty());
+        let closing = (rows || (matches!(outcome, RoundOutcome::Start) && !self.terminal()))
+            && !self
+                .unreleased_input(InputId::ONLY, &request.covers)
+                .is_empty();
         if !closing {
             self.keep_undecided(&request.covers, request.waited);
             return (Some(request.package), RoundWork::default());
@@ -1167,7 +1167,7 @@ impl InductionStoreProducer {
         let outcome = match kind {
             Round::Position(guard) => {
                 self.step_round(&guard);
-                if guard_minus(&guard, &self.input_released(InputId::ONLY)).is_empty() {
+                if self.unreleased_input(InputId::ONLY, &guard).is_empty() {
                     RoundOutcome::PositionComplete
                 } else {
                     // Retry the exact position when a later request wakes its wider coverage.
@@ -1354,6 +1354,49 @@ mod tests {
             assert_eq!(request.guard, row);
             compiled.dispatcher.acknowledge(request);
         }
+    }
+
+    #[test]
+    fn a_repeated_request_for_released_child_rows_needs_no_closing_round() {
+        let compiled = Compiled::of(indoc! {"
+            out = test_sink()
+            total := 0
+            for x in [1, 2, 3]:
+                for y in [1, 2]:
+                    total += x * y
+            out << total
+        "});
+        compiled.consume(keys_between(0, 0));
+        let child = induction(&compiled.scope)
+            .body_mut()
+            .members
+            .iter()
+            .find_map(|member| match member {
+                Member::Scope(child) => Some(child.clone()),
+                Member::Chain(_) => None,
+            })
+            .expect("nested row loop");
+        let mut store = induction(&child);
+        let covers = store.input_released(InputId::ONLY);
+        assert!(
+            !covers.is_empty(),
+            "the first parent row has already stepped"
+        );
+        let mut schedule = LoopSchedule::BetweenRounds { rerun: None };
+        let request = Request {
+            read: true,
+            waited: false,
+            package: WorkPackage {
+                pipeline: store.run().body.attached().pipeline,
+                guard: covers.clone(),
+                index: 0,
+            },
+            covers,
+        };
+        let (finished, work) =
+            store.queue_package_round(&mut schedule, request, RoundOutcome::Start);
+        assert!(finished.is_some());
+        assert!(work.0.is_empty());
     }
 
     #[test]

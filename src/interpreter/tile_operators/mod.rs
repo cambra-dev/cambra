@@ -1901,6 +1901,12 @@ pub trait Breaker {
     /// and a finish would push what rests on them.
     fn input_released(&self, input: InputId) -> TileGuard;
 
+    /// The part of a request its input still owes. Both kinds of scope keep this region
+    /// when parking and use its emptiness to decide whether the request can end.
+    fn unreleased_input(&self, input: InputId, request: &TileGuard) -> TileGuard {
+        guard_minus(request, &self.input_released(input))
+    }
+
     /// The breaker as a producer that other pipelines read: a [`BreakingProducer`] answers
     /// itself, and a breaker that is no producer, such as a sink's, answers `None`. A breaker
     /// that answers `None` pushes nothing, after a consume or at a finish.
