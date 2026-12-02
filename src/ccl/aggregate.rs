@@ -3,6 +3,7 @@
 use smol_str::SmolStr;
 
 use crate::ccl::BaseType;
+use crate::interpreter::tile_operators::scalar_tile_to_column_value;
 use crate::interpreter::{ColumnValue, Extent, Tile, Tiling};
 
 /// Types of aggregations.
@@ -173,49 +174,39 @@ impl AggregateKind {
         })
     }
 
-    /// Fold rows `start..end` of `values` into `accumulator` in place.
-    ///
-    /// Both are tiles because a fold may yield an element rather than reduce to a value:
-    /// `Sole`'s accumulator carries whatever shape the element has, levels included.
-    pub fn accumulate(&self, accumulator: &mut Tile, values: &Tile, start: usize, end: usize) {
-        // `Sole` selects rather than reduces, so it is stated over tiles; every other fold
-        // reduces a column and is stated over columns.
-        if let AggregateKind::Sole = self {
-            let incoming = end - start;
-            // At most one element survives. Exceeding that means two elements share one
-            // key, which is the duplicate a map literal forbids — enforced here rather than
-            // at compile time because only the key *values* decide it
-            // (`src/ccl/design/collections.md`, "Constructor lowering: runtime `groupby`
-            // now, constant-folding later").
-            let held = accumulator.rows();
-            assert!(
-                held + incoming <= 1,
-                "sole: {} elements under one key; a map literal's keys are distinct",
-                held + incoming
-            );
-            if incoming > 0 {
-                accumulator.merge_rows(values.select_rows(&(start..end).collect::<Vec<_>>()));
-            }
-            return;
+    /// Fold a whole contribution into an aggregate, including a collection-valued singleton.
+    pub(crate) fn accumulate_tile(&self, accumulator: &mut Tile, values: Tile) {
+        let end = values.rows();
+        if *self == Self::Sole {
+            accumulate_sole(accumulator, &values, 0, end);
+        } else if end != 0 {
+            self.accumulate(accumulator, &scalar_tile_to_column_value(values), 0, end);
         }
-        // A fold over no rows leaves the accumulator as it is, held value or none.
+    }
+
+    /// Reduce a contiguous run of the input column into this group's accumulator.
+    pub fn accumulate(
+        &self,
+        accumulator: &mut Tile,
+        values: &ColumnValue,
+        start: usize,
+        end: usize,
+    ) {
         if start == end {
             return;
         }
-        let values = as_column(values).unwrap_or_else(|| {
-            panic!("{self:?} reduces a column, so its values are a column, got {values:?}")
-        });
         let Tile::Scalar(accumulator) = accumulator else {
             panic!("{self:?} reduces a column, so its accumulator is a column");
         };
         let mut start = start;
         // Interim, until `max` and `min` return `Option(T)`: an extreme with no identity
         // starts from no value, and the first element is the one held.
-        if accumulator.is_empty() {
+        if accumulator.is_empty()
+            && !matches!(values, ColumnValue::Records(_) | ColumnValue::Union(_))
+        {
             *accumulator = values.select_indices(std::iter::once(start), 1);
             start += 1;
         }
-        let values = &values;
         match (self, accumulator, values) {
             // Workers fold disjoint packages into one accumulator in any order. A wrapping add
             // makes the sum independent of that order and the same in every build profile, as a
@@ -268,12 +259,14 @@ impl AggregateKind {
                 } else {
                     std::cmp::Ordering::Less
                 };
-                let mut held = acc.index_at(0);
                 let mut chosen = None;
                 for i in start..end {
-                    let v = vs.index_at(i);
-                    if v.partial_cmp(&held) == Some(beyond) {
-                        held = v;
+                    let wins = match chosen {
+                        Some(best) => vs.compare_rows(i, vs, best) == Some(beyond),
+                        None if acc.is_empty() => true,
+                        None => vs.compare_rows(i, acc, 0) == Some(beyond),
+                    };
+                    if wins {
                         chosen = Some(i);
                     }
                 }
@@ -338,20 +331,22 @@ impl AggregateKind {
     }
 }
 
-/// The column `tile` is: a scalar's, or the column of records a record of scalar fields holding
-/// a cell at every row is. A tuple element reaches a fold as either.
-fn as_column(tile: &Tile) -> Option<ColumnValue> {
-    match tile {
-        Tile::Scalar(column) => Some(column.clone()),
-        Tile::Record { fields, absent } if absent.values().all(|a| a.is_empty()) => {
-            Some(ColumnValue::Records(
-                fields
-                    .iter()
-                    .map(|(name, field)| Some((name.clone(), as_column(field)?)))
-                    .collect::<Option<_>>()?,
-            ))
-        }
-        _ => None,
+/// A singleton retains its element as a tile, including any nested collections.
+pub(crate) fn accumulate_sole(accumulator: &mut Tile, values: &Tile, start: usize, end: usize) {
+    let incoming = end - start;
+    // At most one element survives. Exceeding that means two elements share one
+    // key, which is the duplicate a map literal forbids — enforced here rather than
+    // at compile time because only the key *values* decide it
+    // (`src/ccl/design/collections.md`, "Constructor lowering: runtime `groupby`
+    // now, constant-folding later").
+    let held = accumulator.rows();
+    assert!(
+        held + incoming <= 1,
+        "sole: {} elements under one key; a map literal's keys are distinct",
+        held + incoming
+    );
+    if incoming > 0 {
+        accumulator.merge_rows(values.select_rows(&(start..end).collect::<Vec<_>>()));
     }
 }
 

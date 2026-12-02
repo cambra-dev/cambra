@@ -60,6 +60,33 @@ pub enum ValueOrder {
 }
 
 impl ValueOrder {
+    pub(super) fn compare_column_rows(
+        &self,
+        a: &ColumnValue,
+        i: usize,
+        b: &ColumnValue,
+        j: usize,
+    ) -> Ordering {
+        match (self, a, b) {
+            (ValueOrder::Natural, a, b) => a
+                .compare_rows(i, b, j)
+                .expect("two values of one orderable type compare"),
+            (order, ColumnValue::Variants(x), ColumnValue::Variants(y)) => {
+                order.compare(&x[i], &y[j])
+            }
+            (ValueOrder::Fields(fields), ColumnValue::Records(x), ColumnValue::Records(y)) => {
+                for (field, order) in fields {
+                    let cmp = order.compare_column_rows(&x[field], i, &y[field], j);
+                    if !cmp.is_eq() {
+                        return cmp;
+                    }
+                }
+                Ordering::Equal
+            }
+            (order, a, b) => order.compare(&a.index_at(i), &b.index_at(j)),
+        }
+    }
+
     /// `a` against `b`, two payloads of the constructor this order was recorded for.
     pub fn compare(&self, a: &Value, b: &Value) -> Ordering {
         match (self, a, b) {
@@ -68,12 +95,11 @@ impl ValueOrder {
             }),
             (ValueOrder::Fields(fields), Value::Record(x), Value::Record(y)) => {
                 for (name, order) in fields {
-                    let field = |r: &HashMap<SmolStr, Value>| {
-                        r.get(name)
-                            .unwrap_or_else(|| panic!("an ordered product has its field `{name}`"))
-                            .clone()
-                    };
-                    match order.compare(&field(x), &field(y)) {
+                    let missing = || panic!("an ordered product has its field `{name}`");
+                    match order.compare(
+                        x.get(name).unwrap_or_else(missing),
+                        y.get(name).unwrap_or_else(missing),
+                    ) {
                         Ordering::Equal => continue,
                         unequal => return unequal,
                     }

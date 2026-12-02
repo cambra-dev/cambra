@@ -14,7 +14,7 @@ use super::*;
 use crate::interpreter::nest_levels;
 use crate::interpreter::operator_graph::value;
 use crate::{
-    ccl::AggregateKind,
+    ccl::{AggregateKind, accumulate_sole},
     interpreter::{ColumnValue, Consumer, Projection, SubscribeContext, Value},
 };
 
@@ -178,8 +178,7 @@ impl AggregateProducer {
         let Tile::Aggregation { accumulator, .. } = &mut *shared else {
             unreachable!()
         };
-        self.kind
-            .accumulate(accumulator, &codomain, 0, codomain.rows());
+        self.kind.accumulate_tile(accumulator, *codomain);
         released
     }
 
@@ -989,6 +988,22 @@ impl MapAggregateProducer {
     }
 }
 
+/// Keep the owned input's scalar buffers when packing record fields for a column fold.
+/// Later groups borrow the same column. A singleton keeps its original tile shape.
+fn aggregate_input_column(values: &mut Tile) -> &ColumnValue {
+    if let Tile::Record { fields, absent } = values {
+        let record = Tile::Record {
+            fields: std::mem::take(fields),
+            absent: std::mem::take(absent),
+        };
+        *values = Tile::Scalar(scalar_tile_to_column_value(record));
+    }
+    let Tile::Scalar(column) = values else {
+        panic!("expected aggregate input column, got {values:?}")
+    };
+    column
+}
+
 impl MapAggregateState {
     pub(crate) fn new(kind: AggregateKind) -> Self {
         Self {
@@ -998,7 +1013,7 @@ impl MapAggregateState {
             stated: None,
         }
     }
-    fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
+    fn fold(&mut self, mut input_tile: Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
         let Tile::DataFunction { .. } = input_tile else {
             panic!("MapAggregate requires a collection tile, got {input_tile:?}")
         };
@@ -1055,7 +1070,7 @@ impl MapAggregateState {
         // complete ([`Tile::completion_at`]). `Stated::settled` adds the held groups whose every
         // element the folded level calls complete.
         let complete = input_tile.completion_at(CurryLevel::new(depth - 1));
-        let values = (**codomain).clone();
+        let values = codomain.as_ref();
         // A `Sole` group keeps its one element, and an accumulator states a collection it holds
         // over the paths within it, so the element's statements are restated within the
         // element's own path (`Predicate::within`).
@@ -1066,11 +1081,18 @@ impl MapAggregateState {
         // folded collection's values, so the fold stays vectorized.
         let kind = &self.kind;
         let accumulators = &mut self.accumulators;
+        let folded = input_tile.values_at_mut(CurryLevel::new(depth));
         for (row, path) in parent_paths.iter().enumerate() {
             if obsolete.covers_path(path) {
                 continue;
             }
             let (start, end) = folded.row_run(row);
+            let Tile::DataFunction {
+                codomain: values, ..
+            } = folded
+            else {
+                unreachable!()
+            };
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
             });
@@ -1083,10 +1105,19 @@ impl MapAggregateState {
                         element.map_level_predicates(&mut |level, stated| {
                             stated.within(element_path, level)
                         });
-                        acc.add_element(*kind, element, element_path);
+                        acc.add_element(element, element_path);
                     }
                 }
-                None => acc.fold(*kind, &values, start, end),
+                None => {
+                    let GroupAccumulator::Fold(tile) = acc else {
+                        unreachable!("a group without member paths folds into a single accumulator")
+                    };
+                    if *kind == AggregateKind::Sole {
+                        accumulate_sole(tile, values, start, end);
+                    } else if start != end {
+                        kind.accumulate(tile, aggregate_input_column(values), start, end);
+                    }
+                }
             }
         }
 
@@ -1390,7 +1421,7 @@ impl MapAggregateProducer {
         let released = tile.to_guard();
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
+        let stated = state.fold(tile, self.tiling(), &self.obsolete_guard());
         let before = state.stated.take();
         let after = match &before {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
@@ -2928,12 +2959,12 @@ mod map_aggregate_projection_tests {
         let mut state = MapAggregateState::new(AggregateKind::Sole);
         let release = output.empty_guard();
         state.fold(
-            &delivery(record(vec![0], vec![10], vec![]), Predicate::False),
+            delivery(record(vec![0], vec![10], vec![]), Predicate::False),
             &output,
             &release,
         );
         let stated = state.fold(
-            &delivery(record(vec![1], vec![20], vec![42]), Predicate::True),
+            delivery(record(vec![1], vec![20], vec![42]), Predicate::True),
             &output,
             &release,
         );
@@ -2944,6 +2975,47 @@ mod map_aggregate_projection_tests {
             panic!("expected one Sole group")
         };
         assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+    }
+
+    #[test]
+    fn nested_tuple_folds_move_the_field_buffers_and_keep_only_the_winner() {
+        let numbers = vec![2, 1, 2, 2];
+        let original_buffer = numbers.as_ptr();
+        let inner = Tile::record([("_0".into(), Tile::Scalar(ColumnValue::Ints(numbers)))].into());
+        let mut tile = Tile::record(
+            [
+                ("_2".into(), inner),
+                (
+                    "_10".into(),
+                    Tile::Scalar(ColumnValue::Ints(vec![3, 9, 4, 1])),
+                ),
+            ]
+            .into(),
+        );
+        let values = aggregate_input_column(&mut tile);
+        let buffer = |values: &ColumnValue| {
+            let ColumnValue::Records(outer) = values else {
+                unreachable!()
+            };
+            let ColumnValue::Records(inner) = &outer["_2"] else {
+                unreachable!()
+            };
+            let ColumnValue::Ints(numbers) = &inner["_0"] else {
+                unreachable!()
+            };
+            numbers.as_ptr()
+        };
+        assert_eq!(buffer(values), original_buffer);
+        for (kind, expected) in [(AggregateKind::Max, 2), (AggregateKind::Min, 1)] {
+            let mut accumulator = Tile::Scalar(values.select_indices(std::iter::empty(), 0));
+            kind.accumulate(&mut accumulator, values, 0, 2);
+            kind.accumulate(&mut accumulator, values, 2, 4);
+            assert_eq!(
+                accumulator,
+                Tile::Scalar(values.select_indices([expected].into_iter(), 1))
+            );
+        }
+        assert_eq!(buffer(aggregate_input_column(&mut tile)), original_buffer);
     }
 
     #[test]
@@ -2972,7 +3044,7 @@ mod map_aggregate_projection_tests {
             BitSet::new(),
         );
         let mut state = MapAggregateState::new(AggregateKind::Sole);
-        let stated = state.fold(&groups, &output, &output.empty_guard());
+        let stated = state.fold(groups, &output, &output.empty_guard());
         let answer = state.build(&stated, &Projection::Everything, &output);
         assert_eq!(
             answer.paths_at(CurryLevel::OUTERMOST),
@@ -4792,22 +4864,11 @@ impl GroupAccumulator {
         }
     }
 
-    /// Fold `values`' rows `start..end` into the accumulator.
-    fn fold(&mut self, kind: AggregateKind, values: &Tile, start: usize, end: usize) {
-        debug_assert!(
-            matches!(self, GroupAccumulator::Fold(_)),
-            "a group tracking its element takes it whole (`add_element`)"
-        );
-        if let GroupAccumulator::Fold(tile) = self {
-            kind.accumulate(tile, values, start, end);
-        }
-    }
-
     /// Take `element`, a delivery of member `member`'s element, stated within its own path: the
     /// element grown where it is the member held, merging its collections by key and keeping its
     /// plain values once delivered, and otherwise a new element, which the law accepts only as the
     /// group's first.
-    fn add_element(&mut self, kind: AggregateKind, element: Tile, member: &[Value]) {
+    fn add_element(&mut self, element: Tile, member: &[Value]) {
         let GroupAccumulator::Element {
             member: held,
             element: tile,
@@ -4820,7 +4881,7 @@ impl GroupAccumulator {
             return;
         }
         let rows = element.rows();
-        kind.accumulate(tile, &element, 0, rows);
+        accumulate_sole(tile, &element, 0, rows);
         *held = Some(member.to_vec());
     }
 

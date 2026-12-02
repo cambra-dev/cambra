@@ -918,7 +918,7 @@ impl Tile {
                 // folded in by the aggregate's own law. Under a collection the two sides are
                 // different rows, each its own accumulator, so they follow one another.
                 if whole {
-                    s_kind.accumulate(s_acc, &o_acc, 0, o_acc.rows());
+                    s_kind.accumulate_tile(s_acc, *o_acc);
                     *s_term =
                         apply_binop_column(BinOpKind::BoolLogic(LogicKind::Or), s_term, &o_term);
                 } else {

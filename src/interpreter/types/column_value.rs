@@ -264,6 +264,12 @@ fn retain_value_fields(value: &mut Value, extent: &Extent) {
     }
 }
 
+fn union_row(arms: &TagMap<UnionArm>, row: usize) -> (&FieldKey, &ColumnValue, usize) {
+    arms.iter()
+        .find_map(|(tag, arm)| arm.slot_of(row).map(|slot| (tag, arm.values(), slot)))
+        .unwrap_or_else(|| panic!("union column has no arm carrying row {row}"))
+}
+
 impl ColumnValue {
     /// Drop surplus record fields at a typed boundary, including inside union payloads.
     /// The rows and their order stay the same.
@@ -328,6 +334,53 @@ impl ColumnValue {
         }
     }
 
+    /// Compare two rows in place, including the fields of a tuple and the active payload
+    /// of a tagged value. The latter can specify its own declaration order.
+    pub(crate) fn compare_rows(
+        &self,
+        row: usize,
+        other: &Self,
+        other_row: usize,
+    ) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Units(_), Self::Units(_)) => Some(Ordering::Equal),
+            (Self::Bools(a), Self::Bools(b)) => a[row].partial_cmp(&b[other_row]),
+            (Self::Ints(a), Self::Ints(b)) => a[row].partial_cmp(&b[other_row]),
+            (Self::UInts(a), Self::UInts(b)) => a[row].partial_cmp(&b[other_row]),
+            (Self::Strings(a), Self::Strings(b)) => a[row].partial_cmp(&b[other_row]),
+            (Self::Variants(a), Self::Variants(b)) => a[row].partial_cmp(&b[other_row]),
+            (Self::Records(a), Self::Records(b)) => {
+                if a.len() != b.len() || a.keys().any(|k| !b.contains_key(k)) {
+                    return None;
+                }
+                for k in super::fields_in_order(a.keys()) {
+                    let order = a[k].compare_rows(row, &b[k], other_row)?;
+                    if order != Ordering::Equal {
+                        return Some(order);
+                    }
+                }
+                Some(Ordering::Equal)
+            }
+            (Self::Union(a), Self::Union(b)) => {
+                let (tag, values, slot) = union_row(a, row);
+                let (other_tag, other_values, other_slot) = union_row(b, other_row);
+                match tag.partial_cmp(other_tag)? {
+                    Ordering::Equal => match tag {
+                        FieldKey::Name(label) if let Some(decl) = label.decl() => {
+                            let order = crate::ccl::nominal::payload_order(decl, label.name())?;
+                            Some(order.compare_column_rows(values, slot, other_values, other_slot))
+                        }
+                        _ => values.compare_rows(slot, other_values, other_slot),
+                    },
+                    order => Some(order),
+                }
+            }
+            // Boxed and typed columns may describe the same values.
+            _ => self.index_at(row).partial_cmp(&other.index_at(other_row)),
+        }
+    }
+
     /// Get a value at a specific index.
     pub fn index_at(&self, i: usize) -> Value {
         match self {
@@ -349,13 +402,10 @@ impl ColumnValue {
             ColumnValue::Union(arms) => {
                 // The arms partition the rows, so exactly one carries `i`, and its
                 // `rows` position *is* the payload slot — no scan to rebuild it.
-                let (tag, arm, slot) = arms
-                    .iter()
-                    .find_map(|(k, arm)| arm.slot_of(i).map(|s| (k, arm, s)))
-                    .unwrap_or_else(|| panic!("union column has no arm carrying row {i}"));
+                let (tag, values, slot) = union_row(arms, i);
                 Value::Union {
                     tag: tag.clone(),
-                    inner: Box::new(arm.values().index_at(slot)),
+                    inner: Box::new(values.index_at(slot)),
                 }
             }
         }
