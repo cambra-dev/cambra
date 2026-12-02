@@ -2667,10 +2667,9 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
 /// Decide the memberships a materialization of `source` collected, now that the types they read
 /// are types with their predicates coalesced, under the binders in scope here.
 ///
-/// A materialization collects no contribution origins, and a failed membership's report reads
-/// its position's. So the first failure materializes `source` again with them, which collects
-/// the same memberships in the same order, and each failure is reported at its membership's
-/// position there.
+/// The first failure materializes `source` again to collect contribution origins. If the
+/// membership at that index still has the same kind and variables, its origins supply the
+/// secondary labels. Otherwise the original position identifies the failure.
 fn decide_memberships(
     solver: &mut Solver,
     source: &Type,
@@ -2698,13 +2697,13 @@ fn decide_memberships(
                     });
                 with_origins = Some(again);
             }
-            let position = with_origins
-                .as_ref()
-                .and_then(|again| again.get(i))
-                .filter(|again| again.kind == m.kind)
-                .expect("materializing again with origins collects the same memberships")
-                .position
-                .clone();
+            let mut position = m.position;
+            if let Some(again) = with_origins.as_ref().and_then(|again| again.get(i))
+                && again.kind == m.kind
+                && again.position.vars == position.vars
+            {
+                position.origins = again.position.origins.clone();
+            }
             let err = CoalesceError::KindMismatch {
                 resolved: Box::new(m.found.clone()),
                 type_kind: m.kind,

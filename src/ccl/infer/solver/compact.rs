@@ -4890,6 +4890,28 @@ mod expansions_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_diagnostic_compaction_collects_contribution_origins() {
+        use crate::ccl::infer_var::{Bound, InferVar, Origin};
+        use crate::ccl::provenance::NodeId;
+
+        let solver = &mut Solver::new();
+        let var = InferVar::fresh(solver, 0);
+        let origin = Origin::Node(NodeId::fresh());
+        let int = Type::Base(BaseType::Int);
+        var.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(int.clone()).with_origin(Some(origin)));
+        let ty = Type::Infer(var);
+        let ordinary = compact_type(solver, &ty);
+        assert_eq!(ordinary.term.origins.contributions().count(), 0);
+        let diagnostic = compact_type_with_origins(solver, &ty);
+        assert_eq!(
+            diagnostic.term.origins.contributions().collect::<Vec<_>>(),
+            vec![(origin, &int)]
+        );
+    }
+
     /// `depth` comprehensions, each filtering the one inside it.
     fn filters(depth: usize) -> String {
         let mut source = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]".to_string();
