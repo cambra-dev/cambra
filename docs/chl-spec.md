@@ -3964,9 +3964,10 @@ footprints and `await_final` dependencies even when the body makes no assignment
   clause counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x`
   for these rules whether or not its body does, and one whose clause holds a top writes every
   variable the top holds. Inferred capabilities for projected reads, writes and loans retain their
-  field and entry paths. A key can name a literal or an immutable value in scope; leaving that
-  value's scope widens the entry to a wildcard. A loan of `&x.a` does not overlap a captured read or
-  write of `x.b`, and distinct keys are disjoint when the facts at the call prove them unequal.
+  field and entry paths. A key can name a literal, an immutable value in scope, or a function
+  parameter. A call restates a parameter key at its argument. An unavailable key ranges over all
+  entries. A loan of `&x.a` does not overlap a captured read or write of `x.b`, and distinct keys
+  are disjoint when the facts at the call prove them unequal.
   A read requires the parts its uses select: a copy selects through its uses, and a copy used
   whole, an unused copy and any other operand require the whole region. Applying a stored function
   requires the entry it is applied at. A whole-root clause
@@ -5852,7 +5853,8 @@ swap(&r.left, &r.right)
 **[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
 and an index loan needs an exact-domain collection. Explicit loans, captured capabilities and the
 accesses of a statement's parts use path overlap, with a solver proof for symbolic keys in scope at
-the call or the statement. A captured access whose key cannot be named there remains conservative.
+the call or the statement. A callee's parameter-relative key is restated at its argument before
+this check. A captured access whose key cannot be named there ranges over all entries.
 
 Two feed shapes interact with transactions, and the difference is
 observable:

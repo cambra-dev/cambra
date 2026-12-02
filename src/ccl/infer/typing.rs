@@ -448,6 +448,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     fn function_body<R>(
         &mut self,
         recorded: &Type,
+        _binder: &crate::ccl::FunBinder,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, crate::ccl::capabilities::Capabilities)
     where

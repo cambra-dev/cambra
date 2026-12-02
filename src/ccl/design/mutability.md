@@ -535,39 +535,37 @@ its body, as a local variable's is, and the call records it for the place it len
 returned one is refused by the escape check (`InferCtx::escaping_results`), and one handed to a
 longer-lived place by the same check or by the clauses the place's function type states. Capture
 reaches through tuples, records, nominal wrappers and collections, since the check reads every
-function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in
-`V` causes `Append`, `Write` or `WriteCell`, so no place is inside a place. `check_no_nested_place`
+function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in `V`
+causes `Append`, `Write` or `WriteCell`, so no place is inside a place. `check_no_nested_place`
 checks it on resolved types beside the rule that a place type nests in no other type
 (`InferError::PlaceValueActsOnPlace`). A write or an append handing a place such a function is
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the
 function's effect does not reach a target whose type was formed outside the written variable's
-scope. After
-inference, `check_places` classifies declarations by their storage kind and parameters by their
-place type, with regular mutable loans retaining their binding class even when lent a cell's
-content.
-It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
-access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-Mut it captures (`captured_mut_writes`). Loan pairs and captured capabilities use
-`Footprint::overlaps_in` to compare regions. The existing SMT scope supplies the types and facts
-for their shared symbolic keys. Disjointness holds when the shared indices cannot all be equal.
-The call check retains each loan separately because a set of capabilities does not record repeated
-loans.
-`unordered_accesses` refuses two parts of one statement that no rule orders when one writes a region
-the other reads or writes (`docs/chl-spec.md`, "Ordering within a statement"). A statement's parts
-are the chain of A-normalization's bindings ahead of it, with a compound write's indices among
+scope. After inference, `check_places` classifies declarations by their storage kind and parameters
+by their place type, with regular mutable loans retaining their binding class even when lent a
+cell's content. It refuses a `&` reaching a value parameter, an exclusive loan overlapping another
+loan or captured access through the callee or argument functions (`exclusive_borrows`), and a
+function writing an Mut it captures (`captured_mut_writes`). Loan pairs and captured capabilities
+use `Footprint::overlaps_in` to compare regions. The existing SMT scope supplies the types and facts
+for their shared symbolic keys. Disjointness holds when the shared indices cannot all be equal. The
+call check retains each loan separately because a set of capabilities does not record repeated
+loans. `unordered_accesses` refuses two parts of one statement that no rule orders when one writes a
+region the other reads or writes (`docs/chl-spec.md`, "Ordering within a statement"). A statement's
+parts are the chain of A-normalization's bindings ahead of it, with a compound write's indices among
 them, and a part runs after the parts it names. A read binding is shared by the reads of a segment
 and may move ahead of a loop (`mut_read`), so the check counts a read at each use: beside the
-operands of the part it is an operand of, or within the part whose branch or body holds it.
-It compares regions in the same SMT scope as `exclusive_borrows`, with the statement's parts bound,
-so indices at keys the scope proves distinct do not conflict.
-A compute function's latent capabilities state its captured access; its own parameters and local
-places are bound in its body. `find_latent_capability` checks the functions in a value's type,
-including nominal payloads, both for overlapping access and for effects forbidden inside a place's
-content type. A collection's capabilities record its construction and do not represent a later
-access through that value.
+operands of the part it is an operand of, or within the part whose branch or body holds it. It
+compares regions in the same SMT scope as `exclusive_borrows`, with the statement's parts bound, so
+indices at keys the scope proves distinct do not conflict. A compute function's latent capabilities
+state its captured access. A captured region's key can name a value parameter of that function; its
+latent contract binds the parameter's reference, and the call restates it at the actual argument
+before checking overlap. Its own place parameters and local places do not enter the latent clause.
+`find_latent_capability` checks the functions in a value's type, including nominal payloads, both
+for overlapping access and for effects forbidden inside a place's content type. A collection's
+capabilities record its construction and do not represent a later access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and
-contribute when called from another module.
-It may also capture its module's transactional state and write it in a transaction.
+contribute when called from another module. It may also capture its module's transactional state and
+write it in a transaction.
 
 After inlining, `channelize::check_definition_scopes` rejects a `<<=` that crosses a loop,
 transaction, lambda or conditional branch relative to its Feed declaration. This check precedes
