@@ -3898,12 +3898,11 @@ pub fn resolve_operand_requirements(
     solver: &mut Solver,
     cache: &mut ConstrainCache,
 ) -> Vec<OperandFailure> {
-    // A deposit is an ordinary `constrain_subtype`, so it can deliver a base to another
-    // variable's watches and shrink *their* candidate sets — which can determine a
-    // value that was open when this pass looked at it. So the sweep runs to a fixpoint
-    // rather than once. It terminates because candidate sets only shrink and the base
-    // vocabulary is finite; `deposited` is what makes "nothing new happened" cheap to
-    // decide, since re-depositing a bound the graph already carries is not progress.
+    // A deposit can narrow another variable's watches, so the sweep repeats while it
+    // attempts new (variable, base) pairs. Each variable takes at most one attempt per
+    // base. The variable set grows during a sweep. In particular, a newly minted
+    // suspension with an already-deposited upper variable needs no further deposit
+    // for that base (entails_deposit).
     let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
         std::collections::HashSet::new();
     // Each failing place's variables, so a place reached again, from another root or on a
@@ -4423,6 +4422,10 @@ fn resolve_pass(
                         });
                         continue;
                     }
+                    // An upper variable covers a deposit only after its own attempt. Visiting
+                    // the lower variable first can therefore add a redundant deposit and pass.
+                    // If the upper variable's attempt failed, its place already reports the
+                    // conflicting lower bound. This place can continue narrowing its watches.
                     for var in &place.vars {
                         if deposited.contains(&(var.uid, (*only).clone()))
                             || entails_deposit(solver, var, only, deposited)
