@@ -1701,8 +1701,9 @@ resolution reads only funkind state (`Solver::funkind_revision`). Its binder pos
 component's names also read the binder names (`Solver::funkind_names_revision`). Capability
 resolution reads capability state and funkind state because an edge's filter can depend on a kind
 being data. It reads inference and barrier state because bounds and catches compare exception and
-position types. It also reads the run's capability record, including whether the exception types a
-`try` reads are settled (`Solver::capability_revision`). A funkind variable's resolution survives
+position types. It reads each ordering requirement's proof state because a bound admits a
+satisfied requirement. It also reads the run's capability record, including whether the exception
+types a `try` reads are settled (`Solver::capability_revision`). A funkind variable's resolution survives
 every capability write. Each cache entry (`state::Stamped`) carries the revisions taken before
 computing its answer. Storing an entry through `&Solver` leaves the revisions unchanged.
 
@@ -1776,6 +1777,18 @@ trait-narrowing audit trail and the requirement sweep's window. Nothing a run re
 its thread, so atoms two solvers ranked are never compared. No capability variable leaves its run ([Capabilities on every
 expression](#capabilities-on-every-expression)), so a solver panics on reading one it did not mint
 rather than reading it as unrecorded.
+
+An ordering requirement (`OrderableIfRequiredBy`) is an unknown of the run too: whether it is
+satisfied. It has one answer at a time (`OrderableIfRequiredBy::decision`): until the run decides
+it, what its capabilities say so far, and once decided, the decision, a refusal included. The run
+decides it once emission ends (`InferCtx::check_loop_orders`), or as a loop that is ordered is
+emitted. The requirement is a handle with a home like a variable's, and the solver holds its proof
+state (`OrderingState`): the decision, and the assumptions of the uses that copied it. A renamed or
+relocated view of the requirement keeps its identity, so it shares that state. A requirement leaves
+its run closed (`Requirement::closed`), carrying the run's answer and the assumptions the run
+recorded, which a later run reads from the requirement alone. One a clause writes has no home until
+inference makes the run's own of it, and a solver panics on reading an open requirement another run
+made.
 
 #### One solver variable
 
