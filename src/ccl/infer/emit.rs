@@ -1634,7 +1634,6 @@ fn call_arity(function: &Expr, fn_ty: &Type, list: Option<usize>) -> Result<(), 
     ))
 }
 
-/// A loan has the history domain of its root and the content type selected by its path.
 fn emit_borrow(
     place: &mut crate::ccl::place::Place,
     ctx: &mut InferCtx,
@@ -1650,20 +1649,28 @@ fn emit_borrow(
             place.occurrence.id(),
         ));
     }
-    ctx.record_cell_borrow(root);
-    if place.is_whole() {
-        return Ok(ty);
+    let cell = ctx.is_root_cell(root);
+    if cell {
+        ctx.record_transactional_access(root);
     }
-    let borrowed = projected_loan_type(place, &ty, ctx)?;
-    place.root_ty = Some(Box::new(ty));
+    let borrowed = loan_type(place, &ty, ctx)?;
+    if cell || !place.is_whole() {
+        place.root_ty = Some(Box::new(ty));
+    }
     Ok(borrowed)
 }
 
-pub(super) fn projected_loan_type<C: Typing>(
+/// A cell lends content whose loan has no sequencing domain of its own. The place retains
+/// the type of its storage root.
+pub(super) fn loan_type<C: Typing>(
     place: &mut crate::ccl::place::Place,
     root_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let cell = ctx.is_root_cell(&place.root);
+    if !cell && place.is_whole() {
+        return Ok(root_ty.clone());
+    }
     let Some((domain, content, crate::ccl::HistoryKind::Overwrite)) = root_ty.history_parts()
     else {
         return Err(ctx.raise(InferError::Unsupported(
@@ -1671,7 +1678,14 @@ pub(super) fn projected_loan_type<C: Typing>(
         )));
     };
     let selected = emit_place_path(&mut place.path, content, &place.root, false, ctx)?;
-    Ok(Type::mutable(domain.clone(), selected))
+    Ok(Type::mutable(
+        if cell {
+            Type::Base(BaseType::Unit)
+        } else {
+            domain.clone()
+        },
+        selected,
+    ))
 }
 
 /// Check a call's borrows against its parameters, one argument per parameter: the argument

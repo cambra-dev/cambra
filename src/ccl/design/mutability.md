@@ -312,9 +312,10 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   happened to survive inference. `storage` names the declared storage class, local
   induction or run-owned cell, independently of the history domain. `Cell(V)`
   declares default-realm storage; its content is lent by the ordinary `&place`
-  construct inside a transaction. A loan introduces no storage. The transaction
-  phase collects cells by this declaration kind, not by finding `Txn` in a type
-  inferred from a borrowed parameter. For migration, `Mut(V, Txn)` still declares
+  construct inside a transaction. The loan has type `Mut(V)` with Unit as its internal sequencing
+  domain. `Place::root_ty` retains the root's storage type for substitution. A loan introduces
+  no storage and requires `Transaction`. The transaction phase collects cells by their
+  declaration kind. For migration, `Mut(V, Txn)` still declares
   a cell and permits its legacy history-parameter calls.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
   `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected

@@ -133,6 +133,8 @@ pub(super) trait Typing {
     /// such borrow, since emission refuses it, so it answers `false`.
     fn binds_place(&self, name: &Name) -> bool;
 
+    fn is_root_cell(&self, name: &Name) -> bool;
+
     /// How many errors emission has recovered from so far ([`Self::recover`]), reported
     /// or not. A statement recovered from leaves its nodes untyped. Check returns the
     /// error rather than recovering, so it answers `0`.
@@ -511,8 +513,6 @@ pub(super) trait Typing {
     /// Record that writing `name` requires `Transaction`, when it is a transactional
     /// mutable variable. Check records nothing.
     fn record_transactional_access(&mut self, _name: &Name) {}
-
-    fn record_cell_borrow(&mut self, _name: &Name) {}
 
     /// Record what reading the mutable variable `name` as a value requires, on the node under
     /// emission, the variable's mention: a position in its history, `Read(name)`, and

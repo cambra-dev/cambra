@@ -172,6 +172,7 @@ pub(super) struct InferCtx {
     /// emitted; which capability variables a capability reaches is decided by their telescopes
     /// ([`CapabilityVar::in_scope`]).
     places: HashMap<Name, PlaceBinding>,
+    root_cells: HashSet<Name>,
     /// Each statement emitted, with the variable collecting what it causes and the one of
     /// the body it stands in.
     capability_statements: Vec<(NodeId, Rc<CapabilityVar>, Option<CapabilityVarId>)>,
@@ -497,8 +498,6 @@ struct PlaceBinding {
     /// A transactional mutable variable, or a parameter passed one: reading or writing it
     /// requires `Transaction`, and its capabilities are `ReadTxn` and `WriteTxn`.
     transactional: bool,
-    /// Storage kind of an overwrite declaration; absent from borrowed parameters and feeds.
-    storage: Option<crate::ccl::StorageKind>,
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
     /// variable.
     feed: bool,
@@ -1014,6 +1013,7 @@ impl InferCtx {
             written_type_predicates: 0,
             predicate_root_next: false,
             places: HashMap::new(),
+            root_cells: HashSet::new(),
             capability_statements: Vec::new(),
             effect_loops: Vec::new(),
             ordered_loops: Vec::new(),
@@ -1208,6 +1208,7 @@ impl InferCtx {
     /// anything is minted. Lowering refuses a transactional variable declared anywhere but on
     /// the top-level chain, and a public member is bound on it.
     pub(super) fn enter_run_owned(&mut self, tree: &Expr) {
+        self.root_cells = crate::ccl::place::root_cell_names(tree);
         for statement in tree.chain_statements() {
             let owned = match &statement.node {
                 TypedExprNode::MutDecl {
@@ -1386,7 +1387,6 @@ impl InferCtx {
                 name.clone(),
                 PlaceBinding {
                     transactional,
-                    storage,
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
                     outlived_by,
                 },
@@ -4083,6 +4083,10 @@ impl Typing for InferCtx {
         self.scopes.lookup(name).is_some()
     }
 
+    fn is_root_cell(&self, name: &Name) -> bool {
+        self.root_cells.contains(name)
+    }
+
     fn binds_place(&self, name: &Name) -> bool {
         self.places.contains_key(name)
     }
@@ -4723,16 +4727,6 @@ impl Typing for InferCtx {
         }
     }
 
-    fn record_cell_borrow(&mut self, name: &Name) {
-        if self
-            .places
-            .get(name)
-            .is_some_and(|b| b.storage == Some(crate::ccl::StorageKind::Cell))
-        {
-            self.record_transactional_access(name);
-        }
-    }
-
     fn record_sink_binding(&mut self) {
         if self.marks.get(&self.current_node_id) == Some(&crate::ccl::lower::Mark::Sink) {
             self.record_capability(Capability::Causes(Effect::AffectWorld));
@@ -5034,7 +5028,6 @@ impl Typing for InferCtx {
                 parameter.name.clone(),
                 PlaceBinding {
                     transactional: false,
-                    storage: None,
                     feed: false,
                     outlived_by: self.capability_frame().outer.clone(),
                 },

@@ -3469,6 +3469,45 @@ fn root_cells_lend_content(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
+#[test]
+fn a_cell_loan_has_no_commit_domain_of_its_own() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    let code = indoc! {"
+        a: Cell(Int) := 0
+        b: Cell({n: Int}) := (n=0)
+        def bump(p: Mut(Int)):
+            p += 1
+        with begin():
+            bump(&a)
+        with begin():
+            bump(&b.n)
+        await_final(a) + await_final(b).n
+    "};
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer).unwrap();
+    fn check_loans(expr: &Expr, count: &mut usize) {
+        if let TypedExprNode::Borrow(place) = &expr.node {
+            let (domain, value, _) = expr.ty.history_parts().expect("typed loan");
+            assert_eq!(domain, &Type::Base(BaseType::Unit));
+            assert_eq!(value, &Type::Base(BaseType::Int));
+            let root = place
+                .root_ty
+                .as_deref()
+                .expect("loan retains its storage root");
+            assert_eq!(root.history_parts().unwrap().0, &Type::Txn);
+            *count += 1;
+        }
+        expr.walk_children(|child| check_loans(child, count));
+    }
+    let mut count = 0;
+    check_loans(&inferred, &mut count);
+    assert_eq!(count, 2);
+    check_scalar(code, Value::Int(2));
+}
+
 #[rstest]
 #[case::outside_transaction(indoc! {r#"
     store: Cell(Int) := 0
