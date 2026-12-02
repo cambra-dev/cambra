@@ -296,10 +296,13 @@ fn stamp_clauses(func: &mut Expr, written: crate::ccl::capabilities::Written) {
         matches!(func.node, TypedExprNode::Lambda { .. }) && func.user_annotation.is_none(),
         "a `def`'s lambda carries no annotation before its clauses"
     );
-    func.user_annotation = Some(
-        Type::fun(Type::Hole, Type::Hole)
-            .with_capabilities(crate::ccl::capabilities::Capabilities::written(written)),
-    );
+    let TypedExprNode::Lambda { params, .. } = &func.node else {
+        unreachable!()
+    };
+    let binder = crate::ccl::FunBinder::of_parameters(params.iter().map(|p| &p.name));
+    let capabilities =
+        crate::ccl::capabilities::Capabilities::written(written).close_written_keys(&binder);
+    func.user_annotation = Some(Type::fun(Type::Hole, Type::Hole).with_capabilities(capabilities));
 }
 
 /// Lower a CHL lambda expression to an [`Expr::Lambda`] via

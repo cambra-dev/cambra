@@ -1785,6 +1785,294 @@ fn footprint_inference_preserves_keys_and_discharges_formals() {
     );
 }
 
+#[rstest]
+#[case::sibling(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only WriteCell(stock.a):
+        stock.b := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "WriteCell(stock.b)")]
+#[case::missing_field(indoc! {r#"
+    stock: Cell({a: Int}) := (a=1)
+    def update(n: Int) causes WriteCell(stock.missing):
+        stock.a := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "No field .missing")]
+#[case::wrong_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(n: Int) causes WriteCell(stock["no"]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "written capability key of `stock`")]
+#[case::excluded_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only (WriteCell(*) except WriteCell(stock.b)):
+        stock.b := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "WriteCell(stock.b)")]
+#[case::wrong_formal_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: String) causes WriteCell(stock[k]):
+        stock[0] := 7
+    with begin():
+        update("no")
+    await_final(stock)
+"#}, "written capability key of `stock`")]
+#[case::missing_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(n: Int) causes WriteCell(stock[unknown]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "Unbound variable: 'unknown'")]
+#[case::non_cell_root(indoc! {r#"
+    stock = (a=1, b=2)
+    def update(n: Int) causes WriteCell(stock.a):
+        n + stock.b
+    update(7)
+"#}, "names no variable in scope of the kind it takes")]
+#[case::mutable_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    k: Cell(Int) := 0
+    def update(n: Int) causes WriteCell(stock[k]):
+        stock[0] := n
+    with begin():
+        update(7)
+    await_final(stock)
+"#}, "immutable value")]
+#[case::read_sibling(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def read(n: Int) requires only Transaction, ReadCell(stock.a):
+        stock.b + n
+    with begin():
+        stock.a := read(7)
+    await_final(stock)
+"#}, "ReadCell(stock.b)")]
+#[case::excluded_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: Int) causes only (WriteCell(*) except WriteCell(stock[k])):
+        stock[k] := 7
+    with begin():
+        update(0)
+    await_final(stock)
+"#}, "WriteCell(stock[k])")]
+#[case::unnameable_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def update(k: Int) causes only WriteCell(stock[k + 1]):
+        stock[k] := 7
+    with begin():
+        update(0)
+    await_final(stock)
+"#}, "written cell capability key")]
+#[case::parameter_list_key_by_position(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int, v: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := v
+        k
+    def invoke(f: ((j: Int, w: Int) => Int requires Transaction causes WriteCell(stock[w])), k: Int):
+        f(k, 7)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+#[case::tuple_component_key(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def invoke(f: ({(j: Int), (w: Int)} => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f((k, 7))
+    invoke
+"#}, "`j` is a component of the one tuple this function takes")]
+fn footprint_written_clause_is_checked(#[case] code: &str, #[case] needle: &str) {
+    let errors = super::modules::compile_errors(&cambra::ccl::load::LoadedProgram::test(code));
+    assert!(errors.contains(needle), "{errors}");
+}
+
+/// A written function type's clause keys by its own parameter, spelled as the type names it,
+/// which corresponds to the callee's parameter by position.
+#[rstest]
+#[case::one_parameter(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := 7
+        k
+    def invoke(f: ((j: Int) => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f(k)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#})]
+#[case::a_parameter_list(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def set_at(k: Int, v: Int) => Int causes only WriteCell(stock[k]):
+        stock[k] := v
+        k
+    def invoke(f: ((j: Int, w: Int) => Int requires Transaction causes WriteCell(stock[j])), k: Int):
+        f(k, 7)
+    with begin():
+        invoke(set_at, 0)
+    await_final(stock)
+"#})]
+fn footprint_written_parameter_type_bound(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the exact callback clause corresponds by parameter position");
+}
+
+#[rstest]
+#[case::captured_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"})]
+#[case::literal_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(1, perform)
+    sum(await_final(stock))
+"})]
+fn footprint_written_callback_captures_earlier_parameter(#[case] code: &str) {
+    check_scalar(code, Value::Int(7));
+}
+
+#[rstest]
+#[case::different_literal(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(2, perform)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[1])`, which the function type it must have does not state")]
+#[case::different_value(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k + 1, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] needle: &str) {
+    super::helpers::check_compile_error(code, needle);
+}
+
+#[test]
+fn footprint_written_callback_hole() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        def set_at(k: Int) => Int causes only WriteCell(stock[k]):
+            stock[k] := 7
+            k
+        def invoke(f: ((j: Int) => Int requires Transaction causes _), k: Int) causes only WriteCell(stock[k]):
+            f(k)
+        with begin():
+            invoke(set_at, 0)
+        await_final(stock)
+    "#};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the callback bound follows its argument");
+}
+
+/// A callback's bound keeps every source key the edge restates to its key: a literal the bound
+/// states beside the parameter that passes it, and either of two formals one argument fills.
+#[rstest]
+#[case::literal_beside_a_parameter(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    def invoke(f: ((j: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[1]):
+        f(1)
+    with begin():
+        invoke(perform)
+    await_final(stock)
+"#})]
+#[case::first_of_two_formals(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int, v: Int) => Int requires Transaction causes only WriteCell(stock[u]):
+        stock[u] := 7
+        7
+    def invoke(k: Int, f: ((a: Int, b: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[k]):
+        f(k, k)
+    with begin():
+        invoke(1, perform)
+    await_final(stock)
+"#})]
+#[case::second_of_two_formals(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def perform(u: Int, v: Int) => Int requires Transaction causes only WriteCell(stock[v]):
+        stock[v] := 7
+        7
+    def invoke(k: Int, f: ((a: Int, b: Int) => Int requires Transaction causes _)) causes only WriteCell(stock[k]):
+        f(k, k)
+    with begin():
+        invoke(1, perform)
+    await_final(stock)
+"#})]
+fn footprint_written_callback_bound_keeps_every_source_key(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the callback is bounded by the source keys that restate to the bound's key");
+}
+
+#[rstest]
+#[case::signed_literal(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(-1, 1)]))
+    def set_at(n: Int) causes only WriteCell(stock[-1]):
+        stock[-1] := n
+    with begin():
+        set_at(7)
+    await_final(stock)
+"#})]
+#[case::outer_type_binder(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+    def factory(k: Int):
+        def set_at(n: Int) => Int:
+            stock[k] := n
+            n
+        set_at
+    def invoke(make: ((j: Int) => (Int => Int requires Transaction causes WriteCell(stock[j]))), k: Int):
+        setter = make(k)
+        setter(7)
+    with begin():
+        invoke(factory, 0)
+    await_final(stock)
+"#})]
+fn footprint_written_key_scopes(#[case] code: &str) {
+    use cambra::ccl::context::{Phase, compile_to};
+    compile_to(&cambra::ccl::load::LoadedProgram::test(code), Phase::Infer)
+        .expect("the written key denotes the same region as the access");
+}
+
 /// A read's capability is its mention's, and names the regions its uses select, through any
 /// `let` copying it. A copy used whole, or a place declared from the read, takes it whole. A stored
 /// function applied at a key reads its entry there, which only a whole write overlaps.

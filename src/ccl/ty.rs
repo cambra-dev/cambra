@@ -1614,6 +1614,18 @@ pub enum FunBinder {
 }
 
 impl FunBinder {
+    /// The binder of a lambda with these parameters, in order: one parameter is
+    /// [`Whole`](Self::Whole), any other count a [`Parameters`](Self::Parameters) list. Lowering
+    /// stamps a `def`'s clauses with it and inference types the lambda under it, so the keys
+    /// the clauses close resolve only while the two agree.
+    pub fn of_parameters<'a>(names: impl IntoIterator<Item = &'a crate::ccl::Name>) -> Self {
+        let mut names: Vec<&crate::ccl::Name> = names.into_iter().collect();
+        match names.as_slice() {
+            [name] => Self::Whole((*name).clone()),
+            _ => Self::Parameters(names.drain(..).map(|n| Some(n.clone())).collect()),
+        }
+    }
+
     /// The name of the whole input, for a [`FunBinder::Whole`].
     pub fn whole(&self) -> Option<&crate::ccl::Name> {
         match self {

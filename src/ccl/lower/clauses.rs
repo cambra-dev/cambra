@@ -10,7 +10,8 @@
 
 use crate::ccl::infer::solver::Closed;
 use chl_parser::ast::{
-    Clause, Expr as ChlExpr, Requirement as ChlRequirement, Span, Spanned, TraitType,
+    Clause, Expr as ChlExpr, Lit as ChlLit, Requirement as ChlRequirement, Span, Spanned,
+    TraitType, UnaryOp,
 };
 
 use super::modules::QualifierKind;
@@ -666,8 +667,8 @@ fn context_requirement(
         ("Read", [x]) => Ok(Lowered::Capability(Requirement::read(variable(
             x, "Read", ctx,
         )?))),
-        ("ReadCell", [x]) => Ok(Lowered::Capability(Requirement::read_cell(variable(
-            x, "ReadCell", ctx,
+        ("ReadCell", [x]) => Ok(Lowered::Capability(Requirement::read_cell_region(region(
+            x, &ty.name, ctx,
         )?))),
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction())),
         ("Transaction", _) => Err(LoweringError::unsupported(
@@ -704,9 +705,9 @@ fn effect(
         ("Write", [x]) => Ok(Lowered::Capability(Effect::Write(
             variable(x, "Write", ctx)?.into(),
         ))),
-        ("WriteCell", [x]) => Ok(Lowered::Capability(Effect::WriteCell(
-            variable(x, "WriteCell", ctx)?.into(),
-        ))),
+        ("WriteCell", [x]) => Ok(Lowered::Capability(Effect::WriteCell(region(
+            x, &ty.name, ctx,
+        )?))),
         ("Append", [f]) => Ok(Lowered::Capability(Effect::Append(variable(
             f, "Append", ctx,
         )?))),
@@ -820,12 +821,64 @@ fn variable(
     }
 }
 
+/// Lower the place expression shared with projected writes and loans. Written keys must
+/// identify an exact region even when the clause is an upper bound or exclusion.
+fn region(
+    arg: &Spanned<ChlExpr>,
+    item: &str,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Footprint, LoweringError> {
+    if matches!(arg.node, ChlExpr::Name(_) | ChlExpr::Qualified(_)) {
+        return Ok(variable(arg, item, ctx)?.into());
+    }
+    let path = super::exprs::lower_place(
+        arg,
+        ctx,
+        false,
+        "a cell capability takes a place expression",
+        clause_key,
+    )?;
+    Ok(path.footprint())
+}
+
+/// Key names in a clause are references in the signature's scope, without performing
+/// value reads in the enclosing expression scope.
+fn clause_key(
+    arg: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::Expr, LoweringError> {
+    match &arg.node {
+        ChlExpr::Name(n) if n != "_" && n != "*" => Ok(crate::ccl::Expr::var(variable(
+            arg,
+            "a cell capability key",
+            ctx,
+        )?)),
+        ChlExpr::Qualified(_) => Ok(crate::ccl::Expr::var(variable(
+            arg,
+            "a cell capability key",
+            ctx,
+        )?)),
+        ChlExpr::Lit(lit) => super::exprs::lower_constant(lit),
+        ChlExpr::UnaryOp {
+            op: UnaryOp::Neg,
+            operand,
+        } if matches!(operand.node, ChlExpr::Lit(ChlLit::Int(_))) => {
+            super::exprs::lower_unaryop(UnaryOp::Neg, operand, ctx)
+        }
+        _ => Err(LoweringError::unsupported(
+            arg.span,
+            "a written cell capability key must be a literal or an immutable value name",
+        )),
+    }
+}
+
 fn arity(span: Span, name: &str) -> LoweringError {
     let expected = match name {
         "_" | "ObserveWorld" | "RunTransaction" | "AffectWorld" | "Effect" | "Context" => {
             "no argument"
         }
         "Raise" => "one type",
+        "ReadCell" | "WriteCell" => "one place",
         _ => "one variable",
     };
     LoweringError::unsupported(span, format!("`{name}` takes {expected}"))

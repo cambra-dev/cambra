@@ -982,12 +982,12 @@ pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
 }
 
 impl Capabilities {
-    /// Whether a known capability names `name`, including exclusions from tops.
+    /// Whether a written or known capability names `name`, including exclusions from tops.
     pub fn names(&self, name: &Name) -> bool {
         match self.repr() {
             Repr::Children(children) => children.parts.iter().any(|(part, _)| part.names(name)),
             _ => self
-                .known_set()
+                .stated_set()
                 .is_some_and(|set| set.names().contains(&name)),
         }
     }
@@ -1052,7 +1052,8 @@ impl Capabilities {
                 )));
             }
             Repr::Known(set) => set,
-            _ => return self.clone(),
+            Repr::Written(written) => &written.set,
+            Repr::Var(_) => return self.clone(),
         };
         let mut mapped = CapabilitySet {
             requires: BTreeSet::new(),
@@ -1080,17 +1081,46 @@ impl Capabilities {
                 }
             }
         }
-        Capabilities::known(mapped)
+        match self.repr() {
+            Repr::Written(written) => Capabilities::written(Written {
+                set: mapped,
+                ..written.clone()
+            }),
+            _ => Capabilities::known(mapped),
+        }
+    }
+
+    /// The concrete set written or settled at this type position.
+    pub(crate) fn stated_set(&self) -> Option<&CapabilitySet> {
+        match self.repr() {
+            Repr::Written(written) => Some(&written.set),
+            Repr::Known(set) => Some(set),
+            Repr::Var(_) | Repr::Children(_) => None,
+        }
     }
 
     pub(crate) fn restate_keys(&self, map: &impl Fn(&Name) -> Option<EvaluatedKey>) -> Self {
         if !self
-            .known_set()
+            .stated_set()
             .is_some_and(|set| !set.key_names().is_empty())
         {
             return self.clone();
         }
         self.mapped(&|name| Some(name.clone().into()), map)
+    }
+
+    fn restate_key_terms(&self, map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>) -> Self {
+        self.mapped_key_terms(&|name| Some(name.clone().into()), map)
+    }
+
+    /// Close a written key that names one of the signature's parameters. `binder` names the
+    /// parameters as the clauses spell them, so a key closes only to the parameter it names.
+    pub(crate) fn close_written_keys(&self, binder: &crate::ccl::FunBinder) -> Self {
+        self.restate_keys(&|name| {
+            Some(EvaluatedKey::Value(
+                binder.reference(name, 0).unwrap_or_else(|| name.clone()),
+            ))
+        })
     }
 
     /// Restate the function's parameter-relative keys at its actual arguments.
@@ -2328,7 +2358,7 @@ impl Capability {
         self.map_keys(&|name| bound(name).then(|| EvaluatedKey::Value(name.clone())))
     }
 
-    fn footprint(&self) -> Option<&Footprint> {
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
         match self {
             Capability::Requires(r) => r.footprint(),
             Capability::Causes(e) => e.footprint(),
@@ -2560,6 +2590,35 @@ impl KeyTransport {
         })
     }
 
+    /// A key at the edge's source end, other than `key` itself, that `expressible` accepts and
+    /// this transport restates to `key`. Only a key this transport can move qualifies: a
+    /// substituted or actual name, or a parameter correspondence's entry.
+    fn preimages(
+        &self,
+        key: &EvaluatedKey,
+        expressible: impl Fn(&EvaluatedKey) -> bool,
+    ) -> Vec<EvaluatedKey> {
+        let moved: BTreeSet<EvaluatedKey> = match self {
+            KeyTransport::Edge { source, holder } => holder
+                .binders()
+                .filter_map(|formal| holder.footprint_key(formal))
+                .chain(
+                    source
+                        .binders()
+                        .chain(holder.binders())
+                        .map(|name| EvaluatedKey::Value(name.clone())),
+                )
+                .collect(),
+            KeyTransport::Parameters(keys) => keys.keys().cloned().collect(),
+        };
+        moved
+            .into_iter()
+            .filter(|from| {
+                from != key && expressible(from) && self.restate(from).as_ref() == Some(key)
+            })
+            .collect()
+    }
+
     /// `key` at the edge's receiving end, or `None` where it widens.
     fn restate(&self, key: &EvaluatedKey) -> Option<EvaluatedKey> {
         match self {
@@ -2779,6 +2838,94 @@ impl Filter {
             Some(keys) => keys.restate(key),
             None => Some(key.clone()),
         }
+    }
+
+    /// Restate a bound on the receiving side of this edge in the source's key scope.
+    /// Only a representable bound whose forward image is admitted by the original bound
+    /// is retained. A disappearing key must not turn an exact bound into a wildcard or
+    /// enlarge a top by losing an exclusion.
+    fn bound_in(
+        &self,
+        vars: &mut dyn Vars,
+        bound: &CapabilitySet,
+        source: &CapabilityVar,
+        target: &CapabilityVar,
+    ) -> CapabilitySet {
+        let mut set = if bound.key_names().is_empty() && self.keys.is_none() {
+            bound.clone()
+        } else {
+            let expressible = |key: &EvaluatedKey| match key {
+                EvaluatedKey::Value(name) => source.binds_key(name),
+                EvaluatedKey::Literal(_) => true,
+            };
+            // Every source key the edge restates to a bound's key states that bound: a callback
+            // keyed by any of them lands in it. The key itself too, where it is expressible and
+            // the edge keeps it. An item with several keys takes each key's alternatives side
+            // by side, one after another, so each alternative is stated at least once.
+            let alternatives = |key: &EvaluatedKey| {
+                let mut from = self
+                    .keys
+                    .as_ref()
+                    .map(|keys| keys.preimages(key, expressible))
+                    .unwrap_or_default();
+                if expressible(key)
+                    && self.key_at_target(key).as_ref() == Some(key)
+                    && !from.contains(key)
+                {
+                    from.push(key.clone());
+                }
+                from
+            };
+            let rounds = bound
+                .items()
+                .filter_map(|item| item.footprint().cloned())
+                .flat_map(|region| region.path)
+                .filter_map(|step| match step {
+                    FootprintStep::Index(Some(key)) => Some(alternatives(&key).len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut restated: Option<CapabilitySet> = None;
+            for round in 0..rounds {
+                let inverse = |key: &EvaluatedKey| {
+                    let from = alternatives(key);
+                    (!from.is_empty()).then(|| from[round % from.len()].clone())
+                };
+                let one = Capabilities::known(bound.clone())
+                    .restate_key_terms(&inverse)
+                    .set();
+                match &mut restated {
+                    None => restated = Some(one),
+                    Some(all) => {
+                        all.requires.extend(one.requires);
+                        all.causes.extend(one.causes);
+                        all.params.extend(one.params);
+                        all.tops.extend(one.tops);
+                    }
+                }
+            }
+            let restated = restated.expect("a bound is restated at least once");
+            let mut admitted = |item: Capability| {
+                let image = item
+                    .map_key_terms(&|key| self.key_at_target(key))
+                    .within_key_scope(&|name| target.binds_key(name));
+                bound.states(vars, &image)
+            };
+            let mut set = restated;
+            set.requires
+                .retain(|r| admitted(Capability::Requires(r.clone())));
+            set.causes
+                .retain(|e| admitted(Capability::Causes(e.clone())));
+            set.params
+                .retain(|p| admitted(Capability::Param(p.clone())));
+            set.tops
+                .retain(|top| admitted(Capability::Every(top.clone())));
+            set
+        };
+        set.requires.extend(self.discharges.iter().cloned());
+        set
     }
 
     #[expect(
@@ -3145,29 +3292,37 @@ impl CapabilityVar {
     /// edges between: a `_` whose capabilities reach a bounded clause admits only what that
     /// clause does, besides what an edge on the way discharges, so each use's argument meets
     /// the bound where it is passed (`docs/chl-spec.md`, "Writing requirements and effects").
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "a `Requirement` reaches a `Type` only through its trait declaration, and a \
-                  trait hashes and orders by its module path and name"
-    )]
     pub fn bound_holes_reaching(self: &Rc<Self>, solver: &mut Solver) {
         let uppers = self.uppers(solver);
         if uppers.is_empty() {
             return;
         }
-        // Each variable reaching this one, with the requirements every path from it discharges.
-        let mut reached: HashMap<CapabilityVarId, (Rc<CapabilityVar>, BTreeSet<Requirement>)> =
+        // Each variable reaching this one, with each bound expressed in its key scope.
+        // Where two paths meet, the hole admits only what both paths admit.
+        let mut reached: HashMap<CapabilityVarId, (Rc<CapabilityVar>, Vec<CapabilitySet>)> =
             HashMap::new();
-        let mut stack = vec![(Rc::clone(self), BTreeSet::new())];
-        while let Some((w, discharged)) = stack.pop() {
+        let mut stack = vec![(
+            Rc::clone(self),
+            uppers
+                .iter()
+                .map(|upper| upper.set.clone())
+                .collect::<Vec<_>>(),
+        )];
+        while let Some((w, bounds)) = stack.pop() {
             for (source, filter) in w.incoming(solver) {
-                let mut on_path = discharged.clone();
-                on_path.extend(filter.discharges.iter().cloned());
+                let on_path: Vec<_> = bounds
+                    .iter()
+                    .map(|bound| filter.bound_in(solver, bound, &source, &w))
+                    .collect();
                 let updated = match reached.get_mut(&source.uid) {
+                    Some((_, seen)) if *seen == on_path => None,
                     Some((_, seen)) => {
-                        let met: BTreeSet<Requirement> =
-                            seen.intersection(&on_path).cloned().collect();
-                        let changed = met.len() < seen.len();
+                        let met: Vec<_> = seen
+                            .iter()
+                            .zip(&on_path)
+                            .map(|(a, b)| a.intersection(solver, b))
+                            .collect();
+                        let changed = met != *seen;
                         *seen = met.clone();
                         changed.then_some(met)
                     }
@@ -3176,24 +3331,22 @@ impl CapabilityVar {
                         Some(on_path)
                     }
                 };
-                if let Some(discharged) = updated {
-                    stack.push((source, discharged));
+                if let Some(bounds) = updated {
+                    stack.push((source, bounds));
                 }
             }
         }
-        for (hole, discharged) in reached.into_values() {
+        for (hole, bounds) in reached.into_values() {
             let Some(at) = hole.state(solver).hole else {
                 continue;
             };
             let (requires_closed, causes_closed) = hole.closed(solver);
-            for upper in &uppers {
+            for (upper, set) in uppers.iter().zip(bounds) {
                 let of_requires = upper.of_requires && !requires_closed;
                 let of_causes = upper.of_causes && !causes_closed;
                 if !(of_requires || of_causes) {
                     continue;
                 }
-                let mut set = upper.set.clone();
-                set.requires.extend(discharged.iter().cloned());
                 // The hole holds what the bound admits, as an exact clause holds what it lists,
                 // so the type it stands in states what a use may pass: a clause variable the
                 // bound names as its rigid capability, which each use's copy leaves out.

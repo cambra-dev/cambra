@@ -3971,8 +3971,13 @@ footprints and `await_final` dependencies even when the body makes no assignment
   A read requires the parts its uses select: a copy selects through its uses, and a copy used
   whole, an unused copy and any other operand require the whole region. Applying a stored function
   requires the entry it is applied at. A whole-root clause
-  covers its subregions. The commit store still uses whole roots; written path clauses and
-  path-sensitive commit scheduling remain unimplemented.
+  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
+  region as an inferred access. Paths in a clause
+  must start at a cell and select fields and entries of its value type. An entry key must
+  be a literal or the name of an immutable value, including a named function parameter.
+  Each path is checked in the scope of the signature. These regions can occur in clauses
+  on definitions, in exact function types, and in exclusions from a capability top.
+  The commit store still uses whole roots.
 - **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
   that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
   by weakening or by substitution, that place's effects leave the top as an explicit `except`

@@ -353,6 +353,12 @@ pub enum InferError {
         /// The clause, which the error is reported at.
         at: chl_parser::ast::Span,
     },
+    /// `error`, found in a written clause: the clause is what it is reported at, as a clause no
+    /// node of its own stands for.
+    WrittenClause {
+        error: Box<InferError>,
+        at: chl_parser::ast::Span,
+    },
     /// A type mismatch was detected between two solved types.
     ///
     /// Named for the roles rather than positionally: `constrain_subtype(lhs, rhs)`
@@ -860,7 +866,9 @@ impl InferError {
     /// than its node's: a written clause, which no node of its own stands for.
     pub fn written_at(&self) -> Option<chl_parser::ast::Span> {
         match self {
-            InferError::ClauseNamesNoVariable { at, .. } => Some(*at),
+            InferError::ClauseNamesNoVariable { at, .. } | InferError::WrittenClause { at, .. } => {
+                Some(*at)
+            }
             _ => None,
         }
     }
@@ -1084,6 +1092,7 @@ impl InferError {
                 each(required);
                 each(found);
             }
+            InferError::WrittenClause { error, .. } => error.map_types(f),
             InferError::MutInCompositeType { ty, .. } => each(ty),
             InferError::PlaceValueActsOnPlace { ty, .. } => each(ty),
             InferError::ScopeViolation { ty, .. } => each(ty),
@@ -1638,6 +1647,7 @@ impl std::fmt::Debug for InferError {
                 "this causes `{item}` inside a refinement predicate, which is part of a type and \
                  causes nothing"
             ),
+            InferError::WrittenClause { error, .. } => error.fmt(f),
             InferError::ClauseNamesNoVariable { item, .. } => write!(
                 f,
                 "`{item}` names no variable in scope of the kind it takes: `Write` and `Read` \
