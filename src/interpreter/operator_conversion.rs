@@ -7119,9 +7119,8 @@ mod variant_ctor_tests {
             panic!("expected Function, got {tile:?}");
         };
         assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
-        let Tile::Scalar(cv) = *codomain else {
-            panic!("expected a Scalar(Union) values, got {codomain:?}");
-        };
+        assert!(matches!(*codomain, Tile::Union(_)), "{codomain:?}");
+        let cv = crate::interpreter::tile_operators::scalar_tile_to_column_value(*codomain);
         // p == 0 → commit(1); p == 1 → abort(unit).
         assert_eq!(
             cv.index_at(0),

@@ -427,8 +427,8 @@ pub(crate) fn process_tile_result(
 ) -> Tile {
     match input_tile {
         Tile::Scalar(t) => column_value_to_tile(transformation(t), input_tiling),
-        record @ Tile::Record { .. } => column_value_to_tile(
-            transformation(scalar_tile_to_column_value(record)),
+        value @ (Tile::Record { .. } | Tile::Union(_)) => column_value_to_tile(
+            transformation(scalar_tile_to_column_value(value)),
             input_tiling,
         ),
         Tile::DataFunction {
