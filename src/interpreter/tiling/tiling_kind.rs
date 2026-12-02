@@ -302,6 +302,17 @@ impl Tiling {
         matches!(self, Tiling::DataFunction { .. })
     }
 
+    /// Whether this layout requires materialized values at its leaves. An
+    /// aggregate arm can carry its accumulator before the final value exists.
+    pub(crate) fn is_cell_layout(&self) -> bool {
+        match self {
+            Self::Scalar(_) => true,
+            Self::Record(fields) => fields.values().all(Self::is_cell_layout),
+            Self::Union(arms) => arms.values().all(Self::is_cell_layout),
+            _ => false,
+        }
+    }
+
     /// Whether a level sits here, or inside a record here — the static counterpart of
     /// [`Tile::holds_a_level`](crate::interpreter::Tile::holds_a_level), which carries the rule.
     /// It is also the test an operator makes before materializing a value into a column,

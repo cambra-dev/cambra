@@ -238,9 +238,8 @@ impl VariantWrap {
             variant_extents.get(&tag).is_some(),
             "VariantWrap: tag `{tag}` is not an arm of the union being constructed"
         );
-        let opens_collections = variant_extents.values().any(Extent::holds_a_collection);
         let union_tiling = Tiling::Union(variant_extents.map(|arm_tag, extent| {
-            if opens_collections && arm_tag == &tag {
+            if arm_tag == &tag && extent.holds_a_collection() {
                 input.tiling().values_at(level).clone()
             } else {
                 Tiling::from_extent(extent)
@@ -364,7 +363,14 @@ impl TileProducer for VariantWrapProducer {
         let mut tile = self.input.get(input_guard);
         // A scalar union materializes its payload as one cell, so its aggregates and
         // record fields must be complete. A union tile keeps growing collection payloads.
-        if !self.tiling().values_at(self.level).holds_a_level() {
+        let Tiling::Union(arms) = self.tiling().values_at(self.level) else {
+            unreachable!("VariantWrap produces a union")
+        };
+        if arms
+            .get(&self.tag)
+            .expect("the wrapped arm exists")
+            .is_cell_layout()
+        {
             match self.level.enclosing() {
                 None if !tile.is_terminal() || self.obsolete_guard().is_universal() => {
                     return self.tiling().empty_tile();
@@ -408,9 +414,6 @@ impl TileProducer for VariantWrapProducer {
             return self.tiling().empty_tile();
         }
         let payload = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
-        let Tiling::Union(arms) = self.tiling().values_at(self.level) else {
-            unreachable!("VariantWrap produces a union")
-        };
         *slot = wrap_variant_tile(payload, &self.tag, arms);
         if matches!(projection, Projection::Arms(_)) {
             tile.restrict_to(&projection, self.tiling());
@@ -453,9 +456,11 @@ fn wrap_variant_tile(payload: Tile, tag: &FieldKey, arm_tilings: &TagMap<Tiling>
         true => {
             let payload = payload.take().expect("one arm is the wrapped tag");
             // A payload delivered as a materialized map opens into the level its arm holds.
-            let tile = match (&payload, arm_tiling.holds_a_level()) {
-                (cells @ Tile::Scalar(_), true) => open_collections(cells, &arm_tiling.extent()),
-                (_, false) => {
+            let tile = match &payload {
+                cells @ Tile::Scalar(_) if arm_tiling.holds_a_level() => {
+                    open_collections(cells, &arm_tiling.extent())
+                }
+                _ if arm_tiling.is_cell_layout() => {
                     let mut value = materialize_collections(payload);
                     value.retain_declared_fields(&arm_tiling.extent());
                     value
@@ -606,7 +611,7 @@ impl VariantProject {
         // An arm held as a tile keeps the tiling its union states for it, which is the shape its
         // payload's producer gave it.
         let arm_tiling = |arms: &TagMap<Tiling>| match arms.get(&tag) {
-            Some(layout) if layout.holds_a_level() => layout.clone(),
+            Some(layout) if !layout.is_cell_layout() => layout.clone(),
             _ => Tiling::from_extent(&payload_extent),
         };
         let tiling = match input.tiling() {
@@ -879,8 +884,11 @@ impl VariantProjectProducer {
         // own rows, which the projection's keys now reach. An arm under a keyed scrutinee
         // already states it over those keys' paths.
         let arm = scrutinee.get(&self.tag);
+        let Tiling::Union(layouts) = self.input.tiling().deepest_values() else {
+            unreachable!("the scrutinee carries a union")
+        };
         let open_payload = self.payload_extent.holds_a_collection()
-            && arm.is_some_and(|arm| !arm.tile.holds_a_level());
+            && layouts.get(&self.tag).is_some_and(Tiling::is_cell_layout);
         let stated_over_own_rows = domain_col.is_none() || open_payload;
         let out_domain = match domain_col {
             // Explicit stream domain: gather the actual keys at the kept positions.
@@ -1886,6 +1894,88 @@ mod variant_projection_tests {
             panic!("a collection, got {tile:?}")
         };
         *domain.clone()
+    }
+
+    #[test]
+    fn wrapping_and_projecting_a_sum_follow_only_the_selected_layout() {
+        let int = Extent::Base(BaseType::Int);
+        let sum = Tiling::Aggregation {
+            kind: crate::ccl::AggregateKind::Sum,
+            accumulator: Box::new(Tiling::cells(int.clone())),
+        };
+        for sibling in [
+            Tiling::cells(int.clone()),
+            Tiling::data_function(Extent::uint_range(1), Tiling::cells(int.clone())),
+        ] {
+            // The constructor receives extents. A declared integer is a materialized
+            // cell even when its producer is a running sum and its sibling is a collection.
+            let sum_input = Arc::new(Constant::collection(sum.empty_at_no_rows(), sum.clone()));
+            let wrapper = VariantWrap::new_at(
+                sum_input,
+                commit(),
+                TagMap::from_arms(vec![(commit(), int.clone()), (abort(), sibling.extent())]),
+                CurryLevel::OUTERMOST,
+            );
+            let Tiling::Union(arms) = wrapper.tiling() else {
+                panic!("expected union layout")
+            };
+            assert_eq!(arms.get(&commit()), Some(&Tiling::cells(int.clone())));
+            for selected in [sum.clone(), Tiling::cells(int.clone())] {
+                for terminal in [false, true] {
+                    let payload = Tile::Aggregation {
+                        kind: crate::ccl::AggregateKind::Sum,
+                        accumulator: Box::new(Tile::from_ints(vec![3])),
+                        terminal: vec![terminal],
+                    };
+                    let union = Tiling::Union(TagMap::from_arms(vec![
+                        (commit(), selected.clone()),
+                        (abort(), sibling.clone()),
+                    ]));
+                    let (input, _, _) = ProjectionSpy::new(payload.clone(), sum.clone());
+                    let wrap = VariantWrapProducer {
+                        level: CurryLevel::OUTERMOST,
+                        base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &union),
+                        input: Box::new(input),
+                        tag: commit(),
+                    };
+                    let wrapped = wrap.get(union.universal_guard());
+                    let Tile::Union(arms) = &wrapped else {
+                        panic!("expected a union")
+                    };
+                    let available = selected == sum || terminal;
+                    assert_eq!(!arms.get(&commit()).unwrap().rows.is_empty(), available);
+                    let project = VariantProject::new(
+                        Arc::new(Constant::collection(wrapped.clone(), union.clone())),
+                        commit(),
+                        int.clone(),
+                    );
+                    assert_eq!(project.tiling(), &selected);
+                    let (input, _, _) = ProjectionSpy::new(wrapped, union);
+                    let reader = VariantProjectProducer {
+                        base: ProducerBase::unowned(
+                            VariantProjectProducer::alloc_id(),
+                            project.tiling(),
+                        ),
+                        input: Box::new(input),
+                        tag: commit(),
+                        payload_extent: int.clone(),
+                        level: None,
+                        empty_level: Some(selected.empty_at_no_rows()),
+                    };
+                    let answer = reader.get(selected.universal_guard());
+                    assert_eq!(
+                        answer,
+                        if selected == sum {
+                            payload
+                        } else if terminal {
+                            Tile::from_ints(vec![3])
+                        } else {
+                            Tile::from_ints(vec![])
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[test]
