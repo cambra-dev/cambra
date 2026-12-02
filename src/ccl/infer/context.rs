@@ -4744,7 +4744,10 @@ impl Typing for InferCtx {
         let version_only = place.transactional && self.written_type_predicates > 0;
         self.record_transactional_access(name);
         if !version_only {
-            for region in self.read_footprints.regions(self.current_node_id, name, content) {
+            for region in self
+                .read_footprints
+                .regions(self.current_node_id, name, content)
+            {
                 self.record_capability(Capability::Requires(Requirement::read_region(region)));
             }
         }

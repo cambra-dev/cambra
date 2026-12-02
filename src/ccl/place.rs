@@ -1,6 +1,6 @@
 //! Places hold values; reading a place and borrowing it are distinct operations.
 
-use crate::ccl::{Duplicate, Expr, Ids, Name, Occurrence, ProjKey, Type, TypedExprNode};
+use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
 /// The declarations lending transaction-local cell content.
 pub(crate) fn root_cell_names(expr: &Expr) -> std::collections::HashSet<Name> {
@@ -71,7 +71,7 @@ pub struct Footprint {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FootprintStep {
     Field(ProjKey),
-    Index(Option<crate::ccl::Lit>),
+    Index(Option<Lit>),
 }
 
 impl From<Name> for Footprint {
@@ -94,12 +94,7 @@ impl FootprintStep {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Field(a), Self::Field(b)) => same_field(a, b),
-            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
-            (Self::Index(_), Self::Index(_)) => true,
-            _ => false,
-        }
+        self.covers(other) || other.covers(self)
     }
 }
 
@@ -245,10 +240,7 @@ impl Place {
                 .iter()
                 .map(|p| match p {
                     Projection::Field { key, .. } => FootprintStep::Field(key.clone()),
-                    Projection::Index(key) => FootprintStep::Index(match &key.node {
-                        TypedExprNode::Lit(lit) => Some(lit.clone()),
-                        _ => None,
-                    }),
+                    Projection::Index(key) => FootprintStep::Index(literal_key(key)),
                 })
                 .collect(),
         }
@@ -256,28 +248,6 @@ impl Place {
 
     pub fn is_whole(&self) -> bool {
         self.path.is_empty()
-    }
-
-    /// Equalities between index terms required for the paths to overlap. Distinct roots
-    /// or distinct fields at the same depth rule out overlap structurally. A prefix
-    /// overlaps its descendants when all shared indices coincide.
-    pub(crate) fn overlap_keys<'a>(&'a self, other: &'a Self) -> Option<Vec<(&'a Expr, &'a Expr)>> {
-        if self.root != other.root {
-            return None;
-        }
-        let mut equalities = Vec::new();
-        for (a, b) in self.path.iter().zip(&other.path) {
-            match (a, b) {
-                (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
-                    if !same_field(a, b) =>
-                {
-                    return None;
-                }
-                (Projection::Index(a), Projection::Index(b)) => equalities.push((&**a, &**b)),
-                _ => {}
-            }
-        }
-        Some(equalities)
     }
 
     /// A whole-place loan is a reference to the lent declaration. A projected loan
@@ -304,9 +274,10 @@ impl Place {
             let content = read.ty.read_value_type();
             read = match step {
                 Projection::Field { key, .. } => {
-                    let field = product_field(content, key)
-                        .expect("inference checked the projected field")
-                        .clone();
+                    let (_, field) = content
+                        .product_field(key)
+                        .expect("inference checked the projected field");
+                    let field = field.clone();
                     let projection = Expr::new(TypedExprNode::Proj(key.clone()))
                         .with_ty(Type::fun(content.clone(), field.clone()));
                     Expr::apply(read, projection).with_ty(field)
@@ -347,34 +318,16 @@ impl Place {
     }
 }
 
-/// The field of a non-dependent product. A position and its tuple field label
-/// denote the same component.
-pub(crate) fn product_field<'a>(ty: &'a Type, key: &ProjKey) -> Option<&'a Type> {
-    let index = product_field_index(ty, key)?;
-    match ty.peel_refinements() {
-        Type::Tuple(fields) => fields.get(index),
-        Type::Record(fields) => fields.get(index).map(|(_, t)| t),
+/// The entry selected by a literal key; all other terms require a wildcard region.
+pub(crate) fn literal_key(expr: &Expr) -> Option<Lit> {
+    match &expr.node {
+        TypedExprNode::Lit(lit) => Some(lit.clone()),
         _ => None,
-    }
-}
-
-fn tuple_field_index(key: &ProjKey) -> Option<usize> {
-    match key {
-        ProjKey::Index(i) => Some(*i),
-        ProjKey::Field(name) => name.name().strip_prefix('_')?.parse::<usize>().ok(),
     }
 }
 
 fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
-    a == b || matches!((tuple_field_index(a), tuple_field_index(b)), (Some(a),Some(b)) if a == b)
-}
-
-pub(crate) fn product_field_index(ty: &Type, key: &ProjKey) -> Option<usize> {
-    match (ty.peel_refinements(), key) {
-        (Type::Tuple(fields), key) => tuple_field_index(key).filter(|i| *i < fields.len()),
-        (Type::Record(fields), ProjKey::Field(name)) => fields.iter().position(|(n, _)| n == name),
-        _ => None,
-    }
+    a == b || matches!((a.tuple_index(), b.tuple_index()), (Some(a), Some(b)) if a == b)
 }
 
 /// Visit every place type in `ty`, with whether it stands where a place may: the whole type of a
@@ -470,13 +423,13 @@ mod tests {
         };
         assert!(
             with(ProjKey::Index(0))
-                .overlap_keys(&with(ProjKey::Field("_0".into())))
-                .is_some()
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
         );
         assert!(
             !with(ProjKey::Index(1))
-                .overlap_keys(&with(ProjKey::Field("_0".into())))
-                .is_some()
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
         );
     }
 
@@ -500,11 +453,11 @@ mod tests {
             ..whole.duplicate()
         };
         let other = Place::whole("other", Occurrence::mint());
-        assert!(whole.overlap_keys(&nested).is_some());
-        assert!(left.overlap_keys(&nested).is_some());
-        assert!(nested.overlap_keys(&left).is_some());
-        assert!(!left.overlap_keys(&right).is_some());
-        assert!(!left.overlap_keys(&other).is_some());
+        assert!(whole.footprint().overlaps(&nested.footprint()));
+        assert!(left.footprint().overlaps(&nested.footprint()));
+        assert!(nested.footprint().overlaps(&left.footprint()));
+        assert!(!left.footprint().overlaps(&right.footprint()));
+        assert!(!left.footprint().overlaps(&other.footprint()));
     }
 
     #[test]

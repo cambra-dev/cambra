@@ -3493,9 +3493,7 @@ fn run_passes(
         let mut expr = mut_elim::bind_sum_loop_sources(expr);
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
-        mut_elim::view_values_at_value_type(&mut expr);
-        // Rebuild projected writes as whole-value updates before the history phases.
-        mut_elim::desugar_projected_writes(&mut expr);
+        mut_elim::prepare_mutable_writes(&mut expr);
         transact_phase::run(expr, &txn_mut_vars)
     })
     .map_err(|error| blame.unsupported(error, None))?;

@@ -779,12 +779,13 @@ pub(super) fn lower_call_arg(
     arg: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let Some(place) = borrowed_place(arg) else {
+    if !arg.node.is_borrowed_path() {
         return lower_expr(arg, ctx);
-    };
+    }
     let place = lower_place(
-        &place,
+        arg,
         ctx,
+        true,
         "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, and a call or an operation yields a value",
     )?;
     Ok(ctx.tag_image(Expr::borrow(place), arg.span))
@@ -792,21 +793,23 @@ pub(super) fn lower_call_arg(
 
 /// Lower a name and its syntactic projections as a place, without lowering the
 /// projections as applications of value functions.
-pub(super) fn lower_place(
+fn lower_place(
     expr: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
+    allow_borrow: bool,
     invalid_root: &str,
 ) -> Result<crate::ccl::place::Place, LoweringError> {
     use crate::ccl::place::{Place, Projection};
     match &expr.node {
         ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
+        ChlExpr::Borrow(place) if allow_borrow => lower_place(place, ctx, false, invalid_root),
         ChlExpr::Attribute {
             target,
             attr,
             attr_span,
             attr_qualifier,
         } => {
-            let mut place = lower_place(target, ctx, invalid_root)?;
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root)?;
             place.path.push(Projection::Field {
                 key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
                 occurrence: ctx.occurrence_at(*attr_span),
@@ -814,7 +817,7 @@ pub(super) fn lower_place(
             Ok(place)
         }
         ChlExpr::Subscript { target, index, .. } => {
-            let mut place = lower_place(target, ctx, invalid_root)?;
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root)?;
             place
                 .path
                 .push(Projection::Index(Box::new(lower_expr(index, ctx)?)));
@@ -831,36 +834,9 @@ pub(super) fn lower_write_place(
     lower_place(
         path,
         ctx,
+        false,
         "a projected write must name a place variable or a path from one, not a computed value",
     )
-}
-
-pub(super) fn borrowed_place(expr: &Spanned<ChlExpr>) -> Option<Spanned<ChlExpr>> {
-    let node = match &expr.node {
-        ChlExpr::Borrow(place) => return Some((**place).clone()),
-        ChlExpr::Attribute {
-            target,
-            attr,
-            attr_span,
-            attr_qualifier,
-        } => ChlExpr::Attribute {
-            target: Box::new(borrowed_place(target)?),
-            attr: attr.clone(),
-            attr_span: *attr_span,
-            attr_qualifier: attr_qualifier.clone(),
-        },
-        ChlExpr::Subscript {
-            target,
-            index,
-            checked,
-        } => ChlExpr::Subscript {
-            target: Box::new(borrowed_place(target)?),
-            index: index.clone(),
-            checked: *checked,
-        },
-        _ => return None,
-    };
-    Some(Spanned::new(expr.span, node))
 }
 
 pub(super) fn lower_binop(

@@ -2913,16 +2913,6 @@ enum ValueProjection {
     Index(Value),
 }
 
-fn is_borrowed_path(expr: &Expr) -> bool {
-    match expr {
-        Expr::Borrow(_) => true,
-        Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
-            is_borrowed_path(&target.node)
-        }
-        _ => false,
-    }
-}
-
 fn read_path(value: Value, path: &[ValueProjection]) -> Result<Value, Error> {
     let Some((step, rest)) = path.split_first() else {
         return Ok(value);
@@ -3510,7 +3500,7 @@ impl Interp {
     /// Evaluate a call operand once. A marked operand lends an evaluated place path;
     /// an unmarked operand denotes a value or function.
     fn call_operand(&mut self, arg: &Spanned<Expr>) -> Result<Slot, Error> {
-        if !is_borrowed_path(&arg.node) {
+        if !arg.node.is_borrowed_path() {
             return self.binding_of(arg);
         }
         let (name, path) = self.eval_place_path(arg)?;
@@ -3568,7 +3558,7 @@ impl Interp {
                 slot
             } else {
                 let arg = written.next().expect("call arity checked");
-                if *borrows && !is_borrowed_path(&arg.node) {
+                if *borrows && !arg.node.is_borrowed_path() {
                     return Err(missing_borrow());
                 }
                 self.call_operand(arg)?

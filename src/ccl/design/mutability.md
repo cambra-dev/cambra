@@ -329,7 +329,7 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   codomains, and projected writes through refined or dependent containers that it cannot
   check. Product shape must be known where the write is emitted.
 
-  `mut_elim::desugar_projected_writes` rebuilds the value from the root and the path. It binds
+  `mut_elim::prepare_mutable_writes` rebuilds the value from the root and the path. It binds
   each containing value once, projects the unaffected fields, and reconstructs the product.
   An index replacement uses `insert`; an intermediate index reads the existing entry first.
   The write capability names the logical access region: its root and path, as a field or
@@ -517,9 +517,15 @@ place type, with regular mutable loans retaining their binding class even when l
 content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-Mut it captures (`captured_mut_writes`). A compute function's latent capabilities
-state its captured access; its own parameters and local places are bound in its body. A collection's
-capabilities record its construction and do not represent a later access through that value.
+Mut it captures (`captured_mut_writes`). Loan pairs and capabilities use `Footprint::overlaps` to
+compare regions. For two explicit loans, the resolved index expressions supply an additional SMT
+query: the loans are disjoint if their shared indices cannot all be equal. The call check retains
+each loan separately because a set of capabilities does not record repeated loans.
+A compute function's latent capabilities state its captured access; its own parameters and local
+places are bound in its body. `find_latent_capability` checks the functions in a value's type,
+including nominal payloads, both for overlapping access and for effects forbidden inside a place's
+content type. A collection's capabilities record its construction and do not represent a later
+access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and
 contribute when called from another module.
 It may also capture its module's transactional state and write it in a transaction.
