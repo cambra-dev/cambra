@@ -3898,39 +3898,35 @@ pub fn resolve_operand_requirements(
     solver: &mut Solver,
     cache: &mut ConstrainCache,
 ) -> Vec<OperandFailure> {
-    // A deposit is an ordinary `constrain_subtype`, so it can deliver a base to another
-    // variable's watches and shrink *their* candidate sets — which can determine a
-    // value that was open when this pass looked at it. So the sweep runs to a fixpoint
-    // rather than once. It terminates because candidate sets only shrink and the base
-    // vocabulary is finite; `deposited` is what makes "nothing new happened" cheap to
-    // decide, since re-depositing a bound the graph already carries is not progress.
-    let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
-        std::collections::HashSet::new();
+    // Narrowing an obligation can determine another operand, so repeat the sweep while
+    // it attempts new (variable, base) pairs. Base deposits may mint suspended views of
+    // earlier variables (checked by OperandDeposits::ensure); instance selection can
+    // introduce new requirements. A view covered by an earlier attempt takes no new
+    // deposit. With B bases and V distinct eligible variables throughout the run, at
+    // most B * V + 1 passes occur. A bound on V requires termination of ordinary
+    // substitution-bearing constraint closure and instance selection.
+    let mut deposits = OperandDeposits::default();
     // Each failing place's variables, so a place reached again, from another root or on a
     // later pass, reports once.
     let mut failed: std::collections::HashSet<Vec<InferVarId>> = std::collections::HashSet::new();
     let mut failures = Vec::new();
     let mut reported = HashMap::new();
     loop {
-        let before = deposited.len();
-        // Re-read the solver's variables every pass rather than snapshotting once. Every variable
-        // being a root is what makes the sweep complete — it is why a function's domain
-        // needs no traversal of its own — and a deposit is an ordinary
-        // `constrain_subtype`, which is entitled to mint variables (an extrusion proxy,
-        // which `copy_watches` gives the original's requirements). Measured, the list
-        // does not currently grow here; re-reading makes that irrelevant instead of
-        // load-bearing.
+        let before = deposits.attempt_count();
+        // Re-read the variables every pass: narrowing can introduce new operand requirements.
+        // Every variable being a root is what makes the sweep complete, without traversing a
+        // function's domain from another place.
         let vars = solver.infer_vars().to_vec();
         resolve_pass(
             solver,
             &vars,
             cache,
-            &mut deposited,
+            &mut deposits,
             &mut failed,
             &mut failures,
             &mut reported,
         );
-        if deposited.len() == before {
+        if deposits.attempt_count() == before {
             return group_operand_failures(failures, reported);
         }
     }
@@ -4248,6 +4244,107 @@ fn conflicting_base(
         .cloned()
 }
 
+/// Base-deposit attempts in the operand sweep, including conflicting attempts.
+#[derive(Default)]
+struct OperandDeposits {
+    attempted: std::collections::HashSet<(InferVarId, BaseType)>,
+}
+
+impl OperandDeposits {
+    fn attempt_count(&self) -> usize {
+        self.attempted.len()
+    }
+
+    /// Ensure the operand takes the base demand at most once, directly or through an upper path.
+    /// An upper variable covers a deposit only after its own attempt; visiting its lower first
+    /// can add a redundant deposit. A failed attempt reports its conflict and covers that path
+    /// as well.
+    fn ensure(
+        &mut self,
+        solver: &mut Solver,
+        var: &Rc<InferVar>,
+        base: &BaseType,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let pair = (var.uid, base.clone());
+        if self.attempted.contains(&pair) || self.entails(solver, var, base) {
+            return Ok(());
+        }
+        self.attempted.insert(pair);
+        let before = solver.infer_vars().len();
+        let result = constrain_subtype(
+            solver,
+            &Type::Infer(Rc::clone(var)),
+            &Type::Base(base.clone()),
+            cache,
+        );
+        if cfg!(debug_assertions) {
+            check_base_deposit_growth(solver, before);
+        }
+        result
+    }
+
+    /// Whether `var` is covered by an attempt on a variable it reaches through upper bounds:
+    /// `var <: 𝑢‹σ›` and `𝑢 <: base` give `var <: base‹σ›`, which is `var <: base`,
+    /// since a substitution leaves a base as it is. Only an edge with nothing on `var`'s side: under
+    /// an elimination there, what lies below the base is the collection's codomain, not `var`.
+    /// Every edge in the path must meet this condition.
+    ///
+    /// Depositing anyway is not just redundant. A suspension `𝑣‹σ›` stands at `𝑣`'s place, so it is
+    /// offered `𝑣`'s deposit, and recording it carries the base down the suspension's lower bound
+    /// under `σ` composed with that bound's own substitutions. The composition suspends on the
+    /// variables its terms' types hold and mints the suspensions, which the next pass finds at the
+    /// same places and deposits on in turn: one more pass per level of a chain of comprehensions,
+    /// each over every variable.
+    fn entails(&self, solver: &Solver, var: &Rc<InferVar>, base: &BaseType) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Rc::clone(var)];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.uid) {
+                continue;
+            }
+            for bound in current.bounds(solver).upper().iter() {
+                if bound.self_subst.is_id()
+                    && let Type::Infer(up) = peel_refinements(&bound.ty)
+                {
+                    if self.attempted.contains(&(up.uid, base.clone())) {
+                        return true;
+                    }
+                    pending.push(Rc::clone(up));
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A bare-base upper constraint can mint suspensions, but not new operand places.
+/// A new suspension has one defining edge in each direction to an older variable,
+/// no watches of its own, and no additional upper bounds except bases.
+fn check_base_deposit_growth(solver: &Solver, before: usize) {
+    for var in &solver.infer_vars()[before..] {
+        let bounds = var.bounds(solver);
+        let mut nonbase_uppers = bounds
+            .upper()
+            .iter()
+            .filter(|b| !matches!(b.ty, Type::Base(_)));
+        let valid = var.watches(solver).is_empty()
+            && matches!(bounds.lower().as_slice(), [lower]
+                if lower.self_subst.is_id()
+                    && matches!(&lower.ty, Type::Infer(source) if source.uid < var.uid)
+                    && nonbase_uppers.next().is_some_and(|upper|
+                        upper.self_subst.is_id()
+                            && upper.ty == lower.ty
+                            && upper.ty_subst == lower.ty_subst)
+                    && nonbase_uppers.next().is_none());
+        assert!(
+            valid,
+            "a base deposit minted an independent operand variable {:?}",
+            var.uid
+        );
+    }
+}
+
 /// Queue `ty` one `step` below `path`, if it is a variable once refinements are peeled.
 fn descend(ty: &Type, path: &StepPath, step: Step, frontier: &mut Vec<(Rc<InferVar>, StepPath)>) {
     if let Type::Infer(up) = peel_refinements(ty) {
@@ -4261,7 +4358,7 @@ fn resolve_pass(
     solver: &mut Solver,
     vars: &[Rc<InferVar>],
     cache: &mut ConstrainCache,
-    deposited: &mut std::collections::HashSet<(InferVarId, BaseType)>,
+    deposits: &mut OperandDeposits,
     failed: &mut std::collections::HashSet<Vec<InferVarId>>,
     failures: &mut Vec<OperandFailure>,
     reported: &mut HashMap<Vec<(TraitObligationId, u8)>, usize>,
@@ -4399,13 +4496,7 @@ fn resolve_pass(
                         continue;
                     }
                     for var in &place.vars {
-                        if !deposited.insert((var.uid, (*only).clone())) {
-                            continue;
-                        }
-                        let deposit = Type::Base((*only).clone());
-                        if let Err(error) =
-                            constrain_subtype(solver, &Type::Infer(Rc::clone(var)), &deposit, cache)
-                        {
+                        if let Err(error) = deposits.ensure(solver, var, only, cache) {
                             failures.push(OperandFailure::Conflict {
                                 vars: blame(),
                                 error,
@@ -5296,6 +5387,73 @@ mod tests {
             ]
         );
         assert_eq!(only.assoc, [(Assoc::output(), Type::Base(BaseType::Int))]);
+    }
+
+    /// The sweep deposits the base its requirements determine on the variable they land on, and
+    /// not on a suspension of it, which the deposit already bounds: recording it there would
+    /// compose the suspension's substitution and mint more suspensions to deposit on.
+    #[test]
+    fn a_suspension_of_a_deposited_variable_takes_no_deposit() {
+        let solver = &mut Solver::new();
+        let node_id = provenance::NodeId::fresh();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let v = InferVar::fresh_over(solver, 0, &telescope, kind);
+        let operand = Type::Infer(Rc::clone(&v));
+        let ob = TraitObligation::new(
+            std_trait(StdTrait::Addable),
+            vec![(Assoc::output(), fresh_var(solver, 0))],
+            node_id,
+            crate::ccl::infer_var::Origin::Node(node_id),
+        );
+        let mut cache = ConstrainCache::new();
+        ob.narrow(solver, 1, &InstanceHead::Base(BaseType::Int), &mut cache)
+            .expect("Int is addable");
+        ob.watch(solver, &operand, 0);
+        let Type::Infer(held) =
+            crate::ccl::subst::Subst::rename(x, Name::raw("y")).apply_type_in(solver, &operand)
+        else {
+            panic!("a renaming of a binder the variable may read suspends on it");
+        };
+        assert!(!Rc::ptr_eq(&held, &v));
+        let held_uppers = held.bounds(solver).upper().len();
+
+        let failures = resolve_operand_requirements(solver, &mut cache);
+
+        assert!(failures.is_empty());
+        let int = Type::Base(BaseType::Int);
+        assert!(
+            v.bounds(solver).upper().iter().any(|b| b.ty == int),
+            "the requirement determines Int, so the operand is bounded by it",
+        );
+        assert_eq!(
+            held.bounds(solver).upper().len(),
+            held_uppers,
+            "the suspension is below Int through the operand, and takes no bound of its own",
+        );
+    }
+
+    #[test]
+    fn a_chain_of_suspensions_entails_the_original_deposit() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let original = InferVar::fresh_over(solver, 0, &telescope, kind);
+        let y = Name::raw("y");
+        let first = crate::ccl::subst::Subst::rename(x, y.clone())
+            .apply_type_in(solver, &Type::Infer(Rc::clone(&original)));
+        let Type::Infer(second) =
+            crate::ccl::subst::Subst::rename(y, Name::raw("z")).apply_type_in(solver, &first)
+        else {
+            panic!("the second renaming also suspends");
+        };
+        let deposits = OperandDeposits {
+            attempted: [(original.uid, BaseType::Int)].into_iter().collect(),
+        };
+        assert!(deposits.entails(solver, &second, &BaseType::Int));
+        assert!(!deposits.entails(solver, &second, &BaseType::Bool));
     }
 
     /// `^+`'s obligation deposits the sum on its output; `+`'s deposits a bare `Int`. The
