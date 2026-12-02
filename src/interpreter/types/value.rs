@@ -562,7 +562,7 @@ impl std::fmt::Display for Value {
                         if is_list {
                             format!("{}", b.output)
                         } else {
-                            format!("{} -> {}", b.input, b.output)
+                            format!("{}: {}", b.input, b.output)
                         }
                     })
                     .collect();
@@ -797,7 +797,7 @@ mod tests {
         // Inputs are not u0..uN — should be shown explicitly.
         let f = Value::Function(vec![
             FuncBinding {
-                input: Value::String("x".into()),
+                input: Value::String("x -> z".into()),
                 output: Value::Int(1),
             },
             FuncBinding {
@@ -805,7 +805,7 @@ mod tests {
                 output: Value::Int(2),
             },
         ]);
-        assert_eq!(f.to_string(), r#"Function [ "x" -> 1, "y" -> 2 ]"#);
+        assert_eq!(f.to_string(), r#"Function [ "x -> z": 1, "y": 2 ]"#);
     }
 
     #[test]
@@ -821,7 +821,7 @@ mod tests {
                 output: Value::Int(20),
             },
         ]);
-        assert_eq!(f.to_string(), "Function [ u0 -> 10, u2 -> 20 ]");
+        assert_eq!(f.to_string(), "Function [ u0: 10, u2: 20 ]");
     }
 
     fn collection(bindings: impl IntoIterator<Item = (Value, Value)>) -> Value {
@@ -865,7 +865,7 @@ mod tests {
         ]);
         assert_eq!(
             union.in_key_order().to_string(),
-            "Function [ `0(u0) -> 2, `0(u1) -> 4, `1(u0) -> 7 ]"
+            "Function [ `0(u0): 2, `0(u1): 4, `1(u0): 7 ]"
         );
         let by_function = collection([
             (collection([(Value::UInt(0), Value::Int(1))]), Value::Int(1)),

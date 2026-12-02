@@ -1009,7 +1009,7 @@ fn a_reply_is_keyed_by_its_iteration_across_a_denial() {
                     out << q
     "#};
     agree(source);
-    assert_eq!(compiled(source).to_string(), "[1 -> 2, 2 -> 3]");
+    assert_eq!(compiled(source).to_string(), "[1: 2, 2: 3]");
 }
 
 #[test]
@@ -1230,8 +1230,8 @@ fn two_writer_sites_on_one_store_are_not_judged() {
     check_dispatched_outcomes(
         source,
         &[
-            "[`out<<(0) -> 90, `out<<#1(0) -> 85]",
-            "[`out<<(0) -> 85, `out<<#1(0) -> 95]",
+            "[`out<<(0): 90, `out<<#1(0): 85]",
+            "[`out<<(0): 85, `out<<#1(0): 95]",
         ],
     );
     let refusal = run_interpreted(source).expect_err("the interpreter refuses");
@@ -1285,8 +1285,8 @@ fn a_captured_mutable_variable_is_read_late() {
         out = test_sink()
         out << f(0)
     "#};
-    assert_eq!(compiled(source).to_string(), "[() -> 5]");
-    assert_eq!(interpreted(source).to_string(), "[() -> 1]");
+    assert_eq!(compiled(source).to_string(), "[(): 5]");
+    assert_eq!(interpreted(source).to_string(), "[(): 1]");
 }
 
 /// A user function named like a builtin shadows it: the nearest binding wins
@@ -1300,8 +1300,8 @@ fn a_user_function_named_like_a_builtin_is_ignored() {
         out = test_sink()
         out << sum([1, 2])
     "#};
-    assert_eq!(compiled(source).to_string(), "[() -> 3]");
-    assert_eq!(interpreted(source).to_string(), "[() -> 7]");
+    assert_eq!(compiled(source).to_string(), "[(): 3]");
+    assert_eq!(interpreted(source).to_string(), "[(): 7]");
 }
 
 /// A channel fed from two places is a union of them, so its keys are tagged by which

@@ -348,7 +348,7 @@ fn a_set_of_an_empty_literal_is_empty() {
             out = test_sink()
             out << set([])
         "},
-        "[() -> []]",
+        "[(): []]",
     );
 }
 

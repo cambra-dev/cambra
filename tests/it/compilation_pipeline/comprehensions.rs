@@ -200,7 +200,7 @@ fn a_filter_aggregating_a_correlated_comprehension() {
         out = test_sink()
         out << sum([x for x in [1, 2, 3] if sum([z for z in [1, 2, 3] if z > x]) > 1])
     "#},
-        "[() -> 3]",
+        "[(): 3]",
     );
 }
 
@@ -685,7 +685,7 @@ fn an_aggregate_per_element_keeps_a_row_its_filter_empties() {
             out = test_sink()
             out << [[sum(xs) for xs in r if sum(xs) > 10] for r in [[[1, 2]], [[5, 6]]]]
         "},
-        "[() -> [[], [11]]]",
+        "[(): [[], [11]]]",
     );
 }
 
@@ -834,17 +834,17 @@ fn a_correlated_inner_comprehension_without_an_aggregate() {
 #[case::four_generators(indoc! {r#"
     out = test_sink()
     out << [a + b + c + d for a in [1, 2] for b in [10] for c in [100, 200] for d in [1000]]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0, _3: 0) -> 1111, (_0: 0, _1: 0, _2: 1, _3: 0) -> 1211, \
-       (_0: 1, _1: 0, _2: 0, _3: 0) -> 1112, (_0: 1, _1: 0, _2: 1, _3: 0) -> 1212]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0, _3: 0): 1111, (_0: 0, _1: 0, _2: 1, _3: 0): 1211, \
+       (_0: 1, _1: 0, _2: 0, _3: 0): 1112, (_0: 1, _1: 0, _2: 1, _3: 0): 1212]]")]
 #[case::filtered_between_generators(indoc! {r#"
     out = test_sink()
     out << [(x, y, z) for x in [1, 2, 3] for y in [1, 2, 3] if x < y for z in [1, 2, 3] if y < z]
-"#}, "[() -> [(_0: 0, _1: 1, _2: 2) -> (_0: 1, _1: 2, _2: 3)]]")]
+"#}, "[(): [(_0: 0, _1: 1, _2: 2): (_0: 1, _1: 2, _2: 3)]]")]
 #[case::over_boxed_sources(indoc! {r#"
     c: Bool = True
     out = test_sink()
     out << [x + y + z for x in (box([1]) if c else box([1, 2])) for y in [10, 20] for z in (box([100]) if c else box([100, 200]))]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 111, (_0: 0, _1: 1, _2: 0) -> 121]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 111, (_0: 0, _1: 1, _2: 0): 121]]")]
 fn several_generators_key_by_the_tuple_of_positions(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -864,7 +864,7 @@ fn a_tuple_annotation_over_a_dependent_tuple_keyed_comprehension(
 ) {
     check_sink(
         &format!("ys: {{_, _}} |=> Int = {comprehension}\nout = test_sink()\nout << sum(ys)\n"),
-        &format!("[() -> {expected}]"),
+        &format!("[(): {expected}]"),
     );
 }
 
@@ -874,67 +874,67 @@ fn a_tuple_annotation_over_a_dependent_tuple_keyed_comprehension(
 #[case::over_boxed_rows(indoc! {r#"
     out = test_sink()
     out << [x for xs in [box([1, 2]), box([3])] for x in xs]
-"#}, "[() -> [(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]]")]
+"#}, "[(): [(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]]")]
 #[case::over_groups(indoc! {r#"
     out = test_sink()
     out << [x for g in groupby([1, 2, 3, 4], \e -> e // 2) for x in g]
-"#}, "[() -> [(_0: 0, _1: 0) -> 1, (_0: 1, _1: 1) -> 2, (_0: 1, _1: 2) -> 3, (_0: 2, _1: 3) -> 4]]")]
+"#}, "[(): [(_0: 0, _1: 0): 1, (_0: 1, _1: 1): 2, (_0: 1, _1: 2): 3, (_0: 2, _1: 3): 4]]")]
 #[case::summed(indoc! {r#"
     out = test_sink()
     out << sum([x for xs in [box([1, 2]), box([3])] for x in xs])
-"#}, "[() -> 6]")]
+"#}, "[(): 6]")]
 #[case::in_a_definition(indoc! {r#"
     def f(xss):
         [x for xs in xss for x in xs]
     out = test_sink()
     out << sum(f([box([1, 2]), box([3])]))
-"#}, "[() -> 6]")]
+"#}, "[(): 6]")]
 #[case::filtered(indoc! {r#"
     out = test_sink()
     out << [x for xs in [box([1, 2, 3]), box([4, 5])] for x in xs if x > 2]
-"#}, "[() -> [(_0: 0, _1: 2) -> 3, (_0: 1, _1: 0) -> 4, (_0: 1, _1: 1) -> 5]]")]
+"#}, "[(): [(_0: 0, _1: 2): 3, (_0: 1, _1: 0): 4, (_0: 1, _1: 1): 5]]")]
 #[case::over_a_field_of_the_row(indoc! {r#"
     rows = [(id=1, tags=box([10, 20])), (id=2, tags=box([30]))]
     out = test_sink()
     out << [t for r in rows for t in r.tags]
-"#}, "[() -> [(_0: 0, _1: 0) -> 10, (_0: 0, _1: 1) -> 20, (_0: 1, _1: 0) -> 30]]")]
+"#}, "[(): [(_0: 0, _1: 0): 10, (_0: 0, _1: 1): 20, (_0: 1, _1: 0): 30]]")]
 #[case::over_a_field_of_the_row_filtered(indoc! {r#"
     rows = [(id=1, tags=box([10, 20])), (id=2, tags=box([30]))]
     out = test_sink()
     out << [r.id + t for r in rows for t in r.tags if t > 10]
-"#}, "[() -> [(_0: 0, _1: 1) -> 21, (_0: 1, _1: 0) -> 32]]")]
+"#}, "[(): [(_0: 0, _1: 1): 21, (_0: 1, _1: 0): 32]]")]
 #[case::three_levels(indoc! {r#"
     out = test_sink()
     out << [x for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss for x in xs]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 1, (_0: 0, _1: 0, _2: 1) -> 2, (_0: 0, _1: 1, _2: 0) -> 3, \
-       (_0: 1, _1: 0, _2: 0) -> 4]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 1, (_0: 0, _1: 0, _2: 1): 2, (_0: 0, _1: 1, _2: 0): 3, \
+       (_0: 1, _1: 0, _2: 0): 4]]")]
 #[case::values_over_the_inner_keys(indoc! {r#"
     out = test_sink()
     out << [[x for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] for xs in xss]
-"#}, "[() -> [(_0: 0, _1: 0) -> [1, 2], (_0: 0, _1: 1) -> [3], (_0: 1, _1: 0) -> [4]]]")]
+"#}, "[(): [(_0: 0, _1: 0): [1, 2], (_0: 0, _1: 1): [3], (_0: 1, _1: 0): [4]]]")]
 #[case::beside_an_independent_generator(indoc! {r#"
     out = test_sink()
     out << [x * 10 + i for xs in [box([1, 2]), box([3])] for x in xs for i in [0, 1] if x > i]
-"#}, "[() -> [(_0: 0, _1: 0, _2: 0) -> 10, (_0: 0, _1: 1, _2: 0) -> 20, (_0: 0, _1: 1, _2: 1) -> 21, \
-       (_0: 1, _1: 0, _2: 0) -> 30, (_0: 1, _1: 0, _2: 1) -> 31]]")]
+"#}, "[(): [(_0: 0, _1: 0, _2: 0): 10, (_0: 0, _1: 1, _2: 0): 20, (_0: 0, _1: 1, _2: 1): 21, \
+       (_0: 1, _1: 0, _2: 0): 30, (_0: 1, _1: 0, _2: 1): 31]]")]
 #[case::inside_a_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [[x for xs in xss for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3], [(_0: 0, _1: 0) -> 4]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3], [(_0: 0, _1: 0): 4]]]")]
 #[case::summed_inside_a_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [sum([x for xs in xss for x in xs]) for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [6, 4]]")]
+"#}, "[(): [6, 4]]")]
 #[case::in_a_definition_applied_per_row(indoc! {r#"
     def f(xss):
         [x for xs in xss for x in xs]
     out = test_sink()
     out << [f(xss) for xss in [box([box([1, 2]), box([3])]), box([box([4])])]]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3], [(_0: 0, _1: 0) -> 4]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3], [(_0: 0, _1: 0): 4]]]")]
 #[case::inside_a_filtered_comprehension_over_its_rows(indoc! {r#"
     out = test_sink()
     out << [[x for xs in xss for x in xs] for xss in [box([box([1, 2]), box([3])]), box([box([4])])] if sum([1 for xs in xss]) > 1]
-"#}, "[() -> [[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]]]")]
+"#}, "[(): [[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]]]")]
 fn an_inner_generator_over_the_outer_element_keys_by_a_dependent_tuple(
     #[case] source: &str,
     #[case] expected: &str,
@@ -949,15 +949,15 @@ fn an_inner_generator_over_the_outer_element_keys_by_a_dependent_tuple(
 #[case::under_an_independent_generator(indoc! {r#"
     out = test_sink()
     out << sum([sum([sum([x * 10 + i for x in xs]) for xs in [box([1, 2]), box([3])]]) for i in [0, 1]])
-"#}, "[() -> 123]")]
+"#}, "[(): 123]")]
 #[case::around_a_one_element_list(indoc! {r#"
     out = test_sink()
     out << sum([sum([sum([n + x for x in xs]) for n in [10]]) for xs in [box([1, 2]), box([3])]])
-"#}, "[() -> 36]")]
+"#}, "[(): 36]")]
 #[case::around_a_one_element_list_kept(indoc! {r#"
     out = test_sink()
     out << [[[(n, x) for x in xs] for n in [10]] for xs in [box([1, 2]), box([3])]]
-"#}, "[() -> [[[(_0: 10, _1: 1), (_0: 10, _1: 2)]], [[(_0: 10, _1: 3)]]]]")]
+"#}, "[(): [[[(_0: 10, _1: 1), (_0: 10, _1: 2)]], [[(_0: 10, _1: 3)]]]]")]
 fn comprehensions_over_boxed_rows_beside_a_list_generator(
     #[case] source: &str,
     #[case] expected: &str,
@@ -1045,7 +1045,7 @@ fn a_mismatch_between_dependent_tuples_names_no_minted_binder() {
 /// The same flattening inside two comprehensions over its rows does not compile yet: each
 /// `xsss` holds one row, so its sum is erased to the collection over `0..1`, and `unbox` would
 /// narrow the keys a row of collections read at its key tiles as `UInt` to that bound. It must
-/// answer `[[[(_0: 0, _1: 0) -> 1, (_0: 0, _1: 1) -> 2, (_0: 1, _1: 0) -> 3]], [[(_0: 0, _1: 0) -> 4]]]`.
+/// answer `[[[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 2, (_0: 1, _1: 0): 3]], [[(_0: 0, _1: 0): 4]]]`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn the_flattening_inside_two_comprehensions_over_its_rows_is_refused() {
@@ -1083,7 +1083,7 @@ fn three_generators_under_an_outer_comprehension_flatten_per_row(
             out << {program}
             "#
         ),
-        &format!("[() -> {expected}]"),
+        &format!("[(): {expected}]"),
     );
 }
 
@@ -1093,15 +1093,15 @@ fn three_generators_under_an_outer_comprehension_flatten_per_row(
 #[case::filtered_by_the_outer_binder(indoc! {r#"
     out = test_sink()
     out << [[v for v in [1, 2, 3] if v > r] for r in [1, 2]]
-"#}, "[() -> [[1 -> 2, 2 -> 3], [2 -> 3]]]")]
+"#}, "[(): [[1: 2, 2: 3], [2: 3]]]")]
 #[case::reading_it_in_the_element(indoc! {r#"
     out = test_sink()
     out << [[v * r for v in [1, 2, 3] if v > r] for r in [1, 2]]
-"#}, "[() -> [[1 -> 2, 2 -> 3], [2 -> 6]]]")]
+"#}, "[(): [[1: 2, 2: 3], [2: 6]]]")]
 #[case::filtered_by_a_computation_on_it(indoc! {r#"
     out = test_sink()
     out << [[v for v in [1, 2, 3] if v > r + 1] for r in [1, 2]]
-"#}, "[() -> [[2 -> 3], []]]")]
+"#}, "[(): [[2: 3], []]]")]
 fn correlated_rows_without_an_aggregate(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }

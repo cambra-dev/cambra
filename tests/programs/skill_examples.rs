@@ -47,7 +47,7 @@ fn sales_report() {
                 env!("CARGO_MANIFEST_DIR"),
                 "/.claude/skills/cambra-coding/examples/sales_report.cambra"
             )),
-            r#"(by_customer: Function [ "ada" -> 1215, "bo" -> 1500, "cy" -> 0 ], largest: 1500)"#,
+            r#"(by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)"#,
         );
     });
 }

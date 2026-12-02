@@ -559,11 +559,11 @@ fn a_filtered_collection_bound_in_a_closed_arm(#[case] code: &str, #[case] expec
 #[case::boxed_arms_as_a_comprehension_element(indoc! {r#"
     out = test_sink()
     out << [(box([1, 2]) if x > 1 else box([3])) for x in [1, 2]]
-"#}, "[() -> [[3], [1, 2]]]")]
+"#}, "[(): [[3], [1, 2]]]")]
 #[case::same_domain_arms_in_a_comprehension(indoc! {r#"
     out = test_sink()
     out << [sum([1, 2] if x > 1 else [3, 4]) for x in [1, 2]]
-"#}, "[() -> [7, 3]]")]
+"#}, "[(): [7, 3]]")]
 #[case::an_elif_chain(indoc! {r#"
     out = test_sink()
     for i in [1, 2, 3]:
@@ -575,11 +575,11 @@ fn a_filtered_collection_bound_in_a_closed_arm(#[case] code: &str, #[case] expec
         acc := acc + sum(box([1, 2]) if i > 1 else box([3, 4, 5]))
     out = test_sink()
     out << acc
-"#}, "[() -> 15]")]
+"#}, "[(): 15]")]
 #[case::iterated_by_a_comprehension(indoc! {r#"
     out = test_sink()
     out << [sum([y * 10 for y in (box([1, 2]) if x > 1 else box([3]))]) for x in [1, 2]]
-"#}, "[() -> [30, 30]]")]
+"#}, "[(): [30, 30]]")]
 // A filter's predicate is planned as a lifted term, so a conditional in it reads the row the
 // same way.
 #[case::in_a_filter_reading_the_loop(indoc! {r#"
@@ -597,7 +597,7 @@ fn a_filtered_collection_bound_in_a_closed_arm(#[case] code: &str, #[case] expec
 #[case::in_a_filter_reading_the_element(indoc! {r#"
     out = test_sink()
     out << sum([x for x in [1, 2, 3, 4, 5, 6, 7, 8] if x > sum([1, 2] if x > 4 else [3, 4])])
-"#}, "[() -> 26]")]
+"#}, "[(): 26]")]
 fn a_conditional_chosen_per_row(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -1304,11 +1304,11 @@ fn test_conditional_element_result() {
 #[case::reading_the_outer_binder(indoc! {r#"
     out = test_sink()
     out << sum([sum([(w if w > 3 else 0) for z in [1, 2]]) for w in [3, 4]])
-"#}, "[() -> 8]")]
+"#}, "[(): 8]")]
 #[case::gating_on_the_inner_binder(indoc! {r#"
     out = test_sink()
     out << sum([sum([(w if z > 1 else z) for z in [1, 2]]) for w in [3, 4]])
-"#}, "[() -> 9]")]
+"#}, "[(): 9]")]
 #[case::under_a_loop(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
@@ -1318,7 +1318,7 @@ fn test_conditional_element_result() {
     x := 3
     out = test_sink()
     out << sum([x ^+ i if i > 1 else 0 for i in [1, 2, 3]])
-"#}, "[() -> 11]")]
+"#}, "[(): 11]")]
 fn a_conditional_element_reading_an_enclosing_binder(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
@@ -1758,19 +1758,19 @@ fn a_box_of_boxes_under_the_binder_its_domain_reads_is_not_compiled_yet() {
 #[case::fed_to_the_sink(indoc! {r#"
     out = test_sink()
     out << (box([1, 2]) if 2 > 1 else box([3, 4, 5]))
-"#}, "[() -> [1, 2]]")]
+"#}, "[(): [1, 2]]")]
 #[case::the_second_arm_fed_to_the_sink(indoc! {r#"
     c: Bool = False
     out = test_sink()
     out << (box([1, 2]) if c else box([3, 4, 5]))
-"#}, "[() -> [3, 4, 5]]")]
+"#}, "[(): [3, 4, 5]]")]
 // A nested conditional realizes as three legs.
 #[case::three_arms(indoc! {r#"
     c1: Bool = False
     c2: Bool = False
     out = test_sink()
     out << (box([1]) if c1 else (box([1, 2]) if c2 else box([1, 2, 3])))
-"#}, "[() -> [1, 2, 3]]")]
+"#}, "[(): [1, 2, 3]]")]
 #[case::a_loop_source(indoc! {r#"
     out = test_sink()
     for q in (box([1, 2]) if 2 > 1 else box([3, 4, 5])):
@@ -1780,7 +1780,7 @@ fn a_box_of_boxes_under_the_binder_its_domain_reads_is_not_compiled_yet() {
     out = test_sink()
     r = (xs=(box([1, 2]) if 2 > 1 else box([3, 4, 5])), n=1)
     out << sum(r.xs)
-"#}, "[() -> 3]")]
+"#}, "[(): 3]")]
 fn a_boxed_conditional_keyed_by_its_arm(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
