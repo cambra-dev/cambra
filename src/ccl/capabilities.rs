@@ -1043,6 +1043,34 @@ impl Capabilities {
         Capabilities::known(mapped)
     }
 
+    pub(crate) fn restate_keys(&self, map: &impl Fn(&Name) -> Option<FootprintKey>) -> Self {
+        if !self
+            .known_set()
+            .is_some_and(|set| !set.key_names().is_empty())
+        {
+            return self.clone();
+        }
+        self.mapped(&|name| Some(name.clone().into()), map)
+    }
+
+    /// Restate the function's parameter-relative keys at its actual arguments.
+    pub(crate) fn at_arguments(&self, arguments: &[&crate::ccl::Expr]) -> Self {
+        if !self
+            .known_set()
+            .is_some_and(|set| set.names().iter().any(|n| n.pi_bound_index() == Some(0)))
+        {
+            return self.clone();
+        }
+        self.restate_keys(&|name| {
+            if name.pi_bound_index() == Some(0) {
+                let i = name.pi_bound_component().unwrap_or(0) as usize;
+                arguments.get(i).and_then(|e| FootprintKey::of(e))
+            } else {
+                Some(FootprintKey::Value(name.clone()))
+            }
+        })
+    }
+
     /// Whether a concrete read/write capability may reach the region. Tops and
     /// clause parameters are handled conservatively at the root.
     pub(crate) fn accesses(
@@ -2393,10 +2421,15 @@ impl Hash for LocatedCapability {
     }
 }
 
+/// Restated symbolic keys; an absent entry retains its name, a mapped None widens it.
+pub type KeySubstitution = BTreeMap<Name, Option<FootprintKey>>;
+
 /// What an edge into a [`CapabilityVar`] lets through
 /// (`src/ccl/design/type-inference.md`, "Capability variables").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
+    /// Key references restated across a function boundary; None widens an unnamed actual.
+    pub keys: Option<Rc<KeySubstitution>>,
     /// A clause parameter receives capabilities of its own direction.
     pub of_causes: Option<bool>,
     /// The edge holds only once this kind resolves to data: a lambda that turns out to be a
@@ -2580,12 +2613,30 @@ impl Filter {
     /// `capability` as it leaves this edge, or `None` where the edge stops it. A top passes less
     /// what the edge discharges, as its items would (`docs/chl-spec.md`, "Discharging
     /// requirements and effects"), and a top or a clause variable less what its `except` takes.
+    pub fn pass(
+        &self,
+        vars: &mut dyn Vars,
+        capability: &LocatedCapability,
+    ) -> Option<LocatedCapability> {
+        let mut passed = self.pass_unmapped(vars, capability)?;
+        if let Some(keys) = &self.keys
+            && passed.item.any_key(&|name| keys.contains_key(name))
+        {
+            passed.item = passed.item.map_keys(&|name| {
+                keys.get(name)
+                    .cloned()
+                    .unwrap_or_else(|| Some(FootprintKey::Value(name.clone())))
+            });
+        }
+        Some(passed)
+    }
+
     #[expect(
         clippy::mutable_key_type,
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn pass(
+    fn pass_unmapped(
         &self,
         vars: &mut dyn Vars,
         capability: &LocatedCapability,
@@ -2676,7 +2727,7 @@ pub type CapabilityVar = SolverVar<Capabilities>;
 
 impl Solved for Capabilities {
     type Id = CapabilityVarId;
-    type Fixed = ();
+    type Fixed = Vec<Name>;
     fn next_id() -> CapabilityVarId {
         CapabilityVarId(CAPABILITY_VAR_COUNTER.fetch_add(1, Ordering::Relaxed))
     }
@@ -2850,10 +2901,19 @@ pub(crate) fn exceeded_uppers(solver: &mut Solver) -> Vec<Exceeded> {
 
 impl CapabilityVar {
     pub fn fresh(solver: &mut Solver, level: Level, telescope: &Telescope) -> Rc<CapabilityVar> {
+        Self::fresh_with_keys(solver, level, telescope, Vec::new())
+    }
+
+    pub(crate) fn fresh_with_keys(
+        solver: &mut Solver,
+        level: Level,
+        telescope: &Telescope,
+        key_params: Vec<Name>,
+    ) -> Rc<CapabilityVar> {
         CapabilityVar::mint(
             solver,
             telescope.clone(),
-            (),
+            key_params,
             CapabilityState {
                 level,
                 ..CapabilityState::default()
@@ -3074,11 +3134,19 @@ impl CapabilityVar {
         !capability.names_outside(&self.telescope)
     }
 
+    pub(crate) fn key_params(&self) -> &[Name] {
+        &self.fixed
+    }
+
+    fn binds_key(&self, name: &Name) -> bool {
+        self.key_params().contains(name) || self.telescope.contains_lexical(name)
+    }
+
     /// Record `capability` on this variable.
     pub fn record(&self, solver: &mut Solver, mut capability: LocatedCapability) {
         capability.item = capability
             .item
-            .within_key_scope(&|name| self.telescope.contains_lexical(name));
+            .within_key_scope(&|name| self.binds_key(name));
         debug_assert!(
             self.in_scope(&capability.item),
             "a capability enters only a variable whose telescope binds its named place"
@@ -3283,9 +3351,7 @@ impl CapabilityVar {
                     })
                     .filter(|l| into_var.in_scope(&l.item))
                     .map(|mut l| {
-                        l.item = l
-                            .item
-                            .within_key_scope(&|name| into_var.telescope.contains_lexical(name));
+                        l.item = l.item.within_key_scope(&|name| into_var.binds_key(name));
                         l.at = filter.at.or(l.at);
                         l
                     })
@@ -3794,22 +3860,41 @@ impl CapabilitySet {
     /// Each variable this set's capabilities name, those its tops and clause variables take
     /// away included.
     pub fn names(&self) -> Vec<&Name> {
-        fn collect<'a>(item: &'a Capability, out: &mut Vec<&'a Name>) {
-            out.extend(item.variable());
+        self.region_names(true)
+    }
+
+    pub(crate) fn key_names(&self) -> Vec<&Name> {
+        self.region_names(false)
+    }
+
+    fn region_names(&self, include_roots: bool) -> Vec<&Name> {
+        fn collect<'a>(item: &'a Capability, out: &mut Vec<&'a Name>, include_roots: bool) {
+            if include_roots {
+                out.extend(item.variable());
+            }
             out.extend(item.key_names());
             match item {
-                Capability::Every(top) => top.except.iter().for_each(|e| collect(e, out)),
-                Capability::Param(p) => p.except.iter().for_each(|e| collect(e, out)),
+                Capability::Every(top) => top
+                    .except
+                    .iter()
+                    .for_each(|e| collect(e, out, include_roots)),
+                Capability::Param(p) => {
+                    p.except.iter().for_each(|e| collect(e, out, include_roots))
+                }
                 _ => {}
             }
         }
         let mut out = Vec::new();
         for r in &self.requires {
-            out.extend(r.requirement().terms.first());
+            if include_roots {
+                out.extend(r.requirement().terms.first());
+            }
             out.extend(r.path().iter().filter_map(FootprintStep::key_name));
         }
         for e in &self.causes {
-            out.extend(e.variable());
+            if include_roots {
+                out.extend(e.variable());
+            }
             if let Some(p) = e.footprint() {
                 out.extend(p.path.iter().filter_map(FootprintStep::key_name));
             }
@@ -3820,7 +3905,9 @@ impl CapabilitySet {
             .map(|t| &t.except)
             .chain(self.params.iter().map(|p| &p.except))
         {
-            except.iter().for_each(|item| collect(item, &mut out));
+            except
+                .iter()
+                .for_each(|item| collect(item, &mut out, include_roots));
         }
         out
     }
@@ -4680,6 +4767,75 @@ mod tests {
         assert_ne!(
             content_hash(&expression(Name::fresh("key"))),
             content_hash(&expression(Name::fresh("other")))
+        );
+    }
+
+    #[test]
+    fn footprint_nested_function_keys_close_and_open_with_the_outer_binder() {
+        use crate::ccl::{BaseType, Expr, FunBinder, Lit, Type, subst::discharge_at_binder};
+        let int = Type::Base(BaseType::Int);
+        let outer = Name::fresh("outer");
+        let inner = Name::fresh("inner");
+        let root = Name::fresh("cell");
+        let region = |name| Footprint {
+            root: root.clone(),
+            path: vec![FootprintStep::Index(Some(FootprintKey::Value(name)))],
+        };
+        let mut set = CapabilitySet::default();
+        set.causes.insert(Effect::WriteTxn(region(outer.clone())));
+        set.causes
+            .insert(Effect::WriteTxn(region(Name::pi_bound(0, &inner))));
+        let callback = Type::pi(inner.clone(), int.clone(), int.clone())
+            .with_capabilities(Capabilities::known(set));
+        let outer_fun = Type::pi(outer.clone(), int.clone(), callback);
+        let closed = outer_fun.codomain().unwrap();
+        let Type::Fun { capabilities, .. } = &closed else {
+            unreachable!()
+        };
+        assert!(capabilities.names(&Name::pi_bound(1, &outer)));
+        assert!(capabilities.names(&Name::pi_bound(0, &inner)));
+        assert!(!capabilities.names(&outer));
+        let actual = Expr::lit(Lit::Int(3)).with_ty(int.clone());
+        let opened = discharge_at_binder(&FunBinder::Whole(outer), &actual, &closed);
+        let Type::Fun { capabilities, .. } = opened else {
+            unreachable!()
+        };
+        assert!(capabilities.names(&Name::pi_bound(0, &inner)));
+        assert!(
+            capabilities
+                .set()
+                .causes
+                .contains(&Effect::WriteTxn(Footprint {
+                    root,
+                    path: vec![FootprintStep::Index(Some(FootprintKey::Literal(Lit::Int(
+                        3
+                    ))))],
+                }))
+        );
+    }
+
+    #[test]
+    fn footprint_parameter_references_hash_by_position() {
+        use crate::ccl::{Expr, Lit, content_hash::content_hash};
+        let root = Name::from("store");
+        let expression = |name: Name| {
+            let mut set = CapabilitySet::default();
+            let region = Footprint {
+                root: root.clone(),
+                path: vec![FootprintStep::Index(Some(FootprintKey::Value(name)))],
+            };
+            set.causes.insert(Effect::WriteTxn(region));
+            Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set))
+        };
+        let a = Name::fresh("a");
+        let b = Name::fresh("b");
+        assert_eq!(
+            content_hash(&expression(Name::pi_component(0, 0, &a))),
+            content_hash(&expression(Name::pi_component(0, 0, &b)))
+        );
+        assert_ne!(
+            content_hash(&expression(Name::pi_component(0, 0, &a))),
+            content_hash(&expression(Name::pi_component(0, 1, &a)))
         );
     }
 

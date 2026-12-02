@@ -309,7 +309,7 @@ impl<'m> Walk<'m> {
                 fun_kind,
                 domain,
                 codomain,
-                capabilities: _,
+                capabilities,
             } => {
                 // A witness binder binds no term name.
                 for w in fun_kind.witnesses() {
@@ -318,7 +318,14 @@ impl<'m> Walk<'m> {
                     }
                 }
                 self.ty(domain);
-                self.under(binder.names(), |w| w.ty(codomain));
+                self.under(binder.names(), |w| {
+                    if let Some(set) = capabilities.known_set() {
+                        for name in set.key_names() {
+                            w.read(name);
+                        }
+                    }
+                    w.ty(codomain);
+                });
             }
             Type::Refinement(base, refinements) => {
                 for r in refinements {

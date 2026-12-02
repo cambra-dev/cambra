@@ -741,7 +741,13 @@ fn coalesce_compact_go(
             "an index is only ever assigned pointing at a *named* function, so an \
              unnamed function's codomain cannot reference it",
         );
-        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c) {
+        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c)
+            || cf
+                .capabilities
+                .names()
+                .iter()
+                .any(|n| n.pi_bound_index() == Some(0))
+        {
             cf.binder.clone()
         } else {
             cf.binder.unread()

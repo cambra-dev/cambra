@@ -821,11 +821,9 @@ fn witness_instantiation(
     out
 }
 
-/// The substitution a kind edge is recorded under, at the end whose function is read under
-/// `own` across an edge to `far` read under `far_subst`: what the type bound recorded at that
-/// end renders, `Bound::edge(own, far, far_subst)`, so a sum's candidates read across the edge
-/// are read as the bound's content is ([`FunKindVar::record_under`]).
-fn kind_edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
+/// The substitution from the far side of an edge to the holder's frame, as the type bound
+/// renders it. Function kinds and capability keys use the same correspondence.
+fn edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
     if own.is_id() && far_subst.is_id() {
         return Subst::id();
     }
@@ -845,28 +843,42 @@ fn constrain_capabilities(
     solver: &mut Solver,
     e0: &Capabilities,
     e1: &Capabilities,
+    lhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
     cache: &ConstrainCache,
 ) {
     if !cache.relates_capabilities {
         return;
     }
+    let keys = |solver: &mut Solver| edge_subst(solver, sr, lhs, sl).footprint_keys();
     match (e0.repr(), e1.repr()) {
         // Each label crossing the edge entered at the value's node: an argument passed where
         // a written function type bounds it is where a label beyond the bound is reported.
-        (Repr::Var(v0), Repr::Var(v1)) => v1.flows_from(
-            solver,
-            v0,
-            Filter {
-                at: match cache.origins.0 {
-                    Some(Origin::Node(node)) => Some(node),
-                    _ => None,
+        (Repr::Var(v0), Repr::Var(v1)) => {
+            let keys = keys(solver);
+            v1.flows_from(
+                solver,
+                v0,
+                Filter {
+                    at: match cache.origins.0 {
+                        Some(Origin::Node(node)) => Some(node),
+                        _ => None,
+                    },
+                    keys,
+                    ..Filter::default()
                 },
-                ..Filter::default()
-            },
-        ),
+            );
+        }
         (Repr::Known(set), Repr::Var(v1)) => {
+            let filter = Filter {
+                keys: keys(solver),
+                ..Filter::default()
+            };
             for item in set.items() {
-                v1.record(solver, LocatedCapability { item, at: None });
+                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                    v1.record(solver, item);
+                }
             }
         }
         // A known set is a type the compiler built or materialized, which bounds nothing: a
@@ -913,18 +925,18 @@ fn constrain_fun_kind(
         // kind"). Recording one side leaves the other reading nothing, so a pin that
         // reaches either end after the edge is drawn never crosses it.
         (FunKind::Var(v0), FunKind::Var(v1)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v0.record_under(solver, k1.clone(), false, edge_subst);
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v1.record_under(solver, k0.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v0.record_under(solver, k1.clone(), false, transport);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v1.record_under(solver, k0.clone(), true, transport);
         }
         (FunKind::Var(v), other) if matches!(k0, FunKind::Var(_)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v.record_under(solver, other.clone(), false, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v.record_under(solver, other.clone(), false, transport);
         }
         (other, FunKind::Var(v)) => {
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v.record_under(solver, other.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v.record_under(solver, other.clone(), true, transport);
         }
         // Both concrete: a compute function is not a collection, a plain collection is not a sum —
         // entering one is a term — and two sums of different width are two types. Nothing
@@ -1947,7 +1959,7 @@ fn constrain_go_impl(
             if n0.parameter_count() != n1.parameter_count() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            constrain_capabilities(solver, e0, e1, cache);
+            constrain_capabilities(solver, e0, e1, lhs, sl, sr, cache);
             // **Binders correspond by position across this edge.** A sum's binders are its
             // kind's positions, so position `i` of one side is position `i` of the other,
             // and the edge carries that correspondence in its own substitution — the Σ
@@ -2656,12 +2668,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        other.record_under(solver, mine.clone(), true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        other.record_under(solver, mine.clone(), true, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        v.record_under(solver, k, false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        v.record_under(solver, k, false, transport);
                     }
                 }
                 lows
@@ -2763,12 +2775,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        other.record_under(solver, mine.clone(), false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        other.record_under(solver, mine.clone(), false, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        v.record_under(solver, k, true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        v.record_under(solver, k, true, transport);
                     }
                 }
                 ups

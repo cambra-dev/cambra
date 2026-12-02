@@ -714,7 +714,12 @@ fn freshen_capability_var(
         return Rc::clone(f);
     }
     let telescope = cache.copied_telescope(v.telescope());
-    let f = CapabilityVar::fresh(solver, target.level_of(v.level(solver)), &telescope);
+    let f = CapabilityVar::fresh_with_keys(
+        solver,
+        target.level_of(v.level(solver)),
+        &telescope,
+        v.key_params().to_vec(),
+    );
     let open = v.open_input(solver);
     f.set_open_input(solver, open);
     // Cached before the edges are copied, so a cycle reaches the copy.

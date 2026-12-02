@@ -1702,7 +1702,7 @@ fn footprint_inference_preserves_writes_and_loans() {
 }
 
 #[test]
-fn footprint_inference_preserves_keys_and_weakens_outside_the_binder() {
+fn footprint_inference_preserves_keys_and_discharges_formals() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {r#"
@@ -1735,7 +1735,11 @@ fn footprint_inference_preserves_keys_and_weakens_outside_the_binder() {
         "{clauses:?}"
     );
     assert!(
-        clauses.iter().any(|c| c.contains("WriteTxn(store[*])")),
+        clauses.iter().any(|c| c.contains("WriteTxn(store[2])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().all(|c| !c.contains("WriteTxn(store[*])")),
         "{clauses:?}"
     );
 }
