@@ -136,8 +136,10 @@ pub enum CompareKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogicKind {
     And,
+    StrictAnd,
     Nand,
     Or,
+    StrictOr,
     Nor,
     Xor,
     Xnor,
@@ -273,9 +275,9 @@ pub(crate) fn zip_bool_logic(
     out: &mut Vec<bool>,
 ) {
     match op {
-        LogicKind::And => zip_views(l, r, out, |&a, &b| a & b),
+        LogicKind::And | LogicKind::StrictAnd => zip_views(l, r, out, |&a, &b| a & b),
         LogicKind::Nand => zip_views(l, r, out, |&a, &b| !(a & b)),
-        LogicKind::Or => zip_views(l, r, out, |&a, &b| a | b),
+        LogicKind::Or | LogicKind::StrictOr => zip_views(l, r, out, |&a, &b| a | b),
         LogicKind::Nor => zip_views(l, r, out, |&a, &b| !(a | b)),
         LogicKind::Xor => zip_views(l, r, out, |&a, &b| a ^ b),
         LogicKind::Xnor => zip_views(l, r, out, |&a, &b| a == b),

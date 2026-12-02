@@ -21,6 +21,14 @@ fn nested_conditional_does_not_capture_a_sibling_arms_division() {
     );
 }
 
+#[test]
+fn a_conditional_and_a_predicate_can_guard_the_same_division() {
+    check_scalar(
+        "sum([a.1 for a in [(x != 0 and 10 // x > 1, 10 // x if x != 0 else 0) for x in [0, 1, 3]]])",
+        Value::Int(13),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Basic list comprehensions
 // ---------------------------------------------------------------------------
@@ -2085,5 +2093,89 @@ fn a_bound_fused_product_is_read_by_field() {
             sum([t.0 for t in ts]) + sum([t.1 for t in ts])
         "},
         Tile::Scalar(ColumnValue::Ints(vec![21])),
+    );
+}
+
+/// A fused `and` or `or` evaluates its right operand only where the left one leaves the result
+/// open (`docs/chl-spec.md`, "3.5 Short-circuit `not`, `and`, `or`"), so none of these divides by
+/// zero at `x = 0`. `two_guards` pins the current lowering, which joins guards with `and`; whether
+/// guards short-circuit is open (`src/interpreter/design-operators.md`, "Open questions").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::and_in_a_filter("sum([x for x in [0, 1, 5] if x != 0 and 10 // x > 1])", 6)]
+#[case::or_in_a_map("sum([1 if (x == 0 or 10 // x > 1) else 0 for x in [0, 1, 5, 20]])", 3)]
+#[case::and_in_a_gate(
+    "sum([x // 2 if x != 0 and 10 // x > 1 else 0 for x in [0, 3, 20]])",
+    1
+)]
+#[case::a_gate_holding_at_every_row(
+    "sum([x // 2 if x != 0 and 10 // x > 1 else 0 for x in [2, 3, 4]])",
+    4
+)]
+#[case::a_gate_holding_at_no_row(
+    "sum([x // 2 if x != 0 and 10 // x > 1 else 0 for x in [0, 20]])",
+    0
+)]
+#[case::two_guards("sum([x for x in [0, 1, 5] if x != 0 if 10 // x > 1])", 6)]
+#[case::and_of_three(
+    "sum([x for x in [0, 1, 5, 20] if x != 0 and 10 // x > 1 and 20 // x > 3])",
+    6
+)]
+#[case::and_in_a_later_gate(
+    "sum([x if x > 10 else (1 if x != 0 and 10 // x > 1 else 0) for x in [0, 3, 20, 7]])",
+    21
+)]
+#[case::a_shared_division_in_a_later_gate(
+    "sum([x if x > 10 else (1 if x == 0 or 10 // x > 4 or 10 // x > 1 else 0) for x in [0, 3, 20, 7]])",
+    22
+)]
+#[case::an_or_of_an_and_in_a_later_gate(
+    "sum([x if x > 10 else (1 if x == 0 or (x > 2 and 10 // x > 1) else 0) for x in [0, 3, 20, 7, -1]])",
+    22
+)]
+#[case::or_of_three_in_a_later_gate(
+    "sum([x if x > 10 else (1 if x == 0 or 10 // x > 4 or 20 // x > 2 else 0) for x in [0, 3, 20, 7]])",
+    22
+)]
+fn a_fused_junction_short_circuits(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::strict_and("sum([x for x in [0, 1, 3] if (x != 0) & (10 // x > 1)])")]
+#[case::strict_or("sum([x for x in [0, 1, 3] if (x == 0) | (10 // x > 1)])")]
+#[should_panic(expected = "attempt to divide by zero")]
+fn a_strict_boolean_operator_evaluates_its_rhs(#[case] code: &str) {
+    run_pipeline(code);
+}
+
+#[rstest]
+#[case::predicate_first(
+    "[(x != 0 and 10 // x > 1, 10 // x if x != 0 else 0) for x in [0, 1, 3]]",
+    0
+)]
+#[case::conditional_first(
+    "[(10 // x if x != 0 else 0, x != 0 and 10 // x > 1) for x in [0, 1, 3]]",
+    1
+)]
+fn sibling_guards_only_divide_on_selected_rows(#[case] code: &str, #[case] predicate: usize) {
+    let fields = HashMap::from([
+        (
+            tuple_field(predicate),
+            ColumnValue::Bools(vec![false, true, true]),
+        ),
+        (
+            tuple_field(1 - predicate),
+            ColumnValue::Ints(vec![0, 10, 3]),
+        ),
+    ]);
+    check_tile(
+        code,
+        Tile::data_function(
+            ColumnValue::UInts(vec![0, 1, 2]),
+            Box::new(Tile::Scalar(ColumnValue::Records(fields))),
+            Predicate::True,
+            BitSet::new(),
+        ),
     );
 }

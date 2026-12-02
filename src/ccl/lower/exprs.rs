@@ -914,8 +914,8 @@ fn chl_binop_to_ccl(op: ChlBinOp) -> BinOpKind {
         ChlBinOp::MulRefined => BinOpKind::Arithmetic(ArithmeticKind::MulRefined),
         ChlBinOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
         ChlBinOp::Pow => BinOpKind::Arithmetic(ArithmeticKind::Pow),
-        ChlBinOp::LogicalAnd => BinOpKind::BoolLogic(LogicKind::And),
-        ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::Or),
+        ChlBinOp::LogicalAnd => BinOpKind::BoolLogic(LogicKind::StrictAnd),
+        ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::StrictOr),
         ChlBinOp::LogicalXor => BinOpKind::BoolLogic(LogicKind::Xor),
         ChlBinOp::CollectionUnion => unreachable!(
             "ChlBinOp::CollectionUnion is handled directly in lower_binop and never reaches this function"

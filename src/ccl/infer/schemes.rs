@@ -12,7 +12,9 @@ use crate::ccl::FieldKey;
 use crate::ccl::infer::solver::traits::{Assoc, OperatorCall, StdTrait};
 use crate::ccl::infer::solver::{PolyScheme, fresh_var, fun, prim};
 use crate::ccl::ops::REFINE_OPS;
-use crate::ccl::{AggregateKind, BaseType, BinOpKind, Builtin, Level, Type, UnaryOpKind};
+use crate::ccl::{
+    AggregateKind, BaseType, BinOpKind, Builtin, Level, LogicKind, Type, UnaryOpKind,
+};
 
 use super::product;
 
@@ -74,6 +76,12 @@ pub(super) enum OpSignature {
 /// comparisons other than `!=`, `^and` and `^or`. Under [`REFINE_OPS`] so does each operator
 /// that has a `^` sibling.
 fn refinement_of_binop(op: BinOpKind) -> Option<crate::ccl::RefinementTemplate> {
+    // The strict spellings have the same truth function in a result refinement.
+    let op = match op {
+        BinOpKind::BoolLogic(LogicKind::StrictAnd) => BinOpKind::BoolLogic(LogicKind::And),
+        BinOpKind::BoolLogic(LogicKind::StrictOr) => BinOpKind::BoolLogic(LogicKind::Or),
+        op => op,
+    };
     (op.is_refined() || (REFINE_OPS && op.refined().is_some()))
         .then_some(crate::ccl::RefinementTemplate::BinOp(op))
 }

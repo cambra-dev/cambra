@@ -567,8 +567,8 @@ impl LoweringContext {
                     }
                     ChlBinOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
                     ChlBinOp::Pow => BinOpKind::Arithmetic(ArithmeticKind::Pow),
-                    ChlBinOp::LogicalAnd => BinOpKind::BoolLogic(LogicKind::And),
-                    ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::Or),
+                    ChlBinOp::LogicalAnd => BinOpKind::BoolLogic(LogicKind::StrictAnd),
+                    ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::StrictOr),
                     ChlBinOp::LogicalXor => BinOpKind::BoolLogic(LogicKind::Xor),
                     ChlBinOp::CollectionUnion => {
                         return Err(refused(span, "`++` in a constant is not supported yet").into());

@@ -40,6 +40,10 @@ enum Precedence {
     /// chaining them (e.g. `a < b < c`) is not valid CCL, so no associativity
     /// issue arises between them.
     Cmp,
+    /// Strict Boolean disjunction (`|`).
+    StrictOr,
+    /// Strict Boolean conjunction (`&`).
+    StrictAnd,
     /// `≫` — point-free function composition.
     ///
     /// Looser than arithmetic (`+`, `*`) so that `f ≫ g + 1` reads as
@@ -80,7 +84,9 @@ impl Precedence {
             Self::Or => Self::And,
             Self::And => Self::Not,
             Self::Not => Self::Cmp,
-            Self::Cmp => Self::Compose,
+            Self::Cmp => Self::StrictOr,
+            Self::StrictOr => Self::StrictAnd,
+            Self::StrictAnd => Self::Compose,
             Self::Compose => Self::Add,
             Self::Add => Self::Mul,
             Self::Mul => Self::Pow,
@@ -991,6 +997,8 @@ fn binop_binding(op: &BinOpKind) -> Binding {
             leftward(Precedence::Or)
         }
         BinOpKind::BoolLogic(LogicKind::And | LogicKind::Nand) => leftward(Precedence::And),
+        BinOpKind::BoolLogic(LogicKind::StrictOr) => leftward(Precedence::StrictOr),
+        BinOpKind::BoolLogic(LogicKind::StrictAnd) => leftward(Precedence::StrictAnd),
         BinOpKind::Compare(_) => leftward(Precedence::Cmp),
         BinOpKind::Arithmetic(ArithmeticKind::Add | ArithmeticKind::Sub) | BinOpKind::Concat => {
             leftward(Precedence::Add)
