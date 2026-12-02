@@ -88,16 +88,23 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 # workspace's own crates.
 [profile.dev]
 debug = "line-tables-only"
+# `opt-level=1` with crate-local ThinLTO off. Against `opt-level=0` it keeps an incremental
+# rebuild at the same cost, runs the suite about four times as fast, and shrinks the frames of
+# the compiler's recursive passes enough that they stay inside a spawned thread's 2 MB stack
+# (`transact_phase::strip` takes about 39 KB a level at `opt-level=0` and 1.6 KB at
+# `opt-level=1`). A cold build costs about a third more. `test` inherits these settings, so a
+# test build shares its dependencies' artifacts with `cargo build`. ThinLTO costs a third of
+# the build for about 7% of the suite's run.
+opt-level = 1
+lto = "off"
 
 [profile.release]
 debug = "line-tables-only"
 
-# `dev`'s compile cost with `debug_assertions` off — the configuration a release
-# build compiles, without paying release codegen. `debug-assertions` is a codegen
-# flag rather than a runtime one, so this is its own build tree and shares no
-# artifacts with `debug`. Optimization is beside the point for what the gate that
-# uses it checks (`ci_test_no_assertions`): it stays at `dev`'s, and GitHub's job
-# raises it to `opt-level=1` for speed alone.
+# `dev`'s build with `debug_assertions` off — the configuration a release build compiles,
+# without paying release codegen. `debug-assertions` is a codegen flag rather than a runtime
+# one, so this is its own build tree and shares no artifacts with `dev`. What the gate that
+# uses it checks (`ci_test_no_assertions`) does not depend on optimization.
 [profile.no-assertions]
 inherits = "dev"
 debug-assertions = false
