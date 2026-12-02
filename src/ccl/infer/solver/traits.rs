@@ -636,11 +636,17 @@ impl Trait {
         operands: &[Type],
         assoc: &[(Assoc, Type)],
     ) -> HashMap<TypeParamId, Type> {
-        debug_assert_eq!(
+        assert_eq!(
             operands.len(),
             self.operands.len(),
             "`{self}` is over {} operand(s); its parameters are mapped at as many types",
             self.operands.len()
+        );
+        debug_assert!(
+            assoc
+                .iter()
+                .all(|(name, _)| self.assocs.iter().any(|(n, _)| n == name)),
+            "`{self}` declares each associated type its parameters are mapped at"
         );
         let mut at: HashMap<TypeParamId, Type> = self
             .operands

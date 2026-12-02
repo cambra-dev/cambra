@@ -3318,17 +3318,7 @@ fn lower_quantified_trait(
     }
     // The trait's bound on each associated type, at the requirement's operands and members:
     // a family over the binders, its holes inferred at each value.
-    let mut at: HashMap<crate::ccl::ty::TypeParamId, Type> = trait_
-        .operand_params()
-        .iter()
-        .zip(&stated.args)
-        .map(|(p, t)| (p.id, t.clone()))
-        .collect();
-    for (name, ty) in &stated.assoc {
-        if let Some(p) = trait_.assoc_param(name) {
-            at.insert(p.id, ty.clone());
-        }
-    }
+    let at = trait_.params_at(&stated.args, &stated.assoc);
     for (assoc, param) in &declared {
         let Some(bound) = trait_.assoc_bound(assoc) else {
             continue;
