@@ -9,6 +9,7 @@ use crate::ccl::module_type::AliasType;
 use crate::ccl::place::Place;
 use crate::ccl::provenance::NodeId;
 use smol_str::SmolStr;
+use std::collections::BTreeMap;
 
 use crate::ccl::{
     AggregateKind, BinOpKind, Builtin, FunKind, Label, Lit, Name, ProjKey, Reading, Type,
@@ -1719,6 +1720,7 @@ impl Duplicate for WriterSite {
         WriterSite {
             read_keys: self.read_keys.clone(),
             write_keys: self.write_keys.clone(),
+            entry_accesses: self.entry_accesses.clone(),
             source: self.source.copied(ids),
             body: self.body.copied(ids),
             fed_back: self
@@ -3699,6 +3701,15 @@ pub struct TransactKey {
     pub site: Option<std::rc::Rc<crate::ccl::site::Site>>,
 }
 
+/// Entry regions a transaction can validate and write within materialized maps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EntryAccesses {
+    /// A map key's observed entries. A missing label selects whole-value validation.
+    pub reads: BTreeMap<Label, Vec<Lit>>,
+    /// A map key's possible entry writes. A missing label selects whole-value replacement.
+    pub writes: BTreeMap<Label, Vec<Lit>>,
+}
+
 /// One writer of a [`TypedExprNode::Transact`] — loop-shaped, mirroring a
 /// mutation-loop accumulator arm but reading the *shared* mutable variables rather than a
 /// private accumulator.
@@ -3715,6 +3726,8 @@ pub struct WriterSite {
     /// spellings, so `writes.k` is the new value for the key spelled `k` and this
     /// order fixes only the layout, not the correspondence.
     pub write_keys: Vec<Name>,
+    /// Statically named map entries in the transaction's footprint.
+    pub entry_accesses: EntryAccesses,
     /// Iteration source — a `Fun(D, item)` whose domain drives this writer and
     /// whose codomain elements are passed to [`Self::body`]. Sits *outside* the
     /// snapshot-parameter scope.

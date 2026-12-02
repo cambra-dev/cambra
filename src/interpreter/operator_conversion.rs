@@ -4098,11 +4098,15 @@ pub(crate) fn store_key(reg: &Label) -> Value {
 /// state: the [`Label::runtime_key`] of the mutable variable the key names, the tag half of
 /// [`store_key`]. `None` for a value that is not a store key.
 pub(crate) fn store_key_name(key: &Value) -> Option<SmolStr> {
+    store_key_label(key).map(Label::runtime_key)
+}
+
+pub(crate) fn store_key_label(key: &Value) -> Option<&Label> {
     match key {
         Value::Union {
             tag: FieldKey::Name(reg),
             ..
-        } => Some(reg.runtime_key()),
+        } => Some(reg),
         _ => None,
     }
 }
@@ -4297,7 +4301,13 @@ fn build_commit_store(
             .collect()
     });
     let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
-        .with_completion_keys(completion);
+        .with_completion_keys(completion)
+        .with_entry_accesses(
+            writers
+                .iter()
+                .map(|writer| writer.entry_accesses.clone())
+                .collect(),
+        );
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();

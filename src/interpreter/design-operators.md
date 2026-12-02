@@ -1789,6 +1789,13 @@ keys. `CommitOperator::with_completion_keys` gives those keys the cell's common 
 condition. The proposal's write set and snapshot still contain only the keys the transaction
 writes and reads.
 
+For [literal entry commits](../ccl/design/mutability.md#literal-entry-commits), the producer
+passes the writer's entry regions to `CommitEngine` with the proposal. If a map was written
+since the snapshot, the engine compares the selected entries in the proposal's observed map
+with the current map. An entry can be absent from either value. The engine also compares the
+candidate write entries before applying them to the current map. It appends the resulting
+map value at the same commit tick as the proposal's other writes.
+
 ### Bounding a long-lived store
 
 Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: committed prefixes are compacted away, and superseded proposals are dropped. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).

@@ -795,6 +795,7 @@ fn hash_payload<'a>(
             for w in writers {
                 w.read_keys.len().hash(h);
                 w.write_keys.len().hash(h);
+                w.entry_accesses.hash(h);
             }
         }
     }

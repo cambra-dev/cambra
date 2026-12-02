@@ -62,6 +62,7 @@
 //! cross-function variables whose writers were inlined to their call site (see
 //! `src/ccl/design/mutability.md`, "`Mut` is a CCL type").
 
+pub(crate) mod entry_accesses;
 mod record_cells;
 pub(crate) use record_cells::split as split_record_cells;
 
@@ -158,6 +159,7 @@ struct RawSite {
     read_keys: Vec<Name>,
     /// Variable keys written in the block, first-write order — the `writes` tuple.
     write_keys: Vec<Name>,
+    footprint: crate::ccl::capabilities::Capabilities,
     /// Induction accumulators written by this site's **enclosing loop** (siblings
     /// of the block, and induction writes lifted out of it). An accumulator the
     /// block reads that is in this set is *co-indexed* — written per request by
@@ -1938,6 +1940,7 @@ fn strip_node(
                     block: txn_block,
                     read_keys,
                     write_keys,
+                    footprint,
                     enclosing_writes,
                     value: None,
                     gate,
@@ -2698,6 +2701,7 @@ fn strip_valued_block(
         block: txn_block,
         read_keys,
         write_keys,
+        footprint,
         enclosing_writes,
         value: Some(BlockValue {
             defer,
@@ -3833,11 +3837,18 @@ fn build_writer(
     // The decision record `{writes, __to_<defer>*}`, keyed by the variables written: each
     // write and each in-block feed is `` `fired `` on the positions its own path admits.
     let (body, feeds) = walk.body(kept, param);
+    let entry_accesses = entry_accesses::plan(
+        &site.footprint.set(),
+        &site.read_keys,
+        &site.write_keys,
+        value_ty,
+    );
 
     (
         WriterSite {
             read_keys: site.read_keys,
             write_keys: site.write_keys,
+            entry_accesses,
             source,
             body,
             // Recognition finds which of the store's own taps the source reads.
@@ -4202,6 +4213,7 @@ fn plan_store(
         let WriterSite {
             read_keys,
             write_keys,
+            entry_accesses,
             mut source,
             body,
             fed_back: _,
@@ -4266,17 +4278,27 @@ fn plan_store(
             Expr::tuple(wt).with_ty(Type::Tuple(wt_tys))
         };
 
-        let rec_ty = Type::Record(vec![
-            (F_TIME, Type::Txn),
-            (F_WRITE_TARGETS, wt_tuple.ty.clone()),
-            (F_DECISION, decision_ty.clone()),
-        ]);
-        let mut rec = Expr::new(TypedExprNode::Record(RecordEntry::minted([
+        let mut fields = vec![
             (F_TIME, tvar(&t, Type::Txn)),
             (F_WRITE_TARGETS, wt_tuple),
             (F_DECISION, decision),
-        ])));
-        rec.ty = rec_ty.clone();
+        ];
+        for (label, entries) in [
+            (entry_accesses::READS, entry_accesses.reads),
+            (entry_accesses::WRITES, entry_accesses.writes),
+        ] {
+            if let Some(term) = entry_accesses::encode(entries) {
+                fields.push((label, term));
+            }
+        }
+        let rec_ty = Type::Record(
+            fields
+                .iter()
+                .map(|(label, term)| (label.clone(), term.ty.clone()))
+                .collect(),
+        );
+        let rec =
+            Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(rec_ty.clone());
         commit_rec_ty.push(rec_ty.clone());
 
         // commits_j = λ r → let t = begin(r) in {time, write_targets, decision}
@@ -5002,6 +5024,7 @@ mod tests {
             position: Name::fresh("__pos"),
             source: unit.duplicate(),
             block: unit,
+            footprint: crate::ccl::capabilities::Capabilities::none(),
             read_keys: read_keys.iter().map(|n| (*n).clone()).collect(),
             write_keys: write_keys.iter().map(|n| (*n).clone()).collect(),
             enclosing_writes: HashSet::new(),

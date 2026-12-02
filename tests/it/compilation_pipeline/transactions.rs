@@ -6858,3 +6858,93 @@ fn record_cell_await_waits_for_a_writer_of_another_field() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].output, Value::Int(3));
 }
+
+fn planned_entry_accesses(code: &str) -> Vec<cambra::ccl::EntryAccesses> {
+    use cambra::ccl::{
+        EntryAccesses, Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, plans: &mut Vec<EntryAccesses>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            plans.extend(writers.iter().map(|writer| writer.entry_accesses.clone()));
+        }
+        expr.walk_children(|child| collect(child, plans));
+    }
+    let planned =
+        compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan transactions");
+    let mut plans = Vec::new();
+    collect(&planned, &mut plans);
+    plans
+}
+
+#[test]
+fn literal_entry_commit_regions_reach_the_planned_writers() {
+    use cambra::ccl::{Label, Lit};
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        with begin():
+            stock[2] := 22
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    let stock = Label::new("stock");
+    for (plan, key) in plans.iter().zip([1, 2]) {
+        assert_eq!(plan.reads.get(&stock), Some(&Vec::new()));
+        assert_eq!(plan.writes.get(&stock), Some(&vec![Lit::Int(key)]));
+    }
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 10), (1, 11), (2, 22)]
+    );
+}
+
+#[rstest]
+#[case::literal("or_zero(stock[3])", true)]
+#[case::symbolic("or_zero(stock[key])", false)]
+#[case::whole("sum(stock)", false)]
+fn literal_entry_commit_reads_require_a_literal_region(
+    #[case] read: &str,
+    #[case] is_literal: bool,
+) {
+    use cambra::ccl::{Label, Lit};
+    let code = formatdoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        count: Cell(Int) := 0
+        for key in [3]:
+            with begin():
+                count := count + {read}
+        await_final(count)
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    let entries = plans[0].reads.get(&Label::new("stock"));
+    assert_eq!(entries, is_literal.then_some(&vec![Lit::Int(3)]));
+    check_scalar(&code, Value::Int(0));
+}
+
+#[test]
+fn a_symbolic_write_keeps_whole_map_validation_with_a_literal_read() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        for key in [1, 2]:
+            with begin():
+                stock[key] := 1 + or_zero(stock[3])
+        await_final(stock)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [Default::default()]);
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(1, 1), (2, 1)]
+    );
+}

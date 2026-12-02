@@ -800,6 +800,26 @@ when a consumer selects only one result field. State takeover assembles the fiel
 cell's declaration identity and projects the carried record when seeding its keys. See
 [Inherit and load](program-evolution.md#inherit-and-load).
 
+### Literal entry commits
+
+A transaction on a materialized map with a literal `Int`, `String` or `Bool` key can validate
+and update that entry independently. `transact_phase::entry_accesses` selects the entries
+from the same capability regions that select the storage keys. This also works for a map
+stored in a field of a record cell. Whole-map or symbolic-key access uses the corresponding
+whole-map read or write. When a whole-map write uses a snapshot of the map, it validates the full
+snapshot because the proposed value can carry entries from it.
+
+Each writer still evaluates against a full snapshot of the map. When the map changes after
+that snapshot, the store compares the observed entries with the current entries. A lookup
+of a missing key observes absence, so an insertion at that key requires a retry. For an
+entry write, the store validates every possible written entry before it applies that part
+of the proposed map to the current map. The decision can carry an unchanged snapshot entry
+from a conditional branch. Validating that entry protects any intervening update to it.
+
+The map's changelog holds the resulting map values, so existing snapshot, completion and
+reload behavior applies to those values. See
+[Every read of a transactional variable is a transaction's](../../interpreter/design-operators.md#every-read-of-a-transactional-variable-is-a-transactions).
+
 ### How many commit stores a program has
 
 **One per set of mutable variables a `with begin():` block relates** — not one per program, and
@@ -1347,17 +1367,10 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Per-key store keys for a mutable collection** — `m[k] := v` commits today by writing the
-  mutable variable's whole collection to one store key, so two transactions touching one
-  map conflict whatever keys they touch. The write is recoverable per key: its decision slot is
-  `` (.i, key, value) ▷ zip ≫ insert ``, whose key and value legs each compile on their own.
-  Narrowing the read footprint alongside it needs `Proposal.reads` to record *absence*, since
-  a transaction that read a missing key must conflict with a concurrent insert. Correctness
-  does not depend on the narrowing — an unrecovered write keeps whole-collection footprints —
-  so it is an optimization whose failure mode is silent: a narrowed writer that reads too
-  little still commits, from a stale collection.
-  `keyed_writes_at_distinct_keys_compose_across_transactions` is what the whole-collection
-  footprint buys, and has to keep passing across the change.
+- **Runtime entry keys and entry changelogs** — recover the key and value operands from the
+  writer's `insert` and the key operand from its lookup. The proposal can then name the
+  entries a particular transaction uses. Entry changelogs would also let the store answer
+  their snapshot reads and retire their history independently.
 - **First-class `Mut`** (returning or storing references) — needs mutable variable identity in
   types, a sigma/index-types question; until then the second-class discipline is the aliasing
   firewall.

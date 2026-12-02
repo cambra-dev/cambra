@@ -974,6 +974,7 @@ mod tests {
             writers: vec![WriterSite {
                 read_keys: vec![Name::raw("k")],
                 write_keys: vec![Name::raw("k")],
+                entry_accesses: Default::default(),
                 source: var("src"),
                 body: var("wbody"),
                 fed_back: Vec::new(),

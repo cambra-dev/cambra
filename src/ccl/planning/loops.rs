@@ -950,6 +950,8 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     let TypedExprNode::Record(fields) = argument.node else {
         panic!("letrec recognition: commit body is not a record");
     };
+    use crate::ccl::transact_phase::entry_accesses;
+    let mut entry_accesses = crate::ccl::EntryAccesses::default();
     let mut write_targets = None;
     let mut decision = None;
     for RecordEntry { label, value, .. } in fields {
@@ -959,6 +961,10 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
             write_targets = Some(value);
         } else if label == F_DECISION {
             decision = Some(value);
+        } else if label == entry_accesses::READS {
+            entry_accesses.reads = entry_accesses::decode(unwrap_const(value));
+        } else if label == entry_accesses::WRITES {
+            entry_accesses.writes = entry_accesses::decode(unwrap_const(value));
         }
     }
     let write_targets = unwrap_const(write_targets.expect("commit record carries write_targets"));
@@ -986,6 +992,7 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     WriterSite {
         read_keys,
         write_keys,
+        entry_accesses,
         source,
         body,
         fed_back: Vec::new(),
@@ -1586,6 +1593,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
             .map(|&acc| key_names[acc].clone())
             .collect(),
         write_keys: key_names,
+        entry_accesses: Default::default(),
         source,
         body: writer_body,
         fed_back: Vec::new(),
