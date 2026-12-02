@@ -97,16 +97,23 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
-    pub(crate) fn reads_present_cells(&self, input: &Tile, row: usize) -> bool {
-        self.instrs.iter().all(|instruction| match instruction {
-            Instr::Input { path } => path
-                .iter()
-                .try_fold((input, row), |(tile, slot), field| {
-                    tile.field_row(slot, field)
-                })
-                .is_some_and(|(tile, slot)| tile.has_value_at(slot)),
-            _ => true,
-        })
+    pub(crate) fn input_views<'a>(
+        &self,
+        input: &'a Tile,
+    ) -> Option<Vec<crate::interpreter::TileRows<'a>>> {
+        self.instrs
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instr::Input { path } => Some(path),
+                _ => None,
+            })
+            .map(|path| {
+                path.iter()
+                    .try_fold(crate::interpreter::TileRows::new(input), |rows, name| {
+                        rows.field(name)
+                    })
+            })
+            .collect()
     }
 
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each

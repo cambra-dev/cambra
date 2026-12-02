@@ -258,6 +258,14 @@ impl ColumnValue {
     }
 }
 
+pub(super) fn field_slot(missing: Option<&bit_set::BitSet>, row: usize) -> Option<usize> {
+    match missing {
+        Some(mask) if mask.contains(row) => None,
+        Some(mask) => Some(row - mask.iter().take_while(|&i| i < row).count()),
+        None => Some(row),
+    }
+}
+
 impl Tile {
     pub fn len(&self) -> usize {
         self.rows()
@@ -297,21 +305,6 @@ impl Tile {
             (column, Extent::Restricted { base, .. }) => column.retain_declared_fields(base),
             _ => {}
         }
-    }
-
-    /// The field and its packed slot for a logical record row. Applying this
-    /// again to the result follows a nested field without losing the parent row.
-    pub(crate) fn field_row(&self, row: usize, name: &SmolStr) -> Option<(&Tile, usize)> {
-        let Tile::Record { fields, absent } = self else {
-            return None;
-        };
-        let column = fields.get(name)?;
-        let slot = match absent.get(name) {
-            Some(missing) if missing.contains(row) => return None,
-            Some(missing) => row - missing.iter().take_while(|&i| i < row).count(),
-            None => row,
-        };
-        (slot < column.rows()).then_some((column, slot))
     }
 
     /// Whether a whole value is available, without allocating that value.
