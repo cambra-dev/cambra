@@ -1411,7 +1411,6 @@ mod tests {
             writers: vec![WriterSite {
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
-                entry_accesses: Default::default(),
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
                 fed_back: Vec::new(),
@@ -1435,7 +1434,6 @@ mod tests {
             writers: vec![WriterSite {
                 read_keys: vec!["x".into(), "y".into()],
                 write_keys: vec!["x".into(), "y".into()],
-                entry_accesses: Default::default(),
                 source: Expr::var("xs"),
                 body: Expr::tuple(vec![Expr::var("x"), Expr::var("y")]),
                 fed_back: Vec::new(),
@@ -1455,7 +1453,6 @@ mod tests {
             writers: vec![WriterSite {
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
-                entry_accesses: Default::default(),
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
                 fed_back: Vec::new(),

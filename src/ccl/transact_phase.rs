@@ -160,6 +160,7 @@ struct RawSite {
     /// Variable keys written in the block, first-write order — the `writes` tuple.
     write_keys: Vec<Name>,
     footprint: crate::ccl::capabilities::Capabilities,
+    additional_accesses: crate::ccl::capabilities::Capabilities,
     /// Induction accumulators written by this site's **enclosing loop** (siblings
     /// of the block, and induction writes lifted out of it). An accumulator the
     /// block reads that is in this set is *co-indexed* — written per request by
@@ -1874,6 +1875,7 @@ fn strip_node(
         // What the block reads and writes, as its capabilities state it (`block_keys`): a block keeps
         // its own through every rebuild, a call's in it whose body does less included.
         let footprint = effect.capabilities.clone();
+        let additional_accesses = effect.own_capabilities.clone();
         let TypedExprNode::Begin { body: block, .. } = effect.node else {
             unreachable!("guarded above")
         };
@@ -1941,6 +1943,7 @@ fn strip_node(
                     read_keys,
                     write_keys,
                     footprint,
+                    additional_accesses,
                     enclosing_writes,
                     value: None,
                     gate,
@@ -2652,6 +2655,7 @@ fn strip_valued_block(
     let begin_id = bound_expr.node_id;
     // What the block reads and writes, as its capabilities state it (`block_keys`).
     let footprint = bound_expr.capabilities.clone();
+    let additional_accesses = bound_expr.own_capabilities.clone();
     let TypedExprNode::Begin {
         body: block,
         commits_on,
@@ -2702,6 +2706,7 @@ fn strip_valued_block(
         read_keys,
         write_keys,
         footprint,
+        additional_accesses,
         enclosing_writes,
         value: Some(BlockValue {
             defer,
@@ -3687,7 +3692,7 @@ fn is_site(
 /// snapshots and the loop item off the tuple, threads read-your-writes ([`WriterWalk`]), and
 /// fires each write and feed on the disjunction of the paths it is reached on.
 fn build_writer(
-    site: RawSite,
+    mut site: RawSite,
     key_init: &HashMap<Name, MutVarDecl>,
     feed_counter: &mut usize,
     acc_views: &HashMap<Name, CrossAcc>,
@@ -3827,6 +3832,14 @@ fn build_writer(
         .collect();
     let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared);
     let mut kept = Vec::new();
+    let entry_accesses = entry_accesses::plan(
+        &site.footprint.set(),
+        &site.additional_accesses.set(),
+        &mut site.block,
+        &site.read_keys,
+        &site.write_keys,
+        value_ty,
+    );
     walk.walk(site.block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
@@ -3836,19 +3849,12 @@ fn build_writer(
 
     // The decision record `{writes, __to_<defer>*}`, keyed by the variables written: each
     // write and each in-block feed is `` `fired `` on the positions its own path admits.
-    let (body, feeds) = walk.body(kept, param);
-    let entry_accesses = entry_accesses::plan(
-        &site.footprint.set(),
-        &site.read_keys,
-        &site.write_keys,
-        value_ty,
-    );
+    let (body, feeds) = walk.body(kept, param, entry_accesses);
 
     (
         WriterSite {
             read_keys: site.read_keys,
             write_keys: site.write_keys,
-            entry_accesses,
             source,
             body,
             // Recognition finds which of the store's own taps the source reads.
@@ -4213,7 +4219,6 @@ fn plan_store(
         let WriterSite {
             read_keys,
             write_keys,
-            entry_accesses,
             mut source,
             body,
             fed_back: _,
@@ -4278,27 +4283,17 @@ fn plan_store(
             Expr::tuple(wt).with_ty(Type::Tuple(wt_tys))
         };
 
-        let mut fields = vec![
+        let rec_ty = Type::Record(vec![
+            (F_TIME, Type::Txn),
+            (F_WRITE_TARGETS, wt_tuple.ty.clone()),
+            (F_DECISION, decision_ty.clone()),
+        ]);
+        let rec = Expr::new(TypedExprNode::Record(RecordEntry::minted([
             (F_TIME, tvar(&t, Type::Txn)),
             (F_WRITE_TARGETS, wt_tuple),
             (F_DECISION, decision),
-        ];
-        for (label, entries) in [
-            (entry_accesses::READS, entry_accesses.reads),
-            (entry_accesses::WRITES, entry_accesses.writes),
-        ] {
-            if let Some(term) = entry_accesses::encode(entries) {
-                fields.push((label, term));
-            }
-        }
-        let rec_ty = Type::Record(
-            fields
-                .iter()
-                .map(|(label, term)| (label.clone(), term.ty.clone()))
-                .collect(),
-        );
-        let rec =
-            Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(rec_ty.clone());
+        ])))
+        .with_ty(rec_ty.clone());
         commit_rec_ty.push(rec_ty.clone());
 
         // commits_j = λ r → let t = begin(r) in {time, write_targets, decision}
@@ -5025,6 +5020,7 @@ mod tests {
             source: unit.duplicate(),
             block: unit,
             footprint: crate::ccl::capabilities::Capabilities::none(),
+            additional_accesses: crate::ccl::capabilities::Capabilities::none(),
             read_keys: read_keys.iter().map(|n| (*n).clone()).collect(),
             write_keys: write_keys.iter().map(|n| (*n).clone()).collect(),
             enclosing_writes: HashSet::new(),

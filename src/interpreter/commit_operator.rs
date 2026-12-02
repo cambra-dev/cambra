@@ -55,7 +55,7 @@ use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use crate::ccl::{EntryAccesses, F_WRITES, Label, Lit};
+use crate::ccl::{F_ENTRY_ACCESSES, F_WRITES, Label};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -68,7 +68,7 @@ use crate::interpreter::{
     tuple_field, uint_of_row,
 };
 
-use crate::interpreter::operator_conversion::{store_key, store_key_label, store_key_name};
+use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
@@ -116,22 +116,50 @@ pub struct Proposal {
     pub writes: HashMap<Value, Value>,
 }
 
-fn is_entry_key(value: &Value, key: &Lit) -> bool {
-    match (value, key) {
-        (Value::Int(a), Lit::Int(b)) => a == b,
-        (Value::String(a), Lit::String(b)) => a == b,
-        (Value::Bool(a), Lit::Bool(b)) => a == b,
-        _ => false,
+#[derive(Default)]
+struct EntryAccesses {
+    reads: HashMap<Value, Vec<Value>>,
+    writes: HashMap<Value, Vec<Value>>,
+}
+
+impl EntryAccesses {
+    fn from_value(value: Value) -> Self {
+        fn decode(value: Value) -> HashMap<Value, Vec<Value>> {
+            let Value::Record(maps) = value else {
+                unreachable!("entry regions form a record");
+            };
+            maps.into_iter()
+                .map(|(label, entries)| {
+                    let label = Label::from_runtime_key(&label);
+                    let values = match entries {
+                        Value::Unit => Vec::new(),
+                        Value::Record(mut fields) => (0..fields.len())
+                            .map(|i| fields.remove(&tuple_field(i)).expect("entry key tuple"))
+                            .collect(),
+                        _ => unreachable!("entry keys form a tuple"),
+                    };
+                    (store_key(&label), values)
+                })
+                .collect()
+        }
+        let Value::Record(mut fields) = value else {
+            unreachable!("entry accesses form a record");
+        };
+        let mut take = |name: &str| fields.remove(name).map(decode).unwrap_or_default();
+        Self {
+            reads: take("reads"),
+            writes: take("writes"),
+        }
     }
 }
 
-fn entry<'a>(map: &'a [crate::interpreter::FuncBinding], key: &Lit) -> Option<&'a Value> {
+fn entry<'a>(map: &'a [crate::interpreter::FuncBinding], key: &Value) -> Option<&'a Value> {
     map.iter()
-        .find(|binding| is_entry_key(&binding.input, key))
+        .find(|binding| binding.input == *key)
         .map(|binding| &binding.output)
 }
 
-fn same_entries(observed: &Value, current: &Value, keys: &[Lit]) -> bool {
+fn same_entries(observed: &Value, current: &Value, keys: &[Value]) -> bool {
     let (Value::Function(observed), Value::Function(current)) = (observed, current) else {
         return false;
     };
@@ -139,11 +167,11 @@ fn same_entries(observed: &Value, current: &Value, keys: &[Lit]) -> bool {
         .all(|key| entry(observed, key) == entry(current, key))
 }
 
-fn patch_entries(current: &Value, proposed: &Value, keys: &[Lit]) -> Value {
+fn patch_entries(current: &Value, proposed: &Value, keys: &[Value]) -> Value {
     let (Value::Function(current), Value::Function(proposed)) = (current, proposed) else {
         unreachable!("entry accesses belong to a materialized map");
     };
-    let touched = |value: &Value| keys.iter().any(|key| is_entry_key(value, key));
+    let touched = |value: &Value| keys.contains(value);
     let retained = Value::Function(
         current
             .iter()
@@ -424,9 +452,8 @@ impl CommitEngine {
 
         let changed = |key: &Value| self.latest_write(key).is_some_and(|t| *t > p.snapshot);
         if accesses.is_some_and(|plan| {
-            plan.reads.iter().any(|(label, entries)| {
-                let key = store_key(label);
-                !entries.is_empty() && !p.reads.contains_key(&key) && changed(&key)
+            plan.reads.iter().any(|(key, entries)| {
+                !entries.is_empty() && !p.reads.contains_key(key) && changed(key)
             })
         }) {
             // The proposal may omit a store key that has no value at its snapshot.
@@ -436,7 +463,7 @@ impl CommitEngine {
             if !changed(key) {
                 continue;
             }
-            let read_entries = accesses.and_then(|plan| plan.reads.get(store_key_label(key)?));
+            let read_entries = accesses.and_then(|plan| plan.reads.get(key));
             let Some(entries) = read_entries else {
                 return CommitOutcome::Stale;
             };
@@ -448,13 +475,12 @@ impl CommitEngine {
             }
         }
         for (key, proposed) in &mut p.writes {
+            let Some(entries) = accesses.and_then(|plan| plan.writes.get(key)) else {
+                continue;
+            };
             if !changed(key) {
                 continue;
             }
-            let write_entries = accesses.and_then(|plan| plan.writes.get(store_key_label(key)?));
-            let Some(entries) = write_entries else {
-                continue;
-            };
             let Some(observed) = p.reads.get(key) else {
                 return CommitOutcome::Stale;
             };
@@ -2535,7 +2561,6 @@ pub struct CommitOperator {
     /// store keeps committing other keys.
     writer_write_keys: Vec<Vec<Value>>,
     completion_keys: Option<Vec<Vec<Value>>>,
-    entry_accesses: Vec<EntryAccesses>,
 }
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
@@ -2561,7 +2586,6 @@ impl CommitOperator {
                 .collect(),
             writer_write_keys,
             completion_keys: None,
-            entry_accesses: Vec::new(),
         }
     }
 
@@ -2585,19 +2609,12 @@ impl CommitOperator {
                 .collect(),
             writer_write_keys,
             completion_keys: None,
-            entry_accesses: Vec::new(),
         }
     }
 
     /// A cell's fields close together when all writers of the cell finish.
     pub(crate) fn with_completion_keys(mut self, keys: Option<Vec<Vec<Value>>>) -> Self {
         self.completion_keys = keys;
-        self
-    }
-
-    pub(crate) fn with_entry_accesses(mut self, entries: Vec<EntryAccesses>) -> Self {
-        assert_eq!(entries.len(), self.writer_inputs.len());
-        self.entry_accesses = entries;
         self
     }
 
@@ -2691,7 +2708,6 @@ impl TileOperator for CommitOperator {
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
             completion_keys: self.completion_keys.clone(),
-            entry_accesses: self.entry_accesses.clone(),
             pushed_closed: Vec::new(),
             state: std::sync::Mutex::new(CommitState {
                 stale: vec![None; n],
@@ -2710,6 +2726,13 @@ impl TileOperator for CommitOperator {
     }
 }
 
+struct ReadyProposal {
+    step: u64,
+    item: Position,
+    proposal: Proposal,
+    entry_accesses: Option<EntryAccesses>,
+}
+
 #[doc(hidden)]
 pub struct CommitProducer {
     base: ProducerBase,
@@ -2725,7 +2748,6 @@ pub struct CommitProducer {
     /// closure: a key is closed once every writer listing it is terminal.
     writer_write_keys: Vec<Vec<Value>>,
     completion_keys: Option<Vec<Vec<Value>>>,
-    entry_accesses: Vec<EntryAccesses>,
     /// Keys whose completion has already been pushed in this run.
     pushed_closed: Vec<Value>,
     state: std::sync::Mutex<CommitState>,
@@ -3067,7 +3089,7 @@ impl CommitProducer {
 
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -3098,6 +3120,10 @@ impl CommitProducer {
         let reads = record_field(&fields, F_READS);
         let writes = record_field(&fields, &F_WRITES.runtime_key());
         let positions = record_field(&fields, F_POS);
+        let entries_name = F_ENTRY_ACCESSES.runtime_key();
+        let entries = fields
+            .contains_key(&entries_name)
+            .then(|| record_field(&fields, &entries_name));
         // The proposal tile is an offset window: its domain carries the absolute step values
         // (the writer compacts its released prefix), so read the step from the domain column
         // and index the codomain by column position `j`. `consumed[k]` is the absolute count of
@@ -3122,15 +3148,17 @@ impl CommitProducer {
                     "a proposal's snapshot is a commit-clock position, which is a UInt; got \
                      {snapshot}"
                 );
-                Some((
+                Some(ReadyProposal {
                     step,
-                    Position::new(positions.index_at(j)),
-                    Proposal {
+                    item: Position::new(positions.index_at(j)),
+                    proposal: Proposal {
                         snapshot,
                         reads: value_to_map(&reads.index_at(j)),
                         writes: value_to_map(&writes.index_at(j)),
                     },
-                ))
+                    entry_accesses: entries
+                        .map(|column| EntryAccesses::from_value(column.index_at(j))),
+                })
             })
             .collect()
     }
@@ -3216,19 +3244,18 @@ impl CommitProducer {
     /// its proposal step and its item's position, in step order. Every decision retains its read
     /// set for validation, including an empty write set. The take releases nothing: the writer's
     /// proposal step is released once the decision commits ([`commit_ready`](Self::commit_ready)).
-    fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
+    fn take(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
         self.new_proposals(state, k)
             .into_iter()
-            .map(|(step, item, proposal)| {
+            .inspect(|ready| {
                 debug_assert!(
                     self.open_engine(state)
                         .decided
                         .as_ref()
-                        .is_some_and(|frontier| &proposal.snapshot <= frontier),
+                        .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
                     "a dispatched proposal reads a published snapshot, never a future frontier"
                 );
-                state.consumed[k] = step + 1;
-                (step, item, proposal)
+                state.consumed[k] = ready.step + 1;
             })
             .collect()
     }
@@ -3244,12 +3271,12 @@ impl CommitProducer {
         &self,
         state: &mut CommitState,
         k: usize,
-        decisions: Vec<(u64, Position, Proposal)>,
+        decisions: Vec<ReadyProposal>,
     ) -> (bool, bool) {
         #[cfg(debug_assertions)]
         {
             let mut items = std::collections::HashSet::new();
-            for (_, item, _) in &decisions {
+            for ReadyProposal { item, .. } in &decisions {
                 debug_assert!(
                     items.insert(item),
                     "writer {k}'s attempt decides each item once: {item} is decided twice"
@@ -3257,7 +3284,13 @@ impl CommitProducer {
             }
         }
         let (mut stale, mut committed) = (false, false);
-        for (step, item, proposal) in decisions {
+        for ReadyProposal {
+            step,
+            item,
+            proposal,
+            entry_accesses,
+        } in decisions
+        {
             // `finish_request` reads `stale[k]` as the item the drive holds in flight, so a later
             // decision of `k` in this batch must not overwrite a stale item. The drive holds one
             // item in flight until its decision commits, so no decision follows a stale one.
@@ -3271,7 +3304,7 @@ impl CommitProducer {
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             match self
                 .open_engine(state)
-                .attempt_with_entry_accesses(proposal, self.entry_accesses.get(k))
+                .attempt_with_entry_accesses(proposal, entry_accesses.as_ref())
             {
                 CommitOutcome::Committed { .. } => {
                     #[cfg(debug_assertions)]
@@ -7837,7 +7870,8 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 /// `` {`fired{𝑉} | `idle} ``: one record per position, as one column of records or a record
 /// of columns.
 ///
-/// Returns one entry per `write_keys` key, carry keys then taps: the value the decision
+/// Returns the entry accesses and one entry per `write_keys` key, carry keys then taps. The
+/// latter holds the value the decision
 /// writes there where it fires, and `None` where it is `` `idle ``. A carry key's entry is the
 /// written value, and a tap's is its whole `` `fired `` value, which the store holds tag and
 /// all: the IR reads a tap through ``variant_project(`fired)``, so the stream's restriction to
@@ -7848,7 +7882,7 @@ fn body_decision_at(
     pos: &Position,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<Vec<Option<Value>>> {
+) -> Option<(Vec<Option<Value>>, Option<Value>)> {
     if !tile.is_data_function() {
         return None;
     }
@@ -7857,7 +7891,14 @@ fn body_decision_at(
         unreachable!("keeping whole decisions leaves a collection a collection")
     };
     let row = (0..keys.len()).find(|&i| &keys.index_at(i) == pos.value())?;
-    decision_at_index(&decisions, row, write_keys, tap_fields)
+    let Value::Record(decision) = decisions.index_at(row) else {
+        return None;
+    };
+    let writes = decision_writes(&decision, write_keys, tap_fields)?;
+    Some((
+        writes,
+        decision.get(&F_ENTRY_ACCESSES.runtime_key()).cloned(),
+    ))
 }
 
 /// The decisions a body tile holds at its deepest level, as one column of records: a body
@@ -7916,6 +7957,14 @@ fn decision_at_index(
     let Value::Record(decision) = decisions.index_at(row) else {
         return None;
     };
+    decision_writes(&decision, write_keys, tap_fields)
+}
+
+fn decision_writes(
+    decision: &HashMap<SmolStr, Value>,
+    write_keys: &[Value],
+    tap_fields: &[SmolStr],
+) -> Option<Vec<Option<Value>>> {
     // The write set is keyed by the variable written, so it is read back by name, in
     // `write_keys` order — the order the caller aligns with. A store key is the variable's
     // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
@@ -8009,6 +8058,7 @@ pub struct TransactWriter {
     /// The extent of the transaction source's positions, which each proposal carries its
     /// item's in.
     item_positions: Extent,
+    entry_access_extent: Option<Extent>,
 }
 
 impl TransactWriter {
@@ -8037,7 +8087,28 @@ impl TransactWriter {
             write_keys,
             tap_fields,
             item_positions,
+            entry_access_extent: None,
         }
+    }
+    pub(crate) fn with_entry_accesses(mut self, extent: Option<Extent>) -> Self {
+        if let Some(extent) = &extent {
+            let Tiling::DataFunction { domain, codomain } = self.tiling() else {
+                unreachable!("proposals form a collection");
+            };
+            let Tiling::Record(mut fields) = (**codomain).clone() else {
+                unreachable!("a proposal is a record");
+            };
+            fields.insert(
+                F_ENTRY_ACCESSES.runtime_key(),
+                Tiling::Scalar(extent.clone()),
+            );
+            self.base = OperatorBase::new(Tiling::data_function(
+                domain.clone(),
+                Tiling::Record(fields),
+            ));
+        }
+        self.entry_access_extent = extent;
+        self
     }
 }
 
@@ -8098,6 +8169,7 @@ impl TileOperator for TransactWriter {
             write_keys: self.write_keys.clone(),
             tap_fields: self.tap_fields.clone(),
             item_positions: self.item_positions.clone(),
+            entry_access_extent: self.entry_access_extent.clone(),
             state: std::sync::Mutex::new(TransactionWriterState {
                 store_producer,
                 body_producer,
@@ -8133,6 +8205,7 @@ struct InFlightProposal {
     reads: HashMap<Value, Value>,
     /// The multi-key write set, mutable variable writes then fired taps.
     writes: HashMap<Value, Value>,
+    entry_accesses: Option<Value>,
     /// The [`TransactDriver`] position this attempt was decided from. Acking it
     /// is how the driver learns the item is finished.
     attempt: Position,
@@ -8149,6 +8222,7 @@ struct TransactWriterProducer {
     tap_fields: Vec<SmolStr>,
     /// The extent of the transaction source's positions ([`TransactWriter::item_positions`]).
     item_positions: Extent,
+    entry_access_extent: Option<Extent>,
     state: std::sync::Mutex<TransactionWriterState>,
 }
 struct TransactionWriterState {
@@ -8195,44 +8269,58 @@ impl TransactWriterProducer {
         // momentarily drained, so the store (and any reply tap read off it) is
         // not prematurely declared complete.
         let terminal = state.driver_terminal && state.emitted.is_empty();
+        let mut fields = HashMap::from([
+            (
+                SmolStr::from(F_SNAP),
+                Tile::Scalar(ColumnValue::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.snapshot.value().clone())
+                        .collect(),
+                    &Extent::Base(BaseType::UInt),
+                )),
+            ),
+            (
+                SmolStr::from(F_READS),
+                Tile::Scalar(ColumnValue::Variants(reads)),
+            ),
+            (
+                F_WRITES.runtime_key(),
+                Tile::Scalar(ColumnValue::Variants(writes)),
+            ),
+            (
+                SmolStr::from(F_POS),
+                Tile::Scalar(ColumnValue::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.item.value().clone())
+                        .collect(),
+                    &self.item_positions,
+                )),
+            ),
+        ]);
+        if let Some(extent) = &self.entry_access_extent {
+            fields.insert(
+                F_ENTRY_ACCESSES.runtime_key(),
+                Tile::Scalar(ColumnValue::from_values(
+                    state
+                        .emitted
+                        .iter()
+                        .map(|p| p.entry_accesses.clone().expect("planned entry accesses"))
+                        .collect(),
+                    extent,
+                )),
+            );
+        }
         Tile::data_function(
             // Absolute positions: the live window is `[committed_base, …)`; the
             // released prefix has been compacted away. Positions never renumber.
             ColumnValue::from_uints(
                 (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
             ),
-            Box::new(Tile::record(HashMap::from([
-                (
-                    SmolStr::from(F_SNAP),
-                    Tile::Scalar(ColumnValue::from_values(
-                        state
-                            .emitted
-                            .iter()
-                            .map(|p| p.snapshot.value().clone())
-                            .collect(),
-                        &Extent::Base(BaseType::UInt),
-                    )),
-                ),
-                (
-                    SmolStr::from(F_READS),
-                    Tile::Scalar(ColumnValue::Variants(reads)),
-                ),
-                (
-                    F_WRITES.runtime_key(),
-                    Tile::Scalar(ColumnValue::Variants(writes)),
-                ),
-                (
-                    SmolStr::from(F_POS),
-                    Tile::Scalar(ColumnValue::from_values(
-                        state
-                            .emitted
-                            .iter()
-                            .map(|p| p.item.value().clone())
-                            .collect(),
-                        &self.item_positions,
-                    )),
-                ),
-            ]))),
+            Box::new(Tile::record(fields)),
             if terminal {
                 Predicate::True
             } else {
@@ -8531,7 +8619,9 @@ impl Breaker for TransactWriterProducer {
             // re-attempted at the moved frontier, where the body may decide otherwise.
             let writes =
                 match body_decision_at(&body_tile, &pos, &self.write_keys, &self.tap_fields) {
-                    Some(writes) => Some(self.proposal_writes(writes, &driver_tile, &pos)),
+                    Some((writes, accesses)) => {
+                        Some((self.proposal_writes(writes, &driver_tile, &pos), accesses))
+                    }
                     None => {
                         // No decision at `pos`. If the body is **terminal**, the
                         // decision-body shape is genuinely unsupported (e.g. a reply
@@ -8554,7 +8644,7 @@ impl Breaker for TransactWriterProducer {
                         None
                     }
                 };
-            if let Some(writes) = writes {
+            if let Some((writes, entry_accesses)) = writes {
                 // The read set omits never-written keys (append → empty read).
                 let reads: HashMap<Value, Value> = self
                     .read_keys
@@ -8574,6 +8664,7 @@ impl Breaker for TransactWriterProducer {
                     snapshot: frontier,
                     reads,
                     writes,
+                    entry_accesses,
                     attempt: pos,
                     item,
                 });
@@ -9284,8 +9375,8 @@ mod tests {
                 writes: HashMap::from([(key.clone(), int_map(&[(0, 10), (i, i * 10)]))]),
             };
             let accesses = EntryAccesses {
-                reads: BTreeMap::from([(label.clone(), Vec::new())]),
-                writes: BTreeMap::from([(label.clone(), vec![Lit::Int(i)])]),
+                reads: HashMap::from([(key.clone(), Vec::new())]),
+                writes: HashMap::from([(key.clone(), vec![Value::Int(i)])]),
             };
             assert!(matches!(
                 engine.attempt_with_entry_accesses(proposal, Some(&accesses)),
@@ -9309,8 +9400,8 @@ mod tests {
             writes: HashMap::new(),
         };
         let accesses = EntryAccesses {
-            reads: BTreeMap::from([(label, vec![Lit::Int(1)])]),
-            writes: BTreeMap::new(),
+            reads: HashMap::from([(key.clone(), vec![Value::Int(1)])]),
+            writes: HashMap::new(),
         };
         for inserted in [1, 2] {
             let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
@@ -9352,8 +9443,8 @@ mod tests {
             writes: HashMap::from([(key.clone(), int_map(&[(2, 20)]))]),
         });
         let accesses = EntryAccesses {
-            reads: BTreeMap::from([(label.clone(), Vec::new())]),
-            writes: BTreeMap::from([(label, vec![Lit::Int(1), Lit::Int(2)])]),
+            reads: HashMap::from([(key.clone(), Vec::new())]),
+            writes: HashMap::from([(key.clone(), vec![Value::Int(1), Value::Int(2)])]),
         };
         let proposal = Proposal {
             snapshot: commit_clock_start(),

@@ -455,8 +455,8 @@ source, a decision body, and read and write key sets. For transactions, the reco
 the normalized decision at its snapshot reads and independent source inputs rather than requiring
 the source to occupy a particular zip slot. See
 [Loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
-The commit record's constant entry regions become writer metadata for
-[literal entry commits](mutability.md#literal-entry-commits).
+The recognized transaction writer's decision carries the entry keys its proposal validates
+and updates. See [Map entry commits](mutability.md#map-entry-commits).
 Operator conversion compiles a concrete iteration domain to the induction store and `Txn` to
 the commit engine. The transaction recognizer retains feed taps alongside writes in the history
 record. Guard-free, acyclic

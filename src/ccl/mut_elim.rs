@@ -2716,7 +2716,7 @@ pub(crate) fn fold_induction_loop(
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
-    let (body_lam, feeds) = walk.body(kept, param);
+    let (body_lam, feeds) = walk.body(kept, param, None);
 
     // The decision as the writer states it, over its parameter `__p`. The record is exactly
     // the one the walk built (its type propagates through the kept `let`s), so `hist_ty` and
@@ -3465,7 +3465,7 @@ fn assert_statement_end(end: &Expr) {
 /// value, a sum `Σ (σ : 𝐾). 𝐶`, is inlined too: a binding read after a step that drops keys,
 /// a write under an `if` read by the commit arm, pairs with the reader's input in a `zip`
 /// (`operator_conversion`'s `Var` arm), and that zip never completes on a boxed binding.
-fn keeps(value: &Expr) -> bool {
+pub(crate) fn keeps(value: &Expr) -> bool {
     !matches!(
         value.node,
         TypedExprNode::Lambda { .. }
@@ -4465,7 +4465,12 @@ impl<'a> WriterWalk<'a> {
     /// builds, under `kept` as [`sink_prefix`] places it. Each variable the writer writes
     /// fires on the disjunction of the paths it is written on, with what it holds where the
     /// walk ends, and is `` `idle `` elsewhere.
-    pub(crate) fn body(mut self, kept: Vec<Kept>, param: WriterParam) -> (Expr, Vec<FeedSite>) {
+    pub(crate) fn body(
+        mut self,
+        kept: Vec<Kept>,
+        param: WriterParam,
+        entry_accesses: Option<Expr>,
+    ) -> (Expr, Vec<FeedSite>) {
         // A row fed here is stored outside the writer, where no name the block reads is bound,
         // so its type holds of every value the block's names take: a refinement of the value
         // that reads a name does not.
@@ -4511,7 +4516,9 @@ impl<'a> WriterWalk<'a> {
             .iter()
             .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
             .collect();
-        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps);
+        let entry_accesses = entry_accesses
+            .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
+        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }

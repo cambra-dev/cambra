@@ -1256,8 +1256,9 @@ transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-
 The store, its writers and their drives speak through tiles. Each body-input row carries its item's
 source position after the read slots and the item (`item_position_field`, `_{r+1}`). The body reads
 no position (`transaction_body_domain`, `src/ccl/infer/emit.rs`). Its writer copies the position
-into the proposal `{snap, reads, writes, pos}` (`proposal_stream_tiling`). A source position
-identifies an item to retry; it is not a priority among writers.
+into the proposal `{snap, reads, writes, pos}` (`proposal_stream_tiling`). The source position
+identifies the item to retry. Writers of map entry proposals also carry the decision's
+`entry_accesses` field.
 
 A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
 The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
@@ -1789,8 +1790,8 @@ keys. `CommitOperator::with_completion_keys` gives those keys the cell's common 
 condition. The proposal's write set and snapshot still contain only the keys the transaction
 writes and reads.
 
-For [literal entry commits](../ccl/design/mutability.md#literal-entry-commits), the producer
-passes the writer's entry regions to `CommitEngine` with the proposal. If a map was written
+For [map entry commits](../ccl/design/mutability.md#map-entry-commits), the producer
+passes the attempt's evaluated entry keys to `CommitEngine` with the proposal. If a map was written
 since the snapshot, the engine compares the selected entries in the proposal's observed map
 with the current map. An entry can be absent from either value. The engine also compares the
 candidate write entries before applying them to the current map. It appends the resulting

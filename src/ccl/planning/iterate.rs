@@ -1764,7 +1764,6 @@ mod tests {
             writers: vec![WriterSite {
                 read_keys: vec!["acc".into()],
                 write_keys: vec!["acc".into()],
-                entry_accesses: Default::default(),
                 source: list_123().with_ty(list_ty.clone()),
                 body,
                 fed_back: Vec::new(),

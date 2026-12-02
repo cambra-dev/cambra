@@ -5505,9 +5505,9 @@ definition has in each clone what that clone's use brings
 `transact_phase::block_keys` selects the storage keys whose regions overlap the block's
 capabilities. The planner splits an ordinary record cell into its immediate fields before
 reconstructing projected writes. A deeper projection uses its enclosing field's key.
-The same regions identify literal map entries for commit validation and updates within a
-storage key. See [Record cell keys](mutability.md#record-cell-keys) and
-[Literal entry commits](mutability.md#literal-entry-commits).
+The same regions identify map entry accesses for commit validation and updates within a storage
+key. See [Record cell keys](mutability.md#record-cell-keys) and
+[Map entry commits](mutability.md#map-entry-commits).
 
 
 ## 5. CCL-specific inference rules

@@ -6859,14 +6859,23 @@ fn record_cell_await_waits_for_a_writer_of_another_field() {
     assert_eq!(rows[0].output, Value::Int(3));
 }
 
-fn planned_entry_accesses(code: &str) -> Vec<cambra::ccl::EntryAccesses> {
+fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
     use cambra::ccl::{
-        EntryAccesses, Expr, TypedExprNode,
+        Expr, TypedExprNode,
         context::{Phase, compile_to},
     };
-    fn collect(expr: &Expr, plans: &mut Vec<EntryAccesses>) {
+    fn collect(expr: &Expr, plans: &mut Vec<Option<Type>>) {
         if let TypedExprNode::Transact { writers, .. } = &expr.node {
-            plans.extend(writers.iter().map(|writer| writer.entry_accesses.clone()));
+            plans.extend(writers.iter().map(|writer| {
+                let ty = writer.body.ty.codomain()?;
+                let Type::Record(fields) = ty.peel_refinements() else {
+                    return None;
+                };
+                fields
+                    .iter()
+                    .find(|(label, _)| label == cambra::ccl::F_ENTRY_ACCESSES)
+                    .map(|(_, ty)| ty.clone())
+            }));
         }
         expr.walk_children(|child| collect(child, plans));
     }
@@ -6877,9 +6886,26 @@ fn planned_entry_accesses(code: &str) -> Vec<cambra::ccl::EntryAccesses> {
     plans
 }
 
+fn planned_map_entries(plan: Option<&Type>, access: &str, map: &str) -> Option<usize> {
+    let Type::Record(fields) = plan? else {
+        panic!("entry accesses form a record")
+    };
+    let (_, ty) = fields
+        .iter()
+        .find(|(label, _)| label.runtime_key() == access)?;
+    let Type::Record(maps) = ty else {
+        panic!("maps form a record")
+    };
+    let (_, ty) = maps.iter().find(|(label, _)| label.runtime_key() == map)?;
+    match ty {
+        Type::Base(BaseType::Unit) => Some(0),
+        Type::Tuple(keys) => Some(keys.len()),
+        _ => panic!("entry keys form a tuple"),
+    }
+}
+
 #[test]
 fn literal_entry_commit_regions_reach_the_planned_writers() {
-    use cambra::ccl::{Label, Lit};
     let code = indoc! {r#"
         stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
         with begin():
@@ -6890,10 +6916,9 @@ fn literal_entry_commit_regions_reach_the_planned_writers() {
     "#};
     let plans = planned_entry_accesses(code);
     assert_eq!(plans.len(), 2);
-    let stock = Label::new("stock");
-    for (plan, key) in plans.iter().zip([1, 2]) {
-        assert_eq!(plan.reads.get(&stock), Some(&Vec::new()));
-        assert_eq!(plan.writes.get(&stock), Some(&vec![Lit::Int(key)]));
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_map_entries(plan, "reads", "stock"), Some(0));
+        assert_eq!(planned_map_entries(plan, "writes", "stock"), Some(1));
     }
     assert_eq!(
         map_entries_int(&final_mut_var_value(code)),
@@ -6903,13 +6928,9 @@ fn literal_entry_commit_regions_reach_the_planned_writers() {
 
 #[rstest]
 #[case::literal("or_zero(stock[3])", true)]
-#[case::symbolic("or_zero(stock[key])", false)]
+#[case::symbolic("or_zero(stock[key])", true)]
 #[case::whole("sum(stock)", false)]
-fn literal_entry_commit_reads_require_a_literal_region(
-    #[case] read: &str,
-    #[case] is_literal: bool,
-) {
-    use cambra::ccl::{Label, Lit};
+fn map_entry_commit_reads(#[case] read: &str, #[case] is_entry: bool) {
     let code = formatdoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
@@ -6924,27 +6945,99 @@ fn literal_entry_commit_reads_require_a_literal_region(
     "#};
     let plans = planned_entry_accesses(&code);
     assert_eq!(plans.len(), 1);
-    let entries = plans[0].reads.get(&Label::new("stock"));
-    assert_eq!(entries, is_literal.then_some(&vec![Lit::Int(3)]));
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        is_entry.then_some(1)
+    );
     check_scalar(&code, Value::Int(0));
 }
 
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+#[case::arithmetic("request.sku + 2", [(1, 21), (2, 1), (3, 20)])]
+#[case::projection("request.sku", [(1, 1), (2, 1), (3, 20)])]
+fn a_computed_entry_commit_uses_the_write_and_read_keys(
+    #[case] key: &str,
+    #[case] expected: [(i64, i64); 3],
+) {
+    let code = formatdoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(3, 20)]))
+        for request in [(sku=1,), (sku=2,)]:
+            with begin():
+                stock[request.sku] := 1 + or_zero(stock[{key}])
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        Some(1)
+    );
+    assert_eq!(map_entries_int(&final_mut_var_value(&code)), expected);
+}
+
 #[test]
-fn a_symbolic_write_keeps_whole_map_validation_with_a_literal_read() {
+fn a_guarded_entry_commit_can_keep_whole_map_validation() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 7)]))
+        for divisor in [0, 2]:
+            with begin():
+                if divisor > 0:
+                    stock[10 // divisor] := 9
+                else:
+                    stock[1] := 8
+        await_final(stock)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None]);
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 7), (1, 8), (5, 9)]
+    );
+}
+
+#[test]
+fn a_guarded_lookup_can_keep_whole_map_validation() {
     let code = indoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
                 case Option::some(v): v
                 case Option::none: 0
-        stock: Cell(Map(Int, Int)) := empty_map()
-        for key in [1, 2]:
+        stock: Cell(Map(Int, Int)) := box(map([(5, 9)]))
+        count: Cell(Int) := 0
+        for divisor in [0, 2]:
             with begin():
-                stock[key] := 1 + or_zero(stock[3])
+                count := count + (or_zero(stock[10 // divisor]) if divisor > 0 else 1)
+        await_final(count)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None]);
+    check_scalar(code, Value::Int(10));
+}
+
+#[test]
+fn a_computed_entry_commit_evaluates_its_key_once_before_the_rhs() {
+    let code = indoc! {r#"
+        def next_key(calls: Mut(Int)) => Int:
+            calls += 1
+            calls
+        calls: Cell(Int) := 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            stock[next_key(&calls)] := 10 + calls
         await_final(stock)
     "#};
-    assert_eq!(planned_entry_accesses(code), [Default::default()]);
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
     assert_eq!(
-        map_entries_int(&final_mut_var_value(code)),
-        [(1, 1), (2, 1)]
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
     );
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), [(1, 11)]);
 }

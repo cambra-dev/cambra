@@ -1,6 +1,6 @@
-use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::{F_ENTRY_ACCESSES, Label};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -10,8 +10,8 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
-        TransactKey, Type, TypedExprNode, WriterSite,
+        AggregateKind, Builtin, Expr, FieldKey, Lit, Name, ProjKey, Reading, TagMap, TransactKey,
+        Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
@@ -4014,8 +4014,7 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     };
     fields
         .iter()
-        // `writes` is the decision core; every other field is a tap.
-        .filter(|(f, _)| f != F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .cloned()
         .collect()
 }
@@ -4098,15 +4097,11 @@ pub(crate) fn store_key(reg: &Label) -> Value {
 /// state: the [`Label::runtime_key`] of the mutable variable the key names, the tag half of
 /// [`store_key`]. `None` for a value that is not a store key.
 pub(crate) fn store_key_name(key: &Value) -> Option<SmolStr> {
-    store_key_label(key).map(Label::runtime_key)
-}
-
-pub(crate) fn store_key_label(key: &Value) -> Option<&Label> {
     match key {
         Value::Union {
             tag: FieldKey::Name(reg),
             ..
-        } => Some(reg),
+        } => Some(reg.runtime_key()),
         _ => None,
     }
 }
@@ -4301,13 +4296,7 @@ fn build_commit_store(
             .collect()
     });
     let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
-        .with_completion_keys(completion)
-        .with_entry_accesses(
-            writers
-                .iter()
-                .map(|writer| writer.entry_accesses.clone())
-                .collect(),
-        );
+        .with_completion_keys(completion);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
@@ -4469,6 +4458,14 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
+        let entries = match w.body.ty.codomain() {
+            Some(ty) => ty
+                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .map(|(_, ty)| ctx.extent_of(ty))
+                .transpose()?,
+            None => None,
+        };
+        let writer = writer.with_entry_accesses(entries);
         set_writer(Arc::new(writer));
     }
 

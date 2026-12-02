@@ -800,14 +800,20 @@ when a consumer selects only one result field. State takeover assembles the fiel
 cell's declaration identity and projects the carried record when seeding its keys. See
 [Inherit and load](program-evolution.md#inherit-and-load).
 
-### Literal entry commits
+### Map entry commits
 
-A transaction on a materialized map with a literal `Int`, `String` or `Bool` key can validate
-and update that entry independently. `transact_phase::entry_accesses` selects the entries
-from the same capability regions that select the storage keys. This also works for a map
-stored in a field of a record cell. Whole-map or symbolic-key access uses the corresponding
-whole-map read or write. When a whole-map write uses a snapshot of the map, it validates the full
-snapshot because the proposed value can carry entries from it.
+A transaction can validate and update an entry of a materialized map keyed by `Int`, `String`
+or `Bool`. `transact_phase::entry_accesses` starts with the capabilities that select the
+storage keys. A literal key becomes a constant in the decision. A computed write on the
+block's statement spine shares its key binding between the reconstructed map and the
+decision. A computed read reuses its key binding when `ReadFootprints` identifies a
+lookup that the decision evaluates and the key is in scope at the decision.
+
+The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
+the decision against its own snapshot and carries that attempt's keys into the proposal.
+Whole-map accesses and accesses whose keys cannot be captured at the decision use whole-map
+validation. A replacement that uses any part of a map snapshot validates the full snapshot
+when the planner cannot identify every written entry.
 
 Each writer still evaluates against a full snapshot of the map. When the map changes after
 that snapshot, the store compares the observed entries with the current entries. A lookup
@@ -1367,10 +1373,8 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Runtime entry keys and entry changelogs** — recover the key and value operands from the
-  writer's `insert` and the key operand from its lookup. The proposal can then name the
-  entries a particular transaction uses. Entry changelogs would also let the store answer
-  their snapshot reads and retire their history independently.
+- **Entry changelogs** — store each entry's changes so a snapshot read can fold its history and
+  the store can retire that history independently.
 - **First-class `Mut`** (returning or storing references) — needs mutable variable identity in
   types, a sigma/index-types question; until then the second-class discipline is the aliasing
   firewall.

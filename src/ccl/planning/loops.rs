@@ -950,8 +950,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     let TypedExprNode::Record(fields) = argument.node else {
         panic!("letrec recognition: commit body is not a record");
     };
-    use crate::ccl::transact_phase::entry_accesses;
-    let mut entry_accesses = crate::ccl::EntryAccesses::default();
     let mut write_targets = None;
     let mut decision = None;
     for RecordEntry { label, value, .. } in fields {
@@ -961,10 +959,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
             write_targets = Some(value);
         } else if label == F_DECISION {
             decision = Some(value);
-        } else if label == entry_accesses::READS {
-            entry_accesses.reads = entry_accesses::decode(unwrap_const(value));
-        } else if label == entry_accesses::WRITES {
-            entry_accesses.writes = entry_accesses::decode(unwrap_const(value));
         }
     }
     let write_targets = unwrap_const(write_targets.expect("commit record carries write_targets"));
@@ -992,7 +986,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     WriterSite {
         read_keys,
         write_keys,
-        entry_accesses,
         source,
         body,
         fed_back: Vec::new(),
@@ -1412,7 +1405,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     };
     let feed_fields: Vec<(Label, Type)> = payload_field_tys
         .iter()
-        .filter(|(n, _)| n != F_WRITES)
+        .filter(|(n, _)| crate::ccl::ccl_utils::is_decision_tap(n))
         .cloned()
         .collect();
 
@@ -1593,7 +1586,6 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
             .map(|&acc| key_names[acc].clone())
             .collect(),
         write_keys: key_names,
-        entry_accesses: Default::default(),
         source,
         body: writer_body,
         fed_back: Vec::new(),
@@ -2030,7 +2022,7 @@ fn history_read_replacement(steps: &[Expr], reads: &HistReads<'_>) -> Option<(Ex
             Some((hist_field_read_of(reads, acc.clone(), field_ty), 3))
         }
         [first, ..] => match &first.node {
-            TypedExprNode::Proj(ProjKey::Field(f)) if f != F_WRITES => {
+            TypedExprNode::Proj(ProjKey::Field(f)) if crate::ccl::ccl_utils::is_decision_tap(f) => {
                 let field = f.clone();
                 let field_ty = hist_ty_field(hist_ty, &field);
                 Some((hist_field_read_of(reads, field, field_ty), 1))
