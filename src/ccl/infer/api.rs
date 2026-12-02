@@ -3586,7 +3586,7 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
     fn collect_places(
         expr: &Expr,
         places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
-        indexed: &mut bool,
+        indexed: &mut Indexed,
     ) {
         expr.walk_binders(|binding| {
             use crate::ccl::place::PlaceKind;
@@ -3607,14 +3607,28 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
                 places.insert(binding.name.clone(), kind);
             }
         });
-        if let TypedExprNode::Borrow(place) = &expr.node {
-            *indexed |= place.indices().next().is_some();
+        match &expr.node {
+            TypedExprNode::Borrow(place) if place.indices().next().is_some() => {
+                indexed.loans = true;
+                indexed.writes = true;
+            }
+            TypedExprNode::MutWrite { place, .. } if place.indices().next().is_some() => {
+                indexed.writes = true;
+            }
+            _ => {}
         }
         expr.walk_children(|child| collect_places(child, places, indexed));
     }
     let trees = || std::iter::once(expr).chain(checked_alone);
     let mut places = HashMap::new();
-    let mut indexed = false;
+    /// Whether a loan, and a loan or a write, reaches an entry: only then can a key the scope
+    /// knows separate two regions in a check.
+    #[derive(Default)]
+    struct Indexed {
+        loans: bool,
+        writes: bool,
+    }
+    let mut indexed = Indexed::default();
     for tree in trees() {
         collect_places(tree, &mut places, &mut indexed);
     }
@@ -3624,8 +3638,8 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
         let mut found = Vec::new();
         check_places_go(tree, false, &mut found);
         let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
-        exclusive_borrows(tree, &places, &mut found, &mut scope, indexed);
-        unordered_accesses(tree, &places, &mut found);
+        exclusive_borrows(tree, &places, &mut found, &mut scope, indexed.loans);
+        unordered_accesses(tree, &places, &mut found, &mut scope, indexed.writes);
         captured_mut_writes(tree, &places, &mut found);
         // A function returning a mutable variable carries it at the lambda, its binding and
         // each use, so a nested `Mut` is reported once per value.
@@ -3950,9 +3964,10 @@ fn exclusive_borrows(
                     .is_some_and(|kind| kind.is_exclusive())
             {
                 let region = place.footprint();
-                if let Some((earlier, _)) = borrowed.iter().find(|(earlier, earlier_region)| {
-                    region.overlaps(earlier_region) && indices_may_coincide(earlier, place, scope)
-                }) {
+                if let Some((earlier, _)) = borrowed
+                    .iter()
+                    .find(|(_, earlier_region)| region.overlaps_in(earlier_region, scope))
+                {
                     // Loans that differ only in their indices overlap because the compiler
                     // could not show the indices differ.
                     if shares_index_terms(earlier, place) {
@@ -3968,7 +3983,7 @@ fn exclusive_borrows(
         if let Some(capabilities) = function_capabilities(&function.ty) {
             for (place, region) in &borrowed {
                 let cell = places.get(&place.root) == Some(&crate::ccl::place::PlaceKind::Cell);
-                if capabilities.accesses(region, cell) {
+                if capabilities.accesses(region, cell, scope) {
                     report(&place.root, PlaceDefect::BorrowedTwice);
                 }
             }
@@ -3979,7 +3994,7 @@ fn exclusive_borrows(
         {
             if let Some((place, _)) = borrowed.iter().find(|(place, region)| {
                 let cell = places.get(&place.root) == Some(&crate::ccl::place::PlaceKind::Cell);
-                find_latent_capability(&part.ty, &|c| c.accesses(region, cell)).is_some()
+                find_latent_capability(&part.ty, &|c| c.accesses(region, cell, scope)).is_some()
             }) {
                 report(&place.root, PlaceDefect::BorrowedTwice);
             }
@@ -3988,8 +4003,22 @@ fn exclusive_borrows(
             scope.pop();
         }
     }
+    walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
+        exclusive_borrows(child, places, errors, scope, indexed);
+    });
+}
+
+/// Visit each child of `expr` with `scope` holding the binders `expr` brings into scope for it,
+/// and a branch's guard as a fact. Without indexed places no check consults the scope, so the
+/// children are visited under it unchanged.
+fn walk_children_scoped(
+    expr: &Expr,
+    scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+    indexed: bool,
+    visit: &mut dyn FnMut(&Expr, &mut crate::ccl::infer::solver::smt::BinderScope),
+) {
     if !indexed {
-        expr.walk_children(|c| exclusive_borrows(c, places, errors, scope, indexed));
+        expr.walk_children(|c| visit(c, scope));
         return;
     }
     use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
@@ -4008,9 +4037,7 @@ fn exclusive_borrows(
         } = &expr.node
             && binders.shadows(&binding.name)
         {
-            scope.under_let(binding, bound_expr, |scope| {
-                exclusive_borrows(child, places, errors, scope, indexed);
-            });
+            scope.under_let(binding, bound_expr, |scope| visit(child, scope));
             return;
         }
         let mut pushed = 0;
@@ -4045,9 +4072,7 @@ fn exclusive_borrows(
                 );
             }
         }
-        scope.assuming(facts, |scope| {
-            exclusive_borrows(child, places, errors, scope, indexed);
-        });
+        scope.assuming(facts, |scope| visit(child, scope));
         for _ in 0..pushed {
             scope.pop();
         }
@@ -4062,48 +4087,6 @@ fn shares_index_terms(a: &crate::ccl::place::Place, b: &crate::ccl::place::Place
         .iter()
         .zip(&b.path)
         .any(|pair| matches!(pair, (Projection::Index(_), Projection::Index(_))))
-}
-
-/// Overlapping regions can be disjoint if their shared index terms cannot all be equal.
-fn indices_may_coincide(
-    a: &crate::ccl::place::Place,
-    b: &crate::ccl::place::Place,
-    scope: &dyn crate::ccl::infer::solver::smt::ScopeEnv,
-) -> bool {
-    use crate::ccl::infer::solver::smt::{WithFacts, refuted};
-    use crate::ccl::place::Projection;
-    let equalities: Vec<_> = a
-        .path
-        .iter()
-        .zip(&b.path)
-        .filter_map(|(a, b)| match (a, b) {
-            (Projection::Index(a), Projection::Index(b)) => Some((a, b)),
-            _ => None,
-        })
-        .map(|(a, b)| {
-            Expr::throwaway(TypedExprNode::BinOp {
-                left: a.clone_preserving_ids(),
-                op: crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-                right: b.clone_preserving_ids(),
-                obligation: Default::default(),
-            })
-            .with_ty(Type::Base(crate::ccl::BaseType::Bool))
-        })
-        .collect();
-    if equalities.is_empty() {
-        return true;
-    }
-    // Failure to encode or prove a contradiction is not a disjointness proof.
-    !matches!(
-        refuted(
-            &mut crate::ccl::infer::solver::Solver::new(),
-            &WithFacts {
-                inner: scope,
-                facts: &equalities
-            }
-        ),
-        Ok(true)
-    )
 }
 
 /// Two parts of one statement that neither orders must not access overlapping places where either
@@ -4122,10 +4105,12 @@ fn unordered_accesses(
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
     errors: &mut Vec<LocatedInferError>,
+    scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+    indexed: bool,
 ) {
     let mut reads = HashMap::new();
     collect_reads(expr, places, &mut reads);
-    visit_statements(expr, &reads, errors);
+    visit_statements(expr, &reads, errors, scope, indexed, false);
 }
 
 /// Each binding of a mutable variable's read, to the read's capabilities.
@@ -4153,8 +4138,13 @@ fn is_part_binding(name: &Name) -> bool {
     name.is_anf_temp() || name.is_mut_read()
 }
 
+/// Whether `expr` binds one of a statement's parts.
+fn is_part(expr: &Expr) -> bool {
+    matches!(&expr.node, TypedExprNode::Let { binding, .. } if is_part_binding(&binding.name))
+}
+
 /// The parts hoisted ahead of the statement at `expr`, and the statement.
-fn statement_parts(expr: &Expr) -> (Vec<(&Name, &Expr)>, &Expr) {
+fn statement_parts(expr: &Expr) -> (Vec<(&TypedBinding, &Expr)>, &Expr) {
     let mut parts = Vec::new();
     let mut at = expr;
     while let TypedExprNode::Let {
@@ -4164,27 +4154,40 @@ fn statement_parts(expr: &Expr) -> (Vec<(&Name, &Expr)>, &Expr) {
     } = &at.node
         && is_part_binding(&binding.name)
     {
-        parts.push((&binding.name, bound_expr.as_ref()));
+        parts.push((binding, bound_expr.as_ref()));
         at = body;
     }
     (parts, at)
 }
 
+/// Check each statement whose parts begin at or under `expr`; `chained` when `expr` continues
+/// the parts of a statement already checked.
 fn visit_statements(
     expr: &Expr,
     reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
     errors: &mut Vec<LocatedInferError>,
+    scope: &mut crate::ccl::infer::solver::smt::BinderScope,
+    indexed: bool,
+    chained: bool,
 ) {
-    let (parts, statement) = statement_parts(expr);
-    if parts.is_empty() {
-        expr.walk_children(|c| visit_statements(c, reads, errors));
-        return;
+    if !chained && is_part(expr) {
+        let (parts, statement) = statement_parts(expr);
+        // The parts' regions name earlier parts' values, all bound at the statement.
+        let pushed = if indexed { parts.len() } else { 0 };
+        for (binding, part) in parts.iter().take(pushed) {
+            scope.push_let(binding, part);
+        }
+        check_statement(&parts, statement, reads, errors, scope);
+        for _ in 0..pushed {
+            scope.pop();
+        }
     }
-    check_statement(&parts, statement, reads, errors);
-    for (_, part) in &parts {
-        visit_statements(part, reads, errors);
-    }
-    visit_statements(statement, reads, errors);
+    let continues = is_part(expr);
+    walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
+        let chained = continues
+            && matches!(&expr.node, TypedExprNode::Let { body, .. } if std::ptr::eq(body.as_ref(), child));
+        visit_statements(child, reads, errors, scope, indexed, chained);
+    });
 }
 
 /// The names `expr` reads as operands it evaluates before its own step, rather than in a
@@ -4246,10 +4249,11 @@ fn statement_root(mut statement: &Expr) -> &Expr {
 }
 
 fn check_statement(
-    parts: &[(&Name, &Expr)],
+    parts: &[(&TypedBinding, &Expr)],
     statement: &Expr,
     reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
     errors: &mut Vec<LocatedInferError>,
+    scope: &crate::ccl::infer::solver::smt::BinderScope,
 ) {
     use crate::ccl::capabilities::Capabilities;
     /// A part, a read standing as an operand, or the statement: what it does, and where.
@@ -4261,9 +4265,9 @@ fn check_statement(
     // `before[x]`: the nodes `x` runs directly before.
     let mut before: Vec<Vec<usize>> = Vec::new();
     let mut part_node: HashMap<&Name, usize> = HashMap::new();
-    for (name, part) in parts {
-        if !reads.contains_key(name) {
-            part_node.insert(*name, nodes.len());
+    for (binding, part) in parts {
+        if !reads.contains_key(&binding.name) {
+            part_node.insert(&binding.name, nodes.len());
             nodes.push(Node {
                 accesses: vec![&part.capabilities],
                 at: part,
@@ -4276,7 +4280,7 @@ fn check_statement(
     let root = statement_root(statement);
     let users: Vec<(usize, &Expr, bool)> = parts
         .iter()
-        .filter_map(|(name, part)| part_node.get(name).map(|&n| (n, *part, true)))
+        .filter_map(|(binding, part)| part_node.get(&binding.name).map(|&n| (n, *part, true)))
         .chain(std::iter::once((nodes.len(), root, false)))
         .collect();
     nodes.push(Node {
@@ -4353,11 +4357,11 @@ fn check_statement(
     for y in 0..nodes.len() {
         for x in (0..y).filter(|&x| !reach[x].contains(&y) && !reach[y].contains(&x)) {
             let Some((place, writer)) = summaries[x]
-                .writes_into(&nodes[y].accesses, &summaries[y])
+                .writes_into(&nodes[y].accesses, &summaries[y], scope)
                 .map(|p| (p, x))
                 .or_else(|| {
                     summaries[y]
-                        .writes_into(&nodes[x].accesses, &summaries[x])
+                        .writes_into(&nodes[x].accesses, &summaries[x], scope)
                         .map(|p| (p, y))
                 })
                 .map(|(place, writer)| {
@@ -4483,13 +4487,16 @@ impl Summary {
         &self,
         other: &[&crate::ccl::capabilities::Capabilities],
         other_summary: &Summary,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
     ) -> Option<Name> {
         self.writes
             .iter()
-            .find(|(region, cell)| other.iter().any(|c| c.accesses(region, *cell)))
+            .find(|(region, cell)| other.iter().any(|c| c.accesses(region, *cell, scope)))
             .or_else(|| {
                 other_summary.touches.iter().find(|(region, cell)| {
-                    self.may_write.iter().any(|top| top.accesses(region, *cell))
+                    self.may_write
+                        .iter()
+                        .any(|top| top.accesses(region, *cell, scope))
                 })
             })
             .map(|(region, _)| region.root.clone())
@@ -4542,8 +4549,14 @@ mod tests {
         }])
         .unwrap();
         let ty = Type::Nominal(decl, Vec::new());
-        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(0), false)).is_some());
-        assert!(find_latent_capability(&ty, &|c| c.accesses(&region(1), false)).is_none());
+        assert!(
+            find_latent_capability(&ty, &|c| c.accesses(&region(0), false, &Default::default()))
+                .is_some()
+        );
+        assert!(
+            find_latent_capability(&ty, &|c| c.accesses(&region(1), false, &Default::default()))
+                .is_none()
+        );
         assert!(
             find_latent_capability(&ty, &|c| c.may_act_on_a_place(&mut Closed::default()))
                 .is_some()

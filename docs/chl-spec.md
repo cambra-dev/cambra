@@ -3964,10 +3964,12 @@ footprints and `await_final` dependencies even when the body makes no assignment
   clause counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x`
   for these rules whether or not its body does, and one whose clause holds a top writes every
   variable the top holds. Inferred capabilities for projected reads, writes and loans retain their
-  field and literal-entry paths, with a wildcard for an unknown key. Thus a loan of `&x.a` does not
-  overlap a captured read or write of `x.b`. A read requires the parts its uses select: a copy
-  selects through its uses, and a copy used whole, an unused copy and any other operand require the
-  whole region. Applying a stored function requires the entry it is applied at. A whole-root clause
+  field and entry paths. A key can name a literal or an immutable value in scope; leaving that
+  value's scope widens the entry to a wildcard. A loan of `&x.a` does not overlap a captured read or
+  write of `x.b`, and distinct keys are disjoint when the facts at the call prove them unequal.
+  A read requires the parts its uses select: a copy selects through its uses, and a copy used
+  whole, an unused copy and any other operand require the whole region. Applying a stored function
+  requires the entry it is applied at. A whole-root clause
   covers its subregions. The commit store still uses whole roots; written path clauses and
   path-sensitive commit scheduling remain unimplemented.
 - **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
@@ -5849,8 +5851,8 @@ swap(&r.left, &r.right)
 
 **[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
 and an index loan needs an exact-domain collection. Explicit loans, captured capabilities and the
-accesses of a statement's parts use path overlap. A captured access at a key other than a literal
-ranges over all entries.
+accesses of a statement's parts use path overlap, with a solver proof for symbolic keys in scope at
+the call or the statement. A captured access whose key cannot be named there remains conservative.
 
 Two feed shapes interact with transactions, and the difference is
 observable:

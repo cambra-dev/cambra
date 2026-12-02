@@ -260,13 +260,21 @@ pub(super) fn insert_iterate_recurse(
         // mutable variable engine (the induction store for an accumulator); op-conversion
         // compiles it with `input=None`, so wrap it like a loop source.
         // A top-level `Transact`'s source is one collection the engine sweeps, so it is an
-        // iteration site. A nested `Transact`'s is a **family** — one collection per
+        // iteration site. A key's seed is an unfed value component, as a tuple's is: an
+        // `Array` cell's `[1, 2]` reaches op-conversion as a list literal, which needs its own
+        // iteration source. A nested `Transact`'s source is a family: one collection per
         // enclosing position — whose site is the collection under the enclosing level,
         // named where the family is built rather than here.
         TypedExprNode::Transact {
-            writers, parameter, ..
+            keys,
+            writers,
+            parameter,
+            ..
         } => {
             if parameter.is_none() {
+                for key in keys {
+                    mark_component_source(&mut key.init, ctx, memo)?;
+                }
                 for w in writers.iter_mut() {
                     wrap_with_iterate(&mut w.source, ctx, memo, "transact-source")?;
                 }

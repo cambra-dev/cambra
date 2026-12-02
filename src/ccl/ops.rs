@@ -84,6 +84,18 @@ pub enum Lit {
     Unit,
 }
 
+impl Lit {
+    /// The base type every value of this literal's kind has.
+    pub fn base_type(&self) -> BaseType {
+        match self {
+            Lit::Int(_) => BaseType::Int,
+            Lit::String(_) => BaseType::String,
+            Lit::Bool(_) => BaseType::Bool,
+            Lit::Unit => BaseType::Unit,
+        }
+    }
+}
+
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ArithmeticKind {
