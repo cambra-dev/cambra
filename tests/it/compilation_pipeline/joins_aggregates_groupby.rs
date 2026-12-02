@@ -23,7 +23,7 @@ use super::helpers::*;
 // Multi-generator comprehensions / joins
 // ---------------------------------------------------------------------------
 //
-// The join tests check only the `outputs` of the resulting `FunctionBindings`
+// The join tests check only the values of the resulting collection
 // because the input key domain (cross-product indices) is an implementation
 // detail.
 
@@ -108,7 +108,7 @@ fn test_joins(#[case] code: &str, #[case] expected: ColumnValue) {
         Tile::DataFunction { codomain, .. } => {
             assert_eq!(scalar_tile_to_column_value(*codomain), expected);
         }
-        other => panic!("expected FunctionBindings, got: {other:?}"),
+        other => panic!("expected collection, got: {other:?}"),
     }
 }
 
