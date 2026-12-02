@@ -2167,6 +2167,20 @@ impl InferCtx {
                 },
             )
             .collect();
+        // A raised type is written as any annotation is: a type parameter it names is the one
+        // its `Poly` opened, which each use instantiates.
+        written.set.causes = written
+            .set
+            .causes
+            .into_iter()
+            .map(|e| match e {
+                Effect::Raise(mut raised) => {
+                    raised.ty = self.normalize_annotation(&raised.ty);
+                    Effect::Raise(raised)
+                }
+                other => other,
+            })
+            .collect();
         written
     }
 

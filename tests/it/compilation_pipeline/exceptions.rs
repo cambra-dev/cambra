@@ -716,6 +716,42 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
             e + 1
     y
 "}, Value::Int(4))]
+// A raised type a clause writes over a type parameter is the type each use passes it.
+#[case::a_written_raise_of_a_type_parameter(indoc! {"
+    def f(T, x: T) => Int causes Raise(T):
+        raise x
+    y = try:
+            f(3)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
+// So is one a parameter's function type writes: the function passed raises the type a use
+// gives `T`.
+#[case::a_written_raise_of_a_parameters_function(indoc! {"
+    def apply(T, f: (T => Int causes Raise(T)), x: T) => Int causes Raise(T):
+        f(x)
+    def boom(x: Int) => Int causes Raise(Int):
+        raise x
+    y = try:
+            apply(boom, 3)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
+// The same, with the argument before the function: what the argument gives `T` arrives before
+// the function's raise, and `T` still widens to take it.
+#[case::a_written_raise_of_a_parameters_function_passed_last(indoc! {"
+    def apply(T, x: T, f: (T => Int causes Raise(T))) => Int causes Raise(T):
+        f(x)
+    def boom(x: Int) => Int causes Raise(Int):
+        raise x
+    y = try:
+            apply(3, boom)
+        except Int as e:
+            e + 1
+    y
+"}, Value::Int(4))]
 #[case::through_a_generic_caller(indoc! {"
     def g(x):
         raise x
