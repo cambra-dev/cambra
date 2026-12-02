@@ -6,12 +6,12 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::module_type::{AliasType, ModuleEntry, ModuleType, TypeEntry, TypeEntryForm};
+use crate::ccl::provenance::NodeId;
 use std::{collections::HashSet, rc::Rc};
 
 use super::modules::Reached;
-use super::modules::module_body;
+use super::modules::{MODULE_BODY, fill_module_body, is_module_body, module_body};
 use super::*;
-use crate::ccl::Duplicate;
 use crate::{
     ccl::{
         BaseType, BindingTransparency, Branch, Expr, FieldKey, Label, Lit, Pattern, PatternHead,
@@ -51,16 +51,17 @@ pub(super) fn lower_chain_recovering(
     let placeholder = ctx.tag_machinery(module_body(), span, "lower.module_body");
     let body = contributing_stmts(stmts)
         .rev()
-        .fold(placeholder, |acc, (i, stmt)| {
-            let backup = acc.clone_preserving_ids();
-            match lower_middle_stmt(stmt, &stmts[..i], acc, &outer_bindings, ctx, true) {
-                Ok(e) => e,
+        .fold(
+            placeholder,
+            |acc, (i, stmt)| match lower_around_module_body(stmt, &stmts[..i], &outer_bindings, ctx)
+            {
+                Ok(e) => fill_module_body(e, acc),
                 Err(e) => {
                     errors.push(e.with_stand_in());
-                    stand_in_for_failed(stmt, &stmts[..i], &outer_bindings, backup, ctx)
+                    stand_in_for_failed(stmt, &stmts[..i], &outer_bindings, acc, ctx)
                 }
-            }
-        });
+            },
+        );
     // The program's tail reads each sink a run declares through its binding, so no other
     // top-level statement of the module binds the name, as `finish_program` holds the
     // root's.
@@ -77,6 +78,36 @@ pub(super) fn lower_chain_recovering(
     errors.extend(associated);
     errors.extend(nominal::instances_reaching_parameters(&reaches, ctx));
     Some(body)
+}
+
+/// The top-level statement `stmt` lowered around [`MODULE_BODY`](super::modules::MODULE_BODY),
+/// which stands for the chain lowered from the statements after it.
+///
+/// Lowering places the continuation once, at the end of the statement's spine. [`Expr::new`]
+/// reads its capabilities when building a parent. Inference recomputes them on every node.
+/// On success, [`fill_module_body`] replaces the placeholder with the chain below the statement.
+/// On failure, that chain is available for recovery.
+fn lower_around_module_body(
+    stmt: &Spanned<ChlStmt>,
+    preceding: &[Spanned<ChlStmt>],
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let placeholder = Expr::throwaway(TypedExprNode::Var(Name::raw(MODULE_BODY)));
+    let lowered = lower_middle_stmt(stmt, preceding, placeholder, outer_bindings, ctx, true)?;
+    debug_assert_eq!(
+        placeholders_in(&lowered),
+        1,
+        "a statement's lowering places its continuation exactly once"
+    );
+    Ok(lowered)
+}
+
+/// How many [`MODULE_BODY`](super::modules::MODULE_BODY) placeholders `e` holds.
+fn placeholders_in(e: &Expr) -> usize {
+    let mut count = usize::from(e.node_id() == NodeId::PLACEHOLDER && is_module_body(e));
+    e.walk_children(|child| count += placeholders_in(child));
+    count
 }
 
 /// Declare the instances among a module's top-level `stmts`, then check the requirements
@@ -236,32 +267,20 @@ pub(super) fn lower_stmts_recovering(
         }
     };
 
-    // Middle statements: each call takes ownership of `acc` (the continuation
-    // we've built so far), so when one fails we need a snapshot to fall back
-    // to. Cloning unconditionally is fine — lowering isn't a hot path and
-    // errors are exceptional.
-    //
-    // The snapshot preserves ids, and must. It is a *rollback copy*, not a
-    // sibling: at most one of `acc` and `backup` ever reaches the tree.
-    //
-    // TODO(rollback-copy): ripe for refactoring — this is quadratic. The
-    // continuation grows with every statement and is copied whole for each one,
-    // so a clean compile of an n-statement program does O(n^2) node copies for a
-    // value the happy path drops. Preserving ids keeps it off the *id* ledger
-    // (a freshening clone would deep-mint all of it), but the copy itself
-    // remains. The fix is to stop needing a snapshot: have `lower_middle_stmt`
-    // borrow, or return the continuation back on the error path, so recovery
-    // costs nothing when nothing fails.
+    // Middle statements, each over the chain below it ([`lower_around_module_body`]); a failed one
+    // is a stand-in over that chain.
     let body = contributing_stmts(rest)
         .rev()
-        .fold(final_expr, |acc, (i, stmt)| {
-            let backup = acc.clone_preserving_ids();
-            match lower_middle_stmt(stmt, &rest[..i], acc, &outer_bindings, ctx, true) {
-                Ok(e) => e,
-                Err(e) => {
-                    errors.push(e.with_stand_in());
-                    stand_in_for_failed(stmt, &rest[..i], &outer_bindings, backup, ctx)
-                }
+        .fold(final_expr, |acc, (i, stmt)| match lower_around_module_body(
+            stmt,
+            &rest[..i],
+            &outer_bindings,
+            ctx,
+        ) {
+            Ok(e) => fill_module_body(e, acc),
+            Err(e) => {
+                errors.push(e.with_stand_in());
+                stand_in_for_failed(stmt, &rest[..i], &outer_bindings, acc, ctx)
             }
         });
     let body = bind_unreached_uses(body, ctx);
@@ -6514,6 +6533,25 @@ mod tests {
     use crate::ccl::symbolic::symbolic;
     use indoc::indoc;
     use rstest::rstest;
+
+    #[test]
+    fn a_source_reference_with_the_module_body_spelling_survives_lowering() {
+        let module = parse_module(indoc! {"
+            x = __module_body
+            x
+        "});
+        let expr = lower_stmts(&module, &mut LoweringContext::default())
+            .into_result()
+            .expect("the source reference lowers");
+        let TypedExprNode::Let {
+            bound_expr, body, ..
+        } = expr.node
+        else {
+            panic!("the assignment lowers to a let");
+        };
+        assert_eq!(symbolic(&bound_expr), "__module_body");
+        assert_eq!(symbolic(&body), "x");
+    }
 
     /// The funkind of each data-function type in `ty`, outermost first: `Some(true)` for a
     /// funkind hole, `Some(false)` for a plain collection.
