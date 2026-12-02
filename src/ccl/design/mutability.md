@@ -333,7 +333,7 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   each containing value once, projects the unaffected fields, and reconstructs the product.
   An index replacement uses `insert`; an intermediate index reads the existing entry first.
   The write capability names the logical access region: its root and path, as a field or
-  literal entry, with a wildcard for an unrecognized key. The history phases still receive
+  entry named by a literal or immutable value, with a wildcard for an unnameable key. The history phases still receive
   whole-value writes. The commit planner projects the footprint onto its roots and obtains a
   snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
   validation set.
@@ -517,10 +517,11 @@ place type, with regular mutable loans retaining their binding class even when l
 content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-Mut it captures (`captured_mut_writes`). Loan pairs and capabilities use `Footprint::overlaps` to
-compare regions. For two explicit loans, the resolved index expressions supply an additional SMT
-query: the loans are disjoint if their shared indices cannot all be equal. The call check retains
-each loan separately because a set of capabilities does not record repeated loans.
+Mut it captures (`captured_mut_writes`). Loan pairs and captured capabilities use
+`Footprint::overlaps_in` to compare regions. The existing SMT scope supplies the types and facts
+for their shared symbolic keys. Disjointness holds when the shared indices cannot all be equal.
+The call check retains each loan separately because a set of capabilities does not record repeated
+loans.
 A compute function's latent capabilities state its captured access; its own parameters and local
 places are bound in its body. `find_latent_capability` checks the functions in a value's type,
 including nominal payloads, both for overlapping access and for effects forbidden inside a place's
@@ -1228,11 +1229,17 @@ for one mutable variable.
 `plan_loops` (in `planning/loops.rs`) runs **after `lambda_elim`**, on the letrec's point-free normal
 form — anchored on the builtins (`get_prev_seq`, `get_prev_txn`, `begin_<site>`), which are opaque,
 like aggregates, so `lambda_elim` normalizes *around* them without destroying the scaffold. Because
-`mut_elim` emits decision-factored bindings, the writer body arrives already point-free and loop
-planning lifts it verbatim; the causal accessor's defaults carry the key inits and the snapshot's
-trailing slot the source. A constant decision, `⟨record⟩ ▷ const`, has neither snapshot nor
-source term, and `constant_decision_writer` recovers its writer from the site's domain alone: it
-reads no keys and iterates the extent, restricted when the extent is refined. The planned
+`mut_elim` emits decision-factored bindings, the writer body arrives point-free. The causal
+accessor's defaults carry the key inits and the snapshot's trailing slot carries the source.
+`recover_writer` separates history reads from captured immutable values exposed in the decision's
+zip; it reinstates those captured values with a projection/constant zip over the writer's input.
+The store supplies only its snapshots and the source item. A collection-valued key init is an
+unfed value component and receives an iteration marker. A constant decision,
+`⟨record⟩ ▷ const`, has neither snapshot nor source term, and `constant_decision_writer` recovers
+its writer from the site's domain alone: it reads no keys and iterates the extent, restricted
+when that extent is refined. A decision whose trailing slot has fused a snapshot-dependent
+computation into the source is not yet recognized. `recover_writer` refuses a source that names
+the commit-time oracle. The planned
 recurrence travels to op-conversion on the **`Transact` node**
 `Transact { keys, writers, domain, parameter }` — explicit key/writer header slots plus the opaque
 writer body, and for an inner loop the enclosing parameter every component is a morphism of

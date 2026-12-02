@@ -1702,7 +1702,7 @@ fn footprint_inference_preserves_writes_and_loans() {
 }
 
 #[test]
-fn footprint_inference_preserves_literal_and_unknown_keys() {
+fn footprint_inference_preserves_keys_and_weakens_outside_the_binder() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {r#"
@@ -1717,6 +1717,8 @@ fn footprint_inference_preserves_literal_and_unknown_keys() {
     fn writes(e: &Expr, out: &mut Vec<String>) {
         if matches!(e.node, TypedExprNode::MutWrite { .. }) {
             out.push(e.own_capabilities.to_string());
+        } else if matches!(e.node, TypedExprNode::Begin { .. }) {
+            out.push(e.capabilities.to_string());
         }
         e.walk_children(|c| writes(c, out));
     }
@@ -1726,6 +1728,10 @@ fn footprint_inference_preserves_literal_and_unknown_keys() {
     writes(&inferred, &mut clauses);
     assert!(
         clauses.iter().any(|c| c.contains("WriteTxn(store[1])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().any(|c| c.contains("WriteTxn(store[k])")),
         "{clauses:?}"
     );
     assert!(

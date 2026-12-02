@@ -41,8 +41,9 @@ use crate::ccl::{
 /// Running post-elim is what retires the pointful/point-free double
 /// representation: one `LetRec` travels from the unified phase through
 /// `channelize` and `lambda_elim`; recognition then splits each binding into
-/// its guard scaffold and its **verbatim, already point-free writer body**
-/// (the decision-factored form the phases emit), so nothing is rebuilt.
+/// its guard scaffold and its already point-free writer body. Captured immutable inputs
+/// in a transaction decision's zip are reinstated by a projection/constant zip over the
+/// writer body's input.
 /// Planning stages the `Transact`'s writer sources (its `Transact` arm) and
 /// op-conversion picks the engine on the domain, both unchanged.
 ///
@@ -740,12 +741,14 @@ fn rebinds_any(expr: &Expr, names: &std::collections::BTreeSet<Name>) -> bool {
 /// Recover a [`WriterSite`] (and its tap fields) from a post-elim
 /// commit-record binding `λ̸ = let __t = begin in (time: __t, write_targets:
 /// (k…) ▷ const, decision: (⟨reads…⟩, ⟨source⟩) ▷ zip ≫ ⟨body⟩) ▷ zip`.
-/// The writer body is lifted verbatim; `write_keys` come off the
-/// `write_targets` tuple\'s history vars, `read_keys` off each snapshot
-/// read\'s trailing history var (`__t ≫ hist_k`).
+/// The `write_keys` come from the `write_targets` tuple's history vars, and `read_keys`
+/// from each snapshot read's trailing history var (`__t ≫ hist_k`). Constant captures
+/// are inputs of the original decision, not history reads.
 fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
     let TypedExprNode::Let {
-        bound_expr, body, ..
+        binding,
+        bound_expr,
+        body,
     } = def.node
     else {
         panic!("letrec recognition: commit binding is not a `let __t = begin in …`");
@@ -799,20 +802,76 @@ fn recover_writer(site_dom: &Type, def: Expr) -> WriterSite {
         .codomain()
         .expect("letrec recognition: decision is a function");
     let (reads, source, body, _) = split_decision(decision, site_dom, &decision_ty, None);
-    // Each snapshot read is `__t ≫ hist_k` — the key is the trailing
-    // history var.
-    let read_keys: Vec<Name> = reads
-        .into_iter()
-        .map(|e| match e.node {
-            TypedExprNode::Compose(elts) => match elts.last().map(|x| &x.node) {
-                Some(TypedExprNode::Var(n)) => n.clone(),
-                _ => panic!(
-                    "letrec recognition: snapshot read does not end in a mutable variable key var"
-                ),
-            },
-            _ => panic!("letrec recognition: snapshot read is not `__t ≫ hist_k`"),
-        })
-        .collect();
+    assert_eq!(
+        count_free(&binding.name, &source),
+        0,
+        "letrec recognition: writer source reads the commit-time oracle; a snapshot-dependent decision slot has been fused into the source"
+    );
+    // Lambda elimination can put a captured immutable value beside the history reads in the
+    // decision's zip. The commit engine supplies only reads and the source item; reinsert
+    // constant captures at their original positions in the writer's body.
+    let mut read_keys = Vec::new();
+    let mut inputs = Vec::new();
+    let mut param_types = Vec::new();
+    for slot in reads {
+        let ty = slot.ty.codomain().expect("a snapshot slot is a function");
+        match slot.node {
+            TypedExprNode::Compose(elts) => {
+                let Some(TypedExprNode::Var(name)) = elts.last().map(|x| &x.node) else {
+                    panic!(
+                        "letrec recognition: snapshot read does not end in a mutable variable key var"
+                    );
+                };
+                read_keys.push(name.clone());
+                param_types.push(ty);
+                inputs.push(None);
+            }
+            TypedExprNode::Apply { argument, function }
+                if matches!(function.node, TypedExprNode::Builtin(Builtin::Const)) =>
+            {
+                assert_eq!(
+                    count_free(&binding.name, &argument),
+                    0,
+                    "letrec recognition: a captured constant reads the commit-time oracle"
+                );
+                inputs.push(Some(*argument));
+            }
+            _ => panic!(
+                "letrec recognition: snapshot read is neither `__t ≫ hist_k` nor a captured constant"
+            ),
+        }
+    }
+    param_types.push(source.ty.codomain().expect("a writer source is a function"));
+    inputs.push(None);
+    let body = if inputs.iter().any(Option::is_some) {
+        let param = Type::tuple(param_types.clone());
+        let mut index = 0;
+        let legs: Vec<Expr> = inputs
+            .into_iter()
+            .map(|input| match input {
+                Some(value) => {
+                    let ty = Type::fun(param.clone(), value.ty.clone());
+                    apply_primitive(value, Builtin::Const, ty)
+                }
+                None => {
+                    let ty = Type::fun(param.clone(), param_types[index].clone());
+                    let projection = Expr::proj_index(index).with_ty(ty);
+                    index += 1;
+                    projection
+                }
+            })
+            .collect();
+        let tuple_ty = Type::tuple(legs.iter().map(|leg| leg.ty.clone()).collect());
+        let original_param = body.ty.domain().expect("a writer body is a function");
+        let zip = apply_primitive(
+            Expr::tuple(legs).with_ty(tuple_ty),
+            Builtin::Zip,
+            Type::fun(param.clone(), original_param),
+        );
+        crate::ccl::ccl_utils::chain_typed(vec![zip, body], Type::fun(param, decision_ty))
+    } else {
+        body
+    };
 
     WriterSite {
         read_keys,

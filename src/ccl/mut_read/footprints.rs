@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 
 use crate::ccl::{
-    Builtin, Expr, Lit, Name, ProjKey, Type, TypedExprNode,
+    Builtin, Expr, Name, ProjKey, Type, TypedExprNode,
     mut_scope::{self, Muts},
-    place::{Footprint, FootprintStep, ParameterMode, literal_key},
+    place::{Footprint, FootprintKey, FootprintStep, ParameterMode},
     provenance::NodeId,
 };
 
@@ -31,9 +31,9 @@ struct Origin {
 enum Step {
     Field(ProjKey),
     /// A checked lookup is a collection operation by construction.
-    Checked(Option<Lit>),
+    Checked(Option<FootprintKey>),
     /// An ordinary application is a lookup only if its function is a collection.
-    Apply(Option<Lit>),
+    Apply(Option<FootprintKey>),
 }
 
 struct Alias {
@@ -222,7 +222,7 @@ impl Walk {
                     self.consume(function);
                     self.type_demands(argument);
                     if let Some(mut origin) = self.visit(collection) {
-                        origin.path.push(Step::Checked(literal_key(key)));
+                        origin.path.push(Step::Checked(FootprintKey::of(key)));
                         // The result is an Option, not a place inside the cell.
                         self.demand(origin);
                     }
@@ -232,7 +232,7 @@ impl Walk {
                 let origin = self.visit(function);
                 self.consume(argument);
                 origin.map(|mut origin| {
-                    origin.path.push(Step::Apply(literal_key(argument)));
+                    origin.path.push(Step::Apply(FootprintKey::of(argument)));
                     origin
                 })
             }
@@ -249,7 +249,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::ccl::{BaseType, Occurrence, Refinement, TypedBinding};
+    use crate::ccl::{BaseType, Lit, Occurrence, Refinement, TypedBinding};
 
     fn pair_type() -> Type {
         Type::Tuple(vec![Type::Base(BaseType::Int), Type::Base(BaseType::Int)])
