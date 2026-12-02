@@ -298,8 +298,8 @@ impl AggregateKind {
             // comparison.
             (
                 kind @ (AggregateKind::Max | AggregateKind::Min),
-                acc @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
-                vs @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
+                acc @ (Tile::Record { .. } | Tile::Union(_)),
+                vs @ (Tile::Record { .. } | Tile::Union(_)),
             ) => {
                 let beyond = if *kind == AggregateKind::Max {
                     std::cmp::Ordering::Greater
@@ -366,7 +366,7 @@ impl AggregateKind {
             | (AggregateKind::Min, Tile::Scalar(ColumnValue::Strings(_)))
             | (AggregateKind::Min, Tile::Scalar(ColumnValue::Bools(_)))
             | (AggregateKind::Max | AggregateKind::Min, Tile::Record { .. })
-            | (AggregateKind::Max | AggregateKind::Min, Tile::Scalar(ColumnValue::Union(_)))
+            | (AggregateKind::Max | AggregateKind::Min, Tile::Union(_))
             | (AggregateKind::Drain, Tile::Scalar(ColumnValue::Units(_))) => accumulator,
             _ => panic!("Invalid accumulate"),
         }

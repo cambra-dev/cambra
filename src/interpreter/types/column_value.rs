@@ -67,46 +67,9 @@ pub enum ColumnValue {
     Strings(Vec<SmolStr>),
     Bools(Vec<bool>),
     Variants(Vec<Value>),
-    /// A tagged union column: a partition of the row space into tag-keyed arms.
-    ///
-    /// Each [`UnionArm`] records *which* rows carry its tag and their payloads, so
-    /// the column is **self-describing**: nothing about it is relative to a static
-    /// type. That is what makes variant width subtyping free here — a producer of
-    /// fewer tags simply has fewer arms, and a consumer projecting a tag this
-    /// column does not carry gets an absent arm, which is correct because that tag
-    /// cannot occur. See [`TagMap`] for why keying on the tag rather than a
-    /// position is load-bearing.
-    ///
-    /// Invariants (checked by [`Tile::debug_assert_union_invariants`]):
-    /// the arms' `rows` sets are disjoint and together cover `0..len`; each arm's
-    /// `rows` is ascending and parallel to its `values`.
-    Union(TagMap<UnionArm>),
 }
 
-/// One arm of a [`Tile::Union`]: the rows carrying a tag, and their payloads.
-///
-/// Storing `rows` explicitly is what distinguishes this from a bare per-tag column
-/// vector. A union column is a *partition of the row space*, and the row→payload
-/// correspondence is the whole content of that partition; leaving it implicit
-/// forces every consumer that needs a payload slot to rebuild it by scanning
-/// (which made element access linear, and so iteration quadratic).
-///
-/// An arm is also exactly what `variant_project` yields: a tag-restricted
-/// sub-collection that keeps its domain keys, which the fan-out relies on so the
-/// outer element and the projected payload co-iterate by key under `zip`.
-///
-/// The fields are private: "ascending, and parallel to `values`" is what makes a
-/// row's position in `rows` *be* its payload slot, and every read below depends on
-/// it. Exposing the two vectors would make that a convention each caller has to
-/// honour; going through the constructors and [`slot_of`](Self::slot_of) makes it a
-/// property of the type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnionArm {
-    /// Ascending row positions this arm occupies; parallel to `values`.
-    rows: Vec<usize>,
-    /// This arm's payloads, dense, in `rows` order.
-    values: Tile,
-}
+use crate::interpreter::UnionArm;
 
 impl UnionArm {
     /// An arm occupying `rows` with `values` as their payloads.
@@ -120,7 +83,7 @@ impl UnionArm {
             rows.windows(2).all(|w| w[0] < w[1]),
             "UnionArm: rows must be strictly ascending"
         );
-        UnionArm { rows, values }
+        UnionArm { rows, tile: values }
     }
 
     /// An arm carrying no rows, shaped for `extent`.
@@ -130,7 +93,7 @@ impl UnionArm {
     pub fn empty_for(extent: &Extent) -> Self {
         UnionArm {
             rows: Vec::new(),
-            values: Tile::from_values(Vec::new(), extent),
+            tile: Tile::from_values(Vec::new(), extent),
         }
     }
 
@@ -141,7 +104,7 @@ impl UnionArm {
     pub fn empty_like(&self) -> Self {
         UnionArm {
             rows: Vec::new(),
-            values: self.values.empty_like(),
+            tile: self.tile.empty_like(),
         }
     }
 
@@ -152,7 +115,7 @@ impl UnionArm {
 
     /// This arm's payload column, dense in `rows` order.
     pub fn values(&self) -> &Tile {
-        &self.values
+        &self.tile
     }
 
     /// The payload slot holding row `row`, or `None` when this arm does not carry it.
@@ -182,9 +145,7 @@ impl UnionArm {
     /// and the payload gather are one step, and the parallel-ascending invariant is
     /// re-established here rather than at each call site.
     fn gather(&self, rows: Vec<usize>, slots: Vec<usize>) -> Self {
-        let values = self
-            .values
-            .select_indices(slots.iter().copied(), slots.len());
+        let values = self.tile.select_indices(slots.iter().copied(), slots.len());
         UnionArm::new(rows, values)
     }
 
@@ -203,9 +164,9 @@ impl UnionArm {
         );
         let want = self.rows.len() + other.rows.len();
         self.rows.extend(other.rows.iter().map(|r| r + offset));
-        self.values.append_column(other.values);
+        self.tile.append_column(other.tile);
         assert_eq!(
-            self.values.len(),
+            self.tile.len(),
             want,
             "UnionArm::extend_shifted: one payload per row"
         );
@@ -219,11 +180,11 @@ impl UnionArm {
             self.rows.last().is_none_or(|&last| rows.start > last),
             "UnionArm::extend_rows: appended rows must stay ascending"
         );
-        let want = self.values.len() + rows.len();
+        let want = self.tile.len() + rows.len();
         self.rows.extend(rows);
-        extend(&mut self.values);
+        extend(&mut self.tile);
         assert_eq!(
-            self.values.len(),
+            self.tile.len(),
             want,
             "UnionArm::extend_rows: one payload per appended row"
         );
@@ -253,7 +214,6 @@ impl ColumnValue {
             Self::Bools(v) => v.len(),
             Self::Strings(v) => v.len(),
             Self::Variants(v) => v.len(),
-            Self::Union(arms) => arms.values().map(UnionArm::len).sum(),
         }
     }
 }
@@ -292,10 +252,10 @@ impl Tile {
                     }
                 });
             }
-            (Tile::Scalar(ColumnValue::Union(arms)), Extent::Union(fields)) => {
+            (Tile::Union(arms), Extent::Union(fields)) => {
                 for (tag, arm) in arms.iter_mut() {
                     if let Some(payload) = fields.get(tag) {
-                        arm.values.retain_declared_fields(payload);
+                        arm.tile.retain_declared_fields(payload);
                     }
                 }
             }
@@ -317,7 +277,7 @@ impl Tile {
                             .is_some_and(|(column, slot)| column.has_value_at(slot))
                     })
             }
-            Tile::Scalar(ColumnValue::Union(arms)) => arms.values().any(|arm| {
+            Tile::Union(arms) => arms.values().any(|arm| {
                 arm.slot_of(row)
                     .is_some_and(|slot| arm.values().has_value_at(slot))
             }),
@@ -345,7 +305,7 @@ impl Tile {
                     .collect::<Option<_>>()?;
                 Some(Value::Record(row))
             }
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 let (tag, arm, slot) = arms
                     .iter()
                     .find_map(|(tag, arm)| arm.slot_of(i).map(|slot| (tag, arm, slot)))?;
@@ -384,16 +344,16 @@ impl Tile {
             // repeats that arm's payload `n` times and its `tag` in `tags`; the
             // empty arms stay empty, preserving the `Tile::Union` invariant
             // (`variants[j].len()` equals the count of `j`s in `tags`).
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 // `len() == 1`, so exactly one arm is inhabited; it becomes every
                 // row and the empty arms stay empty.
-                Tile::Scalar(ColumnValue::Union(arms.map(|_, arm| {
+                Tile::Union(arms.map(|_, arm| {
                     if arm.is_empty() {
                         arm.clone()
                     } else {
                         UnionArm::new((0..n).collect(), arm.values().repeat(n))
                     }
-                })))
+                }))
             }
             _ => self.select_rows(&vec![0; n]),
         }
@@ -417,15 +377,13 @@ impl Tile {
             Tile::Record { .. } => self.select_rows(&range.collect::<Vec<_>>()),
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(range.len())),
             // An arm's rows are ascending, so those in `range` are one run of its slots.
-            Tile::Scalar(ColumnValue::Union(arms)) => {
-                Tile::Scalar(ColumnValue::Union(arms.map(|_, arm| {
-                    let rows = arm.rows();
-                    let run = rows.partition_point(|&r| r < range.start)
-                        ..rows.partition_point(|&r| r < range.end);
-                    let shifted = rows[run.clone()].iter().map(|r| r - range.start).collect();
-                    UnionArm::new(shifted, arm.values().slice(run))
-                })))
-            }
+            Tile::Union(arms) => Tile::Union(arms.map(|_, arm| {
+                let rows = arm.rows();
+                let run = rows.partition_point(|&r| r < range.start)
+                    ..rows.partition_point(|&r| r < range.end);
+                let shifted = rows[run.clone()].iter().map(|r| r - range.start).collect();
+                UnionArm::new(shifted, arm.values().slice(run))
+            })),
             _ => {
                 let len = range.len();
                 self.select_indices(range, len)
@@ -463,7 +421,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Variants(v)) => v.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Bools(v)) => v.reserve_exact(additional),
             Tile::Record { fields: r, .. } => r.values_mut().for_each(|v| v.reserve(additional)),
-            Tile::Scalar(ColumnValue::Units(_)) | Tile::Scalar(ColumnValue::Union(_)) => {}
+            Tile::Scalar(ColumnValue::Units(_)) | Tile::Union(_) => {}
             _ => {}
         }
     }
@@ -538,14 +496,10 @@ impl Tile {
                 // Total over the extent's tags: a tag with no rows becomes an empty
                 // arm rather than an absent one, so an extent-built column always
                 // has the shape its extent describes.
-                let cv = Tile::Scalar(ColumnValue::Union(sub_extents.map(|tag, ext| {
-                    match per_tag.remove(tag) {
-                        Some((rows, payloads)) => {
-                            UnionArm::new(rows, Tile::from_values(payloads, ext))
-                        }
-                        None => UnionArm::empty_for(ext),
-                    }
-                })));
+                let cv = Tile::Union(sub_extents.map(|tag, ext| match per_tag.remove(tag) {
+                    Some((rows, payloads)) => UnionArm::new(rows, Tile::from_values(payloads, ext)),
+                    None => UnionArm::empty_for(ext),
+                }));
                 cv.debug_assert_union_invariants();
                 cv
             }
@@ -573,13 +527,13 @@ impl Tile {
                 indices.map(|i| v[i].clone()).collect(),
             )),
             Tile::Record { .. } => self.select_rows(&indices.collect::<Vec<_>>()),
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 // `sel[j]` is the original row landing at new row `j`. For each arm,
                 // keep the selected rows that belong to it; the arm's own `rows`
                 // position gives the payload slot directly, so there is no
                 // row→slot correspondence to reconstruct.
                 let sel: Vec<usize> = indices.collect();
-                let out = Tile::Scalar(ColumnValue::Union(arms.map(|_, arm| {
+                let out = Tile::Union(arms.map(|_, arm| {
                     let mut rows = Vec::new();
                     let mut slots = Vec::new();
                     for (new_row, &orig) in sel.iter().enumerate() {
@@ -589,7 +543,7 @@ impl Tile {
                         }
                     }
                     arm.gather(rows, slots)
-                })));
+                }));
                 out.debug_assert_union_invariants();
                 out
             }
@@ -630,13 +584,11 @@ impl Tile {
             // Width subtyping: the column's tags must be a *subset* of the
             // extent's, not equal to them. A producer of fewer tags is a subtype,
             // so a column legitimately carries fewer arms than its extent declares.
-            (Tile::Scalar(ColumnValue::Union(arms)), Extent::Union(ext_arms)) => {
-                arms.iter().all(|(k, arm)| {
-                    ext_arms
-                        .get(k)
-                        .is_some_and(|e| arm.values().is_compatible_with_extent(e))
-                })
-            }
+            (Tile::Union(arms), Extent::Union(ext_arms)) => arms.iter().all(|(k, arm)| {
+                ext_arms
+                    .get(k)
+                    .is_some_and(|e| arm.values().is_compatible_with_extent(e))
+            }),
             // Variants is the fallback used for Union, unknown, etc.
             (Tile::Scalar(ColumnValue::Variants(_)), _) => true,
             _ => false,
@@ -678,6 +630,10 @@ impl Tile {
                     .map(|(k, v)| (k, Tile::single(v)))
                     .collect(),
             ),
+            Value::Union { tag, inner } => Tile::Union(TagMap::from_arms(vec![(
+                tag,
+                UnionArm::new(vec![0], Tile::single(*inner)),
+            )])),
             _ => Tile::Scalar(ColumnValue::Variants(vec![value])),
         }
     }
@@ -712,7 +668,7 @@ impl Tile {
                 let record = std::mem::replace(self, empty);
                 Box::new((0..record.rows()).map(move |row| record.index_at(row)))
             }
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 // Flatten the partition back to row order: each arm contributes
                 // (row, value) pairs, and sorting by row restores the sequence.
                 let arms = take(arms);
@@ -824,7 +780,7 @@ impl Tile {
                 (key, UnionArm::new(rows, values))
             })
             .collect();
-        let cv = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(arms)));
+        let cv = Tile::Union(TagMap::from_arms(arms));
         cv.debug_assert_union_invariants();
         cv
     }
@@ -844,9 +800,7 @@ impl Tile {
                 Tile::Scalar(ColumnValue::Variants(Vec::new()))
             }
             Tile::Record { .. } => self.select_rows(&[]),
-            Tile::Scalar(ColumnValue::Union(arms)) => {
-                Tile::Scalar(ColumnValue::Union(arms.map(|_, arm| arm.empty_like())))
-            }
+            Tile::Union(arms) => Tile::Union(arms.map(|_, arm| arm.empty_like())),
             _ => self.select_rows(&[]),
         }
     }
@@ -861,7 +815,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Bools(v)) => v.clear(),
             Tile::Scalar(ColumnValue::Variants(v)) => v.clear(),
             Tile::Record { .. } => *self = self.select_rows(&[]),
-            Tile::Scalar(ColumnValue::Union(_)) => {
+            Tile::Union(_) => {
                 *self = self.empty_like();
             }
             _ => *self = self.select_rows(&[]),
@@ -876,7 +830,7 @@ impl Tile {
     /// partition past the destination and checks only row count at column level.
     pub fn debug_assert_union_invariants(&self) {
         #[cfg(debug_assertions)]
-        if let Tile::Scalar(ColumnValue::Union(arms)) = self {
+        if let Tile::Union(arms) = self {
             let mut all: Vec<usize> = arms.values().flat_map(|a| a.rows().to_vec()).collect();
             all.sort_unstable();
             debug_assert!(
@@ -897,7 +851,7 @@ impl Tile {
     pub(crate) fn debug_assert_nested_union_invariants(&self) {
         #[cfg(debug_assertions)]
         match self {
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 self.debug_assert_union_invariants();
                 for arm in arms.values() {
                     arm.values().debug_assert_nested_union_invariants();
@@ -957,7 +911,7 @@ impl Tile {
                 Tile::Scalar(ColumnValue::Variants(mut o)),
             ) => s.append(&mut o),
             (this @ Tile::Record { .. }, other @ Tile::Record { .. }) => this.merge_rows(other),
-            (Tile::Scalar(ColumnValue::Union(sa)), Tile::Scalar(ColumnValue::Union(oa))) => {
+            (Tile::Union(sa), Tile::Union(oa)) => {
                 // Concatenation shifts `other`'s rows past `self`'s, and the result
                 // carries the *union* of the two tag sets: appending a column that
                 // uses a tag this one lacks grows the arm set rather than failing,
@@ -1007,7 +961,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Variants(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Bools(v)) => retain_vec(v, mask),
             Tile::Record { .. } => self.retain_rows(mask),
-            Tile::Scalar(ColumnValue::Union(arms)) => {
+            Tile::Union(arms) => {
                 // Renumber the surviving rows densely, then per arm keep the rows
                 // that survive and remap them. Each arm's `rows` position is the
                 // payload slot, so no per-variant mask has to be built.
@@ -1074,16 +1028,13 @@ impl Tile {
             // A tuple key, such as a join's pair, is a record row, and a key of a `++`
             // collection is an arm's tag with that arm's index; each is matched as one value.
             (keys @ Tile::Record { .. }, mk @ Tile::Record { .. })
-            | (
-                keys @ Tile::Scalar(ColumnValue::Union(_)),
-                mk @ Tile::Scalar(ColumnValue::Union(_)),
-            ) => {
+            | (keys @ Tile::Union(_), mk @ Tile::Union(_)) => {
                 let pos: HashMap<Value, usize> =
                     (0..mk.len()).map(|i| (mk.index_at(i), i)).collect();
                 let indices = (0..keys.len()).map(|i| pos[&keys.index_at(i)]).collect();
                 *keys = match keys {
                     Tile::Record { .. } => Tile::record(HashMap::new()),
-                    _ => Tile::Scalar(ColumnValue::Union(Default::default())),
+                    _ => Tile::Union(Default::default()),
                 };
                 indices
             }
@@ -1124,6 +1075,48 @@ impl Tile {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_whole_union_read_requires_only_its_own_rows_payload() {
+        let sale = FieldKey::Name("Sale".into());
+        let empty = FieldKey::Name("Empty".into());
+        let payload = Tile::Record {
+            fields: [
+                ("sku".into(), Tile::from_ints(vec![11, 12])),
+                ("qty".into(), Tile::from_ints(vec![8])),
+            ]
+            .into(),
+            absent: [("qty".into(), [0].into_iter().collect())].into(),
+        };
+        let sales = Tile::Union(TagMap::from_arms(vec![
+            (sale.clone(), UnionArm::new(vec![0, 2], payload)),
+            (
+                empty.clone(),
+                UnionArm::new(vec![1], Tile::single(Value::Unit)),
+            ),
+        ]));
+        assert_eq!(sales.value_at(0), None);
+        assert_eq!(
+            sales.value_at(1),
+            Some(Value::Union {
+                tag: empty,
+                inner: Box::new(Value::Unit)
+            })
+        );
+        assert_eq!(
+            sales.value_at(2),
+            Some(Value::Union {
+                tag: sale,
+                inner: Box::new(Value::Record(
+                    [
+                        ("sku".into(), Value::Int(12)),
+                        ("qty".into(), Value::Int(8))
+                    ]
+                    .into()
+                ))
+            })
+        );
+    }
 
     /// A slice of a union column keeps each arm's rows in the range, renumbered from its start,
     /// with their payloads, and an arm with no row in it is empty: rows `2..5` of six rows that
@@ -1184,7 +1177,7 @@ mod tests {
     #[test]
     fn a_union_slice_keeps_each_arms_rows_in_range() {
         let tag = |t: &str| FieldKey::Name(t.into());
-        let column = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![
+        let column = Tile::Union(TagMap::from_arms(vec![
             (
                 tag("a"),
                 UnionArm::new(
@@ -1200,8 +1193,8 @@ mod tests {
                 tag("c"),
                 UnionArm::new(Vec::new(), Tile::Scalar(ColumnValue::Ints(Vec::new()))),
             ),
-        ])));
-        let Tile::Scalar(ColumnValue::Union(arms)) = column.slice(2..5) else {
+        ]));
+        let Tile::Union(arms) = column.slice(2..5) else {
             panic!("a slice of a union column is a union column")
         };
         let a = arms.get(&tag("a")).expect("the a arm");
@@ -1211,11 +1204,11 @@ mod tests {
         assert_eq!(b.rows(), [1]);
         assert_eq!(b.values(), &Tile::Scalar(ColumnValue::Units(1)));
         assert!(arms.get(&tag("c")).expect("the c arm").is_empty());
-        let edge = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+        let edge = Tile::Union(TagMap::from_arms(vec![(
             tag("c"),
             UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![7]))),
-        )])));
-        let Tile::Scalar(ColumnValue::Union(arms)) = edge.slice(1..1) else {
+        )]));
+        let Tile::Union(arms) = edge.slice(1..1) else {
             panic!("a slice of a union column is a union column")
         };
         assert!(arms.get(&tag("c")).expect("the c arm").is_empty());
@@ -1248,7 +1241,7 @@ mod tests {
         let commit = FieldKey::Name("commit".into());
         let abort = FieldKey::Name("abort".into());
         // A one-row `` `abort(unit) `` column under a two-arm union.
-        let one = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![
+        let one = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
                 UnionArm::new(vec![], Tile::Scalar(ColumnValue::Ints(vec![]))),
@@ -1257,14 +1250,14 @@ mod tests {
                 abort.clone(),
                 UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Units(1))),
             ),
-        ])));
+        ]));
         assert_eq!(one.len(), 1);
 
         let broadcast = one.repeat(3);
         broadcast.debug_assert_union_invariants();
         assert_eq!(broadcast.len(), 3);
 
-        let Tile::Scalar(ColumnValue::Union(arms)) = &broadcast else {
+        let Tile::Union(arms) = &broadcast else {
             panic!("expected a Union column, got {broadcast:?}");
         };
         let abort_arm = arms.get(&abort).expect("the abort arm is present");
@@ -1296,7 +1289,7 @@ mod tests {
     /// A four-row ``{`commit{Int} | `abort}`` column: rows 0 and 2 carry
     /// `` `commit(10) `` / `` `commit(30) ``, rows 1 and 3 carry `` `abort ``.
     fn mixed_union_column() -> Tile {
-        Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![
+        Tile::Union(TagMap::from_arms(vec![
             (
                 FieldKey::Name("abort".into()),
                 UnionArm::new(vec![1, 3], Tile::Scalar(ColumnValue::Units(2))),
@@ -1305,7 +1298,7 @@ mod tests {
                 FieldKey::Name("commit".into()),
                 UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::Ints(vec![10, 30]))),
             ),
-        ])))
+        ]))
     }
 
     /// Filtering a union column **renumbers** the surviving rows densely while
@@ -1473,14 +1466,14 @@ mod tests {
                 )
             })
             .collect();
-        let cv = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(arms)));
+        let cv = Tile::Union(TagMap::from_arms(arms));
         cv.debug_assert_union_invariants();
         cv
     }
 
     /// The `(tag, value)` rows of an `Index`-keyed union column, in row order.
     fn union_rows(cv: &Tile) -> Vec<(usize, i64)> {
-        let Tile::Scalar(ColumnValue::Union(arms)) = cv else {
+        let Tile::Union(arms) = cv else {
             panic!("expected Union, got {cv:?}");
         };
         let mut out: Vec<(usize, usize, i64)> = Vec::new();
@@ -1545,7 +1538,7 @@ mod tests {
         cv.retain(&mask(&[true, false, true]));
         assert_eq!(union_rows(&cv), vec![(0, 1), (0, 2)]);
         // The other arm survives as an empty arm, not as an absent one.
-        let Tile::Scalar(ColumnValue::Union(arms)) = &cv else {
+        let Tile::Union(arms) = &cv else {
             panic!("expected Union");
         };
         assert!(
@@ -1575,7 +1568,7 @@ mod tests {
         let commit = FieldKey::Name("commit".into());
         let abort = FieldKey::Name("abort".into());
         // Writer A's stream: commit(1), abort, commit(2).
-        let mut a = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![
+        let mut a = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
                 UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
@@ -1584,9 +1577,9 @@ mod tests {
                 abort.clone(),
                 UnionArm::new(vec![1], Tile::Scalar(ColumnValue::Units(1))),
             ),
-        ])));
+        ]));
         // Writer B's stream: abort, commit(3).
-        let b = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![
+        let b = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
                 UnionArm::new(vec![1], Tile::Scalar(ColumnValue::Ints(vec![3]))),
@@ -1595,10 +1588,10 @@ mod tests {
                 abort.clone(),
                 UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Units(1))),
             ),
-        ])));
+        ]));
         a.append_column(b);
         a.debug_assert_union_invariants();
-        let Tile::Scalar(ColumnValue::Union(arms)) = &a else {
+        let Tile::Union(arms) = &a else {
             panic!("expected Union");
         };
         // `other`'s rows shift past `self`'s, so each arm holds the rows it owns
@@ -1645,14 +1638,14 @@ mod tests {
     fn append_union_grows_the_tag_set() {
         let a_tag = FieldKey::Name("a".into());
         let b_tag = FieldKey::Name("b".into());
-        let mut a = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+        let mut a = Tile::Union(TagMap::from_arms(vec![(
             a_tag.clone(),
             UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![1]))),
-        )])));
-        let b = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+        )]));
+        let b = Tile::Union(TagMap::from_arms(vec![(
             b_tag.clone(),
             UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![2]))),
-        )])));
+        )]));
         a.append_column(b);
         a.debug_assert_union_invariants();
         assert_eq!(a.len(), 2);
@@ -1675,7 +1668,7 @@ mod tests {
     fn union_arm_slot_of_maps_rows_to_payload_slots() {
         // rows: tag0→1, tag1→10, tag0→2, tag1→20
         let cv = make_union_cv(&[(0, 1), (1, 10), (0, 2), (1, 20)], 2);
-        let Tile::Scalar(ColumnValue::Union(arms)) = &cv else {
+        let Tile::Union(arms) = &cv else {
             panic!("expected Union");
         };
         let a0 = arms.get(&FieldKey::Index(0)).expect("arm 0");

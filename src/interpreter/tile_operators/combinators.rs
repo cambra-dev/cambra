@@ -376,7 +376,7 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                                 &deleted,
                             )
                         }
-                        Tile::Scalar(ColumnValue::Union(_)) => {
+                        Tile::Union { .. } => {
                             // Materialise one tagged Value per row for sorting.
                             let n = codomain.len();
                             let keys: Vec<Value> = (0..n).map(|i| codomain.index_at(i)).collect();

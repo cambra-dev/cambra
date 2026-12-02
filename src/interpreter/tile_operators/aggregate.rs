@@ -2892,7 +2892,7 @@ mod map_aggregate_projection_tests {
             }
             if tagged {
                 Tile::Union(crate::ccl::TagMap::from_positional(vec![
-                    crate::interpreter::UnionArmTile {
+                    crate::interpreter::UnionArm {
                         rows: vec![0],
                         tile: record,
                     },

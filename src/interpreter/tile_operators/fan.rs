@@ -2338,7 +2338,7 @@ mod tests {
 
     #[test]
     fn zip_releases_a_deleted_variant_item_under_its_logical_record_row() {
-        use crate::{ccl::TagMap, interpreter::UnionArmTile};
+        use crate::{ccl::TagMap, interpreter::UnionArm};
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let items = Tiling::data_function(Extent::uint_range(16), int.clone());
         let variant = Tiling::Union(TagMap::from_positional(vec![items]));
@@ -2359,7 +2359,7 @@ mod tests {
                     ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
                     (
                         "variant".into(),
-                        Tile::Union(TagMap::from_positional(vec![UnionArmTile {
+                        Tile::Union(TagMap::from_positional(vec![UnionArm {
                             rows: vec![0],
                             tile: Tile::data_function(
                                 Tile::Scalar(ColumnValue::UInts(vec![3])),

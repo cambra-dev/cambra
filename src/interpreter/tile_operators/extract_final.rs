@@ -956,7 +956,7 @@ mod tests {
 
     /// The tags a `Tile::Union` carries, and which of them hold rows.
     fn arm_occupancy(cv: &Tile) -> Vec<(String, usize)> {
-        let Tile::Scalar(ColumnValue::Union(arms)) = cv else {
+        let Tile::Union(arms) = cv else {
             panic!("expected a union column, got {cv:?}");
         };
         arms.iter()
@@ -995,8 +995,8 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let cv @ Tile::Scalar(_) = tile else {
-            panic!("expected a scalar tile");
+        let cv @ Tile::Union(_) = tile else {
+            panic!("expected a union tile");
         };
         assert_eq!(
             arm_occupancy(&cv),
@@ -1033,8 +1033,8 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let cv @ Tile::Scalar(_) = tile else {
-            panic!("expected a scalar tile");
+        let cv @ Tile::Union(_) = tile else {
+            panic!("expected a union tile");
         };
         assert_eq!(
             arm_occupancy(&cv),

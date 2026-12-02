@@ -309,7 +309,7 @@ fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> Tile {
         next_row += values.len();
         UnionArm::new(rows, values)
     });
-    let cv = Tile::Scalar(ColumnValue::Union(arms));
+    let cv = Tile::Union(arms);
     cv.debug_assert_union_invariants();
     cv
 }

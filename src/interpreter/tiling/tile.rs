@@ -22,7 +22,7 @@ use crate::{
 /// One arm of a [`Tile::Union`]: the rows carrying its tag, ascending, and their payloads as
 /// one tile standing over those rows in that order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnionArmTile {
+pub struct UnionArm {
     pub rows: Vec<usize>,
     pub tile: Tile,
 }
@@ -165,7 +165,7 @@ pub enum Tile {
     /// stays a level rather than a materialized cell. A variant with no level in any payload is
     /// a [`Tile::Union`] column. See `src/interpreter/design-operators.md`, "A variant's
     /// payload stays a tile".
-    Union(TagMap<UnionArmTile>),
+    Union(TagMap<UnionArm>),
     /// One collection level, grouped by enclosing row in compressed sparse row form.
     /// There is one enclosing row at the root and one per parent key inside a codomain.
     /// The recursive codomain permits records between collection levels.
@@ -335,9 +335,6 @@ impl Tile {
     /// Whether every logical row can be read as a materialized value.
     pub(crate) fn is_complete_column(&self) -> bool {
         match self {
-            Tile::Scalar(ColumnValue::Union(arms)) => {
-                arms.values().all(|arm| arm.values().is_complete_column())
-            }
             Tile::Scalar(_) => true,
             Tile::Record { fields, absent } => {
                 let rows = self.rows();
@@ -346,6 +343,9 @@ impl Tile {
                         .values()
                         .all(|field| field.rows() == rows && field.is_complete_column())
             }
+            Tile::Union(arms) => arms
+                .values()
+                .all(|arm| arm.rows.len() == arm.tile.rows() && arm.tile.is_complete_column()),
             _ => false,
         }
     }
@@ -480,14 +480,11 @@ impl Tile {
                     })
             }
             // A union's arms stand at the union's own level, over the rows carrying them.
-            (Tile::Union(arms), Tiling::Union(tilings)) => {
-                arms.len() == tilings.len()
-                    && arms.iter().all(|(tag, arm)| {
-                        tilings
-                            .get(tag)
-                            .is_some_and(|t| arm.tile.check_from_over(t, levels))
-                    })
-            }
+            (Tile::Union(arms), Tiling::Union(tilings)) => arms.iter().all(|(tag, arm)| {
+                tilings
+                    .get(tag)
+                    .is_some_and(|t| arm.tile.check_from_over(t, levels))
+            }),
             (
                 Tile::DataFunction {
                     domain: key_column,
@@ -1018,7 +1015,7 @@ impl Tile {
                     s_arm.tile.merge_part(o_arm.tile, true);
                 } else {
                     for (tag, o_arm) in o_arms {
-                        let s_arm = s_arms.get_or_insert_with(tag.clone(), || UnionArmTile {
+                        let s_arm = s_arms.get_or_insert_with(tag.clone(), || UnionArm {
                             rows: Vec::new(),
                             tile: o_arm.tile.select_rows(&[]),
                         });
@@ -1166,7 +1163,7 @@ impl Tile {
             // An empty column has no rows to gather. A record whose fields all hold
             // scalars fills them together, but one holding a level does not: the scalar
             // beside a collection that already has rows may still be unfilled.
-            cv @ Tile::Scalar(_) if cv.is_empty() => cv.clone(),
+            value @ (Tile::Scalar(_) | Tile::Union(_)) if value.rows() == 0 => value.clone(),
             Tile::Aggregation { terminal, .. } if terminal.is_empty() => self.clone(),
             cv @ Tile::Scalar(_) => cv.select_indices(rows.iter().copied(), rows.len()),
             Tile::Record { fields, absent } => {
@@ -1212,7 +1209,7 @@ impl Tile {
                         .map(|((tag, arm), (out_rows, arm_slots))| {
                             (
                                 tag.clone(),
-                                UnionArmTile {
+                                UnionArm {
                                     rows: out_rows,
                                     tile: arm.tile.select_rows(&arm_slots),
                                 },
@@ -2483,10 +2480,7 @@ impl Tile {
 
     /// The arm of this union carrying `row`, with the row's slot in that arm's tile; `None` for
     /// a tile that is not a union, or a row it does not stand over.
-    pub fn union_arm_at(
-        &self,
-        row: usize,
-    ) -> Option<(&crate::ccl::FieldKey, &UnionArmTile, usize)> {
+    pub fn union_arm_at(&self, row: usize) -> Option<(&crate::ccl::FieldKey, &UnionArm, usize)> {
         let Tile::Union(arms) = self else {
             return None;
         };
@@ -3581,13 +3575,13 @@ fn whole_beneath(tile: &Tile, paths: &[Vec<Value>]) -> TileGuard {
 }
 
 /// The rows a union stands over, which its arms partition.
-fn union_rows(arms: &TagMap<UnionArmTile>) -> usize {
+fn union_rows(arms: &TagMap<UnionArm>) -> usize {
     arms.values().map(|arm| arm.rows.len()).sum()
 }
 
 /// For each row a union stands over, the position of the arm carrying it and the row's slot
 /// in that arm's tile.
-fn union_slots(arms: &TagMap<UnionArmTile>) -> Vec<(usize, usize)> {
+fn union_slots(arms: &TagMap<UnionArm>) -> Vec<(usize, usize)> {
     let mut slots = vec![(usize::MAX, usize::MAX); union_rows(arms)];
     for (position, arm) in arms.values().enumerate() {
         for (slot, &row) in arm.rows.iter().enumerate() {
@@ -3985,7 +3979,7 @@ fn merged_rows(
         // delivered carries one tag on both. Each arm then merges the rows carrying its tag.
         (Tile::Union(l_arms), Tile::Union(r_arms)) => {
             let (l_slots, r_slots) = (union_slots(l_arms), union_slots(r_arms));
-            let tag_at = |arms: &TagMap<UnionArmTile>, position: usize| {
+            let tag_at = |arms: &TagMap<UnionArm>, position: usize| {
                 arms.keys()
                     .nth(position)
                     .cloned()
@@ -4038,7 +4032,7 @@ fn merged_rows(
                     .find(|(t, _)| t == tag)
                     .map(|(_, rows)| rows.clone())
                     .unwrap_or_default();
-                UnionArmTile {
+                UnionArm {
                     tile: merged_rows(&l_arm.tile, &r_tile, &sources, &arm_settled, &paths),
                     rows,
                 }
@@ -7895,14 +7889,14 @@ mod tests {
         Tile::Union(TagMap::from_arms(vec![
             (
                 crate::ccl::FieldKey::Name("none".into()),
-                UnionArmTile {
+                UnionArm {
                     rows: none_rows,
                     tile: Tile::Scalar(ColumnValue::Units(n_none)),
                 },
             ),
             (
                 crate::ccl::FieldKey::Name("some".into()),
-                UnionArmTile {
+                UnionArm {
                     rows: some_rows,
                     tile: Tile::grouped(
                         starts,
@@ -7983,14 +7977,14 @@ mod tests {
         let tile = Tile::Union(TagMap::from_arms(vec![
             (
                 crate::ccl::FieldKey::Name("none".into()),
-                UnionArmTile {
+                UnionArm {
                     rows: vec![0],
                     tile: Tile::Scalar(ColumnValue::Units(1)),
                 },
             ),
             (
                 crate::ccl::FieldKey::Name("some".into()),
-                UnionArmTile {
+                UnionArm {
                     rows: Vec::new(),
                     tile: groups,
                 },

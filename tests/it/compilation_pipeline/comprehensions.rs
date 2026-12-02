@@ -1946,7 +1946,7 @@ fn a_conditional_joins_variant_payloads_at_the_declared_width(#[case] program: &
     let Tile::DataFunction { codomain, .. } = sort_function_by_domain(run_pipeline(program)) else {
         panic!("expected a list");
     };
-    let Tile::Scalar(ColumnValue::Union(arms)) = *codomain else {
+    let Tile::Union(arms) = *codomain else {
         panic!("expected a column of variants");
     };
     let arm = arms.values().next().unwrap();

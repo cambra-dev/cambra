@@ -135,8 +135,8 @@ fn apply_binop_into(op: BinOpKind, left: &Tile, right: &Tile, out: &mut Tile) {
                 | CompareKind::Greater
                 | CompareKind::GreaterOrEq),
             ),
-            l @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
-            r @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
+            l @ (Tile::Record { .. } | Tile::Union(_)),
+            r @ (Tile::Record { .. } | Tile::Union(_)),
             Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(order_rows(op, l, r)),
         // There is one unit, so units are equal row by row.
@@ -149,8 +149,8 @@ fn apply_binop_into(op: BinOpKind, left: &Tile, right: &Tile, out: &mut Tile) {
         // A nominal value compares by value: constructor, then argument.
         (
             BinOpKind::Compare(op @ (CompareKind::Equals | CompareKind::NotEquals)),
-            l @ (Tile::Scalar(ColumnValue::Union(_)) | Tile::Scalar(ColumnValue::Variants(_))),
-            r @ (Tile::Scalar(ColumnValue::Union(_)) | Tile::Scalar(ColumnValue::Variants(_))),
+            l @ (Tile::Union(_) | Tile::Scalar(ColumnValue::Variants(_))),
+            r @ (Tile::Union(_) | Tile::Scalar(ColumnValue::Variants(_))),
             Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(equal_rows(op, l, r)),
         _ => match (left.view(), right.view()) {
