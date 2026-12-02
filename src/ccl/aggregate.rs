@@ -214,7 +214,7 @@ impl AggregateKind {
         let mut start = start;
         // Interim, until `max` and `min` return `Option(T)`: an extreme with no identity
         // starts from no value, and the first element is the one held.
-        if accumulator.is_empty() {
+        if accumulator.is_empty() && !matches!(values, Tile::Union(_) | Tile::Record { .. }) {
             *accumulator = values.select_indices(std::iter::once(start), 1);
             start += 1;
         }
@@ -306,12 +306,14 @@ impl AggregateKind {
                 } else {
                     std::cmp::Ordering::Less
                 };
-                let mut held = acc.index_at(0);
                 let mut chosen = None;
                 for i in start..end {
-                    let v = vs.index_at(i);
-                    if v.partial_cmp(&held) == Some(beyond) {
-                        held = v;
+                    let wins = match chosen {
+                        Some(best) => vs.compare_rows(i, vs, best) == Some(beyond),
+                        None if acc.is_empty() => true,
+                        None => vs.compare_rows(i, acc, 0) == Some(beyond),
+                    };
+                    if wins {
                         chosen = Some(i);
                     }
                 }

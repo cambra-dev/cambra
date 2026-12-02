@@ -218,6 +218,11 @@ impl ColumnValue {
     }
 }
 
+fn union_row(arms: &TagMap<UnionArm>, row: usize) -> Option<(&FieldKey, &Tile, usize)> {
+    arms.iter()
+        .find_map(|(tag, arm)| arm.slot_of(row).map(|slot| (tag, &arm.tile, slot)))
+}
+
 impl Tile {
     pub fn len(&self) -> usize {
         self.rows()
@@ -259,6 +264,74 @@ impl Tile {
         }
     }
 
+    /// Compare two rows in place, including the fields of a tuple and the active payload
+    /// of a tagged value. The latter can specify its own declaration order.
+    pub(crate) fn compare_rows(
+        &self,
+        row: usize,
+        other: &Self,
+        other_row: usize,
+    ) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Scalar(ColumnValue::Units(_)), Self::Scalar(ColumnValue::Units(_))) => {
+                Some(Ordering::Equal)
+            }
+            (Self::Scalar(ColumnValue::Bools(a)), Self::Scalar(ColumnValue::Bools(b))) => {
+                a[row].partial_cmp(&b[other_row])
+            }
+            (Self::Scalar(ColumnValue::Ints(a)), Self::Scalar(ColumnValue::Ints(b))) => {
+                a[row].partial_cmp(&b[other_row])
+            }
+            (Self::Scalar(ColumnValue::UInts(a)), Self::Scalar(ColumnValue::UInts(b))) => {
+                a[row].partial_cmp(&b[other_row])
+            }
+            (Self::Scalar(ColumnValue::Strings(a)), Self::Scalar(ColumnValue::Strings(b))) => {
+                a[row].partial_cmp(&b[other_row])
+            }
+            (Self::Scalar(ColumnValue::Variants(a)), Self::Scalar(ColumnValue::Variants(b))) => {
+                a[row].partial_cmp(&b[other_row])
+            }
+            (
+                Self::Record {
+                    fields: a,
+                    absent: left,
+                },
+                Self::Record {
+                    fields: b,
+                    absent: right,
+                },
+            ) if left.is_empty() && right.is_empty() => {
+                if a.len() != b.len() || a.keys().any(|k| !b.contains_key(k)) {
+                    return None;
+                }
+                for k in super::fields_in_order(a.keys()) {
+                    let order = a[k].compare_rows(row, &b[k], other_row)?;
+                    if order != Ordering::Equal {
+                        return Some(order);
+                    }
+                }
+                Some(Ordering::Equal)
+            }
+            (Self::Union(a), Self::Union(b)) => {
+                let (tag, values, slot) = union_row(a, row)?;
+                let (other_tag, other_values, other_slot) = union_row(b, other_row)?;
+                match tag.partial_cmp(other_tag)? {
+                    Ordering::Equal => match tag {
+                        FieldKey::Name(label) if let Some(decl) = label.decl() => {
+                            let order = crate::ccl::nominal::payload_order(decl, label.name())?;
+                            Some(order.compare_column_rows(values, slot, other_values, other_slot))
+                        }
+                        _ => values.compare_rows(slot, other_values, other_slot),
+                    },
+                    order => Some(order),
+                }
+            }
+            // Boxed and typed columns may describe the same values.
+            _ => self.index_at(row).partial_cmp(&other.index_at(other_row)),
+        }
+    }
+
     /// Materialize one complete value. A released field affects only its own row.
     pub(crate) fn value_at(&self, i: usize) -> Option<Value> {
         match self {
@@ -286,12 +359,10 @@ impl Tile {
                 Some(Value::Record(row))
             }
             Tile::Union(arms) => {
-                let (tag, arm, slot) = arms
-                    .iter()
-                    .find_map(|(tag, arm)| arm.slot_of(i).map(|slot| (tag, arm, slot)))?;
+                let (tag, payload, slot) = union_row(arms, i)?;
                 Some(Value::Union {
                     tag: tag.clone(),
-                    inner: Box::new(arm.values().value_at(slot)?),
+                    inner: Box::new(payload.value_at(slot)?),
                 })
             }
             _ => None,

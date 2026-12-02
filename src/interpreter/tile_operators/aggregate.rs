@@ -1051,7 +1051,7 @@ impl MapAggregateState {
         // complete ([`Tile::completion_at`]). `Stated::settled` adds the held groups whose every
         // element the folded level calls complete.
         let complete = input_tile.completion_at(CurryLevel::new(depth - 1));
-        let values = (**codomain).clone();
+        let values = codomain.as_ref();
         // A `Sole` group keeps its one element, and an accumulator states a collection it holds
         // over the paths within it, so the element's statements are restated within the
         // element's own path (`Predicate::within`).
@@ -1082,7 +1082,7 @@ impl MapAggregateState {
                         acc.add_element(*kind, element, element_path);
                     }
                 }
-                None => acc.fold(*kind, &values, start, end),
+                None => acc.fold(*kind, values, start, end),
             }
         }
 
@@ -2941,6 +2941,47 @@ mod map_aggregate_projection_tests {
             panic!("expected one Sole group")
         };
         assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+    }
+
+    #[test]
+    fn nested_tuple_folds_borrow_the_field_buffers_and_keep_only_the_winner() {
+        let numbers = vec![2, 1, 2, 2];
+        let original_buffer = numbers.as_ptr();
+        let inner = Tile::record([("_0".into(), Tile::Scalar(ColumnValue::Ints(numbers)))].into());
+        let tile = Tile::record(
+            [
+                ("_2".into(), inner),
+                (
+                    "_10".into(),
+                    Tile::Scalar(ColumnValue::Ints(vec![3, 9, 4, 1])),
+                ),
+            ]
+            .into(),
+        );
+        let values = &tile;
+        let buffer = |values: &Tile| {
+            let Tile::Record { fields: outer, .. } = values else {
+                unreachable!()
+            };
+            let Tile::Record { fields: inner, .. } = &outer["_2"] else {
+                unreachable!()
+            };
+            let Tile::Scalar(ColumnValue::Ints(numbers)) = &inner["_0"] else {
+                unreachable!()
+            };
+            numbers.as_ptr()
+        };
+        assert_eq!(buffer(values), original_buffer);
+        for (kind, expected) in [(AggregateKind::Max, 2), (AggregateKind::Min, 1)] {
+            let mut accumulator = values.empty_like();
+            kind.accumulate(&mut accumulator, values, 0, 2);
+            kind.accumulate(&mut accumulator, values, 2, 4);
+            assert_eq!(
+                accumulator,
+                values.select_indices([expected].into_iter(), 1)
+            );
+        }
+        assert_eq!(buffer(values), original_buffer);
     }
 
     #[test]
