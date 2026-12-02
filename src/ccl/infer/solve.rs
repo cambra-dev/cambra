@@ -3646,14 +3646,13 @@ fn call_instance_function(
         "an operator's function has no type parameters, no requirements and no effects of its own"
     );
     // The signature at the operands' types, whose `Output` is the operator's own result.
-    let mut opened: HashMap<TypeParamId, Type> = call
+    let at_result: Vec<(Assoc, Type)> = call
         .trait_
-        .operands
-        .iter()
-        .zip(&types)
-        .map(|(p, t)| (p.id, t.clone()))
+        .assocs()
+        .into_iter()
+        .map(|name| (name, ty.clone()))
         .collect();
-    opened.extend(call.trait_.assocs.iter().map(|(_, p)| (p.id, ty.clone())));
+    let opened = call.trait_.params_at(&types, &at_result);
     let callee = Expr::new(TypedExprNode::TraitFn {
         trait_: call.trait_.clone(),
         function: function.into(),

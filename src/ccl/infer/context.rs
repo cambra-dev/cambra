@@ -2713,19 +2713,10 @@ impl InferCtx {
         // associated types, which are this obligation's positions; an associated type this
         // obligation does not ask for is a hole there.
         if !trait_.assoc_bounds_empty() {
-            let mut params_at: HashMap<crate::ccl::ty::TypeParamId, Type> = trait_
-                .operand_params()
-                .iter()
-                .zip(&positions)
-                .map(|(p, t)| (p.id, t.clone()))
-                .collect();
+            let mut at_obligation = trait_.params_at(&positions, &wanted);
             for name in trait_.assocs() {
-                let ty = wanted
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .map_or(Type::Hole, |(_, t)| t.clone());
                 if let Some(p) = trait_.assoc_param(&name) {
-                    params_at.insert(p.id, ty);
+                    at_obligation.entry(p.id).or_insert(Type::Hole);
                 }
             }
             for (name, ty) in &wanted {
@@ -2733,7 +2724,7 @@ impl InferCtx {
                     continue;
                 };
                 let mut bound =
-                    crate::ccl::infer::solver::traits::replace_params(bound, &params_at);
+                    crate::ccl::infer::solver::traits::replace_params(bound, &at_obligation);
                 name_function_binders(&mut bound);
                 let bound = self.normalize_annotation(&bound);
                 self.require_sub(ty, &bound, at)?;

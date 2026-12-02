@@ -711,6 +711,28 @@ fn a_trait_over_two_types(#[case] code: &str, #[case] expected: i64) {
     "this call of `Area::area` is at `T = Two(Circle)`, inside its function's specialization \
      at `T = Circle`, whose types the call's contain"
 )]
+// The specialization's types are read off the function's signature at the instance's
+// associated types, so a signature naming one still binds the head's variable.
+#[case::an_instance_with_an_associated_type_calling_itself_at_growing_types(
+    indoc! {"
+        type Circle = Int
+        type Two(T) = {T, T}
+        trait Unwrap(S):
+            Inner
+            def inner(s: S) => Inner
+        instance Unwrap(Circle):
+            Inner = Int
+            def inner(s):
+                s.extract()
+        instance forall (T) Unwrap(Two(T)) requires Unwrap(T):
+            Inner = Int
+            def inner(s):
+                summon(Unwrap(_))::inner(Two::new((s, s)))
+        summon(Unwrap(_))::inner(Two::new((Circle::new(1), Circle::new(2))))
+    "},
+    "this call of `Unwrap::inner` is at `T = Two(Circle)`, inside its function's specialization \
+     at `T = Circle`, whose types the call's contain"
+)]
 #[case::an_instance_below_its_use(
     indoc! {"
         type Circle = Int
@@ -1348,6 +1370,38 @@ const RANKED: &str = indoc! {"
 )]
 fn a_trait_requires_traits(#[case] code: &str, #[case] expected: i64) {
     check_scalar(&format!("{RANKED}\n{code}"), Value::Int(expected));
+}
+
+/// A trait's requirement may name its associated types, and holds at the type each instance
+/// chooses: `Boxed`'s `Same(Elem, Elem)` is `Same(M, M)` at an instance whose `Elem` is `M`.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::holds_at_the_choice(
+    indoc! {"
+        instance Same(M, M):
+            def same(a, other):
+                a.extract() == other.extract()
+    "},
+    None
+)]
+#[case::refuses_without_it("", Some("`instance Boxed(Two(M))` needs `Same(M, M)`"))]
+fn a_trait_requirement_reads_an_associated_type(#[case] same: &str, #[case] needle: Option<&str>) {
+    let code = formatdoc! {"
+        {RANKED}
+        trait Boxed(C) requires s: Same(Elem, Elem):
+            Elem
+            def first(c: C) => Elem
+        {same}
+        instance Boxed(Two(M)):
+            Elem = M
+            def first(c):
+                c.extract().0
+        summon(Boxed(_))::first(Two::new((M::new(4), M::new(5)))).extract()
+    "};
+    match needle {
+        None => check_scalar(&code, Value::Int(4)),
+        Some(needle) => check_compile_error(&code, needle),
+    }
 }
 
 /// A requirement states nothing of what its trait requires of every instance: under
@@ -2524,6 +2578,22 @@ fn a_bounded_associated_type_is_its_bound_where_unnamed(#[case] code: &str, #[ca
     "`B` is declared `B <: A` in `trait Two`, which is `B <: Int` in `instance Two(Box2)`, and \
      `String` is not below `Int`"
 )]
+// The missing choice is reported, not the bound that names it by the trait's own parameter.
+#[case::a_bound_naming_a_sibling_the_instance_leaves_out(
+    indoc! {"
+        trait Two(T):
+            A <: List(B)
+            B
+            def a(t: T) => A
+        type Box2 = Int
+        instance Two(Box2):
+            A = List(Int)
+            def a(t):
+                [t.extract()]
+        1
+    "},
+    "`instance Two(Box2)` does not define `B`"
+)]
 // A data function's domain is invariant.
 #[case::a_data_domain_wider_than_its_bound(
     indoc! {"
@@ -2571,6 +2641,51 @@ fn a_compute_choice_may_accept_more_than_its_bound() {
         "},
         Value::Int(3),
     );
+}
+
+/// A named requirement's member is bounded at the requirement's operands and its other
+/// members: `c::Out <: U` under `c: Conv(U)`, and `m::B <: m::A` under `m: Two(T)`.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_bound_naming_an_operand(
+    indoc! {"
+        trait Conv(T):
+            Out <: T
+            def conv(t: T) => Out
+        type W = Int
+        instance Conv(W):
+            Out = W
+            def conv(w):
+                w
+        def same(U, u: U) => U requires c: Conv(U):
+            c::conv(u)
+        same(W::new(3)).extract()
+    "},
+    3
+)]
+#[case::a_bound_naming_a_sibling(
+    indoc! {"
+        trait Two(T):
+            A
+            B <: A
+            def b(t: T) => B
+        type Box2 = Int
+        instance Two(Box2):
+            A = Int
+            B = Int
+            def b(t):
+                t.extract()
+        def g(T, t: T) => m::A requires m: Two(T):
+            m::b(t)
+        g(Box2::new(1))
+    "},
+    1
+)]
+fn a_named_requirement_bounds_its_member_at_the_requirement(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::Int(expected));
 }
 
 /// An unnamed requirement gives a member parameter to an unbounded associated type a sibling's

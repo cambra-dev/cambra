@@ -31,7 +31,7 @@ use crate::ccl::infer::solver::traits::{
     Assoc, MethodRow, MethodTarget, Signature, StdTrait, Trait, function_over, replace_params,
 };
 use crate::ccl::infer_var::Origin;
-use crate::ccl::ty::{TraitRequirement, TypeParamId};
+use crate::ccl::ty::TraitRequirement;
 use std::collections::HashMap;
 
 /// Walk one expression node, emit constraints for it, write its inferred
@@ -4214,13 +4214,8 @@ fn emit_trait_fn(
         requires,
         capabilities,
     } = &declared.signature;
-    let mut opened: HashMap<TypeParamId, Type> = HashMap::new();
-    for (param, operand) in trait_.operands.iter().zip(operands.iter()) {
-        opened.insert(param.id, operand.clone());
-    }
-    for ((_, param), assoc) in trait_.assocs.iter().zip(&settled) {
-        opened.insert(param.id, assoc.clone());
-    }
+    let settled: Vec<(Assoc, Type)> = trait_.assocs().into_iter().zip(settled).collect();
+    let mut opened = trait_.params_at(operands, &settled);
     for param in params {
         opened.insert(param.id, ctx.fresh());
     }
