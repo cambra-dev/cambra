@@ -3901,8 +3901,12 @@ pub fn resolve_operand_requirements(
     // A deposit can narrow another variable's watches, so the sweep repeats while it
     // attempts new (variable, base) pairs. Each variable takes at most one attempt per
     // base. The variable set grows during a sweep. In particular, a newly minted
-    // suspension with an already-deposited upper variable needs no further deposit
-    // for that base (entails_deposit).
+    // suspension reachable through a chain of identity-holder upper variable bounds from
+    // an already-deposited variable takes no further deposit for that base (entails_deposit).
+    // Therefore each pair outside the set covered by prior deposits takes at most one attempt.
+    // The number of attempts is bounded by the number of such pairs that constraint propagation
+    // and instance selection can introduce. A global bound requires a termination argument for
+    // substitution-bearing constraint graphs.
     let mut deposited: std::collections::HashSet<(InferVarId, BaseType)> =
         std::collections::HashSet::new();
     // Each failing place's variables, so a place reached again, from another root or on a
@@ -4246,10 +4250,11 @@ fn conflicting_base(
         .cloned()
 }
 
-/// Whether `var` already lies below `base` because a variable it is bounded above by has had
+/// Whether `var` already lies below `base` because a variable it reaches through upper bounds has had
 /// `base` deposited: `var <: 𝑢‹σ›` and `𝑢 <: base` give `var <: base‹σ›`, which is `var <: base`,
 /// since a substitution leaves a base as it is. Only an edge with nothing on `var`'s side: under
 /// an elimination there, what lies below the base is the collection's codomain, not `var`.
+/// Every edge in the path must meet this condition.
 ///
 /// Depositing anyway is not just redundant. A suspension `𝑣‹σ›` stands at `𝑣`'s place, so it is
 /// offered `𝑣`'s deposit, and recording it carries the base down the suspension's lower bound
@@ -4263,13 +4268,24 @@ fn entails_deposit(
     base: &BaseType,
     deposited: &std::collections::HashSet<(InferVarId, BaseType)>,
 ) -> bool {
-    var.bounds(solver).upper().iter().any(|bound| {
-        bound.self_subst.is_id()
-            && matches!(
-                peel_refinements(&bound.ty),
-                Type::Infer(up) if deposited.contains(&(up.uid, base.clone()))
-            )
-    })
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![Rc::clone(var)];
+    while let Some(current) = pending.pop() {
+        if !seen.insert(current.uid) {
+            continue;
+        }
+        for bound in current.bounds(solver).upper().iter() {
+            if bound.self_subst.is_id()
+                && let Type::Infer(up) = peel_refinements(&bound.ty)
+            {
+                if deposited.contains(&(up.uid, base.clone())) {
+                    return true;
+                }
+                pending.push(Rc::clone(up));
+            }
+        }
+    }
+    false
 }
 
 /// Queue `ty` one `step` below `path`, if it is a variable once refinements are peeled.
@@ -5372,6 +5388,31 @@ mod tests {
             held_uppers,
             "the suspension is below Int through the operand, and takes no bound of its own",
         );
+    }
+
+    #[test]
+    fn a_chain_of_suspensions_entails_the_original_deposit() {
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = crate::ccl::infer_var::Telescope::empty().extended(x.clone());
+        let kind = crate::ccl::ty::FunKindVar::fresh(solver);
+        let original = InferVar::fresh_over(solver, 0, &telescope, kind);
+        let y = Name::raw("y");
+        let first = crate::ccl::subst::Subst::rename(x, y.clone())
+            .apply_type_in(solver, &Type::Infer(Rc::clone(&original)));
+        let Type::Infer(second) =
+            crate::ccl::subst::Subst::rename(y, Name::raw("z")).apply_type_in(solver, &first)
+        else {
+            panic!("the second renaming also suspends");
+        };
+        let deposited = [(original.uid, BaseType::Int)].into_iter().collect();
+        assert!(entails_deposit(solver, &second, &BaseType::Int, &deposited));
+        assert!(!entails_deposit(
+            solver,
+            &second,
+            &BaseType::Bool,
+            &deposited
+        ));
     }
 
     /// `^+`'s obligation deposits the sum on its output; `+`'s deposits a bare `Int`. The
