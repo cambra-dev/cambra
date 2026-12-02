@@ -969,6 +969,21 @@ fn type_parameter_errors(#[case] code: &str, #[case] needle: &str) {
     "},
     "=> D requires C <: A, C <: B, B <: D, {Int where _ == 0} <: D, R causes E",
 )]
+// A requirement the body answers at operands no argument reaches is settled by the definition:
+// the counter's `Addable` is no requirement, and the counter's type is the answer.
+#[case::a_requirement_the_body_settles(
+    indoc! {"
+        def count(xs):
+            n := 0
+            for x in xs:
+                n := n + 1
+            n
+        q: forall (T) T => T = count
+        1
+    "},
+    "inferred as forall (A, B, C) A => Int requires r: Iterable(A), r::Elements <: B |=> C, \
+     Orderable(B, B)",
+)]
 fn an_annotation_mismatch_prints_the_inferred_polymorphic_type(
     #[case] code: &str,
     #[case] needle: &str,
