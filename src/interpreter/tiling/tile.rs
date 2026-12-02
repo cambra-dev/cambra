@@ -163,7 +163,7 @@ pub enum Tile {
     /// A variant whose payload holds a collection: the rows it stands over partitioned among
     /// its tags, and each arm's payloads a tile over that arm's rows, so a collection payload
     /// stays a level rather than a materialized cell. A variant with no level in any payload is
-    /// a [`ColumnValue::Union`] column. See `src/interpreter/design-operators.md`, "A variant's
+    /// a [`Tile::Union`] column. See `src/interpreter/design-operators.md`, "A variant's
     /// payload stays a tile".
     Union(TagMap<UnionArmTile>),
     /// One collection level, grouped by enclosing row in compressed sparse row form.
@@ -178,7 +178,7 @@ pub enum Tile {
         /// Every row's keys, run together. Unique within a row and otherwise in the order
         /// they were delivered, which is what [`valid_over`] checks and all a lookup
         /// inside a row assumes.
-        domain: ColumnValue,
+        domain: Box<Tile>,
         /// The values, a tile over `domain` — so a fold may leave an [`Self::Aggregation`] here.
         codomain: Box<Tile>,
         /// The region of `domain` whose values are complete: no new element will be seen under
@@ -202,7 +202,7 @@ pub enum Tile {
         /// whatever shape the element has, levels included.
         accumulator: Box<Tile>,
         /// Boolean representing whether the aggregate is complete
-        terminal: ColumnValue,
+        terminal: Box<Tile>,
     },
     /// A **transactional store**: a right-continuous step function
     /// `Txn ⇒ {key: value}` over the commit-time domain, materialized as one
@@ -262,7 +262,7 @@ pub enum Tile {
         ///
         /// A collection, so that it carries one run per row the way every other
         /// vectorized field does: a nested recurrence is a store per enclosing row, and
-        /// each row decided its own positions. Its values are [`ColumnValue::Units`] —
+        /// each row decided its own positions. Its values are [`Tile::Units`] —
         /// the positions are the *keys*, and a set is a collection holding nothing.
         ///
         /// Reclaimed with the changelogs by the engine's release-driven GC, so a
@@ -332,6 +332,21 @@ impl HeldPrefix {
 }
 
 impl Tile {
+    /// Whether every logical row can be read as a materialized value.
+    pub(crate) fn is_complete_column(&self) -> bool {
+        match self {
+            Tile::Scalar(_) => true,
+            Tile::Record { fields, absent } => {
+                let rows = self.rows();
+                absent.is_empty()
+                    && fields
+                        .values()
+                        .all(|field| field.rows() == rows && field.is_complete_column())
+            }
+            _ => false,
+        }
+    }
+
     /// This tile with each row's keys in key order, each key's rows beneath moving with it, in
     /// every collection reached through collections, records and variant arms. Keys with no order
     /// between them keep their order, and an aggregation or a store is left as it is. A
@@ -365,7 +380,7 @@ impl Tile {
                     moved_to[old] = new;
                 }
                 *deleted = deleted.iter().map(|old| moved_to[old]).collect();
-                *domain = domain.select_indices(order.iter().copied(), keys);
+                *domain = Box::new(domain.select_indices(order.iter().copied(), keys));
                 **codomain = codomain.select_rows(&order).in_key_order();
             }
             Tile::Record { fields, .. } => {
@@ -410,7 +425,7 @@ impl Tile {
     /// though, means the same everywhere — nothing has arrived.
     pub fn is_empty(&self) -> bool {
         match self {
-            Tile::Scalar(cv) => cv.is_empty(),
+            Tile::Scalar(cv) => cv.len() == 0,
             // A product value is empty when every component is; a struct-of-arrays record
             // fills its fields together, so either reading agrees there.
             Tile::Record { fields: m, .. } => m.values().all(Tile::is_empty),
@@ -443,7 +458,7 @@ impl Tile {
     /// `levels`, outermost first: what each level's statement names is a path through them.
     fn check_from_over(&self, tiling: &Tiling, levels: &[Extent]) -> bool {
         match (self, tiling) {
-            (Tile::Scalar(cv), Tiling::Scalar(extent)) => cv.is_compatible_with_extent(extent),
+            (cv @ Tile::Scalar(_), Tiling::Scalar(extent)) => cv.is_compatible_with_extent(extent),
             // A record's fields stand at the record's own level.
             (
                 Tile::Record {
@@ -508,7 +523,7 @@ impl Tile {
             ) => {
                 let positions = Tiling::data_function(
                     domain.clone(),
-                    Tiling::Scalar(Extent::Base(crate::ccl::BaseType::Unit)),
+                    Tiling::cells(Extent::Base(crate::ccl::BaseType::Unit)),
                 );
                 // The parts are collections over the store's own rows, so each states its
                 // completeness under the levels the store stands beneath.
@@ -523,7 +538,7 @@ impl Tile {
 
     pub fn is_terminal(&self) -> bool {
         match self {
-            Tile::Scalar(cv) => !cv.is_empty(),
+            cv @ Tile::Scalar(_) => !cv.is_empty(),
             Tile::Record { fields: m, .. } => m.values().all(Tile::is_terminal),
             // Every row has its tag, and each arm's payloads are whole.
             Tile::Union(arms) => {
@@ -690,7 +705,7 @@ impl Tile {
         } else {
             s_starts.extend(o_starts.into_iter().map(|start| start + shift));
         }
-        s_domain.append(o_domain);
+        s_domain.append_column(*o_domain);
         s_codomain.merge_part(*o_codomain, false);
         // The rule `merged_column` states for a merge that matches keys: a side that brings
         // rows and no column, beside one that brings both, leaves a column that is neither
@@ -900,7 +915,7 @@ impl Tile {
         match (&mut *self, other) {
             // Append: handles both "unknown → known" (empty + non-empty) and the vectorized
             // case where a scalar holds one value per row.
-            (Tile::Scalar(s), Tile::Scalar(o)) => s.append(o),
+            (s @ Tile::Scalar(_), o @ Tile::Scalar(_)) => s.append_column(o),
             (
                 Tile::Aggregation {
                     kind: s_kind,
@@ -919,11 +934,14 @@ impl Tile {
                 // different rows, each its own accumulator, so they follow one another.
                 if whole {
                     s_kind.accumulate(s_acc, &o_acc, 0, o_acc.rows());
-                    *s_term =
-                        apply_binop_column(BinOpKind::BoolLogic(LogicKind::Or), s_term, &o_term);
+                    *s_term = Box::new(apply_binop_column(
+                        BinOpKind::BoolLogic(LogicKind::Or),
+                        s_term,
+                        &o_term,
+                    ));
                 } else {
                     s_acc.merge_part(*o_acc, false);
-                    s_term.append(o_term);
+                    s_term.append_column(*o_term);
                 }
             }
             // A record's fields are whole exactly when the record is: a record of whole
@@ -1085,9 +1103,9 @@ impl Tile {
             // filled together: a store's tap carries no value forward, and a scalar beside a
             // growing collection may not have arrived, so either is empty at rows the
             // others hold.
-            Tile::Scalar(cv) if cv.is_empty() => {}
+            cv @ Tile::Scalar(_) if cv.is_empty() => {}
             Tile::Aggregation { terminal, .. } if terminal.is_empty() => {}
-            Tile::Scalar(cv) => cv.retain(mask),
+            cv @ Tile::Scalar(_) => cv.retain(mask),
             Tile::Record { fields, absent } if absent.is_empty() => {
                 fields.values_mut().for_each(|t| t.retain_rows(mask))
             }
@@ -1144,9 +1162,9 @@ impl Tile {
             // An empty column has no rows to gather. A record whose fields all hold
             // scalars fills them together, but one holding a level does not: the scalar
             // beside a collection that already has rows may still be unfilled.
-            Tile::Scalar(cv) if cv.is_empty() => Tile::Scalar(cv.clone()),
+            cv @ Tile::Scalar(_) if cv.is_empty() => cv.clone(),
             Tile::Aggregation { terminal, .. } if terminal.is_empty() => self.clone(),
-            Tile::Scalar(cv) => Tile::Scalar(cv.select_indices(rows.iter().copied(), rows.len())),
+            cv @ Tile::Scalar(_) => cv.select_indices(rows.iter().copied(), rows.len()),
             Tile::Record { fields, absent } => {
                 let total = record_rows(fields, absent);
                 let mut out_absent = HashMap::new();
@@ -1206,7 +1224,7 @@ impl Tile {
             } => Tile::Aggregation {
                 kind: *kind,
                 accumulator: Box::new(accumulator.select_rows(rows)),
-                terminal: terminal.select_indices(rows.iter().copied(), rows.len()),
+                terminal: Box::new(terminal.select_indices(rows.iter().copied(), rows.len())),
             },
             // A store is vectorized over rows like anything else — one changelog, seed,
             // decided set and frontier per row — so gathering rows gathers each of them.
@@ -1262,7 +1280,7 @@ impl Tile {
         }
         let regrouped = Tile::DataFunction {
             row_starts: starts,
-            domain: domain.select_indices(picked.iter().copied(), picked.len()),
+            domain: Box::new(domain.select_indices(picked.iter().copied(), picked.len())),
             codomain: Box::new(codomain.select_rows(&picked)),
             domain_predicate: domain_predicate.clone(),
             deleted: moved,
@@ -1377,7 +1395,7 @@ impl Tile {
                 moved.insert(to);
             }
         }
-        *domain = domain.select_indices(survivors.iter().copied(), survivors.len());
+        *domain = Box::new(domain.select_indices(survivors.iter().copied(), survivors.len()));
         *deleted = moved;
         *row_starts = new_starts;
         codomain.retain_rows(mask);
@@ -1512,7 +1530,7 @@ impl Tile {
             | (Tile::Aggregation { .. }, TileGuard::Aggregation(_))
                 if under_a_level => {}
             // With no level above, a universal guard clears the value.
-            (Tile::Scalar(cv), TileGuard::Scalar(pred)) if pred.is_true() => {
+            (cv @ Tile::Scalar(_), TileGuard::Scalar(pred)) if pred.is_true() => {
                 *cv = cv.select_indices(std::iter::empty(), 0);
             }
             (
@@ -1524,7 +1542,7 @@ impl Tile {
                 TileGuard::Aggregation(pred),
             ) if pred.is_true() => {
                 **accumulator = accumulator.select_rows(&[]);
-                *terminal = terminal.select_indices(std::iter::empty(), 0);
+                *terminal = Box::new(terminal.select_indices(std::iter::empty(), 0));
             }
             // Record: recurse per field.
             (Tile::Record { fields, absent }, TileGuard::Record(mut guards)) => {
@@ -1656,7 +1674,7 @@ impl Tile {
     #[cfg(debug_assertions)]
     pub(crate) fn holds_a_plain_value(&self) -> bool {
         match self {
-            Tile::Scalar(cv) => !cv.is_empty(),
+            cv @ Tile::Scalar(_) => !cv.is_empty(),
             Tile::Record { fields, .. } => fields.values().any(Tile::holds_a_plain_value),
             Tile::Union(arms) => arms.values().any(|arm| arm.tile.holds_a_plain_value()),
             Tile::DataFunction { codomain, .. } => codomain.holds_a_plain_value(),
@@ -1703,7 +1721,7 @@ impl Tile {
     /// statement naming an enclosing path is read against.
     fn to_guard_impl(&self, row_paths: &[Vec<Value>]) -> TileGuard {
         match self {
-            Tile::Scalar(cv) => TileGuard::Scalar(TileGuard::leaf(!cv.is_empty())),
+            cv @ Tile::Scalar(_) => TileGuard::Scalar(TileGuard::leaf(!cv.is_empty())),
             Tile::Aggregation { terminal, .. } => TileGuard::Aggregation(TileGuard::leaf(
                 terminal.as_single().map(|t| t.as_bool()).unwrap_or(false),
             )),
@@ -1875,7 +1893,7 @@ impl Tile {
 
     /// A collection over one row — the whole value — with dev-build-only validation.
     pub fn data_function(
-        domain: ColumnValue,
+        domain: Tile,
         codomain: Box<Tile>,
         domain_predicate: Predicate,
         deleted: BitSet,
@@ -1886,14 +1904,14 @@ impl Tile {
     /// A collection grouped under `row_starts`, with dev-build-only validation.
     pub fn grouped(
         row_starts: Vec<RowIndex>,
-        domain: ColumnValue,
+        domain: Tile,
         codomain: Box<Tile>,
         domain_predicate: Predicate,
         deleted: BitSet,
     ) -> Tile {
         let result = Tile::DataFunction {
             row_starts,
-            domain,
+            domain: Box::new(domain),
             codomain,
             domain_predicate,
             deleted,
@@ -1997,7 +2015,7 @@ impl Tile {
         };
         let mut out = self.clone();
         *out.values_at_mut(level) =
-            Tile::grouped(starts, rebuilt_keys, codomain, domain_predicate, deleted);
+            Tile::grouped(starts, *rebuilt_keys, codomain, domain_predicate, deleted);
         out
     }
 
@@ -2350,7 +2368,7 @@ impl Tile {
     ///
     /// A record ends the chain ([`Self::holds_a_level`]), so a caller comparing skeletons
     /// compares the levels the two tiles share above their values.
-    pub fn key_levels(&self) -> Vec<(&[RowIndex], &ColumnValue)> {
+    pub fn key_levels(&self) -> Vec<(&[RowIndex], &Tile)> {
         let mut levels = Vec::new();
         let mut node = self;
         while let Tile::DataFunction {
@@ -2360,7 +2378,7 @@ impl Tile {
             ..
         } = node
         {
-            levels.push((row_starts.as_slice(), domain));
+            levels.push((row_starts.as_slice(), domain.as_ref()));
             node = codomain;
         }
         levels
@@ -2412,7 +2430,7 @@ impl Tile {
     /// of collections it is encoded as stays this module's business — a reader folds the
     /// changelog ([`store_value_at`](crate::interpreter::commit_operator::store_value_at)
     /// and its neighbours) rather than indexing a tick.
-    pub fn store_changelog(&self, key: &str) -> Option<(&ColumnValue, &Tile)> {
+    pub fn store_changelog(&self, key: &str) -> Option<(&Tile, &Tile)> {
         match self.store_state().get(key)? {
             Tile::DataFunction {
                 domain, codomain, ..
@@ -2425,18 +2443,19 @@ impl Tile {
     /// is held in. `None` for a tile that is not a store, for a key outside its key
     /// space, and for a key the seed omits (whose value is unknown until its first
     /// change).
-    pub fn store_seed(&self, key: &str) -> Option<&ColumnValue> {
+    pub fn store_seed(&self, key: &str) -> Option<&Tile> {
         let Tile::Store { seed, .. } = self else {
             return None;
         };
         let Tile::Record { fields: keys, .. } = &**seed else {
             unreachable!("a store's seed is a per-key record; got {seed:?}")
         };
-        match keys.get(key)? {
-            Tile::Scalar(column) if !column.is_empty() => Some(column),
-            Tile::Scalar(_) => None,
-            other => unreachable!("a store key's seed is one value; got {other:?}"),
-        }
+        let column = keys.get(key)?;
+        debug_assert!(
+            column.is_complete_column(),
+            "a store seed holds materialized cells"
+        );
+        (!column.is_empty()).then_some(column)
     }
 
     /// A store's key space — the mutable variables and reply taps it holds, which is
@@ -2490,7 +2509,7 @@ impl Tile {
     /// ([`Tile::Union`]), so it is no plain value.
     fn holds_plain_values(&self, rows: usize) -> bool {
         match self {
-            Tile::Scalar(cv) => rows == 0 || !cv.is_empty(),
+            cv @ Tile::Scalar(_) => rows == 0 || !cv.is_empty(),
             Tile::Record { fields, absent } => fields.iter().all(|(name, field)| {
                 let released = absent.get(name).map_or(0, BitSet::len);
                 field.holds_plain_values(rows.saturating_sub(released))
@@ -2812,7 +2831,7 @@ impl Tile {
                     let held = match &arm.tile {
                         tile if tile.holds_a_level() => tile.held_guard(&own),
                         Tile::Record { .. } => arm.tile.held_guard(&own),
-                        Tile::Scalar(cells) if !cells.is_empty() => {
+                        cells @ Tile::Scalar(_) if !cells.is_empty() => {
                             TileGuard::Scalar(Predicate::qualified(
                                 Predicate::union_all(
                                     own.iter().map(|path| Predicate::exactly(path)).collect(),
@@ -3379,7 +3398,7 @@ impl Tile {
 /// the collection's values reads these. A raw read of `domain` is for what a deleted key is
 /// still owed: its release (`to_guard`), and the position a loop driver releases through.
 pub fn live_keys<'a>(
-    domain: &'a ColumnValue,
+    domain: &'a Tile,
     deleted: &'a BitSet,
 ) -> impl Iterator<Item = (usize, Value)> + 'a {
     (0..domain.len())
@@ -3415,7 +3434,7 @@ fn level_run(offsets: &[RowIndex], i: usize, below_len: usize) -> (usize, usize)
 /// level list describes. Building one is what an operator does when it has the columns in
 /// hand rather than a tile to descend.
 pub fn nest_levels(
-    levels: Vec<ColumnValue>,
+    levels: Vec<Tile>,
     starts: Vec<Vec<RowIndex>>,
     innermost: Tile,
     domain_predicate: Predicate,
@@ -3468,7 +3487,7 @@ pub(crate) fn store_frontier_rows(
     let len = positions.len();
     Tile::grouped(
         starts,
-        ColumnValue::from_values(positions, domain),
+        Tile::from_values(positions, domain),
         Box::new(Tile::Scalar(ColumnValue::Units(len))),
         complete,
         BitSet::new(),
@@ -3497,7 +3516,7 @@ pub fn row_frontier(frontier: &Tile, row: usize) -> Predicate {
 /// Positions as the one-row collection a [`Tile::Store`] holds its decided set and its
 /// frontier in, for fixtures that build a store by hand.
 #[cfg(test)]
-pub(crate) fn one_row_decided(positions: ColumnValue) -> Tile {
+pub(crate) fn one_row_decided(positions: Tile) -> Tile {
     let len = positions.len();
     Tile::data_function(
         positions,
@@ -3733,7 +3752,7 @@ fn merged_rows(
     row_paths: &[Vec<Value>],
 ) -> Tile {
     match (left, right) {
-        (Tile::Scalar(l), Tile::Scalar(r)) => Tile::Scalar(merged_column(l, r, order, settled)),
+        (l @ Tile::Scalar(_), r @ Tile::Scalar(_)) => merged_column(l, r, order, settled),
         (
             Tile::Record {
                 fields: l,
@@ -3912,7 +3931,7 @@ fn merged_rows(
             // gather out of the two run together. A key both sides delivered is one key,
             // and the two spellings are equal, so either serves.
             let mut combined = l_domain.clone();
-            combined.append(r_domain.clone());
+            combined.append_column(*r_domain.clone());
             let offset = l_domain.len();
             let picked: Vec<usize> = keys
                 .iter()
@@ -3935,7 +3954,7 @@ fn merged_rows(
                 .collect();
             Tile::DataFunction {
                 row_starts: starts,
-                domain: combined.select_indices(picked.iter().copied(), picked.len()),
+                domain: Box::new(combined.select_indices(picked.iter().copied(), picked.len())),
                 codomain: Box::new(merged_rows(
                     l_codomain,
                     r_codomain,
@@ -4075,7 +4094,7 @@ fn gathered_rows(left: &Tile, right: &Tile, order: &[RowSource]) -> Tile {
 /// holds one value per row. A level beneath is its own append's to check.
 fn columns_whole_or_absent(tile: &Tile, rows: usize) -> bool {
     match tile {
-        Tile::Scalar(column) => column.is_empty() || column.len() == rows,
+        column @ Tile::Scalar(_) => column.is_empty() || column.len() == rows,
         Tile::Record { fields, absent } => fields.iter().all(|(name, f)| match absent.get(name) {
             Some(missing) => f.rows() + missing.len() == rows && missing.iter().all(|r| r < rows),
             None => columns_whole_or_absent(f, rows),
@@ -4098,17 +4117,12 @@ fn columns_whole_or_absent(tile: &Tile, rows: usize) -> bool {
 /// is carried by at most one of them: the other delivered that row to grow what sits beside
 /// it in the record and left this column alone. Both carrying it is one position delivered
 /// twice, which the release contract forbids and for which there is no answer.
-fn merged_column(
-    left: &ColumnValue,
-    right: &ColumnValue,
-    order: &[RowSource],
-    settled: &[bool],
-) -> ColumnValue {
+fn merged_column(left: &Tile, right: &Tile, order: &[RowSource], settled: &[bool]) -> Tile {
     if left.is_empty() && right.is_empty() {
         return left.clone();
     }
     let mut combined = left.clone();
-    combined.append(right.clone());
+    combined.append_column(right.clone());
     let offset = left.len();
     // A row whose side carries no column contributes no value, which leaves the result
     // short — the state `valid_over` reports rather than one this can repair.
@@ -4157,9 +4171,9 @@ fn merged_column(
 /// and no ordering between the two runs is assumed — a producer that re-states an enclosing
 /// key delivers its runs interleaved rather than abutting.
 fn matched_keys(
-    l_domain: &ColumnValue,
+    l_domain: &Tile,
     l_run: std::ops::Range<usize>,
-    r_domain: &ColumnValue,
+    r_domain: &Tile,
     r_run: std::ops::Range<usize>,
 ) -> Vec<RowSource> {
     let right: HashMap<Value, usize> = r_run.clone().map(|j| (r_domain.index_at(j), j)).collect();
@@ -4233,7 +4247,7 @@ fn valid_over_settled(
 ) -> bool {
     match tile {
         // A column is there for every row or not yet: it cannot be absent for some rows only.
-        Tile::Scalar(cv) => match cv.is_empty() {
+        cv @ Tile::Scalar(_) => match cv.is_empty() {
             true => !settled.contains(&true) || rows == 0,
             false => cv.len() == rows,
         },
@@ -4476,7 +4490,7 @@ mod tests {
     fn held_values_with_no_level_are_stated_complete() {
         let mut tile = Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::UInts(vec![0, 1]),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
             codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
             domain_predicate: Predicate::point(Value::UInt(5)),
             deleted: BitSet::new(),
@@ -4490,7 +4504,7 @@ mod tests {
             unreachable!()
         };
         let expected = Predicate::point(Value::UInt(5)).union(&Predicate::from_column_value(
-            &ColumnValue::UInts(vec![0, 1]),
+            &Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
         ));
         assert!(
             same_region(domain_predicate, &expected),
@@ -4505,10 +4519,10 @@ mod tests {
         let stated = Predicate::qualified(row.clone(), Predicate::point(Value::UInt(9)));
         let mut tile = Tile::grouped(
             vec![0],
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::DataFunction {
                 row_starts: vec![0],
-                domain: ColumnValue::UInts(vec![0]),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
                 codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
                 domain_predicate: stated.clone(),
                 deleted: BitSet::new(),
@@ -4538,10 +4552,10 @@ mod tests {
     fn held_values_beneath_a_level_are_stated_under_their_rows() {
         let mut tile = Tile::grouped(
             vec![0],
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::DataFunction {
                 row_starts: vec![0],
-                domain: ColumnValue::UInts(vec![0, 1]),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
                 codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
                 domain_predicate: Predicate::False,
                 deleted: BitSet::new(),
@@ -4568,7 +4582,7 @@ mod tests {
             unreachable!()
         };
         let row = Predicate::exactly(&[Value::UInt(7)]);
-        let keys = Predicate::from_column_value(&ColumnValue::UInts(vec![0, 1]));
+        let keys = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
         assert!(
             same_region(inner, &Predicate::qualified(row, keys)),
             "{inner:?}"
@@ -4578,7 +4592,7 @@ mod tests {
     /// Key `0` of a collection stating nothing complete, over `values`.
     fn one_open_key(values: Tile) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(values),
             Predicate::False,
             BitSet::new(),
@@ -4657,7 +4671,7 @@ mod tests {
                 .collect(),
         };
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(record(vec![], vec![21], &[0])),
             Predicate::False,
             BitSet::new(),
@@ -4666,7 +4680,7 @@ mod tests {
         tile.deepest_values_mut()
             .merge(record(vec![10, 11], vec![], &[]));
         let stated = stated_after_held_values(&mut tile);
-        let keys = Predicate::from_column_value(&ColumnValue::UInts(vec![0, 1]));
+        let keys = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
         assert!(same_region(&stated, &keys), "{stated:?}");
     }
 
@@ -4676,10 +4690,10 @@ mod tests {
     #[test]
     fn held_keys_beneath_a_level_are_stated_once_their_scalars_arrive() {
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![7, 8]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![0, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                 Predicate::False,
                 BitSet::new(),
@@ -4694,7 +4708,7 @@ mod tests {
         let under = |row: u64, keys: Vec<u64>| {
             Predicate::qualified(
                 Predicate::exactly(&[Value::UInt(row)]),
-                Predicate::from_column_value(&ColumnValue::UInts(keys)),
+                Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(keys))),
             )
         };
         let expected = under(7, vec![0]).union(&under(8, vec![0, 1]));
@@ -4707,7 +4721,7 @@ mod tests {
     fn two_rows_of_two_keys(deleted: &[usize]) -> Tile {
         Tile::DataFunction {
             row_starts: vec![0, 2],
-            domain: ColumnValue::UInts(vec![0, 1, 0, 1]),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1]))),
             codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 20, 21]))),
             domain_predicate: Predicate::False,
             deleted: deleted.iter().copied().collect(),
@@ -4721,7 +4735,7 @@ mod tests {
         let mut deleted = BitSet::new();
         deleted.insert(1);
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
             Predicate::False,
             deleted,
@@ -4748,7 +4762,7 @@ mod tests {
     #[test]
     fn deleted_keys_guard_names_a_nested_deleted_key_by_its_path() {
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(two_rows_of_two_keys(&[1])),
             Predicate::False,
             BitSet::new(),
@@ -4765,10 +4779,10 @@ mod tests {
     /// One enclosing row's group, for a collection of collections.
     fn one_group(row: u64, inner: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
-            ColumnValue::from_uints(vec![row]),
+            Tile::from_uints(vec![row]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(inner),
+                Tile::from_uints(inner),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                 Predicate::True,
                 BitSet::new(),
@@ -4803,20 +4817,20 @@ mod tests {
         }
         let c = Tile::grouped(
             c_starts,
-            ColumnValue::from_uints(c_keys),
+            Tile::from_uints(c_keys),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             Predicate::False,
             BitSet::new(),
         );
         let b = Tile::grouped(
             b_starts,
-            ColumnValue::from_uints(b_keys),
+            Tile::from_uints(b_keys),
             Box::new(c),
             Predicate::False,
             BitSet::new(),
         );
         Tile::data_function(
-            ColumnValue::from_uints(groups.iter().map(|(k, _)| *k).collect()),
+            Tile::from_uints(groups.iter().map(|(k, _)| *k).collect()),
             Box::new(b),
             outer_pred,
             BitSet::new(),
@@ -4846,7 +4860,7 @@ mod tests {
                 vec![0, 2, 3],
                 vec![1, 2, 3, 3, 9],
                 vec![10, 20, 30, 31, 90],
-                Predicate::from_column_value(&ColumnValue::UInts(vec![0, 2])),
+                Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 2]))),
             )
         };
         let keys_left = |guard: TileGuard| {
@@ -4866,7 +4880,7 @@ mod tests {
         // Part of what lies beneath every key, though it empties key 0.
         assert_eq!(
             keys_left(codomain(Predicate::at_or_below(Value::UInt(5)))),
-            ColumnValue::UInts(vec![0, 1, 2])
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])))
         );
         // Everything beneath key 0.
         assert_eq!(
@@ -4874,12 +4888,12 @@ mod tests {
                 Predicate::point(Value::UInt(0)),
                 Predicate::True
             ))),
-            ColumnValue::UInts(vec![1, 2])
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![1, 2])))
         );
         // Everything beneath every key.
         assert_eq!(
             keys_left(codomain(Predicate::True)),
-            ColumnValue::UInts(vec![])
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![])))
         );
     }
 
@@ -4897,7 +4911,7 @@ mod tests {
     /// One row's group taken out as a collection of its own.
     fn group(keys: Vec<u64>, values: Vec<i64>, stated: Predicate) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(keys),
+            Tile::Scalar(ColumnValue::UInts(keys)),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             stated,
             BitSet::new(),
@@ -4909,10 +4923,10 @@ mod tests {
     #[test]
     fn the_path_to_a_key_is_the_one_paths_at_gives() {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 2],
-                ColumnValue::Ints(vec![10, 20, 30, 40]),
+                Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 7, 8]))),
                 Predicate::True,
                 BitSet::new(),
@@ -4956,11 +4970,14 @@ mod tests {
         let levels = rebuilt.key_levels();
         assert_eq!(
             *levels[0].1,
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             "the rows stand"
         );
         assert_eq!(*levels[1].0, vec![0, 1]);
-        assert_eq!(*levels[1].1, ColumnValue::UInts(vec![5, 6, 7]));
+        assert_eq!(
+            *levels[1].1,
+            Tile::Scalar(ColumnValue::UInts(vec![5, 6, 7]))
+        );
         let Tile::DataFunction {
             domain_predicate: stated,
             ..
@@ -4987,7 +5004,7 @@ mod tests {
         let empty = two_level_uint_int(vec![], vec![], vec![], vec![], Predicate::False);
         let level = Tile::grouped(
             Vec::new(),
-            ColumnValue::UInts(Vec::new()),
+            Tile::Scalar(ColumnValue::UInts(Vec::new())),
             Box::new(Tile::Scalar(ColumnValue::Ints(Vec::new()))),
             Predicate::True,
             BitSet::new(),
@@ -5007,7 +5024,7 @@ mod tests {
         let uint = Extent::Base(BaseType::UInt);
         let out = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint, Tiling::Scalar(Extent::Base(BaseType::Int))),
+            Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         let rebuilt = empty.per_group(&out, CurryLevel::new(1), &mut |row| {
             unreachable!("no row {row} to rebuild")
@@ -5040,7 +5057,7 @@ mod tests {
         }
         // Keys that are not a run, and keys of other types.
         let sparse = Tile::data_function(
-            ColumnValue::UInts(vec![7, 3, 4, 0, 9]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 3, 4, 0, 9])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5]))),
             Predicate::False,
             BitSet::new(),
@@ -5050,7 +5067,7 @@ mod tests {
             &by_paths(&sparse, CurryLevel::OUTERMOST)
         ));
         let words = Tile::data_function(
-            ColumnValue::strings(&["b", "a", "c"]),
+            Tile::strings(&["b", "a", "c"]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::False,
             BitSet::new(),
@@ -5082,13 +5099,13 @@ mod tests {
             let (starts_2, keys_2) = level(top.len(), &mut next);
             let (starts_3, keys_3) = level(keys_2.len(), &mut next);
             let tile = Tile::data_function(
-                ColumnValue::UInts(top),
+                Tile::Scalar(ColumnValue::UInts(top)),
                 Box::new(Tile::grouped(
                     starts_2,
-                    ColumnValue::UInts(keys_2),
+                    Tile::Scalar(ColumnValue::UInts(keys_2)),
                     Box::new(Tile::grouped(
                         starts_3.clone(),
-                        ColumnValue::UInts(keys_3.clone()),
+                        Tile::Scalar(ColumnValue::UInts(keys_3.clone())),
                         Box::new(Tile::Scalar(ColumnValue::Ints(vec![0; keys_3.len()]))),
                         Predicate::False,
                         BitSet::new(),
@@ -5118,7 +5135,7 @@ mod tests {
     #[test]
     fn paths_predicate_of_a_tile_without_keys_admits_nothing() {
         let empty = Tile::data_function(
-            ColumnValue::UInts(vec![]),
+            Tile::Scalar(ColumnValue::UInts(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::False,
             BitSet::new(),
@@ -5243,15 +5260,18 @@ mod tests {
     fn union_keyed(outer_pred: Predicate) -> (Tile, Tiling) {
         use crate::ccl::{BaseType, TagMap};
         use crate::interpreter::Extent;
-        let domain = ColumnValue::positional_union(
+        let domain = Tile::positional_union(
             &[0, 0],
-            vec![ColumnValue::UInts(vec![0, 1]), ColumnValue::UInts(vec![])],
+            vec![
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
+            ],
         );
         let tile = Tile::data_function(
             domain,
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::from_uints(vec![10, 20]),
+                Tile::from_uints(vec![10, 20]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
                 Predicate::False,
                 BitSet::new(),
@@ -5262,7 +5282,7 @@ mod tests {
         let uint = Extent::Base(BaseType::UInt);
         let tiling = Tiling::data_function(
             Extent::Union(TagMap::from_positional(vec![uint.clone(), uint.clone()])),
-            Tiling::data_function(uint, Tiling::Scalar(Extent::Base(BaseType::Int))),
+            Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
         );
         (tile, tiling)
     }
@@ -5289,10 +5309,10 @@ mod tests {
     fn an_empty_column_under_a_settled_key_is_invalid_by_its_path() {
         let tile = |inner_statement: Predicate| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::from_uints(vec![0]),
+            domain: Box::new(Tile::from_uints(vec![0])),
             codomain: Box::new(Tile::DataFunction {
                 row_starts: vec![0],
-                domain: ColumnValue::from_uints(vec![5]),
+                domain: Box::new(Tile::from_uints(vec![5])),
                 codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                 domain_predicate: inner_statement,
                 deleted: BitSet::new(),
@@ -5567,13 +5587,13 @@ mod tests {
         }
         let b = Tile::grouped(
             starts,
-            ColumnValue::from_uints(inner_keys),
+            Tile::from_uints(inner_keys),
             Box::new(Tile::Scalar(ColumnValue::Ints(inner_values))),
             inner_pred,
             BitSet::new(),
         );
         Tile::data_function(
-            ColumnValue::from_uints(groups.iter().map(|(k, _, _)| *k).collect()),
+            Tile::from_uints(groups.iter().map(|(k, _, _)| *k).collect()),
             Box::new(Tile::record(HashMap::from([
                 (
                     "n".into(),
@@ -5596,7 +5616,7 @@ mod tests {
         let Tile::Record { fields, .. } = codomain.as_ref() else {
             panic!("expected a record codomain, got {codomain:?}");
         };
-        let Tile::Scalar(n) = &fields["n"] else {
+        let n @ Tile::Scalar(_) = &fields["n"] else {
             panic!("expected a scalar at `n`, got {:?}", fields["n"]);
         };
         let Tile::DataFunction {
@@ -5605,10 +5625,10 @@ mod tests {
         else {
             panic!("expected a collection at `xs`, got {:?}", fields["xs"]);
         };
-        let Tile::Scalar(values) = codomain.as_ref() else {
+        let values @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("expected scalar values under `xs`, got {codomain:?}");
         };
-        let column = |c: &ColumnValue| (0..c.len()).map(|i| c.index_at(i)).collect::<Vec<_>>();
+        let column = |c: &Tile| (0..c.len()).map(|i| c.index_at(i)).collect::<Vec<_>>();
         (column(n), column(domain), column(values))
     }
 
@@ -5719,7 +5739,7 @@ mod tests {
         // Built as a literal: the constructor would refuse it.
         let overfull = Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::from_uints(vec![0, 1]),
+            domain: Box::new(Tile::from_uints(vec![0, 1])),
             codomain: Box::new(Tile::Record {
                 fields: HashMap::from([
                     ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
@@ -5797,10 +5817,10 @@ mod tests {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let from_three = Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2)));
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![3, 4, 3]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4, 3])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 40, 31]))),
                 Predicate::qualified(point(0), from_three),
                 BitSet::new(),
@@ -5835,13 +5855,13 @@ mod tests {
         let from_five = Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4)));
         // Row 0 holds keys 3 and 4 at level 1, each over a group still open at level 2.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![3, 4]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::UInts(vec![0, 0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 40]))),
                     Predicate::False,
                     BitSet::new(),
@@ -5880,10 +5900,10 @@ mod tests {
         // Rows 4 and 5 are held and whole; rows 1 to 3 hold nothing, and their keys from 3 are
         // stated complete.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![4, 5]),
+            Tile::Scalar(ColumnValue::UInts(vec![4, 5])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![3, 4]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![40, 50]))),
                 Predicate::qualified(Predicate::True.minus(&rows(0, 3)), from_three).union(
                     &Predicate::qualified(four_and_five.clone(), Predicate::True),
@@ -5913,10 +5933,10 @@ mod tests {
     fn a_prefix_tile_names_a_statement_beneath_a_row_not_held() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                 Predicate::qualified(point(1), Predicate::True),
                 BitSet::new(),
@@ -5940,13 +5960,13 @@ mod tests {
     fn a_statement_two_levels_down_is_named_as_it_is_spelled() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![3]),
+                Tile::Scalar(ColumnValue::UInts(vec![3])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(vec![0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                     Predicate::qualified(Predicate::qualified(point(0), point(5)), Predicate::True)
                         .union(&Predicate::qualified(point(7), Predicate::True)),
@@ -6112,17 +6132,17 @@ mod tests {
             )
         };
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::record(HashMap::from([
                     ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
                     (
                         "_1".into(),
                         Tile::grouped(
                             vec![0],
-                            ColumnValue::from_uints(vec![0, 1]),
+                            Tile::from_uints(vec![0, 1]),
                             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
                             Predicate::qualified(at(0, 0), Predicate::True),
                             BitSet::new(),
@@ -6202,7 +6222,7 @@ mod tests {
             "the record is `K`'s element, so `K` is the innermost level"
         );
         let nested = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(record_between_levels(
                 &[(0, Some(1), &[(100, 10)])],
                 Predicate::False,
@@ -6223,7 +6243,7 @@ mod tests {
     #[test]
     fn holds_a_level_looks_through_a_record_and_stops_at_an_aggregation() {
         let collection = Tile::data_function(
-            ColumnValue::from_uints(vec![100]),
+            Tile::from_uints(vec![100]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
             Predicate::False,
             BitSet::new(),
@@ -6248,7 +6268,7 @@ mod tests {
             !Tile::Aggregation {
                 kind: AggregateKind::Sole,
                 accumulator: Box::new(collection),
-                terminal: ColumnValue::Bools(vec![false; 1]),
+                terminal: Box::new(Tile::Scalar(ColumnValue::Bools(vec![false; 1]))),
             }
             .holds_a_level(),
             "an aggregation carries its own completeness, so it answers for what it holds"
@@ -6287,7 +6307,7 @@ mod tests {
     #[test]
     fn compacting_reaches_a_record_field() {
         let mut field = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
             Predicate::False,
             BitSet::new(),
@@ -6322,7 +6342,7 @@ mod tests {
     fn compacting_reaches_a_sole_accumulator() {
         let mut accumulator = Tile::grouped(
             vec![0, 2],
-            ColumnValue::from_uints(vec![100, 101, 200]),
+            Tile::from_uints(vec![100, 101, 200]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::False,
             BitSet::new(),
@@ -6333,7 +6353,7 @@ mod tests {
         let mut tile = Tile::Aggregation {
             kind: AggregateKind::Sole,
             accumulator: Box::new(accumulator),
-            terminal: ColumnValue::Bools(vec![false; 2]),
+            terminal: Box::new(Tile::Scalar(ColumnValue::Bools(vec![false; 2]))),
         };
         tile.compact();
 
@@ -6443,7 +6463,7 @@ mod tests {
     fn a_repeated_scalar_key_is_reported_not_folded() {
         let leaf = |v: i64| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![v]))),
                 Predicate::False,
                 BitSet::new(),
@@ -6464,7 +6484,7 @@ mod tests {
     #[test]
     fn tile_function_true_predicate_is_terminal() {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1]),
+            Tile::Scalar(ColumnValue::Ints(vec![1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))),
             Predicate::True,
             BitSet::new(),
@@ -6477,13 +6497,13 @@ mod tests {
     #[test]
     fn held_keys_with_whole_values_close_a_unit_domain_only() {
         // Each held key holds the list `[1, 2]`, stated whole.
-        let held = |domain: ColumnValue| {
+        let held = |domain: Tile| {
             let rows = domain.len();
             Tile::data_function(
                 domain,
                 Box::new(Tile::grouped(
                     (0..rows).map(|row| 2 * row).collect(),
-                    ColumnValue::UInts([0, 1].repeat(rows)),
+                    Tile::Scalar(ColumnValue::UInts([0, 1].repeat(rows))),
                     Box::new(Tile::Scalar(ColumnValue::Ints([1, 2].repeat(rows)))),
                     Predicate::True,
                     BitSet::new(),
@@ -6492,16 +6512,16 @@ mod tests {
                 BitSet::new(),
             )
         };
-        assert!(held(ColumnValue::Units(1)).is_terminal());
-        assert!(held(ColumnValue::Bools(vec![false, true])).is_terminal());
-        assert!(!held(ColumnValue::Bools(vec![true])).is_terminal());
-        assert!(!held(ColumnValue::Ints(vec![7])).is_terminal());
+        assert!(held(Tile::Scalar(ColumnValue::Units(1))).is_terminal());
+        assert!(held(Tile::Scalar(ColumnValue::Bools(vec![false, true]))).is_terminal());
+        assert!(!held(Tile::Scalar(ColumnValue::Bools(vec![true]))).is_terminal());
+        assert!(!held(Tile::Scalar(ColumnValue::Ints(vec![7]))).is_terminal());
     }
 
     #[test]
     fn tile_function_false_predicate_not_terminal() {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![]),
+            Tile::Scalar(ColumnValue::Ints(vec![])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::False,
             BitSet::new(),
@@ -6512,10 +6532,10 @@ mod tests {
     #[test]
     fn tile_lookup_function_true_predicate_is_terminal() {
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![]),
+            Tile::Scalar(ColumnValue::UInts(vec![])),
             Box::new(Tile::grouped(
                 vec![],
-                ColumnValue::UInts(vec![]),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![]))),
                 Predicate::False,
                 BitSet::new(),
@@ -6531,7 +6551,7 @@ mod tests {
     /// A one-level function tile mapping `domain` ints to `codomain` ints.
     fn fn_int(domain: Vec<i64>, codomain: Vec<i64>, pred: Predicate) -> Tile {
         Tile::data_function(
-            ColumnValue::Ints(domain),
+            Tile::Scalar(ColumnValue::Ints(domain)),
             Box::new(Tile::Scalar(ColumnValue::Ints(codomain))),
             pred,
             BitSet::new(),
@@ -6547,10 +6567,10 @@ mod tests {
         pred: Predicate,
     ) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(d1),
+            Tile::Scalar(ColumnValue::UInts(d1)),
             Box::new(Tile::grouped(
                 offsets,
-                ColumnValue::UInts(d2),
+                Tile::Scalar(ColumnValue::UInts(d2)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(cod))),
                 Predicate::False,
                 BitSet::new(),
@@ -6589,7 +6609,7 @@ mod tests {
         let mismatched = Tile::DataFunction {
             // One row above, two rows inside the component.
             row_starts: vec![0],
-            domain: ColumnValue::UInts(vec![0]),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
             codomain,
             domain_predicate: Predicate::True,
             deleted: BitSet::new(),
@@ -6629,7 +6649,7 @@ mod tests {
         assert_eq!(*row_starts, vec![0], "one row survives");
         assert_eq!(
             *domain,
-            ColumnValue::UInts(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
             "with its whole group, and row 1's element gone"
         );
         assert_eq!(**inner, Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
@@ -6663,13 +6683,13 @@ mod tests {
     #[test]
     fn to_guard_names_the_innermost_keys_one_codomain_per_level() {
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![10, 11]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 11])),
                 Box::new(Tile::grouped(
                     vec![0, 2],
-                    ColumnValue::UInts(vec![100, 101, 102, 103]),
+                    Tile::Scalar(ColumnValue::UInts(vec![100, 101, 102, 103])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
                     // Every group open, so every innermost key is named.
                     Predicate::False,
@@ -6721,16 +6741,14 @@ mod tests {
 
     /// Two keys per parent, so a level is built without the test restating the layout.
     fn two_keys_per_parent(codomain: Tile) -> Tile {
-        let Tile::Scalar(values) = codomain else {
+        let values @ Tile::Scalar(_) = codomain else {
             unreachable!("the test tiles carry scalar codomains")
         };
         let rows = values.len();
         Tile::grouped(
             (0..rows).map(|r| r * 2).collect(),
-            ColumnValue::uints_from_rows((0..rows * 2).map(|i| i % 2)),
-            Box::new(Tile::Scalar(
-                values.select_indices((0..rows * 2).map(|i| i / 2), rows * 2),
-            )),
+            Tile::uints_from_rows((0..rows * 2).map(|i| i % 2)),
+            Box::new(values.select_indices((0..rows * 2).map(|i| i / 2), rows * 2)),
             Predicate::False,
             BitSet::new(),
         )
@@ -6742,9 +6760,12 @@ mod tests {
             fn_int(vec![7, 8], vec![70, 80], Predicate::False).append_level(two_keys_per_parent);
         let levels = appended.key_levels();
         assert_eq!(levels.len(), 2, "the input's keys are the level above");
-        assert_eq!(*levels[0].1, ColumnValue::Ints(vec![7, 8]));
+        assert_eq!(*levels[0].1, Tile::Scalar(ColumnValue::Ints(vec![7, 8])));
         assert_eq!(*levels[1].0, vec![0, 2]);
-        assert_eq!(*levels[1].1, ColumnValue::UInts(vec![0, 1, 0, 1]));
+        assert_eq!(
+            *levels[1].1,
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1]))
+        );
     }
 
     #[test]
@@ -6764,7 +6785,7 @@ mod tests {
         let mut row_gone = BitSet::new();
         row_gone.insert(1);
         let one_level = Tile::data_function(
-            ColumnValue::Ints(vec![7, 8]),
+            Tile::Scalar(ColumnValue::Ints(vec![7, 8])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![70, 80]))),
             Predicate::False,
             row_gone.clone(),
@@ -6845,13 +6866,13 @@ mod tests {
     #[test]
     fn append_level_gives_a_parent_with_no_keys_two_equal_starts() {
         let empty_middle = |codomain: Tile| {
-            let Tile::Scalar(values) = codomain else {
+            let values @ Tile::Scalar(_) = codomain else {
                 unreachable!("the test tile carries a scalar codomain")
             };
             Tile::grouped(
                 vec![0, 1, 1],
-                ColumnValue::UInts(vec![0, 0]),
-                Box::new(Tile::Scalar(values.select_indices([0, 2].into_iter(), 2))),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
+                Box::new(values.select_indices([0, 2].into_iter(), 2)),
                 Predicate::False,
                 BitSet::new(),
             )
@@ -6897,13 +6918,13 @@ mod tests {
         values: Vec<i64>,
     ) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(a),
+            Tile::Scalar(ColumnValue::UInts(a)),
             Box::new(Tile::grouped(
                 b_starts,
-                ColumnValue::UInts(b),
+                Tile::Scalar(ColumnValue::UInts(b)),
                 Box::new(Tile::grouped(
                     c_starts,
-                    ColumnValue::UInts(c),
+                    Tile::Scalar(ColumnValue::UInts(c)),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                     Predicate::False,
                     BitSet::new(),
@@ -7027,10 +7048,10 @@ mod tests {
     #[test]
     fn cell_count_counts_every_level_and_its_values() {
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![3, 4, 5]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4, 5])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 40, 50]))),
                 Predicate::True,
                 BitSet::new(),
@@ -7053,12 +7074,12 @@ mod tests {
         };
         let open_row = under(1, Predicate::below(Value::UInt(5)));
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(HashMap::from([(
                 tuple_field(0),
                 Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::UInts(vec![3, 4]),
+                    Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 40]))),
                     under(0, Predicate::True).union(&open_row),
                     BitSet::new(),
@@ -7147,7 +7168,10 @@ mod tests {
         else {
             panic!("expected a function tile");
         };
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 2]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2])))
+        );
         assert_eq!(
             *codomain,
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20])))
@@ -7156,8 +7180,8 @@ mod tests {
 
     #[test]
     fn merge_function_unions_predicates() {
-        let p1 = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
-        let p2 = Predicate::from_column_value(&ColumnValue::Ints(vec![2]));
+        let p1 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
+        let p2 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![2])));
         let mut tile = fn_int(vec![1], vec![10], p1.clone());
         tile.merge(fn_int(vec![2], vec![20], p2.clone()));
         let Tile::DataFunction {
@@ -7207,7 +7231,7 @@ mod tests {
             state: Box::new(Tile::record(HashMap::from([(
                 "acc".into(),
                 Tile::data_function(
-                    ColumnValue::UInts(vec![0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
                     Predicate::False,
                     BitSet::new(),
@@ -7217,8 +7241,8 @@ mod tests {
                 "acc".into(),
                 Tile::Scalar(ColumnValue::Ints(vec![0])),
             )]))),
-            decided: Box::new(one_row_decided(ColumnValue::UInts(vec![0]))),
-            frontier: Box::new(one_row_decided(ColumnValue::UInts(vec![]))),
+            decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![0])))),
+            frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![])))),
             closures: StoreClosures::uniform(false),
         };
         let mut tile = store();
@@ -7301,7 +7325,7 @@ mod tests {
 
     #[test]
     fn to_guard_one_level_wraps_domain_predicate() {
-        let pred = Predicate::from_column_value(&ColumnValue::Ints(vec![1, 2]));
+        let pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
         let tile = fn_int(vec![1, 2], vec![10, 20], pred.clone());
         assert_eq!(
             tile.to_guard(),
@@ -7313,7 +7337,8 @@ mod tests {
     /// nothing else held.
     #[test]
     fn to_guard_one_level_names_the_held_keys_the_statement_leaves_out() {
-        let ints = |keys: Vec<i64>| Predicate::from_column_value(&ColumnValue::Ints(keys));
+        let ints =
+            |keys: Vec<i64>| Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(keys)));
         for statement in [Predicate::False, ints(vec![2]), ints(vec![2, 7])] {
             let tile = fn_int(vec![1, 2, 3], vec![10, 20, 30], statement.clone());
             let TileGuard::Function(FunctionGuard::Domain(named)) = tile.to_guard() else {
@@ -7427,10 +7452,10 @@ mod tests {
             Predicate::at_or_below(Value::UInt(3)),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 110]))),
                 beneath,
                 BitSet::new(),
@@ -7453,15 +7478,15 @@ mod tests {
             Predicate::at_or_below(Value::UInt(1)),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 // The last middle key's group holds a prefix of its own, `[0, 1]`, which a
                 // staircase through it would name.
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::UInts(vec![0, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
                     Predicate::False,
                     BitSet::new(),
@@ -7483,10 +7508,10 @@ mod tests {
     fn open_group_stating(held: Vec<u64>, statement: Predicate) -> Tile {
         let values = (0..held.len() as i64).collect();
         Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(held),
+                Tile::Scalar(ColumnValue::UInts(held)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                 Predicate::qualified(Predicate::exactly(&[Value::UInt(0)]), statement),
                 BitSet::new(),
@@ -7497,7 +7522,7 @@ mod tests {
     }
 
     fn uints(keys: &[u64]) -> Predicate {
-        Predicate::from_column_value(&ColumnValue::UInts(keys.to_vec()))
+        Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(keys.to_vec())))
     }
 
     /// The paths `[0..4, 0..8]` that `guard` covers, as `(outer, inner)` pairs.
@@ -7558,13 +7583,13 @@ mod tests {
     fn to_guard_keeps_statement_arms_at_their_levels_through_two_levels() {
         let at = |path: &[u64]| -> Vec<Value> { path.iter().map(|k| Value::UInt(*k)).collect() };
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::UInts(vec![0, 0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
                     Predicate::qualified(Predicate::exactly(&at(&[0, 1])), uints(&[0, 4])),
                     BitSet::new(),
@@ -7595,10 +7620,10 @@ mod tests {
         let mut deleted = BitSet::new();
         deleted.insert(1);
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 110, 200, 210]))),
                 Predicate::False,
                 BitSet::new(),
@@ -7621,7 +7646,7 @@ mod tests {
             vec![0, 2, 4],
             vec![10, 11, 10, 11, 10, 11],
             vec![100, 110, 200, 210, 300, 310],
-            Predicate::from_column_value(&ColumnValue::UInts(vec![0, 2])),
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 2]))),
         );
         let TileGuard::Or(arms) = tile.to_guard() else {
             panic!("expected an Or over the two halves")
@@ -7658,12 +7683,13 @@ mod tests {
             starts.push(members.len());
             members.extend([group, group + 64]);
         }
-        let complete = Predicate::from_column_value(&ColumnValue::UInts((0..128).collect()));
+        let complete =
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts((0..128).collect())));
         let tile = Tile::data_function(
-            ColumnValue::Ints((0..64).collect()),
+            Tile::Scalar(ColumnValue::Ints((0..64).collect())),
             Box::new(Tile::grouped(
                 starts,
-                ColumnValue::UInts(members),
+                Tile::Scalar(ColumnValue::UInts(members)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; 128]))),
                 complete.clone(),
                 BitSet::new(),
@@ -7682,9 +7708,9 @@ mod tests {
     #[test]
     fn to_guard_grouped_members_match_held_keys_and_completion_statements() {
         let keys = |mask: u64| {
-            Predicate::from_column_value(&ColumnValue::UInts(
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
                 (0..6).filter(|key| mask & (1 << key) != 0).collect(),
-            ))
+            )))
         };
         let mut rng = Lcg(47);
         for _ in 0..200 {
@@ -7703,13 +7729,13 @@ mod tests {
             let deleted = (0..members.len()).filter(|_| rng.next(3) == 0).collect();
             let inner = Tile::grouped(
                 starts,
-                ColumnValue::UInts(members.clone()),
+                Tile::Scalar(ColumnValue::UInts(members.clone())),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; members.len()]))),
                 Predicate::union_all(statements),
                 deleted,
             );
             let tile = Tile::data_function(
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Box::new(inner),
                 keys(whole_groups),
                 BitSet::new(),
@@ -7780,13 +7806,13 @@ mod tests {
     fn to_guard_names_a_statement_two_levels_beneath_no_held_key() {
         let at = |path: &[u64]| -> Vec<Value> { path.iter().map(|k| Value::UInt(*k)).collect() };
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![]),
+            Tile::Scalar(ColumnValue::UInts(vec![])),
             Box::new(Tile::grouped(
                 vec![],
-                ColumnValue::UInts(vec![]),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
                 Box::new(Tile::grouped(
                     vec![],
-                    ColumnValue::UInts(vec![]),
+                    Tile::Scalar(ColumnValue::UInts(vec![])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                     Predicate::qualified(Predicate::exactly(&at(&[1, 7])), uints(&[2])),
                     BitSet::new(),
@@ -7809,12 +7835,12 @@ mod tests {
     fn to_guard_names_a_statement_in_a_record_field_beneath_a_key_not_held() {
         let at = |path: &[u64]| -> Vec<Value> { path.iter().map(|k| Value::UInt(*k)).collect() };
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::record(HashMap::from([(
                 "xs".into(),
                 Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(vec![]),
+                    Tile::Scalar(ColumnValue::UInts(vec![])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                     Predicate::qualified(Predicate::exactly(&at(&[1])), uints(&[5])),
                     BitSet::new(),
@@ -7875,7 +7901,7 @@ mod tests {
                     rows: some_rows,
                     tile: Tile::grouped(
                         starts,
-                        ColumnValue::from_uints(keys),
+                        Tile::from_uints(keys),
                         Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                         if whole {
                             Predicate::True
@@ -7938,10 +7964,10 @@ mod tests {
     fn a_union_whose_nested_collection_arm_holds_no_row_is_releasable() {
         let groups = Tile::grouped(
             Vec::new(),
-            ColumnValue::from_uints(Vec::new()),
+            Tile::from_uints(Vec::new()),
             Box::new(Tile::grouped(
                 Vec::new(),
-                ColumnValue::from_uints(Vec::new()),
+                Tile::from_uints(Vec::new()),
                 Box::new(Tile::Scalar(ColumnValue::Ints(Vec::new()))),
                 Predicate::False,
                 BitSet::new(),
@@ -7983,7 +8009,7 @@ mod tests {
     fn a_union_payload_grows_under_a_repeated_key() {
         let keyed = |payload: Tile| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(payload),
                 Predicate::False,
                 BitSet::new(),
@@ -7998,7 +8024,7 @@ mod tests {
                 .unwrap();
             some.tile = Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![key]),
+                Tile::from_uints(vec![key]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![value]))),
                 Predicate::False,
                 BitSet::new(),
@@ -8018,7 +8044,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &arm.tile else {
             panic!("the payload is a level")
         };
-        assert_eq!(domain, &ColumnValue::from_uints(vec![0, 1]));
+        assert_eq!(domain.as_ref(), &Tile::from_uints(vec![0, 1]));
     }
 
     // ── Tile::remove_guarded ──────────────────────────────────────────────────
@@ -8040,7 +8066,7 @@ mod tests {
     #[test]
     fn remove_guarded_one_level_removes_matching_entries() {
         // Logically removes domain value 1 (index 0); physical arrays are unchanged.
-        let pred = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
+        let pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let mut tile = fn_int(vec![1, 2], vec![10, 20], Predicate::True);
         tile.remove_guarded(TileGuard::Function(FunctionGuard::Domain(pred)));
         let Tile::DataFunction {
@@ -8053,7 +8079,10 @@ mod tests {
             panic!("expected a collection tile");
         };
         // Physical arrays are unchanged.
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 2]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2])))
+        );
         assert_eq!(
             *codomain,
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20])))
@@ -8083,7 +8112,7 @@ mod tests {
             vec![100, 110, 120],
             Predicate::False,
         );
-        let pred = Predicate::from_column_value(&ColumnValue::UInts(vec![11]));
+        let pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![11])));
         tile.remove_guarded(inner_release_guard(pred));
         let Tile::DataFunction {
             codomain: groups, ..
@@ -8101,7 +8130,10 @@ mod tests {
             panic!("expected a collection of collections");
         };
         // Physical arrays unchanged.
-        assert_eq!(*domain, ColumnValue::UInts(vec![10, 11, 12]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![10, 11, 12])))
+        );
         assert_eq!(
             **codomain,
             Tile::Scalar(ColumnValue::Ints(vec![100, 110, 120]))
@@ -8123,7 +8155,7 @@ mod tests {
             vec![100, 110, 120],
             Predicate::False,
         );
-        let pred = Predicate::from_column_value(&ColumnValue::UInts(vec![10, 11]));
+        let pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![10, 11])));
         tile.remove_guarded(inner_release_guard(pred));
         let Tile::DataFunction {
             codomain: groups, ..
@@ -8152,7 +8184,7 @@ mod tests {
             vec![100, 110, 120],
             Predicate::False,
         );
-        let pred = Predicate::from_column_value(&ColumnValue::UInts(vec![0]));
+        let pred = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0])));
         tile.remove_guarded(TileGuard::Function(FunctionGuard::Domain(pred)));
         let Tile::DataFunction {
             deleted,
@@ -8181,7 +8213,11 @@ mod tests {
         else {
             panic!("expected a collection");
         };
-        assert_eq!(*domain, ColumnValue::UInts(vec![1]), "group 0 is gone");
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![1]))),
+            "group 0 is gone"
+        );
         let Tile::DataFunction {
             row_starts,
             domain: inner_keys,
@@ -8192,7 +8228,7 @@ mod tests {
         };
         assert_eq!(
             *inner_keys,
-            ColumnValue::UInts(vec![12]),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![12]))),
             "with its entries"
         );
         assert_eq!(*row_starts, vec![0]);
@@ -8449,16 +8485,16 @@ mod tests {
         Tile::Aggregation {
             kind: AggregateKind::Sum,
             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(acc))),
-            terminal: ColumnValue::Bools(vec![true; rows]),
+            terminal: Box::new(Tile::Scalar(ColumnValue::Bools(vec![true; rows]))),
         }
     }
 
     /// The accumulator column of the aggregation at `level`.
-    fn accumulated(tile: &Tile, level: usize) -> ColumnValue {
+    fn accumulated(tile: &Tile, level: usize) -> Tile {
         let Tile::Aggregation { accumulator, .. } = tile.values_at(CurryLevel::new(level)) else {
             panic!("expected an aggregation at level {level}: {tile:?}");
         };
-        let Tile::Scalar(column) = accumulator.as_ref() else {
+        let column @ Tile::Scalar(_) = accumulator.as_ref() else {
             panic!("expected a column accumulator: {accumulator:?}");
         };
         column.clone()
@@ -8469,19 +8505,22 @@ mod tests {
     #[test]
     fn merging_new_keys_over_aggregations_keeps_one_accumulator_each() {
         let mut tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(sums(vec![10, 20])),
             Predicate::False,
             BitSet::new(),
         );
         tile.merge(Tile::data_function(
-            ColumnValue::from_uints(vec![2]),
+            Tile::from_uints(vec![2]),
             Box::new(sums(vec![30])),
             Predicate::False,
             BitSet::new(),
         ));
         assert!(validate_tile(&tile), "{tile:?}");
-        assert_eq!(accumulated(&tile, 1), ColumnValue::Ints(vec![10, 20, 30]));
+        assert_eq!(
+            accumulated(&tile, 1),
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))
+        );
     }
 
     /// Two outer keys both grown: the inner keys interleave the two sides, `0`'s old and
@@ -8490,10 +8529,10 @@ mod tests {
     fn merging_interleaved_rows_over_aggregations_keeps_each_with_its_key() {
         let two_groups = |inner: u64, acc: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::from_uints(vec![inner, inner]),
+                    Tile::from_uints(vec![inner, inner]),
                     Box::new(sums(acc)),
                     Predicate::False,
                     BitSet::new(),
@@ -8515,7 +8554,10 @@ mod tests {
                 vec![Value::UInt(1), Value::UInt(200)],
             ]
         );
-        assert_eq!(accumulated(&tile, 2), ColumnValue::Ints(vec![1, 2, 3, 4]));
+        assert_eq!(
+            accumulated(&tile, 2),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))
+        );
     }
 
     /// An aggregation beside a level the delivery grew is one row both sides delivered, at
@@ -8524,14 +8566,14 @@ mod tests {
     fn a_regrown_key_folds_the_aggregation_beside_it() {
         let keyed = |xs: u64, acc: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::record(HashMap::from([
                     ("agg".into(), sums(acc)),
                     (
                         "xs".into(),
                         Tile::grouped(
                             vec![0, 1],
-                            ColumnValue::from_uints(vec![xs, xs]),
+                            Tile::from_uints(vec![xs, xs]),
                             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                             Predicate::False,
                             BitSet::new(),
@@ -8567,13 +8609,13 @@ mod tests {
     #[should_panic(expected = "neither empty nor one value per row")]
     fn appending_a_value_beside_a_key_without_one_is_refused() {
         let mut tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
             Predicate::False,
             BitSet::new(),
         );
         tile.merge(Tile::data_function(
-            ColumnValue::from_uints(vec![1]),
+            Tile::from_uints(vec![1]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
             Predicate::False,
             BitSet::new(),
@@ -8584,10 +8626,10 @@ mod tests {
     /// beneath, with that level stating `beneath`.
     fn groups_following(beneath: Predicate) -> Tile {
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![3, 4]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 40]))),
                 beneath,
                 BitSet::new(),
@@ -8701,7 +8743,7 @@ mod tests {
     fn a_level_following_no_collection_is_invalid() {
         let flat = |follows: KeysFollow| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::UInts(vec![0, 1]),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
             codomain: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
             domain_predicate: Predicate::False,
             deleted: BitSet::new(),
@@ -8728,10 +8770,10 @@ mod tests {
         tile.restrict_to_paths(CurryLevel::new(1), &Predicate::point(Value::UInt(3)));
         assert!(follows(&tile), "{tile:?}");
         let other = Tile::data_function(
-            ColumnValue::UInts(vec![2]),
+            Tile::Scalar(ColumnValue::UInts(vec![2])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![5]),
+                Tile::Scalar(ColumnValue::UInts(vec![5])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![50]))),
                 Predicate::False,
                 BitSet::new(),
@@ -8740,10 +8782,10 @@ mod tests {
             BitSet::new(),
         );
         let empty = Tile::data_function(
-            ColumnValue::UInts(vec![]),
+            Tile::Scalar(ColumnValue::UInts(vec![])),
             Box::new(Tile::grouped(
                 vec![],
-                ColumnValue::UInts(vec![]),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                 Predicate::False,
                 BitSet::new(),
@@ -8782,10 +8824,10 @@ mod tests {
         let mut in_predicate = through_flag.clone();
         in_predicate.state_derived();
         let not_following = Tile::data_function(
-            ColumnValue::UInts(vec![]),
+            Tile::Scalar(ColumnValue::UInts(vec![])),
             Box::new(Tile::grouped(
                 vec![],
-                ColumnValue::UInts(vec![]),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                 Predicate::False,
                 BitSet::new(),
@@ -8815,10 +8857,10 @@ mod tests {
         // No key at either level, the level beneath stating `beneath`.
         let empty = |follows: KeysFollow, beneath: Predicate| {
             Tile::data_function(
-                ColumnValue::UInts(vec![]),
+                Tile::Scalar(ColumnValue::UInts(vec![])),
                 Box::new(Tile::grouped(
                     vec![],
-                    ColumnValue::UInts(vec![]),
+                    Tile::Scalar(ColumnValue::UInts(vec![])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
                     beneath,
                     BitSet::new(),

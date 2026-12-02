@@ -1,6 +1,7 @@
 //! A sink as a pipeline breaker, for `crate::interpreter::dispatcher::run_program`.
 //! See `src/interpreter/design-dispatcher.md`, "Running a compiled program".
 
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use std::sync::Arc;
@@ -251,7 +252,7 @@ mod tests {
 
     /// A sink breaker over a producer answering `tile`, and its sink.
     fn sink_over(tile: Tile) -> (SinkBreaker, Arc<Counting>) {
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (spy, _, _) = ProjectionSpy::new(tile, tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
@@ -276,10 +277,10 @@ mod tests {
     fn a_collection_is_released_whole_once_every_package_is_consumed() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
             Predicate::True,
             bit_set::BitSet::new(),
@@ -288,7 +289,7 @@ mod tests {
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
         let mut breaker = SinkBreaker::new(producer, sink.clone());
-        let one = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
+        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
         assert!(
@@ -306,7 +307,7 @@ mod tests {
     /// An answer that states nothing complete releases nothing, so the sink is not done.
     #[test]
     fn an_answer_stating_nothing_releases_nothing() {
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (mut breaker, sink) = sink_over(tiling.empty_tile());
         breaker.consume_in_pipeline(
             InputId::ONLY,
@@ -322,12 +323,12 @@ mod tests {
     fn a_sink_is_handed_no_marked_row_and_its_producer_is_released_at_it() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut deleted = bit_set::BitSet::new();
         deleted.insert(1);
         let answer = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
             Predicate::False,
             deleted,
@@ -348,7 +349,11 @@ mod tests {
         else {
             panic!("one collection handed: {handed:?}")
         };
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 3]), "{handed:?}");
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
+            "{handed:?}"
+        );
         assert!(deleted.is_empty(), "{handed:?}");
         let TileGuard::Function(FunctionGuard::Domain(released)) =
             breaker.input_released(InputId::ONLY)
@@ -376,7 +381,7 @@ mod tests {
     fn main_over() -> (SinkBreaker, Arc<Recording>, Arc<RwLock<Tile>>) {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (spy, script) = ProjectionSpy::scripted(input(vec![0], through(0)), tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
@@ -387,7 +392,7 @@ mod tests {
     fn input(keys: Vec<i64>, complete: Predicate) -> Tile {
         let values = keys.iter().map(|key| key * 10).collect();
         Tile::data_function(
-            ColumnValue::Ints(keys),
+            Tile::Scalar(ColumnValue::Ints(keys)),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             complete,
             bit_set::BitSet::new(),
@@ -396,7 +401,7 @@ mod tests {
 
     fn keys(keys: Vec<i64>) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &ColumnValue::Ints(keys),
+            &Tile::Scalar(ColumnValue::Ints(keys)),
         )))
     }
 
@@ -425,11 +430,14 @@ mod tests {
         let handed = sink.0.lock().expect("no hand-off panics");
         handed
             .iter()
-            .map(|tile| match tile {
-                Tile::DataFunction {
-                    domain: ColumnValue::Ints(keys),
-                    ..
-                } => (keys.clone(), tile.is_terminal()),
+            .map(|tile| match &*tile {
+                Tile::DataFunction { domain, .. } => (
+                    match domain.as_ref() {
+                        Tile::Scalar(ColumnValue::Ints(keys)) => keys.clone(),
+                        _ => panic!("expected integer keys"),
+                    },
+                    tile.is_terminal(),
+                ),
                 other => panic!("an answer of keys: {other:?}"),
             })
             .collect()

@@ -806,7 +806,7 @@ pub enum Builtin {
     /// per-arm sub-streams are re-totaled by a **flat** `UnionOperator` (the
     /// tags partition the domain exhaustively).
     ///
-    /// **Restrict and project are one op** because [`crate::interpreter::ColumnValue::Union`]
+    /// **Restrict and project are one op** because [`crate::interpreter::Tile::Union`]
     /// stores each arm against the rows that carry it (see the tile-op docs), so
     /// reading the arm *is* the restriction; there is no separate boolean
     /// `Restrict` step and no tag-discriminating `Predicate`.

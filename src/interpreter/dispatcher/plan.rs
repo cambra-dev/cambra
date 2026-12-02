@@ -3650,7 +3650,7 @@ mod tests {
 
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 6))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let keys = |values: &[u64]| {
             TileGuard::Function(FunctionGuard::Domain(
@@ -3791,7 +3791,7 @@ mod tests {
 
         let source = PipelineId(0);
         let sink = PipelineId(1);
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let tile = Tile::Scalar(ColumnValue::Ints(vec![42]));
         let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);

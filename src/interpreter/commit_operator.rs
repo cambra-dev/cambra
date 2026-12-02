@@ -35,7 +35,7 @@
 //! changelogs, so heterogeneity across ticks needs no encoding of its own.
 //!
 //! A writer's *proposal*, unlike the store, carries its read and write sets as map cells:
-//! each rides a [`map_to_value`] `Value::Function` in a `ColumnValue::Variants` column, so
+//! each rides a [`map_to_value`] `Value::Function` in a `Tile::Variants` column, so
 //! the proposal stream is `step → {snap, reads, writes, pos}` with `reads`/`writes` map-valued.
 //! Their key sets vary from one decision to the next: a write set holds every carry key of
 //! the store consuming it and only the taps that fired, and a read set omits a key the
@@ -622,10 +622,10 @@ fn render_engines_level(
             return empty_engines_tile(tiling, complete, terminal);
         };
         return Tile::data_function(
-            ColumnValue::from_values(enclosing_rows, enclosing),
+            Tile::from_values(enclosing_rows, enclosing),
             Box::new(Tile::grouped(
                 starts,
-                below_keys,
+                *below_keys,
                 below_values,
                 below_pred,
                 below_deleted,
@@ -647,7 +647,7 @@ fn render_engines_level(
         })
         .collect();
     Tile::data_function(
-        ColumnValue::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
+        Tile::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
         Box::new(store_tile(&per_row, store_tiling, terminal)),
         level_complete.clone(),
         BitSet::new(),
@@ -735,17 +735,11 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 seeds.len(),
                 engines.len()
             );
-            seed_fields.insert(
-                key.clone(),
-                Tile::Scalar(ColumnValue::from_values(seeds, &codomain.extent())),
-            );
+            seed_fields.insert(key.clone(), Tile::from_values(seeds, &codomain.extent()));
             let tile = Tile::grouped(
                 starts,
-                ColumnValue::from_values(positions, &domain),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
-                    written,
-                    &codomain.extent(),
-                ))),
+                Tile::from_values(positions, &domain),
+                Box::new(Tile::from_values(written, &codomain.extent())),
                 // A changelog holds every write its engine has committed, so it is complete
                 // exactly where that store has decided.
                 decided_through.clone(),
@@ -1204,7 +1198,7 @@ fn drive_source<R>(
 /// The tiling of a store's seed input: one value, since the store reads every seed whole when it
 /// opens, so a push of any seed names the input whole.
 fn seed_input_tiling() -> Tiling {
-    Tiling::Scalar(Extent::Base(BaseType::Unit))
+    Tiling::cells(Extent::Base(BaseType::Unit))
 }
 
 /// `op`, a store's seed, subscribed in front of `consumer` behind an unplaced entry of the seed
@@ -1894,7 +1888,7 @@ pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
 /// A store's decided positions at `row` of its enclosing level, ascending.
 ///
 /// The positions are the collection's *keys*: a set is a collection holding nothing, so
-/// the values are [`ColumnValue::Units`] and only the keys carry information.
+/// the values are [`Tile::Units`] and only the keys carry information.
 pub fn store_decided_positions(decided: &Tile, row: usize) -> Vec<Position> {
     let Tile::DataFunction { domain, .. } = decided else {
         return Vec::new();
@@ -1917,7 +1911,7 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
     let len = positions.len();
     Tile::grouped(
         starts,
-        ColumnValue::from_values(positions, domain),
+        Tile::from_values(positions, domain),
         Box::new(Tile::Scalar(ColumnValue::Units(len))),
         complete,
         BitSet::new(),
@@ -2053,7 +2047,7 @@ pub(crate) fn read_tiling(position: Extent, value_extent: &Extent) -> Tiling {
 /// The tile for [`read_tiling`]: one value per position, opened to match
 /// [`Tiling::from_extent`].
 pub(crate) fn read_tile(
-    positions: ColumnValue,
+    positions: Tile,
     values: Vec<Value>,
     value_extent: &Extent,
     domain_predicate: Predicate,
@@ -2070,7 +2064,7 @@ pub(crate) fn read_tile(
 
 /// Encode a `Key ⇀ Value` map (a read set, write set, or store delta) as a
 /// `Value::Function` — a collection of `key ↦ value` bindings. This is how a map
-/// rides in a single tile cell: a column of these is a `ColumnValue::Variants`
+/// rides in a single tile cell: a column of these is a `Tile::Variants`
 /// (row-wise, heterogeneous), so per-tick write sets and per-proposal read/write
 /// sets can have *different* key sets without a fixed `Record` extent or a
 /// `DataFunction` CSR layout. The multi-key operator and the E4 proposal
@@ -2345,7 +2339,7 @@ pub fn commit_clock_domain() -> Extent {
 /// The changelog of store key `key`: the commit ticks that wrote it, ascending, against
 /// the values written there. `None` for a tile that is not a store, for a value that is
 /// not a store key, and for a key outside this store's key space.
-fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a ColumnValue, &'a Tile)> {
+fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
     tile.store_changelog(&store_key_name(key)?)
 }
 
@@ -2355,10 +2349,7 @@ fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a ColumnValue, &'a Ti
 /// propose in them, so a compound accumulator materializes its fields into a single record cell
 /// rather than spreading them over a tile. The changelog's values are therefore a column.
 fn changelog_value(values: &Tile, i: usize) -> Value {
-    match values {
-        Tile::Scalar(column) => column.index_at(i),
-        other => panic!("a store key's changelog holds one value per tick; got {other:?}"),
-    }
+    values.index_at(i)
 }
 
 /// Field names of the proposal-stream codomain record. `F_WRITES` is shared with
@@ -2393,11 +2384,11 @@ fn proposal_rows_tiling(
         Tiling::Record(HashMap::from([
             (
                 SmolStr::from(F_SNAP),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
-            (SmolStr::from(F_READS), Tiling::Scalar(map.clone())),
-            (F_WRITES.runtime_key(), Tiling::Scalar(map)),
-            (SmolStr::from(F_POS), Tiling::Scalar(item_positions.clone())),
+            (SmolStr::from(F_READS), Tiling::cells(map.clone())),
+            (F_WRITES.runtime_key(), Tiling::cells(map)),
+            (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
         ])),
     )
 }
@@ -2644,9 +2635,9 @@ struct CommitState {
 /// column, `reads`/`writes` `Variants` map columns, `pos` a column of source
 /// positions): `proposal_stream_tiling` declares it so and the writer renders it to
 /// match, so a missing or non-`Scalar` field is impossible.
-fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a ColumnValue {
+fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile {
     match fields.get(name) {
-        Some(Tile::Scalar(cv)) => cv,
+        Some(cv) if cv.is_complete_column() => cv,
         other => unreachable!(
             "proposal record field {name} is scalar-shaped (the proposal codomain \
              {{snap, reads, writes, pos}} is declared by proposal_stream_tiling); got {other:?}"
@@ -4403,7 +4394,7 @@ impl TileProducer for StoreValueStreamProducer {
             }
         }
         let mut out = read_tile(
-            ColumnValue::from_values(ticks, &Extent::Base(BaseType::UInt)),
+            Tile::from_values(ticks, &Extent::Base(BaseType::UInt)),
             values,
             &self.value_extent,
             domain_predicate.clone(),
@@ -4929,7 +4920,7 @@ impl StoreDenseReadProducer {
         }
         let inner = Tile::grouped(
             starts,
-            ColumnValue::from_values(positions, &self.domain),
+            Tile::from_values(positions, &self.domain),
             // Opened into the shape `read_tiling` declares, as every store read is.
             Box::new(stored_value_tile(folded_values, &self.value_extent)),
             by_frontier
@@ -4947,7 +4938,7 @@ impl StoreDenseReadProducer {
             BitSet::new(),
         );
         let mut tile = Tile::data_function(
-            rows.clone(),
+            *rows.clone(),
             Box::new(inner),
             domain_predicate.clone(),
             BitSet::new(),
@@ -5066,7 +5057,7 @@ impl TileProducer for StoreDenseReadProducer {
                 values.push(v);
             }
         }
-        let positions = ColumnValue::from_values(
+        let positions = Tile::from_values(
             kept.into_iter().map(|p| p.into_value()).collect(),
             &self.domain,
         );
@@ -5488,7 +5479,7 @@ impl DriverWindow {
         if let Some(extent) = &self.item_positions {
             fields.insert(
                 SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-                Tile::Scalar(ColumnValue::from_values(
+                Tile::from_values(
                     self.inner_rows()
                         .map(|row| {
                             row.snapshot_at
@@ -5499,17 +5490,17 @@ impl DriverWindow {
                         })
                         .collect(),
                     &Extent::Base(BaseType::UInt),
-                )),
+                ),
             );
 
             fields.insert(
                 SmolStr::new_static(F_ITEM_POSITION),
-                Tile::Scalar(ColumnValue::from_values(
+                Tile::from_values(
                     self.inner_rows()
                         .map(|r| r.item_position.value().clone())
                         .collect(),
                     extent,
-                )),
+                ),
             );
         }
         let slots = Tile::record(fields);
@@ -5540,7 +5531,7 @@ impl DriverWindow {
             .inner_rows()
             .map(|r| r.position.value().clone())
             .collect();
-        let domain = ColumnValue::from_values(positions, &self.domain);
+        let domain = Tile::from_values(positions, &self.domain);
         // A row is final once it is emitted: it was built from one `(item, frontier)` pair,
         // and a retry at a moved frontier is a fresh position. `push` asserts that by
         // refusing a position at or below the highest already pushed in its row, against a
@@ -5627,7 +5618,7 @@ impl DriverWindow {
             };
             tile = Tile::grouped(
                 std::mem::take(&mut starts[d]),
-                ColumnValue::from_values(std::mem::take(&mut keys[d]), &nested.rows[d]),
+                Tile::from_values(std::mem::take(&mut keys[d]), &nested.rows[d]),
                 Box::new(tile),
                 level_complete,
                 BitSet::new(),
@@ -7453,12 +7444,12 @@ fn body_input_tiling(
     if let Some(extent) = item_positions {
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         fields.insert(
             SmolStr::new_static(F_ITEM_POSITION),
-            Tiling::Scalar(extent.clone()),
+            Tiling::cells(extent.clone()),
         );
     }
     let slots = Tiling::Record(fields);
@@ -7570,7 +7561,7 @@ fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
     let Tile::Record { fields, .. } = codomain.as_ref() else {
         panic!("a transaction driver's row is a record of its slots")
     };
-    let Some(Tile::Scalar(positions)) = fields.get(field) else {
+    let Some(positions @ Tile::Scalar(_)) = fields.get(field) else {
         panic!("a transaction driver's row carries {field}")
     };
     positions.index_at(row)
@@ -7733,9 +7724,9 @@ fn body_decision_at(
 /// The decisions a body tile holds at its deepest level, as one column of records: a body
 /// whose decision holds only scalars renders them as one, which this borrows, and one
 /// assembled field by field as a record of columns, which this pivots.
-fn decision_column(values: &Tile) -> std::borrow::Cow<'_, ColumnValue> {
+fn decision_column(values: &Tile) -> std::borrow::Cow<'_, Tile> {
     match values {
-        Tile::Scalar(column) => std::borrow::Cow::Borrowed(column),
+        column if column.is_complete_column() => std::borrow::Cow::Borrowed(column),
         record @ Tile::Record { .. } => std::borrow::Cow::Owned(
             crate::interpreter::tile_operators::scalar_tile_to_column_value(record.clone()),
         ),
@@ -7750,9 +7741,9 @@ fn decision_column(values: &Tile) -> std::borrow::Cow<'_, ColumnValue> {
 /// payloads grow beneath the decision's fields and variant arms
 /// (`src/interpreter/design-operators.md`, "A variant's payload stays a tile"). Incomplete
 /// decisions stay upstream for a later pull; complete decisions materialize as records.
-fn whole_decisions(body_tile: &Tile) -> Option<(Tile, ColumnValue)> {
+fn whole_decisions(body_tile: &Tile) -> Option<(Tile, Tile)> {
     match body_tile.deepest_values() {
-        Tile::Scalar(column) => Some((body_tile.clone(), column.clone())),
+        column @ Tile::Scalar(_) => Some((body_tile.clone(), column.clone())),
         record @ Tile::Record { .. } if !record.holds_a_level() => {
             Some((body_tile.clone(), decision_column(record).into_owned()))
         }
@@ -7778,7 +7769,7 @@ fn whole_decisions(body_tile: &Tile) -> Option<(Tile, ColumnValue)> {
 /// an inner position repeats across enclosing positions, so only the path identifies a
 /// decision.
 fn decision_at_index(
-    decisions: &ColumnValue,
+    decisions: &Tile,
     row: usize,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
@@ -8068,20 +8059,20 @@ impl TransactWriterProducer {
         Tile::data_function(
             // Absolute positions: the live window is `[committed_base, …)`; the
             // released prefix has been compacted away. Positions never renumber.
-            ColumnValue::from_uints(
+            Tile::from_uints(
                 (state.committed_base..state.committed_base + uint_of_row(n)).collect(),
             ),
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::from(F_SNAP),
-                    Tile::Scalar(ColumnValue::from_values(
+                    Tile::from_values(
                         state
                             .emitted
                             .iter()
                             .map(|p| p.snapshot.value().clone())
                             .collect(),
                         &Extent::Base(BaseType::UInt),
-                    )),
+                    ),
                 ),
                 (
                     SmolStr::from(F_READS),
@@ -8093,14 +8084,14 @@ impl TransactWriterProducer {
                 ),
                 (
                     SmolStr::from(F_POS),
-                    Tile::Scalar(ColumnValue::from_values(
+                    Tile::from_values(
                         state
                             .emitted
                             .iter()
                             .map(|p| p.item.value().clone())
                             .collect(),
                         &self.item_positions,
-                    )),
+                    ),
                 ),
             ]))),
             if terminal {
@@ -9212,11 +9203,8 @@ mod tests {
         let tiling = full_store_tiling(
             commit_clock_domain(),
             HashMap::from([
-                (
-                    "name".into(),
-                    Tiling::Scalar(Extent::Base(BaseType::String)),
-                ),
-                ("count".into(), Tiling::Scalar(value_extent())),
+                ("name".into(), Tiling::cells(Extent::Base(BaseType::String))),
+                ("count".into(), Tiling::cells(value_extent())),
             ]),
         );
         let tile = e.render_full_store_tile(&tiling);
@@ -9225,7 +9213,7 @@ mod tests {
         let (count_ticks, count_values) = tile.store_changelog("count").expect("a key");
         assert!(name_ticks.is_empty(), "nothing wrote `name` after its seed");
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
-        assert_eq!(*count_ticks, ColumnValue::from_uints(vec![1]));
+        assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
         assert_eq!(*count_values, Tile::Scalar(ColumnValue::Ints(vec![1])));
         let Tile::Store { seed, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
@@ -9359,13 +9347,13 @@ mod tests {
     impl ItemSource {
         fn new(items: &[i64]) -> Self {
             let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent()));
+                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
             let tile = Tile::data_function(
-                ColumnValue::uints_from_rows(0..items.len()),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
+                Tile::uints_from_rows(0..items.len()),
+                Box::new(Tile::from_values(
                     items.iter().map(|n| int(*n)).collect(),
                     &value_extent(),
-                ))),
+                )),
                 Predicate::True,
                 BitSet::new(),
             );
@@ -9404,13 +9392,13 @@ mod tests {
     impl FilteredLiveSource {
         fn new(items: &[i64]) -> Self {
             let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent()));
+                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
             let tile = Tile::data_function(
-                ColumnValue::uints_from_rows(0..items.len()),
-                Box::new(Tile::Scalar(ColumnValue::from_values(
+                Tile::uints_from_rows(0..items.len()),
+                Box::new(Tile::from_values(
                     items.iter().map(|n| int(*n)).collect(),
                     &value_extent(),
-                ))),
+                )),
                 Predicate::at_or_below(Value::uint_from_row(items.len() - 1)),
                 (0..items.len()).collect(),
             );
@@ -9574,7 +9562,7 @@ mod tests {
             // The decision record, one column of records.
             let tiling = Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(decision_extent(key)),
+                Tiling::cells(decision_extent(key)),
             );
             Self {
                 input,
@@ -9657,11 +9645,8 @@ mod tests {
                 ));
             }
             Tile::data_function(
-                domain,
-                Box::new(Tile::Scalar(ColumnValue::from_values(
-                    rows,
-                    &decision_extent(&self.key),
-                ))),
+                *domain,
+                Box::new(Tile::from_values(rows, &decision_extent(&self.key))),
                 // A per-position decision map: the decision stream is final
                 // exactly when its input is, as a compiled body's operator chain
                 // propagates it. The store reads this to close its frontier.
@@ -9825,7 +9810,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = *codomain else {
+        let col @ Tile::Scalar(_) = *codomain else {
             panic!("dense read codomain is a scalar column");
         };
         (0..col.len())
@@ -9925,7 +9910,7 @@ mod tests {
             else {
                 panic!("dense read is a Function");
             };
-            let Tile::Scalar(col) = *codomain else {
+            let col @ Tile::Scalar(_) = *codomain else {
                 panic!("dense read values is a scalar column");
             };
             (0..domain.len())
@@ -10534,7 +10519,7 @@ mod tests {
     fn store_values(accounts: &[&str]) -> HashMap<SmolStr, Tiling> {
         accounts
             .iter()
-            .map(|a| ((*a).into(), Tiling::Scalar(value_extent())))
+            .map(|a| ((*a).into(), Tiling::cells(value_extent())))
             .collect()
     }
 
@@ -11496,7 +11481,7 @@ mod tests {
     impl StoreReadAsOf {
         fn new(store_op: Arc<dyn TileOperator>, key: Value, t: u64) -> Self {
             Self {
-                tiling: Tiling::Scalar(value_extent()),
+                tiling: Tiling::cells(value_extent()),
                 store_op,
                 key,
                 t,
@@ -11560,8 +11545,8 @@ mod tests {
                 _ => None,
             };
             match resolved {
-                Some(v) => Tile::Scalar(ColumnValue::from_ints(vec![v])),
-                None => Tile::Scalar(ColumnValue::from_ints(vec![])),
+                Some(v) => Tile::from_ints(vec![v]),
+                None => Tile::from_ints(vec![]),
             }
         }
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
@@ -11610,7 +11595,7 @@ mod tests {
             .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
         fixture.poll();
         let latest = producer.read_in_pipeline(producer.tiling().universal_guard());
-        let Tile::Scalar(cv) = latest else {
+        let cv @ Tile::Scalar(_) = latest else {
             panic!("a scalar as-of read")
         };
         assert_eq!(cv.as_single(), Some(int(2)));
@@ -11923,7 +11908,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = &t else {
             panic!("expected a value stream")
         };
-        let Tile::Scalar(cv) = codomain.as_ref() else {
+        let cv @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("expected scalar codomain")
         };
         let vals: Vec<Value> = (0..cv.len()).map(|i| cv.index_at(i)).collect();
@@ -11944,8 +11929,8 @@ mod tests {
             true, // carry: hold the committed value forward
         );
         let default = Box::new(FixedSource {
-            tiling: Tiling::Scalar(value_ext.clone()),
-            tile: Tile::Scalar(ColumnValue::single(int(100))),
+            tiling: Tiling::cells(value_ext.clone()),
+            tile: Tile::single(int(100)),
         });
         let extract = Arc::new(crate::interpreter::tile_operators::ExtractFinal::new(
             Arc::new(stream),
@@ -11956,7 +11941,7 @@ mod tests {
             .clone()
             .subscribe(g, Box::new(|| {}), &mut SubscribeContext::new());
         let t = consume_and_read(&mut p);
-        let Tile::Scalar(cv) = &t else { panic!() };
+        let cv @ Tile::Scalar(_) = &t else { panic!() };
         assert_eq!(cv.as_single(), Some(int(60)));
     }
 
@@ -12015,10 +12000,7 @@ mod tests {
     /// read relies on).
     #[test]
     fn store_reads_reject_non_store_and_undecided() {
-        assert_eq!(
-            store_frontier(&Tile::Scalar(ColumnValue::from_ints(vec![1]))),
-            None
-        );
+        assert_eq!(store_frontier(&Tile::from_ints(vec![1])), None);
         // A store nothing has written yet is undecided → no frontier.
         let undecided = store_tiling(&["alice"]).empty_tile();
         assert_eq!(store_frontier(&undecided), None);
@@ -12030,23 +12012,21 @@ mod tests {
     #[test]
     fn seed_value_refuses_a_pull_that_is_not_the_whole_value() {
         // A non-empty scalar is the value.
-        assert!(
-            matches!(seed_value(&Tile::Scalar(ColumnValue::from_ints(vec![7]))), Some(v) if v == int(7))
-        );
+        assert!(matches!(seed_value(&Tile::from_ints(vec![7])), Some(v) if v == int(7)));
         // An empty one has not arrived.
-        assert!(seed_value(&Tile::Scalar(ColumnValue::from_ints(vec![]))).is_none());
+        assert!(seed_value(&Tile::from_ints(vec![])).is_none());
         // A collection is the whole map only once its domain is closed: an open one is a
         // partial map presented as the value before any position.
         let open = Tile::data_function(
-            ColumnValue::from_uints(vec![1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![1]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::at_or_below(Value::UInt(1)),
             BitSet::new(),
         );
         assert!(seed_value(&open).is_none());
         let closed = Tile::data_function(
-            ColumnValue::from_uints(vec![1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![1]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12056,8 +12036,8 @@ mod tests {
         assert_eq!(bindings.len(), 1);
         // A decided collection with no keys is the empty map, which is a value.
         let empty_map = Tile::data_function(
-            ColumnValue::from_uints(vec![]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![]))),
+            Tile::from_uints(vec![]),
+            Box::new(Tile::from_ints(vec![])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12067,7 +12047,7 @@ mod tests {
         let record = |n: Vec<i64>| {
             Tile::record(HashMap::from([
                 (SmolStr::new("xs"), closed.clone()),
-                (SmolStr::new("n"), Tile::Scalar(ColumnValue::from_ints(n))),
+                (SmolStr::new("n"), Tile::from_ints(n)),
             ]))
         };
         assert!(seed_value(&record(vec![])).is_none());
@@ -12076,10 +12056,7 @@ mod tests {
             Some(Value::Record(_))
         ));
         let released = Tile::Record {
-            fields: HashMap::from([(
-                SmolStr::new("n"),
-                Tile::Scalar(ColumnValue::from_ints(vec![])),
-            )]),
+            fields: HashMap::from([(SmolStr::new("n"), Tile::from_ints(vec![]))]),
             absent: HashMap::from([(SmolStr::new("n"), BitSet::from_iter([0]))]),
         };
         assert!(seed_value(&released).is_none());
@@ -12090,11 +12067,11 @@ mod tests {
     fn a_final_collection_read_projects_and_releases_its_keys() {
         let value_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let value = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20, 30]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 20, 30])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12106,7 +12083,7 @@ mod tests {
         )]));
         let store_tiling = full_store_tiling(
             commit_clock_domain(),
-            HashMap::from([("xs".into(), Tiling::Scalar(value_extent.clone()))]),
+            HashMap::from([("xs".into(), Tiling::cells(value_extent.clone()))]),
         );
         let mut tile = engine.render_full_store_tile(&store_tiling);
         let Tile::Store { closures, .. } = &mut tile else {
@@ -12234,7 +12211,7 @@ mod tests {
     }
 
     /// A record-valued map's seed reads the same from either representation of
-    /// its codomain: boxed, as a `Tile::Scalar` over `ColumnValue::Records`, or
+    /// its codomain: boxed, as a `Tile::Scalar` over `Tile::Record`, or
     /// struct-of-arrays, as a `Tile::Record`. A value carried whole arrives
     /// boxed and a comprehension over that value arrives struct-of-arrays, so a
     /// drain taking only one of them never settles on the other.
@@ -12242,7 +12219,7 @@ mod tests {
     fn a_record_valued_map_seeds_the_same_either_way() {
         let seed = |codomain: Tile| {
             let tile = Tile::data_function(
-                ColumnValue::from_values(
+                Tile::from_values(
                     vec![Value::String("btc".into()), Value::String("eth".into())],
                     &Extent::Base(BaseType::String),
                 ),
@@ -12257,9 +12234,9 @@ mod tests {
             HashMap::from([("units".into(), t)])
         }
         // A column of record values, and a record of columns over the fields.
-        let units = ColumnValue::from_ints(vec![2, 1]);
-        let boxed = seed(Tile::Scalar(ColumnValue::Records(field(units.clone()))));
-        let struct_of_arrays = seed(Tile::record(field(Tile::Scalar(units))));
+        let units = Tile::from_ints(vec![2, 1]);
+        let boxed = seed(Tile::record(field(units.clone())));
+        let struct_of_arrays = seed(Tile::record(field(units)));
 
         // The seed is a map, so its bindings carry no order; compare the entries.
         let entries = |seed: Value| {
@@ -12314,10 +12291,8 @@ mod tests {
             .into_iter()
             .map(|(account, log)| {
                 let tile = Tile::data_function(
-                    ColumnValue::from_uints(log.iter().map(|(t, _)| *t).collect()),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(
-                        log.iter().map(|(_, b)| *b).collect(),
-                    ))),
+                    Tile::from_uints(log.iter().map(|(t, _)| *t).collect()),
+                    Box::new(Tile::from_ints(log.iter().map(|(_, b)| *b).collect())),
                     // As `CommitEngine` renders one: complete where the store has decided.
                     frontier.clone(),
                     BitSet::new(),
@@ -12329,10 +12304,10 @@ mod tests {
             .iter()
             .map(|a| {
                 let column = match seed.iter().find(|(k, _)| k == a) {
-                    Some((_, v)) => ColumnValue::from_ints(vec![*v]),
-                    None => ColumnValue::from_ints(vec![]),
+                    Some((_, v)) => Tile::from_ints(vec![*v]),
+                    None => Tile::from_ints(vec![]),
                 };
-                ((*a).into(), Tile::Scalar(column))
+                ((*a).into(), column)
             })
             .collect();
         let tile = Tile::Store {
@@ -12340,12 +12315,12 @@ mod tests {
             seed: Box::new(Tile::record(seed_record)),
             // The domain a hand-built store stands over: its change positions, since
             // these fixtures record no carry.
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(
+            decided: Box::new(one_row_decided(Tile::from_uints(
                 entries.iter().map(|(t, _)| *t).collect(),
             ))),
             frontier: Box::new(one_row_decided(match frontier.as_at_or_below() {
-                Some(Value::UInt(w)) => ColumnValue::from_uints(vec![w]),
-                _ => ColumnValue::from_uints(vec![]),
+                Some(Value::UInt(w)) => Tile::from_uints(vec![w]),
+                _ => Tile::from_uints(vec![]),
             })),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
@@ -12500,16 +12475,16 @@ mod tests {
         let mut deleted = BitSet::new();
         deleted.insert(1);
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20, 30]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 20, 30])),
             Predicate::True,
             deleted,
         );
         assert_eq!(
             decode_source_positioned(&tile),
             vec![
-                (pos(0), Tile::Scalar(ColumnValue::from_ints(vec![10]))),
-                (pos(2), Tile::Scalar(ColumnValue::from_ints(vec![30]))),
+                (pos(0), Tile::from_ints(vec![10])),
+                (pos(2), Tile::from_ints(vec![30])),
             ],
         );
     }
@@ -12522,8 +12497,8 @@ mod tests {
         // and sort — otherwise the position-driven driver reads the wrong item at
         // each position.
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![2, 0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![30, 10, 20]))),
+            Tile::from_uints(vec![2, 0, 1]),
+            Box::new(Tile::from_ints(vec![30, 10, 20])),
             Predicate::True,
             BitSet::new(),
         );
@@ -12532,9 +12507,9 @@ mod tests {
         assert_eq!(
             decode_source_positioned(&tile),
             vec![
-                (pos(0), Tile::Scalar(ColumnValue::from_ints(vec![10]))),
-                (pos(1), Tile::Scalar(ColumnValue::from_ints(vec![20]))),
-                (pos(2), Tile::Scalar(ColumnValue::from_ints(vec![30]))),
+                (pos(0), Tile::from_ints(vec![10])),
+                (pos(1), Tile::from_ints(vec![20])),
+                (pos(2), Tile::from_ints(vec![30])),
             ],
             "items must be paired with their domain position and sorted ascending"
         );
@@ -12581,8 +12556,8 @@ mod tests {
         // changelog cannot be constructed through it.
         let log = |ticks: Vec<u64>, values: Vec<i64>| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::from_uints(ticks),
-            codomain: Box::new(Tile::Scalar(ColumnValue::from_ints(values))),
+            domain: Box::new(Tile::from_uints(ticks)),
+            codomain: Box::new(Tile::from_ints(values)),
             domain_predicate: Predicate::False,
             deleted: BitSet::new(),
             keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
@@ -12590,8 +12565,8 @@ mod tests {
         let store = |state: Tile| Tile::Store {
             state: Box::new(state),
             seed: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(vec![]))),
-            frontier: Box::new(one_row_decided(ColumnValue::from_uints(vec![]))),
+            decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
+            frontier: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
         let one_key = |log: Tile| store(Tile::record(HashMap::from([("a".into(), log)])));
@@ -12600,15 +12575,13 @@ mod tests {
         // More values than ticks to hold them.
         assert!(!validate_tile(&one_key(log(vec![0], vec![1, 2]))));
         // A state that is not a record of changelogs.
-        assert!(!validate_tile(&store(Tile::Scalar(
-            ColumnValue::from_ints(vec![1])
-        ))));
+        assert!(!validate_tile(&store(Tile::from_ints(vec![1]))));
         // A position decided above the frontier, and one decided with no frontier at all.
         let decided_through = |decided: Vec<u64>, frontier: Vec<u64>| Tile::Store {
             state: Box::new(Tile::record(HashMap::new())),
             seed: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(ColumnValue::from_uints(decided))),
-            frontier: Box::new(one_row_decided(ColumnValue::from_uints(frontier))),
+            decided: Box::new(one_row_decided(Tile::from_uints(decided))),
+            frontier: Box::new(one_row_decided(Tile::from_uints(frontier))),
             closures: crate::interpreter::StoreClosures::uniform(false),
         };
         assert!(validate_tile(&decided_through(vec![0, 1], vec![1])));
@@ -12676,7 +12649,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = codomain.as_ref() else {
+        let col @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("dense read codomain is a scalar column");
         };
         (0..col.len())
@@ -12711,7 +12684,7 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = &tile else {
             panic!("dense read is a Function");
         };
-        let Tile::Scalar(col) = codomain.as_ref() else {
+        let col @ Tile::Scalar(_) = codomain.as_ref() else {
             panic!("dense read codomain is a scalar column");
         };
         let got: Vec<i64> = (0..col.len())
@@ -12935,11 +12908,11 @@ mod tests {
             let mut items = items0;
             items.push(10);
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, n0],
-                    ColumnValue::from_uints(positions),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(items))),
+                    Tile::from_uints(positions),
+                    Box::new(Tile::from_ints(items)),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -12949,19 +12922,19 @@ mod tests {
         };
         let source_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let source = Arc::new(RwLock::new(source_of(vec![0], vec![1])));
         let pairs_tile = |values: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_values(vec![pair(0, 0), pair(0, 1), pair(1, 0)], &pair_extent),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(values))),
+                Tile::from_values(vec![pair(0, 0), pair(0, 1), pair(1, 0)], &pair_extent),
+                Box::new(Tile::from_ints(values)),
                 Predicate::True,
                 BitSet::new(),
             )
         };
         let pairs_tiling =
-            Tiling::data_function(pair_extent.clone(), Tiling::Scalar(value_extent()));
+            Tiling::data_function(pair_extent.clone(), Tiling::cells(value_extent()));
         let store_tiling = nested_store_tiling(uint.clone(), uint.clone(), store_values(&["acc"]));
         let mut engines = Engines::unopened(&store_tiling);
         let render =
@@ -12976,8 +12949,8 @@ mod tests {
             vec![Arc::new(SharedSource {
                 tiling: Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
                 tile: Arc::new(RwLock::new(Tile::data_function(
-                    ColumnValue::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(vec![0, 0]))),
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![0, 0])),
                     Predicate::True,
                     BitSet::new(),
                 ))),
@@ -13049,11 +13022,11 @@ mod tests {
         };
         // One row, one position, the row complete.
         let source = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![10])),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -13062,13 +13035,13 @@ mod tests {
         );
         let source_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let pairs_tiling =
-            Tiling::data_function(pair_extent.clone(), Tiling::Scalar(value_extent()));
+            Tiling::data_function(pair_extent.clone(), Tiling::cells(value_extent()));
         let pairs = Tile::data_function(
-            ColumnValue::from_values(vec![pair(0, 0)], &pair_extent),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![100]))),
+            Tile::from_values(vec![pair(0, 0)], &pair_extent),
+            Box::new(Tile::from_ints(vec![100])),
             Predicate::True,
             BitSet::new(),
         );
@@ -13076,14 +13049,14 @@ mod tests {
         // complete, the row's own included, since completeness closes downward.
         let reseed_tiling = Tiling::data_function(
             uint.clone(),
-            Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+            Tiling::data_function(uint.clone(), Tiling::cells(value_extent())),
         );
         let reseed = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::from_ints(vec![1]))),
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_ints(vec![1])),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -13182,7 +13155,7 @@ mod tests {
             if self.obsolete_guard().is_universal() {
                 return self.tiling().empty_tile();
             }
-            Tile::Scalar(ColumnValue::single(self.value.clone()))
+            Tile::single(self.value.clone())
         }
         fn release_impl(&self, obsolete_guard: TileGuard) {
             self.released
@@ -13199,7 +13172,7 @@ mod tests {
         let released = Arc::new(RwLock::new(Vec::new()));
         (
             CountingSeed {
-                tiling: Tiling::Scalar(value_extent()),
+                tiling: Tiling::cells(value_extent()),
                 value: int(init),
                 gets: gets.clone(),
                 released: released.clone(),
@@ -13278,14 +13251,14 @@ mod tests {
         use crate::interpreter::tiling::KeysFollow;
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(value_extent())),
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent())),
         );
         let seed = |inner: Predicate, follow: KeysFollow| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::data_function(
-                    ColumnValue::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10, 20]))),
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![10, 20])),
                     inner,
                     BitSet::new(),
                 )),
@@ -13385,7 +13358,7 @@ mod tests {
         );
         // The drive has released through the frontier; this reader releases 0 and 2.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::from_column_value(&ColumnValue::from_uints(vec![0, 2])),
+            Predicate::from_column_value(&Tile::from_uints(vec![0, 2])),
         )));
 
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -13439,25 +13412,22 @@ mod tests {
         else {
             panic!("a value stream is a collection over the commit clock, got {tile:?}")
         };
-        assert_eq!(*domain, ColumnValue::from_uints(vec![2]));
-        assert_eq!(**codomain, Tile::Scalar(ColumnValue::from_ints(vec![50])));
+        assert_eq!(*domain, Box::new(Tile::from_uints(vec![2])));
+        assert_eq!(**codomain, Tile::from_ints(vec![50]));
     }
 
     /// A record seed is the whole value only once each of its collection fields is complete.
     #[test]
     fn a_record_seed_waits_for_its_open_collection_field() {
         let open = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::from_ints(vec![10]))),
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::from_ints(vec![10])),
             Predicate::at_or_below(Value::UInt(0)),
             BitSet::new(),
         );
         let seed = Tile::record(HashMap::from([
             (tuple_field(0), open),
-            (
-                tuple_field(1),
-                Tile::Scalar(ColumnValue::from_ints(vec![0])),
-            ),
+            (tuple_field(1), Tile::from_ints(vec![0])),
         ]));
         let got = seed_value(&seed);
         assert!(
@@ -13475,10 +13445,10 @@ mod tests {
         // A seed is keyed by the enclosing position it seeds.
         let seeds = |complete: Predicate| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::grouped(
                     vec![0, 1],
-                    ColumnValue::from_uints(vec![0, 0]),
+                    Tile::from_uints(vec![0, 0]),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                     Predicate::False,
                     BitSet::new(),
@@ -13497,7 +13467,7 @@ mod tests {
         };
         let row = |r: u64| Path::from(vec![Value::UInt(r)]);
         assert_eq!(rows(&seeds(Predicate::True)), vec![row(0), row(1)]);
-        let first = Predicate::from_column_value(&ColumnValue::from_uints(vec![0]));
+        let first = Predicate::from_column_value(&Tile::from_uints(vec![0]));
         assert_eq!(rows(&seeds(first)), vec![row(0)]);
         assert_eq!(rows(&seeds(Predicate::False)), Vec::<Path>::new());
     }
@@ -13508,19 +13478,19 @@ mod tests {
     fn a_row_record_seed_waits_for_its_scalar_field() {
         let seeds = |n: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::record(HashMap::from([
                     (
                         SmolStr::new("xs"),
                         Tile::grouped(
                             vec![0, 1],
-                            ColumnValue::from_uints(vec![0, 0]),
+                            Tile::from_uints(vec![0, 0]),
                             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                             Predicate::True,
                             BitSet::new(),
                         ),
                     ),
-                    (SmolStr::new("n"), Tile::Scalar(ColumnValue::from_ints(n))),
+                    (SmolStr::new("n"), Tile::from_ints(n)),
                 ]))),
                 Predicate::False,
                 BitSet::new(),

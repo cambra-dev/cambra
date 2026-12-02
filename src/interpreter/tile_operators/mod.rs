@@ -40,8 +40,8 @@ use crate::{
     interpreter::operator_graph::{EdgeKind, InputEdgeSpec},
     interpreter::value_probe::ProbeSlot,
     interpreter::{
-        ColumnValue, Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value,
-        forwarding_consumer, forwarding_consumer_keeping_keys, validate_tile, widening,
+        Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value, forwarding_consumer,
+        forwarding_consumer_keeping_keys, validate_tile, widening,
     },
     pretty_graph::VizOptions,
     pretty_tree::InspectNode,
@@ -582,7 +582,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     walk(&arm.tile, &label, level, &arm_rows, above, nodes, entries);
                 }
             }
-            Tile::Scalar(column) => {
+            column @ Tile::Scalar(_) => {
                 for (row, path) in rows.iter().enumerate() {
                     let Some(path) = path else { continue };
                     if row >= column.len() {
@@ -2717,7 +2717,7 @@ pub(crate) mod test_helpers {
             (false, n) => Predicate::at_or_below(Value::UInt(n as u64 - 1)),
         };
         Tile::data_function(
-            ColumnValue::UInts((0..values.len() as u64).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
             Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
             domain_predicate,
             BitSet::new(),
@@ -2737,8 +2737,8 @@ pub(crate) mod test_helpers {
         else {
             panic!("a collection, got {tile:?}");
         };
-        let (ColumnValue::UInts(keys), Tile::Scalar(ColumnValue::Ints(values))) =
-            (domain, codomain.as_ref())
+        let (Tile::Scalar(ColumnValue::UInts(keys)), Tile::Scalar(ColumnValue::Ints(values))) =
+            (domain.as_ref(), codomain.as_ref())
         else {
             panic!("positions to integers, got {tile:?}");
         };
@@ -2763,14 +2763,14 @@ pub(crate) mod test_helpers {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2823,10 +2823,11 @@ pub(crate) mod test_helpers {
             tile.compact();
             // Pairs and other record keys keep the order the producer gave them.
             match &tile {
-                Tile::DataFunction {
-                    domain: ColumnValue::Records(_),
-                    ..
-                } => tile,
+                Tile::DataFunction { domain, .. }
+                    if matches!(domain.as_ref(), Tile::Record { .. }) =>
+                {
+                    tile
+                }
                 _ => crate::interpreter::sort_function_by_domain(tile),
             }
         };
@@ -3009,7 +3010,7 @@ pub(crate) mod test_helpers {
     pub(crate) fn int_column(keys: Vec<u64>, decided: Predicate) -> Tile {
         let values = keys.iter().map(|&key| key as i64).collect();
         Tile::data_function(
-            ColumnValue::from_uints(keys),
+            Tile::from_uints(keys),
             Box::new(Tile::Scalar(ColumnValue::Ints(values))),
             decided,
             BitSet::new(),
@@ -3240,7 +3241,7 @@ pub(crate) mod test_helpers {
         use std::collections::HashMap;
         let tiling = full_store_tiling(
             Extent::Base(BaseType::UInt),
-            HashMap::from([("acc".into(), Tiling::Scalar(Extent::Base(BaseType::Int)))]),
+            HashMap::from([("acc".into(), Tiling::cells(Extent::Base(BaseType::Int)))]),
         );
         let mut engine = CommitEngine::unopened();
         let step = |engine: &mut CommitEngine, p: u64| {
@@ -3290,19 +3291,19 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{ColumnValue, Predicate};
         use bit_set::BitSet;
         use std::collections::HashMap;
-        let with_n = |n: ColumnValue| {
+        let with_n = |n: Tile| {
             // Built directly rather than through `Tile::data_function`, which a tile holding
             // a complete key with an empty field need not pass: this is the check's input.
             Tile::DataFunction {
                 row_starts: vec![0],
-                domain: ColumnValue::UInts(vec![0]),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
                 codomain: Box::new(Tile::record(HashMap::from([
-                    ("n".into(), Tile::Scalar(n)),
+                    ("n".into(), n),
                     (
                         "xs".into(),
                         Tile::grouped(
                             vec![0],
-                            ColumnValue::UInts(vec![]),
+                            Tile::Scalar(ColumnValue::UInts(vec![])),
                             Box::new(Tile::Scalar(ColumnValue::UInts(vec![]))),
                             Predicate::False,
                             BitSet::new(),
@@ -3314,8 +3315,8 @@ pub(crate) mod test_helpers {
                 keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
             }
         };
-        let last = with_n(ColumnValue::Ints(vec![]));
-        let result = with_n(ColumnValue::Ints(vec![5]));
+        let last = with_n(Tile::Scalar(ColumnValue::Ints(vec![])));
+        let result = with_n(Tile::Scalar(ColumnValue::Ints(vec![5])));
         let violation = super::completeness_violation(
             "a_record_field",
             &last,
@@ -3340,7 +3341,7 @@ pub(crate) mod test_helpers {
             )))
         };
         let tile = Tile::data_function(
-            ColumnValue::from_uints((from..=to).collect()),
+            Tile::from_uints((from..=to).collect()),
             Box::new(Tile::Scalar(ColumnValue::Ints(
                 (from..=to).map(|key| key as i64).collect(),
             ))),
@@ -3349,7 +3350,7 @@ pub(crate) mod test_helpers {
         );
         let tiling = Tiling::data_function(
             Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         (tile, tiling)
     }
@@ -3363,10 +3364,10 @@ pub(crate) mod test_helpers {
         // Outer keys `outer`, each holding one inner key, the inner level complete.
         let groups = |outer: Vec<u64>| Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::UInts(outer.clone()),
+            domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
             codomain: Box::new(Tile::DataFunction {
                 row_starts: (0..outer.len()).collect(),
-                domain: ColumnValue::UInts(outer.clone()),
+                domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
                 codomain: Box::new(Tile::Scalar(ColumnValue::Ints(
                     outer.iter().map(|&v| v as i64).collect(),
                 ))),
@@ -3463,7 +3464,7 @@ pub(crate) mod test_helpers {
 
         let tiling = Tiling::data_function(
             crate::interpreter::Extent::uint_range(2),
-            Tiling::Scalar(crate::interpreter::Extent::Base(
+            Tiling::cells(crate::interpreter::Extent::Base(
                 crate::interpreter::BaseType::Int,
             )),
         );
@@ -3490,7 +3491,7 @@ pub(crate) mod test_helpers {
             let Tile::DataFunction { domain, .. } = answer else {
                 panic!("a collection snapshot")
             };
-            assert_eq!(domain, ColumnValue::UInts(vec![0]));
+            assert_eq!(domain, Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))));
         });
         assert!(producer.obsolete_guard().subsumes(&second));
         assert!(!producer.tile.read().unwrap().contains_guarded(&second));
@@ -3619,7 +3620,7 @@ mod tests {
     use crate::interpreter::{Extent, types::BaseType, types::ColumnValue};
 
     fn int_tiling() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     #[test]
@@ -3677,7 +3678,7 @@ mod tests {
         };
         fn row(k: u64, value: Tile) -> Tile {
             Tile::data_function(
-                ColumnValue::UInts(vec![k]),
+                Tile::Scalar(ColumnValue::UInts(vec![k])),
                 Box::new(value),
                 Predicate::True,
                 Default::default(),

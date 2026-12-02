@@ -201,16 +201,15 @@ impl Tile {
     /// Check the physical keys too: an earlier partial delivery may already hold a row.
     fn can_concatenate_finished_rows(&self, incoming: &Tile, projection: &Projection) -> bool {
         let (
-            Self::DataFunction {
-                domain: ColumnValue::UInts(held),
-                ..
-            },
-            Self::DataFunction {
-                domain: ColumnValue::UInts(added),
-                ..
-            },
+            Self::DataFunction { domain: held, .. },
+            Self::DataFunction { domain: added, .. },
             Projection::Keys { level, keys },
         ) = (self, incoming, projection)
+        else {
+            return false;
+        };
+        let (Tile::Scalar(ColumnValue::UInts(held)), Tile::Scalar(ColumnValue::UInts(added))) =
+            (&**held, &**added)
         else {
             return false;
         };
@@ -546,9 +545,9 @@ impl Tile {
     /// A missing parent leaves both tiles untouched so the caller can align whole rows.
     fn append_item_runs(
         &mut self,
-        parents: &ColumnValue,
+        parents: &Tile,
         addition: &mut Tile,
-        added_parents: &ColumnValue,
+        added_parents: &Tile,
     ) -> Option<()> {
         let Tile::DataFunction {
             domain,
@@ -584,7 +583,7 @@ impl Tile {
             let row = (0..parents.len()).find(|i| parents.index_at(*i) == parent)?;
             if !keys.is_empty() {
                 let end = row_starts.get(row + 1).copied().unwrap_or(domain.len());
-                domain.insert_column(end, keys.clone());
+                domain.insert_column(end, *keys.clone());
                 codomain.insert_plain_rows(end, values);
                 for offset in &mut row_starts[row + 1..] {
                     *offset += keys.len();
@@ -620,7 +619,7 @@ impl Tile {
                 }
                 domain.extend_from(keys);
                 codomain.insert_plain_rows(old_len, values);
-                *domain = domain.select_indices(order.iter().copied(), order.len());
+                *domain = Box::new(domain.select_indices(order.iter().copied(), order.len()));
                 **codomain = codomain.select_rows(&order);
             }
         }
@@ -631,9 +630,9 @@ impl Tile {
     /// Compute the delta of a dense, single-assignment item column before inserting it.
     fn memo_item_delta(
         &self,
-        parents: &ColumnValue,
+        parents: &Tile,
         addition: &Tile,
-        added_parents: &ColumnValue,
+        added_parents: &Tile,
         closed_parents: &Predicate,
     ) -> Option<Predicate> {
         if self.dense_item_runs(parents.len())? != addition.dense_item_runs(added_parents.len())? {
@@ -656,7 +655,7 @@ impl Tile {
         };
         // Items are single-assignment. Only a completion statement can also name
         // previously appended items (including a peer's items awaiting input release).
-        let paths = |column: &ColumnValue| {
+        let paths = |column: &Tile| {
             (0..column.len())
                 .map(|i| vec![column.index_at(i)])
                 .collect::<Vec<_>>()
@@ -675,7 +674,9 @@ impl Tile {
     /// Insert a dense run of plain values in each of its columns at the same offset.
     fn insert_plain_rows(&mut self, at: usize, incoming: &Tile) {
         match (self, incoming) {
-            (Self::Scalar(column), Self::Scalar(added)) => column.insert_column(at, added.clone()),
+            (column @ Self::Scalar(_), added @ Self::Scalar(_)) => {
+                column.insert_column(at, added.clone())
+            }
             (Self::Record { fields, .. }, Self::Record { fields: added, .. }) => {
                 for (name, values) in added {
                     fields
@@ -854,7 +855,15 @@ impl<'a> NestedAppend<'a> {
             let mut closed = if depth == 0 && field.is_none() {
                 Predicate::False
             } else {
-                closed_memo_rows(chain, parents, depth, &changed, &stated, ext.as_ref(), rows)
+                closed_memo_rows(
+                    chain,
+                    parents.map(|v| &**v),
+                    depth,
+                    &changed,
+                    &stated,
+                    ext.as_ref(),
+                    rows,
+                )
             };
             let Tile::DataFunction {
                 domain_predicate, ..
@@ -897,7 +906,7 @@ impl<'a> NestedAppend<'a> {
 /// in the cache, following only branches reached by the statement.
 fn closed_memo_rows(
     chain: &Tile,
-    parents: Option<&ColumnValue>,
+    parents: Option<&Tile>,
     depth: usize,
     changed: &Predicate,
     stated: &Predicate,
@@ -1107,7 +1116,7 @@ mod tests {
     }
 
     fn integer() -> Tiling {
-        Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Int))
+        Tiling::cells(Extent::Base(crate::interpreter::BaseType::Int))
     }
 
     fn customers_tiling(item: Tiling) -> Tiling {
@@ -1137,7 +1146,7 @@ mod tests {
 
     fn ints(keys: &[u64], values: &[i64]) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(keys.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
             Predicate::False,
             BitSet::new(),
@@ -1153,7 +1162,7 @@ mod tests {
             let keys = Predicate::point(Value::UInt(key));
             let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys.clone());
             let row = Tile::data_function(
-                ColumnValue::UInts(vec![key]),
+                Tile::Scalar(ColumnValue::UInts(vec![key])),
                 Box::new(ints(&[1, 3], &[11, 33])),
                 keys,
                 BitSet::new(),
@@ -1172,10 +1181,10 @@ mod tests {
     fn nested_items_append_to_their_existing_parent_runs() {
         let groups = |parents: &[u64], starts: &[usize], keys: &[u64], values: &[i64]| {
             Tile::data_function(
-                ColumnValue::UInts(parents.to_vec()),
+                Tile::Scalar(ColumnValue::UInts(parents.to_vec())),
                 Box::new(Tile::grouped(
                     starts.to_vec(),
-                    ColumnValue::UInts(keys.to_vec()),
+                    Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
                     Predicate::False,
                     BitSet::new(),
@@ -1229,7 +1238,7 @@ mod tests {
         assert!(!append(&mut cache, close(groups(&[9], &[0], &[5], &[95]), 9)).is_empty());
         assert_eq!(
             cache.level_statement(),
-            Predicate::from_column_value(&ColumnValue::UInts(vec![7, 9]))
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![7, 9])))
         );
         check_rows(
             &cache,
@@ -1245,7 +1254,9 @@ mod tests {
     #[test]
     fn a_closure_only_append_excludes_reclaimed_keys_from_its_raw_delta() {
         let ty = keyed(integer());
-        let keys = |keys: &[u64]| Predicate::from_column_value(&ColumnValue::UInts(keys.to_vec()));
+        let keys = |keys: &[u64]| {
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(keys.to_vec())))
+        };
         let guard = |keys| TileGuard::Function(FunctionGuard::Domain(keys));
         let mut cache = ty.empty_tile();
         let mut close = ty.empty_tile();
@@ -1293,7 +1304,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &mut duplicate else {
             unreachable!()
         };
-        *domain = ColumnValue::UInts(vec![4, 4]);
+        *domain = Box::new(Tile::Scalar(ColumnValue::UInts(vec![4, 4])));
         rejects_update(
             &mut cache,
             duplicate,
@@ -1422,7 +1433,7 @@ mod tests {
     #[test]
     fn a_key_holding_an_empty_record_is_already_a_complete_value() {
         let delivery = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(HashMap::new())),
             Predicate::False,
             BitSet::new(),
@@ -1440,11 +1451,11 @@ mod tests {
     fn a_finished_sum_for_a_key_cannot_be_folded_again_by_the_memo() {
         let total = |amount| {
             Tile::data_function(
-                ColumnValue::UInts(vec![7]),
+                Tile::Scalar(ColumnValue::UInts(vec![7])),
                 Box::new(Tile::Aggregation {
                     kind: AggregateKind::Sum,
                     accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![amount]))),
-                    terminal: ColumnValue::Bools(vec![true]),
+                    terminal: Box::new(Tile::Scalar(ColumnValue::Bools(vec![true]))),
                 }),
                 Predicate::False,
                 BitSet::new(),
@@ -1465,13 +1476,13 @@ mod tests {
     fn customers(parents: &[u64], starts: &[usize], keys: &[u64], amounts: &[i64]) -> Tile {
         let history = Tile::grouped(
             starts.to_vec(),
-            ColumnValue::UInts(keys.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(keys.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(amounts.to_vec()))),
             Predicate::False,
             BitSet::new(),
         );
         Tile::data_function(
-            ColumnValue::UInts(parents.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(parents.to_vec())),
             Box::new(Tile::record(HashMap::from([("history".into(), history)]))),
             Predicate::False,
             BitSet::new(),
@@ -1599,7 +1610,8 @@ mod tests {
         else {
             unreachable!()
         };
-        *domain_predicate = Predicate::from_column_value(&ColumnValue::UInts(vec![0, 1]));
+        *domain_predicate =
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1])));
         let delta = cache.append_unreleased(absent.clone(), &Projection::Everything, &ty);
         assert!(cache.values_at(leaf).level_statement().is_true());
         assert_eq!(Projection::of(&delta).unwrap(), Projection::Everything);
@@ -1622,7 +1634,7 @@ mod tests {
         let column = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -1753,7 +1765,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &mut incoming else {
             unreachable!()
         };
-        *domain = ColumnValue::UInts(vec![7]);
+        *domain = Box::new(Tile::Scalar(ColumnValue::UInts(vec![7])));
         cache.append_unreleased(
             incoming,
             &Projection::Everything,

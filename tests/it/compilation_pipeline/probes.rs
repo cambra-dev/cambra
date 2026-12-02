@@ -3,6 +3,7 @@
 //! `/api/snapshot`.
 
 use crate::it::serving::PublishRows as _;
+use cambra::interpreter::Tile;
 use std::collections::HashSet;
 use std::sync::PoisonError;
 
@@ -57,7 +58,7 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
         .main
         .expect("the program has a main output");
     assert!(result.is_terminal(), "the fixture completes: {result:?}");
-    let cambra::interpreter::Tile::Scalar(values) = result else {
+    let values @ cambra::interpreter::Tile::Scalar(_) = result else {
         panic!("the fixture produces a scalar")
     };
     assert_eq!(

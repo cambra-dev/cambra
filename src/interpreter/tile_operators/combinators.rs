@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -54,7 +55,7 @@ impl Converse {
             domain: codomain,
             codomain: Box::new(Tiling::DataFunction {
                 domain: domain.clone(),
-                codomain: Box::new(Tiling::Scalar(domain)),
+                codomain: Box::new(Tiling::cells(domain)),
             }),
         };
         Self {
@@ -251,11 +252,11 @@ fn beneath_standing(level: CurryLevel, guard: TileGuard) -> TileGuard {
 ///
 /// `K` is the native element type of the codomain column; using it directly
 /// avoids boxing to [`Value`] for most column types. `codomain` and `domain`
-/// are re-indexed via [`ColumnValue::select_indices`].
+/// are re-indexed via [`Tile::select_indices`].
 fn converse_group_by_key<K: PartialOrd>(
     keys: &[K],
-    codomain: &ColumnValue,
-    domain: &ColumnValue,
+    codomain: &Tile,
+    domain: &Tile,
     domain_predicate: Predicate,
     input_deleted: &BitSet,
 ) -> Tile {
@@ -295,7 +296,7 @@ fn converse_group_by_key<K: PartialOrd>(
         Box::new(Tile::grouped(
             group_starts,
             domain2_col.clone(),
-            Box::new(Tile::Scalar(domain2_col)),
+            Box::new(domain2_col),
             domain_predicate,
             output_deleted,
         )),
@@ -319,19 +320,19 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
             ..
         } => {
             held = match &*codomain {
-                Tile::Scalar(values) => live_keys(&domain, &deleted)
+                values @ Tile::Scalar(_) => live_keys(&domain, &deleted)
                     .map(|(row, key)| (values.index_at(row), key))
                     .collect(),
                 _ => Vec::new(),
             };
 
             match *codomain {
-                Tile::Scalar(codomain) => {
+                codomain @ Tile::Scalar(_) => {
                     // Dispatch on the native element type of the codomain column so that
                     // sorting uses typed comparison (PartialOrd) and avoids boxing to Value
                     // wherever the inner type is already ordered natively.
                     match &codomain {
-                        ColumnValue::Units(n) => {
+                        Tile::Scalar(ColumnValue::Units(n)) => {
                             // All codomains are unit; create one group with all rows in order.
                             let keys = vec![(); *n];
                             converse_group_by_key(
@@ -342,27 +343,27 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                                 &deleted,
                             )
                         }
-                        ColumnValue::Ints(v) => {
+                        Tile::Scalar(ColumnValue::Ints(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
-                        ColumnValue::UInts(v) => {
+                        Tile::Scalar(ColumnValue::UInts(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
-                        ColumnValue::Strings(v) => {
+                        Tile::Scalar(ColumnValue::Strings(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
-                        ColumnValue::Bools(bv) => converse_group_by_key(
+                        Tile::Scalar(ColumnValue::Bools(bv)) => converse_group_by_key(
                             bv,
                             &codomain,
                             &domain,
                             domain_predicate,
                             &deleted,
                         ),
-                        ColumnValue::Variants(v) => {
+                        Tile::Scalar(ColumnValue::Variants(v)) => {
                             // Value is PartialOrd; pass the inner vec directly.
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
-                        ColumnValue::Records(_) => {
+                        Tile::Record { .. } => {
                             // No native slice to borrow; materialise one Value per row for sorting.
                             // TODO: benchmark this and figure out a way to avoid if needed.
                             let n = codomain.len();
@@ -375,7 +376,7 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                                 &deleted,
                             )
                         }
-                        ColumnValue::Union { .. } => {
+                        Tile::Union { .. } => {
                             // Materialise one tagged Value per row for sorting.
                             let n = codomain.len();
                             let keys: Vec<Value> = (0..n).map(|i| codomain.index_at(i)).collect();
@@ -387,6 +388,7 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                                 &deleted,
                             )
                         }
+                        _ => unreachable!("converse keys must be materialized"),
                     }
                 }
                 _ => panic!("Can only converse functions with scalar codomains"),
@@ -598,7 +600,7 @@ impl MapDomain {
         let tiling = with_values_at(
             input.tiling(),
             level,
-            Tiling::data_function(domain.clone(), Tiling::Scalar(domain)),
+            Tiling::data_function(domain.clone(), Tiling::cells(domain)),
         );
         Self {
             base: OperatorBase::new(tiling),
@@ -684,7 +686,7 @@ impl TileProducer for MapDomainProducer {
         else {
             panic!("MapDomain expected a collection at {}", self.level)
         };
-        **codomain = Tile::Scalar(domain.clone());
+        **codomain = *domain.clone();
         // Part of a value released releases nothing upstream (`release_impl`), so the input
         // hands it out again and it is taken back out here.
         let released = self.obsolete_guard();
@@ -1010,9 +1012,9 @@ fn pair_two_levels(tile: Tile) -> Tile {
     );
     let expanded_domain1 = domain1.select_indices(expansion_indices.into_iter(), total_rows);
 
-    let pair_domain = ColumnValue::Records(HashMap::from([
+    let pair_domain = Tile::record(HashMap::from([
         (tuple_field(0), expanded_domain1),
-        (tuple_field(1), domain2),
+        (tuple_field(1), *domain2),
     ]));
     // A pair is complete where its outer key is — complete beneath, by the closure — or
     // where the inner level called it complete under its outer key.
@@ -1296,7 +1298,7 @@ impl FilterProducer {
 
         match (predicate_result, input_result) {
             // Scalar predicate applied element-wise to a collection's keys.
-            (Tile::Scalar(pred), input @ Tile::DataFunction { .. }) => match pred.as_single() {
+            (pred @ Tile::Scalar(_), input @ Tile::DataFunction { .. }) => match pred.as_single() {
                 Some(Value::ComputableFunction(f)) => {
                     let Tile::DataFunction { ref domain, .. } = input else {
                         unreachable!("matched above")
@@ -1308,7 +1310,7 @@ impl FilterProducer {
                     else {
                         unreachable!("a computable predicate has a function extent")
                     };
-                    let func_result = f.apply_at(domain.clone(), argument_extent);
+                    let func_result = f.apply_at(*domain.clone(), argument_extent);
                     let mask = func_result
                         .as_bools()
                         .unwrap_or_else(|| panic!("Expected boolean mask"));
@@ -1474,7 +1476,7 @@ impl Restrict {
             }
             other => panic!("Restrict expects a one-level DataFunction predicate, got {other:?}"),
         };
-        let tiling = Tiling::data_function(domain_extent.clone(), Tiling::Scalar(domain_extent));
+        let tiling = Tiling::data_function(domain_extent.clone(), Tiling::cells(domain_extent));
         Self {
             base: OperatorBase::new(tiling),
             predicate,
@@ -1561,8 +1563,8 @@ impl TileProducer for RestrictProducer {
                 let as_data = domain.clone();
                 let mut output = Tile::grouped(
                     row_starts,
-                    domain,
-                    Box::new(Tile::Scalar(as_data)),
+                    *domain,
+                    Box::new(*as_data),
                     domain_predicate,
                     deleted,
                 );
@@ -1669,7 +1671,7 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
         let key_indices: Vec<usize> = runs.iter().flat_map(|(a, b)| *a..*b).collect();
         let keys = group_keys.select_indices(key_indices.iter().copied(), total);
         let second = match second {
-            Paired::Key => Tile::Scalar(keys.clone()),
+            Paired::Key => keys.clone(),
             Paired::Value => group_values.select_rows(&key_indices),
         };
         let row_indices: Vec<usize> = runs
@@ -1809,7 +1811,7 @@ impl Product {
         );
         let element = outer_tiling.values_at(paired).clone();
         let second_tiling = match second {
-            Paired::Key => Tiling::Scalar(row_domain.clone()),
+            Paired::Key => Tiling::cells(row_domain.clone()),
             Paired::Value => {
                 let Tiling::DataFunction { codomain, .. } = inner.tiling().values_at(paired) else {
                     unreachable!("a per-row inner side holds a collection per row")
@@ -2090,16 +2092,16 @@ mod nested_projection_tests {
     /// Two rows of the keys `0..3`, each valued by a `UInt`, for a `Converse` to group by value
     /// beneath the rows.
     fn rows_of_uint_values() -> (Tile, Tiling) {
-        let uints = || Tiling::Scalar(Extent::Base(BaseType::UInt));
+        let uints = || Tiling::cells(Extent::Base(BaseType::UInt));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::data_function(Extent::uint_range(3), uints()),
         );
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 1, 1, 1, 0]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2153,7 +2155,7 @@ mod nested_projection_tests {
     fn a_product_pulls_a_projection_of_its_pairs_at_their_rows() {
         let outer_tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (outer, outer_pulled, _) =
             ProjectionSpyOp::new(ints_by_position(&[5, 6], true), outer_tiling);
@@ -2192,7 +2194,7 @@ mod nested_projection_tests {
         assert_conforms_beneath(|| {
             let outer_tiling = Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             );
             let outer = ProjectionSpyOp::new(ints_by_position(&[5, 6], true), outer_tiling).0;
             let (tile, tiling) = two_levels_of_ints();
@@ -2220,7 +2222,7 @@ mod correlation_tests {
     fn rows() -> Arc<dyn TileOperator> {
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         Arc::new(ProjectionSpyOp::new(ints_by_position(&[5, 6], true), tiling).0)
     }
@@ -2335,15 +2337,13 @@ mod tests {
     #[test]
     fn map_domain_keeps_what_a_following_level_stated_and_clears_the_flag() {
         let uint = || Extent::Base(BaseType::UInt);
-        let input_tiling = Tiling::data_function(
-            uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(uint())),
-        );
+        let input_tiling =
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint())));
         let mut groups = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![3, 4]),
+                Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![30, 40]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2359,7 +2359,7 @@ mod tests {
             unreachable!("a collection")
         };
         *keys_follow_beneath = KeysFollow::Follows;
-        let output_tiling = Tiling::data_function(uint(), Tiling::Scalar(uint()));
+        let output_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
         let map_domain = MapDomainProducer {
             base: ProducerBase::unowned(MapDomainProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(groups, input_tiling)),
@@ -2391,10 +2391,7 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let input_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(
-                uint(),
-                Tiling::data_function(uint(), Tiling::Scalar(uint())),
-            ),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint()))),
         );
         let pair_extent = Extent::Record(
             [(tuple_field(0), uint()), (tuple_field(1), uint())]
@@ -2403,7 +2400,7 @@ mod tests {
         );
         let output_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(pair_extent, Tiling::Scalar(uint())),
+            Tiling::data_function(pair_extent, Tiling::cells(uint())),
         );
         let uncurry = UncurryProducer {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
@@ -2443,8 +2440,8 @@ mod tests {
         );
     }
 
-    fn uints(values: &[u64]) -> ColumnValue {
-        ColumnValue::UInts(values.to_vec())
+    fn uints(values: &[u64]) -> Tile {
+        Tile::Scalar(ColumnValue::UInts(values.to_vec()))
     }
 
     /// One level of `keys` grouped by `starts`, over `codomain`.
@@ -2471,7 +2468,7 @@ mod tests {
     /// `levels` collections of `UInt` keys over `UInt` values.
     fn uint_tiling(levels: usize) -> Tiling {
         (0..levels).fold(
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
             |codomain, _| Tiling::data_function(Extent::Base(BaseType::UInt), codomain),
         )
     }
@@ -2490,7 +2487,7 @@ mod tests {
                 Extent::Base(BaseType::UInt),
                 Tiling::data_function(
                     Extent::Base(BaseType::UInt),
-                    Tiling::Scalar(Extent::Base(BaseType::Bool)),
+                    Tiling::cells(Extent::Base(BaseType::Bool)),
                 ),
             ),
         )
@@ -2516,17 +2513,17 @@ mod tests {
     fn restrict_states_the_keys_it_rejects_complete() {
         let int = || Extent::Base(BaseType::Int);
         let predicate = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, false]))),
             Predicate::False,
             BitSet::new(),
         );
-        let tiling = Tiling::data_function(int(), Tiling::Scalar(int()));
+        let tiling = Tiling::data_function(int(), Tiling::cells(int()));
         let restrict = RestrictProducer {
             base: ProducerBase::unowned(RestrictProducer::alloc_id(), &tiling),
             predicate: Box::new(TestTileProducer::new(
                 predicate,
-                Tiling::data_function(int(), Tiling::Scalar(Extent::Base(BaseType::Bool))),
+                Tiling::data_function(int(), Tiling::cells(Extent::Base(BaseType::Bool))),
             )),
         };
         let answer =
@@ -2556,11 +2553,11 @@ mod tests {
         };
         let tiling = Tiling::data_function(Extent::Base(BaseType::Bool), uint_tiling(1));
         let input = Tile::data_function(
-            ColumnValue::Bools(vec![false, true]),
+            Tile::Scalar(ColumnValue::Bools(vec![false, true])),
             Box::new(Tile::grouped(
                 vec![0, 1],
                 uints(&[10, 20]),
-                Box::new(Tile::Scalar(uints(&[100, 200]))),
+                Box::new(uints(&[100, 200])),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2578,7 +2575,7 @@ mod tests {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
             predicate: keep_false.subscribe(
-                Tiling::Scalar(bool_to_bool()).universal_guard(),
+                Tiling::cells(bool_to_bool()).universal_guard(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
             ),
@@ -2601,11 +2598,11 @@ mod tests {
         let input = outer(level(
             &[0, 2],
             &[10, 20, 10, 30],
-            Tile::Scalar(uints(&[100, 200, 300, 400])),
+            uints(&[100, 200, 300, 400]),
         ));
         assert_eq!(
             filter(input, 2),
-            outer(level(&[0, 1], &[10, 30], Tile::Scalar(uints(&[100, 400])))),
+            outer(level(&[0, 1], &[10, 30], uints(&[100, 400]))),
         );
     }
 
@@ -2619,7 +2616,7 @@ mod tests {
             level(
                 &[0, 2, 3, 4],
                 &[5, 6, 5, 7, 8, 9],
-                Tile::Scalar(uints(&[1, 2, 3, 4, 5, 6])),
+                uints(&[1, 2, 3, 4, 5, 6]),
             ),
         ));
         assert_eq!(
@@ -2627,7 +2624,7 @@ mod tests {
             outer(level(
                 &[0, 1],
                 &[10, 30],
-                level(&[0, 2], &[5, 6, 8, 9], Tile::Scalar(uints(&[1, 2, 5, 6]))),
+                level(&[0, 2], &[5, 6, 8, 9], uints(&[1, 2, 5, 6])),
             )),
         );
     }
@@ -2639,7 +2636,7 @@ mod tests {
     fn a_filter_does_not_wait_for_a_deleted_rows_predicate() {
         let mut input = Tile::data_function(
             uints(&[0, 1, 2]),
-            Box::new(Tile::Scalar(uints(&[10, 11, 12]))),
+            Box::new(uints(&[10, 11, 12])),
             Predicate::True,
             [0].into_iter().collect(),
         );
@@ -2674,7 +2671,7 @@ mod tests {
             level(
                 &[0, 2, 4],
                 &[10, 20, 10, 30, 10, 40],
-                Tile::Scalar(uints(&[100, 200, 300, 400, 500, 600])),
+                uints(&[100, 200, 300, 400, 500, 600]),
             ),
             Predicate::True,
         );
@@ -2683,7 +2680,7 @@ mod tests {
             filter(input, 2),
             // The filter narrows both levels' statements, which states their keys do not follow.
             rows(
-                level(&[0, 1, 2], &[10, 30], Tile::Scalar(uints(&[100, 400]))),
+                level(&[0, 1, 2], &[10, 30], uints(&[100, 400])),
                 Predicate::True.minus(&unanswered),
             )
             .with_keys_follow(CurryLevel::new(0), KeysFollow::DoesNot)
@@ -2714,24 +2711,20 @@ mod tests {
                 Extent::Base(BaseType::UInt),
                 Tiling::data_function(
                     Extent::Base(BaseType::UInt),
-                    Tiling::Scalar(Extent::Base(BaseType::Bool)),
+                    Tiling::cells(Extent::Base(BaseType::Bool)),
                 ),
             ),
         );
         let input = product(
             &[1, 2],
-            level(
-                &[0, 2],
-                &[10, 20, 10, 20],
-                Tile::Scalar(uints(&[100, 200, 300, 400])),
-            ),
+            level(&[0, 2], &[10, 20, 10, 20], uints(&[100, 200, 300, 400])),
         );
         let row_1 = Predicate::flatten_or(vec![Predicate::exactly(&[Value::UInt(1)])]);
         assert_eq!(
             filter_by(predicate, input, 2),
             Tile::data_function(
                 uints(&[1, 2]),
-                Box::new(level(&[0, 0], &[10], Tile::Scalar(uints(&[300])))),
+                Box::new(level(&[0, 0], &[10], uints(&[300]))),
                 Predicate::True.minus(&row_1),
                 BitSet::new(),
             )
@@ -2756,7 +2749,7 @@ mod tests {
             Tile::grouped(
                 starts.to_vec(),
                 uints(keys),
-                Box::new(Tile::Scalar(uints(values))),
+                Box::new(uints(values)),
                 complete,
                 BitSet::new(),
             )
@@ -2798,16 +2791,14 @@ mod tests {
     #[test]
     fn uncurry_forwards_a_partial_group_release_as_its_inner_keys() {
         let uint = || Extent::Base(BaseType::UInt);
-        let input_tiling = Tiling::data_function(
-            uint(),
-            Tiling::data_function(uint(), Tiling::Scalar(uint())),
-        );
+        let input_tiling =
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint())));
         let pair_extent = Extent::Record(
             [(tuple_field(0), uint()), (tuple_field(1), uint())]
                 .into_iter()
                 .collect(),
         );
-        let output_tiling = Tiling::data_function(pair_extent, Tiling::Scalar(uint()));
+        let output_tiling = Tiling::data_function(pair_extent, Tiling::cells(uint()));
         let uncurry = UncurryProducer {
             base: ProducerBase::unowned(UncurryProducer::alloc_id(), &output_tiling),
             input: Box::new(TestTileProducer::new(
@@ -2851,10 +2842,10 @@ mod tests {
         // Expected pair domain: Record with _0=[1,1,2] and _1=[10,20,30]
 
         let two_level_tile = Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![10, 20, 30]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20, 30])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200, 300]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2867,7 +2858,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
@@ -2883,7 +2874,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         let mut uncurry = UncurryProducer {
@@ -2905,8 +2896,8 @@ mod tests {
                 ..
             } => {
                 // Verify the domain is a Record with fields _0 and _1
-                match domain {
-                    ColumnValue::Records(fields) => {
+                match *domain {
+                    Tile::Record { fields: fields, .. } => {
                         assert_eq!(fields.len(), 2, "domain should have 2 fields");
                         assert!(
                             fields.contains_key(&tuple_field(0)),
@@ -2919,7 +2910,7 @@ mod tests {
 
                         // Verify expanded_domain1 (field _0): [1, 1, 2]
                         let field_0 = &fields[&tuple_field(0)];
-                        if let ColumnValue::UInts(vals) = field_0 {
+                        if let Tile::Scalar(ColumnValue::UInts(vals)) = field_0 {
                             assert_eq!(vals, &vec![1, 1, 2], "_0 should be expanded domain1");
                         } else {
                             panic!("_0 field should be UInts");
@@ -2927,7 +2918,7 @@ mod tests {
 
                         // Verify domain2 (field _1): [10, 20, 30]
                         let field_1 = &fields[&tuple_field(1)];
-                        if let ColumnValue::UInts(vals) = field_1 {
+                        if let Tile::Scalar(ColumnValue::UInts(vals)) = field_1 {
                             assert_eq!(vals, &vec![10, 20, 30], "_1 should be domain2");
                         } else {
                             panic!("_1 field should be UInts");
@@ -2971,10 +2962,10 @@ mod tests {
         // Expected expanded_domain1: [A, B, C]
 
         let two_level_tile = Tile::data_function(
-            ColumnValue::UInts(vec![100, 200, 300]),
+            Tile::Scalar(ColumnValue::UInts(vec![100, 200, 300])),
             Box::new(Tile::grouped(
                 vec![0, 1, 2],
-                ColumnValue::UInts(vec![10, 20, 30]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20, 30])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3]))),
                 Predicate::False,
                 BitSet::new(),
@@ -2987,7 +2978,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
@@ -3002,7 +2993,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         let mut uncurry = UncurryProducer {
@@ -3020,10 +3011,10 @@ mod tests {
                 domain_predicate,
                 ..
             } => {
-                match domain {
-                    ColumnValue::Records(fields) => {
+                match *domain {
+                    Tile::Record { fields: fields, .. } => {
                         let field_0 = &fields[&tuple_field(0)];
-                        if let ColumnValue::UInts(vals) = field_0 {
+                        if let Tile::Scalar(ColumnValue::UInts(vals)) = field_0 {
                             assert_eq!(
                                 vals,
                                 &vec![100, 200, 300],
@@ -3034,7 +3025,7 @@ mod tests {
                         }
 
                         let field_1 = &fields[&tuple_field(1)];
-                        if let ColumnValue::UInts(vals) = field_1 {
+                        if let Tile::Scalar(ColumnValue::UInts(vals)) = field_1 {
                             assert_eq!(vals, &vec![10, 20, 30], "domain2 should be unchanged");
                         } else {
                             panic!("_1 field should be UInts");
@@ -3056,10 +3047,10 @@ mod tests {
         // when the input has Predicate::True
 
         let two_level_tile = Tile::data_function(
-            ColumnValue::UInts(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 1, 2],
-                ColumnValue::UInts(vec![10, 20, 30]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20, 30])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200, 300]))),
                 Predicate::False,
                 BitSet::new(),
@@ -3072,7 +3063,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
@@ -3087,7 +3078,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         let mut uncurry = UncurryProducer {
@@ -3123,10 +3114,10 @@ mod tests {
         // when the input has Predicate::False
 
         let two_level_tile = Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![10, 20]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20])),
                 Box::new(Tile::Scalar(ColumnValue::UInts(vec![100, 200]))),
                 Predicate::False,
                 BitSet::new(),
@@ -3139,7 +3130,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ),
         );
 
@@ -3154,7 +3145,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             ),
-            Tiling::Scalar(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::Base(BaseType::UInt)),
         );
 
         let mut uncurry = UncurryProducer {
@@ -3183,7 +3174,7 @@ mod tests {
             let (domain, codomain) = input_tiling.split_function_extent().unwrap();
             Tiling::data_function(
                 codomain,
-                Tiling::data_function(domain.clone(), Tiling::Scalar(domain)),
+                Tiling::data_function(domain.clone(), Tiling::cells(domain)),
             )
         };
         let mut producer = ConverseProducer::new(
@@ -3198,7 +3189,7 @@ mod tests {
     fn one_level_tiling() -> Tiling {
         Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -3209,7 +3200,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let input_at = |keys: Vec<i64>, values: Vec<i64>| {
             Tile::data_function(
-                ColumnValue::Ints(keys),
+                Tile::Scalar(ColumnValue::Ints(keys)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                 Predicate::False,
                 BitSet::new(),
@@ -3219,7 +3210,7 @@ mod tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::Base(BaseType::Int),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let (input, next) = ScriptedProducer::new(input_at(vec![0], vec![10]), one_level_tiling());
@@ -3240,7 +3231,11 @@ mod tests {
         let Tile::DataFunction { domain, .. } = &out else {
             panic!("converse yields a collection: {out:?}")
         };
-        assert_eq!(domain, &ColumnValue::Ints(vec![20]), "{out:?}");
+        assert_eq!(
+            domain.as_ref(),
+            &Tile::Scalar(ColumnValue::Ints(vec![20])),
+            "{out:?}"
+        );
         // A repeated release reclaims row 1 discovered by the later read, leaving group 20 live.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::point(Value::Int(10)),
@@ -3255,10 +3250,10 @@ mod tests {
     /// Rows `1 ↦ [0 ↦ 10, 1 ↦ 10, 2 ↦ 20]` and `2 ↦ [0 ↦ 10]`, both complete, over `Int`s.
     fn two_rows() -> (Tile, Tiling) {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::Ints(vec![0, 1, 2, 0]),
+                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 10, 20, 10]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3270,7 +3265,7 @@ mod tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::Base(BaseType::Int),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         (tile, tiling)
@@ -3281,7 +3276,7 @@ mod tests {
         let int = || Extent::Base(BaseType::Int);
         let output_tiling = Tiling::data_function(
             int(),
-            Tiling::data_function(int(), Tiling::data_function(int(), Tiling::Scalar(int()))),
+            Tiling::data_function(int(), Tiling::data_function(int(), Tiling::cells(int()))),
         );
         ConverseProducer::new(
             ProducerBase::unowned(ConverseProducer::alloc_id(), &output_tiling),
@@ -3298,10 +3293,10 @@ mod tests {
     pub(super) fn growing_rows(row_1: &[i64], row_2: &[i64]) -> Tile {
         let keys = (0..row_1.len()).chain(0..row_2.len()).map(|key| key as i64);
         Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, row_1.len()],
-                ColumnValue::Ints(keys.collect()),
+                Tile::Scalar(ColumnValue::Ints(keys.collect())),
                 Box::new(Tile::Scalar(ColumnValue::Ints(
                     row_1.iter().chain(row_2).copied().collect(),
                 ))),
@@ -3344,7 +3339,10 @@ mod tests {
         else {
             panic!("expected a collection: {out:?}")
         };
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 2]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2])))
+        );
         let Tile::DataFunction {
             row_starts,
             codomain: values,
@@ -3528,10 +3526,10 @@ mod tests {
     fn a_nested_converse_inverts_each_row_on_its_own() {
         let input_tiling = Tiling::data_function(Extent::Base(BaseType::Int), one_level_tiling());
         let input_tile = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::Ints(vec![0, 1, 2, 0]),
+                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 10, 20, 10]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3581,7 +3579,7 @@ mod tests {
     #[test]
     fn converse_producer_basic_grouping() {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 10]))),
             Predicate::True,
             BitSet::new(),
@@ -3598,7 +3596,10 @@ mod tests {
             panic!("expected a collection");
         };
         // Two distinct codomain values: 10 and 20.
-        assert_eq!(domain, ColumnValue::Ints(vec![10, 20]));
+        assert_eq!(
+            domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20])))
+        );
         let Tile::DataFunction {
             row_starts,
             domain: inner_keys,
@@ -3611,7 +3612,10 @@ mod tests {
         // Group for 10 starts at 0 (rows 0 and 2 map to 10); group for 20 starts at 2.
         assert_eq!(*row_starts, vec![0, 2]);
         // The inner level is sorted by codomain key: [0, 2] for key 10, then [1] for 20.
-        assert_eq!(*inner_keys, ColumnValue::Ints(vec![0, 2, 1]));
+        assert_eq!(
+            *inner_keys,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 2, 1])))
+        );
         assert_eq!(domain_predicate, Predicate::True);
         assert!(
             deleted.is_empty() && inner_deleted.is_empty(),
@@ -3623,7 +3627,7 @@ mod tests {
     #[test]
     fn converse_producer_single_entry_no_deleted() {
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![42]),
+            Tile::Scalar(ColumnValue::Ints(vec![42])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
             Predicate::True,
             BitSet::new(),
@@ -3651,7 +3655,7 @@ mod tests {
         let mut input_deleted = BitSet::new();
         input_deleted.insert(0); // row 0 is logically removed
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 10, 20]))),
             Predicate::True,
             input_deleted,
@@ -3671,7 +3675,10 @@ mod tests {
         };
         // Sorted order: row 1 (key 10) first, then row 0 (key 20), then row 2 (key 20).
         // Output position 1 holds original row 0, which was deleted.
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 0, 2]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 0, 2])))
+        );
         let mut expected = BitSet::new();
         expected.insert(1);
         assert_eq!(*deleted, expected);
@@ -3688,7 +3695,7 @@ mod tests {
         input_deleted.insert(1);
         input_deleted.insert(3);
         let tile = Tile::data_function(
-            ColumnValue::Ints(vec![0, 1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 3])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 10, 20, 10]))),
             Predicate::True,
             input_deleted,
@@ -3717,21 +3724,21 @@ mod tests {
     #[test]
     fn product_per_row_takes_each_row_s_own_domain() {
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
             Predicate::True,
             BitSet::new(),
         );
         let outer_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         // Two rows, holding collections of two and three keys.
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::from_uints(vec![0, 1, 0, 1, 2]),
+                Tile::from_uints(vec![0, 1, 0, 1, 2]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3743,14 +3750,14 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let out_tiling = outer_tiling.append_level(
             Extent::Base(BaseType::UInt),
             Tiling::tuple(&[
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
-                Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::UInt)),
             ]),
         );
         let mut producer = ProductProducer {
@@ -3779,7 +3786,7 @@ mod tests {
             &vec![0, 2],
             "the groups are the rows' own, two keys then three"
         );
-        assert_eq!(domain, &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]));
+        assert_eq!(domain.as_ref(), &Tile::from_uints(vec![0, 1, 0, 1, 2]));
         let Tile::Record { fields, .. } = pairs.as_ref() else {
             panic!("a pair is a record of the row's value and its key")
         };
@@ -3790,7 +3797,7 @@ mod tests {
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::from_uints(vec![0, 1, 0, 1, 2]))
+            Tile::from_uints(vec![0, 1, 0, 1, 2])
         );
     }
 
@@ -3801,20 +3808,20 @@ mod tests {
     #[test]
     fn product_per_row_values_pairs_each_row_with_its_own_values() {
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
             Predicate::True,
             BitSet::new(),
         );
         let outer_tiling = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::from_uints(vec![0, 1, 0, 1, 2]),
+                Tile::from_uints(vec![0, 1, 0, 1, 2]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3826,7 +3833,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let product = Arc::new(Product::per_row_values_at(
@@ -3855,8 +3862,8 @@ mod tests {
         };
         assert_eq!(row_starts, &vec![0, 2]);
         assert_eq!(
-            domain,
-            &ColumnValue::from_uints(vec![0, 1, 0, 1, 2]),
+            domain.as_ref(),
+            &Tile::from_uints(vec![0, 1, 0, 1, 2]),
             "the paired level keeps each row's own keys"
         );
         let Tile::Record { fields, .. } = pairs.as_ref() else {
@@ -3878,20 +3885,20 @@ mod tests {
     fn product_per_row_releases_part_of_a_row_to_the_inner_side() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
-        let outer_tiling = Tiling::data_function(uint(), Tiling::Scalar(int()));
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
         let inner_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3901,7 +3908,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -3938,7 +3945,7 @@ mod tests {
         let single = |codomain: Tile, stated: Predicate| {
             Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(codomain),
                 stated,
                 BitSet::new(),
@@ -3946,7 +3953,7 @@ mod tests {
         };
         let outer_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int()))),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
         let outer = single(
             single(
@@ -3959,7 +3966,7 @@ mod tests {
             uint(),
             Tiling::data_function(
                 uint(),
-                Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int()))),
+                Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
             ),
         );
         let inner = single(
@@ -3974,7 +3981,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4004,20 +4011,20 @@ mod tests {
     fn product_per_row_keeps_a_row_open_while_its_inner_collection_grows() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
-        let outer_tiling = Tiling::data_function(uint(), Tiling::Scalar(int()));
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
         let inner_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                 Predicate::False,
                 BitSet::new(),
@@ -4027,7 +4034,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4063,12 +4070,12 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let outer_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
                 Predicate::point(Value::UInt(0)),
                 BitSet::new(),
@@ -4078,16 +4085,16 @@ mod tests {
         );
         let inner_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int()))),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::from_uints(vec![0]),
+                    Tile::from_uints(vec![0]),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                     Predicate::True,
                     BitSet::new(),
@@ -4100,7 +4107,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4127,20 +4134,20 @@ mod tests {
     fn product_per_row_keeps_a_row_open_whose_delivered_keys_are_settled() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
-        let outer_tiling = Tiling::data_function(uint(), Tiling::Scalar(int()));
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
         let inner_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                 Predicate::qualified(
                     Predicate::point(Value::UInt(0)),
@@ -4153,7 +4160,7 @@ mod tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -4203,10 +4210,10 @@ mod filter_projection_tests {
         let values: Vec<i64> = (0..ROWS as i64).map(|i| 10 * i).collect();
         let in_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let answers = Tile::data_function(
-            ColumnValue::UInts((0..ROWS).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
             Box::new(Tile::Scalar(ColumnValue::Bools(
                 (0..ROWS).map(|i| i % 2 == 0).collect(),
             ))),
@@ -4215,7 +4222,7 @@ mod filter_projection_tests {
         );
         let pred_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Bool)),
+            Tiling::cells(Extent::Base(BaseType::Bool)),
         );
         let (input, input_pulled, _) =
             ProjectionSpy::new(ints_by_position(&values, true), in_tiling.clone());
@@ -4278,7 +4285,7 @@ mod filter_projection_tests {
             filter.input.tiling().clone(),
         );
         let answers = Tile::data_function(
-            ColumnValue::UInts((0..ROWS).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
             Box::new(Tile::Scalar(ColumnValue::Bools(
                 (0..ROWS).map(|i| i % 2 == 0).collect(),
             ))),
@@ -4319,13 +4326,13 @@ mod filter_projection_tests {
         let column = |keys: Vec<u64>, decided: Predicate, value: fn(u64) -> Value| {
             let values = keys.iter().map(|&key| value(key)).collect::<Vec<_>>();
             let codomain = match values.first() {
-                Some(Value::Bool(_)) => ColumnValue::Bools(
+                Some(Value::Bool(_)) => Tile::Scalar(ColumnValue::Bools(
                     values
                         .iter()
                         .map(|v| matches!(v, Value::Bool(true)))
                         .collect(),
-                ),
-                _ => ColumnValue::Ints(
+                )),
+                _ => Tile::Scalar(ColumnValue::Ints(
                     values
                         .iter()
                         .map(|v| match v {
@@ -4333,11 +4340,11 @@ mod filter_projection_tests {
                             other => panic!("an int or a bool, got {other:?}"),
                         })
                         .collect(),
-                ),
+                )),
             };
             Tile::data_function(
-                ColumnValue::from_uints(keys),
-                Box::new(Tile::Scalar(codomain)),
+                Tile::from_uints(keys),
+                Box::new(codomain),
                 decided,
                 BitSet::new(),
             )
@@ -4354,11 +4361,11 @@ mod filter_projection_tests {
 
         let in_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let pred_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Bool)),
+            Tiling::cells(Extent::Base(BaseType::Bool)),
         );
         let (input, input_cell) = ScriptedProducer::new(
             column(vec![0, 1, 2, 3, 4, 6], through_3.clone(), value),
@@ -4426,10 +4433,10 @@ mod filter_projection_tests {
     /// The keys `1 ↦ [10, 20]` and `2 ↦ [10, 30]` over `values`, both levels stated complete.
     fn two_levels(values: Tile) -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![10, 20, 10, 30]),
+                Tile::Scalar(ColumnValue::UInts(vec![10, 20, 10, 30])),
                 Box::new(values),
                 Predicate::True,
                 BitSet::new(),
@@ -4444,7 +4451,7 @@ mod filter_projection_tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(values)),
+                Tiling::cells(Extent::Base(values)),
             ),
         )
     }
@@ -4489,7 +4496,7 @@ mod filter_projection_tests {
     fn three_levels(values: Tile) -> Tile {
         two_levels(Tile::grouped(
             vec![0, 2, 4, 6],
-            ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1])),
             Box::new(values),
             Predicate::True,
             BitSet::new(),
@@ -4501,7 +4508,7 @@ mod filter_projection_tests {
     #[test]
     fn a_filter_pulled_at_paths_above_its_level_answers_a_projection_of_them() {
         let level = |inner: Tiling| Tiling::data_function(Extent::Base(BaseType::UInt), inner);
-        let tiling = level(level(level(Tiling::Scalar(Extent::Base(BaseType::UInt)))));
+        let tiling = level(level(level(Tiling::cells(Extent::Base(BaseType::UInt)))));
         let make = || {
             let (input, _, _) = ProjectionSpy::new(
                 three_levels(Tile::Scalar(ColumnValue::UInts((1..=8).collect()))),
@@ -4511,7 +4518,7 @@ mod filter_projection_tests {
                 three_levels(Tile::Scalar(ColumnValue::Bools(
                     [true, false, false, true, true, true, false, false].to_vec(),
                 ))),
-                level(level(level(Tiling::Scalar(Extent::Base(BaseType::Bool))))),
+                level(level(level(Tiling::cells(Extent::Base(BaseType::Bool))))),
             );
             Box::new(FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
@@ -4542,7 +4549,7 @@ mod filter_projection_tests {
         let (input, _, _) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
         let (predicate, _, _) = ProjectionSpy::new(
             Tile::Scalar(ColumnValue::Bools(vec![true])),
-            Tiling::Scalar(Extent::Base(BaseType::Bool)),
+            Tiling::cells(Extent::Base(BaseType::Bool)),
         );
         let by_function = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
@@ -4578,7 +4585,7 @@ mod restrict_projection_tests {
     /// The positions whose predicate answer is true: every third position.
     fn every_third() -> (RestrictProducer, GuardLog) {
         let answers = Tile::data_function(
-            ColumnValue::UInts((0..ROWS).collect()),
+            Tile::Scalar(ColumnValue::UInts((0..ROWS).collect())),
             Box::new(Tile::Scalar(ColumnValue::Bools(
                 (0..ROWS).map(|i| i % 3 == 0).collect(),
             ))),
@@ -4587,11 +4594,11 @@ mod restrict_projection_tests {
         );
         let pred_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Bool)),
+            Tiling::cells(Extent::Base(BaseType::Bool)),
         );
         let out = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::uint_range(ROWS)),
+            Tiling::cells(Extent::uint_range(ROWS)),
         );
         let (predicate, pulled, _) = ProjectionSpy::new(answers, pred_tiling);
         (
@@ -4606,12 +4613,13 @@ mod restrict_projection_tests {
     /// The keys a consumer sees: those the tile does not mark deleted.
     fn live_keys(tile: &Tile) -> Vec<u64> {
         let Tile::DataFunction {
-            domain: ColumnValue::UInts(keys),
-            deleted,
-            ..
-        } = tile
+            domain, deleted, ..
+        } = &*tile
         else {
             panic!("a collection of positions, got {tile:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
         };
         keys.iter()
             .enumerate()
@@ -4671,11 +4679,11 @@ mod map_domain_projection_tests {
         let values: Vec<i64> = (0..ROWS as i64).map(|i| 10 * i).collect();
         let tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let out = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::uint_range(ROWS)),
+            Tiling::cells(Extent::uint_range(ROWS)),
         );
         let (input, pulled, _) = ProjectionSpy::new(ints_by_position(&values, true), tiling);
         (
@@ -4698,7 +4706,10 @@ mod map_domain_projection_tests {
         else {
             panic!("a collection")
         };
-        assert_eq!(*domain, ColumnValue::UInts(vec![1, 2, 3]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3])))
+        );
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3])));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -4710,10 +4721,10 @@ mod map_domain_projection_tests {
     /// are the groups, which the projection names, and the inner values become the inner keys.
     fn members_of_groups() -> (MapDomainProducer, GuardLog) {
         let groups = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
-                ColumnValue::UInts(vec![0, 2, 1, 3]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 7, 8]))),
                 Predicate::True,
                 BitSet::new(),
@@ -4725,12 +4736,12 @@ mod map_domain_projection_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(4),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let out = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::data_function(Extent::uint_range(4), Tiling::Scalar(Extent::uint_range(4))),
+            Tiling::data_function(Extent::uint_range(4), Tiling::cells(Extent::uint_range(4))),
         );
         let (input, pulled, _) = ProjectionSpy::new(groups, in_tiling);
         (
@@ -4756,7 +4767,10 @@ mod map_domain_projection_tests {
         let Tile::DataFunction { domain, .. } = &answer else {
             panic!("a collection")
         };
-        assert_eq!(*domain, ColumnValue::Ints(vec![1, 3]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3])))
+        );
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
             [groups_one_and_three()]
@@ -4835,16 +4849,16 @@ mod uncurry_projection_tests {
     fn paired_groups_of_collections() -> (UncurryProducer, GuardLog) {
         let leaves = Tile::grouped(
             vec![0, 2],
-            ColumnValue::UInts(vec![5, 6, 5, 6]),
+            Tile::Scalar(ColumnValue::UInts(vec![5, 6, 5, 6])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
             Predicate::True,
             BitSet::new(),
         );
         let groups = Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 1],
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(leaves),
                 Predicate::True,
                 BitSet::new(),
@@ -4853,7 +4867,7 @@ mod uncurry_projection_tests {
             BitSet::new(),
         );
         let uint = || Extent::Base(BaseType::UInt);
-        let leaf = || Tiling::data_function(uint(), Tiling::Scalar(Extent::Base(BaseType::Int)));
+        let leaf = || Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
         let in_tiling = Tiling::data_function(uint(), Tiling::data_function(uint(), leaf()));
         let out = Tiling::data_function(
             Extent::Record(
@@ -4908,10 +4922,7 @@ mod uncurry_projection_tests {
         let uint = || Extent::Base(BaseType::UInt);
         let in_tiling = Tiling::data_function(
             uint(),
-            Tiling::data_function(
-                uint(),
-                Tiling::data_function(uint(), Tiling::Scalar(uint())),
-            ),
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint()))),
         );
         let out = Tiling::data_function(
             uint(),
@@ -4921,19 +4932,19 @@ mod uncurry_projection_tests {
                         .into_iter()
                         .collect(),
                 ),
-                Tiling::Scalar(uint()),
+                Tiling::cells(uint()),
             ),
         );
         // Rows 0 and 1, each holding outer keys 0 and 1, each holding inner keys 0 and 1.
         let rows = || {
             Tile::data_function(
-                ColumnValue::UInts(vec![0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Box::new(Tile::grouped(
                     vec![0, 2],
-                    ColumnValue::UInts(vec![0, 1, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                     Box::new(Tile::grouped(
                         vec![0, 2, 4, 6],
-                        ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1]),
+                        Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1])),
                         Box::new(Tile::Scalar(ColumnValue::UInts((10..18).collect()))),
                         Predicate::True,
                         BitSet::new(),
@@ -4987,10 +4998,10 @@ mod uncurry_projection_tests {
     /// The grouping [`paired_groups`] pairs, with its tiling and the tiling of the pairs.
     fn groups() -> (Tile, Tiling, Tiling) {
         let groups = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
-                ColumnValue::UInts(vec![0, 2, 1, 3]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20, 40]))),
                 Predicate::True,
                 BitSet::new(),
@@ -5002,7 +5013,7 @@ mod uncurry_projection_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(4),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let out = Tiling::data_function(
@@ -5014,7 +5025,7 @@ mod uncurry_projection_tests {
                 .into_iter()
                 .collect(),
             ),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         (groups, in_tiling, out)
     }
@@ -5211,10 +5222,10 @@ mod uncurry_projection_tests {
         use crate::interpreter::tile_operators::Constant;
         let (spied, _) = paired_groups();
         let groups = Tile::data_function(
-            ColumnValue::Ints(vec![1, 2, 3]),
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
-                ColumnValue::UInts(vec![0, 2, 1, 3]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20, 40]))),
                 Predicate::True,
                 BitSet::new(),
@@ -5286,7 +5297,7 @@ mod product_projection_tests {
         let outer = ints_by_position(&[100, 200, 300, 400], true);
         let outer_tiling = Tiling::data_function(
             Extent::uint_range(4),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let sizes = [1usize, 2, 3, 4];
         let starts: Vec<usize> = sizes
@@ -5300,10 +5311,10 @@ mod product_projection_tests {
         let keys: Vec<u64> = sizes.iter().flat_map(|n| 0..*n as u64).collect();
         let values: Vec<i64> = (0..keys.len() as i64).collect();
         let inner = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2, 3]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 3])),
             Box::new(Tile::grouped(
                 starts,
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                 Predicate::True,
                 BitSet::new(),
@@ -5315,14 +5326,14 @@ mod product_projection_tests {
             Extent::uint_range(4),
             Tiling::data_function(
                 Extent::uint_range(4),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let out_tiling = outer_tiling.append_level(
             Extent::uint_range(4),
             Tiling::tuple(&[
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
-                Tiling::Scalar(Extent::uint_range(4)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::uint_range(4)),
             ]),
         );
         let (outer, outer_pulled, _) = ProjectionSpy::new(outer, outer_tiling);
@@ -5347,7 +5358,7 @@ mod product_projection_tests {
     fn a_pairing_states_the_inner_keys_complete_under_the_rows_it_pairs() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let outer = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
             Predicate::False,
             BitSet::new(),
@@ -5355,10 +5366,10 @@ mod product_projection_tests {
         // Row 0 holds keys 0 and 1 and is whole; row 1 holds key 0, stated through 0; row 2
         // is stated whole and has nothing paired with it.
         let inner = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
-                ColumnValue::UInts(vec![0, 1, 0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9]))),
                 Predicate::qualified(point(0), Predicate::True)
                     .union(&Predicate::qualified(point(1), point(0)))
@@ -5400,10 +5411,10 @@ mod product_projection_tests {
     fn a_pairing_leaves_the_pairs_of_a_growing_outer_value_open() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let inner = Tile::data_function(
-            ColumnValue::UInts(vec![0]),
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                 Predicate::qualified(point(0), Predicate::True),
                 BitSet::new(),
@@ -5414,10 +5425,10 @@ mod product_projection_tests {
         // Row 0's value is a collection of one element, stated open or whole by `row`.
         let outer = |row: Predicate| {
             Tile::data_function(
-                ColumnValue::UInts(vec![0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    ColumnValue::UInts(vec![0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
                     Predicate::False,
                     BitSet::new(),
@@ -5456,7 +5467,10 @@ mod product_projection_tests {
         else {
             panic!("a collection of rows")
         };
-        assert_eq!(*domain, ColumnValue::UInts(vec![1, 2]));
+        assert_eq!(
+            *domain,
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![1, 2])))
+        );
         let Tile::DataFunction { domain: keys, .. } = codomain.as_ref() else {
             panic!("a collection per row")
         };
@@ -5486,15 +5500,15 @@ mod product_projection_tests {
     fn a_row_with_no_inner_collection_yet_is_not_stated_complete() {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
-        let outer_tiling = Tiling::data_function(uint(), Tiling::Scalar(int()));
+        let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = ints_by_position(&[100, 200, 300], true);
         let inner_tiling =
-            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::Scalar(int())));
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let inner = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
                 vec![0],
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                 Predicate::True,
                 BitSet::new(),
@@ -5504,7 +5518,7 @@ mod product_projection_tests {
         );
         let out_tiling = outer_tiling.append_level(
             uint(),
-            Tiling::tuple(&[Tiling::Scalar(int()), Tiling::Scalar(uint())]),
+            Tiling::tuple(&[Tiling::cells(int()), Tiling::cells(uint())]),
         );
         let mut producer = ProductProducer {
             base: ProducerBase::unowned(ProductProducer::alloc_id(), &out_tiling),
@@ -5525,7 +5539,7 @@ mod product_projection_tests {
         };
         assert_eq!(
             *domain,
-            ColumnValue::UInts(vec![0]),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
             "rows 1 and 2 have no pairs yet"
         );
         for withheld in [1, 2] {
@@ -5576,7 +5590,7 @@ mod converse_projection_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(ROWS),
-                Tiling::Scalar(Extent::uint_range(ROWS)),
+                Tiling::cells(Extent::uint_range(ROWS)),
             ),
         )
     }
@@ -5584,7 +5598,7 @@ mod converse_projection_tests {
     fn bucketize() -> (ConverseProducer, GuardLog, GuardLog) {
         let in_tiling = Tiling::data_function(
             Extent::uint_range(ROWS),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (keys, pulled, released) =
             ProjectionSpy::new(ints_by_position(&GROUPS, true), in_tiling);
@@ -5613,20 +5627,22 @@ mod converse_projection_tests {
     /// Each group of `tile` as `(key, members)`, members in position order.
     fn members_by_group(tile: &Tile) -> Vec<(i64, Vec<u64>)> {
         let Tile::DataFunction {
-            domain: ColumnValue::Ints(keys),
-            codomain,
-            ..
-        } = tile
+            domain, codomain, ..
+        } = &*tile
         else {
             panic!("groups keyed by integers, got {tile:?}")
         };
+        let Tile::Scalar(ColumnValue::Ints(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
+        };
         let Tile::DataFunction {
-            row_starts,
-            domain: ColumnValue::UInts(members),
-            ..
-        } = codomain.as_ref()
+            row_starts, domain, ..
+        } = &*codomain.as_ref()
         else {
             panic!("members per group, got {codomain:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(members)) = domain.as_ref() else {
+            panic!("unexpected key type")
         };
         let mut groups: Vec<(i64, Vec<u64>)> = keys
             .iter()
@@ -5698,10 +5714,10 @@ mod converse_projection_tests {
     #[test]
     fn beneath_a_standing_level_the_projection_reaches_the_enclosing_rows() {
         let rows = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 5, 7, 7]))),
                 Predicate::True,
                 BitSet::new(),
@@ -5713,7 +5729,7 @@ mod converse_projection_tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         let out = Tiling::data_function(Extent::uint_range(2), groups_tiling());
@@ -5772,7 +5788,7 @@ mod converse_pull_tests {
             Extent::Base(BaseType::Int),
             Tiling::data_function(
                 Extent::uint_range(KEYS),
-                Tiling::Scalar(Extent::uint_range(KEYS)),
+                Tiling::cells(Extent::uint_range(KEYS)),
             ),
         )
     }

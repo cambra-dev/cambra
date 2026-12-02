@@ -1129,7 +1129,7 @@ fn guard_beneath_keys(guard: &TileGuard, keys: &Predicate, depth: usize) -> Tile
 /// are the record's. `None` where two guards disagree on the shape at some step.
 pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
     fn placeholder() -> Tiling {
-        Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Int))
+        Tiling::cells(Extent::Base(crate::interpreter::BaseType::Int))
     }
     fn merge(shape: Option<Tiling>, guard: &TileGuard) -> Option<Option<Tiling>> {
         Some(match guard {
@@ -1609,7 +1609,7 @@ impl Tile {
                 fn layout(tile: &Tile) -> Tiling {
                     let extent = || Extent::Base(crate::interpreter::BaseType::Int);
                     match tile {
-                        Tile::Scalar(_) => Tiling::Scalar(extent()),
+                        Tile::Scalar(_) => Tiling::cells(extent()),
                         Tile::Union(arms) => Tiling::Union(arms.map(|_, arm| layout(&arm.tile))),
                         Tile::Record { fields, .. } => Tiling::Record(
                             fields.iter().map(|(n, f)| (n.clone(), layout(f))).collect(),
@@ -2079,7 +2079,7 @@ mod tests {
     fn ints_tiling(rows: u64) -> Tiling {
         Tiling::data_function(
             Extent::uint_range(rows),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -2094,7 +2094,7 @@ mod tests {
             Tiling::Record(
                 [
                     ("state".into(), store),
-                    ("name".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                    ("name".into(), Tiling::cells(Extent::Base(BaseType::Int))),
                 ]
                 .into(),
             ),
@@ -2261,7 +2261,7 @@ mod tests {
         let other = FieldKey::Index(0);
         let ints = Tiling::data_function(
             Extent::Base(BaseType::UInt),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let ty = Tiling::Union(TagMap::from_arms(vec![
             (groups.clone(), ints.clone()),
@@ -2319,7 +2319,7 @@ mod tests {
         let record = Tiling::Record([("variant".into(), ty.clone())].into());
         let rows = Tiling::data_function(Extent::uint_range(16), record);
         let mut customers = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record([("variant".into(), tile.clone())].into())),
             Predicate::False,
             BitSet::new(),
@@ -2392,7 +2392,7 @@ mod tests {
     fn a_projection_of_fields_round_trips_through_its_record_guard() {
         let ints = Tiling::data_function(
             Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tiling = Tiling::Record(
             [(SmolStr::new("a"), ints.clone()), (SmolStr::new("b"), ints)]
@@ -2411,7 +2411,7 @@ mod tests {
     #[test]
     fn inherited_variant_keys_keep_their_tag_and_enclosing_row() {
         let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tagged = Tiling::Union(TagMap::from_positional(vec![
             collection(scalar.clone()),
             scalar,
@@ -2436,7 +2436,7 @@ mod tests {
     #[test]
     fn nested_history_keys_round_trip_through_the_customer_record_guard() {
         let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let customers = collection(Tiling::Record(
             [
                 ("id".into(), int.clone()),
@@ -2479,7 +2479,7 @@ mod tests {
 
     #[test]
     fn omitting_a_nested_record_keeps_the_release_at_the_selected_scalar() {
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(16),
             Tiling::Record(
@@ -2495,7 +2495,7 @@ mod tests {
         );
         let column = |n| Tile::Scalar(ColumnValue::Ints(vec![n]));
         let row = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(
                 [
                     ("id".into(), column(7)),
@@ -2526,7 +2526,7 @@ mod tests {
     #[test]
     fn a_partial_record_read_preserves_only_its_requested_tagged_fields() {
         use crate::interpreter::UnionArmTile;
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let variant = Tiling::Union(TagMap::from_positional(vec![int.clone(), int.clone()]));
         let tiling = Tiling::data_function(
             Extent::uint_range(16),
@@ -2544,7 +2544,7 @@ mod tests {
             },
         ]);
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![7, 8]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
             Box::new(Tile::record(
                 [
                     ("id".into(), column(vec![7, 8])),
@@ -2597,13 +2597,13 @@ mod tests {
     #[test]
     fn a_closed_empty_collection_field_keeps_its_parent_and_states_only_the_requested_path() {
         let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let history = collection(collection(scalar.clone()));
         let tiling = collection(Tiling::Record(
             [("id".into(), scalar), ("history".into(), history.clone())].into(),
         ));
         let mut tile = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(
                 [
                     ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7]))),
@@ -2630,14 +2630,14 @@ mod tests {
 
     #[test]
     fn a_partial_pull_in_a_record_field_claims_just_that_fields_row() {
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let rows = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Record([("a".into(), int.clone()), ("b".into(), int.clone())].into()),
         );
         let root = Tiling::Record([("items".into(), rows), ("total".into(), int)].into());
         let items = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(
                 [
                     ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
@@ -2675,7 +2675,7 @@ mod tests {
     fn record_of_fields() -> Tiling {
         let ints = Tiling::data_function(
             Extent::uint_range(8),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         Tiling::Record(
             [
@@ -2683,7 +2683,7 @@ mod tests {
                 (SmolStr::new("b"), ints),
                 (
                     SmolStr::new("c"),
-                    Tiling::Scalar(Extent::Base(BaseType::Int)),
+                    Tiling::cells(Extent::Base(BaseType::Int)),
                 ),
             ]
             .into_iter()
@@ -2818,10 +2818,10 @@ mod tests {
     /// stated complete.
     fn three_rows() -> Tile {
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 3, 4],
-                ColumnValue::UInts(vec![0, 1, 2, 0, 0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 0])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12, 20, 30]))),
                 Predicate::True,
                 BitSet::new(),
@@ -2836,7 +2836,7 @@ mod tests {
             Extent::uint_range(3),
             Tiling::data_function(
                 Extent::uint_range(3),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         )
     }
@@ -3030,13 +3030,13 @@ mod tests {
     fn a_key_whole_through_an_or_enclosing_keeps_its_statement() {
         // 0 ↦ {0 ↦ {0 ↦ 100}, 1 ↦ {0 ↦ 110}}, 1 ↦ {0 ↦ {0 ↦ 200}}, every level stated complete.
         let tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
                 Box::new(Tile::grouped(
                     vec![0, 1, 2],
-                    ColumnValue::UInts(vec![0, 0, 0]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 0])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 110, 200]))),
                     Predicate::True,
                     BitSet::new(),
@@ -3053,7 +3053,7 @@ mod tests {
                 Extent::uint_range(2),
                 Tiling::data_function(
                     Extent::uint_range(1),
-                    Tiling::Scalar(Extent::Base(BaseType::Int)),
+                    Tiling::cells(Extent::Base(BaseType::Int)),
                 ),
             ),
         );
@@ -3124,7 +3124,7 @@ mod tests {
     /// which the arm names, and keeps the others as they are.
     #[test]
     fn closing_drops_only_the_arms_naming_no_key_of_their_level() {
-        let ints = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let ints = || Tiling::cells(Extent::Base(BaseType::Int));
         let finite = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::data_function(
@@ -3166,7 +3166,7 @@ mod tests {
         ]));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
-            Tiling::data_function(union, Tiling::Scalar(ints())),
+            Tiling::data_function(union, Tiling::cells(ints())),
         );
         let no_tag = codomain(domain(Predicate::tagged(
             tags([Predicate::False, Predicate::False]),
@@ -3213,7 +3213,7 @@ mod tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         assert_eq!(left.clone().closed_over(&two_positions), domain(key(1)));
@@ -3321,10 +3321,10 @@ mod tests {
                       groups_stated: Predicate,
                       outer: Predicate| {
             Tile::data_function(
-                ColumnValue::Ints(keys),
+                Tile::Scalar(ColumnValue::Ints(keys)),
                 Box::new(Tile::grouped(
                     starts,
-                    ColumnValue::UInts(members),
+                    Tile::Scalar(ColumnValue::UInts(members)),
                     Box::new(Tile::Scalar(ColumnValue::Ints(values))),
                     groups_stated,
                     BitSet::new(),

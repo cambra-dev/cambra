@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 use std::sync::PoisonError;
 use std::{
     io::BufRead,
@@ -161,7 +162,7 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         self.buf.get_yield_predicate()
     }
 
-    fn get_elements(&self, producer: &str) -> ColumnValue {
+    fn get_elements(&self, producer: &str) -> Tile {
         self.buf.get_elements(producer)
     }
 
@@ -169,11 +170,11 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
         Extent::Base(BaseType::UInt)
     }
 
-    fn get(&self, key: ColumnValue) -> ColumnValue {
+    fn get(&self, key: Tile) -> Tile {
         match key {
-            ColumnValue::UInts(v) => {
-                ColumnValue::Strings(v.iter().map(|i| self.buf.get(*i)).cloned().collect())
-            }
+            Tile::Scalar(ColumnValue::UInts(v)) => Tile::Scalar(ColumnValue::Strings(
+                v.iter().map(|i| self.buf.get(*i)).cloned().collect(),
+            )),
             other => panic!("StdinDataSource::get expected UInt key, got {other:?}"),
         }
     }
@@ -206,6 +207,7 @@ impl crate::ccl::SourceType for StdinDataSource {
 
 #[cfg(test)]
 mod tests {
+    use crate::interpreter::Tile;
     use std::{io::Cursor, sync::mpsc};
 
     use crate::interpreter::{
@@ -254,7 +256,7 @@ mod tests {
         source.buf.releases.record("p", &Predicate::False);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![0, 1, 2]));
+        assert_eq!(result, Tile::from_uints(vec![0, 1, 2]));
     }
 
     /// `Predicate::at_or_below(i)` means indices `0..=i` are obsolete, so only
@@ -272,7 +274,7 @@ mod tests {
             .record("p", &Predicate::at_or_below(Value::UInt(1)));
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![2, 3]));
+        assert_eq!(result, Tile::from_uints(vec![2, 3]));
     }
 
     /// `Predicate::True` means all data is obsolete: the result is empty.
@@ -284,7 +286,7 @@ mod tests {
         source.buf.releases.record("p", &Predicate::True);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![]));
+        assert_eq!(result, Tile::from_uints(vec![]));
     }
 
     /// `Predicate::Intervals` subtracts the obsolete set from the live window
@@ -296,11 +298,11 @@ mod tests {
             source.add(line.into());
         }
         // Mark indices 1 and 2 as obsolete; live window [0,4] minus {1,2} = {0,3,4}.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![1, 2]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![1, 2])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![0, 3, 4]));
+        assert_eq!(result, Tile::from_uints(vec![0, 3, 4]));
     }
 
     /// With `start_idx > 0` the interval subtraction still uses the correct
@@ -315,11 +317,11 @@ mod tests {
         source.buf.release_index(1);
 
         // Mark index 3 as obsolete; live window [2,4] minus {3} = {2,4}.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![3]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![3])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![2, 4]));
+        assert_eq!(result, Tile::from_uints(vec![2, 4]));
     }
 
     /// When the buffer is empty the `Intervals` branch returns an empty vec
@@ -328,11 +330,11 @@ mod tests {
     fn test_get_elements_intervals_empty_buffer_returns_empty() {
         let mut source = StdinDataSource::new();
         // No lines added; start_idx == ready_size == 0.
-        let filter = Predicate::from_column_value(&ColumnValue::UInts(vec![0]));
+        let filter = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0])));
         source.buf.releases.record("p", &filter);
 
         let result = source.get_elements("p");
-        assert_eq!(result, ColumnValue::from_uints(vec![]));
+        assert_eq!(result, Tile::from_uints(vec![]));
     }
 
     #[test]

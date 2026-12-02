@@ -4,6 +4,8 @@
 //! Region algebra and normalization are specified in `src/interpreter/design-operators.md`,
 //! "Guard normalization". These operations preserve regions; they do not approximate releases.
 
+#[cfg(test)]
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
@@ -1499,7 +1501,7 @@ mod tests {
             Extent::uint_range(8),
             Tiling::Record(HashMap::from([
                 ("s".into(), store),
-                ("b".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                ("b".into(), Tiling::cells(Extent::Base(BaseType::Int))),
             ])),
         );
         let rows = |k| {
@@ -1531,7 +1533,7 @@ mod tests {
     /// whose cell the consumer released, and a recomputed row omits those cells.
     #[test]
     fn released_fields_keep_every_leaf_of_an_or() {
-        let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(8),
             Tiling::Record(HashMap::from([("a".into(), int()), ("b".into(), int())])),
@@ -1559,7 +1561,7 @@ mod tests {
     fn keyed_by(arms: TagMap<Extent>) -> Tiling {
         Tiling::data_function(
             Extent::Union(arms),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1629,7 +1631,7 @@ mod tests {
     fn a_guard_of_one_tag_in_part_stays_partial() {
         let int = || Extent::Base(BaseType::Int);
         let tiling = keyed_by(TagMap::from_positional(vec![int(), int()]));
-        let partial = Predicate::from_column_value(&ColumnValue::Ints(vec![1]));
+        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let guard = keys(vec![(FieldKey::Index(0), partial.clone())], true);
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1639,10 +1641,10 @@ mod tests {
     fn a_guard_of_another_domain_is_unchanged() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &ColumnValue::Ints(vec![1]),
+            &Tile::Scalar(ColumnValue::Ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -2141,7 +2143,7 @@ mod tests {
             Extent::Base(BaseType::UInt),
             Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         );
         assert!(met.check_from(&tiling), "{met:?} against {tiling}");
@@ -2325,7 +2327,7 @@ mod tests {
     fn agg_tiling() -> Tiling {
         Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         }
     }
 
@@ -2416,7 +2418,7 @@ mod tests {
 
     #[test]
     fn check_from_record_matches_record_tiling_with_same_keys() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", agg_tiling())]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", agg_tiling())]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2429,7 +2431,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_missing_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int())), ("y", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int())), ("y", Tiling::cells(int()))]);
         // Guard only has "x", not "y".
         let guard = TileGuard::Record([("x".into(), TileGuard::Scalar(Predicate::True))].into());
         assert!(!guard.check_from(&tiling));
@@ -2437,7 +2439,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_wrong_field_shape() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         // "x" field guard is Aggregation but tiling says Scalar.
         let guard =
             TileGuard::Record([("x".into(), TileGuard::Aggregation(Predicate::True))].into());
@@ -2446,7 +2448,7 @@ mod tests {
 
     #[test]
     fn check_from_record_rejects_extra_key() {
-        let tiling = record_tiling(&[("x", Tiling::Scalar(int()))]);
+        let tiling = record_tiling(&[("x", Tiling::cells(int()))]);
         let guard = TileGuard::Record(
             [
                 ("x".into(), TileGuard::Scalar(Predicate::True)),
@@ -2459,7 +2461,7 @@ mod tests {
 
     #[test]
     fn check_from_or_all_arms_compatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),
             TileGuard::Scalar(Predicate::False),
@@ -2469,7 +2471,7 @@ mod tests {
 
     #[test]
     fn check_from_or_rejects_when_any_arm_incompatible() {
-        let tiling = Tiling::Scalar(int());
+        let tiling = Tiling::cells(int());
         // Second arm is an Aggregation guard, which does not match a Scalar tiling.
         let guard = TileGuard::Or(vec![
             TileGuard::Scalar(Predicate::True),

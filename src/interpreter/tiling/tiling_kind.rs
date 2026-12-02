@@ -60,6 +60,19 @@ pub enum Tiling {
 }
 
 impl Tiling {
+    /// The layout of materialized cells. Collections inside a cell remain boxed values.
+    pub fn cells(extent: Extent) -> Self {
+        match extent {
+            Extent::Record(fields) => Self::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, extent)| (name, Self::cells(extent)))
+                    .collect(),
+            ),
+            extent => Self::Scalar(extent),
+        }
+    }
+
     /// The tiling a value of `extent` takes: a collection as a `DataFunction`, a record
     /// holding one as a record of its fields' tilings, a variant holding one as a union of its
     /// arms' tilings, and anything else as a `Scalar` column,
@@ -72,7 +85,7 @@ impl Tiling {
             Extent::Function { domain, codomain } => {
                 Tiling::data_function((**domain).clone(), Tiling::from_extent(codomain))
             }
-            Extent::Record(fields) if extent.holds_a_collection() => Tiling::Record(
+            Extent::Record(fields) => Tiling::Record(
                 fields
                     .iter()
                     .map(|(name, e)| (name.clone(), Tiling::from_extent(e)))
@@ -81,7 +94,7 @@ impl Tiling {
             Extent::Union(arms) if extent.holds_a_collection() => {
                 Tiling::Union(arms.map(|_, e| Tiling::from_extent(e)))
             }
-            _ => Tiling::Scalar(extent.clone()),
+            _ => Tiling::cells(extent.clone()),
         }
     }
 
@@ -162,7 +175,7 @@ impl Tiling {
     pub fn codomain(&self) -> Option<Tiling> {
         match self {
             Tiling::Scalar(Extent::Function { codomain, .. }) => {
-                Some(Tiling::Scalar(*codomain.clone()))
+                Some(Tiling::cells(*codomain.clone()))
             }
             Tiling::Store { codomain, .. } => Some(*codomain.clone()),
             Tiling::DataFunction { codomain, .. } => Some(*codomain.clone()),
@@ -219,7 +232,7 @@ impl Tiling {
     /// Every collection level is `Predicate::False`: nothing here has been delivered.
     pub(crate) fn empty_at_rows(&self, rows: usize) -> Tile {
         match self {
-            Tiling::Scalar(e) => Tile::Scalar(ColumnValue::from_values(Vec::new(), e)),
+            Tiling::Scalar(e) => Tile::from_values(Vec::new(), e),
             Tiling::Record(m) => {
                 Tile::record(transform_hashmap_values(m, |t| t.empty_at_rows(rows)))
             }
@@ -230,14 +243,14 @@ impl Tiling {
             })),
             Tiling::DataFunction { domain, codomain } => Tile::grouped(
                 vec![0; rows],
-                ColumnValue::from_values(Vec::new(), domain),
+                Tile::from_values(Vec::new(), domain),
                 Box::new(codomain.empty_at_rows(0)),
                 Predicate::False,
                 BitSet::new(),
             ),
             Tiling::Aggregation { kind, accumulator } => Tile::Aggregation {
                 kind: *kind,
-                terminal: ColumnValue::Bools(Vec::new()),
+                terminal: Box::new(Tile::Scalar(ColumnValue::Bools(Vec::new()))),
                 accumulator: Box::new(accumulator.empty_at_no_rows()),
             },
             // An empty store: every key's changelog empty, frontier undecided, live,
@@ -251,7 +264,7 @@ impl Tiling {
                 seed: Box::new(codomain.empty_at_rows(rows)),
                 decided: Box::new(Tile::grouped(
                     vec![0; rows],
-                    ColumnValue::from_values(Vec::new(), domain),
+                    Tile::from_values(Vec::new(), domain),
                     Box::new(Tile::Scalar(ColumnValue::Units(0))),
                     Predicate::False,
                     BitSet::new(),
@@ -342,8 +355,8 @@ impl Tiling {
     /// `Tiling::Scalar(output_extent)` as the codomain.
     pub fn map_output(&self, output_extent: Extent) -> Tiling {
         match self.domain_extent() {
-            None => Tiling::Scalar(output_extent),
-            Some(domain) => Tiling::data_function(domain, Tiling::Scalar(output_extent)),
+            None => Tiling::cells(output_extent),
+            Some(domain) => Tiling::data_function(domain, Tiling::cells(output_extent)),
         }
     }
 
@@ -469,7 +482,7 @@ mod tests {
     fn tiling_extent_aggregation() {
         let t = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         };
         assert_eq!(t.extent(), int());
     }
@@ -504,7 +517,7 @@ mod tests {
     fn universal_guard_aggregation() {
         let t = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         };
         assert!(t.universal_guard().is_universal());
     }
@@ -513,7 +526,7 @@ mod tests {
     fn empty_guard_aggregation() {
         let t = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         };
         assert!(t.empty_guard().is_empty());
     }
@@ -534,7 +547,7 @@ mod tests {
 
     #[test]
     fn universal_guard_record_all_universal() {
-        let t = record_tiling(&[("x", Tiling::Scalar(int())), ("y", Tiling::Scalar(int()))]);
+        let t = record_tiling(&[("x", Tiling::cells(int())), ("y", Tiling::cells(int()))]);
         assert!(t.universal_guard().is_universal());
     }
 
@@ -548,7 +561,7 @@ mod tests {
 
     #[test]
     fn codomain_scalar_function_extent() {
-        let t = Tiling::Scalar(Extent::Function {
+        let t = Tiling::cells(Extent::Function {
             domain: Box::new(int()),
             codomain: Box::new(bool_ext()),
         });
@@ -590,7 +603,7 @@ mod tests {
 
     #[test]
     fn domain_extent_scalar_function() {
-        let t = Tiling::Scalar(Extent::Function {
+        let t = Tiling::cells(Extent::Function {
             domain: Box::new(int()),
             codomain: Box::new(bool_ext()),
         });
@@ -630,7 +643,7 @@ mod tests {
 
     #[test]
     fn split_function_extent_scalar_function() {
-        let t = Tiling::Scalar(Extent::Function {
+        let t = Tiling::cells(Extent::Function {
             domain: Box::new(int()),
             codomain: Box::new(bool_ext()),
         });
@@ -652,8 +665,8 @@ mod tests {
     #[test]
     fn is_scalar_record_of_scalars() {
         let t = record_tiling(&[
-            ("a", Tiling::Scalar(int())),
-            ("b", Tiling::Scalar(bool_ext())),
+            ("a", Tiling::cells(int())),
+            ("b", Tiling::cells(bool_ext())),
         ]);
         assert!(t.is_scalar());
     }
@@ -688,7 +701,7 @@ mod tests {
 
     #[test]
     fn map_output_from_scalar_gives_scalar() {
-        let result = Tiling::Scalar(int()).map_output(bool_ext());
+        let result = Tiling::cells(int()).map_output(bool_ext());
         assert_eq!(result, Tiling::Scalar(bool_ext()));
     }
 
@@ -706,7 +719,7 @@ mod tests {
 
     #[test]
     fn empty_tile_scalar_is_empty() {
-        let tile = Tiling::Scalar(int()).empty_tile();
+        let tile = Tiling::cells(int()).empty_tile();
         assert!(tile.is_empty());
         assert!(!tile.is_terminal());
     }
@@ -750,7 +763,7 @@ mod tests {
     fn display_aggregation() {
         let s = Tiling::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tiling::Scalar(int())),
+            accumulator: Box::new(Tiling::cells(int())),
         }
         .to_string();
         assert!(s.starts_with("agg("), "expected 'agg(' in '{s}'");
@@ -761,14 +774,14 @@ mod tests {
     #[test]
     fn append_level_reads_a_one_level_collection_as_the_base_case() {
         let deeper =
-            scalar_function(int(), bool_ext()).append_level(range(4), Tiling::Scalar(bool_ext()));
+            scalar_function(int(), bool_ext()).append_level(range(4), Tiling::cells(bool_ext()));
         assert_eq!(deeper, two_level(int(), range(4), bool_ext()));
     }
 
     #[test]
     fn append_level_is_closed_under_its_own_output() {
         let deeper =
-            two_level(int(), range(4), bool_ext()).append_level(int(), Tiling::Scalar(int()));
+            two_level(int(), range(4), bool_ext()).append_level(int(), Tiling::cells(int()));
         assert_eq!(
             deeper,
             Tiling::data_function(

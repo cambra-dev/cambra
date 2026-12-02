@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use smol_str::SmolStr;
@@ -7,9 +8,7 @@ use std::sync::PoisonError;
 
 use super::*;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{
-    ColumnValue, Consumer, Extent, Projection, SubscribeContext, tuple_field,
-};
+use crate::interpreter::{Consumer, Extent, Projection, SubscribeContext, tuple_field};
 
 /// An operator that permutes the fields of the domain of a `DataFunction`, according
 /// to a specified permutation of field indices.
@@ -160,10 +159,14 @@ impl TileProducer for PermuteRecordDomainProducer {
         else {
             unreachable!();
         };
-        let ColumnValue::Records(input_fields) = domain else {
+        let Tile::Record {
+            fields: input_fields,
+            ..
+        } = *domain
+        else {
             unreachable!();
         };
-        let output_domain = ColumnValue::Records(permute_record(input_fields, &self.permutation));
+        let output_domain = Tile::record(permute_record(input_fields, &self.permutation));
         let output_domain_pred = permute_componentwise(&domain_predicate, &self.permutation);
         // A collection beneath names its paths through this level's keys, which are now
         // permuted.
@@ -655,11 +658,14 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
     else {
         panic!("FlattenTupleDomain expected a collection");
     };
-    let ColumnValue::Records(outer_cols) = domain else {
+    let Tile::Record {
+        fields: outer_cols, ..
+    } = *domain
+    else {
         panic!("FlattenTupleDomain expected Records domain column");
     };
 
-    let flat_domain = ColumnValue::Records(
+    let flat_domain = Tile::record(
         field_map
             .iter()
             .enumerate()
@@ -670,11 +676,13 @@ fn flatten_level(tile: Tile, field_map: &[(SmolStr, Option<SmolStr>)]) -> Tile {
                         .cloned()
                         .unwrap_or_else(|| panic!("missing outer column {outer_k}")),
                     Some(inner_k) => match outer_cols.get(outer_k) {
-                        Some(ColumnValue::Records(inner_map)) => inner_map
+                        Some(Tile::Record {
+                            fields: inner_map, ..
+                        }) => inner_map
                             .get(inner_k)
                             .cloned()
                             .unwrap_or_else(|| panic!("missing inner column {inner_k}")),
-                        _ => panic!("outer column {outer_k} is not a Records ColumnValue"),
+                        _ => panic!("outer column {outer_k} is not a Records Tile"),
                     },
                 };
                 (tuple_field(out_idx), col)
@@ -825,28 +833,34 @@ mod tests {
         let outer_cols = HashMap::from([
             (
                 tuple_field(0),
-                ColumnValue::Records(HashMap::from([
-                    (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                    (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                Tile::record(HashMap::from([
+                    (
+                        tuple_field(0),
+                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                    ),
+                    (
+                        tuple_field(1),
+                        Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                    ),
                 ])),
             ),
             (
                 tuple_field(1),
-                ColumnValue::Records(HashMap::from([(
+                Tile::record(HashMap::from([(
                     tuple_field(0),
-                    ColumnValue::Ints(vec![50, 60]),
+                    Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                 )])),
             ),
         ]);
 
-        let flat_domain: HashMap<SmolStr, ColumnValue> = field_map
+        let flat_domain: HashMap<SmolStr, Tile> = field_map
             .iter()
             .enumerate()
             .map(|(out_idx, (outer_k, inner_k))| {
                 let inner_col = match outer_cols.get(outer_k) {
-                    Some(ColumnValue::Records(inner_map)) => {
-                        inner_map[inner_k.as_ref().unwrap()].clone()
-                    }
+                    Some(Tile::Record {
+                        fields: inner_map, ..
+                    }) => inner_map[inner_k.as_ref().unwrap()].clone(),
                     _ => panic!("expected Records for outer field {outer_k}"),
                 };
                 (tuple_field(out_idx), inner_col)
@@ -854,15 +868,15 @@ mod tests {
             .collect();
         assert_eq!(
             flat_domain[&tuple_field(0)],
-            ColumnValue::Ints(vec![10, 20])
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
         );
         assert_eq!(
             flat_domain[&tuple_field(1)],
-            ColumnValue::Ints(vec![30, 40])
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
         );
         assert_eq!(
             flat_domain[&tuple_field(2)],
-            ColumnValue::Ints(vec![50, 60])
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
         );
 
         assert_eq!(
@@ -1038,7 +1052,7 @@ mod tests {
     fn nested_outer_tiling() -> Tiling {
         Tiling::data_function(
             nested_outer_extent(),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1050,7 +1064,7 @@ mod tests {
                 (tuple_field(1), Extent::Base(BaseType::Int)),
                 (tuple_field(2), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         )
     }
 
@@ -1066,19 +1080,25 @@ mod tests {
             (tuple_field(1), Some(tuple_field(0))),
         ];
         let input_tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([
-                        (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                        (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                    Tile::record(HashMap::from([
+                        (
+                            tuple_field(0),
+                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        ),
+                        (
+                            tuple_field(1),
+                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                        ),
                     ])),
                 ),
                 (
                     tuple_field(1),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![50, 60]),
+                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                     )])),
                 ),
             ])),
@@ -1103,12 +1123,21 @@ mod tests {
         else {
             panic!("expected a collection");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected record keys");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![30, 40]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![50, 60]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+        );
         assert_eq!(domain_predicate, Predicate::True);
     }
 
@@ -1121,19 +1150,25 @@ mod tests {
         let flat_tiling = Tiling::data_function(uint(), flat_three_int_tiling());
         let groups = Tile::grouped(
             vec![0, 1],
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([
-                        (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
-                        (tuple_field(1), ColumnValue::Ints(vec![30, 40])),
+                    Tile::record(HashMap::from([
+                        (
+                            tuple_field(0),
+                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        ),
+                        (
+                            tuple_field(1),
+                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                        ),
                     ])),
                 ),
                 (
                     tuple_field(1),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![50, 60]),
+                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
                     )])),
                 ),
             ])),
@@ -1142,7 +1177,7 @@ mod tests {
             BitSet::new(),
         );
         let input_tile = Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(groups),
             Predicate::True,
             BitSet::new(),
@@ -1175,7 +1210,7 @@ mod tests {
         else {
             panic!("expected a collection");
         };
-        assert_eq!(rows, ColumnValue::UInts(vec![0, 1]));
+        assert_eq!(rows, Box::new(Tile::Scalar(ColumnValue::UInts(vec![0, 1]))));
         let Tile::DataFunction {
             row_starts, domain, ..
         } = *codomain
@@ -1183,12 +1218,21 @@ mod tests {
             panic!("expected a collection beneath the standing level");
         };
         assert_eq!(row_starts, vec![0, 1]);
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected record keys");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![30, 40]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![50, 60]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+        );
     }
 
     /// A release of flat keys under one standing row names the nested keys under that row; the
@@ -1247,18 +1291,21 @@ mod tests {
                 ),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let input_tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
+            Tile::record(HashMap::from([
                 (
                     tuple_field(0),
-                    ColumnValue::Records(HashMap::from([(
+                    Tile::record(HashMap::from([(
                         tuple_field(0),
-                        ColumnValue::Ints(vec![10, 20]),
+                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
                     )])),
                 ),
-                (tuple_field(1), ColumnValue::Ints(vec![99, 88])),
+                (
+                    tuple_field(1),
+                    Tile::Scalar(ColumnValue::Ints(vec![99, 88])),
+                ),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
             Predicate::True,
@@ -1269,7 +1316,7 @@ mod tests {
                 (tuple_field(0), Extent::Base(BaseType::Int)),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut producer = FlattenTupleDomainProducer {
             base: ProducerBase::unowned(FlattenTupleDomainProducer::alloc_id(), &out_tiling),
@@ -1282,11 +1329,17 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![99, 88]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![99, 88]))
+        );
     }
 
     // ── PermuteRecordDomainProducer ───────────────────────────────────────────
@@ -1299,13 +1352,13 @@ mod tests {
                 (tuple_field(1), Extent::Base(BaseType::Int)),
                 (tuple_field(2), Extent::Base(BaseType::Int)),
             ])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            ColumnValue::Records(HashMap::from([
-                (tuple_field(0), ColumnValue::Ints(vec![1, 2])),
-                (tuple_field(1), ColumnValue::Ints(vec![3, 4])),
-                (tuple_field(2), ColumnValue::Ints(vec![5, 6])),
+            Tile::record(HashMap::from([
+                (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+                (tuple_field(2), Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
             Predicate::True,
@@ -1333,12 +1386,21 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![5, 6]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![1, 2]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![3, 4]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+        );
     }
 
     /// `PermuteRecordDomainProducer::get_impl` with identity permutation leaves domain unchanged.
@@ -1358,12 +1420,21 @@ mod tests {
         let Tile::DataFunction { domain, .. } = result else {
             panic!("expected Function");
         };
-        let ColumnValue::Records(cols) = domain else {
+        let Tile::Record { fields: cols, .. } = *domain else {
             panic!("expected Records domain");
         };
-        assert_eq!(cols[&tuple_field(0)], ColumnValue::Ints(vec![1, 2]));
-        assert_eq!(cols[&tuple_field(1)], ColumnValue::Ints(vec![3, 4]));
-        assert_eq!(cols[&tuple_field(2)], ColumnValue::Ints(vec![5, 6]));
+        assert_eq!(
+            cols[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+        );
+        assert_eq!(
+            cols[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+        );
+        assert_eq!(
+            cols[&tuple_field(2)],
+            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+        );
     }
 
     /// `PermuteRecordDomainProducer::get_impl` permutes a `Record` domain predicate.
@@ -1676,8 +1747,8 @@ mod projection_tests {
             .collect()
     }
 
-    fn uints(values: &[u64]) -> ColumnValue {
-        ColumnValue::UInts(values.to_vec())
+    fn uints(values: &[u64]) -> Tile {
+        Tile::Scalar(ColumnValue::UInts(values.to_vec()))
     }
 
     /// The keys whose field `field` is `position`, and nothing about the others.
@@ -1708,7 +1779,10 @@ mod projection_tests {
         else {
             panic!("a collection, got {tile:?}")
         };
-        let ColumnValue::Records(columns) = domain else {
+        let Tile::Record {
+            fields: columns, ..
+        } = &**domain
+        else {
             panic!("record keys, got {domain:?}")
         };
         let mut names: Vec<_> = columns.keys().cloned().collect();
@@ -1716,7 +1790,7 @@ mod projection_tests {
         let keys = names
             .iter()
             .map(|name| match &columns[name] {
-                ColumnValue::UInts(column) => column.clone(),
+                Tile::Scalar(ColumnValue::UInts(column)) => column.clone(),
                 other => panic!("a column of positions, got {other:?}"),
             })
             .collect();
@@ -1731,11 +1805,11 @@ mod projection_tests {
     fn swapped_pairs() -> (PermuteRecordDomainProducer, GuardLog) {
         let tiling = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (input, pulled, _) = ProjectionSpy::new(
             Tile::data_function(
-                ColumnValue::Records(record_of(vec![uints(&[0, 0, 1, 1]), uints(&[0, 1, 0, 1])])),
+                Tile::record(record_of(vec![uints(&[0, 0, 1, 1]), uints(&[0, 1, 0, 1])])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12, 13]))),
                 Predicate::True,
                 BitSet::new(),
@@ -1772,7 +1846,7 @@ mod projection_tests {
     fn a_release_of_rotated_keys_names_the_input_field_each_came_from() {
         let tiling = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
         let rotated = PermuteRecordDomainProducer {
@@ -1807,12 +1881,12 @@ mod projection_tests {
             Extent::Record(record_of(vec![uint(), uint()])),
             Extent::Record(record_of(vec![uint()])),
         ]));
-        let in_tiling = Tiling::data_function(nested, Tiling::Scalar(Extent::Base(BaseType::Int)));
+        let in_tiling = Tiling::data_function(nested, Tiling::cells(Extent::Base(BaseType::Int)));
         let (input, pulled, _) = ProjectionSpy::new(
             Tile::data_function(
-                ColumnValue::Records(record_of(vec![
-                    ColumnValue::Records(record_of(vec![uints(&[0, 0, 1]), uints(&[0, 1, 0])])),
-                    ColumnValue::Records(record_of(vec![uints(&[0, 1, 0])])),
+                Tile::record(record_of(vec![
+                    Tile::record(record_of(vec![uints(&[0, 0, 1]), uints(&[0, 1, 0])])),
+                    Tile::record(record_of(vec![uints(&[0, 1, 0])])),
                 ])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
                 Predicate::True,
@@ -1822,7 +1896,7 @@ mod projection_tests {
         );
         let flat = Tiling::data_function(
             Extent::Record(record_of(vec![uint(), uint(), uint()])),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         (
             FlattenTupleDomainProducer {

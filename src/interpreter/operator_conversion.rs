@@ -22,7 +22,6 @@ use crate::{
     interpreter::{
         BaseType,
         BinOpKind as InterpreterBinOp,
-        ColumnValue,
         CurryLevel,
         DataSourceDomainExtentImpl,
         Extent,
@@ -3394,7 +3393,7 @@ fn convert_impl_inner(
         // whole `Type::Variant`: the constructed tag names a fixed position, and
         // the payload op feeds that variant column while the others stay empty.
         // Compiles to a `Scalar(Union)` tile via `VariantWrap` — the net-new
-        // runtime construct that mirrors `ColumnValue::Union`, reusing the union
+        // runtime construct that mirrors `Tile::Union`, reusing the union
         // column machinery already built for `iterate`/`++`.
         // A nominal constructor builds the same column: its value is the union row of its
         // type's representation (`Type::structure`).
@@ -3596,7 +3595,7 @@ fn compile_list_fn(
     let domain = Extent::uint_range(uint_of_row(elts.len()));
     let tiling = Tiling::data_function(domain.clone(), values_tiling);
     let tile = Tile::data_function(
-        ColumnValue::from_values((0..elts.len()).map(Value::uint_from_row).collect(), &domain),
+        Tile::from_values((0..elts.len()).map(Value::uint_from_row).collect(), &domain),
         Box::new(values),
         // Every key a literal writes down is present, and no more are coming.
         Predicate::True,
@@ -3662,7 +3661,7 @@ fn list_levels(elts: &[&Expr], elt_extent: &Extent) -> Result<(Tile, Tiling), Co
             Ok((
                 Tile::grouped(
                     row_starts,
-                    ColumnValue::from_values(level, keys),
+                    Tile::from_values(level, keys),
                     Box::new(values_tile),
                     // Every key a literal writes down is present, and no more are coming.
                     Predicate::True,
@@ -3693,8 +3692,8 @@ fn list_levels(elts: &[&Expr], elt_extent: &Extent) -> Result<(Tile, Tiling), Co
                 values.push(expr_to_value(elt)?);
             }
             Ok((
-                Tile::Scalar(ColumnValue::from_values(values, elt_extent)),
-                Tiling::Scalar(elt_extent.clone()),
+                Tile::from_values(values, elt_extent),
+                Tiling::cells(elt_extent.clone()),
             ))
         }
     }
@@ -3851,7 +3850,7 @@ pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
         // A variant value is constant exactly when its payload is, so this recurses
         // like the product formers above — `` `some(`none) `` is as constant as `1`.
         // Without it, a list literal of variants (``[`a(1), `b(2)]``) is rejected even
-        // though `ColumnValue::from_values` builds a union column from a `Union`
+        // though `Tile::from_values` builds a union column from a `Union`
         // extent perfectly well.
         TypedExprNode::VariantCtor {
             tag_occurrence: _,
@@ -4194,7 +4193,7 @@ fn build_commit_store(
         .map(|(field, info)| {
             (
                 field.runtime_key(),
-                Tiling::Scalar(info.value_extent.clone()),
+                Tiling::cells(info.value_extent.clone()),
             )
         })
         .collect();
@@ -4202,7 +4201,7 @@ fn build_commit_store(
         for (field, tap_ty) in taps {
             store_values.insert(
                 field.runtime_key(),
-                Tiling::Scalar(stored_tap_extent(w, tap_ty, ctx)?),
+                Tiling::cells(stored_tap_extent(w, tap_ty, ctx)?),
             );
         }
     }
@@ -5273,7 +5272,7 @@ fn store_parts(
         .map(|(field, info)| {
             (
                 field.runtime_key(),
-                Tiling::Scalar(info.value_extent.clone()),
+                Tiling::cells(info.value_extent.clone()),
             )
         })
         .collect();
@@ -6694,7 +6693,7 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
+        let cv @ Tile::Scalar(_) = &tile else {
             panic!("expected Scalar(Union) tile, got {tile:?}");
         };
         assert_eq!(cv.len(), 1);
@@ -6725,7 +6724,7 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
+        let cv @ Tile::Scalar(_) = &tile else {
             panic!("expected Scalar(Union) tile, got {tile:?}");
         };
         assert_eq!(
@@ -6759,7 +6758,7 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&lowered, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let Tile::Scalar(cv) = &tile else {
+        let cv @ Tile::Scalar(_) = &tile else {
             panic!("expected Scalar(Union) tile, got {tile:?}");
         };
         assert_eq!(
@@ -6959,23 +6958,23 @@ mod variant_ctor_tests {
             ),
         ]));
         let stream_tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
-                ("time".into(), ColumnValue::Ints(vec![10, 20])),
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::record(HashMap::from([
+                ("time".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
-                    ColumnValue::Union(TagMap::from_arms(vec![(
+                    Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
-                        UnionArm::new(vec![0, 1], ColumnValue::Ints(vec![1, 2])),
-                    )])),
+                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                    )]))),
                 ),
-            ])))),
+            ]))),
             Predicate::True,
             BitSet::new(),
         );
         let stream_tiling =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Scalar(stream_extent));
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(stream_extent));
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: stream_tile,
             tiling: stream_tiling,
@@ -6992,16 +6991,19 @@ mod variant_ctor_tests {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1])));
         // The arm body's record is element-wise over the zipped pair, so it fuses into one
         // column of records (`src/ccl/design/optimization.md`, "Element-wise chains").
-        let Tile::Scalar(ColumnValue::Records(fields)) = *codomain else {
+        let Tile::Record { fields: fields, .. } = *codomain else {
             panic!("expected a column of records, got {codomain:?}");
         };
         // Each row keeps its own outer `time` (10, 20) paired with its own commit
         // payload (1, 2), so the outer element and the payload co-iterate by key.
-        assert_eq!(fields["out_t"], ColumnValue::Ints(vec![10, 20]));
-        assert_eq!(fields["out_w"], ColumnValue::Ints(vec![1, 2]));
+        assert_eq!(
+            fields["out_t"],
+            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+        );
+        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
     }
 
     /// **In-lambda `VariantCtor` composes** — the writer-decision shape. A
@@ -7091,14 +7093,14 @@ mod variant_ctor_tests {
         // Drive over the value stream [0, 1] (injected at the op boundary).
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1]),
+                Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1]))),
                 Predicate::True,
                 BitSet::new(),
             ),
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
         });
 
@@ -7113,8 +7115,8 @@ mod variant_ctor_tests {
         else {
             panic!("expected Function, got {tile:?}");
         };
-        assert_eq!(domain, ColumnValue::from_uints(vec![0, 1]));
-        let Tile::Scalar(cv) = *codomain else {
+        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1])));
+        let cv @ Tile::Scalar(_) = *codomain else {
             panic!("expected a Scalar(Union) values, got {codomain:?}");
         };
         // p == 0 → commit(1); p == 1 → abort(unit).

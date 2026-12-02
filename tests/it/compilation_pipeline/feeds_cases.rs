@@ -917,7 +917,7 @@ fn borrowed_places_do_not_escape(#[case] code: &str, #[case] message: &str) {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::feed_list("x: Feed(_); x <<= [1,2,3]; x", make_int_list(&[1, 2, 3]))]
-#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(ColumnValue::Units(1), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new()))]
+#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(Tile::Scalar(ColumnValue::Units(1)), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new()))]
 // An accumulator spelled like the tap its own loop's feed rides. The regression
 // these pin: a tap was named `to_<defer>_<n>`, which is a spelling user code can
 // write, and the tap and the accumulator share one decision record — so the
@@ -1018,8 +1018,8 @@ indoc::indoc! {r#"
     x << 2
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::scalar_and_loop_feeds(
 indoc::indoc! {r#"
@@ -1029,8 +1029,8 @@ indoc::indoc! {r#"
         x << i
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1, 1, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::UInts(vec![0, 1, 2])
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2]))
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 3]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 // Three feed sites: locks down N-ary union construction beyond N=2.
 #[case::three_feeds(
@@ -1041,9 +1041,9 @@ indoc::indoc! {r#"
     x << 3
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1", "x<<#2"], &[0, 1, 2], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))), channel_predicate(&["x<<", "x<<#1", "x<<#2"]), BitSet::new()))]
 // Identical feed values still produce distinct variant tags.
 #[case::identical_feeds(
@@ -1053,8 +1053,8 @@ indoc::indoc! {r#"
     x << 1
     x"#},
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
-                ColumnValue::Units(1),
-                ColumnValue::Units(1),
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::Scalar(ColumnValue::Units(1)),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::feed_via_alias(
 indoc::indoc! {r#"
@@ -1095,8 +1095,8 @@ indoc::indoc! {r#"
             o << x * 10
         o"#},
     Tile::data_function(channel_union(&["o<<", "o<<#1"], &[0, 0, 0, 1, 1, 1], vec![
-                ColumnValue::UInts(vec![0, 1, 2]),
-                ColumnValue::UInts(vec![0, 1, 2]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 20, 40, 60]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
 )]
 // Borrowing writer that *feeds before it writes*: `o << c` precedes
@@ -1256,7 +1256,10 @@ fn multi_arm_if_elif_feeds_fan_out() {
             channel_union(
                 &["d<<", "d<<#1"],
                 &[0, 1],
-                vec![ColumnValue::UInts(vec![0]), ColumnValue::UInts(vec![1])],
+                vec![
+                    Tile::Scalar(ColumnValue::UInts(vec![0])),
+                    Tile::Scalar(ColumnValue::UInts(vec![1])),
+                ],
             ),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 40]))),
             channel_predicate(&["d<<", "d<<#1"]),
@@ -1289,8 +1292,8 @@ fn if_else_both_feed_fan_out() {
                 &["o<<", "o<<#1"],
                 &[0, 0, 1, 1],
                 vec![
-                    ColumnValue::UInts(vec![0, 1]),
-                    ColumnValue::UInts(vec![2, 3]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                    Tile::Scalar(ColumnValue::UInts(vec![2, 3])),
                 ],
             ),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 100, 100]))),
@@ -1427,7 +1430,7 @@ fn two_defers_fed_from_complementary_match_arms(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
@@ -1461,7 +1464,7 @@ fn two_defers_fed_from_complementary_if_arms(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
@@ -1499,7 +1502,7 @@ fn a_default_arm_feeds_its_own_defer(
     check_tile(
         &code,
         Tile::data_function(
-            ColumnValue::UInts(domain.to_vec()),
+            Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
             Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
@@ -2163,7 +2166,7 @@ for p in [1, 2, 3]:
 o
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),

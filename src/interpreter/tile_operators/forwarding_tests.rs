@@ -20,7 +20,7 @@ type Built = (Arc<dyn TileOperator>, Vec<InputConsumer>);
 fn ints() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(8),
-        Tiling::Scalar(Extent::Base(BaseType::Int)),
+        Tiling::cells(Extent::Base(BaseType::Int)),
     )
 }
 
@@ -110,7 +110,7 @@ fn map_domain_carries_no_region_between_notifications() {
 fn bools() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(8),
-        Tiling::Scalar(Extent::Base(BaseType::Bool)),
+        Tiling::cells(Extent::Base(BaseType::Bool)),
     )
 }
 
@@ -418,7 +418,7 @@ fn a_lookup_of_a_stream_carries_no_region_between_notifications() {
 /// One key has no keys to project.
 #[test]
 fn a_lookup_of_one_key_sends_everything_for_any_region() {
-    let one_key = || lookup(Tiling::Scalar(Extent::Base(BaseType::UInt)));
+    let one_key = || lookup(Tiling::cells(Extent::Base(BaseType::UInt)));
     assert_widens(&one_key, 1);
 }
 
@@ -430,14 +430,14 @@ fn paired_lookup() -> Built {
             [
                 (
                     crate::interpreter::tuple_field(0),
-                    Tiling::Scalar(Extent::Function {
+                    Tiling::cells(Extent::Function {
                         domain: Box::new(Extent::Base(BaseType::UInt)),
                         codomain: Box::new(int()),
                     }),
                 ),
                 (
                     crate::interpreter::tuple_field(1),
-                    Tiling::Scalar(Extent::Base(BaseType::UInt)),
+                    Tiling::cells(Extent::Base(BaseType::UInt)),
                 ),
             ]
             .into_iter()
@@ -478,7 +478,7 @@ fn filter_forwards_the_region_of_each_collection_side() {
 #[test]
 fn filter_sends_everything_for_a_function_valued_predicate() {
     let function = || {
-        filter(Tiling::Scalar(Extent::Function {
+        filter(Tiling::cells(Extent::Function {
             domain: Box::new(int()),
             codomain: Box::new(Extent::Base(BaseType::Bool)),
         }))
@@ -492,7 +492,7 @@ fn map_result_to_const(level: CurryLevel) -> Built {
         true => ints(),
         false => nested(),
     });
-    let (constant, constant_consumer) = feed(Tiling::Scalar(int()));
+    let (constant, constant_consumer) = feed(Tiling::cells(int()));
     let op = MapResultToConst::new_at(input, constant, MapResultToConstMode::Replace, level);
     (Arc::new(op), vec![data, constant_consumer])
 }
@@ -529,7 +529,7 @@ fn a_stream_of_records() -> Built {
     select_field(Tiling::data_function(
         Extent::uint_range(8),
         Tiling::Record(
-            [(SmolStr::new("a"), Tiling::Scalar(int()))]
+            [(SmolStr::new("a"), Tiling::cells(int()))]
                 .into_iter()
                 .collect(),
         ),
@@ -601,7 +601,7 @@ fn variant_wrap_forwards_the_region_of_a_stream() {
 #[test]
 fn variant_wrap_at_the_outermost_level_sends_everything() {
     assert_widens(
-        &|| variant_wrap(Tiling::Scalar(int()), CurryLevel::OUTERMOST),
+        &|| variant_wrap(Tiling::cells(int()), CurryLevel::OUTERMOST),
         0,
     );
 }
@@ -614,7 +614,7 @@ fn union_extent() -> Extent {
 }
 
 fn union_stream() -> Tiling {
-    Tiling::data_function(Extent::uint_range(8), Tiling::Scalar(union_extent()))
+    Tiling::data_function(Extent::uint_range(8), Tiling::cells(union_extent()))
 }
 
 fn variant_project(input: Tiling) -> Built {
@@ -632,7 +632,7 @@ fn variant_project_forwards_the_region_of_a_stream() {
 /// A bare union has no keys of its own.
 #[test]
 fn variant_project_over_a_bare_union_sends_everything() {
-    assert_widens(&|| variant_project(Tiling::Scalar(union_extent())), 0);
+    assert_widens(&|| variant_project(Tiling::cells(union_extent())), 0);
 }
 
 fn variant_is(input: Tiling) -> Built {
@@ -650,7 +650,7 @@ fn variant_is_forwards_the_region_of_a_stream() {
 /// A bare union has no keys of its own.
 #[test]
 fn variant_is_over_a_bare_union_sends_everything() {
-    assert_widens(&|| variant_is(Tiling::Scalar(union_extent())), 0);
+    assert_widens(&|| variant_is(Tiling::cells(union_extent())), 0);
 }
 
 fn converse(level: CurryLevel) -> Built {
@@ -794,7 +794,7 @@ fn an_extract_aggregate_sends_everything_for_a_later_region() {
 
 fn extract_final() -> Built {
     let (source, keys) = feed(ints());
-    let (default, fallback) = feed(Tiling::Scalar(int()));
+    let (default, fallback) = feed(Tiling::cells(int()));
     let op = ExtractFinal::new(source, default);
     (Arc::new(op), vec![keys, fallback])
 }
@@ -825,7 +825,7 @@ fn two_keys() -> Extent {
 }
 
 fn permute_record_domain() -> Built {
-    let (input, consumer) = feed(Tiling::data_function(two_keys(), Tiling::Scalar(int())));
+    let (input, consumer) = feed(Tiling::data_function(two_keys(), Tiling::cells(int())));
     let op = PermuteRecordDomain::new(input, vec![1, 0]);
     (Arc::new(op), vec![consumer])
 }
@@ -865,7 +865,7 @@ fn flatten_tuple_domain() -> Built {
             .into_iter()
             .collect(),
     );
-    let (input, consumer) = feed(Tiling::data_function(outer, Tiling::Scalar(int())));
+    let (input, consumer) = feed(Tiling::data_function(outer, Tiling::cells(int())));
     let op = FlattenTupleDomain::new(input, vec![0]);
     (Arc::new(op), vec![consumer])
 }

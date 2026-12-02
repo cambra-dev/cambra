@@ -1,3 +1,4 @@
+use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use std::sync::PoisonError;
@@ -34,7 +35,7 @@ pub struct IterateExtent {
 
 impl IterateExtent {
     pub fn new(extent: Extent) -> Self {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         Self {
             base: OperatorBase::new(tiling),
             extent,
@@ -264,9 +265,9 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
 }
 
 /// Produce all values for the given extent.
-fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
+fn iterate_extent(extent: &Extent, producer: &str) -> Tile {
     match extent {
-        Extent::Base(BaseType::Unit) => ColumnValue::Units(1),
+        Extent::Base(BaseType::Unit) => Tile::Scalar(ColumnValue::Units(1)),
         Extent::UIntRange(remaining) => {
             // Discrete intervals are normalised to closed bounds, so iterate
             // each [a, b] as a..=b to produce all remaining indices.
@@ -283,7 +284,7 @@ fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
                     left..=right
                 })
                 .collect();
-            ColumnValue::from_uints(values)
+            Tile::from_uints(values)
         }
         Extent::DataSourceDomain(source_impl) => source_impl
             .write()
@@ -300,7 +301,7 @@ fn iterate_extent(extent: &Extent, producer: &str) -> ColumnValue {
 
 /// Iterate an [`Extent::Union`] by enumerating each arm in turn, laying the arms
 /// out in tag order so each occupies a contiguous run of rows.
-fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> ColumnValue {
+fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> Tile {
     let mut next_row = 0usize;
     let arms = ext_arms.map(|_, ext| {
         let values = iterate_extent(ext, producer);
@@ -308,17 +309,17 @@ fn iterate_union(ext_arms: &TagMap<Extent>, producer: &str) -> ColumnValue {
         next_row += values.len();
         UnionArm::new(rows, values)
     });
-    let cv = ColumnValue::Union(arms);
+    let cv = Tile::Scalar(ColumnValue::Union(arms));
     cv.debug_assert_union_invariants();
     cv
 }
 
-fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> ColumnValue {
-    let data: HashMap<SmolStr, ColumnValue> = fields
+fn iterate_record(fields: &HashMap<SmolStr, Extent>, producer: &str) -> Tile {
+    let data: HashMap<SmolStr, Tile> = fields
         .iter()
         .map(|(field, field_extent)| (field.clone(), iterate_extent(field_extent, producer)))
         .collect();
-    ColumnValue::cartesian_product(data)
+    Tile::cartesian_product(data)
 }
 
 impl TileProducer for IterateExtentProducer {
@@ -377,7 +378,7 @@ impl TileProducer for IterateExtentProducer {
         let domain_predicate = extent.complete_region();
         let mut tile = Tile::data_function(
             values.clone(),
-            Box::new(Tile::Scalar(values)),
+            Box::new(values),
             domain_predicate,
             BitSet::new(),
         );
@@ -561,7 +562,7 @@ mod tests {
     #[test]
     fn release_extent_bounded_intervals_predicate() {
         // Release {2, 3} ∪ {7} from [0, 9].
-        let p = Predicate::from_column_value(&ColumnValue::UInts(vec![2, 3, 7]));
+        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![2, 3, 7])));
         let mut extent = Extent::uint_range(10);
         release_extent(&mut extent, &p, "");
         let s = uint_range_set(&extent);
@@ -594,8 +595,9 @@ mod tests {
     /// extent: `[0, 3] ∪ {7}`.
     #[test]
     fn release_extent_prefix_and_point_predicate() {
-        let p = Predicate::at_or_below(Value::UInt(3))
-            .union(&Predicate::from_column_value(&ColumnValue::UInts(vec![7])));
+        let p = Predicate::at_or_below(Value::UInt(3)).union(&Predicate::from_column_value(
+            &Tile::Scalar(ColumnValue::UInts(vec![7])),
+        ));
 
         let mut extent = Extent::uint_range(10); // [0, 9]
         release_extent(&mut extent, &p, "");
@@ -620,7 +622,7 @@ mod tests {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
             *set = set.difference(&to_remove);
         }
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         let mut producer = IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
@@ -633,7 +635,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = tile else {
             panic!()
         };
-        let ColumnValue::UInts(vals) = domain else {
+        let Tile::Scalar(ColumnValue::UInts(vals)) = *domain else {
             panic!()
         };
         assert_eq!(vals, vec![0, 4]);
@@ -696,7 +698,7 @@ mod projection_tests {
     use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
     fn head(extent: Extent) -> IterateExtentProducer {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::Scalar(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
@@ -709,12 +711,11 @@ mod projection_tests {
 
     /// The positions a head tile holds, which it keys and values alike.
     fn positions(tile: &Tile) -> Vec<u64> {
-        let Tile::DataFunction {
-            domain: ColumnValue::UInts(keys),
-            ..
-        } = tile
-        else {
+        let Tile::DataFunction { domain, .. } = &*tile else {
             panic!("a collection of positions, got {tile:?}")
+        };
+        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
+            panic!("unexpected key type")
         };
         let mut keys = keys.clone();
         keys.sort_unstable();

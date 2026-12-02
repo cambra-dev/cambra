@@ -7,7 +7,7 @@
 //!
 //! Two things make these worth pinning end to end rather than at the IR level.
 //! First, they are the only path from source to a `Type::Variant`, so the
-//! *columnar* representation of a variant value — `ColumnValue::Union`, and in
+//! *columnar* representation of a variant value — `Tile::Union`, and in
 //! particular a `Unit` payload — had no source-level coverage before this
 //! syntax existed. Second, `match` is compiled by two different rules (a scalar
 //! scrutinee takes the C-form rather than the in-lambda fan-out), and only a
@@ -17,6 +17,7 @@
 //! the boolean gate replaced by the tag projection, so it yields a `Scalar` exactly
 //! as `if`/`else` in the same position does.
 
+use cambra::interpreter::Tile;
 use std::time::Duration;
 
 use cambra::ccl::load::LoadedProgram;
@@ -83,7 +84,7 @@ fn test_variant_construction(#[case] code: &str, #[case] expected: Value) {
 /// The binding fans the value out through a `Memo`, which `merge`s the tile it
 /// has with the one it fetches — so the payload column built for the value must
 /// be the same representation as the empty column built from the `Unit` extent.
-/// `Unit`'s canonical column is the dense `ColumnValue::Units(n)`; encoding a
+/// `Unit`'s canonical column is the dense `Tile::Units(n)`; encoding a
 /// singleton `Unit` as a one-element `Variants` column instead makes the merge
 /// fail as a mismatched-variant `append`.
 #[rstest]
@@ -121,7 +122,7 @@ fn test_let_bound_variant_payload_column(#[case] code: &str, #[case] expected: V
 ///
 /// The scalar C-form lifts each arm's value over a one-shot driver with
 /// `const`, which broadcasts a single-element column to the driver's length. A
-/// `ColumnValue::Union` has to broadcast by repeating its tag and its one
+/// `Tile::Union` has to broadcast by repeating its tag and its one
 /// inhabited arm while leaving the empty arms empty; without that it is a
 /// composite column with no `repeat`.
 #[rstest]

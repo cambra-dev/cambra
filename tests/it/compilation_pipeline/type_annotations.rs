@@ -1615,7 +1615,7 @@ ys = [x ^+ i for i in [1,2,3] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1, 2]),
+        Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
         Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
         Predicate::True,
         BitSet::new(),
@@ -1628,9 +1628,9 @@ ys = [[x ^+ j for j in [1,2]] for i in [1,2] if i > 1]
 ys
     "#},
     Tile::data_function(
-        ColumnValue::UInts(vec![1]),
+        Tile::Scalar(ColumnValue::UInts(vec![1])),
         Box::new(Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 5]))),
             Predicate::True,
             BitSet::new(),
@@ -1656,7 +1656,7 @@ ys = [i for i in xs if i > 1]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -1675,9 +1675,15 @@ ys = [x ^+ i + j for i in [1,2] for j in [5,6] if i < j]
 ys
         "#},
         Tile::data_function(
-            ColumnValue::Records(HashMap::from([
-                ("_0".into(), ColumnValue::UInts(vec![0, 0, 1, 1])),
-                ("_1".into(), ColumnValue::UInts(vec![0, 1, 0, 1])),
+            Tile::record(HashMap::from([
+                (
+                    "_0".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1])),
+                ),
+                (
+                    "_1".into(),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
+                ),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![9, 10, 10, 11]))),
             Predicate::Record(HashMap::from([

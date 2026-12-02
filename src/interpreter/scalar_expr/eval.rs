@@ -1,5 +1,6 @@
 //! Evaluate a [`ScalarProgram`] on a column, block by block.
 
+use crate::interpreter::Tile;
 use std::cell::RefCell;
 use std::mem::take as take_buffers;
 
@@ -20,9 +21,9 @@ use crate::view::View;
 pub(super) const BLOCK_ROWS: usize = 1024;
 
 /// The column of `input` that `path` reads.
-fn field<'i>(input: &'i ColumnValue, path: &[SmolStr]) -> &'i ColumnValue {
+fn field<'i>(input: &'i Tile, path: &[SmolStr]) -> &'i Tile {
     path.iter().fold(input, |column, name| {
-        let ColumnValue::Records(fields) = column else {
+        let Tile::Record { fields, .. } = column else {
             panic!("a field of a column that is not a record column")
         };
         fields
@@ -48,10 +49,10 @@ fn const_view(value: &Value, len: usize) -> ColumnView<'_> {
 pub(super) struct Buffers {
     /// The empty column of each slot's type ([`ScalarProgram::empties`]). Empty until the first
     /// evaluation, which finds them from its input's columns.
-    empties: Vec<ColumnValue>,
+    empties: Vec<Tile>,
     /// The scratch column of each operation, `None` until its first block. Inputs, constants,
     /// constructors, and the last instruction never write a slot.
-    slots: Vec<Option<ColumnValue>>,
+    slots: Vec<Option<Tile>>,
     /// The buffers of the `Case` in each slot. A slot holding no `Case` keeps the empty default.
     cases: Vec<RefCell<CaseBuffers>>,
 }
@@ -60,7 +61,7 @@ impl Buffers {
     /// Size the buffers for `program` over the columns of `input`, unless an earlier evaluation
     /// did. Every evaluation reusing them reads an input with the same column types, though a
     /// capture's field may be present in one block's input and read through a view in another.
-    fn prepare(&mut self, program: &ScalarProgram, input: &ColumnValue, captures: Captures) {
+    fn prepare(&mut self, program: &ScalarProgram, input: &Tile, captures: Captures) {
         if self.slots.len() == program.instrs.len() {
             return;
         }
@@ -112,7 +113,7 @@ impl<'a> Captures<'a> {
 /// One evaluation: its input, the block being evaluated, and the program's buffers. Inputs and
 /// constants are borrowed views.
 struct Scratch<'a> {
-    input: &'a ColumnValue,
+    input: &'a Tile,
     captures: Captures<'a>,
     buffers: Buffers,
     /// The current block: the rows `start..start + len` of the input.
@@ -147,7 +148,7 @@ impl Scratch<'_> {
     /// Append the current block of `slot` to `out`, which must have its type. A constructor
     /// builds its block in place. A `Unit` or union input has no view, so its block is copied. A
     /// `Unit` constant adds the block's rows to a `Units` column.
-    fn append(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
+    fn append(&self, program: &ScalarProgram, slot: usize, out: &mut Tile) {
         let rows = self.start..self.start + self.len;
         match &program.instrs[slot] {
             instr if instr.is_constructor() => self.run(program, slot, out),
@@ -155,9 +156,11 @@ impl Scratch<'_> {
                 out.extend_from_view(self.view(program, slot))
             }
             Instr::Input { path } if field(self.input, path).view().is_none() => {
-                out.append(field(self.input, path).slice(rows))
+                out.append_column(field(self.input, path).slice(rows))
             }
-            Instr::Const(Value::Unit) => out.append(ColumnValue::Units(rows.len())),
+            Instr::Const(Value::Unit) => {
+                out.append_column(Tile::Scalar(ColumnValue::Units(rows.len())))
+            }
             _ => out.extend_from_view(self.view(program, slot)),
         }
     }
@@ -165,7 +168,7 @@ impl Scratch<'_> {
     /// Append the result for `start..start + len` to `out`, prepared by
     /// [`ScalarProgram::empties`]. No instruction reads the last slot, so its result can be
     /// appended directly without a scratch buffer.
-    fn block(&mut self, program: &ScalarProgram, start: usize, len: usize, out: &mut ColumnValue) {
+    fn block(&mut self, program: &ScalarProgram, start: usize, len: usize, out: &mut Tile) {
         self.start = start;
         self.len = len;
         let last = program.instrs.len() - 1;
@@ -203,7 +206,7 @@ impl Scratch<'_> {
 
     /// The column an operation writes its block into: its slot's buffer, cleared, or on the first
     /// block a new empty column of the operation's result type.
-    fn slot_column(&mut self, program: &ScalarProgram, slot: usize, instr: &Instr) -> ColumnValue {
+    fn slot_column(&mut self, program: &ScalarProgram, slot: usize, instr: &Instr) -> Tile {
         if let Some(mut column) = self.buffers.slots[slot].take() {
             column.clear();
             return column;
@@ -221,7 +224,7 @@ impl Scratch<'_> {
 
     /// Append an operation or constructor's current block to `out`, which must have its result
     /// type. Nested constructors are built recursively because they have no scratch columns.
-    fn run(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
+    fn run(&self, program: &ScalarProgram, slot: usize, out: &mut Tile) {
         match &program.instrs[slot] {
             Instr::Un(op, a) => apply_unaryop_views(*op, &self.view(program, *a as usize), out),
             Instr::Bin(op, a, b) => {
@@ -232,7 +235,10 @@ impl Scratch<'_> {
                 apply_binop_views(*op, &a, &b, out);
             }
             Instr::Record(fields) => {
-                let ColumnValue::Records(columns) = out else {
+                let Tile::Record {
+                    fields: columns, ..
+                } = out
+                else {
                     panic!("a record is appended to a record column, got {out:?}")
                 };
                 for (name, field) in fields {
@@ -243,7 +249,7 @@ impl Scratch<'_> {
                 }
             }
             Instr::Wrap { tag, payload } => {
-                let ColumnValue::Union(arms) = out else {
+                let Tile::Scalar(ColumnValue::Union(arms)) = out else {
                     panic!("a wrap is appended to a union column, got {out:?}")
                 };
                 let arm = arms
@@ -263,7 +269,7 @@ impl Scratch<'_> {
 
     /// Write the current block of the `Case` in `slot`, its conditional applied to its captures,
     /// to `out`, an empty column of its type.
-    fn case_block(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
+    fn case_block(&self, program: &ScalarProgram, slot: usize, out: &mut Tile) {
         let Instr::Case { case, captures, .. } = &program.instrs[slot] else {
             unreachable!("s{slot} is a `Case`")
         };
@@ -278,7 +284,7 @@ impl Scratch<'_> {
     /// Append the current block of the `Case` in `slot` to `out`. The `Case` writes an empty
     /// column, so a union's rows are numbered from the block's first before `append` renumbers
     /// them into `out`. A column with a view is copied out and kept for the next block.
-    fn append_case_block(&self, program: &ScalarProgram, slot: usize, out: &mut ColumnValue) {
+    fn append_case_block(&self, program: &ScalarProgram, slot: usize, out: &mut Tile) {
         let cell = &self.buffers.cases[slot];
         let kept = cell.borrow_mut().merged.take();
         let mut column = kept.unwrap_or_else(|| self.buffers.empties[slot].clone());
@@ -291,7 +297,7 @@ impl Scratch<'_> {
         if copied {
             cell.borrow_mut().merged = Some(column);
         } else {
-            out.append(column);
+            out.append_column(column);
         }
     }
 
@@ -334,7 +340,7 @@ impl ScalarProgram {
     ///
     /// Reserve the output for all input rows before evaluation. Intermediate operations retain
     /// only one block each; inputs and constants are read through borrowed views.
-    pub fn eval(&self, input: &ColumnValue) -> ColumnValue {
+    pub fn eval(&self, input: &Tile) -> Tile {
         let mut buffers = Buffers::default();
         let mut out = self.empty_result(input, Captures::NONE, &mut buffers);
         out.reserve(input.len());
@@ -347,10 +353,10 @@ impl ScalarProgram {
     /// `input`.
     pub(super) fn empty_result(
         &self,
-        input: &ColumnValue,
+        input: &Tile,
         captures: Captures,
         buffers: &mut Buffers,
-    ) -> ColumnValue {
+    ) -> Tile {
         buffers.prepare(self, input, captures);
         buffers
             .empties
@@ -363,10 +369,10 @@ impl ScalarProgram {
     /// `buffers` from earlier evaluations over inputs with the same columns.
     pub(super) fn eval_into(
         &self,
-        input: &ColumnValue,
+        input: &Tile,
         captures: Captures,
         buffers: &mut Buffers,
-        out: &mut ColumnValue,
+        out: &mut Tile,
     ) {
         debug_assert!(out.is_empty(), "a program writes an empty column");
         buffers.prepare(self, input, captures);
@@ -398,15 +404,15 @@ impl ScalarProgram {
     /// The empty column of each slot's type, found from the input's columns and the instructions'
     /// types without evaluating any block. A `Case`'s is its conditional applied to its captures'
     /// empty columns.
-    fn empties(&self, input: &ColumnValue, captures: Captures) -> Vec<ColumnValue> {
-        let mut empties: Vec<ColumnValue> = Vec::with_capacity(self.instrs.len());
+    fn empties(&self, input: &Tile, captures: Captures) -> Vec<Tile> {
+        let mut empties: Vec<Tile> = Vec::with_capacity(self.instrs.len());
         for instr in &self.instrs {
             let empty = match instr {
                 Instr::Input { path } => match captures.selected(path) {
                     Some(view) => view.empty_like(),
                     None => field(input, path).empty_like(),
                 },
-                Instr::Const(value) => ColumnValue::single(value.clone()).empty_like(),
+                Instr::Const(value) => Tile::single(value.clone()).empty_like(),
                 Instr::Un(op, a) => {
                     let operand = empties[*a as usize]
                         .view()
@@ -419,16 +425,18 @@ impl ScalarProgram {
                         .expect("an operand is a column of a base type");
                     binop_result_column(*op, &operand)
                 }
-                Instr::Record(fields) => ColumnValue::Records(
+                Instr::Record(fields) => Tile::record(
                     fields
                         .iter()
                         .map(|(name, field)| (name.clone(), empties[*field as usize].clone()))
                         .collect(),
                 ),
-                Instr::Wrap { tag, payload } => ColumnValue::Union(TagMap::from_arms(vec![(
-                    tag.clone(),
-                    UnionArm::new(Vec::new(), empties[*payload as usize].clone()),
-                )])),
+                Instr::Wrap { tag, payload } => {
+                    Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+                        tag.clone(),
+                        UnionArm::new(Vec::new(), empties[*payload as usize].clone()),
+                    )])))
+                }
                 Instr::Case { shape, .. } => shape.0.clone(),
             };
             empties.push(empty);
@@ -461,16 +469,56 @@ mod tests {
             3 * BLOCK_ROWS,
             3 * BLOCK_ROWS + 37,
         ] {
-            let ColumnValue::Ints(xs) = ramp(n) else {
+            let Tile::Scalar(ColumnValue::Ints(xs)) = ramp(n) else {
                 unreachable!()
             };
             let want: Vec<bool> = xs.iter().map(|&x| x > 500 && x < 1500).collect();
             assert_eq!(
-                bools(fused.program.eval(&ColumnValue::Ints(xs))),
+                bools(fused.program.eval(&Tile::Scalar(ColumnValue::Ints(xs)))),
                 want,
                 "n = {n}"
             );
         }
+    }
+
+    #[test]
+    fn reading_a_nested_field_borrows_its_storage() {
+        let keys = vec![2, 5, 9];
+        let storage = keys.as_ptr();
+        let tile = Tile::record(
+            [(
+                "customer".into(),
+                Tile::record([("key".into(), Tile::from_ints(keys))].into()),
+            )]
+            .into(),
+        );
+        let Tile::Scalar(ColumnValue::Ints(values)) =
+            field(&tile, &["customer".into(), "key".into()])
+        else {
+            panic!("expected integer field")
+        };
+        assert_eq!(storage, values.as_ptr());
+    }
+
+    #[test]
+    fn gathering_a_record_keeps_each_fields_retained_row_positions() {
+        let record = Tile::Record {
+            fields: [
+                ("sku".into(), Tile::from_ints(vec![11, 12])),
+                ("qty".into(), Tile::from_ints(vec![8])),
+            ]
+            .into(),
+            absent: [("qty".into(), [0].into_iter().collect())].into(),
+        };
+        let row = record.select_indices([1].into_iter(), 1);
+        assert!(row.is_complete_column());
+        assert_eq!(field(&row, &["qty".into()]).index_at(0), Value::Int(8));
+        let released = record.select_indices([0].into_iter(), 1);
+        assert!(!released.is_complete_column());
+        assert_eq!(
+            field(&released, &["sku".into()]).index_at(0),
+            Value::Int(11)
+        );
     }
 
     /// A projection reads its field's rows block by block.
@@ -485,8 +533,9 @@ mod tests {
         let chain = vec![zip(vec![Expr::proj_index(0), Expr::proj_index(1)]), add];
         let fused = fuse(&chain, &record).unwrap();
         let n = 2 * BLOCK_ROWS + 5;
-        let column = |f: fn(i64) -> i64| ColumnValue::Ints((0..n as i64).map(f).collect());
-        let input = ColumnValue::Records(
+        let column =
+            |f: fn(i64) -> i64| Tile::Scalar(ColumnValue::Ints((0..n as i64).map(f).collect()));
+        let input = Tile::record(
             [
                 (tuple_field(0), column(|i| i)),
                 (tuple_field(1), column(|i| 10 * i)),
@@ -504,8 +553,10 @@ mod tests {
         let fused = fuse(&chain, &Extent::Base(BaseType::Bool)).unwrap();
         let input: Vec<bool> = (0..2 * BLOCK_ROWS + 5).map(|i| i % 3 == 0).collect();
         assert_eq!(
-            fused.program.eval(&ColumnValue::Bools(input.clone())),
-            ColumnValue::Bools(input)
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Bools(input.clone()))),
+            Tile::Scalar(ColumnValue::Bools(input))
         );
     }
 
@@ -514,10 +565,10 @@ mod tests {
     /// no slot: it appends to the result, whose buffer the first block reserved in full.
     #[test]
     fn a_node_reuses_its_buffer_across_blocks() {
-        let pointer = |column: &ColumnValue| -> *const u8 {
+        let pointer = |column: &Tile| -> *const u8 {
             match column {
-                ColumnValue::Ints(v) => v.as_ptr().cast(),
-                ColumnValue::Bools(v) => v.as_ptr().cast(),
+                Tile::Scalar(ColumnValue::Ints(v)) => v.as_ptr().cast(),
+                Tile::Scalar(ColumnValue::Bools(v)) => v.as_ptr().cast(),
                 other => panic!("a column holds {other:?}"),
             }
         };

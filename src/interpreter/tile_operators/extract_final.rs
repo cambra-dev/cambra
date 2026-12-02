@@ -1,9 +1,12 @@
 use super::*;
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
+use crate::interpreter::Tile;
 use crate::interpreter::operator_graph::value;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::Announce as _;
 use crate::{
-    interpreter::{ColumnValue, Consumer, Projection, SubscribeContext, Value},
+    interpreter::{Consumer, Projection, SubscribeContext, Value},
     pretty_graph::VizOptions,
     pretty_tree::InspectNode,
 };
@@ -228,7 +231,7 @@ impl ExtractFinalProducer {
             // operator's tiling, which keeps a product a record of columns.
             let cv = scalar_tile_to_column_value((**codomain).clone());
             column_value_to_tile(
-                ColumnValue::from_values(vec![cv.index_at(final_idx)], &self.tiling().extent()),
+                Tile::from_values(vec![cv.index_at(final_idx)], &self.tiling().extent()),
                 self.tiling(),
             )
         }
@@ -264,7 +267,7 @@ impl ExtractFinalProducer {
         // A subsequent pull can retry an incomplete default.
         let value = scalar_tile_to_column_value(default_tile).as_single()?;
         default.release(default_tiling.universal_guard());
-        Some(Tile::Scalar(ColumnValue::from_values(vec![value], &extent)))
+        Some(Tile::from_values(vec![value], &extent))
     }
 }
 
@@ -502,7 +505,7 @@ impl ExtractFinalProducer {
         else {
             return;
         };
-        let Tile::Scalar(values) = &**codomain else {
+        let values @ Tile::Scalar(_) = &**codomain else {
             return;
         };
         let Some(idx) = greatest_live_key(domain, deleted) else {
@@ -516,7 +519,7 @@ impl ExtractFinalProducer {
         };
         state.merged = Tile::data_function(
             domain.select_indices(std::iter::once(idx), 1),
-            Box::new(Tile::Scalar(values.select_indices(std::iter::once(idx), 1))),
+            Box::new(values.select_indices(std::iter::once(idx), 1)),
             domain_predicate.clone(),
             bit_set::BitSet::new(),
         );
@@ -525,7 +528,7 @@ impl ExtractFinalProducer {
 
 /// The row at the greatest key among the rows `deleted` does not name. Merged rows are in the
 /// order they arrived, which is not the order of their keys.
-fn greatest_live_key(domain: &ColumnValue, deleted: &bit_set::BitSet) -> Option<usize> {
+fn greatest_live_key(domain: &Tile, deleted: &bit_set::BitSet) -> Option<usize> {
     (0..domain.len())
         .filter(|row| !deleted.contains(*row))
         .max_by(|a, b| {
@@ -582,7 +585,7 @@ mod tests {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
-                ColumnValue::from_uints(vec![0, 1, 2]),
+                Tile::from_uints(vec![0, 1, 2]),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
                 Predicate::False,
                 bit_set::BitSet::new(),
@@ -604,14 +607,14 @@ mod tests {
     /// `domain`, used to drive `ExtractFinal` to its extract / default paths.
     struct TerminalSource {
         tiling: Tiling,
-        domain: ColumnValue,
-        codomain_tile: ColumnValue,
+        domain: Tile,
+        codomain_tile: Tile,
     }
 
     struct TerminalSourceProducer {
         base: ProducerBase,
-        domain: ColumnValue,
-        codomain_tile: ColumnValue,
+        domain: Tile,
+        codomain_tile: Tile,
     }
 
     impl TileOperator for TerminalSource {
@@ -639,7 +642,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
                 self.domain.clone(),
-                Box::new(Tile::Scalar(self.codomain_tile.clone())),
+                Box::new(self.codomain_tile.clone()),
                 Predicate::True,
                 bit_set::BitSet::new(),
             )
@@ -705,10 +708,10 @@ mod tests {
         TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
+                Tiling::cells(Extent::Base(BaseType::Int)),
             ),
-            domain: ColumnValue::from_uints(keys),
-            codomain_tile: ColumnValue::Ints(values),
+            domain: Tile::from_uints(keys),
+            codomain_tile: Tile::Scalar(ColumnValue::Ints(values)),
         }
     }
 
@@ -719,7 +722,7 @@ mod tests {
         let ready = Arc::new(Cell::new(false));
         let consumer = Arc::new(RwLock::new(None));
         let default = DelayedDefault {
-            tiling: Tiling::Scalar(Extent::Base(BaseType::Int)),
+            tiling: Tiling::cells(Extent::Base(BaseType::Int)),
             ready: ready.clone(),
             consumer: consumer.clone(),
         };
@@ -742,7 +745,7 @@ mod tests {
         ready.set(true);
         test_helpers::subscribed(&consumer).announce(&Projection::Everything);
         assert_eq!(notifications.get(), 0, "bug pin: the fallback wake is lost");
-        let Tile::Scalar(result) = producer.read_in_pipeline(guard) else {
+        let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar fallback");
         };
         assert_eq!(
@@ -763,7 +766,7 @@ mod tests {
 
     impl RecordSource {
         fn new() -> Self {
-            let int = || Tiling::Scalar(Extent::Base(BaseType::Int));
+            let int = || Tiling::cells(Extent::Base(BaseType::Int));
             RecordSource {
                 tiling: Tiling::data_function(
                     Extent::Base(BaseType::UInt),
@@ -796,7 +799,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             let int = |v: i64| Tile::Scalar(ColumnValue::Ints(vec![v]));
             Tile::data_function(
-                ColumnValue::from_uints(vec![0]),
+                Tile::from_uints(vec![0]),
                 Box::new(Tile::record(
                     [("a".into(), int(1)), ("b".into(), int(2))].into(),
                 )),
@@ -896,7 +899,7 @@ mod tests {
 
         let (entered, reading) = mpsc::sync_channel(0);
         let (resume, paused) = mpsc::channel();
-        let output = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let output = Tiling::cells(Extent::Base(BaseType::Int));
         let input = Tiling::data_function(Extent::uint_range(3), output.clone());
         let extract = ExtractFinalProducer::new(
             ProducerBase::unowned(ExtractFinalProducer::alloc_id(), &output),
@@ -939,7 +942,7 @@ mod tests {
         )));
         let guard = op.tiling().universal_guard();
         let mut producer = op.consumed_whole();
-        let Tile::Scalar(result) = producer.read_in_pipeline(guard) else {
+        let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar final value");
         };
         assert_eq!(result.as_single(), Some(Value::Int(20)));
@@ -952,9 +955,9 @@ mod tests {
         }
     }
 
-    /// The tags a `ColumnValue::Union` carries, and which of them hold rows.
-    fn arm_occupancy(cv: &ColumnValue) -> Vec<(String, usize)> {
-        let ColumnValue::Union(arms) = cv else {
+    /// The tags a `Tile::Union` carries, and which of them hold rows.
+    fn arm_occupancy(cv: &Tile) -> Vec<(String, usize)> {
+        let Tile::Scalar(ColumnValue::Union(arms)) = cv else {
             panic!("expected a union column, got {cv:?}");
         };
         arms.iter()
@@ -976,13 +979,10 @@ mod tests {
         let source = TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(merged.clone()),
+                Tiling::cells(merged.clone()),
             ),
-            domain: ColumnValue::from_uints(vec![0]),
-            codomain_tile: ColumnValue::from_values(
-                vec![union_value("pos", Value::Int(5))],
-                &merged,
-            ),
+            domain: Tile::from_uints(vec![0]),
+            codomain_tile: Tile::from_values(vec![union_value("pos", Value::Int(5))], &merged),
         };
         // The default is the *other* arm, so its own extent is width-narrower.
         let default = Constant::new(
@@ -996,7 +996,7 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let Tile::Scalar(cv) = tile else {
+        let cv @ Tile::Scalar(_) = tile else {
             panic!("expected a scalar tile");
         };
         assert_eq!(
@@ -1018,10 +1018,10 @@ mod tests {
         let source = TerminalSource {
             tiling: Tiling::data_function(
                 Extent::Base(BaseType::UInt),
-                Tiling::Scalar(merged.clone()),
+                Tiling::cells(merged.clone()),
             ),
-            domain: ColumnValue::from_uints(vec![]),
-            codomain_tile: ColumnValue::from_values(vec![], &merged),
+            domain: Tile::from_uints(vec![]),
+            codomain_tile: Tile::from_values(vec![], &merged),
         };
         let default = Constant::new(
             union_value("neg", Value::Int(7)),
@@ -1034,7 +1034,7 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
 
-        let Tile::Scalar(cv) = tile else {
+        let cv @ Tile::Scalar(_) = tile else {
             panic!("expected a scalar tile");
         };
         assert_eq!(
@@ -1050,7 +1050,7 @@ mod tests {
     /// never-terminating scalar-final loop would otherwise pin.
     #[test]
     fn extract_final_releases_below_the_running_max() {
-        let value_tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let value_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let releases = Arc::new(RwLock::new(Vec::<u64>::new()));
         let source = PartialSource {
             tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
@@ -1092,9 +1092,9 @@ mod projection_tests {
     /// stream logged.
     fn final_of_finished_stream() -> (ExtractFinalProducer, GuardLog) {
         let int = || Extent::Base(BaseType::Int);
-        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::Scalar(int()));
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
@@ -1166,7 +1166,7 @@ mod consuming_tests {
     use Step::{Add, Close, Consume, Release};
 
     fn int() -> Tiling {
-        Tiling::Scalar(Extent::Base(BaseType::Int))
+        Tiling::cells(Extent::Base(BaseType::Int))
     }
 
     fn default_of(value: i64) -> Option<Box<dyn TileProducer>> {

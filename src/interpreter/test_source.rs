@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::interpreter::ColumnValue;
+use crate::interpreter::Tile;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::PoisonError;
@@ -7,7 +10,7 @@ use log::trace;
 use crate::{
     ccl::Type,
     interpreter::{
-        BaseType, ColumnValue, DataSourceDomainExtentImpl, Extent, FieldPath, Value,
+        BaseType, DataSourceDomainExtentImpl, Extent, FieldPath, Value,
         producer_releases::ProducerReleases, tiling::Predicate,
     },
 };
@@ -85,13 +88,13 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         result
     }
 
-    fn get_elements(&self, producer: &str) -> ColumnValue {
+    fn get_elements(&self, producer: &str) -> Tile {
         let filter = self
             .releases
             .of(producer)
             .unwrap_or_else(|| panic!("Unknown producer: {}", producer));
         trace!("Iterating test source elements with filter {filter:?}");
-        ColumnValue::from_values(
+        Tile::from_values(
             self.data
                 .keys()
                 .filter(|k| !key_matches_predicate(k, &filter))
@@ -114,8 +117,8 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         )
     }
 
-    fn get(&self, mut keys: ColumnValue) -> ColumnValue {
-        ColumnValue::from_values(
+    fn get(&self, mut keys: Tile) -> Tile {
+        Tile::from_values(
             keys.drain_to_value_iter()
                 .map(|key| {
                     self.data
@@ -128,7 +131,7 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         )
     }
 
-    fn get_fields(&self, mut keys: ColumnValue, paths: &[FieldPath]) -> ColumnValue {
+    fn get_fields(&self, mut keys: Tile, paths: &[FieldPath]) -> Tile {
         if paths.is_empty() {
             return self.get(keys);
         }
@@ -153,13 +156,11 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         let mut columns = columns
             .into_iter()
             .zip(paths)
-            .map(|(values, path)| {
-                ColumnValue::from_values(values, self.output_extent.at_path(path))
-            })
+            .map(|(values, path)| Tile::from_values(values, self.output_extent.at_path(path)))
             .collect::<Vec<_>>();
         match columns.len() {
             1 => columns.remove(0),
-            _ => ColumnValue::Records(
+            _ => Tile::record(
                 columns
                     .into_iter()
                     .enumerate()
@@ -247,8 +248,8 @@ mod tests {
                 (Value::UInt(1), triple(2)),
                 (Value::UInt(2), triple(3)),
             ]);
-        let keys = || ColumnValue::UInts(vec![2, 0]);
-        let ColumnValue::Records(whole) = source
+        let keys = || Tile::Scalar(ColumnValue::UInts(vec![2, 0]));
+        let Tile::Record { fields: whole, .. } = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(keys())
@@ -281,10 +282,12 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), &[at(1)]),
-            ColumnValue::Ints(vec![31, 11])
+            Tile::Scalar(ColumnValue::Ints(vec![31, 11]))
         );
         let paths = [at(2), at(0)];
-        let ColumnValue::Records(columns) = source
+        let Tile::Record {
+            fields: columns, ..
+        } = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_fields(keys(), &paths)
@@ -339,24 +342,30 @@ mod tests {
                 (Value::UInt(0), row(1, 2, 3)),
                 (Value::UInt(1), row(4, 5, 6)),
             ]);
-        let keys = || ColumnValue::UInts(vec![1, 0]);
+        let keys = || Tile::Scalar(ColumnValue::UInts(vec![1, 0]));
         let inner = vec![tuple_field(1), tuple_field(0)];
         assert_eq!(
             source
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), std::slice::from_ref(&inner)),
-            ColumnValue::Ints(vec![5, 2])
+            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
         );
-        let ColumnValue::Records(both) = source
+        let Tile::Record { fields: both, .. } = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get_fields(keys(), &[vec![tuple_field(0)], inner])
         else {
             panic!("two leaves yield records")
         };
-        assert_eq!(both[&tuple_field(0)], ColumnValue::Ints(vec![4, 1]));
-        assert_eq!(both[&tuple_field(1)], ColumnValue::Ints(vec![5, 2]));
+        assert_eq!(
+            both[&tuple_field(0)],
+            Tile::Scalar(ColumnValue::Ints(vec![4, 1]))
+        );
+        assert_eq!(
+            both[&tuple_field(1)],
+            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
+        );
 
         // The default, which a source without an override uses, moves the same leaves out of
         // the whole value.
