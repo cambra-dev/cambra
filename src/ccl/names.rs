@@ -251,13 +251,14 @@ impl std::hash::Hash for PiRef {
     }
 }
 
-/// The display metadata of a [`Name::Unique`] beyond its spelling.
+/// The metadata of a [`Name::Unique`] beyond its spelling.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UniqueMeta {
     /// The imported module or the run whose top-level member it binds, and `None`
     /// for any other binder: a local, or a member of the root (`docs/modules.md`,
     /// "Names carry their home").
     home: Option<Arc<Home>>,
+    cell_field: Option<(Name, crate::ccl::Label)>,
 }
 
 /// Where a module's top-level member lives (`docs/modules.md`, "Names carry
@@ -512,7 +513,35 @@ impl Name {
         Name::Unique {
             base: base.into(),
             uid: Uid::fresh(),
-            meta: home.map(|home| Arc::new(UniqueMeta { home: Some(home) })),
+            meta: home.map(|home| {
+                Arc::new(UniqueMeta {
+                    home: Some(home),
+                    cell_field: None,
+                })
+            }),
+        }
+    }
+
+    /// A store key for one record field of a cell. The history binder keeps this
+    /// metadata so state takeover can address the cell through its declaration.
+    pub(crate) fn for_cell_field(root: &Name, field: &crate::ccl::Label) -> Self {
+        let field_key = field.runtime_key().replace("%", "%25").replace(":", "%3A");
+        Name::Unique {
+            base: smol_str::format_smolstr!("__cell.{}.{}", root.base(), field_key),
+            uid: Uid::fresh(),
+            meta: Some(Arc::new(UniqueMeta {
+                home: root.home().cloned().map(Arc::new),
+                cell_field: Some((root.clone(), field.clone())),
+            })),
+        }
+    }
+
+    pub(crate) fn cell_field(&self) -> Option<(&Name, &crate::ccl::Label)> {
+        match self {
+            Self::Unique {
+                meta: Some(meta), ..
+            } => meta.cell_field.as_ref().map(|(root, field)| (root, field)),
+            _ => None,
         }
     }
 

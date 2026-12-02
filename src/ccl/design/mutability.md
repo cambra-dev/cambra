@@ -782,6 +782,24 @@ condition permits it. Under a condition reading a recursive value, `channelize` 
 such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for example
 `out << [y for y in ys if y < r]` in a loop over `r`.
 
+### Record cell keys
+
+An ordinary nonempty record cell has one storage key for each immediate field. The fields share
+the cell's commit clock. `record_cells::split` binds the initializer once and seeds each key from
+its projection. A projection read takes its field's value at the read's position. A whole read
+assembles the record from one snapshot. A whole write evaluates its operand once and contributes
+all its fields at one commit. A write within one field updates that field's value.
+
+`block_keys` uses the inferred and written footprint regions to select storage keys. The store
+validates only the keys in the proposal's snapshot. Sibling updates therefore have independent
+validation and carry forward through each other's commits. Projections beneath the same field
+share its key. A cell whose content has an enclosing refinement uses the whole value as its key.
+
+`await_final` observes completion of every writer of the cell. The keys share that completion even
+when a consumer selects only one result field. State takeover assembles the fields under the
+cell's declaration identity and projects the carried record when seeding its keys. See
+[Inherit and load](program-evolution.md#inherit-and-load).
+
 ### How many commit stores a program has
 
 **One per set of mutable variables a `with begin():` block relates** — not one per program, and
