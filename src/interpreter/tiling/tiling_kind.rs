@@ -52,9 +52,8 @@ pub enum Tiling {
         /// The per-key state record `{key: value}` the store maps each commit
         /// time to. One field per mutable variable and reply tap, each with that
         /// key's own value extent, where one shared extent could only name their
-        /// union. Each field's tiling is a scalar, so a collection-valued key's
-        /// value is one materialized cell (`TODO(store-key-levels)` on
-        /// [`Tile::Store`]).
+        /// union. Each field's tiling is the scalar value returned by a fold.
+        /// [`Self::store_state`] gives its changelog's cell tiling.
         codomain: Box<Tiling>,
     },
 }
@@ -140,8 +139,8 @@ impl Tiling {
     }
 
     /// The tiling of a [`Tile::Store`]'s `state`: the codomain record with each field
-    /// turned into that key's changelog, `domain ⤇ value`. This is the shape the store
-    /// encodes its step function in, and the one [`Tile::check_from`] validates against.
+    /// turned into that key's changelog. A collection-valued key's change can
+    /// hold a replacement or entry edits. [`Tile::check_from`] validates this shape.
     ///
     /// Panics on any tiling but a [`Tiling::Store`].
     pub fn store_state(&self) -> Tiling {
@@ -154,7 +153,12 @@ impl Tiling {
         Tiling::Record(transform_hashmap_values(keys, |value| {
             Tiling::DataFunction {
                 domain: domain.clone(),
-                codomain: Box::new(value.clone()),
+                codomain: Box::new(match value {
+                    Tiling::Scalar(extent) => Tiling::Scalar(
+                        crate::interpreter::store_change::StoreChange::extent(extent),
+                    ),
+                    other => other.clone(),
+                }),
             }
         }))
     }

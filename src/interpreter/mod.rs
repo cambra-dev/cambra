@@ -14,6 +14,7 @@ mod producer_releases;
 mod scalar_expr;
 pub mod sinks;
 mod stdio;
+mod store_change;
 mod stream_buffer;
 mod subscribe_context;
 // Test-only surface: `test_sink()` exists for tests to observe a program through, so it is

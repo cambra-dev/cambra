@@ -808,9 +808,20 @@ fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
     let (positions, values) = store
         .store_changelog(name)
         .unwrap_or_else(|| unreachable!("{name} is one of the store's own keys"));
+    let key = crate::interpreter::operator_conversion::store_key(
+        &crate::ccl::Label::from_runtime_key(&SmolStr::new(name)),
+    );
     write_entries(0..positions.len(), out, |j, out| {
         write_cell(positions, j, out)?;
         out.write_str(" ↦ ")?;
+        if let Tile::Scalar(column) = values
+            && crate::interpreter::store_change::StoreChange::encoded(&column.index_at(j))
+        {
+            let t = crate::interpreter::Position::new(positions.index_at(j));
+            let value = crate::interpreter::commit_operator::store_value_at(store, &t, &key)
+                .expect("the changelog holds this position");
+            return write!(out, "{value}");
+        }
         write_position(values, j, out)
     })
 }

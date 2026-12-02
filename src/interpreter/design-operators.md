@@ -1763,9 +1763,11 @@ is present with an empty changelog. Two consequences follow. A key carries its o
 where one shared codomain could only name the union of what the keys hold. And two renders of one
 store carry the same fields, which is what lets `merge` append them field by field.
 
-A key's tiling is `Tiling::Scalar` of its value extent, so each change holds the key's whole value
-as one cell, a collection included. A collection's entries do not yet stand as a level beneath the
-change (`TODO(store-key-levels)`).
+A key's changelog holds one scalar cell per write. A collection-valued key uses a tagged cell
+that holds either a replacement or entry edits. An entry edit sets or removes a binding.
+Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
+the edits over the latest replacement or the seed. Entry validation searches backward for the
+requested key and ends at the first edit of that entry, a replacement, or the seed.
 
 A proposal's `reads` and `writes` ride one `map_to_value` cell each, and their key sets vary
 from one decision to the next. A write set holds every carry key of the store consuming it and
@@ -2177,15 +2179,11 @@ and runs the slices together, so that slot's tiling is the source's own (`source
 `column_of_rows`). Deriving it from the item's extent instead reads a record of columns as one
 column of records, which is a store read's rule and not a source's.
 
-A body's writes go the other way, because a store holds each key's value as one cell per change
-([One changelog per key](#one-changelog-per-key)). A keyed write's `insert` takes the level, at
-any depth, and the payload materializes where it becomes the decision's value
-(`FunctionDef::apply_tile`, `materialize_collections`). The written value reopens into the shape
-the collection's values take, so the rebuilt level is one gather over the collection's entries
-followed by the written ones, and a keyed write costs the size of the whole collection. An
-accumulator's seed and the stand-in an absent snapshot slot takes are values for the same reason,
-read out of the row their producer delivered (`materialized_row`). A collection's entries standing
-as a level beneath each change would make a keyed write one entry (`TODO(store-key-levels)`).
+A keyed write's `insert` takes the collection level. It gathers the previous entries and the
+written entry into a new level (`FunctionDef::apply_tile`). The writer materializes that level
+for its decision. The commit engine extracts the selected edits when the proposal carries entry
+keys, and stores those edits in the changelog. A seed and a proposal snapshot still carry the
+whole collection. See [One changelog per key](#one-changelog-per-key).
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
@@ -2452,6 +2450,10 @@ strictly below the frontier; a `TransactWriter` with read keys releases strictly
 below the oldest tick it read, and one without releases through the frontier; the final read
 releases through the frontier. `release_store_below` states the strictly-below bounds once, and
 `release_store_through` the inclusive bound of a writer without read keys.
+
+`CommitEngine::gc_released_prefix` folds a released map prefix to one replacement where a live
+read or a later edit needs its carried value. The replacement sits at the last write in the
+prefix. A replacement at the earliest live position supersedes that prefix.
 
 **A reader forwards the region it was released, unchanged.** It computes no bound of its own,
 because the rules below make which versions a later fold can reach the store's question, and the

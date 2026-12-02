@@ -613,7 +613,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 ..
             } => {
                 use crate::interpreter::commit_operator::{
-                    store_decided_positions, store_frontier, store_seed_value, store_value_at,
+                    fold_changelog_key_ascending, store_decided_positions, store_frontier,
+                    store_seed_value,
                 };
                 use crate::interpreter::operator_conversion::store_key;
                 let part = |name: &str| {
@@ -658,13 +659,16 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                                 value: EntryValue::Value(seed),
                             },
                         );
-                        for position in &positions {
+                        let values = fold_changelog_key_ascending(
+                            &one,
+                            positions.iter().cloned(),
+                            &key,
+                            true,
+                        );
+                        for (position, value) in positions.iter().zip(values) {
                             let mut at = path.clone();
                             at.push(position.value().clone());
-                            entries.insert(
-                                (part(&name), at),
-                                entry(EntryValue::Value(store_value_at(&one, position, &key))),
-                            );
+                            entries.insert((part(&name), at), entry(EntryValue::Value(value)));
                         }
                     }
                 }
@@ -677,7 +681,29 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 };
                 for (name, log) in logs {
                     let label = part(&format!("#changelog.{name}"));
-                    walk(log, &label, level, rows, above, nodes, entries);
+                    let Tile::DataFunction {
+                        row_starts,
+                        domain,
+                        domain_predicate,
+                        deleted,
+                        keys_follow_beneath,
+                        ..
+                    } = log
+                    else {
+                        unreachable!("a changelog is a collection of changes");
+                    };
+                    // The value check uses the fold above. A released entry edit
+                    // can become a replacement that carries the same value.
+                    // Check the changelog's stated positions here.
+                    let positions = Tile::DataFunction {
+                        row_starts: row_starts.clone(),
+                        domain: domain.clone(),
+                        codomain: Box::new(Tile::Scalar(ColumnValue::Units(domain.len()))),
+                        domain_predicate: domain_predicate.clone(),
+                        deleted: deleted.clone(),
+                        keys_follow_beneath: *keys_follow_beneath,
+                    };
+                    walk(&positions, &label, level, rows, above, nodes, entries);
                 }
                 walk(
                     decided,

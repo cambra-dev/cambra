@@ -848,9 +848,10 @@ entry write, the store validates every possible written entry before it applies 
 of the proposed map to the current map. The decision can carry an unchanged snapshot entry
 from a conditional branch. Validating that entry protects any intervening update to it.
 
-The map's changelog holds the resulting map values, so existing snapshot, completion and
-reload behavior applies to those values. See
-[Every read of a transactional variable is a transaction's](../../interpreter/design-operators.md#every-read-of-a-transactional-variable-is-a-transactions).
+The map's changelog records the changed entries at the commit tick. A whole-map write records
+a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.
+Completion and reload still use the cell's whole value. See
+[One changelog per key](../../interpreter/design-operators.md#one-changelog-per-key).
 
 ### How many commit stores a program has
 
@@ -1399,8 +1400,6 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Entry changelogs** — store each entry's changes so a snapshot read can fold its history and
-  the store can retire that history independently.
 - **First-class `Mut`** (returning or storing references) — needs mutable variable identity in
   types, a sigma/index-types question; until then the second-class discipline is the aliasing
   firewall.
