@@ -954,12 +954,15 @@ A bound's substitution can suspend the variable it reaches, so the bound read th
 suspension where the bound holds the variable. Both stand at that position: an upper bound is read
 as the variable's position as well as the suspension's, and an occurrence is recorded for both.
 
-A bare variable is not an answer. The first answer that resolves fully wins; with none, the first
-answer with an unresolved position inside it does, which is what an upper bound to a partly known
+A bare variable and an open variant demand are not answers. The first answer that resolves fully
+wins; with none, the first answer with an unresolved position inside it does, which is what an upper bound to a partly known
 shape gives. Where the variable's trait obligations watch it, an answer that is not a base they
 accept, a product or a function among them, is not used (`accepted_position_type`): the site's
 fallback applies, and the conflict between the variable's reads and its context is reported where
-the two meet. A variable met again while its own answer is being computed contributes nothing,
+the two meet. An unobservable constructor argument constrained only by an open variant demand
+first looks for a closed type at its position. With none, the arms in the demand give a closed
+candidate, which the pin checks against its bounds. A variable met again while its own answer
+is being computed contributes nothing,
 which ends the recursion at a cycle. Each variable's answer is computed once per question, and a
 variable met again, through another holder or at another position of the same one, reuses it,
 unless the answer was computed while a cycle through a variable still being asked about was cut
