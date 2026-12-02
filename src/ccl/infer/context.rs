@@ -40,6 +40,7 @@ use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
     Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitObligation,
 };
+use crate::ccl::mut_read::selections::Selecting;
 use crate::ccl::ty::{KindPin, TraitRequirement};
 
 /// A lexical-scope entry: the binder's polymorphic scheme.
@@ -186,10 +187,9 @@ pub(super) struct InferCtx {
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, which causes `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
-    /// Each `let` binder in scope holding a copy of a read's selection ([`super::selection`]).
-    pub(super) read_copies: HashMap<Name, super::selection::Copy>,
-    /// The operands whose read selections the nodes under emission take.
-    pub(super) taking: crate::ccl::mut_read::selections::Taking<super::selection::Selection>,
+    /// The copies of read selections the `let`s in scope bind, and the operands whose selections
+    /// the nodes under emission take ([`super::selection`]).
+    pub(super) selector: crate::ccl::mut_read::selections::Selector<super::selection::Selection>,
     /// The selection the rule of the node under emission began, at a read's mention.
     pub(super) selection: Option<super::selection::Selection>,
 
@@ -997,8 +997,7 @@ impl InferCtx {
             capability_tries: Vec::new(),
             effect_raises: Vec::new(),
             marks: HashMap::new(),
-            read_copies: HashMap::new(),
-            taking: Default::default(),
+            selector: Default::default(),
             selection: None,
             capability_public: Vec::new(),
             bounded_requires: Vec::new(),
@@ -5015,11 +5014,11 @@ impl Typing for InferCtx {
     }
 
     fn take_selection_from(&mut self, operand: NodeId) {
-        self.taking.take_from(operand);
+        Selecting::take_selection(self, operand);
     }
 
     fn taken_selection(&mut self) -> Option<super::selection::Selection> {
-        self.taking.taken()
+        Selecting::selection_taken(self)
     }
 
     fn with_read_copy<R>(
@@ -5028,7 +5027,7 @@ impl Typing for InferCtx {
         selection: Option<super::selection::Selection>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.with_copy(binding, selection, f)
+        Selecting::with_copy(self, binding, selection, f)
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {

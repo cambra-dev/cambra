@@ -7,10 +7,18 @@
 //! naming a copy, a place declared from the value, and a copy nothing uses
 //! (`src/ccl/design/mutability.md`, "A read requires the parts its uses select").
 //!
-//! Inference follows these rules as it emits each node, recording the region on the mention's own
-//! capabilities (`infer::selection`).
+//! [`Selecting`] is the one walk that applies these rules. Inference drives it as it emits each
+//! node, recording each region on the mention's own capabilities (`infer::selection`).
+//! Transaction planning drives it over a block to name the entry keys its decision evaluates
+//! (`transact_phase::entry_accesses`). The two differ only in what a selection carries
+//! ([`Selected`]) and in what demanding one does ([`Selecting::demand`]).
 
-use crate::ccl::{Builtin, Expr, ProjKey, TypedBinding, TypedExprNode, place::ParameterMode};
+use std::collections::HashMap;
+
+use crate::ccl::{
+    Builtin, Expr, Name, ProjKey, TypedBinding, TypedExprNode, place::ParameterMode,
+    provenance::NodeId,
+};
 
 /// How a node's value is part of the value of the operand [`selects`] names.
 pub(crate) enum Step<'a> {
@@ -58,50 +66,173 @@ pub(crate) fn copies(binding: &TypedBinding) -> bool {
             .is_some_and(|annotation| annotation.ty.is_place())
 }
 
-/// The operands whose selections the nodes being walked take, innermost last. A node's selection
-/// goes to the node taking it, wherever that node is above it, or is demanded where it stands.
-pub(crate) struct Taking<S> {
-    frames: Vec<(crate::ccl::provenance::NodeId, Option<S>)>,
+/// What a selection carries: the part of a read's value it names so far.
+pub(crate) trait Selected: Clone {
+    /// Extend the selection by `step`, a [`Step::Field`], [`Step::Entry`] or [`Step::Checked`].
+    fn select(&mut self, step: &Step<'_>);
 }
 
-impl<S> Default for Taking<S> {
+/// A `let` binder holding a copy of a selection, and whether anything has used it.
+struct BoundCopy<S> {
+    selection: S,
+    used: bool,
+}
+
+/// What a walk following these rules holds between nodes: the copies the `let`s in scope bind,
+/// and the operands whose selections the nodes being walked take, innermost last. A node's
+/// selection goes to the node taking it, wherever that node is above it.
+pub(crate) struct Selector<S> {
+    copies: HashMap<Name, BoundCopy<S>>,
+    taking: Vec<(NodeId, Option<S>)>,
+}
+
+impl<S> Default for Selector<S> {
     fn default() -> Self {
-        Self { frames: Vec::new() }
+        Self {
+            copies: HashMap::new(),
+            taking: Vec::new(),
+        }
     }
 }
 
-impl<S> Taking<S> {
-    /// Take the selection the node with id `operand` yields.
-    pub(crate) fn take_from(&mut self, operand: crate::ccl::provenance::NodeId) {
-        self.frames.push((operand, None));
+/// A walk that follows a read's selections, as inference and transaction planning do. An
+/// implementation supplies its [`Selector`] and what demanding a selection does; the provided
+/// methods are the rules.
+pub(crate) trait Selecting {
+    type Selection: Selected;
+
+    fn selector(&mut self) -> &mut Selector<Self::Selection>;
+
+    /// A use takes `selection` whole.
+    fn demand(&mut self, selection: Self::Selection);
+
+    /// `expr` enters the walk: a type naming a copy uses its value whole, and a node selecting
+    /// from an operand takes that operand's selection. Returns that operand, for
+    /// [`Self::selection_taken`].
+    fn enter_selecting(&mut self, expr: &Expr) -> Option<NodeId> {
+        if !self.selector().copies.is_empty() {
+            let mut named = Vec::new();
+            let copies = &mut self.selector().copies;
+            expr.walk_type_slots(|ty| {
+                for name in crate::ccl::subst::type_free_vars(ty) {
+                    if let Some(copy) = copies.get_mut(&name) {
+                        copy.used = true;
+                        named.push(copy.selection.clone());
+                    }
+                }
+            });
+            for selection in named {
+                self.demand(selection);
+            }
+        }
+        let operand = selects(expr).map(|(operand, _)| operand.node_id());
+        if let Some(operand) = operand {
+            self.take_selection(operand);
+        }
+        operand
     }
 
-    /// The selection taken since the matching [`Self::take_from`].
-    pub(crate) fn taken(&mut self) -> Option<S> {
-        self.frames
+    /// Take the selection the node with id `operand` yields.
+    fn take_selection(&mut self, operand: NodeId) {
+        self.selector().taking.push((operand, None));
+    }
+
+    /// The selection taken since the matching [`Self::take_selection`].
+    fn selection_taken(&mut self) -> Option<Self::Selection> {
+        self.selector()
+            .taking
             .pop()
-            .expect("a node takes its operand's selection between take_from and taken")
+            .expect("a node takes its operand's selection between take_selection and taken")
             .1
     }
 
-    /// `node` yields `selection`: give it to the node taking it, or return it for the caller to
-    /// demand.
-    pub(crate) fn yield_from(
+    /// `expr` leaves the walk. `began` is the selection it began, at a read's mention or a use of
+    /// a copy, and `taken` the one it took from the operand it [`selects`] from, which it extends
+    /// by its step. The result goes to the node taking it, or is demanded here.
+    fn yield_selection(
         &mut self,
-        node: crate::ccl::provenance::NodeId,
-        selection: S,
-    ) -> Option<S> {
+        expr: &Expr,
+        began: Option<Self::Selection>,
+        taken: Option<Self::Selection>,
+    ) {
+        debug_assert!(
+            began.is_none() || taken.is_none(),
+            "a node begins a selection or selects from its operand's, not both"
+        );
+        let selection = match (began, taken) {
+            (Some(began), _) => began,
+            (None, Some(mut taken)) => {
+                let (_, step) =
+                    selects(expr).expect("a node takes a selection only from its operand");
+                match step {
+                    Step::Same => {}
+                    Step::Field(_) | Step::Entry(_) => taken.select(&step),
+                    // The `Option` a checked lookup yields holds the entry: nothing selects
+                    // further, so the lookup uses it whole.
+                    Step::Checked(_) => {
+                        taken.select(&step);
+                        self.demand(taken);
+                        return;
+                    }
+                }
+                taken
+            }
+            (None, None) => return,
+        };
+        let node = expr.node_id();
         match self
-            .frames
+            .selector()
+            .taking
             .iter_mut()
             .rev()
             .find(|(operand, _)| *operand == node)
         {
-            Some((_, taken)) => {
-                *taken = Some(selection);
-                None
-            }
-            None => Some(selection),
+            Some((_, taken)) => *taken = Some(selection),
+            None => self.demand(selection),
         }
+    }
+
+    /// The selection a use of `name` yields, when `name` binds a copy of one.
+    fn use_copy(&mut self, name: &Name) -> Option<Self::Selection> {
+        let copy = self.selector().copies.get_mut(name)?;
+        copy.used = true;
+        Some(copy.selection.clone())
+    }
+
+    /// Run `f`, walking the body of a `let` of `binding`, with `binding` a copy of `selection`,
+    /// the selection its right-hand side yielded. A copy nothing uses reads the whole value, as
+    /// its right-hand side did, and a binding that does not copy takes the value whole.
+    fn with_copy<R>(
+        &mut self,
+        binding: &TypedBinding,
+        selection: Option<Self::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(selection) = selection else {
+            return f(self);
+        };
+        if !copies(binding) {
+            self.demand(selection);
+            return f(self);
+        }
+        let shadowed = self.selector().copies.insert(
+            binding.name.clone(),
+            BoundCopy {
+                selection,
+                used: false,
+            },
+        );
+        let result = f(self);
+        let copies = &mut self.selector().copies;
+        let copy = copies
+            .remove(&binding.name)
+            .expect("a copy stays bound over its body");
+        if let Some(shadowed) = shadowed {
+            copies.insert(binding.name.clone(), shadowed);
+        }
+        if !copy.used {
+            self.demand(copy.selection);
+        }
+        result
     }
 }
