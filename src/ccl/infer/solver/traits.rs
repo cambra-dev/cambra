@@ -912,6 +912,34 @@ impl TraitInstance {
         self.has_type_variables() && self.operands.iter().any(|ty| repeated(ty, &mut seen))
     }
 
+    /// The first operand whose head parameter has already been bound to a different type.
+    /// Delivery checks base and nominal heads separately. A path outside the matching
+    /// nominal constructor supplies no binding for a parameter below it.
+    fn conflicting_parameter(&self, solver: &mut Solver, operands: &[Type]) -> Option<usize> {
+        fn consistent(
+            solver: &mut Solver,
+            pattern: &Type,
+            ty: &Type,
+            seen: &mut HashMap<TypeParamId, Type>,
+        ) -> bool {
+            match (pattern, ty.peel_refinements()) {
+                (Type::Param(_), ty) => match_pattern(solver, pattern, ty, seen),
+                (Type::Nominal(decl, patterns), Type::Nominal(actual, args)) if decl == actual => {
+                    patterns
+                        .iter()
+                        .zip(args)
+                        .all(|(p, a)| consistent(solver, p, a, seen))
+                }
+                _ => true,
+            }
+        }
+        let mut seen = HashMap::new();
+        self.operands
+            .iter()
+            .zip(operands)
+            .position(|(p, a)| !consistent(solver, p, a, &mut seen))
+    }
+
     /// Whether this instance accepts `ty` at operand position `pos`, judged on `ty`'s head
     /// as [`offered`] reads it.
     pub fn accepts(&self, pos: u8, ty: &Type) -> bool {
@@ -3356,31 +3384,32 @@ impl TraitObligation {
             return Ok(());
         };
         drop(operands);
-        let matches: Vec<_> = self
-            .candidates
-            .borrow()
-            .iter()
-            .filter(|row| row.matches(solver, &resolved))
-            .cloned()
-            .collect();
-        if matches.is_empty() {
-            let position = resolved
-                .iter()
-                .enumerate()
-                .find(|(i, ty)| {
-                    !self
-                        .candidates
-                        .borrow()
-                        .iter()
-                        .any(|row| row.accepts(*i as u8, ty))
-                })
-                .map_or(0, |(i, _)| i);
+        let mut conflict = None;
+        let candidates = self.candidates.borrow();
+        let mut kept = Vec::with_capacity(candidates.len());
+        for row in candidates.iter() {
+            if row.repeats_parameter()
+                && let Some(position) = row.conflicting_parameter(solver, &resolved)
+            {
+                conflict = Some(position);
+            } else {
+                kept.push(Rc::clone(row));
+            }
+        }
+        let Some(position) = conflict else {
+            return Ok(());
+        };
+        drop(candidates);
+        let refusal = kept
+            .is_empty()
+            .then(|| self.reject(position as u8, &resolved[position]));
+        *self.candidates.borrow_mut() = kept;
+        self.narrowed.set(true);
+        if self.exhausted() {
             self.failed.set(true);
             cache.note_failure_with(None, Some(self.required_at()));
-            return self.reject(position as u8, &resolved[position]);
+            return refusal.expect("an exhausted obligation has lost its last row");
         }
-        *self.candidates.borrow_mut() = matches;
-        self.narrowed.set(true);
         self.try_deposit(solver, cache)
     }
 

@@ -4927,8 +4927,8 @@ definition's own obligations are answered by its assumptions, and each use's clo
 copies' answers.
 
 A repeated parameter in an instance head constrains several argument positions to the same type.
-Once the operands resolve, the solver matches the remaining rows against all operands with one
-binding per head parameter. For example, `Duo(T, T)` accepts `Duo(Int, Int)` and refuses
+Once the operands resolve, the solver compares the types at matching occurrences of each head
+parameter. Independent deliveries check the base and nominal heads on each path. For example, `Duo(T, T)` accepts `Duo(Int, Int)` and refuses
 `Duo(Int, String)`.
 
 A copy of the node holds the same obligation, so a predicate a resolution copies reads the answers
