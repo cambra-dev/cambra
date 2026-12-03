@@ -5525,7 +5525,8 @@ observable:
 > revises the dependency-edge model in this section. The context holds `IsSeq`, which is `seq` or
 > `par`. Statements written one after another run as if in written order where it is `seq`, with
 > every call to the world in written order, and concurrently where it is `par`. A module's top
-> level is `par`, and a function body is `seq`. `with seq::begin():` and `with par::begin():` set
+> level is `par`. A function body is `seq`, unless the function requires `IsSeq` and so takes its
+> caller's. `with seq::begin():` and `with par::begin():` set
 > it for their bodies. Data dependencies still order effects, and a sequential context also orders
 > effects that share no data. `with begin():` is spelled `with txn::begin():` and sets `seq`, so two
 > transactions juxtaposed in a sequential context commit in written order. Program start is no

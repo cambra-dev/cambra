@@ -45,8 +45,8 @@ The proposal adds four mechanisms:
   creates a `Temporal` context ([Temporal positions](#temporal-positions)). Computation that
   observes or affects the world or that runs transactions can only run in a temporal context.
 - **Statement juxtaposition depends on the context.** The context holds a value of `IsSeq`, which
-  is `seq` or `par`. Two statements written one after another run as `𝑠₁ ; 𝑠₂` where it is `seq`,
-  and as `𝑠₁ | 𝑠₂` where it is `par`
+  is `seq` or `par`. Two statements written one after another run sequentially where it is `seq`,
+  and concurrently where it is `par`
   ([Sequential and parallel contexts](#sequential-and-parallel-contexts)).
 - **`Seq`** is a capability that a function requires when its callers must order its calls with
   their other such calls. `with seq::begin():` creates one, and `with par::begin():` removes it, so
@@ -83,8 +83,6 @@ Ordering and `Temporal` are independent:
   parallel one.** Statements written one after another in a block are juxtaposed. The iterations of
   a loop and the elements of a comprehension are juxtaposed in the same way, under the context in
   which the loop or comprehension is written.
-- **Juxtaposition reads the context and changes nothing in it.** The constructs that set up a
-  context are listed under [Where `IsSeq` comes from](#where-isseq-comes-from).
 - **`IsSeq` describes meaning.** The compiler need not keep it at run time, and need not run a
   juxtaposition as written ([A sequential context](#a-sequential-context)).
 
@@ -93,8 +91,14 @@ Ordering and `Temporal` are independent:
 **[Decided]**
 
 - **The run gives a module's top level `par`.**
-- **A function body starts with `seq`.** It does not take its caller's `IsSeq`, so a function's
-  meaning does not depend on its caller.
+- **A function body starts with `seq`, unless the function requires `IsSeq`.** A body that starts
+  with `seq` does not take its caller's `IsSeq`, so the function's meaning does not depend on its
+  caller.
+- **A function that requires `IsSeq` takes its caller's.** The requirement is always written and
+  never inferred, as a trait requirement on a type parameter is
+  ([Writing requirements and effects](chl-spec.md#writing-requirements-and-effects)). A std function
+  that applies a function to each element of a collection can require it. It then orders its calls
+  where its caller is sequential, as a loop does.
 - **A `with` block sets `IsSeq` for its body:**
 
 | Block | `IsSeq` in its body | Supplies to its body | Removes from its body |
@@ -108,14 +112,6 @@ Ordering and `Temporal` are independent:
   `if` or a `match` take it. In a parallel context, nested loops all run their iterations
   concurrently.
 
-**[Tentative]**
-
-- **A function that requires `IsSeq` takes its caller's.** The requirement is always written and
-  never inferred, as a trait requirement on a type parameter is
-  ([Writing requirements and effects](chl-spec.md#writing-requirements-and-effects)). A std function
-  that applies a function to each element of a collection can require it. It then orders its calls
-  where its caller is sequential, as a loop does.
-
 **[Open]** — whether a run can give a module's top level `seq`, as a script may need.
 
 ### A sequential context
@@ -126,14 +122,11 @@ Ordering and `Temporal` are independent:
   statements in another order, or concurrently, where it proves the result the same. A loop runs its
   iterations in its source's position order ([Ordered loops](chl-spec.md#ordered-loops)), and a
   comprehension evaluates its elements in that order, under the same proof.
-- **Calls to the world run in written order.** A call that causes `AffectWorld` or requires
-  `ObserveWorld` starts after each such call written before it is done. This holds for a call to a
-  function that does not require `Seq`, because the compiler cannot see the order at an external
-  system.
-- **Data dependencies order effects in every context, and are not enough in a sequential one.** An
-  effect that uses a value that another effect produces runs after it. In a sequential context,
-  written order also orders effects that share no data. The compiler uses data dependencies to
-  prove which reorderings don't change the result.
+- **Calls to the world run in written order.** In a sequential context, a call that causes
+  `AffectWorld` or requires `ObserveWorld` starts after its preceding statement finishes. This holds
+  regardless of whether the function requires `Seq`.
+- **Pure statements can be unobservably reordered.** The compiler is free to use dataflow analysis
+  to prove which reorderings don't change the result, and apply any such reordering.
 
 | Statement | Done when |
 | --- | --- |
@@ -164,9 +157,9 @@ function, such as `handle(order)`, needs no block, because a function body start
 
 **[Decided]**
 
-- **`𝑠₁ | 𝑠₂` runs its branches in any order, or concurrently,** except that a branch that uses a
-  value another branch computes runs after it. Each statement of the juxtaposition is a branch, and
-  so is each iteration of a loop.
+- **`𝑠₁ | 𝑠₂` runs its branches in any order, or concurrently,** subject to data dependencies. Each
+  statement written in a parallel context is a branch, and so is each iteration of a loop. A call
+  to a function is one branch, whatever its body holds.
 - **A parallel context holds no `Seq`.** The run supplies none to a module's top level, and
   `with par::begin():` removes it from its body, because the holders of a `Seq` run in one total
   order. For the same reason, `with par::begin():` removes `WriteLock(𝑙)` and keeps `ReadLock(𝑙)`
@@ -180,6 +173,8 @@ function, such as `handle(order)`, needs no block, because a function body start
 - **A `with seq::begin():` inside a parallel block starts a new sequence.** Its steps are ordered
   with each other and with no step outside it. It restores nothing that `with par::begin():`
   removed.
+- **Data dependencies order effects even in a parallel context.** An effect whose inputs depend on
+  the outputs of another effect is still guaranteed to run after that effect.
 
 **[Tentative]** `par` carries a limit on the branches that run at once. A function that requires
 `IsSeq` can read it.
@@ -325,6 +320,29 @@ lookup is valid.
 
 **[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
 [Exceptions](chl-spec.md#exceptions) lets the first one written escape.
+
+### Moving code into and out of functions
+
+**[Decided]**
+
+- **Moving statements from a parallel context into a function body orders them.** The body starts
+  with `seq`, so their juxtaposition changes from `𝑠₁ | 𝑠₂` to `𝑠₁ ; 𝑠₂`. Each run of `𝑠₁ ; 𝑠₂`
+  in which `𝑠₁` finishes is a run that `𝑠₁ | 𝑠₂` allows. The move removes concurrency, and the
+  program can produce no result after it that it could not produce before.
+- **Where the compiler knows that `𝑠₁` may not finish, the source shows it.** An effect after a
+  loop over an unbounded source is an error ([Which waits are errors](#which-waits-are-errors)), and
+  a call that may not return is written with `await`
+  ([Calls that may not return](#calls-that-may-not-return)).
+- **A function that requires `IsSeq` keeps the meaning of the statements moved into it.** Its body
+  takes its caller's `IsSeq`, so statements moved out of a parallel context stay concurrent. The
+  language server's action that extracts a function writes `requires IsSeq` when the selected
+  statements are in a parallel context.
+- **A parallel context shows the change.** Each statement written in it is a branch
+  ([A parallel context](#a-parallel-context)), so statements moved into one function become one
+  call and one branch.
+- **Moving statements from a function body into a parallel context removes their order.** A call to
+  a step is then an error, since a parallel context holds no `Seq`. Calls to operations run
+  concurrently, which their contracts allow ([Steps and operations](#steps-and-operations)).
 
 ## Exceptions
 
@@ -618,13 +636,49 @@ where the checker cannot establish progress from the adjustments importer. The c
   of `and` or `or` introduces no wait.
 
 A batch command can wait for EOF on standard input to print a total. Its result is available if EOF
-arrives. **[Open]** — for waits whose completion the compiler cannot establish, whether to accept
-them, require proof everywhere, or require proof only at interfaces that promise a result.
+arrives, and the call that waits is written with `await`
+([Calls that may not return](#calls-that-may-not-return)). **[Open]** — for waits whose completion
+the compiler cannot establish, whether `await` is enough, or whether an interface that promises a
+result, such as a reply, requires proof that the wait ends.
 
 **[Open]** A generic batch function could declare `requires Completes(xs)`. A caller would have to
 establish that `xs` reaches completion under its input assumptions. A limit on the number of
 elements alone would not discharge it. The requirement could first be inferred, and gain a spelling
 if callers need to state it in a public contract.
+
+### Calls that may not return
+
+**[Tentative]**
+
+- **A function's signature records whether a call to it may not return.** A call **may not
+  return** when the function's body, given the call's arguments, waits on an unbounded collection
+  or holds another call that may not return. A loop over an unbounded collection waits on it, as do
+  a consumer of the whole collection, such as `sum`, and a membership test on it. The compiler
+  infers the property, as it infers requirements, and checks a signature that states it against the
+  body.
+- **A call that may not return is written with `await`.** `await` marks a point where the
+  statements that wait for the call can wait forever, as `try` marks a point where control can
+  leave ([Marking a call that can raise](#marking-a-call-that-can-raise)). A call without it is an
+  error.
+
+```python
+def deploy(build):
+    cluster::start(build)
+    await check_ready(build)     # waits for a ready report, which may never arrive
+    traffic::shift(build)
+```
+
+`deploy` holds a call that may not return, so a call to it is written `await deploy(build)`.
+
+**[Open]** — how a signature states the property for a generic function, such as `sum`, whose
+calls may not return only where an argument is unbounded. `requires Completes(xs)`, under
+[Which waits are errors](#which-waits-are-errors), is one form.
+
+**[Open]** — whether an external call may not return, since its reply can fail to arrive. It
+depends on whether every external call takes a deadline ([Open questions](#open-questions)).
+
+**[Open]** — whether an effect written after `await` on a call whose body loops over an unbounded
+source is an error, as an effect written after the loop itself is.
 
 ## External transactions
 
@@ -730,6 +784,9 @@ lock file that another tool reads, can back one.
 11. **Limits on parallel contexts.** Whether a nested parallel context draws from the enclosing
     limit, and whether a program can read the available parallelism
     ([A parallel context](#a-parallel-context)).
+12. **Calls that may not return.** How a signature states the property, and whether the keyword
+    is `await`. `await_final(x)` is a call that may not return where a writer of `x` stays live, so
+    the two spellings overlap ([Calls that may not return](#calls-that-may-not-return)).
 
 ## Prior art
 
@@ -746,8 +803,11 @@ lock file that another tool reads, can back one.
   context holds no `Seq`.
 - **Kotlin's `CoroutineContext`.** `withContext` merges elements into the context of its block, and
   `limitedParallelism(n)` carries a limit in the context.
-- **Swift's `try`.** Swift requires `try` before each call that can throw, so every point where
-  control can leave a function is marked in its source.
+- **Swift's `try` and `await`.** Swift requires `try` before each call that can throw, and `await`
+  before each call that can suspend. Every point where control can leave a function, and every
+  point where it can wait, is marked in its source.
+- **Koka's `div` effect.** Koka gives a function that may not terminate the effect `div` in its
+  type, and infers it.
 - **FRP.** reactive-banana's `reactimate` attaches effects only to an `Event`. A temporal collection
   plays the role of an event.
 - **Clock calculus.** Lustre and Lucid Synchrone type each stream with a clock, which propagates
