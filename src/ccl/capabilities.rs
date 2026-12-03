@@ -2949,10 +2949,19 @@ pub struct Upper {
     /// Capabilities the variable may not hold whatever else the bound admits: `RunTransaction` inside a
     /// `with begin():` body.
     pub forbidden: BTreeSet<Effect>,
+    /// The operand of a written `Transaction(_)`, inferred from the requirements reaching this clause.
+    pub inferred_realm: Option<crate::ccl::Type>,
     pub blame: Blame,
 }
 
 impl Upper {
+    pub fn is_vacuous(&self) -> bool {
+        !self.of_requires
+            && !self.of_causes
+            && self.forbidden.is_empty()
+            && self.inferred_realm.is_none()
+    }
+
     /// Whether `item` is within this bound.
     pub fn admits(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         if let Capability::Requires(r) = item
@@ -3049,6 +3058,40 @@ pub struct Exceeded {
 /// Whether every one of `written` admits `capability` ([`CapabilityVar::written_uppers`]).
 fn admitted(solver: &mut Solver, written: &[Upper], capability: &LocatedCapability) -> bool {
     written.iter().all(|u| u.admits(solver, &capability.item))
+}
+
+/// Constrain an inferred transaction-realm operand of a written clause by the transaction
+/// requirements that reach it. The constraints go into the ordinary type graph before
+/// capability operand types settle. A clause listing several realms already states their
+/// alternatives, so no single operand is inferred from all of them.
+pub(crate) fn infer_written_realms(
+    solver: &mut Solver,
+) -> Vec<(Option<NodeId>, crate::ccl::Type, crate::ccl::Type)> {
+    use crate::ccl::infer::solver::constrain::{ConstrainCache, constrain_subtype};
+    let mut equations = Vec::new();
+    for var in solver.capability_run().bounded.clone() {
+        for upper in var.uppers(solver) {
+            let Some(realm) = &upper.inferred_realm else {
+                continue;
+            };
+            for capability in var.resolved_unstopped(solver) {
+                if let Capability::Requires(requirement) = &capability.item
+                    && let Some(actual) = requirement.transaction_realm()
+                    && actual != realm
+                {
+                    equations.push((capability.at, realm.clone(), actual.clone()));
+                }
+            }
+        }
+    }
+    let mut cache = ConstrainCache::new().without_capabilities();
+    equations
+        .into_iter()
+        .filter(|(_, inferred, actual)| {
+            constrain_subtype(solver, actual, inferred, &mut cache).is_err()
+                || constrain_subtype(solver, inferred, actual, &mut cache).is_err()
+        })
+        .collect()
 }
 
 /// Each upper bound of the run that its variable's capabilities exceed, in the order the
@@ -3242,6 +3285,7 @@ impl CapabilityVar {
                         of_requires,
                         of_causes,
                         forbidden: upper.forbidden.clone(),
+                        inferred_realm: None,
                         blame: Blame::Written(at),
                     },
                 );
@@ -3258,6 +3302,7 @@ impl CapabilityVar {
                 && u.of_requires == upper.of_requires
                 && u.of_causes == upper.of_causes
                 && u.forbidden == upper.forbidden
+                && u.inferred_realm == upper.inferred_realm
         }) {
             return;
         }
@@ -4657,6 +4702,7 @@ mod tests {
                 of_requires: true,
                 of_causes: true,
                 forbidden: BTreeSet::new(),
+                inferred_realm: None,
                 blame: Blame::Written(chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0)),
             },
         );

@@ -1287,6 +1287,7 @@ impl InferCtx {
                     of_requires: false,
                     of_causes: true,
                     forbidden: std::collections::BTreeSet::new(),
+                    inferred_realm: None,
                     blame: Blame::Predicate(predicate),
                 },
             );
@@ -1952,6 +1953,10 @@ impl InferCtx {
     /// `item` as a capability a written clause states, bound where the variable it names binds.
     fn stated_capability(&mut self, item: Capability) -> LocatedCapability {
         let item = match item {
+            Capability::Requires(r) if r.transaction_realm().is_some() => {
+                let realm = self.normalize_annotation(r.transaction_realm().unwrap());
+                Capability::Requires(Requirement::transaction_in(&realm))
+            }
             Capability::Requires(r) if r.ordering().is_some() => {
                 let order = r.ordering().unwrap();
                 if matches!(order.capabilities.repr(), Repr::Written(_)) {
@@ -2025,6 +2030,7 @@ impl InferCtx {
                                 of_requires: !param.of_causes,
                                 of_causes: param.of_causes,
                                 forbidden: Default::default(),
+                                inferred_realm: None,
                                 blame: Blame::Bound(
                                     param
                                         .param
@@ -2209,6 +2215,7 @@ impl InferCtx {
         &mut self,
         var: &Rc<CapabilityVar>,
         written: &crate::ccl::capabilities::Written,
+        inferred_realm: Option<Type>,
         blame: Blame,
     ) {
         for item in written.items() {
@@ -2224,7 +2231,7 @@ impl InferCtx {
                 var.record(&mut self.solver, stated);
             }
         }
-        if written.open_requires && written.open_causes {
+        if written.open_requires && written.open_causes && inferred_realm.is_none() {
             return;
         }
         // A parameter standing rigidly, a definition's own, bounds its part by its capability,
@@ -2275,7 +2282,7 @@ impl InferCtx {
             }
             set.params.extend(rigid);
         }
-        if open_requires && open_causes {
+        if open_requires && open_causes && inferred_realm.is_none() {
             return;
         }
         var.bound_above(
@@ -2285,34 +2292,56 @@ impl InferCtx {
                 of_requires: !open_requires,
                 of_causes: !open_causes,
                 forbidden: std::collections::BTreeSet::new(),
+                inferred_realm,
                 blame,
             },
         );
+    }
+
+    fn require_realm_marker(
+        &mut self,
+        realm: &Type,
+        node: NodeId,
+    ) -> Result<(), LocatedInferError> {
+        let hint = || format!("realm `{realm}` requires an instance of `std::txn::Realm`");
+        let trait_ = self
+            .instances
+            .realm_trait()
+            .ok_or_else(|| self.raise(InferError::Unsupported(hint())))?;
+        self.require_trait(trait_, node, &[realm], None, &hint)?;
+        Ok(())
     }
 
     /// Normalize the operands of built-in requirements before recording and bounding a clause.
     fn normalize_written(
         &mut self,
         written: &crate::ccl::capabilities::Written,
-    ) -> crate::ccl::capabilities::Written {
+    ) -> (crate::ccl::capabilities::Written, Option<Type>) {
         let restated = Capabilities::written(written.clone())
             .restate_keys(&|name| Some(self.access_key(name)));
         let Repr::Written(written) = restated.repr() else {
             unreachable!("key restatement preserves written clauses")
         };
         let mut written = written.clone();
+        let mut inferred_realm = None;
         written.set.requires = written
             .set
             .requires
             .into_iter()
-            .map(
-                |r| match self.stated_capability(Capability::Requires(r)).item {
-                    Capability::Requires(r) => r,
+            .map(|r| {
+                let infer_realm = r.transaction_realm() == Some(&Type::Hole);
+                match self.stated_capability(Capability::Requires(r)).item {
+                    Capability::Requires(r) => {
+                        if infer_realm {
+                            inferred_realm = r.transaction_realm().cloned();
+                        }
+                        r
+                    }
                     _ => unreachable!("normalizing a requirement preserves its direction"),
-                },
-            )
+                }
+            })
             .collect();
-        written
+        (written, inferred_realm)
     }
 
     /// A variable holding a written clause and bounded where that clause is exact.
@@ -2333,7 +2362,7 @@ impl InferCtx {
         if written.of_def {
             return Capabilities::none();
         }
-        let written = self.normalize_written(written);
+        let (written, inferred_realm) = self.normalize_written(written);
         let var =
             CapabilityVar::fresh_with_keys(&mut self.solver, self.level, telescope, key_params);
         var.set_open_input(&mut self.solver, written.open_causes);
@@ -2371,7 +2400,7 @@ impl InferCtx {
                 },
             );
         }
-        self.bound_written(&var, &written, Blame::Written(written.at));
+        self.bound_written(&var, &written, inferred_realm, Blame::Written(written.at));
         if written.open_requires || written.open_causes {
             var.mark_hole(&mut self.solver, written.at);
         }
@@ -4057,13 +4086,7 @@ impl Typing for InferCtx {
                 "a realm must name a concrete nominal type".into(),
             )));
         }
-        let hint = || format!("realm `{realm}` requires an instance of `std::txn::Realm`");
-        let trait_ = self
-            .instances
-            .realm_trait()
-            .ok_or_else(|| self.raise(InferError::Unsupported(hint())))?;
-        self.require_trait(trait_, node, &[realm], None, &hint)?;
-        Ok(())
+        self.require_realm_marker(realm, node)
     }
 
     fn std_trait(&self, named: StdTrait) -> Trait {
@@ -4441,6 +4464,7 @@ impl Typing for InferCtx {
                             of_requires: !of_causes,
                             of_causes,
                             forbidden: Default::default(),
+                            inferred_realm: None,
                             blame: Blame::Bound(
                                 p.bound_at.expect("a bound taking `except` is written"),
                             ),
@@ -4647,7 +4671,7 @@ impl Typing for InferCtx {
         if let Type::Fun { capabilities, .. } = recorded
             && let Repr::Written(written) = capabilities.repr()
         {
-            let written = self.normalize_written(written);
+            let (written, inferred_realm) = self.normalize_written(written);
             // A parameter the clause names is what the body passes on, so it flows in; at an
             // instance's function it is the instance's associated effect type, which the body
             // defines beyond what the signature lists, so the body flows out to it instead,
@@ -4696,7 +4720,7 @@ impl Typing for InferCtx {
                 Some(crate::ccl::capabilities::Signature::Compiler) => Blame::Signature(None),
                 None => Blame::Clause(written.at),
             };
-            self.bound_written(&var, &written, blame);
+            self.bound_written(&var, &written, inferred_realm, blame);
         }
         self.capability_frames.push(CapabilityFrame {
             outer: self.telescope.clone(),
@@ -4833,6 +4857,17 @@ impl Typing for InferCtx {
         let Repr::Written(written) = capabilities.repr() else {
             return Ok(());
         };
+        let realms: Vec<_> = written
+            .set
+            .requires
+            .iter()
+            .filter_map(|r| r.transaction_realm())
+            .collect();
+        if realms.len() > 1 && realms.contains(&&Type::Hole) {
+            return Err(self.raise(InferError::Unsupported(
+                "Transaction(_) cannot be combined with other written transaction realms".into(),
+            )));
+        }
         let mut items: Vec<Capability> = written.items().collect();
         items.reverse();
         let references = signature.parameter_refs();
@@ -4844,12 +4879,10 @@ impl Typing for InferCtx {
             }
             if let Capability::Requires(requirement) = &item
                 && let Some(realm) = requirement.transaction_realm()
-                && *realm != Type::Txn
+                && !matches!(realm, Type::Txn | Type::Hole)
             {
-                self.require_realm(
-                    &Type::TxnRealm(Box::new(realm.clone())),
-                    self.current_node_id,
-                )?;
+                let realm = self.normalize_annotation(realm);
+                self.require_realm_marker(&realm, self.current_node_id)?;
             }
             if let Capability::Causes(Effect::Raise(raised)) = &item
                 && crate::ccl::capabilities::uncompiled_exception_part(&raised.ty).is_some()
@@ -5237,6 +5270,7 @@ impl Typing for InferCtx {
                 of_requires: false,
                 of_causes: false,
                 forbidden: [Effect::RunTransaction].into_iter().collect(),
+                inferred_realm: None,
                 blame: Blame::NestedTransaction {
                     block: node,
                     used_at: None,

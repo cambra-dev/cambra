@@ -805,6 +805,10 @@ fn freshen_capability_var(
             .into_iter()
             .map(|r| freshen_requirement(solver, lim, &r, target, cache))
             .collect();
+        upper.inferred_realm = upper
+            .inferred_realm
+            .as_ref()
+            .map(|r| freshen_above(solver, lim, r, target, cache));
         for param in std::mem::take(&mut upper.set.params) {
             if !param.except.is_empty() {
                 let every = crate::ccl::capabilities::Every::of_direction(param.of_causes)
@@ -816,7 +820,7 @@ fn freshen_capability_var(
                 upper.of_requires = false;
             }
         }
-        if upper.of_requires || upper.of_causes || !upper.forbidden.is_empty() {
+        if !upper.is_vacuous() {
             f.bound_above(solver, upper);
         }
     }

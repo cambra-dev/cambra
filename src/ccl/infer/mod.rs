@@ -1626,6 +1626,18 @@ fn attempt_run(
     // checked here (`src/ccl/design/type-inference.md`, "Written clauses"), after each
     // associated effect type is given what the obligation standing for it selected.
     sub_ctx.settle_effect_links();
+    errors.extend(
+        crate::ccl::capabilities::infer_written_realms(&mut sub_ctx.solver)
+            .into_iter()
+            .map(|(at, inferred, actual)| {
+                LocatedInferError::new(
+                    InferError::Unsupported(format!(
+                        "the inferred transaction realm `{inferred}` conflicts with `{actual}`"
+                    )),
+                    at.unwrap_or(expr.node_id()),
+                )
+            }),
+    );
     // Which exceptions each `try` catches depends on their types, which emission has now
     // finished constraining; every check reading labels below sees what is left.
     errors.extend(sub_ctx.uncompiled_exceptions());

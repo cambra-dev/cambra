@@ -304,6 +304,12 @@ realm), rather than the concrete commit domain. An inferred realm type is instan
 the other types of a function use. The transaction block discharges the requirement when its
 realm equals the resolved requirement realm.
 
+A written requirement may name a type parameter constrained by the realm marker.
+`Transaction(_)` introduces an inferred operand. A written clause with a single inferred
+transaction requirement equates its realm type with the transaction requirements reaching
+its capability variable. The equations enter the type solver before capability operand
+types settle; a caller supplies the resolved requirement, not a wildcard realm.
+
 The transaction phase forms stores from connected cell footprints. Each footprint names
 cells in its block's realm. The cell's domain also types its split record-field histories,
 commit records, and terminal reads. Planning recognizes both commit domain forms and the
