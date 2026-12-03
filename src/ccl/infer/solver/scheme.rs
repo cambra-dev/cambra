@@ -737,10 +737,12 @@ fn copy_ordering(
             .expect("a copy of an ordering requirement is one")
             .decide(solver, decision);
     }
-    // A copy made for a use is checked at the use, under what the use assumes, once the use's
-    // run has typed the use (`InferCtx::check_loop_orders`).
+    // Instantiation copies are checked after emission (`InferCtx::check_loop_orders`).
+    // Specialization copies are made after that check and decided when settling.
     if cache.use_at.is_some() {
-        copy.record(solver);
+        if cache.own_params.is_none() {
+            copy.record(solver);
+        }
         copy.ordering()
             .expect("a copy of an ordering requirement is one")
             .assume_more(solver, cache.use_assumptions.iter().cloned());
