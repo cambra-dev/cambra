@@ -1775,50 +1775,44 @@ impl Predicate {
                 if len == 0 {
                     return Predicate::False;
                 }
-                // Each group fixes every field except the last. Only that last field
-                // can be unioned independently without introducing absent combinations.
-                let names = crate::interpreter::fields_in_order(fields.keys());
-                let (last_name, prefix) = names.split_last().expect("nonempty record column");
-                let prefix: Vec<_> = prefix.iter().map(|&name| (name, &fields[name])).collect();
-                let last = &fields[*last_name];
-                let group = |first: usize, suffix: &Tile| {
-                    let mut arm: HashMap<_, _> = prefix
+                if fields.len() == 1 {
+                    return Predicate::Record(transform_hashmap_values(
+                        fields,
+                        Self::from_column_value,
+                    ));
+                }
+                // Deduplicate before joining: a late repeat can already be inside a
+                // rectangle that grew along several axes. The remaining points are
+                // disjoint and stay disjoint through exact joins.
+                let columns: Vec<_> = fields.iter().collect();
+                let mut seen = HashSet::with_capacity(len);
+                let mut arms = Vec::with_capacity(len);
+                for row in 0..len {
+                    let key: Vec<_> = columns
                         .iter()
-                        .map(|&(name, column)| {
-                            let value = column.slice(first..first + 1);
-                            (name.clone(), Predicate::from_column_value(&value))
+                        .map(|(_, column)| column.index_at(row))
+                        .collect();
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    let fields = columns
+                        .iter()
+                        .zip(&key)
+                        .map(|(&(name, column), value)| {
+                            let point = match column {
+                                Tile::Scalar(ColumnValue::Variants(_)) => {
+                                    vec_to_predicate(std::slice::from_ref(value))
+                                }
+                                Tile::Scalar(_) => Self::point(value.clone()),
+                                _ => Self::from_column_value(&column.slice(row..row + 1)),
+                            };
+                            (name.clone(), point)
                         })
                         .collect();
-                    arm.insert((*last_name).clone(), Predicate::from_column_value(suffix));
-                    Predicate::Record(arm)
-                };
-                let mut groups = HashMap::<Vec<Value>, Vec<usize>>::new();
-                if !prefix.is_empty() {
-                    for row in 0..len {
-                        let key = prefix
-                            .iter()
-                            .map(|(_, column)| column.index_at(row))
-                            .collect();
-                        groups.entry(key).or_default().push(row);
-                    }
+                    arms.push(Predicate::Record(fields));
+                    seen.insert(key);
                 }
-                // With a single prefix (including the empty prefix), the entire suffix
-                // column belongs to the first row's group.
-                if groups.len() <= 1 {
-                    return group(0, last);
-                }
-                let mut groups: Vec<_> = groups.into_values().collect();
-                groups.sort_unstable_by_key(|rows| rows[0]);
-                let arms = groups
-                    .into_iter()
-                    .map(|rows| {
-                        group(
-                            rows[0],
-                            &last.select_indices(rows.iter().copied(), rows.len()),
-                        )
-                    })
-                    .collect();
-                Predicate::normalize_batch(arms, true)
+                Self::normalize_batch(arms, true)
             }
             // Union domains: build one predicate per variant, tracking tags separately.
             Tile::Union(arms) => {
@@ -3359,6 +3353,18 @@ mod tests {
             assert_eq!(Predicate::flatten_or(arms.clone()), scan.finish());
             arms.swap(8, 9);
         }
+    }
+
+    #[test]
+    fn a_repeated_key_after_a_rectangle_closes_adds_no_arm() {
+        let p = Predicate::from_column_value(&pairs(&[1, 1, 2, 2, 1], &[3, 4, 3, 4, 3]));
+        assert_eq!(
+            p,
+            record_pred(&[
+                ("_0", uint_intervals(&[1, 2])),
+                ("_1", uint_intervals(&[3, 4]))
+            ])
+        );
     }
 
     #[test]
