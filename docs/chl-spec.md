@@ -5300,6 +5300,54 @@ def label(raw: String) => String:
     string::to_upper(word) + " (" + string::from_int(string::len(word)) + ")"
 ```
 
+### 7.8 Encoding
+
+`std::encoding` holds the encodings of strings that requests and responses use. A module imports
+it, `import std::encoding`, and calls each function qualified: `encoding::url_encode(s)`.
+
+- **An encoder reads a string's UTF-8 bytes.**
+- **A decoder answers an `Option`.** `encoding::base64_decode` answers `Option::none` where its
+  argument is not `encoding::base64_encode` of any string. Both decoders answer `Option::none`
+  where the decoded bytes are not UTF-8. An encoding of zero bytes decodes to the empty string.
+- **Every function is total.**
+
+| Function | Result |
+|---|---|
+| `encoding::base64_encode(s: String) => String` | The base64 encoding of `s`'s UTF-8 bytes, with the standard alphabet and `=` padding (RFC 4648, section 4). |
+| `encoding::base64_decode(s: String) => Option(String)` | `Option::some` of the string whose `encoding::base64_encode` is `s`, and `Option::none` where no string's is. |
+| `encoding::url_encode(s: String) => String` | `s` with each UTF-8 byte other than an ASCII letter or digit, `-`, `.`, `_` or `~` written as `%` and two uppercase hexadecimal digits. |
+| `encoding::url_decode(s: String) => Option(String)` | `Option::some` of `s` with each `%` and two hexadecimal digits replaced by the byte they write, and `Option::none` where the bytes are not UTF-8. |
+| `encoding::html_escape(s: String) => String` | `s` with `&`, `<`, `>`, `"` and `'` replaced by `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#x27;`. |
+| `encoding::json_quote(s: String) => String` | `s` as a JSON string literal, quotes included (RFC 8259, section 7). |
+
+`encoding::base64_decode(t)` is `Option::some(s)` exactly where `encoding::base64_encode(s)` is
+`t`. So a string with missing or extra padding, a line break, or nonzero bits after its last byte
+decodes to `Option::none`: `encoding::base64_decode("aGk=")` is `Option::some("hi")`, and
+`encoding::base64_decode("aGk")` is `Option::none`.
+
+`encoding::url_encode` encodes one URL component, such as a path segment or a query parameter's
+name or value, so it encodes `/`, `?`, `&`, `=` and `+` too: `encoding::url_encode("a b/c")` is
+`"a%20b%2Fc"`. `encoding::url_decode` reads hexadecimal digits of either case. It keeps a `%` that
+two hexadecimal digits do not follow, and it keeps `+`: `encoding::url_decode("100%+1")` is
+`Option::some("100%+1")`. `encoding::url_decode(encoding::url_encode(s))` is `Option::some(s)`.
+
+`encoding::html_escape(s)` stands for `s` in the text of any element except the raw text elements
+`script` and `style`. It also stands for `s` in an attribute value quoted with `"` or `'` where the
+attribute holds text, such as `title` or `alt`. It does not encode for an attribute whose value is
+a URL (`href`, `src`), a script (`onclick`) or a style (`style`).
+
+`encoding::json_quote` escapes `"` and `\` with a `\`. It escapes the controls U+0000 through
+U+001F as `\b`, `\f`, `\n`, `\r` or `\t`, or otherwise as `\u00` and two lowercase hexadecimal
+digits, and every other character stands as itself. A `String` enters a JSON body built with `+`
+through `encoding::json_quote`, and an `Int` enters unquoted, as `string::from_int(n)`:
+
+```python
+import std::encoding
+
+def json_member(name: String, value: String) => String:
+    encoding::json_quote(name) + ": " + encoding::json_quote(value)
+```
+
 ## 8. Mutability, transactions, and feeds
 
 CHL programs reassign variables, accumulate in loops, run transactions,
@@ -6670,6 +6718,8 @@ in every module, a module that declares its own `Option` included.
 
 `std::http` is embedded and importable; it declares nominal HTTP values and pure helpers.
 `std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
+`std::encoding` is embedded and importable; it declares the functions of
+[7.8 Encoding](#78-encoding).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
