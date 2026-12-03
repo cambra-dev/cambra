@@ -676,7 +676,7 @@ impl KindPin {
 /// What a [`FunKindVar`] has recorded — polar bounds, like any other variable's.
 ///
 /// What each binder ranges over is derived from these rather than stored. What the kind is, a
-/// collection or not and over how many binders, is its pin class's ([`PinClasses`]), which each
+/// collection or not and over how many binders, is its pin class's ([`KindClasses`]), which each
 /// edge recorded here joins. So a fact reaching one end of an edge is visible from the other,
 /// with no propagation by hand.
 #[derive(Default)]
@@ -694,19 +694,19 @@ struct FunKindBounds {
     /// Kinds recorded **above** it — what it must satisfy — each with the substitution its
     /// edge was recorded under.
     upper: Vec<(FunKind, crate::ccl::subst::Subst)>,
-    /// The kind this one is a **copy of**, where it was made by instantiating a scheme.
-    ///
-    /// Not a bound, and not a pair of them. Mutual bounds would say the two kinds are equal,
-    /// which recouples the pins that freshening exists to separate — "a pin the definition
-    /// site acquires later must not reach this instantiation" (`copy_var`). What a
-    /// copy shares is *which binder each position is*, not what the kind resolves to, and a
-    /// bound cannot say the first without saying the second.
-    instantiated_from: Option<Rc<FunKindVar>>,
+    incoming: Vec<KindDelivery>,
     /// This kind's binder names, one per position, picked where the arity became known.
     ///
     /// Not an `Option` per slot: a name is picked for every position at once, because the
     /// arity is what says how many there are, and nothing before it can name any of them.
     settled: Vec<crate::ccl::infer_var::WitnessBinderId>,
+}
+
+/// The source of a kind's incoming range bounds and the portion already delivered.
+struct KindDelivery {
+    source: Rc<FunKindVar>,
+    lower: bool,
+    bounds_read: usize,
 }
 
 /// A kind-inference variable — an unknown [`FunKind`], and **the identity of the binders the
@@ -754,8 +754,10 @@ pub struct FunKindVarFixed {
     /// any run. A run can stamp it data later ([`FunKindVar::stamp_data`]).
     minted: KindPin,
     /// The kind whose binders this one binds, where it binds another's: an extrusion's proxy
-    /// binds its original's ([`FunKindVar::proxy`]), so the function type it stands in, whose
-    /// parts name those binders, stays closed. `None` for a kind naming its own.
+    /// binds its original's ([`FunKindVar::proxy`]), as a type variable's proxy keeps its
+    /// original's telescope. Binder names belong to the function, and a proxy changes only the
+    /// level it is read at, so the function type it stands in, whose parts name those binders,
+    /// stays closed, and nothing crossing the link is renamed. `None` for a kind naming its own.
     binders_of: Option<Rc<FunKindVar>>,
 }
 
@@ -778,115 +780,159 @@ impl FunKindVarFixed {
 #[derive(Default)]
 pub struct FunKindState {
     bounds: FunKindBounds,
-    /// [`FunKindVar::component`]'s answer, at the funkind revision it was computed at. Weak
-    /// references, so a kind does not keep its relations alive through the cache.
-    component_at: crate::ccl::infer::solver::state::Stamped<u64, Rc<KindComponent>>,
-    /// Witness positions in this kind's graph ([`FunKindVar::binder_position`]), at the
-    /// revision of the facts and binder names they read
-    /// ([`Solver::funkind_names_revision`](crate::ccl::infer::solver::Solver::funkind_names_revision)).
-    binder_positions_at: crate::ccl::infer::solver::state::Stamped<
-        (u64, u64),
-        Rc<std::collections::HashMap<WitnessId, usize>>,
-    >,
 }
 
-/// A kind's [`component`](FunKindVar::component): the kinds reached, and their binder names
-/// at the revision they were read at.
-struct KindComponent {
-    ids: std::collections::HashSet<FunKindVarId>,
-    kinds: Vec<std::rc::Weak<FunKindVar>>,
-    binders_at: crate::ccl::infer::solver::state::Stamped<(u64, u64), Vec<WitnessId>>,
-}
-
-impl FunKindState {
-    pub(crate) fn names_mut(&mut self) -> &mut Vec<crate::ccl::infer_var::WitnessBinderId> {
-        &mut self.bounds.settled
-    }
-}
-
-/// The **pin classes** of a run's funkind variables: the variables kind edges relate, as
-/// classes, each holding what its members say the kind is ([`FunKindVar::resolved_in`]).
+/// The facts a component of related funkind variables shares, held by the solver as classes of
+/// variables rather than on any variable, so a kind names no other kind to share them.
 ///
-/// A class holds the pin because an edge equates its two ends' pins. The `FunKind` lattice is
-/// flat, so an edge fixes both ends to one point, whichever side it was recorded on and under
-/// whatever substitution. What an edge says beyond the pin is directional and stays on the
-/// edges: a binder's range reaches a kind from what arrived below it (`var_binder_kind` in
-/// `crate::ccl::infer::solver::compact`), and a binder's position is read through each edge's
-/// substitution ([`FunKindVar::binder_position`]). A copy is in no class with its original: a
-/// pin the definition acquires later must not reach the instantiation.
+/// Two equivalences, since a copy shares less than an edge does. A kind edge relates two
+/// spellings of one collection, so the two share what the kind resolves to: the **pin** class
+/// joins its members' points. A copy shares *which binder each position is* and nothing about
+/// what the kind resolves to: a pin the definition site acquires later must not reach the
+/// instantiation (`copy_var`). So the **name** class, over edges and copies, holds the binder
+/// positions and the members whose binders a reference may name.
 #[derive(Default)]
-pub struct PinClasses {
-    /// Each variable's node, made where the run first records on the variable.
+pub struct KindClasses {
+    /// Each variable's node in both union-finds.
     index: std::collections::HashMap<FunKindVarId, usize>,
-    /// Each node's parent, the node itself at a class's root.
-    parent: Vec<usize>,
-    /// What each class says, held at its root.
-    facts: Vec<PinFacts>,
+    pin_parent: Vec<usize>,
+    pin: Vec<PinFacts>,
+    name_parent: Vec<usize>,
+    names: Vec<NameFacts>,
 }
 
 /// What a pin class's members say the kind is.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PinFacts {
-    /// The join of every point recorded on a member: its construction stamp, a stamp since, and
-    /// each kind an edge relates it to that is no run's variable.
+    /// The join of every point recorded on a member: its construction stamp, a stamp since,
+    /// and each concrete kind an edge relates it to.
     pin: KindPin,
     /// How many members the class has.
     size: usize,
 }
 
-impl PinClasses {
-    /// `var`'s node, made in a class of its own with its construction stamp where it has none.
-    fn node(&mut self, var: &FunKindVar) -> usize {
+/// Which binder each name a name class's members have minted is, and the members.
+#[derive(Default, Clone)]
+struct NameFacts {
+    positions: std::collections::HashMap<WitnessId, usize>,
+    members: std::collections::HashSet<FunKindVarId>,
+}
+
+impl NameFacts {
+    /// A witness name identifies one position throughout a name class.
+    fn record_position(&mut self, witness: WitnessId, position: usize) {
+        use std::collections::hash_map::Entry;
+        match self.positions.entry(witness) {
+            Entry::Vacant(entry) => {
+                entry.insert(position);
+            }
+            Entry::Occupied(entry) => {
+                assert_eq!(
+                    *entry.get(),
+                    position,
+                    "witness {witness:?} occupies two positions in one funkind name class"
+                );
+            }
+        }
+    }
+}
+
+impl KindClasses {
+    /// `var`'s node, made with its construction stamp and its names where it has none yet.
+    fn node(&mut self, var: &FunKindVar, names: &[WitnessId]) -> usize {
         if let Some(&n) = self.index.get(&var.uid) {
             return n;
         }
-        let n = self.parent.len();
+        let n = self.pin_parent.len();
         self.index.insert(var.uid, n);
-        self.parent.push(n);
-        self.facts.push(PinFacts {
+        self.pin_parent.push(n);
+        self.pin.push(PinFacts {
             pin: var.fixed.minted.clone(),
             size: 1,
         });
-        n
-    }
-
-    fn find(&self, mut n: usize) -> usize {
-        while self.parent[n] != n {
-            n = self.parent[n];
-        }
-        n
-    }
-
-    /// What `var`'s class says it is, where the run has recorded on `var`.
-    pub(crate) fn pin_of(&self, var: &FunKindVar) -> Option<KindPin> {
-        let n = *self.index.get(&var.uid)?;
-        Some(self.facts[self.find(n)].pin.clone())
-    }
-
-    /// Join the classes of nodes `a` and `b`.
-    fn relate(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return;
-        }
-        // The smaller class joins the larger, so no node is more than `log₂ 𝑛` steps from its
-        // root. Which root stays does not matter: the join is commutative.
-        let (keep, gone) = if self.facts[ra].size >= self.facts[rb].size {
-            (ra, rb)
-        } else {
-            (rb, ra)
+        self.name_parent.push(n);
+        let mut facts = NameFacts {
+            members: std::collections::HashSet::from([var.uid]),
+            ..NameFacts::default()
         };
-        self.parent[gone] = keep;
-        let moved = std::mem::take(&mut self.facts[gone]);
-        let into = &mut self.facts[keep];
-        into.pin = into.pin.clone().join(moved.pin);
-        into.size += moved.size;
+        for (i, w) in names.iter().enumerate() {
+            facts.record_position(*w, i);
+        }
+        self.names.push(facts);
+        n
     }
 
-    /// Join `point` into the class of node `n`.
-    fn join_point(&mut self, n: usize, point: KindPin) {
-        let root = self.find(n);
-        self.facts[root].pin = self.facts[root].pin.clone().join(point);
+    fn find(parent: &[usize], mut n: usize) -> usize {
+        while parent[n] != n {
+            n = parent[n];
+        }
+        n
+    }
+
+    fn pin_root(&self, var: &FunKindVar) -> Option<usize> {
+        self.index
+            .get(&var.uid)
+            .map(|&n| Self::find(&self.pin_parent, n))
+    }
+
+    fn name_root(&self, var: &FunKindVar) -> Option<usize> {
+        self.index
+            .get(&var.uid)
+            .map(|&n| Self::find(&self.name_parent, n))
+    }
+
+    /// Join the pin classes of `a` and `b`, and their name classes.
+    fn relate(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (
+            Self::find(&self.pin_parent, a),
+            Self::find(&self.pin_parent, b),
+        );
+        if ra != rb {
+            // The smaller class joins the larger, so no node is more than `log₂ 𝑛` steps from its
+            // root. Which root stays does not matter: the pin join is commutative.
+            let (keep, gone) = if self.pin[ra].size >= self.pin[rb].size {
+                (ra, rb)
+            } else {
+                (rb, ra)
+            };
+            self.pin_parent[gone] = keep;
+            let moved = std::mem::take(&mut self.pin[gone]);
+            let into = &mut self.pin[keep];
+            into.pin = into.pin.clone().join(moved.pin);
+            into.size += moved.size;
+        }
+        self.copied(a, b);
+    }
+
+    /// Join the name classes of `a` and `b`.
+    fn copied(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (
+            Self::find(&self.name_parent, a),
+            Self::find(&self.name_parent, b),
+        );
+        if ra != rb {
+            // The smaller class joins the larger, so no node is more than `log₂ 𝑛` steps from its
+            // root and each member and position moves at most log₂ n times.
+            // A name common to both classes denotes the same position.
+            let (keep, gone) = if self.names[ra].members.len() >= self.names[rb].members.len() {
+                (ra, rb)
+            } else {
+                (rb, ra)
+            };
+            self.name_parent[gone] = keep;
+            let moved = std::mem::take(&mut self.names[gone]);
+            let into = &mut self.names[keep];
+            for (w, i) in moved.positions {
+                into.record_position(w, i);
+            }
+            into.members.extend(moved.members);
+        }
+    }
+}
+
+impl FunKindState {
+    pub(crate) fn names_mut(&mut self) -> &mut Vec<crate::ccl::infer_var::WitnessBinderId> {
+        &mut self.bounds.settled
     }
 }
 
@@ -902,8 +948,6 @@ pub(crate) struct FunKindVarFields {
     pub(crate) home: (),
     pub(crate) level: (),
     pub(crate) bounds: (),
-    pub(crate) component_at: (),
-    pub(crate) binder_positions_at: (),
 }
 
 impl FunKindVar {
@@ -926,11 +970,7 @@ impl FunKindVar {
             lowered_to: _,
             own: _,
         } = solver.var_state(self);
-        let FunKindState {
-            bounds: _,
-            component_at: _,
-            binder_positions_at: _,
-        } = solver.funkind_state(self);
+        let FunKindState { bounds: _ } = solver.funkind_state(self);
         FunKindVarFields {
             uid: (),
             hole: (),
@@ -939,8 +979,6 @@ impl FunKindVar {
             home: (),
             level: (),
             bounds: (),
-            component_at: (),
-            binder_positions_at: (),
         }
     }
 }
@@ -1041,7 +1079,7 @@ impl FunKindVar {
     }
 
     /// Record `k` below (or above) this variable, with no substitution between the two.
-    pub fn record(&self, solver: &mut Solver, k: FunKind, lower: bool) {
+    pub fn record(self: &Rc<Self>, solver: &mut Solver, k: FunKind, lower: bool) {
         self.record_under(solver, k, lower, crate::ccl::subst::Subst::id());
     }
 
@@ -1052,7 +1090,7 @@ impl FunKindVar {
     /// the bound's content is ([`Self::lower_edges`]). Deduplicated by the point it denotes
     /// and the substitution, so one edge drawn twice records once.
     pub fn record_under(
-        &self,
+        self: &Rc<Self>,
         solver: &mut Solver,
         k: FunKind,
         lower: bool,
@@ -1061,6 +1099,32 @@ impl FunKindVar {
         // A variable against itself says nothing, and recording it makes every reader walk
         // a cycle to find that out.
         if matches!(&k, FunKind::Var(v) if v.uid == self.uid) {
+            return;
+        }
+        // A kind names nothing deeper than itself, so an edge to a deeper kind is stored on that
+        // kind alone, as a type variable's bound to a shallower variable is.
+        if let FunKind::Var(other) = &k
+            && other.home().is_some()
+            && other.level(solver) > self.level(solver)
+        {
+            // A proxy's own link is that edge. Any other edge to a deeper kind is drawn to that
+            // kind's proxy at this level, which reads what the deeper kind knows on this edge's
+            // side and binds its binders.
+            let proxy_of_other = self
+                .fixed
+                .binders_of
+                .as_ref()
+                .is_some_and(|o| o.uid == other.binders_owner().uid);
+            if !proxy_of_other {
+                let level = self.level(solver);
+                let proxy =
+                    crate::ccl::infer::solver::constrain::proxy_of(solver, other, &[lower], level);
+                self.record_under(solver, FunKind::Var(proxy), lower, subst);
+                return;
+            }
+            // A proxy's link to its original is stored on the original, the deeper end, as an edge
+            // to a shallower variable is: on the side opposite this one's.
+            other.record_under(solver, FunKind::Var(Rc::clone(self)), !lower, subst);
             return;
         }
         let subst = acting_on_kind(solver, &k, &subst);
@@ -1075,21 +1139,95 @@ impl FunKindVar {
         let b = &mut solver.funkind_state_mut(self).bounds;
         let side = if lower { &mut b.lower } else { &mut b.upper };
         side.push((k.clone(), subst));
-        // The two ends of an edge have one pin ([`PinClasses`]).
-        let mine = solver.pin_classes_mut().node(self);
+        // The two kinds an edge relates are one kind: one pin class and one name class.
+        let mine = self.class_node(solver);
         match &k {
             FunKind::Var(other) if other.home().is_some() => {
-                let classes = solver.pin_classes_mut();
-                let theirs = classes.node(other);
-                classes.relate(mine, theirs);
+                let theirs = other.class_node(solver);
+                solver.kind_classes_mut().relate(mine, theirs);
+                other.register_delivery(solver, self, !lower);
+                crate::ccl::infer::solver::constrain::deliver_kind_bounds(
+                    solver, self, other, !lower,
+                );
             }
-            // A concrete kind is its own point, and a kind lowering minted, on which no run
-            // records, is the point it was minted as.
-            outside => {
-                let point = outside.resolved_in(solver);
-                solver.pin_classes_mut().join_point(mine, point);
+            // A kind no run owns, lowering's mark, is the point it was minted as.
+            concrete => {
+                let point = concrete.resolved_in(solver);
+                let names: Vec<WitnessId> = concrete.witnesses().iter().map(|w| *w.id()).collect();
+                let classes = solver.kind_classes_mut();
+                let root = KindClasses::find(&classes.pin_parent, mine);
+                classes.pin[root].pin = classes.pin[root].pin.clone().join(point);
+                let root = KindClasses::find(&classes.name_parent, mine);
+                for (i, w) in names.into_iter().enumerate() {
+                    classes.names[root].record_position(w, i);
+                }
             }
         }
+        if lower || !matches!(&k, FunKind::Var(_)) {
+            crate::ccl::infer::solver::constrain::push_kind_bounds(solver, self, lower);
+        }
+    }
+
+    fn register_delivery(&self, solver: &mut Solver, source: &Rc<Self>, lower: bool) {
+        if self
+            .bounds(solver)
+            .incoming
+            .iter()
+            .all(|edge| edge.source.uid != source.uid || edge.lower != lower)
+        {
+            solver
+                .funkind_state_mut(self)
+                .bounds
+                .incoming
+                .push(KindDelivery {
+                    source: Rc::clone(source),
+                    lower,
+                    bounds_read: 0,
+                });
+        }
+    }
+
+    pub(crate) fn incoming_kind_deliveries(&self, solver: &Solver) -> Vec<(Rc<Self>, bool)> {
+        self.bounds(solver)
+            .incoming
+            .iter()
+            .map(|edge| (Rc::clone(&edge.source), edge.lower))
+            .collect()
+    }
+
+    /// The undelivered range bounds on this incidence, in insertion order.
+    pub(crate) fn take_kind_range_bounds(
+        &self,
+        solver: &mut Solver,
+        source: &Self,
+        lower: bool,
+    ) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
+        let (index, route) = self
+            .bounds(solver)
+            .incoming
+            .iter()
+            .enumerate()
+            .find(|(_, edge)| edge.source.uid == source.uid && edge.lower == lower)
+            .expect("kind delivery follows a recorded incidence");
+        let bounds = source.bounds(solver);
+        let side = if lower { &bounds.lower } else { &bounds.upper };
+        let len = side.len();
+        if route.bounds_read == len {
+            return Vec::new();
+        }
+        let items = side[route.bounds_read..]
+            .iter()
+            .filter(|(kind, _)| lower || !matches!(kind, FunKind::Var(_)))
+            .cloned()
+            .collect();
+        solver.funkind_state_mut(self).bounds.incoming[index].bounds_read = len;
+        items
+    }
+
+    /// This kind's node in the solver's [`KindClasses`], made where it has none yet.
+    fn class_node(&self, vars: &mut dyn Vars) -> usize {
+        let names = self.named_binder_ids(vars);
+        vars.solver_mut().kind_classes_mut().node(self, &names)
     }
 
     /// **What this kind is**, as far as everything recorded says: the join of every point
@@ -1098,11 +1236,13 @@ impl FunKindVar {
     /// Both sides, because the `FunKind` lattice is flat — a compute function, a plain collection
     /// and a sum of a given width are mutually incomparable — so an edge fixes a variable
     /// rather than bounding it, and which side the fact arrived on says nothing. So the answer
-    /// is what the kind's pin class says ([`PinClasses`]), and what construction said of a kind
+    /// is what the kind's pin class says ([`KindClasses`]), and what construction said of a kind
     /// the run has recorded nothing on.
     pub fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
-        vars.class_pin(self)
-            .unwrap_or_else(|| self.fixed.minted.clone())
+        let classes = vars.kind_classes();
+        classes
+            .pin_root(self)
+            .map_or_else(|| self.stamped(vars), |root| classes.pin[root].pin.clone())
     }
 
     /// [`Self::resolved_in`] outside every typing run, through
@@ -1132,6 +1272,7 @@ impl FunKindVar {
             vars.solver_mut()
                 .funkind_names_mut(owner)
                 .resize_with(arity, crate::ccl::infer_var::fresh_witness_binder_id);
+            owner.note_names(vars);
         }
         owner.bounds(vars).settled[..arity]
             .iter()
@@ -1153,6 +1294,7 @@ impl FunKindVar {
             vars.solver_mut()
                 .funkind_names_mut(owner)
                 .resize_with(position + 1, crate::ccl::infer_var::fresh_witness_binder_id);
+            owner.note_names(vars);
         }
         WitnessId(owner.bounds(vars).settled[position])
     }
@@ -1172,9 +1314,10 @@ impl FunKindVar {
     /// fact that is not an edge, because no `FunKind` spells it.
     pub fn stamp_data(&self, solver: &mut Solver) {
         solver.funkind_state_mut(self).bounds.stamped = KindPin::Data;
-        let classes = solver.pin_classes_mut();
-        let node = classes.node(self);
-        classes.join_point(node, KindPin::Data);
+        let node = self.class_node(solver);
+        let classes = solver.kind_classes_mut();
+        let root = KindClasses::find(&classes.pin_parent, node);
+        classes.pin[root].pin = classes.pin[root].pin.clone().join(KindPin::Data);
     }
 
     /// A one-line rendering of everything recorded, for tracing.
@@ -1207,10 +1350,7 @@ impl FunKindVar {
             .map(|b| format!("\u{03c3}@{}", b.0))
             .collect::<Vec<_>>()
             .join(",");
-        let from = match self.instantiated_from(solver) {
-            Some(o) => format!(" from=k{}", o.uid.0),
-            None => String::new(),
-        };
+        let from = String::new();
         format!(
             "k{} stamp={stamped:?} lower=[{}] upper=[{}] arity={:?} binds=[{names}]{from}",
             self.uid.0,
@@ -1253,7 +1393,7 @@ impl FunKindVar {
     /// Rewrite each kind recorded on an edge of this variable, below and above, through `f`:
     /// a copy's candidates read under the copy's names for its definition's binders.
     ///
-    /// `f` keeps what each kind is: the pin class ([`PinClasses`]) joined it when the edge was
+    /// `f` keeps what each kind is: the pin class ([`KindClasses`]) joined it when the edge was
     /// recorded, and a rewrite does not reach the class.
     pub(crate) fn map_edge_kinds(
         &self,
@@ -1286,23 +1426,23 @@ impl FunKindVar {
         b.upper = upper;
     }
 
-    /// Record that this kind is a copy of `original` — see
-    /// [`instantiated_from`](FunKindBounds::instantiated_from).
+    /// Record that this kind is a copy of `original`: the two share which binder each position
+    /// is, and so one name class ([`KindClasses`]), but not what the kind resolves to.
     pub fn copied_from(&self, solver: &mut Solver, original: &Rc<FunKindVar>) {
-        if self
-            .bounds(solver)
-            .instantiated_from
-            .as_ref()
-            .map(|k| k.uid)
-            != Some(original.uid)
-        {
-            solver.funkind_state_mut(self).bounds.instantiated_from = Some(Rc::clone(original));
-        }
+        let mine = self.class_node(solver);
+        let theirs = original.class_node(solver);
+        solver.kind_classes_mut().copied(mine, theirs);
     }
 
-    /// What this kind is a copy of, where it is one.
-    pub fn instantiated_from(&self, vars: &dyn Vars) -> Option<Rc<FunKindVar>> {
-        self.bounds(vars).instantiated_from.clone()
+    /// Record this kind's minted names in its name class, each at its position.
+    fn note_names(&self, vars: &mut dyn Vars) {
+        let names = self.named_binder_ids(vars);
+        let node = self.class_node(vars);
+        let classes = vars.solver_mut().kind_classes_mut();
+        let root = KindClasses::find(&classes.name_parent, node);
+        for (i, w) in names.into_iter().enumerate() {
+            classes.names[root].record_position(w, i);
+        }
     }
 
     /// Whether a part of a function of this kind can name `w`: one of the kind's own binders,
@@ -1316,125 +1456,43 @@ impl FunKindVar {
     /// it ([`Self::may_bind`]): its position in the sum binding it, since binders correspond
     /// by position across a kind edge.
     pub fn binder_position(&self, vars: &dyn Vars, w: &WitnessId) -> Option<usize> {
-        let now = vars.funkind_names_revision();
-        if let Some(positions) = vars.funkind_state(self).binder_positions_at.at(&now) {
-            return positions.get(w).copied();
+        let classes = vars.kind_classes();
+        match classes.name_root(self) {
+            Some(root) => classes.names[root].positions.get(w).copied(),
+            None => self.named_binder_ids(vars).iter().position(|own| own == w),
         }
-        fn collect(
-            vars: &dyn Vars,
-            k: &FunKindVar,
-            seen: &mut std::collections::HashSet<FunKindVarId>,
-            positions: &mut std::collections::HashMap<WitnessId, usize>,
-        ) {
-            if !seen.insert(k.uid) {
-                return;
-            }
-            for (index, w) in k.named_binder_ids(vars).into_iter().enumerate() {
-                positions.entry(w).or_insert(index);
-            }
-            let b = k.bounds(vars);
-            for (kind, _) in b.lower.iter().chain(&b.upper) {
-                match kind {
-                    FunKind::Data(Some(ws)) => {
-                        for (index, w) in ws.iter().enumerate() {
-                            positions.entry(*w.id()).or_insert(index);
-                        }
-                    }
-                    FunKind::Var(other) => collect(vars, other, seen, positions),
-                    _ => {}
-                }
-            }
-            if let Some(original) = &b.instantiated_from {
-                collect(vars, original, seen, positions);
-            }
-        }
-        let mut positions = std::collections::HashMap::new();
-        collect(
-            vars,
-            self,
-            &mut std::collections::HashSet::new(),
-            &mut positions,
-        );
-        let result = positions.get(w).copied();
-        if vars.funkind_has_state(self) {
-            vars.funkind_state(self)
-                .binder_positions_at
-                .store(now, Rc::new(positions));
-        }
-        result
     }
-
-    /// **The kinds whose binders [`Self::binder_position`] can place**, this one included: every
-    /// kind reached through kind edges in either direction or through being copied.
-    fn component(self: &Rc<Self>, vars: &dyn Vars) -> Rc<KindComponent> {
-        let now = vars.funkind_revision();
-        if let Some(component) = vars.funkind_state(self).component_at.at(&now) {
-            return component;
-        }
-        let mut reached: Vec<Rc<FunKindVar>> = vec![Rc::clone(self)];
-        let mut seen = std::collections::HashSet::from([self.uid]);
-        let mut next = 0;
-        while let Some(k) = reached.get(next).cloned() {
-            next += 1;
-            let b = k.bounds(vars);
-            let mut related: Vec<Rc<FunKindVar>> = b
-                .lower
-                .iter()
-                .chain(b.upper.iter())
-                .filter_map(|(k, _)| match k {
-                    FunKind::Var(v) => Some(Rc::clone(v)),
-                    _ => None,
-                })
-                .collect();
-            related.extend(k.instantiated_from(vars));
-            for r in related {
-                if seen.insert(r.uid) {
-                    reached.push(r);
-                }
-            }
-        }
-        let component = Rc::new(KindComponent {
-            ids: seen,
-            kinds: reached.iter().map(Rc::downgrade).collect(),
-            binders_at: Default::default(),
-        });
-        if vars.funkind_has_state(self) {
-            vars.funkind_state(self)
-                .component_at
-                .store(now, Rc::clone(&component));
-        }
-        component
-    }
-
-    /// Whether `other` is in this kind's [`component`](Self::component).
+    /// Whether `other` shares this kind's name class: a kind an edge or a copy relates it to,
+    /// whose binders a reference here may name ([`KindClasses`]).
     pub fn same_component(self: &Rc<Self>, vars: &dyn Vars, other: &Rc<FunKindVar>) -> bool {
-        self.uid == other.uid || self.component(vars).ids.contains(&other.uid)
+        if self.uid == other.uid {
+            return true;
+        }
+        let classes = vars.kind_classes();
+        matches!((classes.name_root(self), classes.name_root(other)), (Some(a), Some(b)) if a == b)
     }
 
-    /// Every binder name minted so far by a kind in this one's [`component`](Self::component).
+    /// Every binder name minted so far by a kind in this one's name class.
     pub fn component_binder_ids(self: &Rc<Self>, solver: &Solver) -> Vec<WitnessId> {
-        let component = self.component(solver);
-        let now = solver.funkind_names_revision();
-        if let Some(ids) = component.binders_at.at(&now) {
-            return ids;
+        let classes = solver.kind_classes();
+        match classes.name_root(self) {
+            Some(root) => {
+                let mut ids: Vec<WitnessId> =
+                    classes.names[root].positions.keys().copied().collect();
+                ids.sort();
+                ids
+            }
+            None => self.named_binder_ids(solver),
         }
-        let ids: Vec<_> = component
-            .kinds
-            .iter()
-            .filter_map(std::rc::Weak::upgrade)
-            .flat_map(|k| k.named_binder_ids(solver))
-            .collect();
-        component.binders_at.store(now, ids.clone());
-        ids
     }
 
     /// What this kind was stamped at construction or since — the one fact no edge spells
     /// ([`stamp_data`](Self::stamp_data)).
-    pub fn stamped(&self, solver: &Solver) -> KindPin {
+    pub fn stamped(&self, vars: &dyn Vars) -> KindPin {
         self.fixed
             .minted
             .clone()
-            .join(self.bounds(solver).stamped.clone())
+            .join(self.bounds(vars).stamped.clone())
     }
 }
 
@@ -8360,6 +8418,68 @@ impl From<Refinement> for RefinementSet {
 mod tests {
     use super::*;
 
+    /// A chain of kinds, each related to the one before, leaves every node within `log₂ 𝑛` parent
+    /// steps of its root in both union-finds.
+    #[test]
+    fn a_chain_of_related_kinds_keeps_its_classes_shallow() {
+        let solver = &mut Solver::new();
+        let vars: Vec<_> = (0..1024)
+            .map(|_| FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()))
+            .collect();
+        let mut classes = KindClasses::default();
+        let nodes: Vec<usize> = vars.iter().map(|v| classes.node(v, &[])).collect();
+        for pair in nodes.windows(2) {
+            classes.relate(pair[1], pair[0]);
+        }
+        let depth = |parent: &[usize], mut n: usize| {
+            let mut steps = 0;
+            while parent[n] != n {
+                n = parent[n];
+                steps += 1;
+            }
+            steps
+        };
+        for parent in [&classes.pin_parent, &classes.name_parent] {
+            let deepest = nodes.iter().map(|&n| depth(parent, n)).max();
+            assert!(
+                deepest <= Some(10),
+                "1024 related kinds left a node {deepest:?} steps from its root"
+            );
+        }
+    }
+
+    #[test]
+    fn merging_funkind_name_classes_is_order_independent() {
+        let solver = &mut Solver::new();
+        let vars: Vec<_> = (0..3)
+            .map(|_| FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()))
+            .collect();
+        let names: Vec<_> = (0..4)
+            .map(|_| *Witness::mint(TypeKind::UIntRanges).id())
+            .collect();
+        let merge = |pairs: [(usize, usize); 2]| {
+            let mut classes = KindClasses::default();
+            classes.node(&vars[0], &[names[0], names[1]]);
+            classes.node(&vars[1], &[names[0], names[2]]);
+            classes.node(&vars[2], &[names[3], names[1]]);
+            for (a, b) in pairs {
+                classes.copied(a, b);
+            }
+            let root = classes.name_root(&vars[0]).unwrap();
+            classes.names[root].positions.clone()
+        };
+        assert_eq!(merge([(0, 1), (1, 2)]), merge([(2, 1), (0, 2)]));
+    }
+
+    #[test]
+    #[should_panic(expected = "occupies two positions in one funkind name class")]
+    fn a_funkind_name_class_cannot_place_one_witness_twice() {
+        let mut names = NameFacts::default();
+        let name = *Witness::mint(TypeKind::UIntRanges).id();
+        names.record_position(name, 0);
+        names.record_position(name, 1);
+    }
+
     #[test]
     fn foreign_kinds_answer_their_own_pins_and_components() {
         let data = FunKindVar::unowned_data(false);
@@ -9084,7 +9204,7 @@ mod tests {
         assert_eq!(k1.resolved_in(solver), KindPin::Data);
     }
 
-    /// Two kinds related through others share one pin ([`PinClasses`]): an edge between two
+    /// Two kinds related through others share one pin ([`KindClasses`]): an edge between two
     /// classes of several members each joins what both say, and every member reads the join.
     #[test]
     fn kinds_related_through_others_share_one_pin() {

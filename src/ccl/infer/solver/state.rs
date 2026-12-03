@@ -38,10 +38,9 @@ static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// Every write to such state goes through an accessor on [`Solver`] that moves its count: a
 /// solver variable's [`Solver::var_state_mut`], through its sort's [`Recorded::note_write`],
-/// [`Solver::pin_classes_mut`] for the classes kind edges form, [`Solver::funkind_names_mut`]
-/// for the binder names a funkind variable settles on, and [`Solver::capability_run_mut`]. A cached answer
-/// records the counts of everything it reads ([`Solver::funkind_revision`],
-/// [`Solver::capability_revision`]) and is reused only while they stand, so no write it reads
+/// [`Solver::kind_classes_mut`] for kind agreement and binder names, and
+/// [`Solver::capability_run_mut`]. A cached answer
+/// records the counts of everything it reads ([`Solver::capability_revision`]) and is reused only while they stand, so no write it reads
 /// can outlive it, while a write to state it does not read leaves it standing. Caches live
 /// apart from the facts ([`Stamped`]), since storing an answer records nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -157,11 +156,6 @@ impl<H: Handle, S: Default> Table<H, S> {
         }
     }
 
-    fn has_state(&self, solver: SolverId, handle: &H) -> bool {
-        handle.home().is_some_and(|home| home.solver == solver)
-            || self.foreign.contains_key(&handle.key())
-    }
-
     fn get_mut(&mut self, solver: SolverId, handle: &H) -> &mut S {
         match handle.home() {
             Some(home) if home.solver == solver => &mut self.owned[home.slot as usize],
@@ -275,9 +269,6 @@ pub struct Solver {
     infer_slots: HashMap<InferVarId, usize>,
     /// What is recorded on each funkind variable.
     funkinds: VarTable<FunKind>,
-    /// The funkind variables kind edges relate, as classes, with what each class says the kind
-    /// is ([`crate::ccl::ty::PinClasses`]).
-    pin_classes: crate::ccl::ty::PinClasses,
     /// What is recorded on each capability variable.
     capabilities: VarTable<Capabilities>,
     /// What is recorded on each ordering requirement the run made.
@@ -291,6 +282,12 @@ pub struct Solver {
     capability_run: CapabilityRun,
     /// Partial catches already reported by [`crate::ccl::capabilities::partly_caught`].
     pub(crate) partly_reported: HashSet<(NodeId, String, String)>,
+    /// The classes of funkind variables sharing what they resolve to and which binder each
+    /// position is ([`crate::ccl::ty::KindClasses`]).
+    kind_classes: crate::ccl::ty::KindClasses,
+    /// Each deeper variable's proxies at shallower levels, and the scopes they stand in
+    /// ([`super::proxies::Proxies`]).
+    pub(crate) proxies: super::proxies::Proxies,
     /// How many facts the run has recorded, by what holds them ([`Revisions`]).
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
@@ -369,15 +366,8 @@ pub trait Vars {
     fn run_mut(&mut self) -> Option<&mut Solver>;
     /// What has been recorded on the kind `var` ([`Solver::funkind_state`]).
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState;
-    /// Whether this kind has private state in which its cached answers can live.
-    fn funkind_has_state(&self, var: &FunKindVar) -> bool;
-    /// What `var`'s pin class says it is, where the run has recorded on `var`
-    /// ([`crate::ccl::ty::PinClasses`]).
-    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin>;
-    /// [`Solver::funkind_revision`].
-    fn funkind_revision(&self) -> u64;
-    /// [`Solver::funkind_names_revision`].
-    fn funkind_names_revision(&self) -> (u64, u64);
+    /// [`Solver::kind_classes`].
+    fn kind_classes(&self) -> &crate::ccl::ty::KindClasses;
     /// The transport memo of the application in progress ([`crate::ccl::subst::with_transport_memo`]).
     fn transport_memo(&self) -> Option<&crate::ccl::subst::TransportMemo>;
     /// [`Self::transport_memo`], for opening, closing and recording.
@@ -423,17 +413,8 @@ impl Vars for Solver {
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
         Solver::funkind_state(self, var)
     }
-    fn funkind_has_state(&self, var: &FunKindVar) -> bool {
-        self.funkinds.has_state(self.id, var)
-    }
-    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
-        self.pin_classes.pin_of(var)
-    }
-    fn funkind_revision(&self) -> u64 {
-        Solver::funkind_revision(self)
-    }
-    fn funkind_names_revision(&self) -> (u64, u64) {
-        Solver::funkind_names_revision(self)
+    fn kind_classes(&self) -> &crate::ccl::ty::KindClasses {
+        Solver::kind_classes(self)
     }
     fn transport_memo(&self) -> Option<&crate::ccl::subst::TransportMemo> {
         self.transport_memo.as_ref()
@@ -452,6 +433,7 @@ impl Vars for Solver {
 #[derive(Default)]
 pub struct Closed {
     unrecorded_kind: FunKindState,
+    kind_classes: crate::ccl::ty::KindClasses,
     transport_memo: Option<crate::ccl::subst::TransportMemo>,
 }
 
@@ -467,19 +449,8 @@ impl Vars for Closed {
         assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
         &self.unrecorded_kind
     }
-    fn funkind_has_state(&self, _: &FunKindVar) -> bool {
-        false
-    }
-    #[track_caller]
-    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
-        assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
-        None
-    }
-    fn funkind_revision(&self) -> u64 {
-        0
-    }
-    fn funkind_names_revision(&self) -> (u64, u64) {
-        (0, 0)
+    fn kind_classes(&self) -> &crate::ccl::ty::KindClasses {
+        &self.kind_classes
     }
     fn transport_memo(&self) -> Option<&crate::ccl::subst::TransportMemo> {
         self.transport_memo.as_ref()
@@ -507,13 +478,14 @@ impl Solver {
             infer: Table::default(),
             infer_slots: HashMap::new(),
             funkinds: Table::default(),
-            pin_classes: Default::default(),
             capabilities: Table::default(),
             orderings: Table::default(),
             reading: 0,
             read_suspensions: HashMap::new(),
             capability_run: CapabilityRun::default(),
             partly_reported: Default::default(),
+            kind_classes: Default::default(),
+            proxies: Default::default(),
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
             derivations: Default::default(),
@@ -594,17 +566,6 @@ impl Solver {
         }
     }
 
-    /// The revision of the facts recorded on funkind variables, their pin classes included.
-    pub(crate) fn funkind_revision(&self) -> u64 {
-        self.revisions.funkind
-    }
-
-    /// The revision a funkind variable's binder positions read at: the facts recorded on funkind
-    /// variables, and the binder names they have settled on.
-    pub(crate) fn funkind_names_revision(&self) -> (u64, u64) {
-        (self.revisions.funkind, self.revisions.funkind_names)
-    }
-
     /// The revision a capability variable's resolution reads at: the facts recorded on
     /// capability variables; on funkind variables, since an edge's filter can hold only while
     /// a kind is data ([`crate::ccl::capabilities::Filter`]); on inference variables, since a
@@ -625,6 +586,19 @@ impl Solver {
     /// What the run has recorded about capabilities beyond each variable's state.
     pub(crate) fn capability_run(&self) -> &CapabilityRun {
         &self.capability_run
+    }
+
+    /// The classes of funkind variables ([`crate::ccl::ty::KindClasses`]).
+    pub(crate) fn kind_classes(&self) -> &crate::ccl::ty::KindClasses {
+        &self.kind_classes
+    }
+
+    /// The classes of funkind variables, for recording more: a funkind fact, so the funkind
+    /// revision moves ([`Revisions`]).
+    pub(crate) fn kind_classes_mut(&mut self) -> &mut crate::ccl::ty::KindClasses {
+        self.revisions.funkind += 1;
+        self.revisions.funkind_names += 1;
+        &mut self.kind_classes
     }
 
     /// What the run has recorded about capabilities, for recording more ([`Revisions`]).
@@ -903,13 +877,6 @@ impl Solver {
     /// What has been recorded on the kind `var`, for recording more ([`Revisions`]).
     pub(crate) fn funkind_state_mut(&mut self, var: &FunKindVar) -> &mut FunKindState {
         &mut self.var_state_mut(var).own
-    }
-
-    /// The funkind variables kind edges relate, as classes, with what each class says the kind
-    /// is ([`crate::ccl::ty::PinClasses`]), for recording more ([`Revisions`]).
-    pub(crate) fn pin_classes_mut(&mut self) -> &mut crate::ccl::ty::PinClasses {
-        self.revisions.funkind += 1;
-        &mut self.pin_classes
     }
 }
 
