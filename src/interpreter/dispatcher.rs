@@ -65,14 +65,21 @@ pub struct WorkPackage {
 }
 
 impl WorkPackage {
+    /// Consume this package on `breaker` as one operation a durable run captures
+    /// ([`Breaker::consume_held`]).
     fn consume(&self, breaker: &dyn Breaker, input: InputId, pushes: &mut Pushes<'_>) {
+        self.check_guard(breaker, input);
+        breaker.consume_held(input, self.guard.clone(), Some(pushes));
+    }
+
+    /// In a debug build, check that the package's guard is of the tiling `breaker`'s input answers.
+    fn check_guard(&self, breaker: &dyn Breaker, input: InputId) {
         debug_assert!(
             self.guard.check_from(&breaker.input_tiling(input)),
             "pipeline {} consumes a guard of the tiling its breaker's input answers: {:?}",
             self.pipeline.0,
             self.guard
         );
-        breaker.consume_for_dispatch(input, self.guard.clone(), pushes)
     }
 }
 

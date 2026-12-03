@@ -266,13 +266,18 @@ fn complete_sinks(targets: &[RunTarget]) {
 
 /// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
 /// (`dispatcher::in_a_run`): a pass of a run over live sources polls them, then runs until nothing
-/// is claimable. A run with no live source has no boundary.
+/// is claimable. A run with no live source is told of each step and never drains
+/// (`Execution::drive`).
 pub trait RunObserver {
     /// The pass has polled its live sources and notified no pipeline yet.
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
+    /// The coordinator has run a top-level package or finish. It holds no operator, though a
+    /// worker may, and a loop's or a transaction's open request may be open. A durable run
+    /// checkpoints here (`DurableRun::step`), and a test that simulates a crash panics here.
+    fn stepped(&mut self) {}
 }
 
 /// [`run_program_into`]'s observer: it calls `on_idle` after a pass that changed nothing and
@@ -349,6 +354,10 @@ impl Targets {
     }
 
     /// [`run`](Self::run) with `workers` workers instead of [`default_workers`].
+    ///
+    /// # Errors
+    ///
+    /// As [`run_program`].
     pub(crate) fn run_with_workers(
         &self,
         morsel_rows: usize,
@@ -877,10 +886,7 @@ fn run_targets(
             // A panic here fails the run, so the workers stop rather than wait for the coordinator.
             let _coordinator = dispatcher.worker();
             in_a_run(|| match live.is_empty() {
-                true => {
-                    execution.drive(&dispatcher, &mut reach, &workers);
-                    true
-                }
+                true => execution.drive(&dispatcher, &mut reach, &workers, observer),
                 false => drive_live(
                     &dispatcher,
                     &mut reach,
@@ -1379,7 +1385,17 @@ impl Execution {
         true
     }
 
-    fn drive(&self, dispatcher: &Dispatcher, reach: &mut Reach<'_>, workers: &WorkerPool) {
+    /// Run a batch with no live source to its end. Answers whether it ended.
+    ///
+    /// The observer is told of each step, as over live sources ([`drive_live`]), so a durable run's
+    /// gates pass releases on while the run goes on.
+    fn drive(
+        &self,
+        dispatcher: &Dispatcher,
+        reach: &mut Reach<'_>,
+        workers: &WorkerPool,
+        observer: &mut dyn RunObserver,
+    ) -> bool {
         for pipeline in 0..self.roots {
             if dispatcher.is_source(PipelineId(pipeline)) {
                 let mut input = None;
@@ -1396,8 +1412,8 @@ impl Execution {
             }
         }
         workers.start_scopes(dispatcher);
-        match self.claim_until_quiescent(dispatcher, reach, workers) {
-            Claimed::Done | Claimed::Failed => {}
+        match self.claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
+            Claimed::Done | Claimed::Failed => true,
             Claimed::Quiescent => panic!(
                 "an acyclic run with no pending loop has a pipeline that may finish; the \
                  pipelines of loops whose positions wait for inputs, which a run with no live \
@@ -1411,12 +1427,14 @@ impl Execution {
     /// `workers`, until every pipeline has finished, the run has failed, or the run is
     /// quiescent. A quiet pass has no claimable work, active handlers or pending publication, and
     /// its generation still matches the claim. [`drive`](Self::drive) runs this once for a batch
-    /// and [`drive_live`] runs it between polls.
+    /// and [`drive_live`] runs it between polls. It calls `stepped` after each package or finish
+    /// the coordinator runs.
     fn claim_until_quiescent(
         &self,
         dispatcher: &Dispatcher,
         reach: &mut Reach<'_>,
         workers: &WorkerPool,
+        stepped: &mut dyn FnMut(),
     ) -> Claimed {
         loop {
             let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
@@ -1437,6 +1455,7 @@ impl Execution {
                         self.consume(dispatcher, &mut claim_reach, package);
                     }
                     workers.wake_scopes(dispatcher, pipeline);
+                    stepped();
                 }
                 Next::Finish { pipeline } => {
                     if workers.admits(pipeline) {
@@ -1446,6 +1465,7 @@ impl Execution {
                         self.finish(dispatcher, &mut claim_reach, pipeline);
                     }
                     workers.wake_scopes(dispatcher, pipeline);
+                    stepped();
                 }
                 Next::Wait(generation) => {
                     if workers.drained(dispatcher, &generation) {
@@ -3589,7 +3609,9 @@ fn drive_live(
             starting = false;
             workers.start_scopes(dispatcher);
         }
-        match execution.claim_until_quiescent(dispatcher, reach, workers) {
+        match execution
+            .claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped())
+        {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
