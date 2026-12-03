@@ -2464,12 +2464,12 @@ impl Subst {
         self.retarget(name).unwrap_or_else(|| name.clone())
     }
 
-    pub(crate) fn footprint_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
-        use crate::ccl::place::EvaluatedKey;
+    pub(crate) fn footprint_key(&self, name: &Name) -> Option<crate::ccl::place::FootprintKey> {
+        use crate::ccl::place::FootprintKey;
         match self.binders.get(name) {
-            None => Some(EvaluatedKey::Value(name.clone())),
-            Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
-            Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+            None => Some(FootprintKey::value(name.clone())),
+            Some(Mapping::Rename(to)) => Some(FootprintKey::value(to.clone())),
+            Some(Mapping::Discharge(term)) => FootprintKey::of(term),
             Some(Mapping::Join(..)) => None,
         }
     }
@@ -2482,20 +2482,32 @@ impl Subst {
     /// only (`src/ccl/design/type-inference.md`, "Block footprints").
     pub(crate) fn read_key_back(
         &self,
-        key: &crate::ccl::place::EvaluatedKey,
-    ) -> Option<crate::ccl::place::EvaluatedKey> {
-        use crate::ccl::place::EvaluatedKey;
-        let mut formals = self.binders.keys().filter(|formal| {
-            self.footprint_key(formal).as_ref() == Some(key)
-                && *key != EvaluatedKey::Value((*formal).clone())
-        });
-        if let (Some(formal), None) = (formals.next(), formals.next()) {
-            return Some(EvaluatedKey::Value(formal.clone()));
-        }
-        // A name this side substitutes no longer denotes the common-frame value of that name.
-        key.mapped_names(&|name| {
-            let unchanged = EvaluatedKey::Value(name.clone());
-            (self.footprint_key(name).as_ref() == Some(&unchanged)).then_some(unchanged)
+        key: &crate::ccl::place::FootprintKey,
+    ) -> Option<crate::ccl::place::FootprintKey> {
+        use crate::ccl::place::{EvaluatedKey, FootprintKey};
+        // Each part of a reference selector reads back on its own, so a path through a
+        // formal's actual reads as the same path through the formal.
+        key.mapped_terms(&mut |term| {
+            let mut formals = self.binders.keys().filter(|formal| {
+                self.footprint_key(formal).as_ref() == Some(term)
+                    && *term != FootprintKey::value((*formal).clone())
+            });
+            if let (Some(formal), None) = (formals.next(), formals.next()) {
+                return Some(Some(FootprintKey::value(formal.clone())));
+            }
+            match term {
+                // A name this side substitutes no longer denotes the common-frame value of
+                // that name.
+                FootprintKey::Evaluated(EvaluatedKey::Value(name)) => {
+                    let unchanged = FootprintKey::value(name.clone());
+                    Some(
+                        (self.footprint_key(name).as_ref() == Some(&unchanged))
+                            .then_some(unchanged),
+                    )
+                }
+                FootprintKey::Evaluated(EvaluatedKey::Literal(_)) => Some(Some(term.clone())),
+                FootprintKey::Project(..) | FootprintKey::Deref(_) => None,
+            }
         })
     }
 
@@ -4813,8 +4825,8 @@ impl<'a> PiWalk<'a> {
 
     // A key is an atom, so opening a reference to a computation or an unnameable
     // projection widens it. The reference coordinates are the same as a predicate's.
-    fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::EvaluatedKey> {
-        use crate::ccl::place::EvaluatedKey;
+    fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::FootprintKey> {
+        use crate::ccl::place::FootprintKey;
         match &self.mode {
             PiMode::Close(enclosing) if !self.shadowed.contains(name) => {
                 if let Some(reference) = enclosing
@@ -4823,7 +4835,7 @@ impl<'a> PiWalk<'a> {
                     .enumerate()
                     .find_map(|(d, binder)| binder.reference(name, d as u32 + depth))
                 {
-                    return Some(EvaluatedKey::Value(reference));
+                    return Some(FootprintKey::value(reference));
                 }
             }
             PiMode::Shift(by) => {
@@ -4835,7 +4847,7 @@ impl<'a> PiWalk<'a> {
                         .checked_add_signed(*by)
                         .filter(|i| *i >= depth)
                         .expect("shifting a key reference neither captures nor removes its binder");
-                    return Some(EvaluatedKey::Value(Name::PiBound(
+                    return Some(FootprintKey::value(Name::PiBound(
                         crate::ccl::names::PiRef {
                             index,
                             component: r.component,
@@ -4848,15 +4860,15 @@ impl<'a> PiWalk<'a> {
                 return name
                     .pi_bound_component()
                     .and_then(|j| names.get(j as usize))
-                    .map(|n| EvaluatedKey::Value(n.clone()));
+                    .map(|n| FootprintKey::value(n.clone()));
             }
             PiMode::Open(target) if name.pi_bound_index() == Some(depth) => {
                 return match (target, name.pi_bound_component()) {
-                    (Mapping::Rename(n), None) => Some(EvaluatedKey::Value(n.clone())),
-                    (Mapping::Discharge(term), None) => EvaluatedKey::of(term),
+                    (Mapping::Rename(n), None) => Some(FootprintKey::value(n.clone())),
+                    (Mapping::Discharge(term), None) => FootprintKey::of(term),
                     (Mapping::Discharge(term), Some(j)) => match &term.node {
                         TypedExprNode::Tuple(parts) => {
-                            parts.get(j as usize).and_then(EvaluatedKey::of)
+                            parts.get(j as usize).and_then(FootprintKey::of)
                         }
                         _ => None,
                     },
@@ -4865,7 +4877,7 @@ impl<'a> PiWalk<'a> {
             }
             _ => {}
         }
-        Some(EvaluatedKey::Value(name.clone()))
+        Some(FootprintKey::value(name.clone()))
     }
 
     fn capability_keys(

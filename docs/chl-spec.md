@@ -3979,11 +3979,12 @@ footprints and `await_final` dependencies even when the body makes no assignment
   keys are disjoint when the facts at the call prove them unequal.
   Copying the whole value requires the whole root,
   as does an application not established to be a collection lookup. A whole-root clause
-  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
-  region as an inferred access. Paths in a clause
-  must start at a cell and select fields and entries of its value type. An entry key must
-  be a literal or the name of an immutable value, including a named function parameter.
-  Each path is checked in the scope of the signature. These regions can occur in clauses
+  covers its subregions. A written `ReadCell(x.a)`, `WriteCell(x[k])`, or
+  `WriteCell(r->cart->items[k])` names the same region as an inferred access.
+  A path starts at a cell or follows a reference
+  value; a field or entry selects part of its content, and a dereference selects the cell
+  addressed by a `Ref`. An entry key must be a literal or the name of an immutable value,
+  including a named function parameter. Each path is checked in the scope of the signature. These regions can occur in clauses
   on definitions, in exact function types, and in exclusions from a capability top.
   The commit planner uses separate keys for the fields of a record cell and the positions of a
   tuple cell. A whole-cell read or write uses a single transaction snapshot or commit across them.

@@ -847,8 +847,45 @@ fn region(
         false,
         "a cell capability takes a place expression",
         clause_key,
+        clause_reference,
     )?;
-    Ok(path.footprint())
+    Ok(path.written_footprint())
+}
+
+/// A clause may select a Ref by following an ordinary projected place. Its
+/// operands are names in the signature's scope rather than value reads here.
+fn clause_reference(
+    arg: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::Expr, LoweringError> {
+    use crate::ccl::place::{PlaceRoot, Projection};
+    use crate::ccl::{Builtin, Expr, TypedExprNode};
+    if matches!(arg.node, ChlExpr::Name(_) | ChlExpr::Qualified(_)) {
+        return clause_key(arg, ctx);
+    }
+    let place = super::exprs::lower_place(
+        arg,
+        ctx,
+        false,
+        "a reference capability must name a reference value or path",
+        clause_key,
+        clause_reference,
+    )?;
+    let mut value = match place.root {
+        PlaceRoot::Binding(name) => Expr::var(name),
+        PlaceRoot::Reference { operand, decl } => {
+            Expr::apply(*operand, Expr::builtin(Builtin::CellDeref(decl)))
+        }
+    };
+    for step in place.path {
+        value = match step {
+            Projection::Field { key, .. } => {
+                Expr::apply(value, Expr::new(TypedExprNode::Proj(key)))
+            }
+            Projection::Index(key) => Expr::apply(*key, value),
+        };
+    }
+    Ok(value)
 }
 
 /// Key names in a clause are references in the signature's scope, without performing

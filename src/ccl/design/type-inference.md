@@ -5675,9 +5675,11 @@ below it.
 A transaction's footprint is the union of the regions named by its read requirements and write
 effects, including capabilities held by tops. `place::Footprint` is the operand of both access
 families. Its root is a storage binding or a reference address type and an optional key. Its
-path selects fields and collection entries. `EvaluatedKey` names a literal or an immutable
-evaluated value, including a parameter in a function's capability type. An unknown key ranges
-over all entries or, on a reference root, all addresses in its type.
+path selects fields and collection entries. An entry key is an `EvaluatedKey`: a literal or an
+immutable evaluated value, including a parameter in a function's capability type. A reference
+root's key is a `FootprintKey`: an evaluated key, or a path of field, entry and dereference steps
+from one. An unknown key ranges over all entries or, on a reference root, all addresses in its
+type.
 
 The address type is an ordinary inferred type operand. Freshening and materialization of
 capabilities instantiate and resolve it with the other capability types. Two closed address
@@ -5713,7 +5715,8 @@ A constraint's capability edge carries the two substitutions its sides are read 
 edge's bound does (`KeyTransport::Edge`). A key crossing it is first expressed in the two sides'
 common frame, then restated at a formal of the receiving variable whose actual is that same key
 (a value name or literal) (`Subst::read_key_back`). If no such formal exists, the key must denote
-the same value in the receiving scope.
+the same value in the receiving scope. Both transports restate a reference selector one part at a
+time, so a path through a formal's actual reads as the same path through the formal.
 The compaction substitution summary includes the key names the capability graph reads, so it
 retains discharges on a returning function's type even when no refinement predicate reads
 the parameter. A composition that cannot express its component's parameter-relative key

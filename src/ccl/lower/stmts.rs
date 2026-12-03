@@ -2605,10 +2605,24 @@ fn with_written_clauses(
     }
     let written = clauses::lower_clauses(requires, causes, clauses::Site::Type, at, ctx)?
         .expect("a function type's clauses are always stated");
-    debug_assert!(
-        matches!(ty, Type::Fun { .. }),
-        "clauses annotate a function"
-    );
+    let mut ty = ty;
+    let Type::Fun { domain, .. } = &mut ty else {
+        unreachable!("clauses annotate a function")
+    };
+    // The signature's reference address slots also type its written regions.
+    if written.set.has_reference_regions() {
+        fn shared_addresses(ty: &mut Type, ctx: &mut LoweringContext) {
+            if let Type::Nominal(decl, args) = ty
+                && decl.is_std_ref()
+                && let [_, _, addresses] = args.as_mut_slice()
+                && *addresses == Type::Hole
+            {
+                *addresses = ctx.fresh_shared_hole();
+            }
+            ty.walk_children_mut(|child| shared_addresses(child, ctx));
+        }
+        shared_addresses(domain, ctx);
+    }
     let capabilities =
         crate::ccl::capabilities::Capabilities::written(written).close_written_keys(params);
     Ok(ty.with_capabilities(capabilities))

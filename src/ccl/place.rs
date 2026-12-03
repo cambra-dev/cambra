@@ -112,7 +112,7 @@ pub enum FootprintRoot {
     Cell {
         binding: Option<Name>,
         addresses: Box<Type>,
-        key: Option<EvaluatedKey>,
+        key: Option<FootprintKey>,
     },
 }
 
@@ -161,7 +161,7 @@ impl FootprintRoot {
         }
     }
 
-    fn reference_key(&self) -> Option<&EvaluatedKey> {
+    fn reference_key(&self) -> Option<&FootprintKey> {
         match self {
             Self::Cell { key, .. } => key.as_ref(),
             Self::Binding(_) => None,
@@ -254,7 +254,12 @@ impl FootprintRoot {
                     key: bk,
                     ..
                 },
-            ) => addresses_overlap(a, b) && keys_overlap(ak, bk),
+            ) => {
+                addresses_overlap(a, b)
+                    && keys_overlap(ak, bk, |key| {
+                        matches!(key, FootprintKey::Evaluated(EvaluatedKey::Literal(_)))
+                    })
+            }
             // A lexical loan can denote a cell whose address is not known here.
             _ => self
                 .binding()
@@ -282,7 +287,7 @@ pub(crate) fn root_address_sites(addresses: &Type) -> Option<Vec<&crate::ccl::La
         .collect()
 }
 
-fn address_covers(a: &Type, b: &Type) -> bool {
+pub(crate) fn address_covers(a: &Type, b: &Type) -> bool {
     a == b
         || match (closed_addresses(a), closed_addresses(b)) {
             (Some(a), Some(b)) => b.iter().all(|arm| a.contains(arm)),
@@ -299,13 +304,13 @@ fn addresses_overlap(a: &Type, b: &Type) -> bool {
     }
 }
 
-fn key_covers(a: &Option<EvaluatedKey>, b: &Option<EvaluatedKey>) -> bool {
+fn key_covers<K: Eq>(a: &Option<K>, b: &Option<K>) -> bool {
     a.is_none() || a == b
 }
 
-fn keys_overlap(a: &Option<EvaluatedKey>, b: &Option<EvaluatedKey>) -> bool {
-    matches!(a, Some(EvaluatedKey::Value(_)))
-        || matches!(b, Some(EvaluatedKey::Value(_)))
+fn keys_overlap<K: Eq>(a: &Option<K>, b: &Option<K>, literal: impl Fn(&K) -> bool) -> bool {
+    a.as_ref().is_some_and(|key| !literal(key))
+        || b.as_ref().is_some_and(|key| !literal(key))
         || key_covers(a, b)
         || key_covers(b, a)
 }
@@ -318,8 +323,7 @@ pub enum FootprintStep {
     Index(Option<EvaluatedKey>),
 }
 
-/// An exact entry key: a literal or the immutable value name assigned by ANF.
-/// Names identify evaluated values, not the computations that produced them.
+/// A literal or an immutable value name identifying one evaluated operand.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvaluatedKey {
     Literal(Lit),
@@ -327,13 +331,6 @@ pub enum EvaluatedKey {
 }
 
 impl EvaluatedKey {
-    pub(crate) fn mapped_names(&self, map: &impl Fn(&Name) -> Option<Self>) -> Option<Self> {
-        match self {
-            Self::Value(name) => map(name),
-            Self::Literal(_) => Some(self.clone()),
-        }
-    }
-
     pub(crate) fn of(expr: &Expr) -> Option<Self> {
         match &expr.node {
             TypedExprNode::Lit(lit) => Some(Self::Literal(lit.clone())),
@@ -348,6 +345,153 @@ impl EvaluatedKey {
         }
     }
 
+    fn names<'a>(&'a self, out: &mut Vec<&'a Name>) {
+        if let Self::Value(name) = self {
+            out.push(name);
+        }
+    }
+
+    fn mapped(
+        &self,
+        map: &mut impl FnMut(&FootprintKey) -> Option<Option<FootprintKey>>,
+    ) -> Option<Self> {
+        FootprintKey::Evaluated(self.clone())
+            .mapped_terms(map)?
+            .into_evaluated()
+    }
+}
+
+/// A selector for a reference region. A path describes the reads that select storage;
+/// only an evaluated operand establishes the reference value's identity.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintKey {
+    Evaluated(EvaluatedKey),
+    Project(Box<FootprintKey>, Box<FootprintStep>),
+    Deref(Box<FootprintKey>),
+}
+
+#[derive(Clone, Copy)]
+enum PathSource {
+    Written,
+    Typed,
+}
+
+impl FootprintKey {
+    pub(crate) fn value(name: Name) -> Self {
+        Self::Evaluated(EvaluatedKey::Value(name))
+    }
+
+    pub(crate) fn of(expr: &Expr) -> Option<Self> {
+        EvaluatedKey::of(expr).map(Self::Evaluated)
+    }
+
+    pub(crate) fn into_evaluated(self) -> Option<EvaluatedKey> {
+        match self {
+            Self::Evaluated(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn evaluated(&self) -> Option<&EvaluatedKey> {
+        match self {
+            Self::Evaluated(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mapped_names(&self, map: &impl Fn(&Name) -> Option<Self>) -> Option<Self> {
+        self.mapped(&mut |name| map(name))
+    }
+
+    pub(crate) fn written_path(expr: &Expr) -> Option<Self> {
+        Self::value_path(expr, PathSource::Written)
+    }
+
+    pub(crate) fn typed_path(expr: &Expr) -> Option<Self> {
+        Self::value_path(expr, PathSource::Typed)
+    }
+
+    /// The reference-valued path spelled by a written clause or a synthetic read alias.
+    /// Only typed data applications select an entry; a written path has not yet been typed.
+    fn value_path(expr: &Expr, source: PathSource) -> Option<Self> {
+        if let TypedExprNode::Var(name) = &expr.node {
+            return Some(Self::value(name.clone()));
+        }
+        if let Some(atom) = Self::of(expr) {
+            return Some(atom);
+        }
+        let TypedExprNode::Apply { function, argument } = &expr.node else {
+            return None;
+        };
+        match &function.node {
+            TypedExprNode::Proj(key) => Some(Self::Project(
+                Box::new(Self::value_path(argument, source)?),
+                Box::new(FootprintStep::Field(key.clone())),
+            )),
+            TypedExprNode::Builtin(crate::ccl::Builtin::CellDeref(_)) => {
+                Some(Self::Deref(Box::new(Self::value_path(argument, source)?)))
+            }
+            _ if matches!(source, PathSource::Written)
+                || matches!(function.ty.peel_refinements(), Type::Fun { fun_kind, .. } if matches!(fun_kind, crate::ccl::ty::FunKind::Data(_))) =>
+            {
+                Some(Self::Project(
+                    Box::new(Self::value_path(function, source)?),
+                    Box::new(FootprintStep::Index(Some(EvaluatedKey::of(argument)?))),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn names<'a>(&'a self, out: &mut Vec<&'a Name>) {
+        match self {
+            Self::Evaluated(key) => key.names(out),
+            Self::Project(value, step) => {
+                value.names(out);
+                if let FootprintStep::Index(Some(key)) = step.as_ref() {
+                    key.names(out);
+                }
+            }
+            Self::Deref(value) => value.names(out),
+        }
+    }
+
+    pub(crate) fn mapped(
+        &self,
+        map: &mut impl FnMut(&Name) -> Option<FootprintKey>,
+    ) -> Option<Self> {
+        self.mapped_terms(&mut |key| match key {
+            Self::Evaluated(EvaluatedKey::Value(name)) => Some(map(name)),
+            _ => None,
+        })
+    }
+
+    /// Restate a key or its components. An absent mapping descends into the path;
+    /// a mapped `None` makes the whole key unnameable.
+    pub(crate) fn mapped_terms(
+        &self,
+        map: &mut impl FnMut(&Self) -> Option<Option<Self>>,
+    ) -> Option<Self> {
+        if let Some(mapped) = map(self) {
+            return mapped;
+        }
+        match self {
+            Self::Project(value, step) => {
+                let step = match step.as_ref() {
+                    FootprintStep::Field(_) => step.clone(),
+                    FootprintStep::Index(key) => {
+                        Box::new(FootprintStep::Index(Some(key.as_ref()?.mapped(map)?)))
+                    }
+                };
+                Some(Self::Project(Box::new(value.mapped_terms(map)?), step))
+            }
+            Self::Deref(value) => Some(Self::Deref(Box::new(value.mapped_terms(map)?))),
+            Self::Evaluated(_) => Some(self.clone()),
+        }
+    }
+}
+
+impl EvaluatedKey {
     fn query_term(
         &self,
         solver: &mut crate::ccl::infer::solver::Solver,
@@ -387,28 +531,26 @@ impl FootprintStep {
 
     fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Index(a), Self::Index(b)) => keys_overlap(a, b),
+            (Self::Index(a), Self::Index(b)) => {
+                keys_overlap(a, b, |key| matches!(key, EvaluatedKey::Literal(_)))
+            }
             _ => self.covers(other) || other.covers(self),
         }
     }
 
-    pub(crate) fn key_name(&self) -> Option<&Name> {
-        match self {
-            Self::Index(Some(EvaluatedKey::Value(name))) => Some(name),
-            _ => None,
-        }
-    }
-
     pub(crate) fn map_name(&self, map: &mut dyn FnMut(&Name) -> Name) -> Self {
-        match self.key_name() {
-            Some(name) => Self::Index(Some(EvaluatedKey::Value(map(name)))),
-            None => self.clone(),
+        match self {
+            Self::Index(Some(key)) => Self::Index(Some(match key {
+                EvaluatedKey::Value(name) => EvaluatedKey::Value(map(name)),
+                EvaluatedKey::Literal(_) => key.clone(),
+            })),
+            _ => self.clone(),
         }
     }
 }
 
 impl Footprint {
-    pub fn reference(addresses: Type, key: Option<EvaluatedKey>) -> Self {
+    pub fn reference(addresses: Type, key: Option<FootprintKey>) -> Self {
         Self {
             root: FootprintRoot::Cell {
                 binding: None,
@@ -439,14 +581,16 @@ impl Footprint {
     }
 
     pub(crate) fn key_names(&self) -> impl Iterator<Item = &Name> {
-        self.root
-            .reference_key()
-            .and_then(|key| match key {
-                EvaluatedKey::Value(name) => Some(name),
-                _ => None,
-            })
-            .into_iter()
-            .chain(self.path.iter().filter_map(FootprintStep::key_name))
+        let mut names = Vec::new();
+        if let Some(key) = self.root.reference_key() {
+            key.names(&mut names);
+        }
+        for step in &self.path {
+            if let FootprintStep::Index(Some(key)) = step {
+                key.names(&mut names);
+            }
+        }
+        names.into_iter()
     }
 
     /// The types [`Self::map_types`] maps: the addresses a reference root ranges over.
@@ -485,7 +629,7 @@ impl Footprint {
         let mut region = self.clone();
         if let FootprintRoot::Cell {
             addresses,
-            key: Some(EvaluatedKey::Value(name)),
+            key: Some(FootprintKey::Evaluated(EvaluatedKey::Value(name))),
             ..
         } = &mut region.root
             && let Some(actual) = address_at(name)
@@ -545,7 +689,15 @@ impl Footprint {
 
     /// Every part of `other` lies within this region.
     pub fn covers(&self, other: &Self) -> bool {
-        self.root.covers(&other.root)
+        self.covers_with(other, &address_covers)
+    }
+
+    pub(crate) fn covers_with(
+        &self,
+        other: &Self,
+        addresses_cover: &impl Fn(&Type, &Type) -> bool,
+    ) -> bool {
+        self.root.covers_with(&other.root, addresses_cover)
             && self.path.len() <= other.path.len()
             && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
     }
@@ -613,7 +765,8 @@ impl Footprint {
         let root_keys = self
             .root
             .reference_key()
-            .zip(other.root.reference_key())
+            .and_then(FootprintKey::evaluated)
+            .zip(other.root.reference_key().and_then(FootprintKey::evaluated))
             .into_iter();
         let path_keys = self.path.iter().zip(&other.path).filter_map(|(a, b)| {
             let (FootprintStep::Index(Some(a)), FootprintStep::Index(Some(b))) = (a, b) else {
@@ -655,7 +808,7 @@ impl Footprint {
     /// a wildcard; `false` forbids widening an exclusion.
     pub(crate) fn mapped_key_terms(
         &self,
-        map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
+        map: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
         widen: bool,
     ) -> Option<Self> {
         let mut region = self.clone();
@@ -669,8 +822,9 @@ impl Footprint {
             *key = to;
         }
         for step in &mut region.path {
-            if let FootprintStep::Index(Some(key)) = step {
-                let to = map(key);
+            if let FootprintStep::Index(Some(original)) = step {
+                let to = map(&FootprintKey::Evaluated(original.clone()))
+                    .and_then(FootprintKey::into_evaluated);
                 if to.is_none() && !widen {
                     return None;
                 }
@@ -731,10 +885,9 @@ impl Footprint {
             } => FootprintRoot::Cell {
                 binding: binding.as_ref().map(&mut map),
                 addresses: addresses.clone(),
-                key: key.as_ref().map(|k| match k {
-                    EvaluatedKey::Value(name) => EvaluatedKey::Value(map(name)),
-                    _ => k.clone(),
-                }),
+                key: key
+                    .as_ref()
+                    .and_then(|key| key.mapped(&mut |name| Some(FootprintKey::value(map(name))))),
             },
         };
         Self {
@@ -755,32 +908,53 @@ impl Footprint {
     }
 }
 
+impl std::fmt::Display for EvaluatedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Value(name) => write!(f, "{name}"),
+            Self::Literal(key) => match key {
+                Lit::Int(n) => write!(f, "{n}"),
+                Lit::String(s) => write!(f, "{s:?}"),
+                Lit::Bool(b) => write!(f, "{b}"),
+                Lit::Unit => f.write_str("unit"),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for FootprintKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evaluated(key) => write!(f, "{key}"),
+            Self::Project(value, step) => write!(f, "{value}{step}"),
+            Self::Deref(value) => write!(f, "(*{value})"),
+        }
+    }
+}
+
+impl std::fmt::Display for FootprintStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Field(key) => write!(f, ".{key}"),
+            Self::Index(Some(key)) => write!(f, "[{key}]"),
+            Self::Index(None) => f.write_str("[*]"),
+        }
+    }
+}
+
 impl std::fmt::Display for Footprint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.root {
-            FootprintRoot::Binding(name)
-            | FootprintRoot::Cell {
+            FootprintRoot::Binding(name) => write!(f, "{name}")?,
+            FootprintRoot::Cell {
                 binding: Some(name),
                 ..
             } => write!(f, "{name}")?,
-            FootprintRoot::Cell {
-                key: Some(EvaluatedKey::Value(name)),
-                ..
-            } => write!(f, "(*{name})")?,
+            FootprintRoot::Cell { key: Some(key), .. } => write!(f, "(*{key})")?,
             FootprintRoot::Cell { addresses, .. } => write!(f, "(*{addresses})")?,
         }
         for step in &self.path {
-            match step {
-                FootprintStep::Field(key) => write!(f, ".{key}")?,
-                FootprintStep::Index(Some(EvaluatedKey::Value(key))) => write!(f, "[{key}]")?,
-                FootprintStep::Index(Some(EvaluatedKey::Literal(key))) => match key {
-                    Lit::Int(n) => write!(f, "[{n}]")?,
-                    Lit::String(s) => write!(f, "[{s:?}]")?,
-                    Lit::Bool(b) => write!(f, "[{b}]")?,
-                    Lit::Unit => f.write_str("[unit]")?,
-                },
-                FootprintStep::Index(None) => f.write_str("[*]")?,
-            }
+            write!(f, "{step}")?;
         }
         Ok(())
     }
@@ -949,17 +1123,32 @@ impl Place {
     /// The region named by the place's evaluated index operands. An operand that is
     /// neither a literal nor a value name ranges over the collection.
     pub fn footprint(&self) -> Footprint {
+        self.footprint_with_addresses(
+            self.reference_types()
+                .map(|(_, _, addresses)| addresses.clone()),
+        )
+    }
+
+    /// A written region's reference type is supplied by the signature's scope in inference.
+    pub(crate) fn written_footprint(&self) -> Footprint {
+        let mut footprint = self.footprint_with_addresses(Some(Type::Hole));
+        if let PlaceRoot::Reference { operand, .. } = &self.root
+            && let FootprintRoot::Cell { key, .. } = &mut footprint.root
+        {
+            *key = FootprintKey::written_path(operand);
+        }
+        footprint
+    }
+
+    fn footprint_with_addresses(&self, addresses: Option<Type>) -> Footprint {
         Footprint {
             root: match &self.root {
                 PlaceRoot::Binding(name) => name.clone().into(),
-                PlaceRoot::Reference { operand, .. } => {
-                    let (_, _, addresses) = self.reference_types().expect("typed reference place");
-                    FootprintRoot::Cell {
-                        binding: None,
-                        addresses: Box::new(addresses.clone()),
-                        key: EvaluatedKey::of(operand),
-                    }
-                }
+                PlaceRoot::Reference { operand, .. } => FootprintRoot::Cell {
+                    binding: None,
+                    addresses: Box::new(addresses.expect("typed reference place")),
+                    key: FootprintKey::of(operand),
+                },
             },
             path: self
                 .path
