@@ -406,7 +406,7 @@ impl Printer<'_, '_> {
                 domain,
                 codomain,
                 ..
-            } => self.fun(binder, fun_kind, domain, codomain, closed),
+            } => self.fun(binder, fun_kind, domain, codomain, &capabilities, closed),
             body => self.ty(body),
         };
         let mut requires = family_bounds;
@@ -529,9 +529,16 @@ impl Printer<'_, '_> {
                 codomain,
                 capabilities,
             } => {
-                let capabilities = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
-                let fun = self.fun(binder, fun_kind, domain, codomain, !capabilities.is_empty());
-                format!("{fun}{capabilities}")
+                let clauses = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
+                let fun = self.fun(
+                    binder,
+                    fun_kind,
+                    domain,
+                    codomain,
+                    capabilities,
+                    !clauses.is_empty(),
+                );
+                format!("{fun}{clauses}")
             }
             Type::History {
                 function,
@@ -649,13 +656,15 @@ impl Printer<'_, '_> {
 
     /// A function: a collection over its domain when its kind is data, a `=>` otherwise.
     /// `clauses_follow` says whether clauses are written after it, which then parenthesize a
-    /// function codomain.
+    /// function codomain. `clauses` are the capabilities written after it, which name its
+    /// binder as its codomain may.
     fn fun(
         &mut self,
         binder: &FunBinder,
         fun_kind: &FunKind,
         domain: &Type,
         codomain: &Type,
+        clauses: &crate::ccl::capabilities::Capabilities,
         clauses_follow: bool,
     ) -> String {
         let witnesses = fun_kind.witnesses();
@@ -692,11 +701,19 @@ impl Printer<'_, '_> {
             };
             return format!("{dom} {arrow} {cod}");
         }
-        // A function whose codomain names its binder: CHL writes the binder only in a
-        // `def`'s signature, so a type spells it as the parameter of the arrow.
-        let dependent = binder
-            .whole()
-            .filter(|n| crate::ccl::subst::codomain_depends_on(n, codomain));
+        // A function whose codomain or clauses name its binder: CHL writes the binder only in
+        // a `def`'s signature, so a type spells it as the parameter of the arrow. Its clauses
+        // read the binder as the innermost one, closed or by name.
+        let dependent = binder.whole().filter(|n| {
+            crate::ccl::subst::codomain_depends_on(n, codomain)
+                || clauses.stated_set().is_some_and(|set| {
+                    set.key_names().into_iter().any(|key| {
+                        key == *n
+                            || (key.pi_bound_index() == Some(0)
+                                && key.pi_bound_component().is_none())
+                    })
+                })
+        });
         // The domain is written only where the form shows it: `Array` and `Source` name
         // theirs by a length and a source.
         let shown_domain = !(is_data

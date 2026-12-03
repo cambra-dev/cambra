@@ -1081,6 +1081,37 @@ fn a_cell_ref_is_a_value_in_a_commit_history() {
     "});
 }
 
+#[test]
+fn a_reference_formed_in_place_is_a_place() {
+    agree(indoc! {"
+        stock: Cell(Int) := 0
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            *ref(stock) := 1
+            add(&*ref(stock))
+            stock := *ref(stock) + 1
+        out = test_sink()
+        out << await_final(stock)
+    "});
+}
+
+#[test]
+fn reference_arrow_is_a_place() {
+    agree(indoc! {"
+        stock: Cell({qty: Int, other: Int}) := (qty=0, other=10)
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            ref(stock)->qty += 2
+            add(&ref(stock)->qty)
+            ref(stock)->other += ref(stock)->qty
+        out = test_sink()
+        final = await_final(stock)
+        out << final.qty + final.other
+    "});
+}
+
 /// The block writes the cell before reading it, since the interpreter refuses a read whose
 /// place in the commit order it cannot judge.
 #[test]

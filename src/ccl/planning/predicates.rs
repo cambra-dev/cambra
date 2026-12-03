@@ -86,7 +86,11 @@ fn term_mentions_pair_binder(e: &Expr, referenced: &HashSet<Name>) -> bool {
         }
         TypedExprNode::For { target, .. } => target.name.is_synthetic_pair(),
         TypedExprNode::MutWrite {
-            place: crate::ccl::place::Place { root: name, .. },
+            place:
+                crate::ccl::place::Place {
+                    root: crate::ccl::place::PlaceRoot::Binding(name),
+                    ..
+                },
             ..
         } => name.is_synthetic_pair(),
         TypedExprNode::Case { branches, .. } => branches.iter().any(|b| {

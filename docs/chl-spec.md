@@ -2769,6 +2769,8 @@ transactional storage; a cell is not a parameter type or a value that can be
 stored in another value. Its content is lent as a `Mut(V)` inside a transaction.
 
 A function can open a transaction in which it accesses a captured cell.
+A function can take a `Ref(V)` value and open the transaction in which it accesses the cell.
+A dereference in the block can infer the reference’s realm from the block.
 A `Mut(V)` loan of cell content lasts for the borrowing call within the transaction.
 
 Two supporting rules (implemented):
@@ -5758,18 +5760,18 @@ matches one. Its variances are stated, as a builtin's are
 realm, and covariant in its allocation sites. A reference that may name either of two cells is a
 supertype of a reference to each.
 
-`*r` reads the cell the reference `r` names, inside a transaction in the cell's realm.
-`r->quantity` spells `(*r).quantity`. It is a postfix projection, so `r->items[k]` reads the
-projected part. A reference formed in place dereferences as one held in a variable does:
-`*ref(stock)` and `*saved`, with `saved = ref(stock)`, read the same cell. Writing to or borrowing
-a place through a reference is **[Planned]**.
+`*r` names the place of the cell the reference `r` names, inside a transaction in the cell's
+realm. It can be read, written to, or borrowed. `r->quantity` spells `(*r).quantity`. It is a
+postfix projection, so `r->items[k]` and `&r->quantity` denote the projected place. A reference
+formed in place dereferences as one held in a variable does: `*ref(stock)` and `*saved`, with
+`saved = ref(stock)`, denote the same cell.
 
 ```python
 balance: Cell(Int) := 5
 reserve: Cell(Int) := 7
 with begin():
     larger = ref(balance) if balance > reserve else ref(reserve)
-    reserve := *larger + 1
+    *larger += 1
 await_final(reserve)
 ```
 

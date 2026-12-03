@@ -196,14 +196,14 @@ fn collect_uses(
         | TypedExprNode::MutWrite {
             place:
                 crate::ccl::place::Place {
-                    root: Name::Unique { uid, base, .. },
+                    root: crate::ccl::place::PlaceRoot::Binding(Name::Unique { uid, base, .. }),
                     occurrence: name_occurrence,
                     ..
                 },
             ..
         }
         | TypedExprNode::Borrow(crate::ccl::place::Place {
-            root: Name::Unique { uid, base, .. },
+            root: crate::ccl::place::PlaceRoot::Binding(Name::Unique { uid, base, .. }),
             occurrence: name_occurrence,
             ..
         }) => {

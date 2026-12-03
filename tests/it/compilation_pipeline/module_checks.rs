@@ -743,6 +743,52 @@ fn a_checked_module_writes_references() {
     );
 }
 
+/// A read or write through a reference is written over the parameter holding the reference,
+/// which the signature then names, and one through a reference to the module's own cells alone
+/// is its own state, `Module::*`, as a direct read is (`docs/chl-spec.md`, "9.14 Checking a
+/// module on its own").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_access_through_references() {
+    let program = program(
+        indoc! {"
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
+            pub def total() => Int:
+                a + b
+            pub def pick(flag: Bool) => Int:
+                r = ref(a) if flag else ref(b)
+                *r
+            pub def summed() => Int:
+                t := 0
+                for r in [ref(a), ref(b)]:
+                    t += *r
+                t
+            pub def bump(flag: Bool):
+                r = ref(a) if flag else ref(b)
+                *r += 1
+            pub def read(r: Ref(Int, _)) => Int:
+                *r
+            pub def replace(r: Ref(Int, _), n: Int):
+                *r := n
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    for line in [
+        "pub total: () => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub pick: Bool => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub summed: () => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub bump: Bool => {} requires Transaction, ReadCell(Module::*) causes WriteCell(Module::*)\n",
+        "pub read: forall (A, B) (r: Ref(Int, A; B)) => Int requires Transaction(A), ReadCell(*r)\n",
+        "pub replace: forall (A, B) (r: Ref(Int, A; B), n: Int) => {} requires Transaction(A) \
+         causes WriteCell(*r)\n",
+    ] {
+        assert!(interface.contains(line), "{line}in\n{interface}");
+    }
+}
+
 /// The interface writes a nominal type's anonymous arguments after its written ones, past a
 /// `;`, and a declaration's head its anonymous parameters, so each parameter of a contract
 /// appears where the contract uses it.

@@ -86,12 +86,16 @@ fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
                 uses.deferred = true
             }
             TypedExprNode::MutWrite {
-                place: crate::ccl::place::Place { root: target, .. },
+                place:
+                    crate::ccl::place::Place {
+                        root: crate::ccl::place::PlaceRoot::Binding(target),
+                        ..
+                    },
                 ..
             } if target == name => {
                 uses.mutable = true;
             }
-            TypedExprNode::Borrow(place) if &place.root == name => uses.borrow = true,
+            TypedExprNode::Borrow(place) if place.binding() == Some(name) => uses.borrow = true,
             _ => {}
         }
         for_each_scoped_item(expr, &mut |item| {

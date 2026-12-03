@@ -2764,6 +2764,23 @@ fn captured_read_outside_a_transaction_requires_the_callers() {
     );
 }
 
+/// A dereference outside the callee's transaction adds a realm requirement to the call.
+#[test]
+fn dereference_outside_a_transaction_requires_the_callers() {
+    check_compile_error(
+        indoc! {r#"
+            def draw(p: Ref(Int), amt):
+                before = *p
+                with begin():
+                    *p := *p - amt
+            pool: Cell(Int) := 100
+            draw(ref(pool), 10)
+            await_final(pool)
+        "#},
+        "this requires `Transaction` outside a `with begin():` block",
+    );
+}
+
 /// A *computed* live cross-endpoint read (`resp << latest + 1`) compiles: the GET block is a
 /// transaction whose reply tap holds the computed value.
 #[test]
@@ -3177,6 +3194,28 @@ fn txn_writer_called_inside_a_transaction_rejected() {
             with begin():
                 pool := pool - 5
                 y = do_it()
+            with begin():
+                out << pool
+            out
+        "#},
+        "transactions do not nest",
+    );
+}
+
+/// A function that commits through a reference it is passed nests a transaction when a block
+/// calls it, as one that commits to a captured cell does.
+#[test]
+fn txn_writer_through_a_reference_called_inside_a_transaction_rejected() {
+    check_compile_error(
+        indoc! {r#"
+            out: Feed(_)
+            pool: Cell(Int) := 100
+            def do_it(p: Ref(Int)):
+                with begin():
+                    *p := *p - 10
+            with begin():
+                pool := pool - 5
+                y = do_it(ref(pool))
             with begin():
                 out << pool
             out
@@ -3607,6 +3646,7 @@ fn a_cell_loan_is_not_the_cells_history() {
             let (domain, value, _) = expr.ty.history_parts().expect("typed loan");
             assert!(!domain.is_txn(), "a loan is not the cell's history");
             assert_eq!(value, &Type::Base(BaseType::Int));
+            assert_eq!(cambra::ccl::chl_print::chl_type(&expr.ty), "Mut(Int)");
             let root = place
                 .root_ty
                 .as_deref()
@@ -3652,6 +3692,12 @@ fn a_cell_loan_is_not_the_cells_history() {
         1
     f(1)
 "#}, "run-owned declaration")]
+#[case::await_borrowed_content(indoc! {r#"
+    def f(p: Mut(Int)):
+        await_final(p)
+    store: Cell(Int) := 0
+    f(&store)
+"#}, "declared as a root cell")]
 #[case::overlapping_loans(indoc! {r#"
     def f(a: Mut(Int), b: Mut(Int)):
         a += 1
@@ -5124,6 +5170,50 @@ fn cell_ref_can_be_passed_beside_a_borrow_of_its_cell() {
     );
 }
 
+/// A whole write of a record cell in a `match` arm becomes its fields' writes inside the arm,
+/// which the block orders as it does an `if` arm's.
+#[test]
+fn a_record_cell_write_in_a_match_arm_commits() {
+    check_scalar(
+        indoc! {"
+            type Held:
+                some(Int)
+                none
+            stock: Cell({a: Int, b: Int}) := (a=0, b=0)
+            held = Held::some(1)
+            with begin():
+                match held:
+                    case Held::some(x):
+                        stock := (a=x, b=5)
+                    case Held::none:
+                        pass
+            final = await_final(stock)
+            final.a * 10 + final.b
+        "},
+        Value::int(15),
+    );
+}
+
+/// A reference formed in place is written and lent through as one held in a variable is.
+#[test]
+fn a_reference_formed_in_place_writes_and_lends_its_cell() {
+    check_scalar(
+        indoc! {"
+            stock: Cell({available: Int, reserved: Int}) := (available=0, reserved=0)
+            def add(p: Mut(Int)):
+                p += 2
+            with begin():
+                *ref(stock) := (available=1, reserved=5)
+                ref(stock)->available += 1
+                add(&ref(stock)->reserved)
+                snapshot = *ref(stock)
+                ref(stock)->available := snapshot.available * 10 + snapshot.reserved
+            await_final(stock).available
+        "},
+        Value::int(27),
+    );
+}
+
 /// `*ref(stock)` is a read through a reference, as `*saved` is: both read the cell, whole or
 /// projected.
 #[test]
@@ -5138,6 +5228,267 @@ fn a_dereference_of_a_direct_or_stored_reference_reads_its_cell() {
         "},
         Value::int(151),
     );
+}
+
+#[rstest]
+#[case::stored_ref(indoc! {"
+    stock: Cell(Int) := 0
+    saved = ref(stock)
+    with begin():
+        *saved += 1
+    await_final(stock)
+"}, 1)]
+#[case::whole(indoc! {"
+    a: Cell(Int) := 10
+    b: Cell(Int) := 20
+    flag: Cell(Bool) := False
+    with begin():
+        r = ref(a) if flag else ref(b)
+        *r := 30
+        *r += 2
+    await_final(a) * 100 + await_final(b)
+"}, 1032)]
+#[case::whole_record(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=0, b=0)
+    saved = ref(stock)
+    with begin():
+        *saved := (a=1, b=5)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"}, 15)]
+#[case::projected(indoc! {"
+    a: Cell({n: Int, held: Int}) := (n=10, held=1)
+    b: Cell({n: Int, held: Int}) := (n=20, held=2)
+    flag: Cell(Bool) := False
+    with begin():
+        r = ref(a) if flag else ref(b)
+        r->n += 3
+        r->held := r->n
+    final_a = await_final(a)
+    final_b = await_final(b)
+    final_a.n * 1000 + final_b.n * 10 + final_b.held
+"}, 10253)]
+#[case::lent(indoc! {"
+    a: Cell(Int) := 10
+    b: Cell(Int) := 20
+    flag: Cell(Bool) := False
+    def bump(p: Mut(Int)):
+        p += 2
+    def forward(p: Mut(Int)):
+        bump(&p)
+        p += 1
+    with begin():
+        r = ref(a) if flag else ref(b)
+        forward(&*r)
+    await_final(a) * 100 + await_final(b)
+"}, 1023)]
+#[case::lent_fields(indoc! {"
+    a: Cell({n: Int, held: Int}) := (n=10, held=1)
+    b: Cell({n: Int, held: Int}) := (n=20, held=2)
+    flag: Cell(Bool) := True
+    def swap_add(p: Mut(Int), q: Mut(Int)):
+        p += q
+        q += 3
+    with begin():
+        r = ref(a) if flag else ref(b)
+        swap_add(&r->n, &r->held)
+    final_a = await_final(a)
+    final_a.n * 100 + final_a.held * 10 + await_final(b).held
+"}, 1142)]
+#[case::parameter_in_named_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    a: Cell(Int, Billing) := 1
+    b: Cell(Int, Billing) := 2
+    def replace_value(r: Ref(Int, Billing), n: Int):
+        *r := n
+    def bump_ref(r: Ref(Int, Billing)):
+        def bump(p: Mut(Int)):
+            p += 1
+        bump(&*r)
+    r = ref(b)
+    with begin(Billing):
+        replace_value(r, 5)
+        bump_ref(r)
+    await_final(a) * 10 + await_final(b)
+"}, 16)]
+#[case::ordered_loop(indoc! {"
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        with begin():
+            r = ref(a) if n < 3 else ref(b)
+            *r += n
+    await_final(a) * 10 + await_final(b)
+"}, 33)]
+#[case::read_segments(indoc! {"
+    a: Cell(Int) := 1
+    r = ref(a)
+    observed = with begin():
+        before = a
+        *r := 5
+        after = a
+        before * 10 + after
+    observed
+"}, 15)]
+#[case::computed_operand_once(indoc! {"
+    a: Cell({n: Int}) := (n=0)
+    calls: Cell(Int) := 0
+    def pick():
+        calls += 1
+        ref(a)
+    with begin():
+        pick()->n += 5
+    await_final(calls) * 10 + await_final(a).n
+"}, 15)]
+#[case::keyed_write(indoc! {"
+    a: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    b: Cell(Map(Int, Int)) := box(map([(1, 3)]))
+    r = ref(b)
+    with begin():
+        (*r)[1] := 7
+    sum(await_final(a)) * 10 + sum(await_final(b))
+"}, 27)]
+#[case::disjoint_refs(indoc! {"
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
+    r = ref(a)
+    s = ref(b)
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        add(&*r, &*s)
+    await_final(a) * 10 + await_final(b)
+"}, 12)]
+#[case::distinct_refs_under_guard(indoc! {"
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
+    flag: Cell(Bool) := True
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        r = ref(a) if flag else ref(b)
+        s = ref(b) if flag else ref(a)
+        if r != s:
+            add(&*r, &*s)
+    await_final(a) * 10 + await_final(b)
+"}, 12)]
+#[case::nested_reference(indoc! {"
+    a: Cell({n: Int}) := (n=0)
+    outer: Cell({target: Ref({n: Int})}) := (target=ref(a))
+    r = ref(outer)
+    with begin():
+        r->target->n += 3
+    await_final(a).n
+"}, 3)]
+#[case::direct_ref_lends_content(indoc! {"
+    stock: Cell(Int) := 0
+    def bump(p: Mut(Int)):
+        p += 1
+    with begin():
+        bump(&*ref(stock))
+    await_final(stock)
+"}, 1)]
+fn indirect_cell_ref_write_and_loan(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::outside_transaction(indoc! {"
+    a: Cell(Int) := 0
+    r = ref(a)
+    *r := 1
+    await_final(a)
+"}, "requires `Transaction` outside")]
+#[case::wrong_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    a: Cell(Int, Billing) := 0
+    r = ref(a)
+    with begin():
+        *r := 1
+    await_final(a)
+"}, "requires `Transaction(Billing)`")]
+#[case::overlapping_ref_loans(indoc! {"
+    a: Cell(Int) := 0
+    r = ref(a)
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        add(&*r, &a)
+    await_final(a)
+"}, "reached twice")]
+#[case::overlapping_indirect_loans(indoc! {"
+    a: Cell(Int) := 0
+    r = ref(a)
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        add(&*r, &*r)
+    await_final(a)
+"}, "`*r` is reached twice in one call")]
+#[case::computed_reference_loans(indoc! {"
+    a: Cell({n: Int}) := {n: 0}
+    def pick() => Ref({n: Int}):
+        ref(a)
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        add(&pick()->n, &pick()->n)
+    await_final(a)
+"}, "a place is reached twice in one call")]
+#[case::named_reference_write_mismatch(indoc! {"
+    a: Cell(Int) := 0
+    r = ref(a)
+    with begin():
+        *r := \"s\"
+    await_final(a)
+"}, "Type mismatch for write to the cell `*r`: expected Int, found String")]
+#[case::computed_reference_write_mismatch(indoc! {"
+    a: Cell({n: Int}) := {n: 0}
+    def pick() => Ref({n: Int}):
+        ref(a)
+    with begin():
+        pick()->n := \"s\"
+    await_final(a)
+"}, "Type mismatch for write to the cell a reference names: expected Int, found String")]
+#[case::potentially_overlapping_ref_loans(indoc! {"
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
+    flag: Cell(Bool) := True
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    with begin():
+        r = ref(a) if flag else ref(b)
+        s = ref(b) if flag else ref(a)
+        add(&*r, &*s)
+    await_final(a)
+"}, "reached twice")]
+#[case::captured_reference_write(indoc! {"
+    a: Cell(Int) := 0
+    r = ref(a)
+    def update(p: Mut(Int), s: Ref(Int)):
+        p += 1
+        *s += 2
+    with begin():
+        update(&*r, r)
+    await_final(a)
+"}, "reached twice")]
+#[case::nonreference(indoc! {"
+    with begin():
+        *3 := 1
+    0
+"}, "dereference of a reference")]
+fn indirect_cell_ref_write_and_loan_diagnostics(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
 }
 
 #[test]
@@ -5427,7 +5778,7 @@ fn a_read_through_a_reference_is_stated_by_a_top() {
     stock: Cell(Int) := 0
     *ref(stock)
 "}, "requires `Transaction` outside")]
-#[case::loan(indoc! {"
+#[case::overlap(indoc! {"
     stock: Cell(Int) := 0
     def add(a: Mut(Int), b: Mut(Int)):
         a += 1
@@ -5435,30 +5786,11 @@ fn a_read_through_a_reference_is_stated_by_a_top() {
     with begin():
         add(&stock, &*ref(stock))
     await_final(stock)
-"}, "borrowing or naming a place through a reference is not supported yet")]
-#[case::direct_write(indoc! {"
-    stock: Cell(Int) := 0
-    with begin():
-        *ref(stock) := 1
-    await_final(stock)
-"}, "writing to, borrowing or naming a place through a reference is not supported yet")]
-#[case::projected_write(indoc! {"
-    stock: Cell({qty: Int}) := (qty=0)
-    with begin():
-        ref(stock)->qty += 1
-    await_final(stock)
-"}, "writing to, borrowing or naming a place through a reference is not supported yet")]
+"}, "reached twice")]
 #[case::local(indoc! {"
     stock: Mut(Int) := 0
     *ref(stock)
 "}, "must name a root cell")]
-#[case::stored_ref(indoc! {"
-    stock: Cell(Int) := 0
-    saved = ref(stock)
-    with begin():
-        *saved += 1
-    await_final(stock)
-"}, "writing to, borrowing or naming a place through a reference is not supported yet")]
 fn direct_cell_ref_dereference_checks_the_place(#[case] code: &str, #[case] error: &str) {
     check_compile_error(code, error);
 }
@@ -6119,6 +6451,24 @@ fn cross_function_transfer_conserves_total() {
             b: Cell(Int) := 0
             with begin():
                 transfer(&a, &b, 30)
+            await_final(a) + await_final(b)
+        "#},
+        Tile::Scalar(ColumnValue::ints(vec![100])),
+    );
+}
+
+/// A function can commit writes through two references in one transaction.
+#[test]
+fn cross_function_transfer_through_references_conserves_total() {
+    check_tile(
+        indoc! {r#"
+            def transfer(src: Ref(Int), dst: Ref(Int), amt):
+                with begin():
+                    *src := *src - amt
+                    *dst := *dst + amt
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
+            transfer(ref(a), ref(b), 30)
             await_final(a) + await_final(b)
         "#},
         Tile::Scalar(ColumnValue::ints(vec![100])),

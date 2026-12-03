@@ -676,12 +676,19 @@ impl Interface {
     /// `Module::*`: in the module's check tree that is a private member's, which has no home,
     /// or one of those runs', which has its own. A Module-typed parameter's entry, `p::stock`,
     /// is the state of the run the parameter takes, which the interface names through it.
-    fn written_contract(&self, contract: &Contract) -> String {
+    /// `cells` names the cell each allocation site of the check tree declares, so a reference
+    /// over those cells alone is written the same way.
+    fn written_contract(&self, contract: &Contract, cells: &HashMap<Label, Name>) -> String {
         contract
             .map_type(|ty| {
-                crate::ccl::capabilities::own_state_as_module(&mut Closed::default(), ty, &|x| {
-                    x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
-                })
+                crate::ccl::capabilities::own_state_as_module(
+                    &mut Closed::default(),
+                    ty,
+                    &|x| {
+                        x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
+                    },
+                    cells,
+                )
             })
             .written(self.module.segments())
     }
@@ -690,7 +697,8 @@ impl Interface {
     /// Checking a module on its own"): each parameter, then each public member
     /// in the order declared, a value with its contract from `contracts`, by
     /// spelling, and then, when the module is run, what makes it one, `run_because`
-    /// (`docs/chl-spec.md`, "Shareable modules").
+    /// (`docs/chl-spec.md`, "Shareable modules"). `cells` names the cell each allocation site
+    /// of the module's check tree declares.
     ///
     /// # Panics
     ///
@@ -699,9 +707,10 @@ impl Interface {
     pub fn written(
         &self,
         contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
         run_because: Option<&str>,
     ) -> String {
-        self.write_contracts(contracts, false, run_because)
+        self.write_contracts(contracts, cells, false, run_because)
     }
 
     /// The public `def`s whose bodies a constant may compute, which may be called in one when
@@ -714,13 +723,18 @@ impl Interface {
     }
 
     /// Write a failed check's interface, omitting values with no established contract.
-    pub(crate) fn written_established(&self, contracts: &HashMap<SmolStr, Contract>) -> String {
-        self.write_contracts(contracts, true, None)
+    pub(crate) fn written_established(
+        &self,
+        contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
+    ) -> String {
+        self.write_contracts(contracts, cells, true, None)
     }
 
     fn write_contracts(
         &self,
         contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
         partial: bool,
         run_because: Option<&str>,
     ) -> String {
@@ -760,7 +774,7 @@ impl Interface {
                     );
                     continue;
                 };
-                let written = self.written_contract(contract);
+                let written = self.written_contract(contract, cells);
                 members.push((member.declared, format!("pub {name}: {written}")));
             }
         }
@@ -791,7 +805,7 @@ impl Interface {
                         );
                         continue;
                     };
-                    let line = format!("pub {binding}: {}", self.written_contract(contract));
+                    let line = format!("pub {binding}: {}", self.written_contract(contract, cells));
                     members.push((function.declared, line));
                 }
             }

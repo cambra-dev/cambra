@@ -122,6 +122,76 @@ fn replace_params(ty: &mut Type, with: &impl Fn(&TypeParam) -> Option<Type>) {
 ///
 /// `None` when `ty` does not materialize, as [`coalesce_compact`] reports: the
 /// caller renders it the way it renders any type.
+/// Each type a requirement or an effect of a function in `ty` holds that inference left open:
+/// a transaction's realm, and the addresses a region through a reference names. An ordering's
+/// positions and a raised type are named as parts of their own.
+fn open_capability_types(solver: &mut Solver, ty: &Type, out: &mut Vec<Type>) {
+    use crate::ccl::capabilities::Effect;
+    if let Type::Fun { capabilities, .. } = ty {
+        let set = capabilities.set_in(solver);
+        // A type its bounds determine, as a realm only a block bounds is, is that type.
+        let mut collect = |t: &Type| {
+            let t = resolved(solver, t);
+            if crate::ccl::subst::type_contains_infer(&t) && !out.contains(&t) {
+                out.push(t.clone());
+            }
+            t
+        };
+        for requirement in set.requires.iter().filter(|r| r.ordering().is_none()) {
+            requirement.map_types(&mut collect);
+        }
+        for effect in set.causes.iter().filter(|e| !matches!(e, Effect::Raise(_))) {
+            effect.map_types(&mut collect);
+        }
+    }
+    ty.walk_children(|child| open_capability_types(solver, child, out));
+}
+
+/// `ty` as far as the solver determines it.
+fn resolved(solver: &mut Solver, ty: &Type) -> Type {
+    if !crate::ccl::subst::type_contains_infer(ty) {
+        return ty.clone();
+    }
+    crate::ccl::infer::solve::resolve_var_type(solver, ty).unwrap_or_else(|_| ty.clone())
+}
+
+/// `ty` with each type [`open_capability_types`] collected restated by the name the body gives
+/// it.
+fn name_capability_types(solver: &mut Solver, ty: &mut Type, named: &[(Type, Type)]) {
+    use crate::ccl::capabilities::{Capabilities, Effect};
+    if named.is_empty() {
+        return;
+    }
+    if let Type::Fun { capabilities, .. } = ty {
+        let mut set = capabilities.set_in(solver);
+        let mut rename = |t: &Type| {
+            let t = resolved(solver, t);
+            named
+                .iter()
+                .find(|(open, _)| *open == t)
+                .map_or(t, |(_, name)| name.clone())
+        };
+        set.requires = set
+            .requires
+            .into_iter()
+            .map(|r| match r.ordering() {
+                Some(_) => r,
+                None => r.map_types(&mut rename),
+            })
+            .collect();
+        set.causes = set
+            .causes
+            .into_iter()
+            .map(|e| match e {
+                Effect::Raise(_) => e,
+                e => e.map_types(&mut rename),
+            })
+            .collect();
+        *capabilities = Capabilities::known(set);
+    }
+    ty.walk_children_mut(|child| name_capability_types(solver, child, named));
+}
+
 pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option<InferredPoly> {
     let reach = Reach::of(solver, ty, cutoff);
     let (requirements, obligations): (Vec<TraitRequirement>, Vec<&Rc<TraitObligation>>) = reach
@@ -156,6 +226,16 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
     parts.extend(positions.iter().cloned());
     if !positions.is_empty() {
         parts.push(Type::fun(Type::Tuple(positions), unit()));
+    }
+    // A capability's own types, a transaction's realm and the addresses a reference region
+    // names, are the body's: invariant, so they stand at both polarities, and their variables
+    // take the names the body gives them.
+    let mut capability_types = Vec::new();
+    open_capability_types(solver, ty, &mut capability_types);
+    let capability_types_at = parts.len() - 1;
+    parts.extend(capability_types.iter().cloned());
+    if !capability_types.is_empty() {
+        parts.push(Type::fun(Type::Tuple(capability_types.clone()), unit()));
     }
     // What the function raises is an output, so its types stand at a positive position, the
     // last part, where their variables take the names the rest of the type gives them.
@@ -261,6 +341,16 @@ pub fn poly_for_display(solver: &mut Solver, ty: &Type, cutoff: Level) -> Option
         ty.walk_children_mut(|c| name_ordering(solver, c, positions));
     }
     name_ordering(solver, &mut body, &ordered_positions);
+    let named_capability_types: Vec<(Type, Type)> = capability_types
+        .iter()
+        .cloned()
+        .zip(
+            parts[capability_types_at..capability_types_at + capability_types.len()]
+                .iter()
+                .map(|t| names.rename(t)),
+        )
+        .collect();
+    name_capability_types(solver, &mut body, &named_capability_types);
     let raised_named: Vec<((NodeId, ExceptionInstance), Type)> = if raised.is_empty() {
         Vec::new()
     } else {
