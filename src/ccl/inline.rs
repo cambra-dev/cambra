@@ -555,7 +555,7 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
             &Capability::Causes(Effect::Write(name.clone())),
         ) || c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::WriteTxn(name.clone())),
+            &Capability::Causes(Effect::WriteCell(name.clone())),
         )
     }) {
         return true;
@@ -626,13 +626,13 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) => Some(x),
             _ => None,
         })
         .collect();
     let writes_any = writes.params.iter().any(|p| p.of_causes)
         || writes.tops.iter().any(|t| {
-            [Family::Write, Family::WriteTxn]
+            [Family::Write, Family::WriteCell]
                 .into_iter()
                 .any(|f| t.overlaps(&Capability::Every(f.top())))
         });

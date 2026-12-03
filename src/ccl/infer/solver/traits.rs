@@ -238,7 +238,7 @@ pub enum Supplier {
     Instances,
     /// A `with begin():` block, to its body: `Transaction`.
     Transaction,
-    /// The run of the module: `ObserveWorld` and `ReadTxn(x)`.
+    /// The run of the module: `ObserveWorld` and `ReadCell(x)`.
     Run,
     /// The scope binding the requirement's term argument, to every call inside it:
     /// `Read(x)`.
@@ -285,7 +285,7 @@ const STD_MODULE: &str = "std";
 struct ContextTraits {
     transaction: Trait,
     observe_world: Trait,
-    read_txn: Trait,
+    read_cell: Trait,
     read: Trait,
 }
 
@@ -311,7 +311,7 @@ thread_local! {
     static CONTEXT_TRAITS: ContextTraits = ContextTraits {
         transaction: context_trait("Transaction", &[], Supplier::Transaction),
         observe_world: context_trait("ObserveWorld", &[], Supplier::Run),
-        read_txn: context_trait("ReadTxn", &["x"], Supplier::Run),
+        read_cell: context_trait("ReadCell", &["x"], Supplier::Run),
         read: context_trait("Read", &["x"], Supplier::Scope),
     };
 }
@@ -576,8 +576,8 @@ impl Trait {
     }
     /// The history of a root cell, which a read of it reads and the run
     /// supplies.
-    pub fn read_txn() -> Trait {
-        CONTEXT_TRAITS.with(|c| c.read_txn.clone())
+    pub fn read_cell() -> Trait {
+        CONTEXT_TRAITS.with(|c| c.read_cell.clone())
     }
     /// A position in the history of an induction variable, which a read of it stands at. The
     /// scope binding the variable supplies one to every call inside it.
@@ -585,13 +585,13 @@ impl Trait {
         CONTEXT_TRAITS.with(|c| c.read.clone())
     }
 
-    /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadTxn` or
+    /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadCell` or
     /// `Read`.
     pub fn context_named(name: &str) -> Option<Trait> {
         [
             Trait::transaction(),
             Trait::observe_world(),
-            Trait::read_txn(),
+            Trait::read_cell(),
             Trait::read(),
         ]
         .into_iter()
