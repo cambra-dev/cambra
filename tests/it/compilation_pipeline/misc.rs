@@ -24,6 +24,33 @@ use super::helpers::*;
 #[case("[(a=x + 1) for x in [1,2,3]]")]
 #[case("[x for x in [1,2,3] if x + 1 < 2]")]
 #[case("1 + 2 + 3")]
+#[case::through_a_call(indoc! {"
+    def g(x: Int) => Int:
+        x * 3
+    [g(x) * 2 + 1 for x in [1, 2, 3]]
+"})]
+#[case::through_a_local(indoc! {"
+    def h(x: Int) => Int:
+        y = x * 3
+        y + y
+    [h(x) + 1 for x in [1, 2, 3]]
+"})]
+#[case::through_an_unwrapped_option(indoc! {"
+    [r.o.unwrap_or(0) + 1 for r in [(o=Option::some(1)), (o=Option::none), (o=Option::some(3))]]
+"})]
+#[case::through_a_match(indoc! {"
+    def doubled(o: Option(Int)) => Int:
+        match o:
+            case Option::some(n):
+                n * 2
+            case Option::none:
+                -1
+    [doubled(r.o) + 1 for r in [(o=Option::some(1)), (o=Option::none), (o=Option::some(3))]]
+"})]
+#[case::through_a_match_on_a_conditional(MATCH_ON_A_CONDITIONAL)]
+#[case::through_a_three_arm_match_on_a_conditional(THREE_ARM_MATCH_ON_A_CONDITIONAL)]
+#[case::through_a_match_on_a_call(MATCH_ON_A_CALL)]
+#[case::through_a_match_on_a_match(MATCH_ON_A_MATCH)]
 fn test_no_fan_outs(#[case] code: &str) {
     let loaded = LoadedProgram::test(code);
     let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
@@ -31,6 +58,108 @@ fn test_no_fan_outs(#[case] code: &str) {
     let op = &compiled.main().unwrap().op;
     let op_str = pretty_tile_operator(op.as_ref());
     assert!(!op_str.contains("FanOut#"), "found fan-out in {op_str}");
+}
+
+/// A `match` on a conditional's union: lambda elimination binds the scrutinee once, and its arms
+/// read the union the program built.
+const MATCH_ON_A_CONDITIONAL: &str = indoc! {"
+    def f(x: Int) => Int:
+        match `big(x * 10) if x > 1 else `small(x):
+            case `big(n):
+                n + 1
+            case `small(n):
+                n
+    [f(x) + 1 for x in [1, 2, 3]]
+"};
+
+const THREE_ARM_MATCH_ON_A_CONDITIONAL: &str = indoc! {"
+    def f(x: Int) => Int:
+        match `big(x * 10) if x > 2 else (`mid(x + 5) if x > 1 else `small(x)):
+            case `big(n):
+                n + 1
+            case `mid(n):
+                n * 3
+            case `small(n):
+                n
+    [f(x) + 1 for x in [1, 2, 3]]
+"};
+
+/// A `match` on the `Option` an inlined call answers.
+const MATCH_ON_A_CALL: &str = indoc! {"
+    def g(x: Int) => Option(Int):
+        Option::some(x * 10) if x > 1 else Option::none
+    def f(x: Int) => Int:
+        match g(x):
+            case Option::some(n):
+                n + 1
+            case Option::none:
+                -1
+    [f(x) + 1 for x in [1, 2, 3]]
+"};
+
+/// A `match` on the union another `match` constructs.
+const MATCH_ON_A_MATCH: &str = indoc! {"
+    def bumped(o: Option(Int)) => Option(Int):
+        match o:
+            case Option::some(n):
+                Option::some(n + 1)
+            case Option::none:
+                Option::none
+    def shown(o: Option(Int)) => Int:
+        match bumped(o):
+            case Option::some(n):
+                n * 10
+            case Option::none:
+                -1
+    [shown(r.o) for r in [(o=Option::some(1)), (o=Option::none), (o=Option::some(3))]]
+"};
+
+/// The matches `test_no_fan_outs` fuses into one program answer each row's arm.
+#[rstest]
+#[case::on_a_conditional(MATCH_ON_A_CONDITIONAL, &[2, 22, 32])]
+#[case::with_three_arms(THREE_ARM_MATCH_ON_A_CONDITIONAL, &[2, 22, 32])]
+#[case::on_a_call(MATCH_ON_A_CALL, &[0, 22, 32])]
+#[case::on_a_match(MATCH_ON_A_MATCH, &[20, -1, 40])]
+fn a_fused_match_answers(#[case] code: &str, #[case] expected: &[i64]) {
+    assert_eq!(run_pipeline(code), make_int_list(expected));
+}
+
+/// A `let`'s definiens fuses into one program even where its body does not: here the `match`
+/// arm reading a map stops the arms fusing, and the conditional lambda elimination binds as the
+/// scrutinee still converts to one program, with no `Filter` per guarded arm.
+#[test]
+fn a_definiens_fuses_where_its_body_does_not() {
+    let code = indoc! {"
+        m = map([1: 10, 2: 20, 3: 30])
+        def f(x: Int) => Int:
+            match `big(x * 10) if x > 1 else `small(x):
+                case `big(n):
+                    m[n // 10].unwrap_or(0)
+                case `small(n):
+                    n
+        [f(x) + 1 for x in [1, 2, 3]]
+    "};
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
+        .unwrap_or_render(&loaded);
+    let filters = compiled
+        .operator_graph
+        .nodes()
+        .iter()
+        .filter(|node| {
+            matches!(
+                node,
+                cambra::interpreter::operator_graph::GraphNode::Operator { kind: "Filter", .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        filters,
+        0,
+        "{}",
+        pretty_tile_operator(compiled.main().unwrap().op.as_ref())
+    );
+    assert_eq!(run_pipeline(code), make_int_list(&[2, 21, 31]));
 }
 // ---------------------------------------------------------------------------
 // User-defined functions (scalar UDFs via lambda)

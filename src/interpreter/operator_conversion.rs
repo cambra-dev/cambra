@@ -1261,7 +1261,13 @@ records one and the only site a `Transact` reaches"
         if !spent_but_rebuildable {
             self.rebuilt.insert(name.clone());
         }
-        let bound_op = convert_impl(bound_expr, bound_input, self)?;
+        // A definiens is a chain, of one element when it is not a `Compose`, so it fuses as a
+        // chain's prefix does: a conditional the body matches on is computed in one program
+        // even where the arms reading the variable do not fuse with it.
+        let bound_op = match &bound_expr.node {
+            TypedExprNode::Compose(_) => convert_impl(bound_expr, bound_input, self)?,
+            _ => convert_chain(std::slice::from_ref(bound_expr), bound_input, self)?,
+        };
         let fan = Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))));
         // An `Aligned` operator is offered to the next version even though it
         // will not be kept: the offer is keyed by the node, and declining is the
@@ -2194,8 +2200,6 @@ fn convert_impl_inner(
         TypedExprNode::Compose(elems) => {
             let mut result = input;
             let mut rest = elems.as_slice();
-            // The steps after one that narrows the keys see a subset of the chain's input.
-            let mut narrowed_here = 0;
             // A nested store's read heads the chain as two elements, `__hist ≫ .k` or its
             // zip with the steps on its values, and is the leaf the rest takes.
             if let [head @ .., _] = elems.as_slice()
@@ -2221,45 +2225,7 @@ fn convert_impl_inner(
                     rest = &elems[2..];
                 }
             }
-            while let [elem, after @ ..] = rest {
-                if let Some(fused) = result
-                    .as_deref()
-                    .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
-                {
-                    let input = result.take().expect("fusable_prefix read an input");
-                    // The map replaces the chain up to its last element, whose result it
-                    // yields, so that element is the expression it belongs to.
-                    let last = &rest[fused.consumed - 1];
-                    debug_assert!(
-                        last.ty
-                            .codomain()
-                            .and_then(|ty| ctx.bound_of(&ty).ok())
-                            .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
-                        "the fused prefix yields {}, where its last element {} has type {}",
-                        fused.codomain,
-                        symbolic(last),
-                        last.ty
-                    );
-                    let _scope = crate::ccl::provenance::converting(last.node_id());
-                    result = Some(apply_scalar_expr(
-                        input,
-                        fused.program,
-                        fused.domain,
-                        fused.codomain,
-                        ctx.level(),
-                    ));
-                    rest = &rest[fused.consumed..];
-                    continue;
-                }
-                result = Some(convert_impl(elem, result.take(), ctx)?);
-                if crate::ccl::simplify::narrows_keys(elem) {
-                    ctx.narrowed += 1;
-                    narrowed_here += 1;
-                }
-                rest = after;
-            }
-            ctx.narrowed -= narrowed_here;
-            Ok(result.unwrap())
+            convert_chain(rest, result, ctx)
         }
 
         TypedExprNode::Lambda { .. } => {
@@ -2305,7 +2271,9 @@ fn convert_impl_inner(
         // When `v` is used 0/1 times in `body`, this materialises the
         // iteration twice instead of inlining — a runtime cost we accept
         // for correctness simplicity.  See the matching comment in
-        // [`crate::ccl::lambda_elim`]'s let-in-lambda rule.
+        // [`crate::ccl::lambda_elim`]'s let-in-lambda rule.  A `let` inside an
+        // element-wise chain is fused into its scalar program instead
+        // (`scalar_expr::fuse_prefix`), which reads the definiens once.
         TypedExprNode::Let {
             binding,
             bound_expr,
@@ -5979,6 +5947,58 @@ fn apply_binop(
         Arc::new(Constant::new(fn_value, fn_extent)),
         level,
     )))
+}
+
+/// `chain`'s elements applied in turn to `input`, each prefix that fuses converted to one
+/// [`ScalarProgram`] map ([`fusable_prefix`]) and every other element by [`convert_impl`].
+fn convert_chain(
+    chain: &[Expr],
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let mut result = input;
+    let mut rest = chain;
+    // The steps after one that narrows the keys see a subset of the chain's input.
+    let mut narrowed_here = 0;
+    while let [elem, after @ ..] = rest {
+        if let Some(fused) = result
+            .as_deref()
+            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
+        {
+            let input = result.take().expect("fusable_prefix read an input");
+            // The map replaces the chain up to its last element, whose result it
+            // yields, so that element is the expression it belongs to.
+            let last = &rest[fused.consumed - 1];
+            debug_assert!(
+                last.ty
+                    .codomain()
+                    .and_then(|ty| ctx.bound_of(&ty).ok())
+                    .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
+                "the fused prefix yields {}, where its last element {} has type {}",
+                fused.codomain,
+                symbolic(last),
+                last.ty
+            );
+            let _scope = crate::ccl::provenance::converting(last.node_id());
+            result = Some(apply_scalar_expr(
+                input,
+                fused.program,
+                fused.domain,
+                fused.codomain,
+                ctx.level(),
+            ));
+            rest = &rest[fused.consumed..];
+            continue;
+        }
+        result = Some(convert_impl(elem, result.take(), ctx)?);
+        if crate::ccl::simplify::narrows_keys(elem) {
+            ctx.narrowed += 1;
+            narrowed_here += 1;
+        }
+        rest = after;
+    }
+    ctx.narrowed -= narrowed_here;
+    Ok(result.expect("a chain with no input has an element"))
 }
 
 /// The pointwise prefix of `chain` that fuses into one [`ScalarProgram`] map over `input`, when

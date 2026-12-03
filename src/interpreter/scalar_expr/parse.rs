@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use smol_str::SmolStr;
 
 use super::{Fused, Instr, ScalarProgram, Slot, has_view, value_extent};
-use crate::ccl::{Builtin, Expr, FieldKey, ProjKey, Type, TypedExprNode};
+use crate::ccl::{Builtin, Expr, FieldKey, Name, ProjKey, Type, TypedExprNode};
 use crate::interpreter::binop::compared_fields;
 use crate::interpreter::operator_conversion::expr_to_value;
 use crate::interpreter::{
@@ -74,15 +74,30 @@ struct Parser<'t> {
     /// instruction is one slot: a path read twice, a constant written twice, or an operation on
     /// the same slots computed twice ([`Parser::emit`]).
     slots: HashMap<Instr, Slot>,
-    /// How many operations the chain read so far. The identity and a composition of others count
-    /// as none, a `zip` as two whatever its arity, and every other element as one. A prefix is
-    /// taken only when it reads two or more ([`fuse_prefix`]), so a `zip` alone is taken.
+    /// How many operations the chain read so far. The identity, a composition of others, a `let`
+    /// and a variable count as none, a `zip` as two whatever its arity, and every other element
+    /// as one. A prefix is taken only when it reads two or more ([`fuse_prefix`]), so a `zip`
+    /// alone is taken.
     ops: usize,
     /// How many `Tag` arms the parse opened, which numbers their payload placeholders.
     placeholders: usize,
+    /// The value of each `let` variable in scope, innermost last ([`Parser::step`]).
+    lets: Vec<(Name, Val)>,
 }
 
-impl Parser<'_> {
+impl<'t> Parser<'t> {
+    /// A parser that has read nothing.
+    fn new(extent_of: &'t dyn Fn(&Type) -> Option<Extent>) -> Self {
+        Parser {
+            extent_of,
+            instrs: Vec::new(),
+            slots: HashMap::new(),
+            ops: 0,
+            placeholders: 0,
+            lets: Vec::new(),
+        }
+    }
+
     /// The slot of `instr`: an equal instruction's slot when one was emitted, or a new one. An
     /// instruction's value is a function of its fields and of the slots it reads, so equal
     /// instructions compute equal columns. Constructors are always new, since a later constructor
@@ -340,7 +355,10 @@ impl Parser<'_> {
     /// Read `e` as a function applied to `cur`.
     fn step(&mut self, e: &Expr, cur: Val) -> Option<Val> {
         self.ops += match &e.node {
-            TypedExprNode::Compose(_) | TypedExprNode::Builtin(Builtin::Id) => 0,
+            TypedExprNode::Compose(_)
+            | TypedExprNode::Builtin(Builtin::Id)
+            | TypedExprNode::Let { .. }
+            | TypedExprNode::Var(_) => 0,
             TypedExprNode::Apply { function, .. }
                 if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
             {
@@ -351,6 +369,27 @@ impl Parser<'_> {
         match &e.node {
             TypedExprNode::Compose(elts) => elts.iter().try_fold(cur, |cur, e| self.step(e, cur)),
             TypedExprNode::Builtin(Builtin::Id) => Some(cur),
+            // `let 𝑣 = 𝑒 in 𝑏` reads `𝑒` at the rows the `let` reads, once, and each `𝑣` in `𝑏`
+            // reads that value whatever it is applied to. Conversion compiles the same: it fans
+            // the input to `𝑒` and `𝑏`, and reads the variable off the bound operator
+            // (`compile_let_binding`).
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                let bound = self.step(bound_expr, cur.clone())?;
+                self.lets.push((binding.name.clone(), bound));
+                let value = self.step(body, cur);
+                self.lets.pop();
+                value
+            }
+            TypedExprNode::Var(name) => self
+                .lets
+                .iter()
+                .rev()
+                .find(|(bound, _)| bound == name)
+                .map(|(_, value)| value.clone()),
             TypedExprNode::Proj(key) => Self::project(cur, key),
             TypedExprNode::Builtin(Builtin::BinOp(op)) => {
                 let Val::Tuple(items) = &cur else { return None };
@@ -502,13 +541,7 @@ pub fn fuse_prefix(
     if !is_plain(input) {
         return None;
     }
-    let mut parser = Parser {
-        extent_of,
-        instrs: Vec::new(),
-        slots: HashMap::new(),
-        ops: 0,
-        placeholders: 0,
-    };
+    let mut parser = Parser::new(extent_of);
     let mut cur = Val::Read(Vec::new(), input.clone());
     // The chosen prefix: how many elements it consumes, how many instructions it holds before
     // its output reads the fields of a product, and the value it ends at.
@@ -575,13 +608,7 @@ mod tests {
     #[test]
     fn a_computed_value_in_an_earlier_slot_is_no_result() {
         let no_types = |ty: &Type| panic!("no type is read, read {ty}");
-        let mut parser = Parser {
-            extent_of: &no_types,
-            instrs: Vec::new(),
-            slots: HashMap::new(),
-            ops: 0,
-            placeholders: 0,
-        };
+        let mut parser = Parser::new(&no_types);
         let x = parser.emit(Instr::Input { path: Vec::new() });
         let one = parser.emit(Instr::Const(Value::Int(1)));
         let add = InterpreterBinOp::from(BinOpKind::Arithmetic(ArithmeticKind::Add));

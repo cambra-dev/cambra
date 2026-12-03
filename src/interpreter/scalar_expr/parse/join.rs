@@ -67,6 +67,17 @@ enum Capture {
 }
 
 impl Parser<'_> {
+    /// The slots a conditional applied to `cur` may capture: those `cur` holds, and those of the
+    /// `let` variables in scope. Each was emitted before the conditional.
+    fn available(&self, cur: &Val) -> Vec<Slot> {
+        let mut available = Vec::new();
+        cur.available_slots(&mut available);
+        for (_, value) in &self.lets {
+            value.available_slots(&mut available);
+        }
+        available
+    }
+
     /// `e`, a `DisjointJoin` of `operands`, applied to `cur`: one `Case` whose arms are the
     /// operands, each outlined into its own programs over the values it reads. See
     /// `src/ccl/design/optimization.md`, "A conditional in an element-wise chain".
@@ -80,8 +91,7 @@ impl Parser<'_> {
     }
 
     fn join_arms(&mut self, e: &Expr, operands: &[Expr], cur: Val, start: usize) -> Option<Val> {
-        let mut available = Vec::new();
-        cur.available_slots(&mut available);
+        let available = self.available(&cur);
         let mut arms: Vec<ParsedArm> = Vec::new();
         let mut known: Option<(Vec<&Expr>, Val)> = None;
         for operand in operands {
@@ -260,24 +270,32 @@ impl Parser<'_> {
         let TypedExprNode::Builtin(Builtin::VariantProject(tag)) = &elements[k].node else {
             unreachable!("found by `is_project`")
         };
+        // A union the chain computes is captured from its slot, so it must be built before the
+        // conditional, as its input or a `let` variable's value, rather than by an operand.
+        let available = self.available(&cur);
         let scrutinee = elements[..k]
             .iter()
             .try_fold(cur, |cur, e| self.step(e, cur))?;
         self.ops += 1;
         let rest = elements[k + 1..].to_vec();
-        let tags = match &scrutinee {
+        let (tags, union) = match &scrutinee {
             Val::Wrap(t, payload, _) => {
                 let payload = (t == tag).then(|| (**payload).clone());
                 return Some((Opened::Known(payload), rest));
             }
-            Val::Read(_, Extent::Union(arms)) => arms.keys().cloned().collect(),
+            Val::Read(_, Extent::Union(arms)) => {
+                let tags = arms.keys().cloned().collect();
+                (tags, self.copied(&scrutinee)?.0)
+            }
+            Val::Built(slot, Extent::Union(arms)) if available.contains(slot) => {
+                (arms.keys().cloned().collect(), *slot)
+            }
             _ => return None,
         };
         let payload = (self.extent_of)(&elements[k].ty.codomain()?)?;
         if !is_plain(&payload) {
             return None;
         }
-        let (union, _) = self.copied(&scrutinee)?;
         let placeholder: SmolStr = format!("{PAYLOAD}{}", self.placeholders).into();
         self.placeholders += 1;
         let arm_cur = Val::Read(vec![placeholder.clone()], payload);
@@ -596,7 +614,7 @@ mod tests {
     use crate::ccl::Occurrence;
     use crate::ccl::RecordEntry;
     use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind};
-    use crate::ccl::{TagMap, Type};
+    use crate::ccl::{Name, TagMap, Type};
     use crate::interpreter::{BaseType, UnionArm};
 
     use crate::interpreter::scalar_expr::tests::*;
@@ -649,13 +667,7 @@ mod tests {
             Type::Base(BaseType::Int),
         );
         let extent_of = |_: &Type| Some(int());
-        let mut parser = Parser {
-            extent_of: &extent_of,
-            instrs: Vec::new(),
-            slots: HashMap::new(),
-            ops: 0,
-            placeholders: 0,
-        };
+        let mut parser = Parser::new(&extent_of);
         let input = Val::Read(Vec::new(), int());
         assert!(parser.step(&join, input.clone()).is_none());
         assert!(parser.instrs.is_empty());
@@ -1036,6 +1048,160 @@ mod tests {
             fuse_typed(&one_arm, &option_extent(), &types).is_none(),
             "a `match` naming one of two tags leaves rows in no arm"
         );
+    }
+
+    /// A `match` on a `let` variable reads the variable's union in each arm, here the input's:
+    /// ``let o = id in (o ≫ variant_project(`some) ≫ 𝑥 * 2) ⊔ (o ≫ variant_project(`none) ≫ -1)``,
+    /// the form lambda elimination gives a `match` whose scrutinee it binds.
+    #[test]
+    fn a_match_reads_a_let_bound_union() {
+        let o = Name::from("o");
+        let chain = vec![Expr::let_bind(
+            o.clone(),
+            Occurrence::mint(),
+            Expr::builtin(Builtin::Id).with_ty(Type::fun(option_type(), option_type())),
+            match_option(Some(&o)),
+        )];
+        let int_ty = || Type::Base(BaseType::Int);
+        let types = [
+            (int_ty(), int()),
+            (Type::Base(BaseType::Unit), Extent::Base(BaseType::Unit)),
+        ];
+        let fused = fuse_typed(&chain, &option_extent(), &types).expect("the arms name every tag");
+        assert_eq!(fused.consumed, 1);
+        let n = 2_500;
+        let options: Vec<Value> = (0..n)
+            .map(|i| match i % 3 {
+                0 => Value::Union {
+                    tag: tag("none"),
+                    inner: Box::new(Value::Unit),
+                },
+                _ => Value::Union {
+                    tag: tag("some"),
+                    inner: Box::new(Value::Int(i)),
+                },
+            })
+            .collect();
+        let want = (0..n)
+            .map(|i| if i % 3 == 0 { -1 } else { i * 2 })
+            .collect();
+        assert_eq!(
+            fused
+                .program
+                .eval(&Tile::from_values(options, &option_extent())),
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
+    }
+
+    #[test]
+    fn a_computed_let_is_captured_by_nested_arms() {
+        let k = Name::from("k");
+        let int_ty = || Type::Base(BaseType::Int);
+        let input = record_of_extents(vec![("x", int()), ("o", option_extent())]);
+        let positive = compare(CompareKind::Greater, 0);
+        let combine = |op| {
+            Expr::compose(vec![
+                zip(vec![id(), Expr::var(&k)]),
+                binop(BinOpKind::Arithmetic(op)),
+            ])
+        };
+        let inner = joined(
+            vec![
+                filtered(positive.duplicate(), combine(ArithmeticKind::Add), int_ty()),
+                filtered(negated(positive), combine(ArithmeticKind::Sub), int_ty()),
+            ],
+            int_ty(),
+        );
+        let matched = joined(
+            vec![
+                Expr::compose(vec![
+                    Expr::proj_field("o"),
+                    project_option("some", int_ty()),
+                    inner,
+                ]),
+                Expr::compose(vec![
+                    Expr::proj_field("o"),
+                    project_option("none", Type::Base(BaseType::Unit)),
+                    Expr::var(&k),
+                ]),
+            ],
+            int_ty(),
+        );
+        let chain = vec![Expr::let_bind(
+            k,
+            Occurrence::mint(),
+            Expr::compose(vec![Expr::proj_field("x"), arith(ArithmeticKind::Mul, 3)]),
+            matched,
+        )];
+        let fused = fuse_typed(&chain, &input, &option_types()).expect("nested captures fuse");
+        let n = 3500;
+        let payload = |i: i64| if i % 2 == 0 { i } else { -i };
+        let options = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    Value::Union {
+                        tag: tag("none"),
+                        inner: Box::new(Value::Unit),
+                    }
+                } else {
+                    Value::Union {
+                        tag: tag("some"),
+                        inner: Box::new(Value::Int(payload(i))),
+                    }
+                }
+            })
+            .collect();
+        let rows = Tile::record(HashMap::from([
+            (
+                "x".into(),
+                Tile::Scalar(ColumnValue::Ints((0..n).collect())),
+            ),
+            ("o".into(), Tile::from_values(options, &option_extent())),
+        ]));
+        let want: Vec<_> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    i * 3
+                } else if payload(i) > 0 {
+                    payload(i) + i * 3
+                } else {
+                    payload(i) - i * 3
+                }
+            })
+            .collect();
+        assert_eq!(
+            fused.program.eval(&rows),
+            Tile::Scalar(ColumnValue::Ints(want))
+        );
+    }
+
+    /// ``(variant_project(`some) ≫ 𝑥 * 2) ⊔ (variant_project(`none) ≫ -1)``, each arm first
+    /// reading `scrutinee` where one is given.
+    fn match_option(scrutinee: Option<&Name>) -> Expr {
+        let int_ty = || Type::Base(BaseType::Int);
+        let arm = |rest: Vec<Expr>| {
+            let mut elements: Vec<Expr> = scrutinee
+                .map(|o| Expr::var(o.clone()))
+                .into_iter()
+                .collect();
+            elements.extend(rest);
+            Expr::compose(elements)
+        };
+        joined(
+            vec![
+                arm(vec![
+                    project_option("some", int_ty()),
+                    arith(ArithmeticKind::Mul, 2),
+                ]),
+                arm(vec![
+                    project_option("none", Type::Base(BaseType::Unit)),
+                    constant(-1),
+                ]),
+            ],
+            int_ty(),
+        )
     }
 
     /// ``variant_project(`name) : {`none | `some{Int}} ⇒ payload``.
