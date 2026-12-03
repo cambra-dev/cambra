@@ -38,6 +38,14 @@
 //! along a path through `𝑜.c` carry, and the sort constraint of a constant on it, is assumed
 //! under `𝑜.#tag == 𝑖`. Otherwise an `Option({Int | false})` would make `none` contradictory.
 //!
+//! # Structural variants
+//!
+//! A closed structural variant has the same tag and payload paths as a nominal value.
+//! Each tag has one integer identity within the query, independent of its position in any
+//! variant type. The tag constant belongs to the set of identities admitted by its type.
+//! Equality requires equal tags and equal payloads under each shared tag. Payload membership
+//! and refinements hold only under their tag, as for nominal values.
+//!
 //! # Antecedents outside the fragment
 //!
 //! An antecedent the encoding cannot translate weakens the query rather than defeating it.
@@ -66,8 +74,8 @@ use crate::ccl::symbolic::symbolic;
 use smol_str::SmolStr;
 
 use crate::ccl::{
-    ArithmeticKind, BaseType, BinOpKind, Builtin, CompareKind, Lit, LogicKind, Name, ProjKey,
-    Refinement, Type, TypedExpr, TypedExprNode, UnaryOpKind,
+    ArithmeticKind, BaseType, BinOpKind, Builtin, CompareKind, FieldKey, Lit, LogicKind, Name,
+    Openness, ProjKey, Refinement, Type, TypedExpr, TypedExprNode, UnaryOpKind,
 };
 
 /// The solver subprocess `easy_smt`'s z3 defaults spawn. Named by every
@@ -141,6 +149,8 @@ pub enum Sort {
     UInt,
     /// Represented as `Int` where `_ >= 0 && _ < n`.
     UIntRange(u64),
+    /// Represented as an integer belonging to a finite set of tag identities.
+    TagSet(Vec<usize>),
     /// A sort reached by the solver's own spelling for it, carrying no constraint
     /// of its own. `String` is the case: z3's built-in string sort, used here as a
     /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
@@ -162,7 +172,7 @@ impl Sort {
         let constraint = self.membership(sym_atom, ctx).filter(|_| constrained);
         let sort_atom = match self {
             Self::Bool => ctx.bool_sort(),
-            Self::Int | Self::UInt | Self::UIntRange(_) => ctx.int_sort(),
+            Self::Int | Self::UInt | Self::UIntRange(_) | Self::TagSet(_) => ctx.int_sort(),
             Self::Named(s) | Self::Uninterpreted(s) => ctx.atom(s),
         };
         ctx.declare_const(sym, sort_atom)
@@ -181,6 +191,13 @@ impl Sort {
             Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted(_) => None,
             Self::UInt => Some(non_neg),
             Self::UIntRange(n) => Some(ctx.and(non_neg, ctx.lt(x, ctx.numeral(*n)))),
+            Self::TagSet(tags) => Some(
+                ctx.or_many(
+                    tags.iter()
+                        .map(|tag| ctx.eq(x, ctx.numeral(*tag)))
+                        .chain([ctx.false_()]),
+                ),
+            ),
         }
     }
 }
@@ -485,6 +502,8 @@ enum Key {
     Tag,
     /// The payload of the named constructor of a nominal value ("Nominal values").
     Payload(SmolStr),
+    /// The payload of a structural variant arm.
+    VariantPayload(FieldKey),
 }
 
 impl std::fmt::Display for Key {
@@ -493,6 +512,7 @@ impl std::fmt::Display for Key {
             Key::Proj(key) => write!(f, "{key}"),
             Key::Tag => f.write_str("#tag"),
             Key::Payload(ctor) => f.write_str(ctor),
+            Key::VariantPayload(tag) => write!(f, "{tag}"),
         }
     }
 }
@@ -543,6 +563,9 @@ impl Path {
                         TypedExprNode::Proj(key) => Key::Proj(key.clone()),
                         TypedExprNode::Builtin(Builtin::CtorPayload(c)) => {
                             Key::Payload(c.ctor.clone())
+                        }
+                        TypedExprNode::Builtin(Builtin::VariantProject(tag)) => {
+                            Key::VariantPayload(tag.clone())
                         }
                         _ => return None,
                     };
@@ -653,6 +676,10 @@ fn field_type(solver: &mut Solver, ty: &Type, key: &Key) -> Option<Type> {
         (Type::Nominal(decl, args), Key::Payload(ctor)) => {
             Some(decl.instantiate(solver, &decl.ctor(ctor)?.destructured(), args))
         }
+        (Type::Variant(arms, _), Key::VariantPayload(tag)) => arms
+            .iter()
+            .find(|(key, _)| key == tag)
+            .map(|(_, ty)| ty.clone()),
         _ => None,
     }
 }
@@ -871,7 +898,7 @@ impl SmtSort {
     fn of(sort: &Sort) -> Self {
         match sort {
             Sort::Bool => SmtSort::Bool,
-            Sort::Int | Sort::UInt | Sort::UIntRange(_) => SmtSort::Int,
+            Sort::Int | Sort::UInt | Sort::UIntRange(_) | Sort::TagSet(_) => SmtSort::Int,
             Sort::Named(name) => SmtSort::Named(name.clone()),
             Sort::Uninterpreted(name) => SmtSort::Uninterpreted(name.clone()),
         }
@@ -910,6 +937,8 @@ struct Encode<'a> {
     /// Leaves encoded so far, keyed by [`Path`] so that one leaf is one SMT
     /// constant across both sides of the query.
     vars: HashMap<Path, SExpr>,
+    /// Identity of a variant tag across all closed variant types in the query.
+    variant_tags: HashMap<FieldKey, usize>,
     /// The paths whose types have already been read for assumptions. Separate
     /// from `vars` because a path with no constant of its own still carries
     /// refinements — a product's own predicate reads its fields — and because a
@@ -935,6 +964,7 @@ impl<'a> Encode<'a> {
             base,
             subject: None,
             vars: HashMap::new(),
+            variant_tags: HashMap::new(),
             assumed: HashSet::new(),
             decls: Vec::new(),
             constant_sorts: HashMap::new(),
@@ -1029,7 +1059,10 @@ impl<'a> Encode<'a> {
             }
             None if matches!(
                 self.base.peel_refinements(),
-                Type::Record(_) | Type::Tuple(_) | Type::Nominal(..)
+                Type::Record(_)
+                    | Type::Tuple(_)
+                    | Type::Nominal(..)
+                    | Type::Variant(_, Openness::Closed)
             ) =>
             {
                 Ok(())
@@ -1089,29 +1122,49 @@ impl<'a> Encode<'a> {
     fn payload_guard(&mut self, solver: &mut Solver, path: &Path) -> Result<Option<SExpr>, String> {
         let mut guards = Vec::new();
         for (i, key) in path.keys.iter().enumerate() {
-            let Key::Payload(ctor) = key else {
-                continue;
-            };
             let value = Path {
                 root: path.root.clone(),
                 keys: path.keys[..i].to_vec(),
             };
-            let position = self
-                .path_type(solver, &value)
-                .and_then(|ty| ctor_position(&ty, ctor))
-                .ok_or_else(|| format!("{value} has no constructor `{ctor}`"))?;
+            let position = match key {
+                Key::Payload(ctor) => self
+                    .path_type(solver, &value)
+                    .and_then(|ty| ctor_position(&ty, ctor))
+                    .ok_or_else(|| format!("{value} has no constructor `{ctor}`"))?,
+                Key::VariantPayload(tag) => self.variant_tag_id(tag),
+                _ => continue,
+            };
             let tag = self.tag(solver, value)?;
             guards.push(self.ctx.eq(tag, self.ctx.numeral(position)));
         }
         Ok((!guards.is_empty()).then(|| self.ctx.and_many(guards)))
     }
 
-    /// The constant for the constructor tag of the nominal value at `value`.
+    fn variant_tag_id(&mut self, tag: &FieldKey) -> usize {
+        let next = self.variant_tags.len();
+        *self.variant_tags.entry(tag.clone()).or_insert(next)
+    }
+
+    /// The constant for the tag of the nominal or closed variant value at `value`.
     fn tag(&mut self, solver: &mut Solver, value: Path) -> Result<SExpr, String> {
         let tag = value.then(Key::Tag);
+        if let Some(e) = self.vars.get(&tag) {
+            return Ok(*e);
+        }
+        if let Some(ty) = self.path_type(solver, &value)
+            && let Type::Variant(arms, Openness::Closed) = ty.peel_refinements()
+        {
+            let tags = arms
+                .iter()
+                .map(|(tag, _)| self.variant_tag_id(tag))
+                .collect();
+            let leaf = self.declare(solver, tag.clone(), Sort::TagSet(tags));
+            self.assume_along(solver, &tag);
+            return Ok(leaf);
+        }
         let ty = self
             .path_type(solver, &tag)
-            .ok_or_else(|| format!("{value} is not a value of a nominal type"))?;
+            .ok_or_else(|| format!("{value} has no SMT tag encoding"))?;
         self.leaf_at(solver, tag, &ty)
     }
 
@@ -1329,7 +1382,7 @@ impl<'a> Encode<'a> {
         })
     }
 
-    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product or a nominal value, which have no
+    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product, nominal value or variant, which have no
     /// sort: equal reads at every leaf ([`Encode::paths_equal`]). `None` for any other term.
     fn structural_equality(
         &mut self,
@@ -1351,7 +1404,10 @@ impl<'a> Encode<'a> {
             .or_else(|| self.path_type(solver, &r))?;
         if !matches!(
             ty.peel_refinements(),
-            Type::Record(_) | Type::Tuple(_) | Type::Nominal(..)
+            Type::Record(_)
+                | Type::Tuple(_)
+                | Type::Nominal(..)
+                | Type::Variant(_, Openness::Closed)
         ) {
             return None;
         }
@@ -1362,7 +1418,7 @@ impl<'a> Encode<'a> {
     }
 
     /// That the values at the paths `l` and `r`, both of type `ty`, are equal: a product's
-    /// components pairwise, a nominal value's tags and, under each tag, that constructor's
+    /// components pairwise, a nominal or variant value's tags and, under each tag, that constructor's
     /// payloads, and a scalar's constants. Lowering refuses a declaration that reaches itself
     /// through its constructors, so the recursion ends.
     fn paths_equal(
@@ -1397,6 +1453,42 @@ impl<'a> Encode<'a> {
                     conjuncts.push(self.ctx.imp(built, equal));
                 }
                 return Ok(self.ctx.and_many(conjuncts));
+            }
+            Type::Variant(_, _) => {
+                let (Some(left_ty), Some(right_ty)) =
+                    (self.path_type(solver, l), self.path_type(solver, r))
+                else {
+                    return Err(format!("{l} == {r} has an unresolved variant type"));
+                };
+                let (Type::Variant(left, Openness::Closed), Type::Variant(right, Openness::Closed)) =
+                    (left_ty.peel_refinements(), right_ty.peel_refinements())
+                else {
+                    return Err(format!("{l} == {r} compares non-closed variant types"));
+                };
+                let (lt, rt) = (self.tag(solver, l.clone())?, self.tag(solver, r.clone())?);
+                let mut conjuncts = vec![self.ctx.eq(lt, rt)];
+                for (tag, payload) in left {
+                    if !right.iter().any(|(other, _)| other == tag) {
+                        continue;
+                    }
+                    let key = Key::VariantPayload(tag.clone());
+                    let equal =
+                        self.paths_equal(solver, &l.then(key.clone()), &r.then(key), payload)?;
+                    let built = self.ctx.eq(lt, self.ctx.numeral(self.variant_tag_id(tag)));
+                    conjuncts.push(self.ctx.imp(built, equal));
+                }
+                return Ok(self.ctx.and_many(conjuncts));
+            }
+            Type::Base(BaseType::Unit) => {
+                if !self
+                    .path_type(solver, r)
+                    .is_some_and(|ty| ty.peel_refinements() == &Type::Base(BaseType::Unit))
+                {
+                    return Err(format!("{l} == {r} compares a Unit with another type"));
+                }
+                self.assume_along(solver, l);
+                self.assume_along(solver, r);
+                return Ok(self.ctx.true_());
             }
             // Each leaf takes its sort from its own path, so an unsolved variable on one side
             // can sort a leaf whose counterpart is settled.
@@ -1639,7 +1731,10 @@ impl<'a> Encode<'a> {
     fn declare(&mut self, solver: &mut Solver, path: Path, sort: Sort) -> SExpr {
         let symbol = format!("v!{}", self.decls.len());
         let e = self.ctx.atom(symbol.as_str());
-        let constrained = !path.keys.iter().any(|k| matches!(k, Key::Payload(_)));
+        let constrained = !path
+            .keys
+            .iter()
+            .any(|k| matches!(k, Key::Payload(_) | Key::VariantPayload(_)));
         let membership = sort.membership(e, self.ctx);
         self.decls.push(Decl {
             symbol,
@@ -1836,6 +1931,64 @@ mod tests {
         let rhs = [elem_cmp(CompareKind::Equals, add(lit(1), lit(5)))];
         assert!(!smt_sub(solver, &int(), &lhs, &rhs, &NoScope).unwrap());
         assert!(!smt_sub(solver, &int(), &rhs, &lhs, &NoScope).unwrap());
+    }
+
+    fn variant_equality_refuted(left: Type, right: Type) -> bool {
+        let solver = &mut Solver::new();
+        let mut scope = BinderScope::default();
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        scope.push(&x, left.clone());
+        scope.push(&y, right.clone());
+        let facts = [TypedExpr::binop(
+            TypedExpr::var(x).with_ty(left),
+            BinOpKind::Compare(CompareKind::Equals),
+            TypedExpr::var(y).with_ty(right),
+        )
+        .with_ty(Type::Base(BaseType::Bool))];
+        refuted(
+            solver,
+            &WithFacts {
+                inner: &scope,
+                facts: &facts,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn equality_of_variants_uses_tag_identity_across_types() {
+        let variant = |tags: &[&str]| {
+            Type::variant(
+                tags.iter()
+                    .map(|tag| (FieldKey::Name((*tag).into()), Type::Base(BaseType::Unit)))
+                    .collect(),
+            )
+        };
+        for (left, right, disjoint) in [
+            (variant(&["a"]), variant(&["b"]), true),
+            (variant(&["a", "b"]), variant(&["b", "c"]), false),
+            (variant(&["a"]), variant(&["a", "b"]), false),
+        ] {
+            assert_eq!(variant_equality_refuted(left, right), disjoint);
+        }
+    }
+
+    #[test]
+    fn variant_payload_equality_is_guarded_by_the_shared_tag() {
+        let variant = |n, with_unit| {
+            let mut arms = vec![(FieldKey::Name("a".into()), singleton(n))];
+            if with_unit {
+                arms.push((FieldKey::Name("b".into()), Type::Base(BaseType::Unit)));
+            }
+            Type::variant(arms)
+        };
+        for with_unit in [false, true] {
+            assert_eq!(
+                variant_equality_refuted(variant(1, with_unit), variant(2, with_unit)),
+                !with_unit
+            );
+        }
     }
 
     /// A singleton entails every bound it satisfies, and no bound it violates.
