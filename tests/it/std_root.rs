@@ -141,6 +141,8 @@ fn every_std_module_is_loaded_by_a_program() {
 #[case("hash.cambra")]
 #[case("http_target.cambra")]
 #[case("encoding.cambra")]
+#[case("time.cambra")]
+#[case("random.cambra")]
 fn an_implemented_std_example_compiles(#[case] example: &str) {
     use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
     let root = RootFile {

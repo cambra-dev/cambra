@@ -14,13 +14,16 @@
 # Both types count nanoseconds in an `Int`: an `Instant` since the Unix epoch, 1970-01-01T00:00:00Z,
 # and a `Duration` of elapsed time. The count is part of the contract: `Duration::new` and
 # `extract` are the conversions in nanoseconds, and the named conversions below cover the other
-# units. Only `now()` reads the runtime's clock.
+# units. Only `now()` reads the runtime's clock. Results outside the range of `Int` are undefined
+# (docs/chl-spec.md, "Partiality is not yet defined [Open]"). Nominal constructors and methods are
+# not yet supported in constant evaluation, so these functions cannot yet supply run parameters
+# that require constants.
 #
 # Example, a deadline 30 minutes after a request, kept for a later transaction to compare against:
 #
 #     import std::time
 #
-#     deadlines: Mut(Map(String, time::Instant), Txn) := Map::empty
+#     deadlines: Mut(Map(String, time::Instant), Txn) := empty_map()
 #
 #     for r in requests:
 #         with begin():
@@ -98,7 +101,8 @@ def clock() => Int requires ObserveWorld
 #   can return different readings, including two in one transaction.
 # - A call at a module's top level reads the clock once, when the program first starts.
 #   [Decided] A reload and a restart keep that reading (docs/chl-spec.md, "Inputs from outside
-#   the program").
+#   the program"). The runtime currently retains readings across reloads only when their operators
+#   continue; it does not persist them across restarts.
 # - A reading orders nothing, and commit order never consults one: a transaction that commits after
 #   another can hold an earlier reading. Both rules describe this clock, whose readings carry no
 #   order; a clock whose readings the commit engine places in commit order would order them.

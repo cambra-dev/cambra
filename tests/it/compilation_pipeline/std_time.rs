@@ -7,7 +7,7 @@ use cambra::interpreter::Value;
 use indoc::indoc;
 use rstest_log::rstest;
 
-use super::helpers::check_scalar;
+use super::helpers::{check_compile_error, check_scalar};
 
 /// The operators `std::time` declares on `Instant` and `Duration` compute on the nanosecond
 /// counts, and the conversions read the counts back.
@@ -32,6 +32,12 @@ use super::helpers::check_scalar;
     15
 )]
 #[case::rounding_is_toward_negative_infinity("time::as_seconds(time::milliseconds(-1))", -1)]
+#[case::negative_division_floors("time::seconds(-7) // time::seconds(3)", -3)]
+#[case::pre_epoch_seconds_floor("time::unix_seconds(time::from_unix_nanoseconds(-1))", -1)]
+#[case::pre_epoch_nanoseconds_round_trip(
+    "time::unix_nanoseconds(time::from_unix_nanoseconds(-123))",
+    -123
+)]
 #[timeout(Duration::from_secs(10))]
 fn time_arithmetic_computes_on_nanosecond_counts(#[case] expr: &str, #[case] expected: i64) {
     check_scalar(&format!("import std::time\n{expr}"), Value::Int(expected));
@@ -47,8 +53,43 @@ fn time_arithmetic_computes_on_nanosecond_counts(#[case] expr: &str, #[case] exp
     t = time::now()
     t == t and t + time::seconds(1) > t
 "})]
-#[case::a_reading_is_after_2020("time::now() > time::from_unix_seconds(1_577_836_800)")]
+#[case::a_reading_round_trips(indoc! {"
+    t = time::now()
+    time::from_unix_nanoseconds(time::unix_nanoseconds(t)) == t
+"})]
 #[timeout(Duration::from_secs(10))]
 fn time_values_compare_by_count(#[case] expr: &str) {
     check_scalar(&format!("import std::time\n{expr}"), Value::Bool(true));
+}
+
+#[rstest]
+#[case::different_nominal_types(
+    "time::seconds(1) == time::from_unix_seconds(1)",
+    "No Equatable instance for `==`"
+)]
+#[case::raw_clock_is_private("time::clock()", "`clock` is private to module `std::time`")]
+fn time_respects_the_module_and_nominal_type_boundaries(#[case] expr: &str, #[case] error: &str) {
+    check_compile_error(&format!("import std::time\n{expr}"), error);
+}
+
+#[rstest]
+#[case::a_loop(indoc! {"
+    total := 0
+    for n in [1, 2, 3]:
+        t = time::now()
+        total += time::as_nanoseconds(t - t)
+    total
+"}, 0)]
+#[case::a_transaction(indoc! {"
+    delay: Mut(time::Duration, Txn) := time::seconds(0)
+    for n in [1, 2, 3]:
+        with begin():
+            started = time::now()
+            deadline = started + time::minutes(30)
+            delay := deadline - started
+    time::as_seconds(await_final(delay))
+"}, 1800)]
+#[timeout(Duration::from_secs(10))]
+fn time_readings_work_in_writers(#[case] root: &str, #[case] expected: i64) {
+    check_scalar(&format!("import std::time\n{root}"), Value::Int(expected));
 }
