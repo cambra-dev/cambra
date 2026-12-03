@@ -5468,11 +5468,19 @@ impl Typing for InferCtx {
                 if other.is_some() { "a join" } else { "nothing" }
             ),
         };
+        let read_body = self.read_value_type(&body_ty);
+        // A variable chosen before this binder opened cannot read its definition.
+        // Returning it directly preserves the same unknown across the scope exit.
+        if let Type::Infer(v) = &body_ty
+            && !v.telescope.contains(name)
+            && read_body == body_ty
+        {
+            return body_ty;
+        }
         let lifted = self.fresh();
         let Type::Infer(v) = &lifted else {
             unreachable!("fresh() yields a Type::Infer var");
         };
-        let read_body = self.read_value_type(&body_ty);
         let discharge = Subst::discharge(name.clone(), definition);
         if read_body != body_ty {
             let read_lifted = self.fresh();

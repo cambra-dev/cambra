@@ -1089,6 +1089,13 @@ fn apply_unary_scheme<C: Typing>(
 fn complete_annotation(solver: &mut Solver, ann: &Type, inferred: &Type) -> Type {
     match (ann, inferred) {
         (Type::Hole, _) => inferred.clone(),
+        // Every bound on the variable must close in its telescope. If that scope cannot
+        // name a hidden binder, the result already satisfies the barrier at every use.
+        (Type::BarrierHole(opaque), Type::Infer(v))
+            if !v.is_barrier() && opaque.iter().all(|n| !v.telescope.contains(n)) =>
+        {
+            inferred.clone()
+        }
         // A refinement's base can be the unspecified part (`{_ | p}`); the
         // refinement itself is the user's claim and is kept. `peel_refinements`
         // on the inferred side because its own refinements describe the *value*,
@@ -5899,6 +5906,20 @@ mod review_tests {
     use crate::ccl::capabilities::{Capabilities, CapabilitySet, Repr};
     use crate::ccl::{BinOpKind, CompareKind, Lit, TypedExpr};
     use std::rc::Rc;
+
+    #[test]
+    fn an_output_barrier_preserves_a_variable_chosen_outside_its_hidden_scope() {
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut Solver::new();
+        let hidden = Name::fresh("snapshot");
+        let barrier = Type::BarrierHole([hidden.clone()].into());
+        let outside = Telescope::empty();
+        let inside = outside.extended(hidden);
+        let argument = Type::Infer(InferVar::fresh_in(solver, 1, &outside));
+        let local = Type::Infer(InferVar::fresh_in(solver, 1, &inside));
+        assert_eq!(complete_annotation(solver, &barrier, &argument), argument);
+        assert_eq!(complete_annotation(solver, &barrier, &local), barrier);
+    }
 
     /// Finding 2: [`emit_bare_predicate`]'s transform is parameterized by
     /// `domain`, which is not part of the memo key. `emit_cast` passes a *fresh*
