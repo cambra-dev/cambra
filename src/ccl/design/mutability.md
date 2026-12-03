@@ -497,7 +497,7 @@ a returned one is refused by the escape check (`InferCtx::escaping_results`), an
 longer-lived place by the same check or by the clauses the place's function type states. Capture
 reaches through tuples, records, nominal wrappers and collections, since the check reads every
 function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in
-`V` causes `Append`, `Write` or `WriteTxn`, so no place is inside a place. `check_no_nested_place`
+`V` causes `Append`, `Write` or `WriteCell`, so no place is inside a place. `check_no_nested_place`
 checks it on resolved types beside the rule that a place type nests in no other type
 (`InferError::PlaceValueActsOnPlace`). A write or an append handing a place such a function is
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the

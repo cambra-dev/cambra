@@ -66,7 +66,7 @@ write it inside a `with begin():` block, or require the transaction of its calle
 
 A function's type records what a call requires from its context and what it causes besides its
 result. `requires Transaction` permits a function to read or write transactional state in its
-caller's block. `causes WriteTxn(stock)` names a write to `stock`; `Raise(NotFound)` names an
+caller's block. `causes WriteCell(stock)` names a write to `stock`; `Raise(NotFound)` names an
 exception. Inference propagates these capabilities through calls and discharges them at the
 construct that supplies the context or handles the effect. They determine transaction footprints,
 whether a module can be imported, and whether loop iterations need an order. The [capability
