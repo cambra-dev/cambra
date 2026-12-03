@@ -5065,10 +5065,11 @@ mod uncurry_projection_tests {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(projection_guard.clone());
-            let mut tile = self.tile.clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
-            tile.restrict_to(&projection_guard.projection(&self.name()), self.tiling());
-            tile
+            self.tile.restricted_after_release(
+                &projection_guard.projection(&self.name()),
+                self.tiling(),
+                self.obsolete_guard(),
+            )
         }
 
         fn release_impl(&self, _obsolete_guard: TileGuard) {}

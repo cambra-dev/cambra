@@ -45,7 +45,7 @@ struct FanOutReentrancy {
     /// **Replace, not merge**: typical inner producers ([`Memo`] in
     /// particular) already return cumulative tiles, so each non-reentrant
     /// pull supplants the previous cache rather than appending to it.
-    cached_tile: Tile,
+    cached_tile: Arc<Tile>,
     /// Re-entrancy guard for the inner subscribe path.  `FanOutSlot::subscribe`
     /// of one slot can transitively trigger `subscribe` on a sibling
     /// (e.g. an induction loop's drive subscribes to its store slot while
@@ -498,7 +498,7 @@ impl Cycle {
                 .reentrancy
                 .as_mut()
                 .expect("a store's fan-out is cyclic")
-                .cached_tile = tile.clone();
+                .cached_tile = Arc::new(tile.clone());
             if state
                 .slots
                 .iter()
@@ -620,7 +620,7 @@ impl FanOut {
     /// [`recurrence_slot`](Self::recurrence_slot), not a
     /// [`slot`](Self::slot).
     pub fn new_cyclic(input: Arc<dyn TileOperator>) -> Self {
-        let cached_tile = input.tiling().empty_tile();
+        let cached_tile = Arc::new(input.tiling().empty_tile());
         Self::new_with_reentrancy(
             input,
             Some(FanOutReentrancy {
@@ -772,7 +772,7 @@ impl FanOut {
             .unwrap_or_else(PoisonError::into_inner)
             .reentrancy
             .as_ref()
-            .map(|r| r.cached_tile.clone())
+            .map(|r| r.cached_tile.as_ref().clone())
     }
 
     /// The id every slot's producer of this fan-out names.
@@ -1465,46 +1465,46 @@ impl TileProducer for FanOutProducer {
         // A cyclic store pulls the whole input so its snapshot can answer any sibling. A
         // busy cell may belong to this thread re-entering through the recurrence, the store's
         // own step, or another slot. In all three cases the reader uses the last snapshot.
-        let mut result = match input {
-            Inner::Store(cell) => match cell.try_write() {
-                Ok(producer) => {
-                    let tile = producer.get(self.tiling().universal_guard());
-                    trace!("{} received {tile:?}", self.name());
-                    // Replace, not merge: inner producers like `Memo` already return cumulative
-                    // tiles, so each pull supplants the previous snapshot.
-                    shared_rc
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .reentrancy
-                        .as_mut()
-                        .expect("a fan-out holding a store is cyclic")
-                        .cached_tile = tile.clone();
-                    tile
-                }
-                Err(_) => {
-                    let cached = shared_rc
+        let cell = match input {
+            Inner::Store(cell) => cell,
+            Inner::Owned(input) => {
+                let mut answer = input
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(projection.guard(self.tiling()));
+                answer.remove_guarded(self.withheld_guard());
+                answer.restrict_to(&projection, self.tiling());
+                return answer;
+            }
+        };
+        let snapshot = match cell.try_write() {
+            Ok(producer) => {
+                let snapshot = Arc::new(producer.get(self.tiling().universal_guard()));
+                trace!("{} received {snapshot:?}", self.name());
+                shared_rc
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reentrancy
+                    .as_mut()
+                    .expect("a fan-out holding a store is cyclic")
+                    .cached_tile = Arc::clone(&snapshot);
+                snapshot
+            }
+            Err(_) => {
+                let snapshot = Arc::clone(
+                    &shared_rc
                         .read()
                         .unwrap_or_else(PoisonError::into_inner)
                         .reentrancy
                         .as_ref()
                         .expect("a fan-out holding a store is cyclic")
-                        .cached_tile
-                        .clone();
-                    trace!("{} serving cached (re-entrant): {cached:?}", self.name());
-                    cached
-                }
-            },
-            Inner::Owned(input) => input
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(projection.guard(self.tiling())),
+                        .cached_tile,
+                );
+                trace!("{} serving cached (re-entrant): {snapshot:?}", self.name());
+                snapshot
+            }
         };
-
-        // The slot's own release is visible before shared reclamation acquires its lock.
-        // A current-value slot also withholds the frontier advanced by its store.
-        result.remove_guarded(self.withheld_guard());
-        result.restrict_to(&projection, self.tiling());
-        result
+        snapshot.restricted_after_release(&projection, self.tiling(), self.withheld_guard())
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1703,20 +1703,13 @@ impl MemoProducer {
     /// The cache cut to `projection`: it holds whatever was read, which can be more than the
     /// pull asks for.
     fn answer(&self, projection: &Projection) -> Tile {
-        if let Projection::Keys { level, keys } = projection {
-            return self
-                .cached_tile
+        Tile::restricted_from(
+            self.cached_tile
                 .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .restricted_to_paths(*level, keys);
-        }
-        let mut tile = self
-            .cached_tile
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        tile.restrict_to(projection, self.tiling());
-        tile
+                .unwrap_or_else(PoisonError::into_inner),
+            projection,
+            self.tiling(),
+        )
     }
 }
 
