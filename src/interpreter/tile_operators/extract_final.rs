@@ -326,7 +326,7 @@ impl TileProducer for ExtractFinalProducer {
         // A final record of values is pulled at a part of it as any record is.
         state.final_tile.as_ref().map_or_else(
             || self.tiling().empty_tile(),
-            |tile| tile.restricted_to(&projection, self.tiling()),
+            |tile| projection.apply(tile, self.tiling()),
         )
     }
 

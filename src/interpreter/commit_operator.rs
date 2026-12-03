@@ -7375,9 +7375,9 @@ impl TileProducer for TransactDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let mut tile = state
-            .rendered
-            .restricted_to(&guard.projection(&self.name()), self.tiling());
+        let mut tile = guard
+            .projection(&self.name())
+            .apply(&state.rendered, self.tiling());
         tile.remove_guarded(self.obsolete_guard().clone());
         tile.compact();
         tile
