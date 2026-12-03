@@ -3674,11 +3674,15 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
             }
         });
         match &expr.node {
-            TypedExprNode::Borrow(place) if place.indices().next().is_some() => {
+            TypedExprNode::Borrow(place)
+                if place.binding().is_none() || place.indices().next().is_some() =>
+            {
                 indexed.loans = true;
                 indexed.writes = true;
             }
-            TypedExprNode::MutWrite { place, .. } if place.indices().next().is_some() => {
+            TypedExprNode::MutWrite { place, .. }
+                if place.binding().is_none() || place.indices().next().is_some() =>
+            {
                 indexed.writes = true;
             }
             _ => {}
@@ -3687,8 +3691,8 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
     }
     let trees = || std::iter::once(expr).chain(checked_alone);
     let mut places = HashMap::new();
-    /// Whether a loan, and a loan or a write, reaches an entry: only then can a key the scope
-    /// knows separate two regions in a check.
+    /// Whether a loan, and a loan or a write, reaches an entry or a cell through a reference:
+    /// only then can a key the scope knows separate two regions in a check.
     #[derive(Default)]
     struct Indexed {
         loans: bool,
@@ -4033,10 +4037,13 @@ fn exclusive_borrows(
         let parts = parts(argument, scope, indexed, &mut pushed);
         let mut borrowed: Vec<(&crate::ccl::place::Place, crate::ccl::place::Footprint)> =
             Vec::new();
-        let mut report = |name: &Name, defect| {
+        let mut report = |place: &crate::ccl::place::Place, defect| {
             errors.push(LocatedInferError::new(
                 InferError::Place {
-                    name: name.source_spelling().unwrap_or_default().to_string(),
+                    name: place.binding().map_or_else(
+                        || place.root.to_string(),
+                        |name| name.source_spelling().unwrap_or_default().to_string(),
+                    ),
                     defect,
                 },
                 expr.node_id(),
@@ -4044,9 +4051,9 @@ fn exclusive_borrows(
         };
         for part in &parts {
             if let TypedExprNode::Borrow(place) = &part.node
-                && places
-                    .get(&place.root)
-                    .is_some_and(|kind| kind.is_exclusive())
+                && place
+                    .binding()
+                    .is_none_or(|name| places.get(name).is_some_and(|kind| kind.is_exclusive()))
             {
                 let region = place.footprint();
                 if let Some((earlier, _)) = borrowed
@@ -4056,9 +4063,9 @@ fn exclusive_borrows(
                     // Loans that differ only in their indices overlap because the compiler
                     // could not show the indices differ.
                     if shares_index_terms(earlier, place) {
-                        report(&place.root, PlaceDefect::IndicesNotShownDistinct);
+                        report(place, PlaceDefect::IndicesNotShownDistinct);
                     } else {
-                        report(&place.root, PlaceDefect::BorrowedTwice);
+                        report(place, PlaceDefect::BorrowedTwice);
                     }
                 } else {
                     borrowed.push((place, region));
@@ -4078,7 +4085,7 @@ fn exclusive_borrows(
             for (place, region) in &borrowed {
                 let cell = storage.is_cell_region(region);
                 if capabilities.accesses(region, cell, scope, storage) {
-                    report(&place.root, PlaceDefect::BorrowedTwice);
+                    report(place, PlaceDefect::BorrowedTwice);
                 }
             }
         }
@@ -4091,7 +4098,7 @@ fn exclusive_borrows(
                 find_latent_capability(&part.ty, &|c| c.accesses(region, cell, scope, storage))
                     .is_some()
             }) {
-                report(&place.root, PlaceDefect::BorrowedTwice);
+                report(place, PlaceDefect::BorrowedTwice);
             }
         }
         for _ in 0..pushed {

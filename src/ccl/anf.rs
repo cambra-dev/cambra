@@ -612,7 +612,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
         TypedExprNode::Borrow(place) => {
-            let (binds, place) = atomize_place_indices(place, muts);
+            let (binds, place) = atomize_place_operands(place, muts);
             let_chain(binds, rebuild(TypedExprNode::Borrow(place)))
         }
         TypedExprNode::Lit(_)
@@ -851,7 +851,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         }
 
         TypedExprNode::MutWrite { place, value } => {
-            let (mut binds, place) = atomize_place_indices(place, muts);
+            let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             let_chain(
@@ -1107,9 +1107,9 @@ fn read_bindings(reads: Vec<(Name, Name)>) -> Vec<(TypedBinding, Expr)> {
 }
 
 /// The root is a declaration reference. Only the index terms are value operands.
-fn atomize_place_indices(mut place: Place, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Place) {
+fn atomize_place_operands(mut place: Place, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Place) {
     let mut binds = Vec::new();
-    for key in place.indices_mut() {
+    for key in place.operands_mut() {
         let (key_binds, atom) = atomize(std::mem::take(key), muts);
         binds.extend(key_binds);
         *key = atom;
@@ -1244,7 +1244,7 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
     };
     match expr.node {
         TypedExprNode::MutWrite { place, value } => {
-            let (mut binds, place) = atomize_place_indices(place, muts);
+            let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             (

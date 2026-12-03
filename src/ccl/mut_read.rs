@@ -139,7 +139,7 @@
 pub(crate) mod selections;
 
 use crate::ccl::Occurrence;
-use crate::ccl::place::Place;
+use crate::ccl::place::{Place, PlaceRoot};
 use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
@@ -532,18 +532,22 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
 /// target, and a place a call borrows (module docs, "What ends a segment"). The walk reaches
 /// every child, nested blocks included.
 fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
-    if crate::ccl::mut_scope::may_call_writer(expr) {
+    if crate::ccl::mut_scope::may_write_captured(expr) {
         out.extend(muts.captured_writers().cloned());
     }
     match &expr.node {
         TypedExprNode::MutWrite {
-            place: Place { root: name, .. },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
             ..
         } => {
             out.insert(name.clone());
         }
-        TypedExprNode::Borrow(place) if muts.contains(&place.root) => {
-            out.insert(place.root.clone());
+        TypedExprNode::Borrow(place) if place.binding().is_some_and(|name| muts.contains(name)) => {
+            out.insert(place.binding_name().clone());
         }
         _ => {}
     }
@@ -565,14 +569,21 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
 /// wrong: the sub-block's own statements may write.
 fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
-    if crate::ccl::mut_scope::may_call_writer(stmt) {
+    if crate::ccl::mut_scope::may_write_captured(stmt) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
     }
     match &stmt.node {
         TypedExprNode::Var(name)
-        | TypedExprNode::Borrow(Place { root: name, .. })
+        | TypedExprNode::Borrow(Place {
+            root: PlaceRoot::Binding(name),
+            ..
+        })
         | TypedExprNode::MutWrite {
-            place: Place { root: name, .. },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
             ..
         } => {
             open.remove(name);

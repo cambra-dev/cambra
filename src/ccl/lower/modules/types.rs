@@ -34,7 +34,10 @@ pub(super) fn reroot(ty: &Type, qualifier: &QualifiedName) -> Type {
         let depth = bound.len();
         for_each_scoped_item_mut(expr, &mut |item| match item {
             ScopedItemMut::VarRef(name)
-            | ScopedItemMut::PlaceRef(crate::ccl::place::Place { root: name, .. }) => {
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place {
+                root: crate::ccl::place::PlaceRoot::Binding(name),
+                ..
+            }) => {
                 if let Name::Raw(spelling) = &*name
                     && !bound.contains(name)
                 {
@@ -42,6 +45,9 @@ pub(super) fn reroot(ty: &Type, qualifier: &QualifiedName) -> Type {
                 }
             }
             ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::PlaceRef(_) => {
+                unreachable!("only binding-root places surface as name uses")
+            }
             ScopedItemMut::Scope(binders) => {
                 bound.truncate(depth);
                 bound.extend(binders.iter().cloned());

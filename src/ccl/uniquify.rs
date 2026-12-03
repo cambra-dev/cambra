@@ -331,18 +331,22 @@ impl Uniquifier {
             }
 
             TypedExprNode::Borrow(place) => {
-                if let Some(m) = self.resolve(&place.root) {
-                    place.root = m;
+                if let Some(name) = place.binding_mut()
+                    && let Some(m) = self.resolve(name)
+                {
+                    *name = m;
                 }
-                for key in place.indices_mut() {
+                for key in place.operands_mut() {
                     self.expr(key);
                 }
             }
             TypedExprNode::MutWrite { place, value } => {
-                if let Some(m) = self.resolve(&place.root) {
-                    place.root = m;
+                if let Some(name) = place.binding_mut()
+                    && let Some(m) = self.resolve(name)
+                {
+                    *name = m;
                 }
-                for key in place.indices_mut() {
+                for key in place.operands_mut() {
                     self.expr(key);
                 }
                 self.expr(value);

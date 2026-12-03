@@ -2733,7 +2733,8 @@ at declarations and parameters that borrow. `Cell(V)` declares run-owned
 transactional storage; a cell is not a parameter type or a value that can be
 stored in another value. Its content is lent as a `Mut(V)` inside a transaction.
 
-A function can open a transaction in which it accesses a captured cell.
+A function can take a `Ref(V)` value and open the transaction in which it accesses the cell.
+A dereference in the block can infer the reference’s realm from the block.
 A `Mut(V)` loan of cell content lasts for the borrowing call within the transaction.
 
 Two supporting rules (implemented):
@@ -5664,8 +5665,7 @@ supertype of a reference to each.
 read, written to, or borrowed. `ref(stock)->quantity` spells `(*ref(stock)).quantity`. It is a
 postfix projection, so `ref(stock)->items[k]` and `&ref(stock)->quantity` denote the projected
 place. A reference held in a variable or returned by another expression dereferences the same
-way: `*saved` and `saved->quantity` read the cell `saved` names. Writing to or borrowing a place
-through such a reference is **[Planned]**.
+way: `*saved` and `saved->quantity` denote places in the cell `saved` names.
 
 ```python
 balance: Cell(Int) := 0

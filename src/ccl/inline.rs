@@ -76,7 +76,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
-use crate::ccl::place::Place;
+use crate::ccl::place::{Place, PlaceRoot};
 use crate::ccl::{
     BindingTransparency, Expr, FunKind, HistoryKind, Lit, Name, ProjKey, Refinement, Type,
     TypedBinding, TypedExprNode,
@@ -562,11 +562,16 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     }
     match &expr.node {
         TypedExprNode::MutWrite {
-            place: Place { root: target, .. },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(target),
+                    ..
+                },
             ..
         } if target == name => true,
         TypedExprNode::Borrow(place) => {
-            &place.root == name && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
+            place.binding() == Some(name)
+                && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
         }
         _ => expr.any_child(|e| is_mut_written(name, e)),
     }
@@ -1952,7 +1957,10 @@ fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
             crate::ccl::place::Projection::Field { .. } => argument,
         };
     }
-    if !matches!(&read.node, TypedExprNode::Var(name) if *name == place.root) {
+    let Some(root) = place.binding() else {
+        return;
+    };
+    if !matches!(&read.node, TypedExprNode::Var(name) if name == root) {
         return;
     }
     let Some(root_ty) = place.root_ty.as_deref() else {
@@ -1961,8 +1969,7 @@ fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
     let value_ty = root_ty.read_value_type().clone();
     let awaited = Expr::builtin(crate::ccl::Builtin::AwaitFinal)
         .with_ty(Type::fun(root_ty.clone(), value_ty.clone()));
-    let finished =
-        Expr::apply(Expr::var(&place.root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
+    let finished = Expr::apply(Expr::var(root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
     let mut keys = keys.into_iter().rev().map(Expr::clone_preserving_ids);
     *expr = place.read_path(finished, |_| keys.next().expect("one key per index"));
 }
@@ -1978,7 +1985,7 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) if place.is_whole() => {
+        TypedExprNode::Borrow(place) if place.is_whole() && place.binding().is_some() => {
             place.read_term(&value.ty, crate::ccl::Ids::Kept)
         }
         TypedExprNode::Borrow(_) => {
