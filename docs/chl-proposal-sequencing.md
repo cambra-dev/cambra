@@ -270,7 +270,7 @@ from a sequential context.
 4. **`Read(x)` and `Write(x)` stay in signatures.** They say which `Mut`s a function reads and
    writes. Order does not depend on them.
 
-A cell, `Cell(𝑉, 𝑅)`, is not a `Mut` ([Cells](../src/ccl/design/mutability-model.md#cells)), so rule
+A cell, `Cell(𝑉, 𝑅)`, is not a `Mut` ([Cells](../src/ccl/design/mutability.md#cells)), so rule
 1 does not cover it.
 
 #### Transactions
@@ -337,7 +337,7 @@ ordered.
 
 1. **Two sub-expressions interact where each of them has a footprint.** A footprint is a
    computation's read requirements and effects
-   ([Footprints](../src/ccl/design/mutability-model.md#footprints-are-requirements-and-effects)),
+   ([Footprints](../src/ccl/design/mutability.md#footprints-are-requirements-and-effects)),
    such as `Read(x)`, `ReadCell(𝑝)`, `ObserveWorld`, `Write(x)`, `WriteCell(𝑝)`, `AffectWorld` and
    `Raise`. Only a pure sub-expression interacts with nothing.
 2. **The rule does not compare footprints.** Two reads interact, and so do two writes to different
@@ -711,7 +711,7 @@ terminate.
 
 **[Open]** — the limits of early termination, and how the types make them explicit. A feed is an
 LVar (Kuper and Newton, FHPC 2013), and a read of one of its elements is a threshold read
-([Other merge laws](../src/ccl/design/mutability-model.md#other-merge-laws)). A threshold on a count
+([Other merge laws](../src/ccl/design/mutability.md#other-merge-laws)). A threshold on a count
 or a sum would need an LVar of its own, in another lattice, and its type would show it.
 [Membership expressions](chl-spec.md#membership-expressions-decided) is a case to settle: it answers
 `true` once an equal item is present, before the collection is final.
@@ -854,7 +854,7 @@ form:
 
 Each argument of `IsTemporal` is a **place**. It starts at a parameter, and `.f` and `[k]` select a
 field or an entry, as in a footprint
-([Footprints](../src/ccl/design/mutability-model.md#footprints-are-requirements-and-effects)).
+([Footprints](../src/ccl/design/mutability.md#footprints-are-requirements-and-effects)).
 `IsTemporal(xs)` covers every part of `xs`, including its domain parts. `IsTemporal(r.body)` covers
 one field of `r`, and `IsTemporal(xs[3])` covers one entry of `xs`. A collection is anchored where
 every one of its parts is anchored. The name `IsTemporal` is a placeholder.
