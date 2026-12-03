@@ -40,7 +40,9 @@ mod typing;
 #[cfg(debug_assertions)]
 pub use api::debug_assert_no_free_witness;
 pub use api::*;
-pub use check::{CheckMode, check};
+pub use check::CheckMode;
+#[cfg(test)]
+pub(crate) use check::check_located;
 pub use schemes::OperatorSchemes;
 
 /// A type parameter of a module checked on its own, and how the check holds it
@@ -2026,7 +2028,7 @@ pub(crate) mod test_helpers {
     }
 
     pub(crate) fn run_inference(expr: &mut Expr) -> Result<Type, Vec<InferError>> {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // These tests assert on error payloads, not blame nodes.
         infer(expr, &mut ctx).map_err(LocatedInferError::bare)
     }

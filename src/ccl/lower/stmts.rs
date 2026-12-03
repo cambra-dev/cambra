@@ -207,8 +207,7 @@ fn declare_top_level_types(
 /// remaining statements. Each failed statement is the placeholder
 /// [`stand_in_for_failed`] builds, and inference reads the result when every error has one.
 ///
-/// The sink-bindings record-wrap from the original `lower_stmts` is still
-/// applied around the recovered tree.
+/// The sink-bindings record-wrap is still applied around the recovered tree.
 pub(super) fn lower_stmts_recovering(
     module: &ChlModule,
     ctx: &mut LoweringContext,
@@ -6540,7 +6539,7 @@ mod tests {
             x = __module_body
             x
         "});
-        let expr = lower_stmts(&module, &mut LoweringContext::default())
+        let expr = lower_stmts(&module, &mut std_context())
             .into_result()
             .expect("the source reference lowers");
         let TypedExprNode::Let {
@@ -6749,7 +6748,7 @@ mod tests {
     )]
     fn test_lower_stmts(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -6783,7 +6782,7 @@ mod tests {
                 result = tmp + 2
             result"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Non-final if/else with assignment desugaring: this test remains ignored.
@@ -6806,7 +6805,7 @@ mod tests {
             x = (y := 5) + 1
             x"#};
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Fill in the expected string when `:=` is added to the CHL grammar
@@ -6869,7 +6868,7 @@ mod tests {
     )]
     fn test_lower_if(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -6889,7 +6888,7 @@ mod tests {
             result = x
             result"#};
         let stmts = parse_module(code);
-        let _ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let _ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         // Expected once implemented:
@@ -6898,10 +6897,9 @@ mod tests {
 
     #[test]
     fn test_lower_if_without_else_rejected() {
-        let stmts = parse_module(indoc::indoc! {r#"
+        let err = expect_one_lowering_error(indoc::indoc! {r#"
             if x:
                 1"#});
-        let err = expect_one_lowering_error(&stmts);
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
@@ -6987,7 +6985,7 @@ mod tests {
     )]
     fn test_lower_block_value(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         assert_eq!(symbolic(&ccl), expected);
@@ -7000,7 +6998,7 @@ mod tests {
         let lower = |code: &str| {
             let stmts = parse_module(code);
             symbolic(
-                &lower_stmts(&stmts, &mut LoweringContext::default())
+                &lower_stmts(&stmts, &mut std_context())
                     .into_result()
                     .expect("lowering failed"),
             )
@@ -7033,7 +7031,7 @@ mod tests {
                 else:
                     0
             x"});
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let rendered = symbolic(&ccl);
@@ -7057,7 +7055,7 @@ mod tests {
                 else:
                     0
             x"});
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let rendered = symbolic(&ccl);
@@ -7071,11 +7069,10 @@ mod tests {
     /// else that requires one.
     #[test]
     fn test_block_right_hand_side_without_else_rejected() {
-        let stmts = parse_module(indoc! {"
+        let err = expect_one_lowering_error(indoc! {"
             x = if c:
                     1
             x"});
-        let err = expect_one_lowering_error(&stmts);
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -7090,8 +7087,7 @@ mod tests {
     /// a tuple type in annotation position — see `lower_type_annotation`).
     #[test]
     fn test_brace_group_as_value_rejected() {
-        let stmts = parse_module("{1, 2}");
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error("{1, 2}");
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -7105,8 +7101,7 @@ mod tests {
     /// `(name=value)`, so the brace form is rejected in value position.
     #[test]
     fn test_brace_record_as_value_rejected() {
-        let stmts = parse_module("{name: 1}");
-        let err = expect_one_lowering_error(&stmts);
+        let err = expect_one_lowering_error("{name: 1}");
         let LoweringError::Unsupported { message, .. } = &err else {
             panic!("expected an unsupported error, got {err:?}")
         };
@@ -7157,7 +7152,7 @@ mod tests {
         use crate::ccl::{Type, TypedExprNode};
 
         let stmts = parse_module(&format!("{code}\nx"));
-        let ccl = lower_stmts(&stmts, &mut LoweringContext::default())
+        let ccl = lower_stmts(&stmts, &mut std_context())
             .into_result()
             .expect("lowering failed");
         let TypedExprNode::Let { binding, .. } = &ccl.node else {
@@ -7217,7 +7212,7 @@ mod tests {
 
         // Install the always-on lowering session, lower, then fold the log into
         // the lowering projection — the same handoff `compile_program` runs.
-        let mut ctx = LoweringContext::default();
+        let mut ctx = std_context();
         let session = LoweringSession::install();
         let lowered = lower_stmts(&module, &mut ctx)
             .into_result()

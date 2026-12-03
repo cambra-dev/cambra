@@ -8,13 +8,12 @@ use rstest::rstest;
 
 use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
 
-use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
-use cambra::ccl::lower::{LoweringContext, lower_stmts};
+use cambra::ccl::infer::{TypeInferenceContext, infer};
+use cambra::ccl::lower::LoweringContext;
 use cambra::ccl::{
     ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, FunKind, Lit, LogicKind, Name,
     Refinement, Type, anf, comprehension, mut_read, opaque_output, uniquify,
 };
-use cambra::chl_parser::{self, FileId};
 use cambra::interpreter::{BaseType, ColumnValue, Predicate, Tile, Value};
 
 /// A later parameter's annotation reads an earlier one, at the argument the call passes for it:
@@ -2011,9 +2010,10 @@ fn check_over_pi_typed_collection(body: Expr) {
         pi_typed_collection(),
         body,
     ));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck_in(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A parameter whose annotation is a Pi-typed collection, used bare: `λ c : 𝐶 → c`.
@@ -2053,20 +2053,21 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
         c = [x ^+ 1 for x in xs]
         c
     "#};
-    let module = chl_parser::parse_module(FileId::ROOT, code)
-        .into_result()
-        .expect("the program parses");
     let mut lctx = LoweringContext::default();
-    let program = lower_stmts(&module, &mut lctx)
-        .into_result()
-        .expect("the program lowers");
+    let program = crate::ccl::lower::modules::lower_program(
+        &crate::ccl::load::LoadedProgram::test(code),
+        &mut lctx,
+    )
+    .into_result()
+    .expect("the program lowers");
     let applied = Expr::apply(program, Expr::builtin(Builtin::CollectionContains));
     // The phases `compile_program` runs before inference.
     let expr = mut_read::run(anf::run(uniquify::run(applied)));
     let mut expr = opaque_output::run(comprehension::run(expr, lctx.shared_holes()));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(lctx.take_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck_in(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A compute function composed with a refining lambda, then applied:
@@ -2103,9 +2104,10 @@ fn dependent_function_composition() {
         ),
     );
     let mut expr = uniquify::run(Expr::let_bind("fc", Occurrence::mint(), fc, call));
-    infer(&mut expr, &mut TypeInferenceContext::new())
-        .unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    typecheck(&expr).unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
+    infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
+    crate::ccl::infer::typecheck_in(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
+        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// TODO: Allow a comprehension over a collection whose elements read a mutable

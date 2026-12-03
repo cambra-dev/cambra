@@ -69,8 +69,8 @@ use crate::{
 /// error in the program renders as an ariadne report pointing into its source.
 /// The front end raises errors holding a span. Every pass after lowering raises
 /// a [`Located`] error, whose node resolves to a span at the pipeline boundary
-/// (`Blame`, in this module). Phase-internal consistency checks (`typecheck` and
-/// `check_pre_channelize` between phases) are invariants: they panic, because
+/// (`Blame`, in this module). Phase-internal consistency checks (`typecheck_in` and
+/// `check_pre_channelize_located` between phases) are invariants: they panic, because
 /// firing one is a compiler bug, not a user error.
 ///
 /// [`compile_program`] returns `Result<_, Vec<CompileError>>`: the parser and
@@ -1893,7 +1893,7 @@ impl ProvenanceAudit {
     }
 }
 
-/// `check_pre_channelize` as a wall between two phases. It is the relaxed
+/// `check_pre_channelize_located` as a wall between two phases. It is the relaxed
 /// pre-channelize check, which permits the transient `Feed` /
 /// `Infer`-channel-domain types only channelization erases.
 ///
@@ -1931,17 +1931,17 @@ fn pre_channelize_wall(
 /// The three differ in what they tolerate, not in how they run. The mutability
 /// phases still carry `Defer`/`Feed` nodes and the transient `Feed` /
 /// channel-domain types only channelization erases, so they answer to
-/// `check_pre_channelize`; everything from channelization on answers to the
-/// strict [`typecheck`].
+/// `check_pre_channelize_located`; everything from channelization on answers to the
+/// strict [`typecheck_in`].
 enum Check<'a> {
     /// [`pre_channelize_wall`]: the relaxed check, with an undetermined type
     /// reported as an ambiguous program, at the span `Blame` resolves. The two
     /// boundaries that can still carry one are inference's own output and the
     /// inlining that copies it.
     PreChannelizeReportingAmbiguity(&'a Blame<'a>),
-    /// `check_pre_channelize`. A failure is a compiler bug.
+    /// `check_pre_channelize_located`. A failure is a compiler bug.
     PreChannelize,
-    /// [`typecheck`]. A failure is a compiler bug.
+    /// [`typecheck_in`]. A failure is a compiler bug.
     Typed,
     /// [`typecheck_planned`] against the registered source types, which verifies projected
     /// sources. A failure is a compiler bug.
@@ -1961,7 +1961,7 @@ enum Check<'a> {
 /// of the two. A pass rebuilds types from node types — a leg's domain, a consumer's
 /// declared domain following its operand — and a rebuild that takes a `Σ`'s binder slot
 /// from one type and its domain from another binds a name the domain does not say. The
-/// reference is then free, which `typecheck` reports as two `σ`s that render identically
+/// reference is then free, which `typecheck_in` reports as two `σ`s that render identically
 /// while this names the reference and the node it sits on.
 fn settle(
     ir: &Expr,
@@ -2134,9 +2134,9 @@ fn run_frontend(
     };
 
     // Empty program: surface a properly-spanned error before lowering, so the
-    // user sees the whole file underlined rather than `lower_stmts`'s catch-all
-    // 0..0 fallback. (The catch-all stays in place to defend against direct
-    // callers of `lower_stmts` that don't go through this path.)
+    // user sees the whole file underlined rather than lowering's catch-all 0..0
+    // fallback. (The catch-all stays in place for a caller that lowers without
+    // this check.)
     if module.body.is_empty() {
         errors.push(CompileError::Lower(LoweringError::unsupported(
             Span::new(root, 0, code.len()),
@@ -3394,8 +3394,8 @@ fn run_passes(
     // still-defer-bearing tree (Defer/Feed nodes and `Feed` types present) via
     // the defer-aware `Subst` engine (which renames a fed-to place on
     // beta-reduction) and preserves defer-returning generators, so the
-    // post-inline wall is the relaxed `check_pre_channelize`, not strict
-    // `typecheck`.
+    // post-inline wall is the relaxed `check_pre_channelize_located`, not
+    // strict `typecheck_in`.
     // Retain the post-inference IR for the inspector before `inline` consumes
     // `expr`. This is the source-shaped, fully-typed anchor (lambdas intact, not
     // yet point-free; inline/transact/letrec/channelize/lambda_elim/planning have

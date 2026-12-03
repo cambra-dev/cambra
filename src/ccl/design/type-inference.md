@@ -4474,9 +4474,9 @@ every other instance's functions are its `def`s' bindings (`TraitInstance::binds
 inference reads that, not where an instance is declared.
 A program's `InstanceTable` holds every instance lowering adds, `std`'s among them, and the traits
 the compiler names (`InstanceTable::std_trait`), which an operator, a loop and `max` require. A
-tree no program lowered, as a test builds, reads `InstanceTable::std`, the table of `std` alone.
-Inference reads every obligation's candidates from the table, so a declared trait or instance is
-a table extension rather than a new mechanism.
+test over a tree no program lowered passes the table of `std` alone (`lower::std_instances`).
+Inference reads every obligation's candidates from the table it is given, so a declared trait or
+instance is a table extension rather than a new mechanism.
 
 #### What the tables hold
 

@@ -1352,12 +1352,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Base type is not a tuple, should return None
-        let result = planned_loop_join(
-            &int_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&int_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1372,12 +1367,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Refinement is not a valid join condition, should return None
-        let result = planned_loop_join(
-            &triple_tuple,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&triple_tuple, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1388,12 +1378,7 @@ mod tests {
         let refinement = var("ref").with_ty(int_ty_val.clone());
 
         // Refinement is not a compose, should return None
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1412,12 +1397,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1435,12 +1415,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1459,12 +1434,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1492,12 +1462,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1521,12 +1486,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1551,12 +1511,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1590,12 +1545,7 @@ mod tests {
         ])
         .with_ty(ref_ty);
 
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert_eq!(result, None);
     }
 
@@ -1637,12 +1587,7 @@ mod tests {
         });
 
         // Should successfully convert
-        let result = planned_loop_join(
-            &tuple_ty_val,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&tuple_ty_val, &refinement, &std_checker(), &mut Vec::new());
         assert!(
             result.is_some(),
             "convert_loop_join should succeed with valid hash join pattern"
@@ -2043,12 +1988,7 @@ mod tests {
         });
 
         // Should succeed: eq condition drives the hash join, filter becomes a predicate.
-        let result = planned_loop_join(
-            &t,
-            &refinement,
-            &FragmentChecker::default(),
-            &mut Vec::new(),
-        );
+        let result = planned_loop_join(&t, &refinement, &std_checker(), &mut Vec::new());
         assert!(
             result.is_some(),
             "convert_loop_join should succeed when eq conditions + extra filter are present"
@@ -2078,7 +2018,7 @@ mod tests {
         .with_ty(fun_ty(t.clone(), bool_ty_val));
 
         assert_eq!(
-            planned_loop_join(&t, &filter, &FragmentChecker::default(), &mut Vec::new()),
+            planned_loop_join(&t, &filter, &std_checker(), &mut Vec::new()),
             None,
             "should return None when no equality conditions are present"
         );

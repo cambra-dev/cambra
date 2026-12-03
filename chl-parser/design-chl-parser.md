@@ -609,7 +609,7 @@ if both outputs are empty, it synthesizes a parse error at `0..0`.
 
 `run_frontend` in `src/ccl/context.rs` accumulates parse errors before examining the AST.
 If no module is available, it returns those errors. An empty module gets an empty-program
-diagnostic. Otherwise it invokes `lower_stmts` even when parsing reported errors, lexical errors
+diagnostic. Otherwise it invokes `lower_program` even when parsing reported errors, lexical errors
 included, allowing independent lowering errors to appear in the same response. Lowering sees the
 token stream [Lexer recovery](#lexer-recovery) leaves, so a call the lexer closed with a
 zero-width closer lowers as an ordinary call.

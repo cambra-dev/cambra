@@ -2261,7 +2261,9 @@ impl LoweringContext {
 }
 
 /// The traits and instances of a program that declares nothing of its own: `std`'s, which
-/// the prelude reaches ([`InstanceTable::std`]).
+/// the prelude reaches, lowered afresh on each call ([`crate::ccl::lower::modules::lower_program`]
+/// of a program of one literal).
+#[cfg(test)]
 pub fn std_instances() -> InstanceTable {
     let mut ctx = LoweringContext::default();
     let program = crate::ccl::load::LoadedProgram::test("1");

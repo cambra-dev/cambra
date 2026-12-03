@@ -2704,7 +2704,7 @@ pub fn is_trivially_true_predicate(expr: &Expr) -> bool {
 /// (plus a `Restrict` filter when the predicate is non-trivial).  The
 /// Iterate arm requires `input=None` — mid-chain filtering is handled by
 /// the separate [`make_restrict`] form.  Refinements are transparent
-/// under [`crate::ccl::infer::typecheck`], so the symmetric
+/// under [`crate::ccl::infer::typecheck_in`], so the symmetric
 /// `{D | p} ⤇ {D | p}` shape composes cleanly against either a refined
 /// or unrefined adjacent edge.
 pub fn make_iterate(predicate: Expr) -> Expr {
@@ -2740,7 +2740,7 @@ pub fn make_iterate(predicate: Expr) -> Expr {
 ///
 /// This is application, not composition: `restrict`'s domain is a
 /// *function* type, so it cannot sit as a morphism in a CCC `Compose`
-/// chain (its honest type makes that ill-typed, and [`typecheck`] now
+/// chain (its honest type makes that ill-typed, and [`typecheck_in`] now
 /// rejects it).  Modelling it as an applied higher-order function is what
 /// keeps the emitted term well-typed — see [`crate::ccl::planning`].
 ///
@@ -2754,7 +2754,7 @@ pub fn make_iterate(predicate: Expr) -> Expr {
 /// compiles the predicate against it, and wraps it in a `Restrict` tile.
 /// Chain-head iteration is the separate [`make_iterate`] form.
 ///
-/// [`typecheck`]: crate::ccl::infer::typecheck
+/// [`typecheck_in`]: crate::ccl::infer::typecheck_in
 pub fn make_restrict_in(vars: &mut dyn Vars, predicate: Expr, upstream: Expr) -> Expr {
     make_restrict_stating(vars, predicate.duplicate(), predicate, upstream)
 }

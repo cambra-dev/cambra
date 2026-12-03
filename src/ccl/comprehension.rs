@@ -548,7 +548,7 @@ fn per_element_lambda(target: &TypedBinding, occurrence: Occurrence, body: Expr)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ccl::lower::{LoweringContext, lower_stmts};
+    use crate::ccl::lower::LoweringContext;
     use crate::ccl::symbolic::symbolic;
     use crate::ccl::uniquify;
     use crate::ccl::{PredicateId, ccl_utils::walk_refined_predicates};
@@ -560,12 +560,12 @@ mod tests {
     /// comprehension alone.
     fn encoded(code: &str) -> String {
         let mut lctx = LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lowering failed");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lowering failed");
         let out = run(uniquify::run(lowered), lctx.shared_holes());
         symbolic(&out)
     }
@@ -688,12 +688,12 @@ mod tests {
     )]
     fn no_binding_stands_inside_a_predicate(#[case] code: &str) {
         let mut lctx = LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse failed");
-        let lowered = lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lowering failed");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lowering failed");
         let out = run(anf::run(uniquify::run(lowered)), lctx.shared_holes());
         assert_eq!(lets_in_predicates(&out), 0, "{}", symbolic(&out));
     }

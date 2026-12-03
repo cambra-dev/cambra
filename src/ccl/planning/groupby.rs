@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn test_recognize_groupby_sites_on_var() {
         let mut expr = var("x");
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         // Should remain unchanged
         assert!(matches!(expr.node, TypedExprNode::Var(ref v) if v.base() == "x"));
     }
@@ -482,7 +482,7 @@ mod tests {
     fn groupby_recognition_lifts_the_key_without_aliasing() {
         let key = var("key").with_ty(fun_ty(int_ty(), int_ty()));
         let mut expr = groupby_source_sharing_its_key(&key);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
 
         assert!(
             !matches!(&expr.node, TypedExprNode::Compose(elts)
@@ -587,7 +587,7 @@ mod tests {
 
         let mut expr = Expr::compose(vec![head, var("agg")]);
         let before = symbolic(&expr);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(
             symbolic(&expr),
             before,

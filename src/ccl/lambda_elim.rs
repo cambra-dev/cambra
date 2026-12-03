@@ -3337,7 +3337,12 @@ mod tests {
         let input = Type::tuple(vec![pair_ty, projection.ty.clone()]);
         let ty = operation_type(&[&pair, &projection], &input, &result);
         assert!(crate::ccl::subst::type_free_vars(&ty).is_empty());
-        crate::ccl::infer::typecheck(&Expr::builtin(Builtin::Apply).with_ty(ty)).unwrap();
+        crate::ccl::infer::typecheck_in(
+            &Expr::builtin(Builtin::Apply).with_ty(ty),
+            &Rc::new(crate::ccl::lower::std_instances()),
+            crate::ccl::infer::CheckMode::Full,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3832,7 +3837,11 @@ mod tests {
         let result = run(Expr::lambda(binder, Occurrence::mint(), binder_ty, body))
             .expect("lambda elimination");
         assert_eq!(
-            crate::ccl::infer::check_pre_channelize(&result),
+            crate::ccl::infer::check_pre_channelize_located(
+                &result,
+                &Rc::new(crate::ccl::lower::std_instances()),
+                crate::ccl::infer::CheckMode::Full
+            ),
             Ok(()),
             "the eliminated form must typecheck: {}",
             crate::ccl::symbolic::symbolic_typed(&result)

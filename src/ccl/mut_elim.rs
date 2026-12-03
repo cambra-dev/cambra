@@ -4744,7 +4744,9 @@ mod tests {
         let mut value = Expr::lit(Lit::Int(n));
         crate::ccl::infer::infer(
             &mut value,
-            &mut crate::ccl::infer::TypeInferenceContext::new(),
+            &mut crate::ccl::infer::TypeInferenceContext::with_instances(
+                crate::ccl::lower::std_instances(),
+            ),
         )
         .expect("type a literal");
         value

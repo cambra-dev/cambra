@@ -1645,7 +1645,8 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
     let _ = ctx.require_sub(&recorded, &expected, &at);
 }
 
-/// Run the post-inference structural type-check over `expr`, in [`CheckMode::Full`].
+/// Run the post-inference structural type-check over `expr`, a tree of a program declaring
+/// `instances`, in `mode`, keeping the node each error was raised at.
 ///
 /// Drives the shared per-node typing rules in Check mode over a throwaway
 /// clone — the rules need `&mut Expr` for inference's in-place type writes, but
@@ -1658,21 +1659,12 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
 /// resolve.
 ///
 /// Cost note: the full-tree clone makes each call O(tree), the order of the walk it
-/// feeds, and every caller (`typecheck`, `check_pre_channelize`, post-planning
-/// validation in `context.rs`) runs once per pipeline stage. The clone exists because
+/// feeds, and every pipeline check (`typecheck_in`, `typecheck_planned`,
+/// `check_pre_channelize_located`) runs once per pipeline stage. The clone exists because
 /// the shared per-node rules take `&mut Expr` for inference's in-place type writes
 /// while Check needs nothing but reads; splitting the rules' slot access — a `&mut`
 /// writer in Infer mode, a reader in Check mode — removes it rather than making it
 /// cheaper.
-pub fn check(expr: &Expr) -> Result<(), Vec<InferError>> {
-    // Check-mode failures are compiler bugs (a pass produced an ill-typed tree), and
-    // every caller of this entry `.expect()`s them, so the blame nodes go unread.
-    check_located(expr, &InstanceTable::std(), CheckMode::Full)
-        .map_err(|errs| errs.into_iter().map(|e| e.error).collect())
-}
-
-/// [`check`] of a program declaring `instances`, in `mode`, keeping the node each error was
-/// raised at.
 pub(crate) fn check_located(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
@@ -1821,11 +1813,20 @@ mod tests {
     fn a_dependent_projection_opens_its_component_at_the_earlier_ones() {
         let solver = &mut Solver::new();
         assert_eq!(
-            check(&dependent_projection(solver, CompareKind::Equals)),
+            check_located(
+                &dependent_projection(solver, CompareKind::Equals),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            ),
             Ok(())
         );
         assert!(
-            check(&dependent_projection(solver, CompareKind::Greater)).is_err(),
+            check_located(
+                &dependent_projection(solver, CompareKind::Greater),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err(),
             "`.1` equals `p.0`, so it is not greater than it"
         );
     }
@@ -1852,17 +1853,39 @@ mod tests {
             })
             .with_ty(sum.clone())
         };
-        assert_eq!(check(&join(vec![leg(2), leg(3)])), Ok(()));
+        assert_eq!(
+            check_located(
+                &join(vec![leg(2), leg(3)]),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            ),
+            Ok(())
+        );
         assert!(
-            check(&join(vec![leg(2), leg(4)])).is_err(),
+            check_located(
+                &join(vec![leg(2), leg(4)]),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err(),
             "`0..4` is not a candidate of the sum"
         );
         assert!(
-            check(&join(vec![])).is_err(),
+            check_located(
+                &join(vec![]),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err(),
             "a realized conditional has a leg"
         );
         assert!(
-            check(&join(vec![leg(2)])).is_err(),
+            check_located(
+                &join(vec![leg(2)]),
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err(),
             "the candidate `0..3` has no leg, so its rows would be missing"
         );
         let plain = TypedExpr::new(TypedExprNode::Realized {
@@ -1871,7 +1894,12 @@ mod tests {
         })
         .with_ty(Type::data_fun(Type::UIntRange(2), int.clone()));
         assert!(
-            check(&plain).is_err(),
+            check_located(
+                &plain,
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err(),
             "a realized conditional is typed as a sum"
         );
     }
@@ -1883,7 +1911,14 @@ mod tests {
         let solver = &mut Solver::new();
         let pair = reads_its_first_component(solver);
         let past = TypedExpr::proj_index(2).with_ty(Type::fun(pair, prim(BaseType::Int)));
-        assert!(check(&past).is_err());
+        assert!(
+            check_located(
+                &past,
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            )
+            .is_err()
+        );
     }
 
     /// A refinement deficit is decided in the Γ the walk builds from the tree.
@@ -1911,7 +1946,15 @@ mod tests {
             .with_ty(prim(BaseType::Int));
         let tree = TypedExpr::lambda(a, Occurrence::mint(), non_negative, call);
 
-        assert_eq!(check(&tree), Ok(()), "`__elem == a` entails `__elem >= 0`");
+        assert_eq!(
+            check_located(
+                &tree,
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                CheckMode::Full
+            ),
+            Ok(()),
+            "`__elem == a` entails `__elem >= 0`"
+        );
     }
 
     /// `xs ▷ g`, where `xs` is a function `over` `{Int | __elem > 0}` and `g` takes one `over`
@@ -1935,7 +1978,12 @@ mod tests {
     #[test]
     fn a_refinement_blind_check_rejects_unequal_data_function_domains() {
         let check_in = |tree: &TypedExpr, mode| {
-            check_located(tree, &InstanceTable::std(), mode).map_err(|errs| errs.len())
+            check_located(
+                tree,
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                mode,
+            )
+            .map_err(|errs| errs.len())
         };
         let data = applied_across_unequal_domains(Type::data_fun);
         assert!(check_in(&data, CheckMode::Full).is_err());
@@ -1975,7 +2023,7 @@ mod tests {
         let mut ctx = CheckCtx::new(
             Solver::new(),
             tree.node_id(),
-            InstanceTable::std(),
+            Rc::new(crate::ccl::lower::std_instances()),
             CheckMode::Full,
         );
         let _ = check_node(&mut tree, &mut ctx);
@@ -2022,7 +2070,7 @@ mod tests {
             let mut ctx = CheckCtx::new(
                 Solver::new(),
                 node.node_id(),
-                InstanceTable::std(),
+                Rc::new(crate::ccl::lower::std_instances()),
                 CheckMode::Full,
             );
             let _ = check_node(&mut node, &mut ctx);

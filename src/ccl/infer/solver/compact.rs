@@ -4944,24 +4944,30 @@ mod tests {
     }
 
     /// `program` as inference receives it.
-    fn lowered(program: &str) -> crate::ccl::Expr {
+    fn lowered(
+        program: &str,
+    ) -> (
+        crate::ccl::Expr,
+        crate::ccl::infer::solver::traits::InstanceTable,
+    ) {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, program)
-            .into_result()
-            .expect("the program parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the program lowers");
-        crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the program lowers");
+        let expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
-        ))
+        ));
+        (expr, lctx.take_instances())
     }
 
     /// Variables compaction expands inferring `program`.
     fn expansions(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let expanded = expansions_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -4988,8 +4994,8 @@ mod tests {
 
     /// Bounds recorded inferring `program`.
     fn bounds_recorded(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let recorded = crate::ccl::infer::solver::constrain::bounds_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -5082,17 +5088,18 @@ mod tests {
         }
         program.push_str(&format!("c{DEPTH}{}\n", ".extract()".repeat(DEPTH)));
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, &program)
-            .into_result()
-            .expect("the chain parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the chain lowers");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(&program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the chain lowers");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::uniquify::run(lowered),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let (arrived, carried) =
             carried_probe::count(|| typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok());

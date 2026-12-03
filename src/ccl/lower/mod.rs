@@ -129,12 +129,13 @@ pub(crate) use stmts::TUPLE_ASSIGNMENT_LABEL;
 /// The names a type alias may not rebind, re-exported so the test that pins the
 /// refusal iterates the same source [`is_builtin_type_name`] reads.
 pub use stmts::{RESERVED_TYPE_NAMES, is_builtin_type_name};
+#[cfg(test)]
 pub use traits::std_instances;
 
 // Pull every submodule's `pub(super)` helpers into the `lower` namespace so
 // that sibling submodules can reach them via `use super::*`. The external
 // `crate::ccl::lower::…` surface (`LoweringContext`, `LoweringError`,
-// `LoweringResult`, `lower_expr`, `lower_stmts`, `http_requests_source_name`)
+// `LoweringResult`, `lower_expr`, `http_requests_source_name`)
 // is defined directly in this module as `pub`, so these imports stay private
 // — there is nothing public left to re-export onward.
 use comprehension::*;
@@ -364,9 +365,9 @@ impl LoweringError {
     }
 }
 
-/// Output of [`lower_stmts`]: a partial tree beside its errors. Inference can read it when
-/// every error has a recovery placeholder ([`LoweringError::has_stand_in`]); other errors
-/// can leave the tree inconsistent outside a placeholder. No later pass reads a tree with
+/// Output of lowering ([`modules::lower_program`]): a partial tree beside its errors. Inference can
+/// read it when every error has a recovery placeholder ([`LoweringError::has_stand_in`]); other
+/// errors can leave the tree inconsistent outside a placeholder. No later pass reads a tree with
 /// lowering errors.
 #[derive(Debug, PartialEq)]
 pub struct LoweringResult {
@@ -389,7 +390,7 @@ impl LoweringResult {
     /// for call sites that don't care about partial output (e.g. tests).
     ///
     /// Panics if the invariant `value.is_some() || !errors.is_empty()` is
-    /// violated. [`lower_stmts`] guarantees that invariant — either it
+    /// violated. Lowering guarantees that invariant — either it
     /// produces an `Expr` (possibly with `Error` placeholders) or it records
     /// at least one error. The panic only fires on manually-constructed
     /// `LoweringResult { value: None, errors: vec![] }`.
@@ -476,7 +477,7 @@ pub(super) struct TypeParamScope {
 ///
 /// Zero-argument function calls whose name appears in `sources` are lowered to
 /// [`TypedExprNode::Source`] nodes instead of failing with an
-/// [`LoweringError::Unsupported`] error.  After `lower_stmts` returns, the
+/// [`LoweringError::Unsupported`] error.  After `lower_program` returns, the
 /// caller should call [`take_sources`](Self::take_sources) and
 /// [`take_sink_bindings`](Self::take_sink_bindings) to drain both maps and
 /// register each entry with the appropriate downstream contexts.
@@ -491,7 +492,7 @@ pub struct LoweringContext {
     pub(crate) places: crate::ccl::site::Naming,
     /// All sources for this compilation: pre-registered (e.g. stdin, test sources)
     /// plus any discovered during lowering (e.g. an HTTP route's).  Drained by
-    /// [`take_sources`](Self::take_sources) after `lower_stmts` returns so every
+    /// [`take_sources`](Self::take_sources) after `lower_program` returns so every
     /// source is registered with inference and operator-conversion in one pass.
     ///
     /// `pub(super)` so the statement (HTTP route wiring) and expression
@@ -506,7 +507,7 @@ pub struct LoweringContext {
     /// that holds the deferred responses computation (e.g. `"responses"`).  Each entry
     /// pairs the binding name with the [`DataSink`] that should receive the computed
     /// tiles (e.g. [`HttpServerSharedState`]).  Drained by
-    /// [`take_sink_bindings`](Self::take_sink_bindings) after `lower_stmts` returns.
+    /// [`take_sink_bindings`](Self::take_sink_bindings) after `lower_program` returns.
     ///
     /// `pub(super)` so the statement submodule can inspect it when deciding
     /// whether to wrap the program tail in the sink-binding `Record`.
@@ -1066,7 +1067,7 @@ impl LoweringContext {
     ///
     /// Returns every source that was either pre-registered (e.g. stdin, test
     /// stubs) or discovered during lowering (e.g. an HTTP route's).  Call
-    /// after `lower_stmts` returns and pass each entry to
+    /// after `lower_program` returns and pass each entry to
     /// [`GlobalContext`](crate::ccl::context::GlobalContext) for uniform
     /// registration with inference and operator-conversion.
     pub fn take_sources(&mut self) -> HashMap<String, crate::ccl::SourceDefinition> {
@@ -1194,7 +1195,7 @@ impl LoweringContext {
     /// Drain all sink bindings accumulated for this compilation.
     ///
     /// Returns every `(binding_name, DataSink)` pair discovered during lowering
-    /// (e.g. an HTTP route's).  Call after `lower_stmts` returns and pass
+    /// (e.g. an HTTP route's).  Call after `lower_program` returns and pass
     /// each entry to [`GlobalContext`](crate::ccl::context::GlobalContext) so
     /// it can extract the corresponding expressions and subscribe them.
     pub fn take_sink_bindings(&mut self) -> HashMap<String, Arc<dyn DataSink>> {
@@ -1955,49 +1956,9 @@ fn lower_expr_inner(
     }
 }
 
-/// Lower a CHL module's top-level statements to a nested CCL expression.
-///
-/// All statements except the last must be simple name assignments
-/// (`x = expr`), annotated assignments (`x: T = expr`), augmented
-/// assignments (`x op= expr`), or function definitions (`def f(...): ...`);
-/// each becomes an [`TypedExprNode::Let`] binding wrapping the rest. Function
-/// definitions are lowered via [`lower_function_body`], which detects
-/// generator functions (single `for`/`yield` body) and regular functions.
-///
-/// The last statement must be a bare expression ([`ChlStmt::Expr`])
-/// or an `if`/`else` block.
-///
-/// When sink bindings are registered during lowering (e.g. an HTTP route's),
-/// the final expression is wrapped so the program ends in
-/// `ExprStmt(<body>, Record{sink: Var(sink), …})`.  The record is the
-/// sink-binding contract; each field is the name that
-/// [`crate::ccl::channelize`] resolves to the computed response morphism.
-/// `channelize` removes all `Feed` nodes and then collapses the `ExprStmt` to
-/// its body, leaving a clean `Let* Record{…}` shape for `compile_program`.
-pub fn lower_stmts(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
-    // A module lowered alone reaches `std`'s traits, as the prelude gives a program's modules.
-    if !ctx.instances.has_std() {
-        ctx.instances = (*crate::ccl::infer::solver::traits::InstanceTable::std()).clone();
-    }
-    let lowered = lower_root(module, ctx);
-    let sinks = std::mem::take(&mut ctx.declared_sinks);
-    let mut errors = lowered.errors;
-    let value = lowered.value.map(|body| {
-        let (body, refused) = finish_program(&module.body, body, &sinks, ctx);
-        errors.extend(refused);
-        body
-    });
-    errors.sort_by_key(|e| {
-        let span = e.span();
-        (span.file, span.start, span.end)
-    });
-    LoweringResult { value, errors }
-}
-
 /// Lower the root module `module`, whose last statement is the program's value,
 /// leaving its sinks declared ([`LoweringContext::declared_sinks`]) and its tail
-/// unread. [`lower_stmts`] finishes a program of one module; a program of
-/// several finishes once its runs are in place (`modules`).
+/// unread. [`modules::lower_program`] finishes the program once its runs are in place.
 pub(super) fn lower_root(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
     ctx.places.add_module(&[], &module.body);
     lower_module(module, ctx, Lowered::Root)
@@ -2253,7 +2214,7 @@ pub(crate) mod test_helpers {
     use crate::{
         ccl::{
             Type,
-            lower::{LoweringContext, LoweringError, lower_stmts},
+            lower::{LoweringContext, LoweringError},
         },
         chl_parser::{
             FileId,
@@ -2280,11 +2241,39 @@ pub(crate) mod test_helpers {
         .into()
     }
 
-    /// A context outside any program, which reaches `std`'s traits and instances as a module
-    /// the prelude reaches does, so a comprehension's `for` clause lowers.
+    /// Lower `module` alone, as the root of a program of one module, under `ctx`, which holds
+    /// `std`'s instances ([`std_context`]). A test of lowering reads the tree this gives: the
+    /// names lowering mints count from the context's start, which lowering `std` into the same
+    /// context, as [`crate::ccl::lower::modules::lower_program`] does, would advance.
+    pub(crate) fn lower_stmts(
+        module: &ChlModule,
+        ctx: &mut LoweringContext,
+    ) -> crate::ccl::lower::LoweringResult {
+        assert!(
+            ctx.instances.has_std(),
+            "a module lowered alone reads `std`'s instances from its context (`std_context`)"
+        );
+        let lowered = super::lower_root(module, ctx);
+        let sinks = std::mem::take(&mut ctx.declared_sinks);
+        let mut errors = lowered.errors;
+        let value = lowered.value.map(|body| {
+            let (body, refused) = super::stmts::finish_program(&module.body, body, &sinks, ctx);
+            errors.extend(refused);
+            body
+        });
+        errors.sort_by_key(|e| {
+            let span = e.span();
+            (span.file, span.start, span.end)
+        });
+        crate::ccl::lower::LoweringResult { value, errors }
+    }
+
+    /// A context outside any program, holding `std`'s traits and instances as a module the
+    /// prelude reaches does ([`crate::ccl::lower::std_instances`]), so a comprehension's `for`
+    /// clause lowers.
     pub(crate) fn std_context() -> LoweringContext {
         LoweringContext {
-            instances: (*crate::ccl::infer::solver::traits::InstanceTable::std()).clone(),
+            instances: crate::ccl::lower::std_instances(),
             ..LoweringContext::default()
         }
     }
@@ -2313,13 +2302,13 @@ pub(crate) mod test_helpers {
             .expect("Failed to parse module")
     }
 
-    /// Lower `stmts`, expect exactly one lowering error, and return it.
+    /// Lower `code` as a program, expect exactly one lowering error, and return it.
     ///
     /// Test-only convenience: most negative-path tests want to check the
     /// single error they expect against a pattern, so we unpack the `Vec`
     /// here once instead of at every call site.
-    pub(crate) fn expect_one_lowering_error(module: &ChlModule) -> LoweringError {
-        let errs = lower_stmts(module, &mut LoweringContext::default())
+    pub(crate) fn expect_one_lowering_error(code: &str) -> LoweringError {
+        let errs = lower_stmts(&parse_module(code), &mut std_context())
             .into_result()
             .expect_err("expected lowering error");
         assert_eq!(
@@ -2416,11 +2405,12 @@ mod tests {
             x[0] = 1
             x"#},
         ] {
-            let module = super::test_helpers::parse_module(code);
-            let mut ctx = super::LoweringContext::default();
-            let errs = super::lower_stmts(&module, &mut ctx)
-                .into_result()
-                .expect_err("expected a lowering error");
+            let errs = super::test_helpers::lower_stmts(
+                &super::test_helpers::parse_module(code),
+                &mut super::test_helpers::std_context(),
+            )
+            .into_result()
+            .expect_err("expected a lowering error");
             assert!(
                 format!("{errs:?}").contains("keyed write"),
                 "expected the keyed-write diagnostic for:\n{code}\ngot {errs:?}"

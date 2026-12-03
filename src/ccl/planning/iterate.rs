@@ -1174,7 +1174,12 @@ mod tests {
         // And that domain is exactly what disqualifies it as an iteration source.
         let mut expr = Expr::var(Name::from("xs")).with_ty(sum);
         let before = symbolic(&expr);
-        insert_iterate_markers(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_markers(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1383,7 +1388,13 @@ mod tests {
     #[test]
     fn test_wrap_with_iterate_unrefined_list_prepends_trivial_iterate() {
         let mut expr = list_123();
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         let head = chain_head(&expr);
         assert!(
             is_iterate_apply(head),
@@ -1410,7 +1421,13 @@ mod tests {
         let refined_domain = refined_ty(Type::UIntRange(3), pred.duplicate());
 
         let mut expr = list_123().with_ty(data_fun_ty(refined_domain, int));
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         let TypedExprNode::Compose(elts) = &expr.node else {
             panic!("expected Compose, got: {}", symbolic(&expr));
@@ -1463,7 +1480,13 @@ mod tests {
         let outer_refined = refined_ty(inner_refined, outer_pred);
 
         let mut expr = list_123().with_ty(data_fun_ty(outer_refined, int));
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         let TypedExprNode::Compose(elts) = &expr.node else {
             panic!("expected Compose, got: {}", symbolic(&expr));
@@ -1497,7 +1520,13 @@ mod tests {
         let pred = trivially_true_predicate(int_ty());
         let mut expr = make_iterate(pred);
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1523,7 +1552,13 @@ mod tests {
         )
         .with_ty(list_ty);
 
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
 
         // Outer Let stays as a Let — no wrap inserted at the program root.
         let TypedExprNode::Let {
@@ -1563,7 +1598,13 @@ mod tests {
         ]));
 
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1578,7 +1619,13 @@ mod tests {
         // to iterate; the helper bails without modifying anything.
         let mut expr = Expr::lit(Lit::Int(5)).with_ty(int_ty());
         let before = symbolic(&expr);
-        wrap_with_iterate(&mut expr, &mut Default::default(), &PredMemo::new(), "test").unwrap();
+        wrap_with_iterate(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+            "test",
+        )
+        .unwrap();
         assert_eq!(symbolic(&expr), before);
     }
 
@@ -1597,7 +1644,12 @@ mod tests {
             fun_ty(fun_ty(Type::UIntRange(3), int.clone()), int.clone()),
             int,
         );
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, .. } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1622,7 +1674,12 @@ mod tests {
             ),
             fun_ty(int, fun_ty(Type::UIntRange(3), Type::UIntRange(3))),
         );
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Apply { argument, .. } = &expr.node else {
             panic!("expected Apply, got: {}", symbolic(&expr));
         };
@@ -1669,7 +1726,12 @@ mod tests {
             ),
         );
         let before = symbolic(&expr);
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         assert_eq!(
             symbolic(&expr),
             before,
@@ -1691,7 +1753,12 @@ mod tests {
                 ]),
                 int,
             ));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Copair(operands) = &expr.node else {
             panic!("expected Copair, got: {}", symbolic(&expr));
         };
@@ -1719,7 +1786,12 @@ mod tests {
         // Same shape as the collection case above, differing only in kind.
         let mut expr = Expr::new(TypedExprNode::DisjointJoin(vec![list_123(), list_123()]))
             .with_ty(Type::fun(int.clone(), int));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::DisjointJoin(operands) = &expr.node else {
             panic!("expected DisjointJoin, got: {}", symbolic(&expr));
         };
@@ -1766,7 +1838,12 @@ mod tests {
         })
         .with_ty(hist_ty);
 
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
 
         let TypedExprNode::Transact { writers, .. } = &expr.node else {
             panic!("expected Transact, got: {}", symbolic(&expr));
@@ -1797,7 +1874,12 @@ mod tests {
             component,
         )]))
         .with_ty(Type::Record(vec![("out".into(), component_ty.clone())]));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Record(fields) = &expr.node else {
             panic!("still a record: {}", symbolic(&expr));
         };
@@ -1825,7 +1907,12 @@ mod tests {
             ("xs".into(), fun_ty(Type::UIntRange(3), int.clone())),
             ("n".into(), int),
         ]));
-        insert_iterate_recurse(&mut expr, &mut Default::default(), &PredMemo::new()).unwrap();
+        insert_iterate_recurse(
+            &mut expr,
+            &mut PlanningCtx::of(std_checker()),
+            &PredMemo::new(),
+        )
+        .unwrap();
         let TypedExprNode::Record(fields) = &expr.node else {
             panic!("expected Record, got: {}", symbolic(&expr));
         };
