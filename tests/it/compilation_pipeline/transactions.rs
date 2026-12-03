@@ -1,6 +1,6 @@
-//! Transactional stores (`Mut(V, Txn)` + `with begin():`) — the commit-operator
+//! Transactional stores (`Cell(V)` + `with begin():`) — the commit-operator
 //! path. Batch (finite-loop and standalone) single-variable transactions run
-//! end-to-end: `x: Mut(V, Txn)` folds into a commit store shared with the mutable variables
+//! end-to-end: `x: Cell(V)` folds into a commit store shared with the mutable variables
 //! some block relates it to, and each `with begin():` block is a writer.
 //!
 //! **Reading a mutable variable: two constructs, and the difference is what these tests assert.** A
@@ -13,7 +13,7 @@
 //! scalar-valued expected tile a *semantic* assertion.
 //!
 //! Translated from the prototype's transaction suite (its `txn x = e` introducer
-//! is the `x: Mut(V, Txn) := e` annotation here).
+//! is the `x: Cell(V) := e` annotation here).
 
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -81,7 +81,7 @@ fn check_compile_error(code: &str, needle: &str) {
     40
 )]
 // TODO(refined-txn-body): a transaction body writing a *refined* mutable variable
-// (`pool: Mut({Int where _ >= 0}, Txn)`) has no case here, blocked twice over.
+// (`pool: Cell({Int where _ >= 0})`) has no case here, blocked twice over.
 //
 // A `^+` write records its sum, so `pool := pool ^+ 1` types the written value
 // `{Int | __elem == pool + 1}` — a predicate naming the mutable binder.
@@ -578,7 +578,7 @@ fn final_mut_var_value(code: &str) -> Value {
 // ---------------------------------------------------------------------------
 // Compound (tuple / record) transactional mutable variables
 //
-// A `Mut({Int, Int}, Txn)` / `Mut({x: Int}, Txn)` mutable variable holds one compound
+// A `Cell({Int, Int})` / `Cell({x: Int})` mutable variable holds one compound
 // `Value`; the commit-store path already threads it (it decodes its seed through the same
 // `seed_value` the induction path does, and materializes and opens at the value-Case
 // decision merge). Enabling it needed only the tuple/record type annotation
@@ -1610,14 +1610,15 @@ fn awaiting_a_mut_var_twice_rejected() {
 fn borrow_after_await_final_rejected() {
     check_compile_error(
         indoc! {r#"
-            def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
+            def draw(p: Mut(Int), amt: Int):
+                p := p - amt
 
-            pool: Mut(Int, Txn) := 100
-            draw(&pool, 10)
+            pool: Cell(Int) := 100
+            with begin():
+                draw(&pool, 10)
             f = await_final(pool)
-            draw(&pool, 20)
+            with begin():
+                draw(&pool, 20)
             f
         "#},
         "unreferenceable after `await_final(pool)`",
@@ -1695,7 +1696,7 @@ fn load_from_with_a_mut_annotation_rejected() {
     check_compile_error(
         indoc! {r#"
             @LoadFrom(n)
-            held: Mut(Int, Txn)
+            held: Mut(Int)
             held
         "#},
         "declares a mutable, but a load binds a plain value",
@@ -2706,21 +2707,17 @@ fn bare_txn_read_outside_tx_rejected() {
     );
 }
 
-/// The rule follows a `Mut(_, Txn)` **parameter** into the callee: a borrow hands
-/// the callee a mutable variable in its own right, so a read of it outside the callee's
-/// block requires `Transaction`, and so does a call of the callee, which no block encloses
-/// here. Reading only inside a block is permanent (the CHL spec, "8.3 Reads"), so it holds
-/// through a function boundary as well as at the top level.
+/// A captured cell read outside a function's transaction requires a transaction of its caller.
 #[test]
-fn bare_read_of_a_mut_param_outside_a_block_rejected() {
+fn captured_read_outside_a_block_requires_transaction() {
     check_compile_error(
         indoc! {r#"
-            def draw(p: Mut(Int, Txn), amt):
-                before = p
+            pool: Cell(Int) := 100
+            def draw(amt):
+                before = pool
                 with begin():
-                    p := p - amt
-            pool: Mut(Int, Txn) := 100
-            draw(&pool, 10)
+                    pool := pool - amt
+            draw(10)
             await_final(pool)
         "#},
         "this requires `Transaction` outside a `with begin():` block",
@@ -2993,7 +2990,7 @@ fn multiple_if_guards_route_independently() {
 }
 
 /// `Txn` is never inferred: a transactional mutable variable must be spelled
-/// `Mut(V, Txn)`. A fully-inferred bare `:=` mutable variable is an *induction* accumulator, so
+/// `Cell(V)`. A fully-inferred bare `:=` mutable variable is an *induction* accumulator, so
 /// writing it inside a `with begin():` block is rejected — the block did not
 /// silently promote it to a `Txn` mutable variable.
 #[test]
@@ -3109,15 +3106,13 @@ fn out_of_block_txn_write_rejected() {
     );
 }
 
-/// C3, borrowing flavor: a `Mut(_, Txn)` writer body that assigns its mutable variable
-/// *without* a `with begin():` block requires `Transaction`, so a call of it that no block
-/// encloses is rejected.
+/// A loan of a cell requires the transaction that supplies its content.
 #[test]
 fn borrowed_txn_write_without_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
-            def w(p: Mut(Int, Txn)):
+            store: Cell(Int) := 0
+            def w(p: Mut(Int)):
                 p := 50
             w(&store)
             0
@@ -3126,7 +3121,7 @@ fn borrowed_txn_write_without_block_rejected() {
     );
 }
 
-/// C4: a borrowing transactional writer *called inside* a `with begin():`
+/// C4: a function that opens a transaction *called inside* a `with begin():`
 /// block is a nested transaction: the call commits, and a block's body may not.
 /// Inference refuses it at the call (the textual nested-`with` check cannot see a
 /// transaction reached via a call).
@@ -3135,13 +3130,13 @@ fn txn_writer_called_inside_block_rejected() {
     check_compile_error(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
-            def do_it(p: Mut(Int, Txn)):
+            pool: Cell(Int) := 100
+            def do_it():
                 with begin():
-                    p := p - 10
+                    pool := pool - 10
             with begin():
                 pool := pool - 5
-                y = do_it(&pool)
+                y = do_it()
             with begin():
                 out << pool
             out
@@ -3188,7 +3183,7 @@ fn transaction_handle_binding_rejected() {
 /// statement, as a binding's definition, as an operand, in the order it is written, as a
 /// guard's condition, or under `and`, which calls it only where its left operand holds; it may
 /// be passed to another function that calls it; the variable may be one the function
-/// captures or a `Mut(_, Txn)` parameter; and the requirement may be written as a clause.
+/// captures or a reference parameter; and the requirement may be written as a clause.
 #[rstest]
 #[case::a_call_statement(indoc! {r#"
     stock: Cell(Int) := 100
@@ -3301,8 +3296,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 99)]
 #[case::a_parameter(indoc! {r#"
-    store: Mut(Int, Txn) := 0
-    def add(p: Mut(Int, Txn)) => Int:
+    store: Cell(Int) := 0
+    def add(p: Mut(Int)) => Int:
         p := p + 50
         1
     for q in [1, 2]:
@@ -3522,14 +3517,6 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
         1
     w(&store)
 "#}, "requires `Transaction` outside")]
-#[case::legacy_parameter_cannot_open_transaction(indoc! {r#"
-    store: Cell(Int) := 0
-    def w(p: Mut(Int, Txn)):
-        with begin():
-            p += 1
-    w(&store)
-    await_final(store)
-"#}, "requires `Transaction` outside")]
 #[case::local_cell(indoc! {r#"
     def f(n: Int):
         store: Cell(Int) := 0
@@ -3546,19 +3533,6 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
         1
     f(1)
 "#}, "run-owned declaration")]
-#[case::await_borrowed_history(indoc! {r#"
-    def f(p: Mut(Int, Txn)):
-        await_final(p)
-    store: Cell(Int) := 0
-    f(&store)
-"#}, "declared as a root cell")]
-#[case::legacy_outside_transaction(indoc! {r#"
-    store: Mut(Int, Txn) := 0
-    def w(p: Mut(Int)) => Int:
-        p := 50
-        1
-    w(&store)
-"#}, "requires `Transaction` outside")]
 #[case::overlapping_loans(indoc! {r#"
     def f(a: Mut(Int), b: Mut(Int)):
         a += 1
@@ -3568,14 +3542,6 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
         f(&store, &store)
     await_final(store)
 "#}, "reached twice")]
-#[case::local_cannot_acquire_cell_domain(indoc! {r#"
-    local: Mut(Int) := 0
-    def f(p: Mut(Int, Txn)):
-        with begin():
-            p += 1
-    f(&local)
-    local
-"#}, "cannot acquire a cell's commit domain")]
 #[case::no_initializer(indoc! {r#"
     store: Cell(Int)
     0
@@ -3708,7 +3674,7 @@ fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
 }
 
 // ---------------------------------------------------------------------------
-// A variable's identity is the `Mut(_, Txn)` type on the α-unique binding, not the
+// A variable's identity is the storage declaration on the α-unique binding, not the
 // surface base name — so a local variable merely *spelled* like a mutable variable is
 // not confused for it (A1: a compiler panic; A2: a spurious rejection).
 // ---------------------------------------------------------------------------
@@ -4261,32 +4227,26 @@ fn live_read_progresses_past_deny() {
     );
 }
 
-/// Cross-function transactional writer: `def transfer(src, dst, amt)` writes two
-/// `Mut(_, Txn)` mutable variables inside one `with begin():` block. Inlining
-/// beta-reduces the call so the writes name the caller's `a`/`b` bindings, which
-/// `collect_txn_mut_vars` finds on the inlined, typed tree (the whole point of
-/// keying mutable variable identity by the `Mut(_, Txn)` type, not a base name). After
-/// `transfer(a, b, 30)`: `a` = 100 − 30 = 70, `b` = 0 + 30 = 30 — the trailing
-/// read-only transaction reads `a + b` = 100, the conserved total.
+/// A transaction can lend two cells to a function.
 #[test]
 fn cross_function_transfer_conserves_total() {
     check_tile(
         indoc! {r#"
-            def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt):
-                with begin():
-                    src := src - amt
-                    dst := dst + amt
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
-            transfer(&a, &b, 30)
+            def transfer(src: Mut(Int), dst: Mut(Int), amt):
+                src := src - amt
+                dst := dst + amt
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
+            with begin():
+                transfer(&a, &b, 30)
             await_final(a) + await_final(b)
         "#},
         Tile::Scalar(ColumnValue::Ints(vec![100])),
     );
 }
 
-// A heterogeneous multi-key mutable variable: a `Mut(String, Txn)` and a
-// `Mut(Int, Txn)` committed together in one block. Regression for the
+// A heterogeneous multi-key mutable variable: a `Cell(String)` and a
+// `Cell(Int)` committed together in one block. Regression for the
 // variable-wide value extent (`build_commit_store`), which is the union of the
 // distinct per-key extents rather than whichever key was iterated last —
 // reading either key returns its own type. `label` is declared first, so a
@@ -4589,7 +4549,7 @@ fn a_keyed_write_through_a_mut_parameter() {
 /// A transactional map seeded **empty** and filled by its writers — the shape a request
 /// handler takes, where no key is known until a request names one.
 ///
-/// The seed carries no key or value type of its own; `Mut(Map(String, Int), Txn)` supplies
+/// The seed carries no key or value type of its own; `Cell(Map(String, Int))` supplies
 /// both ([`cambra::ccl::Builtin::EmptyMap`]). Asserting the entries is what makes this more
 /// than a compile check: each write joins a map that started with nothing, so the writes
 /// alone account for every entry.

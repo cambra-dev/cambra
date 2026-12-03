@@ -1281,10 +1281,8 @@ fn runs_any(body: &[Spanned<Stmt>], pred: impl Fn(&Stmt) -> bool) -> bool {
 
 /// Whether the declaration introduces a cell sequenced by the commit order.
 fn is_txn_annotation(annotation: &TypeAnnotation) -> bool {
-    matches!(&annotation.ty.node, Expr::Call { func, args }
-        if matches!(&func.node, Expr::Name(n) if n == "Cell")
-            || (matches!(&func.node, Expr::Name(n) if n == "Mut")
-            && args.iter().any(|a| matches!(&a.node, Expr::Name(n) if n == "Txn"))))
+    matches!(&annotation.ty.node, Expr::Call { func, .. }
+        if matches!(&func.node, Expr::Name(n) if n == "Cell"))
 }
 
 fn is_place_annotation(annotation: &TypeAnnotation) -> bool {
@@ -4745,8 +4743,8 @@ mod tests {
     fn two_with_sites_writing_one_variable_through_a_call_are_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 0
-            def set(p: Mut(Int, Txn), r):
+            pool: Cell(Int) := 0
+            def set(p: Mut(Int), r):
                 p := r
             for r in [2, 3]:
                 with begin():

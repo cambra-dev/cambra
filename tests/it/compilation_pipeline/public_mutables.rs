@@ -71,7 +71,6 @@ fn a_module_keeps_its_places_private(#[case] root: &str, #[case] needle: &str) {
 
 #[rstest]
 #[case::induction("Mut(Int)")]
-#[case::transactional("Mut(Int, Txn)")]
 #[case::deferred("Feed(Int)")]
 fn a_module_type_cannot_store_a_place_entry(#[case] entry: &str) {
     let library = format!("param p: Module{{stock: {entry}}}\npub value = 0");

@@ -33,7 +33,7 @@ pub enum ParameterMode {
 pub enum PlaceKind {
     /// An induction `Mut(V)`.
     Mutable,
-    /// An overwrite history ordered by commits, used by a cell or its loan.
+    /// A root cell.
     Transactional,
     /// A `Feed(T)`.
     Deferred,
@@ -45,10 +45,7 @@ impl PlaceKind {
         matches!(self, Self::Mutable | Self::Transactional)
     }
 
-    /// Whether this binding class admits captured writes. A Cell (or a legacy
-    /// transactional parameter) has a commit order and a Feed needs no order.
-    /// Regular mutable loans are classified as mutable at the binding even if
-    /// their internal history domain is Txn.
+    /// Whether this binding class admits captured writes.
     pub fn allows_captured_writes(self) -> bool {
         matches!(self, Self::Transactional | Self::Deferred)
     }

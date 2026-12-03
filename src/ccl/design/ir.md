@@ -268,9 +268,7 @@ source left in place inside the level, out of the domain's scope.
 
 `x := init` introduces overwrite storage with `MutDecl { storage, binding, init, body }`.
 The storage kind distinguishes a local induction accumulator from a run-owned cell
-(`x: Cell(V) := init`) before inference chooses or specializes any history domain. The
-legacy `Mut(V, Txn)` spelling also declares a run-owned cell; it retains its historical
-cross-transaction loan syntax until that spelling is removed. The binder is
+(`x: Cell(V) := init`) before inference chooses or specializes any history domain. The binder is
 live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
 writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
 causal `LetRec` or, for sequential positions, shadowing `Let`s.

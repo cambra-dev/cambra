@@ -902,19 +902,19 @@ fn an_imported_function_writes_the_callers_state(
     #[case] transfer: &str,
 ) {
     let bank = indoc! {"
-        pub def draw(p: Mut(Int, Txn), amt: Int):
-            with begin():
-                p := p - amt
-        pub def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt):
-            with begin():
-                src := src - amt
-                dst := dst + amt
+        pub def draw(p: Mut(Int), amt: Int):
+            p := p - amt
+        pub def transfer(src: Mut(Int), dst: Mut(Int), amt):
+            src := src - amt
+            dst := dst + amt
     "};
     let root = formatdoc! {"
-        {import}a: Mut(Int, Txn) := 100
-        b: Mut(Int, Txn) := 0
-        {draw}(&a, 10)
-        {transfer}(&a, &b, 30)
+        {import}a: Cell(Int) := 100
+        b: Cell(Int) := 0
+        with begin():
+            {draw}(&a, 10)
+        with begin():
+            {transfer}(&a, &b, 30)
         await_final(a) * 1000 + await_final(b)
     "};
     check_program_scalar(&program(&root, &[("bank", bank)]), Value::Int(60_030));

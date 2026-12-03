@@ -544,8 +544,8 @@ fn emit_node_inner(
             let mut_value = var_ty.mut_value_type();
             // A write's target is a mutable variable: a binder bound at its history, which a
             // `:=` introduction and a borrowed parameter are and nothing else is
-            // (`src/ccl/design/mutability.md`, "Mutability is the type (no lowering
-            // registry)"). `x = 0; x += 1` writes a value.
+            // (`src/ccl/design/mutability.md`, "Mutable declarations and writes").
+            // `x = 0; x += 1` writes a value.
             let Some(mut_val) = mut_value else {
                 return Err(ctx.raise(InferError::MutWriteToNonMutable {
                     name: name.base().to_string(),
@@ -1725,12 +1725,6 @@ fn borrowed_arguments<C: Typing>(
                     .as_place()
                     .or_else(|| param.and_then(Type::as_place));
                 if let Some(borrowed) = borrowed {
-                    if borrowed.kind == crate::ccl::place::PlaceKind::Transactional
-                        && !param
-                            .is_some_and(|ty| matches!(ty.history_parts(), Some((Type::Txn, _, _))))
-                    {
-                        ctx.record_transactional_access(name);
-                    }
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
                         | crate::ccl::place::PlaceKind::Transactional => {
@@ -1939,7 +1933,7 @@ fn keyed_write_type<C: Typing>(
                 return InferError::Unsupported(format!(
                     "keyed write `{label}[k] := …` needs the collection's type at this \
                      point, but `{}` is not resolved yet — annotate the introduction \
-                     (`{label}: Mut(Map(K, V), Txn) := …`)",
+                     with its collection type",
                     chl_type(collection)
                 ));
             }

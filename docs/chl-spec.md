@@ -2426,7 +2426,7 @@ marked one carries its status per "How to read this document".)
   are a set, so their written order does not matter.
 - `{T where p(_)}` — refinement type (§6.4), where `_` refers to the value being refined.
 - `Mut(V)` — local mutable variable or borrowed content; `Cell(V)` — run-owned
-  transactional storage (§6.2, §8). `Mut(V, Txn)` is the legacy transactional spelling.
+  transactional storage (§6.2, §8).
 - `Map(K, V)` — finite-map type. The entry list `[k: v, …]`
   ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)) parses as the list of
   entry pairs that `map([…])` re-keys.
@@ -2667,12 +2667,8 @@ at declarations and parameters that borrow. `Cell(V)` declares run-owned
 transactional storage; a cell is not a parameter type or a value that can be
 stored in another value. Its content is lent as a `Mut(V)` inside a transaction.
 
-These forms are **implemented** for the default realm. Mutation and
-transactions are specified in §8, feeds in §3.7. Existing `Mut(V, Txn)`
-declarations and explicitly transactional borrowing parameters remain accepted
-during migration. The legacy pairing can lend a history across transactions;
-`Cell(V)` lends only its current content. `Txn` remains the internal domain of
-cell histories, separate from the storage class.
+A function can open a transaction in which it accesses a captured cell.
+A `Mut(V)` loan of cell content lasts for the borrowing call within the transaction.
 
 Two supporting rules (implemented):
 
@@ -3124,11 +3120,8 @@ The rules, and what each one is doing:
   capitalized one binds a value the type language cannot see. A capitalized
   parameter is a type parameter ([Type parameters](#type-parameters)).
 - **The type language's own names are reserved.** `Int`, `UInt`, `String`,
-  `Bool`, `Unit` and `Txn`, and the constructors `Array`, `Collection`, `Feed`,
-  `FullMap`, `List`, `Map`, `Mut`, `Option` and `Set`, are refused as alias
-  targets. The four writable primitives keep their meaning; `Unit` and `Txn` are
-  reserved without being writable as annotations at all — the unit type is
-  written `{}` (§6.6) and `Txn` is read only in a `Mut(V, Txn)` second slot.
+  `Bool` and `Unit`, and the constructors `Array`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`,
+  `Map`, `Mut` and `Set`, are refused as alias targets. The unit type is written `{}` (§6.6).
 - **An alias is block-scoped** (§5), and each block declares a given name once.
   An alias in an inner block shadows a same-named outer one from its statement
   to the end of that block, and the outer one is back after it.
@@ -4545,7 +4538,7 @@ trait Scales(V, F):
 - **A signature may refine its parameter and result types.** Each call satisfies the parameter
   refinements. Each instance's function satisfies the result refinement. Refinements are
   instantiated at each use of the signature's type parameters.
-- **A parameter may borrow.** `Mut(V)`, `Mut(V, Txn)` and `Feed(V)` state a
+- **A parameter may borrow.** `Mut(V)` and `Feed(V)` state a
   parameter as they do on a `def` ([6.2 Non-purity as type
   wrappers](#62-non-purity-as-type-wrappers)): the caller's variable or feed is the argument, and an
   instance's function writes it. A signature states them nowhere else, neither nested in a type nor
@@ -4554,12 +4547,11 @@ trait Scales(V, F):
 
   ```python
   trait Take(T):
-      def take(t: T, s: Mut(Int, Txn), n: Int) => Int
+      def take(t: T, s: Mut(Int), n: Int) => Int
 
   instance Take(Box):
       def take(t, s, n):
-          with begin():
-              s := s - n
+          s := s - n
           n
   ```
 
@@ -5263,7 +5255,7 @@ balance: Cell(Int) := 0        # run-owned cell over the default realm's commit 
 - `Cell(V)` — run-owned shared storage, declared explicitly at a module's
   top level. Reads, writes and borrows of its content require a transaction.
   A local accumulator cannot acquire a cell's commit domain by passing it to
-  a function. The legacy syntax `Cell(V)` replaces is `Mut(V, Txn)`.
+  a function.
 - `Mut(…)` is also legal as a function **parameter** annotation —
   a borrowed parameter, so a callee can write the caller's variable
   (§6.2). It carries a **downward-only, no-aliasing** discipline: a `Mut`
@@ -5613,7 +5605,7 @@ Consequences a program may rely on:
 ### 8.6 `await_final`
 
 `await_final(x)` is a builtin call on a directly named root cell
-`x: Cell(V)` (or its legacy declaration), not a borrowed parameter. It is an
+`x: Cell(V)`. It is an
 expression of type `V`: the cell's **final
 committed value**, once every block that writes `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
@@ -5996,7 +5988,7 @@ run inventory as inv use stock                        # binds `inv`, and `stock`
 
 ### 9.4 Parameters
 
-A parameter annotated `Mut(V)`, `Mut(V, Txn)` or `Feed(V)` borrows a place. Its run argument
+A parameter annotated `Mut(V)` or `Feed(V)` borrows a place. Its run argument
 uses `&`, as in `run sinker(sink=&out)`. An unmarked argument is a value read and cannot satisfy
 a borrowing parameter. A value parameter accepts no `&` argument. The borrowed place remains
 in its declaring scope. Direct writes during the run act on that declaration. An exported function
@@ -7000,8 +6992,8 @@ with parser-level support that lowering rejects:
   value of a nominal type over a reload are **[Decided]** and unimplemented
   ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
 - **The target syntax at large** — the mutation and transaction **core is implemented** (`:=`,
-  `with begin():`, `Mut(…, Txn)` mutable variables, feeds — §8), now spelled in the canonical target
-  syntax: parenthesised type application (`Mut(V, Txn)`, `List(T)`) and capitalized primitive names
+  `with begin():`, `Cell(V)` declarations and feeds, §8). Type applications use parentheses
+  (`Cell(V)`, `List(T)`). Primitive types use capitalized names
   (`Int`, `Bool`, `String`), with record types `{name: T, …}` and tuple types `{T, U}` writable in
   annotation position (§6.1), and variants writable in all three positions — type, term and pattern
   (§6.5, §3.15, §4.10). The remaining **Direction** notes are unimplemented: `rec` bindings (§4.3),

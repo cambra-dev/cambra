@@ -547,12 +547,8 @@ impl Printer<'_, '_> {
                 } if crate::ccl::subst::codomain_depends_on(key, codomain) => {
                     NOT_PRINTABLE.to_string()
                 }
-                Type::Fun {
-                    domain, codomain, ..
-                } => match history_kind {
-                    HistoryKind::Overwrite => {
-                        format!("Mut({}, {})", self.ty(codomain), self.ty(domain))
-                    }
+                Type::Fun { codomain, .. } => match history_kind {
+                    HistoryKind::Overwrite => format!("Mut({})", self.ty(codomain)),
                     _ => format!("Feed({})", self.ty(codomain)),
                 },
                 _ => NOT_PRINTABLE.to_string(),

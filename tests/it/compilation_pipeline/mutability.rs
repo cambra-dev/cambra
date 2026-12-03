@@ -99,9 +99,9 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
     calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
 "#}, 175)]
 #[case::transaction(indoc! {r#"
-    def bump(x: Mut(Int, Txn)):
+    def bump(x: Mut(Int)):
         x += 1
-    r: Mut({a: Int, b: Int}, Txn) := (a=2, b=5)
+    r: Cell({a: Int, b: Int}) := (a=2, b=5)
     with begin():
         bump(&r.a)
     result = await_final(r)
@@ -1035,28 +1035,25 @@ fn write_of_the_wrong_type_is_rejected_against_the_mut_vars_value_type() {
     );
 }
 
-/// `Mut(…)` takes one or two type arguments (`Mut(V)` or `Mut(V, Txn)`); three
-/// is rejected at lowering.
+/// A `Mut(V)` annotation takes one type argument.
 #[test]
 fn mut_annotation_with_too_many_arguments_rejected() {
     expect_compile_error(
         indoc::indoc! {r#"
-            x: Mut(Int, Txn, Int) := 0
+            x: Mut(Int, Int, Int) := 0
             x"#},
-        "takes one or two arguments",
+        "takes one type argument",
     );
 }
 
-/// The only explicit `Mut` sequencing domain is `Txn`; any other second argument
-/// (`Mut(V, Foo)`) is rejected — omit it (`Mut(V)`) to infer a loop's induction
-/// domain.
+/// A commit domain cannot be written on a `Mut` declaration.
 #[test]
-fn mut_annotation_with_non_txn_domain_rejected() {
+fn mut_annotation_with_commit_domain_rejected() {
     expect_compile_error(
         indoc::indoc! {r#"
-            x: Mut(Int, Foo) := 0
+            x: Mut(Int, Txn) := 0
             x"#},
-        "only explicit `Mut` sequencing domain is `Txn`",
+        "takes one type argument",
     );
 }
 
@@ -1257,9 +1254,6 @@ fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(#[case] code
     y"#})]
 #[case::mut_bounded(indoc::indoc! {r#"
     y <: Mut(Int) := 0
-    y"#})]
-#[case::mut_txn_bounded(indoc::indoc! {r#"
-    y <: Mut(Int, Txn) := 0
     y"#})]
 fn mut_decl_annotation_is_exact_and_is_a_mut(#[case] code: &str) {
     expect_compile_error(code, "is not a valid mutable-variable annotation");
@@ -3144,7 +3138,7 @@ fn write_typechecks_against_the_solver_scope_built_from_the_program() {
 }
 
 /// The transactional sibling of the case above: each write answers to the declared
-/// restriction of a `Mut(_, Txn)` variable.
+/// restriction of a cell.
 #[test]
 fn transactional_write_answers_to_the_declared_restriction() {
     check_scalar(

@@ -1343,16 +1343,9 @@ impl InferCtx {
         declares: bool,
         storage: Option<crate::ccl::StorageKind>,
     ) {
-        if let Some((domain, _, history_kind)) = ty.history_parts() {
-            let transactional = storage.map_or_else(
-                || {
-                    matches!(history_kind, crate::ccl::ty::HistoryKind::Overwrite)
-                        && matches!(domain, Type::Txn)
-                },
-                crate::ccl::StorageKind::is_cell,
-            );
-            let top_level = self.at_top_level();
+        if let Some((_, _, history_kind)) = ty.history_parts() {
             let run_owned = storage.is_some_and(crate::ccl::StorageKind::is_cell);
+            let top_level = self.at_top_level();
             debug_assert!(
                 !run_owned || top_level,
                 "lowering refuses `{name}`, a transactional variable declared below a module's \
@@ -1372,8 +1365,7 @@ impl InferCtx {
                     .declares;
                 match history_kind {
                     crate::ccl::ty::HistoryKind::Append => declared.feed = true,
-                    _ if !transactional => declared.variable = true,
-                    _ => {}
+                    crate::ccl::ty::HistoryKind::Overwrite => declared.variable = true,
                 }
             }
             let outlived_by = if run_owned {
@@ -1386,7 +1378,7 @@ impl InferCtx {
             self.places.insert(
                 name.clone(),
                 PlaceBinding {
-                    transactional,
+                    transactional: run_owned,
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
                     outlived_by,
                 },

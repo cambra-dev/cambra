@@ -472,13 +472,6 @@ pub(super) struct TypeParamScope {
     families: usize,
 }
 
-/// A name in the transactional lowering registry: storage or a legacy history loan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TransactionalBinding {
-    Root,
-    Borrowed,
-}
-
 /// Context for CHL → CCL lowering that carries registered data sources and sinks.
 ///
 /// Zero-argument function calls whose name appears in `sources` are lowered to
@@ -585,12 +578,8 @@ pub struct LoweringContext {
     /// a reference inserted by an outer substitution.
     next_synthetic_id: usize,
 
-    /// Transactional bindings, keyed by pre-uniquify surface name. A root cell has
-    /// a commit history; a legacy transactional parameter only borrows one. Lowering
-    /// uses the registry for write routing and to recognize root-only `await_final`.
-    /// The alpha-unique storage declarations, not this registry, identify cells in
-    /// the transaction phase.
-    pub(super) transactional_vars: HashMap<String, TransactionalBinding>,
+    /// Root cell names before alpha-renaming. Nested bindings shadow these names.
+    pub(super) root_cells: HashSet<String>,
     /// The names a statement the parser could not read binds ([`ChlStmt::Error`]), values and
     /// modules alike, whose declarations lowering cannot see: a check that asks what one was
     /// declared as fails as a [`LoweringError::ParseHole`] rather than refusing it.
@@ -615,7 +604,7 @@ pub struct LoweringContext {
     /// phase knows the name.
     ///
     /// **Block-scoped**, snapshotted and restored around each block the way
-    /// [`transactional_vars`](Self::transactional_vars) is, and keyed by surface
+    /// [`root_cells`](Self::root_cells) is, and keyed by surface
     /// spelling because lowering precedes uniquify. A block declares its aliases
     /// before it lowers, so each entry records its statement, and a use sees the
     /// innermost declaration whose statement ends before it.
@@ -716,12 +705,9 @@ pub struct LoweringContext {
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —
-    /// currently bind each name. The `transactional_vars` registry is keyed by base
-    /// name, so a local variable merely *spelled* like a mutable variable would wrongly
-    /// trip the out-of-block read gate (`for x in xs: … x …`); a name
-    /// with a positive shadow depth is a genuine local, not the mutable variable, so the
-    /// gate skips it. Mirrors `uniquify`'s env stack — push a binder's spelling
-    /// on entering its body scope, pop on exit (see [`LoweringContext::with_shadowed`]).
+    /// currently bind each name. A name with positive shadow depth denotes a local binding where
+    /// it would otherwise name a root cell. The depth changes on entry to and exit from
+    /// each binder's body (see [`LoweringContext::with_shadowed`]).
     pub(super) shadow_depth: HashMap<String, usize>,
 
     /// Unannotated function parameters at the shadow depth of their own binder. A write may
@@ -1284,55 +1270,20 @@ impl LoweringContext {
         format!("{prefix}_{id}")
     }
 
-    /// Snapshot the transactional registry on entering a nested binding scope
-    /// (a function/lambda body or a nested statement block).
-    ///
-    /// Within the scope a cell introduction adds to the registry;
-    /// [`restore_transactional`] reverts it on exit, giving the name-keyed registry
-    /// the lexical-scope discipline it otherwise lacks — mirroring how `uniquify`
-    /// threads its env stack so a shadowed name reverts to its outer meaning. A
-    /// `Mut(V, Txn)` local declared inside a `def` body would otherwise leak into
-    /// the transactional registry and falsely gate a like-spelled outer local. Needed
-    /// because the set is keyed by pre-uniquify base name (a pre-inference
-    /// tracker: the `with begin():` block structure it gates is erased by
-    /// lowering, so unlike induction mutability it cannot be deferred to the
-    /// post-inference `Type::History` check).
-    ///
-    /// [`restore_transactional`]: Self::restore_transactional
-    pub(super) fn snapshot_transactional(&self) -> HashMap<String, TransactionalBinding> {
-        self.transactional_vars.clone()
+    pub(super) fn snapshot_cells(&self) -> HashSet<String> {
+        self.root_cells.clone()
     }
 
-    /// Restore the transactional registry to a [`snapshot_transactional`]
-    /// checkpoint, discarding any introductions made in the scope.
-    ///
-    /// [`snapshot_transactional`]: Self::snapshot_transactional
-    pub(super) fn restore_transactional(
-        &mut self,
-        snapshot: HashMap<String, TransactionalBinding>,
-    ) {
-        self.transactional_vars = snapshot;
+    pub(super) fn restore_cells(&mut self, snapshot: HashSet<String>) {
+        self.root_cells = snapshot;
     }
 
-    /// Declare a run-owned cell (including the legacy transactional spelling).
     pub(super) fn register_cell(&mut self, name: impl Into<String>) {
-        self.transactional_vars
-            .insert(name.into(), TransactionalBinding::Root);
-    }
-
-    /// Register a legacy borrowed transactional parameter, not storage.
-    pub(super) fn register_transactional(&mut self, name: impl Into<String>) {
-        self.transactional_vars
-            .insert(name.into(), TransactionalBinding::Borrowed);
+        self.root_cells.insert(name.into());
     }
 
     pub(super) fn is_root_cell(&self, name: &str) -> bool {
-        self.transactional_vars.get(name) == Some(&TransactionalBinding::Root)
-    }
-
-    /// Whether `name` is a cell or legacy transactional borrowed parameter.
-    pub(super) fn is_transactional_mut_var(&self, name: &str) -> bool {
-        self.transactional_vars.contains_key(name)
+        self.root_cells.contains(name) && !self.is_shadowed(name)
     }
 
     /// Snapshot the type-alias table so a block's declarations can be undone on

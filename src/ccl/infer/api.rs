@@ -1635,8 +1635,8 @@ impl std::fmt::Debug for InferError {
             ),
             InferError::EmptyTransaction => write!(
                 f,
-                "this `with begin():` block does nothing: it writes no transactional (`Mut(_, \
-                 Txn)`) variable and feeds nothing (`out << …`), directly or through a call"
+                "this `with begin():` block does nothing: it writes no cell \
+                 and feeds nothing (`out << …`), directly or through a call"
             ),
             InferError::TransactionOutsideBlock => write!(
                 f,
@@ -3563,16 +3563,7 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
                             PlaceKind::Mutable
                         }
                     }
-                    // A regular Mut loan is not a cell, even when specialized
-                    // to its commit history. Only legacy explicitly transactional
-                    // parameters retain the historical capture convention.
-                    TypedExprNode::Lambda { .. }
-                        if place.kind == PlaceKind::Transactional
-                            && !matches!(
-                                binding.annotation_ty().and_then(Type::history_parts),
-                                Some((Type::Txn, _, _))
-                            ) =>
-                    {
+                    TypedExprNode::Lambda { .. } if place.kind == PlaceKind::Transactional => {
                         PlaceKind::Mutable
                     }
                     _ => place.kind,
@@ -3841,8 +3832,8 @@ fn function_capabilities(ty: &Type) -> Option<&crate::ccl::capabilities::Capabil
 }
 
 /// A function's latent writes name only places outside its own binders. A local Mut or
-/// ordinary borrowed content cannot be written through a capture. Root cells, legacy
-/// transactional parameters and deferred places permit captured writes (`docs/chl-spec.md`, "Places and values").
+/// ordinary borrowed content cannot be written through a capture. Root cells and
+/// deferred places permit captured writes (`docs/chl-spec.md`, "Places and values").
 fn captured_mut_writes(
     expr: &Expr,
     places: &HashMap<Name, crate::ccl::place::PlaceKind>,
@@ -5070,8 +5061,7 @@ mod tests {
 
     /// A `MutWrite` whose target binding is not `Mut`-typed is rejected where the write
     /// is emitted — the invariant that lets lowering emit writes uniformly and stop
-    /// tracking mutability (see src/ccl/design/mutability.md, "Mutability is the type (no
-    /// lowering registry)").
+    /// tracking local mutability (see src/ccl/design/mutability.md, "Mutable declarations and writes").
     #[test]
     fn mut_write_to_non_mutable_rejected() {
         let mut ctx = TypeInferenceContext::new();

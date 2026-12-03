@@ -609,7 +609,7 @@ fn alias_declared_in_a_loop_body_does_not_escape() {
 }
 
 /// A transactional mutable variable's value type is an ordinary type position,
-/// so an alias stands where the type it names does. `Mut(V, Txn)` is read by
+/// so an alias stands where the type it names does. `Cell(V)` is read by
 /// `pre_register_txn_decls`, which runs at block entry, so this is what pins the
 /// alias declaration ahead of it.
 #[test]

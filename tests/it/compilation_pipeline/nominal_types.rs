@@ -123,9 +123,9 @@ use super::modules::{compile_errors, program, report_count};
 #[case::transaction(indoc! {r#"
     type Counter = Int
     impl Counter:
-        def inc(self: Mut(Counter, Txn), n: Int):
+        def inc(self: Mut(Counter), n: Int):
             self := Counter::new(self.extract() + n)
-    c: Mut(Counter, Txn) := Counter::new(2)
+    c: Cell(Counter) := Counter::new(2)
     with begin():
         &c.inc(3)
     await_final(c).extract()
@@ -191,11 +191,12 @@ fn borrowed_methods(#[case] code: &str, #[case] expected: i64) {
 "#}, "annotate the receiver with a nominal type")]
 #[case::module_state_capture(indoc! {r#"
     type Counter = Int
-    stock: Mut(Int, Txn) := 0
-    def bump(v: Mut(Int, Txn)):
+    stock: Cell(Int) := 0
+    def bump(v: Mut(Int)):
         v += 1
     def Counter::bad(self):
-        bump(&stock)
+        with begin():
+            bump(&stock)
     1
 "#}, "mutable variable of its module")]
 #[case::module_feed_capture(indoc! {r#"

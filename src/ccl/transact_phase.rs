@@ -3028,7 +3028,7 @@ pub fn check_no_induction_only_transactions(
                 "`{name}` is written inside a `with begin():` block that commits no transactional \
              mutable variable, so the block provides no atomicity. If `{name}` is an induction \
              accumulator, move its write outside the block; if it should be a transactional \
-             mutable variable, declare it `Mut(…, Txn)` and write it alongside a mutable variable in the block"
+             cell, declare it `Cell(V)` and write it alongside a cell in the block"
             ),
             expr.node_id(),
         ));
@@ -3065,7 +3065,7 @@ pub fn check_no_guarded_induction_write_in_block(
                 "`{name}` is written under an `if` or a `match` arm inside a `with begin():` \
              block. A branch-guarded induction write in a transaction block is not supported \
              — move the write outside the block, or (if it should be shared across the \
-             transaction) declare it `Mut(…, Txn)` and write it directly, not under a branch"
+             transaction) declare it `Cell(V)` and write it directly, not under a branch"
             ),
             expr.node_id(),
         ));
@@ -5097,7 +5097,7 @@ mod tests {
         );
     }
 
-    /// The typed direct-mirror tree for `pool: Mut(Int, Txn) = 100; for r in
+    /// The typed direct-mirror tree for `pool: Cell(Int) := 100; for r in
     /// [10]: with begin(): pool = pool - r` as lowering + inference leave it:
     /// `let pool = 100 in ExprStmt(For{r, [10], ExprStmt(Begin{pool := pool - r;
     /// unit}, unit)}, unit)` — the `with begin():` block is a `Begin` marker on
