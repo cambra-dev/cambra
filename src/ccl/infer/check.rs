@@ -1723,8 +1723,12 @@ pub(crate) fn check_located_against(
 /// A variable a rule mints carries the scope's telescope, and a bound recorded on it may name
 /// only that telescope's binders (`enforce_bound_scope`). A term that reads a binder of the
 /// program around it records such bounds: a key function filtering a collection `ys` bound
-/// outside it gives its comprehension the type `{0..𝑛 | __elem ▷ ys ▷ 𝑝}`. The rule for a
-/// variable reads its recorded type, so the binders need no type here.
+/// outside it gives its comprehension the type `{0..𝑛 | __elem ▷ ys ▷ 𝑝}`. This check does not
+/// verify the fragment's placement: the closed post-planning check does, `typecheck_planned` at
+/// the "post-planning" `settle` in `context.rs`, where a name that escaped its binder into a type
+/// trips `enforce_bound_scope` (a panic in release builds too), and `assert_well_scoped` does in
+/// debug builds. The names extend only the telescope, not the refinement check's assumptions: the
+/// rule for a variable reads its recorded type.
 pub(crate) fn check_fragment_located(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
@@ -1760,9 +1764,9 @@ fn check_located_memoized(
     let mut cloned = expr.clone_preserving_ids();
     let mut ctx = CheckCtx::new(Solver::new(), cloned.node_id(), Rc::clone(instances), mode);
     ctx.sources = sources.cloned();
-    ctx.telescope = outer
-        .iter()
-        .fold(Telescope::empty(), |t, n| t.extended(n.clone()));
+    for name in outer {
+        ctx.telescope = ctx.telescope.extended(name.clone());
+    }
     // Most rules *accumulate* into `ctx.errors` (see `require_sub`) so the walk keeps
     // going and reports everything it can. But a few propagate instead —
     // `emit_case`'s `EmptyCase`, `emit_node`'s `UnboundVariable` — so the returned

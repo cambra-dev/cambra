@@ -228,7 +228,11 @@ binders. Everywhere else it relates a refined type by its base, and a `UInt` or 
 (`ccl/context.rs`) passes it at every boundary. `planning::run` takes it too, and its
 `FragmentChecker` checks every term a rewrite builds in it. A rewrite's term stands inside the
 program and can read binders around it, as a group-by key reads a collection bound before it. The
-check puts every name the term reads free in scope (`check_fragment_located`).
+fragment check puts every name read free in its term or type slots in the telescope
+(`check_fragment_located`). This checks the fragment's typing under its outer binders; it does
+not supply facts about their values or verify the fragment's placement in the program. The closed
+post-planning check verifies placement: a name that escaped its binder into a type trips
+`enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
 
 ---
 
