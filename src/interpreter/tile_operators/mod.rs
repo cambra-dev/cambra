@@ -2045,6 +2045,13 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
         false
     }
 
+    /// Whether this breaker publishes commits and has no publication gate
+    /// ([`gate_publication`](Self::gate_publication)). `false` for a breaker that publishes no
+    /// commits.
+    fn publishes_ungated(&self) -> bool {
+        false
+    }
+
     /// Gate this breaker's publication, where it publishes commits: from now on it publishes a
     /// commit only once the store's record that holds it is durable. Answers the gate, which the
     /// durable run advances, or `None` for a breaker that publishes no commits.

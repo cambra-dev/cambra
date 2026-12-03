@@ -4077,6 +4077,37 @@ fn a_durable_run_with_no_live_source_publishes_its_commits(
     assert_eq!(rendered_in_key_order(&value), "94");
 }
 
+/// A step that reaches a transaction store the start did not gate panics and names the store. The
+/// store is a second compilation's, which no start gated.
+#[test]
+#[should_panic(
+    expected = "a durable run gates every data holder and transaction store at its start, and \
+                creates none after it: Commit"
+)]
+fn a_step_refuses_a_transaction_store_the_start_did_not_gate() {
+    let source = indoc! {"
+        pool: Mut(Int, Txn) := 100
+        for x in [1, 2, 3]:
+            with begin():
+                pool := pool - x
+        await_final(pool)
+    "};
+    let recipient: std::sync::Arc<dyn crate::interpreter::DataSink> =
+        std::sync::Arc::new(KeepsFirst::default());
+    let compile =
+        || compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
+    let (_ctx, _feed, slot, targets) = compile();
+    let mut observer = Persisting::start(
+        source,
+        vec![slot.clone()],
+        TestStore::new(Durable::Lagging(LAG)),
+        targets.main_handed_terminal(),
+        None,
+    );
+    let (_late_ctx, _late_feed, late, _late_targets) = compile();
+    let _ = observer.durable_run.step(&[slot, late]);
+}
+
 /// Two writers' replies hold for the orders their commits can take, the one a run at one worker
 /// gives and one a run at four gave, and not for replies no order gives.
 #[rstest_log::rstest]

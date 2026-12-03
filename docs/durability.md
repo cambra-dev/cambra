@@ -1027,7 +1027,11 @@ inputs, and each producer that releases a data source itself. A release passes e
 at once. A release to a gated holder stops at the gate, and the holder's `obsolete_guard` answers
 it, so its consumer and the dispatcher read the region as released. So only a holder's reclaim waits
 for a gate, and the one producer whose progress waits on a reclaim, a transaction drive, has no
-gate.
+gate. Only the run's start installs a gate, the publication gates of its transaction stores
+included. A run subscribes each producer while its program compiles, and a durable run refuses a
+reload, so it creates no holder and no store after its start. The run's step asserts that every
+holder and store it reaches has a gate (`assert_gated_at_start` in
+`src/interpreter/durability/mod.rs`).
 
 Each breaker and each root writes its own record as its operations end
 (`durability/capture.rs`). An operation is a consume, a finish, a pull, an acknowledgement or a

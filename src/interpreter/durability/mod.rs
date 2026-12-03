@@ -54,8 +54,11 @@
 //! run and releases every source position. For `DroppedRows` and `Zip`, no argument shows that a
 //! breaker's or a root's release covers the region. In each of their cases in the recovery test one
 //! does, and the test checks that each recovered holder has released what its gate had passed on.
-//! A holder a run creates after its start, as a nested loop at several workers subscribes readers,
-//! is gated when a step first reaches it.
+//!
+//! The start gates every data holder [`visit_holders`] reaches and every transaction store, and
+//! nothing gates one later. A run subscribes each producer while its program compiles, and a
+//! durable run refuses a reload, so a durable run creates no producer after its start. The step
+//! asserts that every holder and store it reaches has a gate (`assert_gated_at_start`).
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
@@ -159,9 +162,6 @@
 //!
 //! - A breaker's key is its position in [`walk`], checked by its kind, tiling and input roles.
 //!   That holds only between two compilations of one text in one version.
-//! - A holder created after the run starts has no gate until a step reaches it, so a release in
-//!   between reclaims before a durable batch covers the breaker that issued it. A transaction store
-//!   created after the start publishes ungated until a step gates it the same way.
 //! - A source's credit does not count the releases its gate holds, so a store that makes batches
 //!   durable slowly grows what each holder keeps instead of slowing the source.
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
@@ -296,7 +296,7 @@ pub(crate) struct DurableRun {
     /// ([`BreakingProducer::gate_publication`]), which each step advances to what the durable
     /// records cover.
     publications: Vec<Arc<PublicationGate>>,
-    /// Every gate the run installed, in the order it installed them.
+    /// Every gate the start installed, in the order it installed them.
     #[cfg(test)]
     installed: Vec<std::sync::Weak<ReleaseGate>>,
 }
@@ -523,7 +523,7 @@ impl DurableRun {
         })
     }
 
-    /// How many gates the run installed hold a release they have not passed on, counting the
+    /// How many gates the start installed hold a release they have not passed on, counting the
     /// gates of holders no visit reaches any more.
     #[cfg(test)]
     pub(crate) fn holding(&self) -> usize {
@@ -534,8 +534,8 @@ impl DurableRun {
             .count()
     }
 
-    /// The gates the run has installed, in the order it installed them. At its start that is the
-    /// order [`visit_holders`] visits the holders, which two compilations of one text share.
+    /// The gates the start installed, in the order [`visit_holders`] visits the holders, which two
+    /// compilations of one text share.
     #[cfg(test)]
     pub(crate) fn gates(&self) -> Vec<Arc<ReleaseGate>> {
         self.installed
@@ -544,13 +544,18 @@ impl DurableRun {
             .collect()
     }
 
-    /// Retry each breaker copy an operation deferred, then gate each data holder the run created
-    /// since its start, and pass on to each data holder what durable records cover
-    /// ([`ReleaseGate::durable`]). The operations write the records themselves
+    /// Retry each breaker copy an operation deferred, then pass on to each data holder what
+    /// durable records cover ([`ReleaseGate::durable`]) and let each transaction store publish what
+    /// they cover ([`PublicationGate::durable`]). The operations write the records themselves
     /// ([`capture`](self::capture)); the step only reads what the store has made durable.
     ///
     /// Answers the store's refusal where it has refused a write. The run's records stopped there
     /// and its gates hold every release since, so the caller ends the run and reports it.
+    ///
+    /// # Panics
+    ///
+    /// Where the step reaches a data holder or a transaction store that the start did not gate
+    /// (`assert_gated_at_start`).
     pub(crate) fn step(&mut self, roots: &[ProducerSlot]) -> Result<(), StoreError> {
         if let Some(failed) = self.shared.failure() {
             return Err(failed);
@@ -560,27 +565,17 @@ impl DurableRun {
                 capture.retry();
             }
         }
-        // A transaction store the run created after its start is gated here, as a data holder is
-        // below.
-        let publications = &mut self.publications;
         walk_roots(roots, &mut |breaker| {
-            publications.extend(gate_publication(breaker));
+            assert_gated_at_start(!breaker.publishes_ungated(), || breaker.name());
         });
         let shared = self.shared.clone();
         let covered = move |token: u64| shared.covered(token);
         for publication in &self.publications {
             publication.durable(&covered);
         }
-        #[cfg(test)]
-        let installed = &mut self.installed;
         visit_holders(roots, &mut |holder| {
-            if holder.base().release_gate.is_none() {
-                let _gate = gate(holder);
-                #[cfg(test)]
-                installed.push(Arc::downgrade(&_gate));
-            } else {
-                forward(holder, &self.shared, &covered);
-            }
+            assert_gated_at_start(holder.base().release_gate.is_some(), || holder.name());
+            forward(holder, &self.shared, &covered);
         });
         self.shared.failure().map_or(Ok(()), Err)
     }
@@ -653,6 +648,28 @@ fn gate_publication(breaker: &mut dyn BreakingProducer) -> Option<Arc<Publicatio
         touch(breaker.base());
     }
     publication
+}
+
+/// Check that a data holder or a transaction store a step reaches has a gate (`gated`). Only
+/// [`DurableRun::start`] installs one, so a holder or store with no gate is one the run created
+/// after its start. `name` names it in the panic.
+///
+/// A durable run creates every producer before its start: each `TileOperator::subscribe` runs
+/// while the program compiles, and a durable run refuses a reload. A release to a holder with no
+/// gate reclaims before a durable batch covers the breaker that issued it. A store with no gate
+/// publishes a commit before a durable batch covers the commit.
+///
+/// # Panics
+///
+/// Where `gated` is false.
+fn assert_gated_at_start(gated: bool, name: impl FnOnce() -> String) {
+    if !gated {
+        panic!(
+            "a durable run gates every data holder and transaction store at its start, and creates \
+             none after it: {} has no gate",
+            name()
+        );
+    }
 }
 
 /// Install a gate on `holder` that has released what it has, and answer it.
@@ -1185,6 +1202,33 @@ mod tests {
             0,
             "a run after the recorded hand hands nothing"
         );
+    }
+
+    /// A holder the start did not gate reclaims a release at once, before any record covers it.
+    /// A step that reaches one panics.
+    #[test]
+    #[should_panic(
+        expected = "a durable run gates every data holder and transaction store at its \
+                               start, and creates none after it: Memo"
+    )]
+    fn a_step_refuses_a_holder_the_start_did_not_gate() {
+        let root = memo_root();
+        let store = Arc::new(MemoryStore::default());
+        let mut durable_run = DurableRun::start(store, 0, std::slice::from_ref(&root), vec![None])
+            .expect("an empty store opens");
+        let late = memo_root();
+        {
+            let slot = late.read().expect("no test panics");
+            slot.as_ref()
+                .expect("the root holds its producer")
+                .release(first_row());
+        }
+        assert_eq!(
+            memo_reclaimed(&late),
+            first_row(),
+            "a holder with no gate reclaims a release before any record covers it"
+        );
+        let _ = durable_run.step(&[root, late]);
     }
 
     /// A sink's completion hands its terminal tile as an operation on the root, so the root's

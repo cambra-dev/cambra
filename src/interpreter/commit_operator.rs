@@ -1618,8 +1618,20 @@ impl BreakingProducer for CommitProducer {
         true
     }
 
+    fn publishes_ungated(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publication
+            .is_none()
+    }
+
     /// Every commit the store holds at the start is durable: a recovered store's engine is its
-    /// record's, and a new store's holds only the seed. Answers `None` for a store gated already.
+    /// record's, and a new store's holds only the seed.
+    ///
+    /// # Panics
+    ///
+    /// Where the store has a gate already: only `DurableRun::start` gates a store, once.
     fn gate_publication(
         &mut self,
     ) -> Option<std::sync::Arc<crate::interpreter::durability::PublicationGate>> {
@@ -1627,9 +1639,10 @@ impl BreakingProducer for CommitProducer {
             .state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.publication.is_some() {
-            return None;
-        }
+        assert!(
+            state.publication.is_none(),
+            "a transaction store is gated once, by the durable run's start"
+        );
         let durable = state
             .engine
             .as_ref()
