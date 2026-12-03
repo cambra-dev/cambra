@@ -199,7 +199,6 @@ mod tests {
     use crate::ccl::{
         ArithmeticKind, BaseType, BinOpKind, CompareKind, Lit, TypedBinding, ty::Refinement,
     };
-    use std::rc::Rc;
 
     /// A `for` loop's target is typed under its position, so every walk reading the names a
     /// type reads takes the position as bound in the target's type, and a name it reads
@@ -221,7 +220,7 @@ mod tests {
         )
         .with_ty(Type::Base(BaseType::Bool));
         let mut target = TypedBinding::new_unannotated("t", crate::ccl::Occurrence::mint());
-        target.ty = Type::refined_one(int(), Refinement::born(Rc::new(at)));
+        target.ty = Type::refined_one(int(), Refinement::born(crate::ccl::ty::HeldTerm::new(at)));
         let looped = Expr::new(TypedExprNode::For {
             position: Box::new(p.clone()),
             target,

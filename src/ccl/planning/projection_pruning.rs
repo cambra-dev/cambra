@@ -304,7 +304,7 @@ fn pair_strength_part(strength: &mut Expr, map: &mut Expr) {
 fn reads_a_product(proj: &Expr) -> bool {
     proj.ty.domain().is_some_and(|d| {
         matches!(
-            d.peel_refinements(),
+            d.former(),
             Type::Tuple(_) | Type::Record(_) | Type::DepTuple(..)
         )
     }) && !crate::ccl::subst::is_dependent(crate::ccl::generalize::opened(&proj.ty))
