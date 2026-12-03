@@ -180,6 +180,96 @@ fn join_with_any(arm: &Predicate, arms: &[Predicate]) -> Option<(usize, Predicat
         .find_map(|(at, other)| join(arm, other).map(|joined| (at, joined)))
 }
 
+// Measurement build: perform set operations directly when the resulting two-column
+// relation is a partial bijection of concrete UInt positions.
+#[derive(Clone, Copy)]
+enum PairOperation {
+    Union,
+    Intersect,
+    Minus,
+}
+
+fn exact_pair_operation<'a>(
+    left: &'a Predicate,
+    right: &'a Predicate,
+    op: PairOperation,
+) -> Option<Predicate> {
+    use std::collections::HashSet;
+    if !matches!(left, Predicate::Or(_)) && !matches!(right, Predicate::Or(_)) {
+        return None;
+    }
+    fn arms(p: &Predicate) -> Option<&[Predicate]> {
+        match p {
+            Predicate::Or(a) => Some(a),
+            Predicate::Record(_) => Some(std::slice::from_ref(p)),
+            _ => None,
+        }
+    }
+    fn key(p: &Predicate) -> Option<(u64, u64)> {
+        let Predicate::Record(m) = p else {
+            return None;
+        };
+        if m.len() != 2 {
+            return None;
+        }
+        fn point(p: &Predicate) -> Option<u64> {
+            if let Some(r) = p.as_uint_range() {
+                return (r.start() == r.end()).then_some(*r.start());
+            }
+            let Predicate::Intervals(set) = p else {
+                return None;
+            };
+            let [run] = set.intervals().as_slice() else {
+                return None;
+            };
+            match (run.left(), run.right()) {
+                (None, Some(hi)) if hi.is_closed() && hi.value() == &Value::UInt(0) => Some(0),
+                (Some(lo), None) if lo.is_closed() && lo.value() == &Value::UInt(u64::MAX) => {
+                    Some(u64::MAX)
+                }
+                _ => None,
+            }
+        }
+        Some((point(m.get("_0")?)?, point(m.get("_1")?)?))
+    }
+    let (a, b) = (arms(left)?, arms(right)?);
+    let bkeys = b.iter().map(key).collect::<Option<Vec<_>>>()?;
+    let bset: HashSet<_> = bkeys.iter().copied().collect();
+    let mut chosen = Vec::new();
+    let mut seen = HashSet::new();
+    let mut xs = HashSet::new();
+    let mut ys = HashSet::new();
+    let mut append = |k: (u64, u64), p: &'a Predicate| {
+        if seen.insert(k) {
+            if !xs.insert(k.0) || !ys.insert(k.1) {
+                return None;
+            }
+            chosen.push(p);
+        }
+        Some(())
+    };
+    for arm in a {
+        let k = key(arm)?;
+        if match op {
+            PairOperation::Union => true,
+            PairOperation::Intersect => bset.contains(&k),
+            PairOperation::Minus => !bset.contains(&k),
+        } {
+            append(k, arm)?;
+        }
+    }
+    if matches!(op, PairOperation::Union) {
+        for (k, arm) in bkeys.into_iter().zip(b) {
+            append(k, arm)?;
+        }
+    }
+    Some(match chosen.as_slice() {
+        [] => Predicate::False,
+        [p] => (*p).clone(),
+        _ => Predicate::Or(chosen.into_iter().cloned().collect()),
+    })
+}
+
 /// A region of values or paths used for completeness and release.
 ///
 /// [`intervals`](Self::intervals) and [`flatten_or`](Self::flatten_or) build normalized
@@ -626,6 +716,9 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
     pub fn intersect(&self, other: &Predicate) -> Predicate {
+        if let Some(p) = exact_pair_operation(self, other, PairOperation::Intersect) {
+            return p;
+        }
         match (self, other) {
             // True is the universal predicate: identity under intersection.
             (Predicate::True, p) | (p, Predicate::True) => p.clone(),
@@ -657,6 +750,9 @@ impl Predicate {
     ///
     /// `self ∖ other = { x | x ∈ self ∧ x ∉ other }`
     pub fn minus(&self, other: &Predicate) -> Predicate {
+        if let Some(p) = exact_pair_operation(self, other, PairOperation::Minus) {
+            return p;
+        }
         match (self, other) {
             // p ∖ ∅ = p
             (s, o) if o.is_false() => s.clone(),
@@ -705,6 +801,9 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by either `self` or `other`.
     pub fn union(&self, other: &Predicate) -> Predicate {
+        if let Some(p) = exact_pair_operation(self, other, PairOperation::Union) {
+            return p;
+        }
         match (self, other) {
             // True is the universal predicate: annihilator under union.
             (Predicate::True, _) | (_, Predicate::True) => Predicate::True,
@@ -3015,6 +3114,45 @@ mod tests {
             // All nine cells can still coalesce into one rectangle.
             if mask == 511 {
                 assert_eq!(arm_count(&p), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_pair_set_operations_preserve_membership_and_holes() {
+        let domain = [0, 1, u64::MAX];
+        let mut sets = vec![Predicate::True, Predicate::False];
+        for mask in [
+            1u16, 3, 5, 7, 9, 17, 33, 65, 81, 84, 100, 145, 161, 273, 511,
+        ] {
+            let mut rows = Vec::new();
+            for x in 0..3 {
+                for y in 0..3 {
+                    if mask & (1 << (3 * x + y)) != 0 {
+                        rows.push((domain[x], domain[y]));
+                    }
+                }
+            }
+            rows.reverse();
+            rows.push(rows[0]);
+            let (xs, ys): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+            sets.push(Predicate::from_column_value(&pairs(&xs, &ys)));
+        }
+        let diagonal = Predicate::from_column_value(&pairs(&domain, &domain));
+        assert!(exact_pair_operation(&diagonal, &diagonal, PairOperation::Union).is_some());
+        for a in &sets {
+            for b in &sets {
+                let (u, i, m) = (a.union(b), a.intersect(b), a.minus(b));
+                for &x in &domain {
+                    for &y in &domain {
+                        let key = pairs(&[x], &[y]).index_at(0);
+                        let (l, r) = (a.contains(&key), b.contains(&key));
+                        assert_eq!(
+                            (u.contains(&key), i.contains(&key), m.contains(&key)),
+                            (l || r, l && r, l && !r)
+                        );
+                    }
+                }
             }
         }
     }
