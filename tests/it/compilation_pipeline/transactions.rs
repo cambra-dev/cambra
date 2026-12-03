@@ -2162,12 +2162,12 @@ fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
 }
 
 /// A block mentions what its type states, a write a function's clause declares and its body
-/// does not perform included, and a top `WriteTxn(*)` holds every variable: either puts the
+/// does not perform included, and a top `WriteCell(*)` holds every variable: either puts the
 /// block in a store with what it names, though no statement of it writes there
 /// (`docs/chl-spec.md`, "Discharging requirements and effects").
 #[rstest]
-#[case::a_declared_write("causes WriteTxn(b)")]
-#[case::a_top("causes only WriteTxn(*)")]
+#[case::a_declared_write("causes WriteCell(b)")]
+#[case::a_top("causes only WriteCell(*)")]
 #[timeout(Duration::from_secs(10))]
 fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     let code = indoc! {r#"
@@ -3323,7 +3323,7 @@ fn transaction_handle_binding_rejected() {
 "#}, 95)]
 #[case::a_top_clause(indoc! {r#"
     stock: Cell(Int) := 100
-    def take(n: Int) => Int causes only WriteTxn(*):
+    def take(n: Int) => Int causes only WriteCell(*):
         stock := stock - n
         n
     with begin():
@@ -3622,7 +3622,7 @@ fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
 "#})]
 #[case::declared_root_bound(indoc! {r#"
     stock: Cell({a: Int, b: Int}) := (a=1, b=2)
-    def update(n: Int) causes only WriteTxn(stock):
+    def update(n: Int) causes only WriteCell(stock):
         stock.a := n
     with begin():
         update(7)
@@ -3902,8 +3902,8 @@ fn footprint_symbolic_compound_capture_typechecks() {
         found
     }
     let clauses = block(&inferred).expect("a transaction block");
-    assert!(clauses.contains("ReadTxn(stock[a])"), "{clauses}");
-    assert!(clauses.contains("WriteTxn(stock[a])"), "{clauses}");
+    assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+    assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
 }
 
 #[test]
@@ -3930,8 +3930,8 @@ fn footprint_formal_key_reaches_the_transaction_at_its_actual() {
     fn check(e: &cambra::ccl::Expr) -> bool {
         if matches!(e.node, cambra::ccl::TypedExprNode::Begin { .. }) {
             let clauses = e.capabilities.to_string();
-            assert!(clauses.contains("ReadTxn(stock[a])"), "{clauses}");
-            assert!(clauses.contains("WriteTxn(stock[a])"), "{clauses}");
+            assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+            assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
             return true;
         }
         e.any_child(check)

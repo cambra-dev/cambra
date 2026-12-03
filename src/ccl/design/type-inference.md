@@ -4990,20 +4990,20 @@ Capabilities"](../../../docs/chl-spec.md#69-capabilities)). The `capabilities` s
 inference is still collecting. A data function's is always the empty set.
 
 A requirement in a capability set is a `TraitRequirement` of one of the compiler's context traits
-(`Requirement` in `capabilities.rs`): `Transaction`, `ObserveWorld`, `ReadTxn` or `Read`.
+(`Requirement` in `capabilities.rs`): `Transaction`, `ObserveWorld`, `ReadCell` or `Read`.
 `TraitDecl::supplied_by` names where a trait's instance comes from: a `with begin():` block for
-`Transaction`, the run for `ObserveWorld` and `ReadTxn`, the scope binding the variable for
-`Read`, and instance search for every other trait. `Read` and `ReadTxn` take a term parameter, the
+`Transaction`, the run for `ObserveWorld` and `ReadCell`, the scope binding the variable for
+`Read`, and instance search for every other trait. `Read` and `ReadCell` take a term parameter, the
 variable whose history the read stands in (`TraitDecl::term_params`, `TraitRequirement::terms`). A
 context trait is over no types.
 
-A top over one run's state, `WriteTxn(inv::*)`, is an `Every` whose `owner` is that run. Lowering
+A top over one run's state, `WriteCell(inv::*)`, is an `Every` whose `owner` is that run. Lowering
 writes the owner as the qualifier it is spelled through, or `Owner::Module` for `Module::*` in a
 Module type's entry, which instantiating the type for a parameter turns into the parameter's
 qualifier. Creating a run of the module (`resolve_owners` in `lower/modules/link.rs`) replaces each
 qualifier by the home of the run it reaches, a run the module declares or the argument a
 Module-typed parameter takes; one with no argument, a parameter of the module being checked on its
-own, stays a qualifier and holds only itself. A run's top holds `ReadTxn(𝑥)` and `WriteTxn(𝑥)` for
+own, stays a qualifier and holds only itself. A run's top holds `ReadCell(𝑥)` and `WriteCell(𝑥)` for
 each 𝑥 whose home is the run or a run below it (`RunPath::is_within`). A module's interface writes
 its own state, a private variable or one of a run it declares, as `Module::*`
 (`own_state_as_module`).
@@ -5033,17 +5033,17 @@ them:
 
 | Node | Capability |
 | --- | --- |
-| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteTxn(𝑥)` and `Transaction` when 𝑥 is transactional |
+| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteCell(𝑥)` and `Transaction` when 𝑥 is transactional |
 | `Feed` or `Define` into 𝑓 | `Append(𝑓)` |
 | `Begin` | `RunTransaction`; its body's frame discharges `Transaction` |
 | `Source` | `ObserveWorld` |
 | `Reading` | `ObserveWorld` |
 | a sink binding's `Defer` (`lower::SINK_BINDING`) | `AffectWorld` |
-| the declaration of a transactional variable 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteTxn(𝑥)` |
+| the declaration of a transactional variable 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteCell(𝑥)` |
 | an exported function appending to the private feed 𝑓 | `Append(𝑓)` |
-| a value read of a transactional variable 𝑥 | `ReadTxn(𝑥)` and `Transaction` |
+| a value read of a transactional variable 𝑥 | `ReadCell(𝑥)` and `Transaction` |
 | a value read of an induction variable 𝑥 | `Read(𝑥)` |
-| a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadTxn(𝑎)` and `WriteTxn(𝑎)` when 𝑎 is transactional |
+| a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadCell(𝑎)` and `WriteCell(𝑎)` when 𝑎 is transactional |
 | a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
 | `Raise` of a value of type 𝐸 | `Raise(𝐸)`, identified by the `Raise` node and an instance each use's copy renews (`Raised`) |
 
@@ -5066,7 +5066,7 @@ function's type does not name it, a function nested in the body does, and the ca
 capability for the place it lends (`emit::borrowed_arguments`). A `MutDecl` binder is declared, not
 a parameter (`Typing::declare_mutable`). What a read, a write or a written clause records of a
 variable is read off its binding while its binder's code is emitted (`InferCtx::places`).
-`InferCtx::record_capability` records `ReadTxn(𝑥)` or `WriteTxn(𝑥)` for a cell
+`InferCtx::record_capability` records `ReadCell(𝑥)` or `WriteCell(𝑥)` for a cell
 (`InferCtx::of_family`). A cell belongs to its run, so the capabilities outlive their lexical
 scope. A `Mut(V)` parameter records `Read(𝑥)` or `Write(𝑥)`. Lowering
 refuses a transactional variable declared in a function body, so every declared transactional binder
@@ -5377,7 +5377,7 @@ predicate requires is required where the type is written, and a bound on its roo
 refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a child of its lambda,
 and its variable reaches the function's type beside the body's, since each call supplies what the
 parameter types read (`Typing::function_body`). A predicate's read of a transactional variable
-records `Transaction` and no `ReadTxn`: the type is one per version, a transaction supplies the
+records `Transaction` and no `ReadCell`: the type is one per version, a transaction supplies the
 version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
 "Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type
 stands at a position of the variable's history, as a read in the body does. A comprehension's
@@ -5421,7 +5421,7 @@ a call's place what the call did of its own beyond what the body does, which a c
 than the body does (`Expr::doing_of_its_own`). The passes that compile a capability away discharge
 it from every node and function type at their end (`capabilities::discharge`): exception elimination
 every `Raise`, rebuilding each node it keeps with that node's own capabilities
-(`Expr::with_own_capabilities`), `transact_phase` every `RunTransaction`, `WriteTxn`, `ReadTxn` and
+(`Expr::with_own_capabilities`), `transact_phase` every `RunTransaction`, `WriteCell`, `ReadCell` and
 `Transaction`, `mut_elim` every `Write` and `Read`, and `channelize` every `Append`. The program
 `lambda_elim` receives is pure-functional, requiring at most the input a source opens
 (`capabilities::assert_discharged`), and in debug builds each pass's output is checked to state, at

@@ -6298,10 +6298,10 @@ mod tests {
             Type::Fun { capabilities, .. } => capabilities.to_string(),
             other => panic!("a lambda has a function type, got {other}"),
         };
-        assert_eq!(clauses(&outside), " requires Transaction, ReadTxn(x)");
+        assert_eq!(clauses(&outside), " requires Transaction, ReadCell(x)");
         assert_eq!(
             clauses(&inside),
-            " requires ReadTxn(x) causes WriteTxn(x), RunTransaction"
+            " requires ReadCell(x) causes WriteCell(x), RunTransaction"
         );
     }
 

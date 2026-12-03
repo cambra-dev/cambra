@@ -1630,7 +1630,7 @@ impl std::fmt::Debug for InferError {
             InferError::ClauseNamesNoVariable { item, .. } => write!(
                 f,
                 "`{item}` names no variable in scope of the kind it takes: `Write` and `Read` \
-                 take an induction variable, `WriteTxn` and `ReadTxn` a transactional one, and \
+                 take an induction variable, `WriteCell` and `ReadCell` a transactional one, and \
                  `Append` a feed"
             ),
             InferError::EmptyTransaction => write!(

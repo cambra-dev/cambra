@@ -751,8 +751,8 @@ impl Hash for Raised {
 
 impl Effect {
     /// The variable this names, if it names one.
-    /// The variable this names: `x` in `Write(x)`, `WriteTxn(x)`, `Append(x)`, `Read(x)` and
-    /// `ReadTxn(x)`.
+    /// The variable this names: `x` in `Write(x)`, `WriteCell(x)`, `Append(x)`, `Read(x)` and
+    /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
             Effect::Write(x) | Effect::WriteTxn(x) => Some(&x.root),
@@ -1556,9 +1556,9 @@ pub enum Family {
     Read,
     /// `Write(x)` for every induction variable `x`.
     Write,
-    /// `ReadTxn(x)` for every transactional variable `x`.
+    /// `ReadCell(x)` for every transactional variable `x`.
     ReadTxn,
-    /// `WriteTxn(x)` for every transactional variable `x`.
+    /// `WriteCell(x)` for every transactional variable `x`.
     WriteTxn,
     /// `Append(f)` for every feed `f`.
     Append,
@@ -1582,7 +1582,7 @@ impl Family {
         }
     }
 
-    /// This family's top over the state of one run, `WriteTxn(inv::*)`.
+    /// This family's top over the state of one run, `WriteCell(inv::*)`.
     pub fn owned_top(self, owner: Owner) -> Every {
         debug_assert!(
             matches!(self, Family::ReadTxn | Family::WriteTxn),
@@ -1616,8 +1616,8 @@ impl Family {
         match self {
             Family::Read => "Read",
             Family::Write => "Write",
-            Family::ReadTxn => "ReadTxn",
-            Family::WriteTxn => "WriteTxn",
+            Family::ReadTxn => "ReadCell",
+            Family::WriteTxn => "WriteCell",
             Family::Append => "Append",
             Family::Raise => "Raise",
         }
@@ -1631,7 +1631,7 @@ impl fmt::Display for Family {
 }
 
 /// The run whose transactional state a top of `ReadTxn` or `WriteTxn` holds, `inv` in
-/// `WriteTxn(inv::*)`: every transactional variable of the run and of the runs it declares
+/// `WriteCell(inv::*)`: every transactional variable of the run and of the runs it declares
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
@@ -1686,7 +1686,7 @@ pub struct Every {
     pub of_causes: bool,
     /// The family it holds, or `None` for every capability of its direction.
     pub family: Option<Family>,
-    /// The run whose variables it holds, `inv` in `WriteTxn(inv::*)`, or `None` for every
+    /// The run whose variables it holds, `inv` in `WriteCell(inv::*)`, or `None` for every
     /// variable's.
     pub owner: Option<Owner>,
     /// What it holds less: each a capability of its own, or a top of a family within it.
@@ -1704,7 +1704,7 @@ impl Every {
         }
     }
 
-    /// How a clause writes this, less its `except`: `Effect`, `Write(*)` or `WriteTxn(inv::*)`.
+    /// How a clause writes this, less its `except`: `Effect`, `Write(*)` or `WriteCell(inv::*)`.
     fn head(&self) -> String {
         match (self.family, &self.owner) {
             (Some(family), Some(owner)) => format!("{}({owner}::*)", family.name()),
@@ -3905,7 +3905,7 @@ impl Effect {
     pub(crate) fn rendered(&self, vars: &mut dyn Vars) -> String {
         match self {
             Effect::Write(x) => format!("Write({x})"),
-            Effect::WriteTxn(x) => format!("WriteTxn({x})"),
+            Effect::WriteTxn(x) => format!("WriteCell({x})"),
             Effect::Append(x) => format!("Append({x})"),
             Effect::RunTransaction => "RunTransaction".to_string(),
             Effect::AffectWorld => "AffectWorld".to_string(),
@@ -3941,8 +3941,8 @@ impl Capability {
         }
     }
 
-    /// The variable this names: `x` in `Write(x)`, `WriteTxn(x)`, `Append(x)`, `Read(x)` and
-    /// `ReadTxn(x)`.
+    /// The variable this names: `x` in `Write(x)`, `WriteCell(x)`, `Append(x)`, `Read(x)` and
+    /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
             Capability::Requires(r) => r.requirement().terms.first(),
@@ -4224,7 +4224,7 @@ pub fn clauses(
     out
 }
 
-/// `ty` with each owner of a top its written clauses hold, `inv` in `WriteTxn(inv::*)`,
+/// `ty` with each owner of a top its written clauses hold, `inv` in `WriteCell(inv::*)`,
 /// replaced by what `f` gives for it, where it gives one: a Module type's `Module::*` by the
 /// parameter it types, and a qualifier by the run it reaches once a run of its module is
 /// created.
@@ -4264,8 +4264,8 @@ pub fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<O
     ty.walk_children_mut(|child| replace_owners(child, f));
 }
 
-/// `ty` as a module's interface writes it, with its own state as `Module::*`: each `ReadTxn(x)`
-/// and `WriteTxn(x)` whose `x` is `own`, a variable no other module can name, and each top over
+/// `ty` as a module's interface writes it, with its own state as `Module::*`: each `ReadCell(x)`
+/// and `WriteCell(x)` whose `x` is `own`, a variable no other module can name, and each top over
 /// a run the module declares, which no other module can name either
 /// (`docs/chl-spec.md`, "9.14 Checking a module on its own").
 pub fn own_state_as_module(
@@ -5053,7 +5053,7 @@ mod tests {
         assert!(!context.holds(solver, &write("x")));
     }
 
-    /// A run's top, `WriteTxn(h::*)`, holds a write to each transactional variable of the run
+    /// A run's top, `WriteCell(h::*)`, holds a write to each transactional variable of the run
     /// and of the runs it declares, and no other: the global top holds it, and two runs' tops
     /// meet only where one run is within the other.
     #[test]
@@ -5090,7 +5090,7 @@ mod tests {
         assert!(abstract_.holds(solver, &Capability::Every(abstract_.clone())));
         assert_eq!(
             Capability::Every(of(&["h", "inv"])).to_string(),
-            "WriteTxn(h::inv::*)"
+            "WriteCell(h::inv::*)"
         );
     }
 

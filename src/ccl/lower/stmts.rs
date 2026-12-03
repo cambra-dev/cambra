@@ -2588,7 +2588,7 @@ fn with_written_clauses(
         return Err(LoweringError::unsupported(
             item.span,
             "a function type's `requires` clause names only `Transaction`, `ObserveWorld`, \
-             `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)` and `Read(*)`, \
+             `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)` and `Read(*)`, \
              clause variables bounded by `Context` and `_`: \
              a function value's trait requirements are resolved where it is made, and a \
              polymorphic type `forall (…)` states its own",

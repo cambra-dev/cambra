@@ -62,8 +62,8 @@ implemented, or syntax copied from a program that does not compile.
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
 - **A function's type states its capabilities.** `requires` lists what a call takes from where it
-  is made, such as `Transaction` or `ReadTxn(x)`. `causes` lists what it does besides returning,
-  such as `WriteTxn(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
+  is made, such as `Transaction` or `ReadCell(x)`. `causes` lists what it does besides returning,
+  such as `WriteCell(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
   the body and passes them on to every caller, so a contract is written only to bound it. Touching a
   `Txn` variable requires `Transaction`, which only a `with begin():` body supplies; a block causes
   `RunTransaction`, so blocks do not nest. A function-typed parameter annotated without clauses,

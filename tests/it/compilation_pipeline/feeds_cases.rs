@@ -362,7 +362,7 @@ fn places_and_values(#[case] code: &str, #[case] expected: i64) {
             counter += value
     saved := bump
     0
-"#}, "has one causing `WriteTxn(counter)`, so a place would be inside a place")]
+"#}, "has one causing `WriteCell(counter)`, so a place would be inside a place")]
 #[case::a_plain_argument_cannot_supply_a_borrow(indoc! {r#"
     def emit(out):
         out << 7
