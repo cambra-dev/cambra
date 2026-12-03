@@ -6554,7 +6554,7 @@ fn convert_flatten_domain(
 /// Whether `tiling` is a variant's: a union column, or a union of arm tiles where a payload holds
 /// a collection.
 fn is_a_union(tiling: &Tiling) -> bool {
-    matches!(tiling, Tiling::Scalar(Extent::Union(_)) | Tiling::Union(_))
+    matches!(tiling, Tiling::Union(_))
 }
 
 #[cfg(test)]
@@ -6693,8 +6693,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let cv @ Tile::Scalar(_) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(cv.len(), 1);
         assert_eq!(
@@ -6724,8 +6724,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&vc, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let cv @ Tile::Scalar(_) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(
             cv.index_at(0),
@@ -6758,8 +6758,8 @@ mod variant_ctor_tests {
         let op = convert_to_operators(&lowered, &mut ctx).expect("op-conversion");
         let tile = drive(op);
 
-        let cv @ Tile::Scalar(_) = &tile else {
-            panic!("expected Scalar(Union) tile, got {tile:?}");
+        let cv @ Tile::Union(_) = &tile else {
+            panic!("expected a union tile, got {tile:?}");
         };
         assert_eq!(
             cv.index_at(0),
@@ -6964,10 +6964,10 @@ mod variant_ctor_tests {
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
-                    Tile::Scalar(ColumnValue::Union(TagMap::from_arms(vec![(
+                    Tile::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
                         UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
-                    )]))),
+                    )])),
                 ),
             ]))),
             Predicate::True,
@@ -7116,8 +7116,8 @@ mod variant_ctor_tests {
             panic!("expected Function, got {tile:?}");
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1])));
-        let cv @ Tile::Scalar(_) = *codomain else {
-            panic!("expected a Scalar(Union) values, got {codomain:?}");
+        let cv @ Tile::Union(_) = *codomain else {
+            panic!("expected union values, got {codomain:?}");
         };
         // p == 0 → commit(1); p == 1 → abort(unit).
         assert_eq!(

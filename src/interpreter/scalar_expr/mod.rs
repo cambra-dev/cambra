@@ -21,7 +21,7 @@ use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 
-use super::{BaseType, BinOpKind as InterpreterBinOp, ColumnValue, Extent, UnaryOpKind, Value};
+use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, UnaryOpKind, Value};
 use case::{CaseFn, CaseGate, PAYLOAD, Shape};
 
 /// The index of an instruction, which is also the slot it writes.
@@ -221,12 +221,10 @@ impl ScalarProgram {
                     super::binop_result_column(*op, &left)
                 }
                 Instr::Record(fields) => Tile::record(captures_of(fields, &shapes)?),
-                Instr::Wrap { tag, payload } => {
-                    Tile::Scalar(ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
-                        tag.clone(),
-                        super::UnionArm::new(Vec::new(), shapes.get(*payload as usize)?.clone()),
-                    )])))
-                }
+                Instr::Wrap { tag, payload } => Tile::Union(crate::ccl::TagMap::from_arms(vec![(
+                    tag.clone(),
+                    super::UnionArm::new(Vec::new(), shapes.get(*payload as usize)?.clone()),
+                )])),
                 Instr::Case {
                     case,
                     captures,
@@ -244,9 +242,7 @@ impl ScalarProgram {
                             }
                             CaseGate::Rest => {}
                             CaseGate::Tag { scrutinee, tag } => {
-                                let Tile::Scalar(ColumnValue::Union(arms)) =
-                                    inputs.get(scrutinee)?
-                                else {
+                                let Tile::Union(arms) = inputs.get(scrutinee)? else {
                                     return None;
                                 };
                                 // The input extent can be narrower than the matched union.

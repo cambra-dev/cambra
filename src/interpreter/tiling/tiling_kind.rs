@@ -69,6 +69,7 @@ impl Tiling {
                     .map(|(name, extent)| (name, Self::cells(extent)))
                     .collect(),
             ),
+            Extent::Union(arms) => Self::Union(arms.map(|_, e| Self::cells(e.clone()))),
             extent => Self::Scalar(extent),
         }
     }
@@ -91,9 +92,7 @@ impl Tiling {
                     .map(|(name, e)| (name.clone(), Tiling::from_extent(e)))
                     .collect(),
             ),
-            Extent::Union(arms) if extent.holds_a_collection() => {
-                Tiling::Union(arms.map(|_, e| Tiling::from_extent(e)))
-            }
+            Extent::Union(arms) => Tiling::Union(arms.map(|_, e| Tiling::from_extent(e))),
             _ => Tiling::cells(extent.clone()),
         }
     }
@@ -237,7 +236,7 @@ impl Tiling {
                 Tile::record(transform_hashmap_values(m, |t| t.empty_at_rows(rows)))
             }
             // Nothing has arrived, so no row carries a tag yet.
-            Tiling::Union(arms) => Tile::Union(arms.map(|_, t| crate::interpreter::UnionArmTile {
+            Tiling::Union(arms) => Tile::Union(arms.map(|_, t| crate::interpreter::UnionArm {
                 rows: Vec::new(),
                 tile: t.empty_at_rows(0),
             })),
@@ -284,7 +283,8 @@ impl Tiling {
     pub fn is_scalar(&self) -> bool {
         match self {
             Tiling::Scalar(..) => true,
-            Tiling::Record(m) if m.values().all(Tiling::is_scalar) => true,
+            Tiling::Record(m) => m.values().all(Tiling::is_scalar),
+            Tiling::Union(arms) => arms.values().all(Tiling::is_scalar),
             _ => false,
         }
     }
@@ -300,6 +300,17 @@ impl Tiling {
     /// also answer: only this variant has its keys in a column and a tiling under them.
     pub fn is_data_function(&self) -> bool {
         matches!(self, Tiling::DataFunction { .. })
+    }
+
+    /// Whether this layout requires materialized values at its leaves. An
+    /// aggregate arm can carry its accumulator before the final value exists.
+    pub(crate) fn is_cell_layout(&self) -> bool {
+        match self {
+            Self::Scalar(_) => true,
+            Self::Record(fields) => fields.values().all(Self::is_cell_layout),
+            Self::Union(arms) => arms.values().all(Self::is_cell_layout),
+            _ => false,
+        }
     }
 
     /// Whether a level sits here, or inside a record here — the static counterpart of

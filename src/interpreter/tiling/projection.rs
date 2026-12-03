@@ -2299,14 +2299,14 @@ mod tests {
         let mut tile = Tile::Union(TagMap::from_arms(vec![
             (
                 groups.clone(),
-                crate::interpreter::UnionArmTile {
+                crate::interpreter::UnionArm {
                     rows: vec![0],
                     tile: ints_by_position(&[11, 22], true),
                 },
             ),
             (
                 other,
-                crate::interpreter::UnionArmTile {
+                crate::interpreter::UnionArm {
                     rows: vec![],
                     tile: ints.empty_at_no_rows(),
                 },
@@ -2525,7 +2525,7 @@ mod tests {
 
     #[test]
     fn a_partial_record_read_preserves_only_its_requested_tagged_fields() {
-        use crate::interpreter::UnionArmTile;
+        use crate::interpreter::UnionArm;
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let variant = Tiling::Union(TagMap::from_positional(vec![int.clone(), int.clone()]));
         let tiling = Tiling::data_function(
@@ -2534,11 +2534,11 @@ mod tests {
         );
         let column = |values| Tile::Scalar(ColumnValue::Ints(values));
         let arms = TagMap::from_positional(vec![
-            UnionArmTile {
+            UnionArm {
                 rows: vec![0],
                 tile: column(vec![11]),
             },
-            UnionArmTile {
+            UnionArm {
                 rows: vec![1],
                 tile: column(vec![22]),
             },

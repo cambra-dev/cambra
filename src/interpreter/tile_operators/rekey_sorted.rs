@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn nested_variant_statements_follow_the_new_keys() {
         use crate::ccl::{FieldKey, TagMap};
-        use crate::interpreter::UnionArmTile;
+        use crate::interpreter::UnionArm;
 
         let tag = FieldKey::Name("payload".into());
         let value_tiling = Tiling::Union(TagMap::from_arms(vec![(
@@ -766,7 +766,7 @@ mod tests {
                     tuple_field(1),
                     Tile::Union(TagMap::from_arms(vec![(
                         tag.clone(),
-                        UnionArmTile {
+                        UnionArm {
                             rows: vec![0, 1],
                             tile: nested,
                         },
