@@ -771,20 +771,25 @@ impl FreshenCache {
         item.renamed(&|n| renames.get(n).cloned().unwrap_or_else(|| n.clone()))
     }
 
-    /// `key` with the copied definition's own binder it names under this copy's name for it
-    /// ([`Self::instance_renames`]).
+    /// `key` with each of the copied definition's own binders it names under this copy's name
+    /// for it ([`Self::instance_renames`]).
     fn renamed_key(
         &mut self,
-        key: &crate::ccl::place::EvaluatedKey,
-    ) -> crate::ccl::place::EvaluatedKey {
-        use crate::ccl::place::EvaluatedKey;
-        match key {
-            EvaluatedKey::Value(name) => {
-                let renames = self.instance_renames([name.clone()]);
-                EvaluatedKey::Value(renames.get(name).cloned().unwrap_or_else(|| name.clone()))
-            }
-            other => other.clone(),
-        }
+        key: &crate::ccl::place::FootprintKey,
+    ) -> crate::ccl::place::FootprintKey {
+        use crate::ccl::place::FootprintKey;
+        let named = std::cell::RefCell::new(Vec::new());
+        key.mapped_names(&|name| {
+            named.borrow_mut().push(name.clone());
+            Some(FootprintKey::value(name.clone()))
+        });
+        let renames = self.instance_renames(named.into_inner());
+        key.mapped_names(&|name| {
+            Some(FootprintKey::value(
+                renames.get(name).cloned().unwrap_or_else(|| name.clone()),
+            ))
+        })
+        .unwrap_or_else(|| key.clone())
     }
 
     /// Name afresh each of `names` that is the copied definition's own binder
@@ -1095,6 +1100,11 @@ fn freshen_filter(
             .collect();
         filter.catches = Some(Rc::new(catch.instantiated(clauses)));
     }
+    filter.reference_arguments = filter
+        .reference_arguments
+        .into_iter()
+        .map(|(name, ty)| (name, freshen_above(solver, lim, &ty, target, cache)))
+        .collect();
     filter.stated = filter
         .stated
         .into_iter()
@@ -1116,6 +1126,17 @@ fn freshen_filter(
             r
         })
         .collect();
+    // A function body's reads name the binders of the body the copy renames, and its calls are
+    // the copy's calls.
+    if let Some(reads) = filter.read_points.clone() {
+        let calls = reads
+            .calls_made()
+            .map(|call| freshen_handle(solver, lim, call, target, cache))
+            .collect();
+        filter.read_points = Some(Rc::new(
+            reads.renamed(&mut |key| cache.renamed_key(key), calls),
+        ));
+    }
     // A function body's keys, restated at the function's parameters, name the binders of the
     // body the copy renames: the copy's capabilities name the copy's.
     if let Some(crate::ccl::capabilities::KeyTransport::Parameters(keys)) = filter.keys.as_deref() {
@@ -2997,7 +3018,14 @@ mod tests {
             Capability::Requires(Requirement::read_cell_region(region.clone())),
             Capability::Causes(Effect::WriteCell(region)),
         ] {
-            caps.record(solver, LocatedCapability { item, at: None });
+            caps.record(
+                solver,
+                LocatedCapability {
+                    item,
+                    at: None,
+                    entered: None,
+                },
+            );
         }
         let mut cache = FreshenCache::new();
         let fresh = freshen_above(solver, 0, &addresses, FreshenLevel::At(1), &mut cache);
@@ -3041,6 +3069,7 @@ mod tests {
             LocatedCapability {
                 item: Capability::Requires(Requirement::transaction_in(&realm)),
                 at: None,
+                entered: None,
             },
         );
         let mut cache = FreshenCache::new();
@@ -3117,6 +3146,7 @@ mod tests {
         let raised = LocatedCapability {
             item: Capability::Causes(Effect::AffectWorld),
             at: None,
+            entered: None,
         };
         source.record(solver, raised.clone());
         let scheme = PolyScheme::poly(

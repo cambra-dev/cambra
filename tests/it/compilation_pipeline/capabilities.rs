@@ -2419,8 +2419,48 @@ fn footprint_written_callback_captures_earlier_parameter(#[case] code: &str) {
         capture(1)
     sum(await_final(stock))
 "}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+#[case::swapped_references(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    other: Cell(Int, Billing) := 2
+    def invoke(r: Ref(Int, Billing), q: Ref(Int, Billing), f: ((u: Int) => Int requires Transaction(Billing) causes WriteCell(*r))):
+        f(0)
+    def capture(r: Ref(Int, Billing), q: Ref(Int, Billing)):
+        def perform(u: Int) => Int requires Transaction(Billing) causes only WriteCell(*r):
+            *r := 7
+            7
+        invoke(q, r, perform)
+    with begin(Billing):
+        capture(ref(stock), ref(other))
+    await_final(stock)
+"}, "this has `WriteCell(*r)`, which the function type it must have does not state")]
 fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] needle: &str) {
     super::helpers::check_compile_error(code, needle);
+}
+
+#[test]
+fn footprint_written_callback_captures_earlier_reference_parameter() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = {}
+            instance txn::Realm(Billing)
+            stock: Cell(Int, Billing) := 1
+            def invoke(r: Ref(Int, Billing), f: ((u: Int) => Int requires Transaction(Billing) causes WriteCell(*r))):
+                f(0)
+            def capture(r: Ref(Int, Billing)):
+                def perform(u: Int) => Int requires Transaction(Billing) causes only WriteCell(*r):
+                    *r := 7
+                    7
+                invoke(r, perform)
+            with begin(Billing):
+                capture(ref(stock))
+            await_final(stock)
+        "},
+        Value::int(7),
+    );
 }
 
 #[test]

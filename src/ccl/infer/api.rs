@@ -291,6 +291,11 @@ pub enum InferError {
     CapabilityBeyondBound { item: String },
     /// A body requiring or causing `item` beyond its definition's `only` clause.
     CapabilityBeyondClause { item: String },
+    /// A body requiring or causing `item` through `reference`, read after a write that can
+    /// change what it names, where a clause or a written function type bounds it: a path there
+    /// names what its reference names when the function starts (`docs/chl-spec.md`, "Discharging
+    /// requirements and effects").
+    ReadAfterWrite { item: String, reference: String },
     /// A written type's refinement predicate causing `item`: a type causes nothing
     /// (`docs/chl-spec.md`, "6.4 Refinement syntax").
     PredicateCauses { item: String },
@@ -1147,6 +1152,7 @@ impl InferError {
             | InferError::CapabilityNotStated { .. }
             | InferError::CapabilityBeyondBound { .. }
             | InferError::CapabilityBeyondClause { .. }
+            | InferError::ReadAfterWrite { .. }
             | InferError::PredicateCauses { .. }
             | InferError::ClauseNamesNoVariable { .. }
             | InferError::CapabilityBeyondSignature { .. }
@@ -1893,6 +1899,12 @@ impl std::fmt::Debug for InferError {
                 f,
                 "this has `{item}`, which the definition's clause, bounded by `only` or \
                  `nothing`, does not list"
+            ),
+            InferError::ReadAfterWrite { item, reference } => write!(
+                f,
+                "this has `{item}` after a write that can change `{reference}`, and a path in \
+                 a clause or a written function type names what `{reference}` names when the \
+                 function starts"
             ),
             InferError::VariablePastItsScope { member, item } => write!(
                 f,

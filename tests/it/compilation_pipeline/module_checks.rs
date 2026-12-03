@@ -743,6 +743,59 @@ fn a_checked_module_writes_references() {
     );
 }
 
+/// A path through a reference names what the reference holds when the function starts. A read
+/// right after a write of exactly its place names the value written, a write in another arm or in
+/// another transaction changes nothing a read selects, and a read after any other write that can
+/// change it has a wildcard key (`docs/chl-spec.md`, "Discharging requirements and effects").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_names_reference_paths_when_functions_start() {
+    let program = program(
+        indoc! {"
+            pub def retarget_then_bump(r: Ref(Ref(Int)), o: Ref(Int)):
+                *r := o
+                **r += 5
+            pub def bump_then_retarget(r: Ref(Ref(Int)), o: Ref(Int)):
+                **r += 5
+                *r := o
+            pub def retarget_in_one_arm(r: Ref(Ref(Int)), o: Ref(Int), c: Bool):
+                if c:
+                    *r := o
+                **r += 5
+            pub def retarget(r: Ref(Ref(Int)), o: Ref(Int)):
+                *r := o
+            pub def bump(r: Ref(Ref(Int))):
+                **r += 5
+            pub def call_then_bump(r: Ref(Ref(Int)), o: Ref(Int)):
+                retarget(r, o)
+                bump(r)
+            pub def transactions(r: Ref(Ref(Int)), o: Ref(Int)):
+                with begin():
+                    *r := o
+                with begin():
+                    **r += 5
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    for line in [
+        "pub retarget_then_bump: forall (A, B) (r: Ref(Ref(Int; A); B), o: Ref(Int; A)) => {} \
+         requires Transaction, ReadCell(*o), ReadCell(*r) causes WriteCell(*o), WriteCell(*r)\n",
+        "pub bump_then_retarget: forall (A, B) (r: Ref(Ref(Int; A); B), o: Ref(Int; A)) => {} \
+         requires Transaction, ReadCell(**r), ReadCell(*r) causes WriteCell(**r), WriteCell(*r)\n",
+        "pub retarget_in_one_arm: forall (A, B) (r: Ref(Ref(Int; A); B), o: Ref(Int; A), c: Bool) \
+         => {} requires Transaction, ReadCell(*A), ReadCell(*r) causes WriteCell(*A), \
+         WriteCell(*r)\n",
+        "pub call_then_bump: forall (A, B) (r: Ref(Ref(Int; A); B), o: Ref(Int; A)) => {} \
+         requires Transaction, ReadCell(*A), ReadCell(*r) causes WriteCell(*A), WriteCell(*r)\n",
+        "pub transactions: forall (A, B) (r: Ref(Ref(Int; A); B), o: Ref(Int; A)) => {} requires \
+         ReadCell(**r), ReadCell(*r) causes WriteCell(**r), WriteCell(*r), RunTransaction\n",
+    ] {
+        assert!(interface.contains(line), "{line}in\n{interface}");
+    }
+}
+
 /// A read or write through a reference is written over the parameter holding the reference,
 /// which the signature then names, and one through a reference to the module's own cells alone
 /// is its own state, `Module::*`, as a direct read is (`docs/chl-spec.md`, "9.14 Checking a

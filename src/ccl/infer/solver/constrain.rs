@@ -913,7 +913,14 @@ fn constrain_capabilities(
                 ..Filter::default()
             };
             for item in set.items() {
-                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                if let Some(item) = filter.pass(
+                    solver,
+                    &LocatedCapability {
+                        item,
+                        at: None,
+                        entered: None,
+                    },
+                ) {
                     v1.record(solver, item);
                 }
             }

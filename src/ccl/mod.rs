@@ -52,6 +52,7 @@ pub mod panes;
 pub mod place;
 pub mod planning;
 pub mod provenance;
+pub(crate) mod read_points;
 pub mod scope;
 pub mod simplify;
 pub mod site;

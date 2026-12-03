@@ -461,16 +461,19 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         &mut self,
         recorded: &Type,
         _binder: &crate::ccl::FunBinder,
-        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+        f: impl FnOnce(
+            &mut Self,
+            &mut crate::ccl::capabilities::Capabilities,
+        ) -> Result<R, LocatedInferError>,
     ) -> Result<(R, crate::ccl::capabilities::Capabilities), LocatedInferError>
     where
         Self: Sized,
     {
-        let capabilities = match recorded {
+        let mut capabilities = match recorded {
             Type::Fun { capabilities, .. } => capabilities.clone(),
             _ => crate::ccl::capabilities::Capabilities::none(),
         };
-        Ok((f(self)?, capabilities))
+        Ok((f(self, &mut capabilities)?, capabilities))
     }
 
     /// The capabilities of the composition of `parts`, a chain whose own type is `recorded`.
@@ -528,7 +531,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// nothing by then.
     fn check_written(
         &mut self,
-        _effects: &crate::ccl::capabilities::Capabilities,
+        _effects: &mut crate::ccl::capabilities::Capabilities,
         _binder: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         Ok(())
@@ -542,6 +545,26 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// Record that writing `name` requires `Transaction`, when it is a root
     /// cell. Check records nothing.
     fn record_cell_access(&mut self, _name: &Name) {}
+
+    /// Record a write of the cell part `region` here, of the value `value`, or a loan of it to
+    /// the call just emitted, with no value: a later read through a reference in the enclosing
+    /// function body may select another cell ([`crate::ccl::read_points::ReadPoints`]). Check
+    /// records nothing.
+    fn record_cell_write(&mut self, _region: crate::ccl::place::Footprint, _value: Option<&Expr>) {}
+
+    /// The id of a `match` or an `if` whose arms [`Self::in_arm`] runs. Check numbers none.
+    fn branching(&mut self) -> u32 {
+        0
+    }
+
+    /// Run `f` as arm `arm` of the `match` or `if` numbered `case`: a write in it precedes no
+    /// read in another of its arms. Check runs `f`.
+    fn in_arm<R>(&mut self, _case: u32, _arm: usize, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// Record what reading the mutable variable `name` as a value requires, on the node under
     /// emission, the variable's mention: `Transaction` for a transactional one, and the region
