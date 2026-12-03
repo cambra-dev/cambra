@@ -809,10 +809,7 @@ impl MapResultProducer {
             .checked_sub(1)
             .map(|innermost| input_tile.completion_at(CurryLevel::new(innermost)));
         input_tile.unfollow_values_at(level);
-        let arguments = std::mem::replace(
-            input_tile.values_at_mut(level),
-            Tile::Scalar(ColumnValue::Units(0)),
-        );
+        let arguments = input_tile.values_at_mut(level).take();
         let selected = arguments.rows();
         let computable = kernel.is_some();
         let result = if selected == 0 {
@@ -1768,10 +1765,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 .reclaim(&self.obsolete_guard(), &Predicate::False);
         }
         let values_at = CurryLevel::values_of(self.input.tiling());
-        let keys = std::mem::replace(
-            input_tile.values_at_mut(values_at),
-            Tile::Scalar(ColumnValue::Units(0)),
-        );
+        let keys = input_tile.values_at_mut(values_at).take();
         let mut values = column_value_to_tile(
             source.get_fields(keys, &self.fields),
             self.tiling().values_at(values_at),
