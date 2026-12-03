@@ -767,7 +767,23 @@ impl Predicate {
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
             // Or ∖ p: distribute the subtraction over each arm.
             (Predicate::Or(arms), _) => {
-                Predicate::flatten_or(arms.iter().map(|a| a.minus(other)).collect())
+                let mut kept = Vec::with_capacity(arms.len());
+                let mut clipped = false;
+                for arm in arms {
+                    let remainder = arm.minus(other);
+                    if !remainder.is_false() {
+                        clipped |= remainder != *arm;
+                        kept.push(remainder);
+                    }
+                }
+                // Removing whole arms preserves the normalization of the surviving arms.
+                // A clipped arm can now join a neighbor or be covered by one.
+                match kept.len() {
+                    0 => Predicate::False,
+                    1 => kept.pop().unwrap(),
+                    _ if clipped => Predicate::flatten_or(kept),
+                    _ => Predicate::Or(kept),
+                }
             }
             (s, Predicate::Or(arms)) => {
                 let mut res = s.clone();
@@ -3155,6 +3171,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subtracting_record_rows_preserves_sparse_keys_and_joins_clipped_arms() {
+        let keys = |xs: &[u64], ys: &[u64]| Predicate::from_column_value(&pairs(xs, ys));
+        let customer = |x| {
+            Predicate::record(HashMap::from([
+                ("_0".into(), Predicate::point(Value::UInt(x))),
+                ("_1".into(), Predicate::True),
+            ]))
+        };
+        let sparse = keys(&[1, 2, 3], &[4, 5, 6]);
+        assert_eq!(sparse.minus(&customer(2)), keys(&[1, 3], &[4, 6]));
+        assert_eq!(sparse.minus(&customer(9)), sparse);
+        assert!(sparse.minus(&sparse).is_false());
+        let overlap = keys(&[1, 2], &[4, 4]).union(&keys(&[1], &[5]));
+        assert_eq!(arm_count(&overlap), 2);
+        // Trimming the (1 or 2, 4) arm now lets its remainder join (1, 5).
+        let remaining = overlap.minus(&keys(&[2], &[4]));
+        assert_eq!(remaining, keys(&[1, 1], &[4, 5]));
+        assert_eq!(arm_count(&remaining), 1);
     }
 
     fn arm_count(p: &Predicate) -> usize {
