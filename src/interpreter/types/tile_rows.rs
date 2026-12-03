@@ -51,6 +51,25 @@ impl<'a> TileRows<'a> {
         slot < self.len && self.column.has_value_at(slot)
     }
 
+    /// The original row positions where this view can supply a whole value.
+    /// A dense view borrows the entire existing batch without a mask.
+    pub(crate) fn whole_value_selection(
+        &self,
+        readable: fn(&Tile, usize) -> bool,
+    ) -> Option<Vec<bool>> {
+        if self.positions.is_none()
+            && self.len == self.root.rows()
+            && self.column.is_complete_column()
+        {
+            return None;
+        }
+        let mut keep = vec![false; self.root.rows()];
+        for (row, slot) in self.entries() {
+            keep[row] = readable(self.column, slot);
+        }
+        keep.contains(&false).then_some(keep)
+    }
+
     pub(crate) fn field(self, name: &SmolStr) -> Option<Self> {
         let (column, absent) = self.column.record_field(name)?;
         let len = column.rows();
