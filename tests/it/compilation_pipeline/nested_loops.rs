@@ -1841,3 +1841,42 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
         Value::Int(expected),
     );
 }
+
+// ---------------------------------------------------------------------------
+// A transaction beneath a branch of an inner loop's body
+// ---------------------------------------------------------------------------
+//
+// Lowering refuses an inner loop whose body holds a `with` block anywhere beneath it, because
+// the nested `Transact` would otherwise drop the inner iteration and answer short. These place
+// the block under a branch or an arm rather than at the body's top level.
+
+/// A transaction under a branch or an arm of an inner loop's body is refused as one at the
+/// body's top level is.
+#[rstest]
+#[case::under_an_if(indoc! {r"
+    t: Mut(Int, Txn) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            if y > 10:
+                with begin():
+                    t := t + y
+    await_final(t)
+"})]
+#[case::under_a_match_arm(indoc! {r"
+    t: Mut(Int, Txn) := 0
+    for x in [1, 2]:
+        for y in [10, 20]:
+            match `some(y):
+                case `some(v):
+                    with begin():
+                        t := t + v
+                case `none:
+                    pass
+    await_final(t)
+"})]
+fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &str) {
+    check_compile_error(
+        program,
+        "a `with begin():` transaction inside a nested `for` is not supported",
+    );
+}
