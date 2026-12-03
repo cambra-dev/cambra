@@ -878,25 +878,18 @@ fn payload_pin(solver: &mut Solver, payload: &Type, ctx: &mut CoalesceCtx) -> Ty
     Type::Base(payload_trait_default(solver, v))
 }
 
-/// [`position_type`], when the trait obligations on `v` accept it.
-///
-/// A pin chooses from what the obligations already accept, which is what
-/// `assert_post_emission_narrowing_selects` holds it to. The obligations accept bases only,
-/// so a position that is not a base they accept, a product or a function among them, is a
-/// conflict between the variable's own reads and the type its context gives it; the site's
-/// fallback then stands, and the conflict surfaces where the two meet.
+/// [`position_type`], when every trait obligation on `v` accepts it.
 fn accepted_position_type(
     solver: &mut Solver,
     v: &Rc<crate::ccl::infer_var::InferVar>,
     ctx: &mut CoalesceCtx,
 ) -> Option<Type> {
     let position = position_type(solver, v, &mut ctx.occurrences)?;
-    if let Some(choices) = obligation_choices(solver, v)
-        && !matches!(position.peel_refinements(), Type::Base(b) if choices.contains(b))
-    {
-        return None;
-    }
-    Some(position)
+    let watches = position_obligations(solver, v);
+    watches
+        .iter()
+        .all(|(obligation, pos)| obligation.accepts_pin(solver, *pos, &position))
+        .then_some(position)
 }
 
 /// Pin `var` to `chosen` in both directions, so every occurrence of the variable reads it.
@@ -1372,12 +1365,11 @@ fn payload_trait_default(
         .unwrap_or(crate::ccl::BaseType::Unit)
 }
 
-/// The bases every trait obligation on `v` still accepts, in instance-table order, or
-/// `None` when no obligation watches it.
-fn obligation_choices(
+/// The obligations watching a variable or a variable it flows into.
+fn position_obligations(
     solver: &mut Solver,
     v: &crate::ccl::infer_var::InferVar,
-) -> Option<Vec<crate::ccl::BaseType>> {
+) -> Vec<(Rc<crate::ccl::infer::solver::traits::TraitObligation>, u8)> {
     // The obligations watching the payload, or any variable it flows into: an operand
     // variable an operator minted sits above the payload, as does a variable of a
     // generalized definition the payload reaches from an enclosing scope.
@@ -1404,6 +1396,15 @@ fn obligation_choices(
     }
     // An obligation whose candidates take any type at the position restricts nothing there.
     watches.retain(|(obligation, pos)| !obligation.has_variable_at(*pos));
+    watches
+}
+
+/// The bases every watching obligation accepts, in instance-table order.
+fn obligation_choices(
+    solver: &mut Solver,
+    v: &crate::ccl::infer_var::InferVar,
+) -> Option<Vec<crate::ccl::BaseType>> {
+    let watches = position_obligations(solver, v);
     let ((first, pos), rest) = watches.split_first()?;
     // Every requirement on the payload has to hold at once, so the choices are the
     // *intersection* of what each still accepts. No test separates this from taking

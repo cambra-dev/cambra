@@ -3747,6 +3747,32 @@ impl TraitObligation {
             .collect()
     }
 
+    /// Whether a pin may select this position without contradicting the obligation.
+    pub(crate) fn accepts_pin(&self, solver: &mut Solver, pos: u8, ty: &Type) -> bool {
+        match ty.peel_refinements() {
+            Type::Base(b) => self.accepted_bases_at(pos).contains(b),
+            product @ (Type::Tuple(_) | Type::Record(_)) => {
+                let rule = self.product_rule.borrow();
+                let shape_accepted = match &*rule {
+                    ProductRule::Open => self.trait_.admits_product(product),
+                    ProductRule::Pending(p) | ProductRule::Applied(p) => {
+                        product_shape(p) == product_shape(product)
+                    }
+                    ProductRule::Absent | ProductRule::RuledOut => false,
+                };
+                shape_accepted
+                    && compares_by_value(
+                        solver,
+                        &self.trait_,
+                        product,
+                        &self.context.borrow(),
+                        &self.table,
+                    )
+            }
+            _ => false,
+        }
+    }
+
     /// The bases among [`accepted_at`](Self::accepted_at): the types a pin can choose
     /// for a variable at `pos`. A nominal head names no one type, so it is no choice.
     pub fn accepted_bases_at(&self, pos: u8) -> Vec<BaseType> {

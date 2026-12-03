@@ -360,6 +360,24 @@ fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
     s: Set(String) = box(set(["a"])) if c else box(set([]))
     sum([1 for _ in s])
 "#}, 1)]
+#[case::tuple_map_annotation(indoc! {r#"
+    m: Map({Int, String}, Int) = box(map([]))
+    sum([1 for _ in m])
+"#}, 0)]
+#[case::tuple_set_annotation(indoc! {r#"
+    s: Set({Int, String}) = box(set([]))
+    sum([1 for _ in s])
+"#}, 0)]
+#[case::tuple_map_join(indoc! {r#"
+    c = 1 == 1
+    m = box(map([((1, "x"), 2)])) if c else box(map([]))
+    sum([1 for _ in m])
+"#}, 1)]
+#[case::tuple_set_join(indoc! {r#"
+    c = 1 == 1
+    s = box(set([(1, "x")])) if c else box(set([]))
+    sum([1 for _ in s])
+"#}, 1)]
 #[case::a_mutable_set(indoc! {r#"
     seen: Mut(Set(String), Txn) := box(set([]))
     0
