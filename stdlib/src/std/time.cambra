@@ -20,7 +20,7 @@
 #
 #     import std::time
 #
-#     deadlines: Mut(Map(String, time::Instant), Txn) := Map::empty
+#     deadlines: Cell(Map(String, time::Instant)) := Map::empty
 #
 #     for r in requests:
 #         with begin():

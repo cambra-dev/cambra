@@ -1234,7 +1234,7 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
 #[test_log::test]
 fn test_a_source_growing_under_a_running_transaction_driver_is_read_again() {
     let code = indoc! {"
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for i in source1():
             with begin():
                 total := total + i
@@ -1334,7 +1334,7 @@ fn test_a_source_growing_under_a_running_transaction_driver_is_read_again() {
 #[test_log::test]
 fn test_filtered_rows_of_a_live_transaction_source_are_released() {
     let code = indoc::indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [z for z in source1() if z > 99]:
             with begin():
                 pool := 7
@@ -2000,7 +2000,7 @@ fn a_record_valued_lookup_is_restated_under_each_streamed_row(#[case] tail: &str
     [t for x in source1() if x > 5]
 "})]
 #[case::transaction(indoc::indoc! {r"
-    n: Mut(Int, Txn) := 0
+    n: Cell(Int) := 0
     for r in [1, 2, 3]:
         with begin():
             n := n + r

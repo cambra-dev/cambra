@@ -540,7 +540,7 @@ fn a_predicate_that_causes_something_is_refused(#[case] code: &str) {
 )]
 #[case::a_requirement_its_block_discharges(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def with_txn(R <: Context, f: (Int => Int requires R, Transaction), x: Int) requires only R:
             with begin():
                 stock := f(x)
@@ -973,7 +973,7 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
         1
     "},
     indoc! {"
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
         x = 1
         x + 1
     "}
@@ -1411,7 +1411,7 @@ fn a_module_argument_beyond_its_entry_is_refused() {
             (
                 "helper",
                 indoc! {"
-                    stock: Mut(Int, Txn) := 10
+                    stock: Cell(Int) := 10
                     pub def f(x: Int) => Int:
                         with begin():
                             stock := stock - x
@@ -1503,7 +1503,7 @@ fn a_returned_closure_over_what_outlives_it_is_kept(#[case] root: &str) {
 
 /// A program whose `in_txn` calls its parameter inside a block.
 const IN_TXN: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    stock: Cell(Int) := 10
     def taken(n: Int) => Int:
         with begin():
             stock := stock - n
@@ -1559,7 +1559,7 @@ fn a_pure_function_through_a_polymorphic_block_runs() {
 fn a_top_holding_a_commit_inside_a_block_is_refused() {
     let errors = super::modules::compile_errors(&program(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             def tops(f: (Int => Int causes Effect), x: Int):
                 with begin():
                     stock := stock - f(x)
@@ -1580,40 +1580,39 @@ fn a_top_holding_a_commit_inside_a_block_is_refused() {
 #[case::in_a_def(
     indoc! {"
         pub def scratch(n: Int) => Int:
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 c := c + n
             n
     "},
-    "`c` is a transactional mutable variable, which belongs to the run, so it is declared at a \
-     module's top level"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::in_a_branch(
     indoc! {"
         if True:
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 c := 1
             await_final(c)
         else:
             0
     "},
-    "`c` is a transactional mutable variable, which belongs to the run"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::in_a_match_arm(
     indoc! {"
         match `some(1):
             case `some(n):
-                c: Mut(Int, Txn) := 0
+                c: Cell(Int) := 0
                 with begin():
                     c := n
                 await_final(c)
     "},
-    "`c` is a transactional mutable variable, which belongs to the run"
+    "a Cell belongs to the run and must be declared at a module's top level"
 )]
 #[case::named_in_a_clause(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def take(n: Int) => Int causes Write(stock):
             n
     "},
@@ -1634,7 +1633,7 @@ fn a_specialization_has_its_uses_effects() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
 
         def take(n: Int):
             with begin():
@@ -1683,7 +1682,7 @@ fn a_read_is_its_mentions_effect() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {"
-        n: Mut(Int, Txn) := 0
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + r
@@ -1711,7 +1710,7 @@ fn a_read_is_its_mentions_effect() {
 // state.
 #[case::a_def(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def take(n: Int) => Int requires ReadTxn(stock) causes WriteTxn(stock):
             n
     "},
@@ -1758,7 +1757,7 @@ fn passing_helper(entry: &str, root: &str) -> cambra::ccl::load::LoadedProgram {
             (
                 "helper",
                 indoc! {"
-                    stock: Mut(Int, Txn) := 10
+                    stock: Cell(Int) := 10
                     pub def f(x: Int) => Int:
                         with begin():
                             stock := stock - x
@@ -2094,7 +2093,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 #[rstest]
 #[case::a_commit_the_type_takes_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2108,7 +2107,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_transactional_write_beyond_every_write(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2122,7 +2121,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_transaction_beyond_every_read(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def reads(x: Int) => Int requires Transaction:
             stock + x
         pub def apply(f: (Int => Int requires Read(*)), x: Int) => Int:
@@ -2134,7 +2133,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_commit_the_bound_takes_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2173,7 +2172,7 @@ fn a_top_is_written(#[case] code: &str, #[case] line: &str) {
 )]
 #[case::a_function_beyond_a_variable_taking_away(
     indoc! {"
-        stock: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 0
         def commits(x: Int) => Int:
             with begin():
                 stock := x
@@ -2302,8 +2301,8 @@ fn a_top_is_checked(#[case] code: &str, #[case] needle: &str) {
 fn a_capability_takes_a_list(#[case] list: &str, #[case] items: &str) {
     let code = |clause: &str| {
         indoc! {"
-            stock: Mut(Int, Txn) := 10
-            orders: Mut(Int, Txn) := 0
+            stock: Cell(Int) := 10
+            orders: Cell(Int) := 0
             pub def apply(f: (Int => Int {clause}), x: Int) => Int:
                 f(x)
         "}
@@ -2317,8 +2316,8 @@ fn a_capability_takes_a_list(#[case] list: &str, #[case] items: &str) {
 #[test]
 fn a_list_bounds_a_clause() {
     interface_of(indoc! {"
-        stock: Mut(Int, Txn) := 10
-        orders: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 10
+        orders: Cell(Int) := 0
         pub def take(n: Int) => Int causes only RunTransaction, WriteTxn(stock, orders):
             with begin():
                 stock := stock - n
@@ -2340,7 +2339,7 @@ fn a_list_bounds_a_clause() {
 )]
 #[case::a_top_beside_what_it_holds(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
+        stock: Cell(Int) := 10
         pub def f(g: (Int => Int causes WriteTxn(*, stock)), x: Int) => Int:
             g(x)
     "},

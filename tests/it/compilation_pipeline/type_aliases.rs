@@ -618,7 +618,7 @@ fn alias_is_the_value_type_of_a_transactional_variable() {
         indoc! {r#"
             Cents = Int
 
-            balance: Mut(Cents, Txn) := 0
+            balance: Cell(Cents) := 0
 
             for i in [1, 2, 3]:
                 with begin():
@@ -680,7 +680,7 @@ fn an_if_branch_alias_does_not_escape_to_its_sibling() {
 fn alias_declared_in_a_transaction_body() {
     check_scalar(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
 
             for r in [10, 20, 30]:
                 with begin():
@@ -697,7 +697,7 @@ fn alias_declared_in_a_transaction_body() {
 fn alias_declared_in_a_transaction_body_does_not_escape() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
 
             for r in [10]:
                 with begin():

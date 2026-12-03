@@ -1145,7 +1145,7 @@ mod tests {
         "run shop as sh use Item, Shape",
         "Item",
         "Shape",
-        "visits: Mut(Int, Txn) := 0"
+        "visits: Cell(Int) := 0"
     )]
     #[case::renamed("import shop use Item as Entry, Shape as Form", "Entry", "Form", "")]
     fn a_type_a_use_item_brings_in_resolves_into_its_module(

@@ -441,8 +441,8 @@ fn a_filtered_inner_comprehension_over_the_outer_row_keeps_its_filter(
     6
 )]
 #[case::mut_var_in_block(indoc! {r"
-    m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
-    n: Mut(Int, Txn) := 0
+    m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
+    n: Cell(Int) := 0
     for r in [1, 2]:
         with begin():
             n := sum([v for v in m if v > 0])
@@ -532,8 +532,8 @@ fn a_value_binder_reads_a_transactional_map(#[case] rows: &str, #[case] total: i
     check_scalar(
         &format!(
             indoc! {r#"
-                m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
-                n: Mut(Int, Txn) := 0
+                m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+                n: Cell(Int) := 0
                 for r in {}:
                     with begin():
                         n := n + sum([v for v in m])
@@ -557,8 +557,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
     check_scalar(
         &format!(
             indoc! {r#"
-                m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-                n: Mut(Int, Txn) := 0
+                m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+                n: Cell(Int) := 0
                 for r in [1, 2]:
                     with begin():
                         m["b"] := 10
@@ -580,8 +580,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{a: 1}` summed as `1 + r` for `r` in 1, 2.
 #[case::store_read(
     indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + sum([v + r for v in m])
@@ -592,8 +592,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{a: 1, b: 10}` after the write, summed as `(1 + r) + (10 + r)`.
 #[case::after_a_keyed_write(
     indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 m["b"] := 10
@@ -608,8 +608,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // another total.
 #[case::a_map_each_transaction_changes(
     indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(0, 1)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 m[r] := 10 * r
@@ -621,8 +621,8 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
 // `{x: 1, y: 2}` summed as `(1 + r) + (2 + r)` for `r` in 1, 2, 3.
 #[case::record_field(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + sum([v + r for v in s.b])
@@ -643,8 +643,8 @@ fn a_comprehension_over_a_transactional_map_reads_its_enclosing_scope(
 fn a_value_binder_reads_a_collection_field_of_a_transactional_record() {
     check_scalar(
         indoc! {r#"
-            s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-            n: Mut(Int, Txn) := 0
+            s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+            n: Cell(Int) := 0
             for r in [1, 2, 3]:
                 with begin():
                     n := n + sum([v for v in s.b])
@@ -1352,7 +1352,7 @@ fn a_correlated_comprehension_runs_inside_a_transaction(
         &format!(
             indoc! {r#"
                 c = map([("a", 1), ("b", 2)])
-                n: Mut(Int, Txn) := 0
+                n: Cell(Int) := 0
                 for r in [1, 2]:
                     with begin():
                         n := n + {}
@@ -1502,7 +1502,7 @@ fn a_correlated_comprehension_nests_without_an_aggregate() {
 fn a_correlated_filter_inside_a_transaction() {
     check_scalar(
         indoc! {r"
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for r in [1, 2]:
                 with begin():
                     n := n + sum([v * r for v in [1, 2, 3] if v > r])
@@ -1576,7 +1576,7 @@ fn an_uncorrelated_body_keeps_an_emptied_row() {
 fn an_uncorrelated_body_filter_runs_inside_a_transaction() {
     check_scalar(
         indoc! {r#"
-            n: Mut(Int, Txn) := 0
+            n: Cell(Int) := 0
             for r in [1, 2]:
                 with begin():
                     n := n + sum([v for v in [1, 2, 3] if v > r])

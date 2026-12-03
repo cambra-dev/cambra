@@ -121,7 +121,7 @@ is the empty set (`a_set_of_an_empty_literal_is_empty`).
 annotation also works because `Set(𝐾)` is represented as `Map(𝐾, unit)`.
 
 ```python
-cart: Mut(Map(String, Int), Txn) := empty_map()
+cart: Cell(Map(String, Int)) := empty_map()
 ```
 
 The builtin introduces the sum directly, without `box`. Boxing an empty list retains its

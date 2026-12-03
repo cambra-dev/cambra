@@ -35,7 +35,7 @@ const SHAPES: &str = indoc! {"
 fn stateful_shapes() -> String {
     formatdoc! {"
         {SHAPES}
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "}
 }
 

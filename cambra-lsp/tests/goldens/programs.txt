@@ -162,7 +162,7 @@ symbols:
   module http_get_resps 28:1-28:81 (name 28:67-28:81)
   variable http_get_resps_replies 29:1-29:49 (name 29:1-29:23)
   variable get_reqs 30:1-30:68 (name 30:1-30:9)
-  variable latest 32:1-32:37 (name 32:1-32:7)
+  variable latest 32:1-32:33 (name 32:1-32:7)
 folds:
   2-23 comment
   34-37
@@ -240,7 +240,7 @@ diagnostics:
     11:5-11:19 while parsing statement
     11:5-11:11 while parsing expression
 symbols:
-  variable inventory 8:1-8:67 (name 8:1-8:10)
+  variable inventory 8:1-8:63 (name 8:1-8:10)
   function reserve 10:1-19:26 (name 10:5-10:12)
   variable requests 23:1-23:72 (name 23:1-23:9)
 folds:
@@ -423,33 +423,33 @@ folds:
 diagnostics:
 symbols:
   module http_api 1:1-1:29 (name 1:21-1:29)
-  module get_route 17:1-17:74 (name 17:65-17:74)
-  variable get_route_replies 18:1-18:44 (name 18:1-18:18)
-  module set_route 19:1-19:75 (name 19:66-19:75)
-  variable set_route_replies 20:1-20:44 (name 20:1-20:18)
-  module stats_route 21:1-21:78 (name 21:67-21:78)
-  variable stats_route_replies 22:1-22:46 (name 22:1-22:20)
-  variable store 24:1-24:43 (name 24:1-24:6)
-  function put 26:1-27:24 (name 26:5-26:8)
+  module get_route 16:1-16:74 (name 16:65-16:74)
+  variable get_route_replies 17:1-17:44 (name 17:1-17:18)
+  module set_route 18:1-18:75 (name 18:66-18:75)
+  variable set_route_replies 19:1-19:44 (name 19:1-19:18)
+  module stats_route 20:1-20:78 (name 20:67-20:78)
+  variable stats_route_replies 21:1-21:46 (name 21:1-21:20)
+  variable store 23:1-23:39 (name 23:1-23:6)
+  function put 25:1-26:24 (name 25:5-25:8)
 folds:
-  2-15 comment
-  26-27
-  29-38
-  30-37
-  31-33 comment
-  34-37
-  35-36
-  40-45
-  41-42
-  43-45
-  47-49 comment
-  50-53
-  51-53
+  2-14 comment
+  25-26
+  28-37
+  29-36
+  30-32 comment
+  33-36
+  34-35
+  39-44
+  40-41
+  42-44
+  46-48 comment
+  49-52
+  50-52
 == tests/programs/txn_multi_read/program.cambra
 diagnostics:
 symbols:
   variable out 1:1-1:13 (name 1:1-1:4)
-  variable pool 2:1-2:27 (name 2:1-2:5)
+  variable pool 2:1-2:23 (name 2:1-2:5)
 folds:
   3-6
   4-6

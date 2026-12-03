@@ -4457,7 +4457,7 @@ Error: lowering error
         "#}, "x", 1)]
     #[case::used_after_await_final(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a + x
@@ -4468,7 +4468,7 @@ Error: lowering error
     )]
     #[case::used_after_await_final_with_caret_operators(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a ^+ x

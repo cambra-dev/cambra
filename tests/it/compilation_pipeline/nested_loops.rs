@@ -589,7 +589,7 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 fn a_nested_loop_around_a_transaction_is_refused() {
     check_compile_error(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in [1, 2]:
                 for y in [10, 20]:
                     with begin():
@@ -607,7 +607,7 @@ fn a_nested_loop_around_a_transaction_is_refused() {
 fn a_flat_loop_around_a_transaction_still_commits() {
     check_scalar(
         indoc! {r"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10, 20]:
                 with begin():
                     t := t + y
@@ -699,7 +699,7 @@ fn a_statement_may_follow_the_inner_loop() {
 fn a_commit_site_reading_an_outer_accumulator_is_refused() {
     check_compile_error(
         indoc! {r"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt := 0
             for x in [1, 2]:
                 cnt += 1

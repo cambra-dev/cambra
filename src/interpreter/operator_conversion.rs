@@ -4113,7 +4113,7 @@ fn build_commit_store(
     // The store-wide per-commit value extent types a *proposal's* read and write set
     // cells (`proposal_stream_tiling`). One cell holds every key the writer touches, so
     // the extent must describe them all: for a heterogeneous multi-key store
-    // (`Mut(String, Txn)` + `Mut(Int, Txn)`) it is the union of the distinct per-key
+    // (`Cell(String)` + `Cell(Int)`) it is the union of the distinct per-key
     // extents, not whichever key was iterated last. A homogeneous store collapses the
     // union to its single extent. The store's own state carries each key's tiling
     // instead (`store_values` below), which is what makes the union unnecessary there.

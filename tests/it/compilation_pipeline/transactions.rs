@@ -72,7 +72,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Single writer draws down a pool: 100 − 10 − 20 − 30 = 40.
 #[case::counter(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -98,7 +98,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // total: 100 − 30 − 40 = 30.
 #[case::two_writers(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [30]:
             with begin():
                 pool := pool - r
@@ -113,7 +113,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // = 67; B: 67 ≥ 44 → 67 − 44 = 23.
 #[case::multi_stmt(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [30]:
             with begin():
                 fee = r // 10
@@ -132,7 +132,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // operator at tick 0; one writer draws 60 → 40.
 #[case::computed_init(
     indoc! {r#"
-        pool: Mut(Int, Txn) := sum([40, 30, 30])
+        pool: Cell(Int) := sum([40, 30, 30])
         for r in [60]:
             with begin():
                 pool := pool - r
@@ -146,7 +146,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // unrecognised-variable error. 100 − 10 − 20 − 30 = 40.
 #[case::source_bound_after_store(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         reqs = [10, 20, 30]
         for r in reqs:
             with begin():
@@ -159,7 +159,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // synthesized singleton source: 100 − 10 = 90.
 #[case::standalone_single(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 10
         await_final(pool)
@@ -169,7 +169,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Two standalone transactions in sequence: two commits on one clock → 70.
 #[case::standalone_sequential(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 10
         with begin():
@@ -182,7 +182,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // 100 − 1 − 10 − 20 = 69.
 #[case::standalone_then_loop(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         with begin():
             pool := pool - 1
         for r in [10, 20]:
@@ -197,7 +197,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // total regardless of interleaving: 100 − 10 − 20 − 5 − 15 = 50.
 #[case::multi_writer_contention(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -211,7 +211,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // Three writers on one mutable variable compose the same as one: 100 − 10 − 20 − 30 = 40.
 #[case::three_writers(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - r
@@ -230,7 +230,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // `40 >= 60`, and denies. Order-independent final: 40.
 #[case::multi_writer_grant_deny(
     indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [60]:
             with begin():
                 if pool >= r:
@@ -251,7 +251,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // transaction and left x = 100.
 #[case::spine_write_commits_beside_false_guard(
     indoc! {r#"
-        x: Mut(Int, Txn) := 100
+        x: Cell(Int) := 100
         with begin():
             x := x + 1
             if x > 1000:
@@ -263,7 +263,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // A transaction per position of a product, whose positions are records.
 #[case::over_a_product(
     indoc! {r#"
-        t: Mut(Int, Txn) := 0
+        t: Cell(Int) := 0
         for y in [a + b for a in [1] for b in [9, 19]]:
             with begin():
                 t := t * 100 + y
@@ -274,7 +274,7 @@ fn check_compile_error(code: &str, needle: &str) {
 // A tuple pattern binds inside a transaction block as it does anywhere.
 #[case::a_tuple_pattern_in_the_block(
     indoc! {r#"
-        t: Mut(Int, Txn) := 0
+        t: Cell(Int) := 0
         with begin():
             a, b = (1, 2)
             t := a * 10 + b
@@ -292,7 +292,7 @@ fn test_transactional_stores(#[case] code: &str, #[case] expected: i64) {
 #[test]
 fn a_binding_read_inside_a_conditional_binding_s_arm() {
     let source = indoc! {r#"
-        m: Mut(Int, Txn) := 0
+        m: Cell(Int) := 0
         out = test_sink()
         for r in [1, 2, 3, 4]:
             with begin():
@@ -309,7 +309,7 @@ fn a_binding_read_inside_a_conditional_binding_s_arm() {
 #[test]
 fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
     let source = indoc! {r#"
-        pool: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 0
         out = test_sink()
         for i in [0, 1, 2, 3]:
             with begin():
@@ -325,7 +325,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
 /// and the write commits only where its branch runs.
 #[rstest]
 #[case::if_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for i in [1, 2, 3]:
         with begin():
@@ -337,7 +337,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
             out << t
 "#}, "[0, 204, 210]")]
 #[case::match_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     out = test_sink()
     for i in [1, 2, 3]:
         with begin():
@@ -359,7 +359,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] source: &str, #[case] exp
 #[test]
 fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
     let source = indoc! {r#"
-        m: Mut(Int, Txn) := 0
+        m: Cell(Int) := 0
         out = test_sink()
         for r in [1, 2, 3, 4]:
             with begin():
@@ -378,7 +378,7 @@ fn a_binding_read_inside_a_match_arm_that_ignores_its_payload() {
 #[test]
 fn a_fed_value_refined_by_the_loop_variable() {
     let source = indoc! {r#"
-        m: Mut(Int, Txn) := 0
+        m: Cell(Int) := 0
         out = test_sink()
         for r in [1, 2, 3, 4]:
             with begin():
@@ -402,8 +402,8 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // squares = 14 → a*100 + b := 614.
 #[case::multi_var(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -416,8 +416,8 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // runs 5,6,8 → b := 19, a ends 11 → 1119.
 #[case::multi_var_cross_read(
     indoc! {r#"
-        a: Mut(Int, Txn) := 5
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 5
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 b := b + a
@@ -430,8 +430,8 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // 0→1→3→6, b: 1,3,6 → final a=6, b=6 → 606.
 #[case::read_your_writes_cross_key(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -444,7 +444,7 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // x=10: 0→10→11; x=20: 11→31→32 → 32.
 #[case::read_your_writes_same_key(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [10, 20]:
             with begin():
                 a := a + x
@@ -457,8 +457,8 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // commits (10 ≤ 25); 20/30 denied → total := 10.
 #[case::multi_var_readonly_key(
     indoc! {r#"
-        limit: Mut(Int, Txn) := 25
-        total: Mut(Int, Txn) := 0
+        limit: Cell(Int) := 25
+        total: Cell(Int) := 0
         for x in [10, 20, 30]:
             with begin():
                 if total + x <= limit:
@@ -471,8 +471,8 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // invalidates the other. `a` = 1+2 = 3, `b` = 10+20 = 30 → 3*100 + 30 = 330.
 #[case::multi_writer_disjoint_keys(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -489,9 +489,9 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // = 33330.
 #[case::multi_writer_overlapping_keys(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
-        c: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -509,9 +509,9 @@ fn a_fed_value_refined_by_the_loop_variable() {
 // 14*100 + 3 = 61403.
 #[case::read_three_vars_one_snapshot(
     indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
-        c: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
         for x in [1, 2, 3]:
             with begin():
                 a := a + x
@@ -589,7 +589,7 @@ fn final_mut_var_value(code: &str) -> Value {
 #[timeout(Duration::from_secs(10))]
 // Unconditional tuple mutable variable: (100,0) −10/+10 → (90,10) −20/+20 → (70,30).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    p: Cell({Int, Int}) := (100, 0)
     for r in [10, 20]:
         with begin():
             p := (p.0 - r, p.1 + r)
@@ -598,7 +598,7 @@ fn final_mut_var_value(code: &str) -> Value {
 // Conditional tuple write with a deny: r=60 commits (100≥60 → (40,60)); r=60 again
 // denies (40≥60 false) → stays (40,60).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    p: Cell({Int, Int}) := (100, 0)
     for r in [60, 60]:
         with begin():
             if p.0 >= r:
@@ -607,7 +607,7 @@ fn final_mut_var_value(code: &str) -> Value {
 "#}, make_tuple(&[Value::Int(40), Value::Int(60)]))]
 // if/else both arms write a tuple: r=3 → r>2 arm → (3, 30).
 #[case(indoc! {r#"
-    p: Mut({Int, Int}, Txn) := (0, 0)
+    p: Cell({Int, Int}) := (0, 0)
     for r in [1, 2, 3]:
         with begin():
             if r > 2:
@@ -619,7 +619,7 @@ fn final_mut_var_value(code: &str) -> Value {
 // Named record mutable variable.
 #[case(indoc::indoc! {r#"
 
-    p: Mut({x: Int, y: Int}, Txn) := (x=100, y=0)
+    p: Cell({x: Int, y: Int}) := (x=100, y=0)
     for r in [10, 20]:
         with begin():
             p := (x=p.x - r, y=p.y + r)
@@ -627,8 +627,8 @@ fn final_mut_var_value(code: &str) -> Value {
 // Mixed multi-key store: a scalar key `s` and a tuple key `p`, atomic per commit.
 // s = 10+20 = 30; p = (70, 30); both read at completion.
 #[case(indoc! {r#"
-    s: Mut(Int, Txn) := 0
-    p: Mut({Int, Int}, Txn) := (100, 0)
+    s: Cell(Int) := 0
+    p: Cell({Int, Int}) := (100, 0)
     for r in [10, 20]:
         with begin():
             s := s + r
@@ -649,8 +649,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 #[timeout(Duration::from_secs(10))]
 #[case::record_seed(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.a
@@ -660,8 +660,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 )]
 #[case::tuple_seed(
     indoc! {r#"
-        s: Mut({Int, Map(String, Int)}, Txn) := (5, box(map([("x", 1), ("y", 2)])))
-        n: Mut(Int, Txn) := 0
+        s: Cell({Int, Map(String, Int)}) := (5, box(map([("x", 1), ("y", 2)])))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.0
@@ -672,8 +672,8 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 #[case::bound_record_seed(
     indoc! {r#"
         init = (a=5, b=box(map([("x", 1), ("y", 2)])))
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := init
-        n: Mut(Int, Txn) := 0
+        s: Cell({a: Int, b: Map(String, Int)}) := init
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 n := n + s.a
@@ -683,7 +683,7 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
 )]
 #[case::record_write(
     indoc! {r#"
-        s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1), ("y", 2)])))
+        s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1), ("y", 2)])))
         for r in [1, 2, 3]:
             with begin():
                 s := (a=s.a + 1, b=box(map([("z", 3), ("w", 4)])))
@@ -705,7 +705,7 @@ fn a_sum_inside_a_product_enters_its_declared_sum(#[case] code: &str, #[case] ex
 fn a_one_key_map_inside_a_product() {
     check_tile(
         indoc! {r#"
-            s: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1)])))
+            s: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1)])))
             for r in [1, 2, 3]:
                 with begin():
                     s := (a=s.a + 1, b=box(map([("z", 3)])))
@@ -721,7 +721,7 @@ fn a_one_key_map_inside_a_product() {
 fn a_boxed_write_enters_its_declared_sum() {
     assert_eq!(
         final_mut_var_value(indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("x", 1)]))
+            m: Cell(Map(String, Int)) := box(map([("x", 1)]))
             for r in [1, 2, 3]:
                 with begin():
                     m := box(map([("z", 3)]))
@@ -739,7 +739,7 @@ fn a_boxed_write_enters_its_declared_sum() {
 fn test_compound_txn_mut_var_field() {
     assert_eq!(
         final_mut_var_value(indoc! {r#"
-                p: Mut({Int, Int}, Txn) := (100, 0)
+                p: Cell({Int, Int}) := (100, 0)
                 for r in [10, 20]:
                     with begin():
                         p := (p.0 - r, p.1 + r)
@@ -760,7 +760,7 @@ fn progress_feed_inside_tx() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20, 30]:
                 with begin():
                     pool := pool - r
@@ -778,7 +778,7 @@ fn progress_feed_inside_tx() {
 fn a_reply_over_a_concatenation_is_keyed_by_its_item() {
     check_sink(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20] ++ [30]:
                 with begin():
@@ -801,7 +801,7 @@ fn progress_feed_grant_deny() {
         &mut ctx,
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [70, 50]:
                 with begin():
                     if pool >= r:
@@ -823,7 +823,7 @@ fn reply_union_over_two_sites_is_keyed_by_item() {
         &mut ctx,
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     if pool >= r:
@@ -851,7 +851,7 @@ fn reply_union_over_two_sites_is_keyed_by_item() {
 fn bool_valued_store() {
     check_tile(
         indoc! {r#"
-            flag: Mut(Bool, Txn) := False
+            flag: Cell(Bool) := False
             for x in [1, 2]:
                 with begin():
                     flag := True
@@ -866,7 +866,7 @@ fn bool_valued_store() {
 fn string_valued_store() {
     check_tile(
         indoc! {r#"
-            name: Mut(String, Txn) := "init"
+            name: Cell(String) := "init"
             for x in [1, 2]:
                 with begin():
                     name := "bob"
@@ -894,8 +894,8 @@ fn two_reply_feeds_one_transaction() {
         indoc! {r#"
             outa: Feed(_)
             outb: Feed(_)
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     a := a + x
@@ -934,8 +934,8 @@ fn two_reply_feeds_one_transaction() {
 fn reply_feed_under_one_route_does_not_overfire() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -964,7 +964,7 @@ fn reply_feed_under_one_route_does_not_overfire() {
 fn both_arms_feed_in_committing_block() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -1002,7 +1002,7 @@ fn both_arms_feed_in_committing_block() {
 fn ryw_of_conditionally_written_key_after_case() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             out: Feed(_)
             for x in [1, 2, 3]:
                 with begin():
@@ -1030,7 +1030,7 @@ fn conditional_reply_in_readonly_block() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2, 3]:
                 with begin():
                     if r > 1:
@@ -1127,7 +1127,7 @@ fn multi_writer_single_defer_feed() {
     // pool is conserved (final 70).
     let tile = run_pipeline(indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1150,7 +1150,7 @@ fn three_writers_single_defer_feed() {
     // (final 40 = 100 − 10 − 20 − 30).
     let tile = run_pipeline(indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1180,7 +1180,7 @@ fn three_writers_single_defer_feed() {
 #[test]
 fn grant_deny_two_writers_single_commit() {
     let tile = run_pipeline(indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [70]:
                 with begin():
                     if pool >= r:
@@ -1217,7 +1217,7 @@ fn grant_deny_two_writers_single_commit() {
 fn sustained_contention_conserves_pool() {
     let ones = "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
     let code = formatdoc! {"
-        pool: Mut(Int, Txn) := 1000
+        pool: Cell(Int) := 1000
         for r in {ones}:
             with begin():
                 pool := pool - r
@@ -1259,9 +1259,9 @@ fn an_unfired_arm_carries_its_key_past_a_concurrent_write() {
     };
     let (carry_a, carry_c) = (carry("a"), carry("c"));
     let code = formatdoc! {"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
-        c: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        c: Cell(Int) := 0
         for r in {xs}:
             with begin():
                 b := b + 1
@@ -1295,7 +1295,7 @@ fn an_unfired_arm_carries_its_key_past_a_concurrent_write() {
 #[test]
 fn keyed_writes_from_two_sites_at_distinct_keys_both_land() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(0, 0)]))
+        m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
         for x in [1, 2, 3, 4, 5]:
             with begin():
                 m[x] := x
@@ -1329,7 +1329,7 @@ fn keyed_writes_from_two_sites_at_distinct_keys_both_land() {
 fn await_final_and_a_snapshot_read_the_same_mut_var() {
     let code = indoc! {r#"
         out: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20]:
             with begin():
                 pool := pool - r
@@ -1359,7 +1359,7 @@ fn await_final_broadcast_over_a_reading_loop_stays_final() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - r
@@ -1379,7 +1379,7 @@ fn await_final_bound_then_read_in_a_feed_loop_stays_final() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1399,7 +1399,7 @@ fn await_final_bound_then_read_in_a_feed_loop_stays_final() {
 fn await_final_bound_then_computed_with() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20, 30]:
                 with begin():
                     pool := pool - r
@@ -1417,7 +1417,7 @@ fn await_final_bound_then_computed_with() {
 #[case::named("final = await_final(a)\nfinal ^+ 1")]
 fn refined_op_over_await_final(#[case] tail: &str) {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a ^+ x
@@ -1435,7 +1435,7 @@ fn refined_op_over_await_final(#[case] tail: &str) {
 fn await_final_of_an_all_deny_history_is_the_seed() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 5
+            pool: Cell(Int) := 5
             for r in [10, 20]:
                 with begin():
                     if pool >= r:
@@ -1453,7 +1453,7 @@ fn await_final_of_an_all_deny_history_is_the_seed() {
 fn await_final_of_a_writer_free_mut_var_is_the_seed() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             await_final(pool)
         "#},
         Tile::Scalar(ColumnValue::Ints(vec![100])),
@@ -1468,8 +1468,8 @@ fn await_final_of_a_writer_free_mut_var_is_the_seed() {
 fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
-            spare: Mut(Int, Txn) := 7
+            pool: Cell(Int) := 100
+            spare: Cell(Int) := 7
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1487,7 +1487,7 @@ fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
 fn write_to_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1507,8 +1507,8 @@ fn write_to_awaited_mut_var_in_a_later_block_rejected() {
 fn read_of_awaited_mut_var_in_a_later_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1529,8 +1529,8 @@ fn read_of_awaited_mut_var_in_a_later_block_rejected() {
 fn await_final_permits_a_later_block_on_another_mut_var() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1550,8 +1550,8 @@ fn await_final_permits_a_later_block_on_another_mut_var() {
 fn await_final_permits_a_later_writer_source_binding() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1572,7 +1572,7 @@ fn await_final_permits_a_later_writer_source_binding() {
 fn induction_accumulator_seeded_from_an_await() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - r
@@ -1592,7 +1592,7 @@ fn induction_accumulator_seeded_from_an_await() {
 fn awaiting_a_mut_var_twice_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1631,7 +1631,7 @@ fn await_final_inside_a_block_rejected() {
     check_compile_error(
         indoc! {r#"
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - r
@@ -1751,7 +1751,7 @@ fn a_bare_annotation_without_a_value_rejected() {
 fn load_in_a_loop_body_rejected() {
     check_compile_error(
         indoc! {r#"
-            m: Mut(Int, Txn) := 0
+            m: Cell(Int) := 0
             for k in [1]:
                 @LoadFrom(n)
                 held: Int
@@ -1769,7 +1769,7 @@ fn load_in_a_loop_body_rejected() {
 fn load_in_a_transaction_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            m: Mut(Int, Txn) := 0
+            m: Cell(Int) := 0
             for k in [1]:
                 with begin():
                     @LoadFrom(n)
@@ -1790,7 +1790,7 @@ fn load_from_without_a_predecessor_rejected() {
         indoc! {r#"
             @LoadFrom(m)
             seed: Int
-            n: Mut(Int, Txn) := seed + 1
+            n: Cell(Int) := seed + 1
             for r in [1]:
                 with begin():
                     n := n + r
@@ -1810,11 +1810,11 @@ fn load_from_without_a_predecessor_rejected() {
 #[test]
 fn a_mut_var_seeded_from_another_store_s_final_value() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 1
+        a: Cell(Int) := 1
         for r in [1]:
             with begin():
                 a := a + r
-        b: Mut(Int, Txn) := await_final(a)
+        b: Cell(Int) := await_final(a)
         for r in [1]:
             with begin():
                 b := b + r
@@ -1831,8 +1831,8 @@ fn a_mut_var_seeded_from_another_store_s_final_value() {
 #[test]
 fn a_writer_source_computed_from_another_store_s_final_value() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 100
+        b: Cell(Int) := 0
         for r in [10]:
             with begin():
                 a := a - r
@@ -1862,8 +1862,8 @@ fn a_writer_source_computed_from_another_store_s_final_value() {
 fn writer_body_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1884,8 +1884,8 @@ fn writer_body_depending_on_its_own_store_s_await_rejected() {
 fn writer_source_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1907,13 +1907,13 @@ fn writer_source_depending_on_its_own_store_s_await_rejected() {
 fn a_seed_depending_on_its_own_store_s_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
                     b := b + r
-            c: Mut(Int, Txn) := await_final(a)
+            c: Cell(Int) := await_final(a)
             for r in [1]:
                 with begin():
                     c := c + b
@@ -1931,8 +1931,8 @@ fn a_seed_depending_on_its_own_store_s_await_rejected() {
 fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -1965,8 +1965,8 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
 fn a_block_writing_only_a_read_only_store_mate_of_an_await_rejected() {
     check_compile_error(
         indoc! {r#"
-            a: Mut(Int, Txn) := 100
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 100
+            b: Cell(Int) := 0
             for r in [10]:
                 with begin():
                     a := a - r
@@ -2101,7 +2101,7 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
     #[case] footprint: &str,
     #[case] expected: i64,
 ) {
-    let code = format!("x: Mut(Int, Txn) := 0\ny: Mut(Int, Txn) := 0\n{body}\nawait_final(x)\n");
+    let code = format!("x: Cell(Int) := 0\ny: Cell(Int) := 0\n{body}\nawait_final(x)\n");
     assert_eq!(writer_footprints(&code), vec![footprint]);
     check_scalar(&code, Value::Int(expected));
 }
@@ -2114,8 +2114,8 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
 #[test]
 fn unrelated_mut_vars_get_separate_stores() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2141,8 +2141,8 @@ fn unrelated_mut_vars_get_separate_stores() {
 #[test]
 fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         def atomically(f):
             with begin():
                 _ = f(1)
@@ -2170,8 +2170,8 @@ fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
 #[timeout(Duration::from_secs(10))]
 fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         def bump_a(n: Int) => Int {clause}:
             a := a + n
             n
@@ -2200,8 +2200,8 @@ fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
 #[test]
 fn registers_written_in_one_block_share_a_store() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2219,8 +2219,8 @@ fn registers_written_in_one_block_share_a_store() {
 fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() {
     check_sink(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             out = test_sink()
             for i in [1, 2, 3, 4, 5]:
                 with begin():
@@ -2247,8 +2247,8 @@ fn a_reading_block_sees_one_snapshot_of_two_variables_a_writer_moves_together() 
 fn mut_vars_read_together_share_a_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2269,8 +2269,8 @@ fn mut_vars_read_together_share_a_store() {
 #[test]
 fn a_mut_var_read_by_a_writing_block_joins_its_store() {
     let code = indoc! {r#"
-        limit: Mut(Int, Txn) := 25
-        total: Mut(Int, Txn) := 0
+        limit: Cell(Int) := 25
+        total: Cell(Int) := 0
         for x in [10, 20]:
             with begin():
                 if total + x <= limit:
@@ -2288,8 +2288,8 @@ fn a_mut_var_read_by_a_writing_block_joins_its_store() {
 fn a_mut_var_read_by_a_reading_block_joins_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        lim: Mut(Int, Txn) := 5
-        tot: Mut(Int, Txn) := 0
+        lim: Cell(Int) := 5
+        tot: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 tot := tot + x
@@ -2309,7 +2309,7 @@ fn a_mut_var_read_by_a_reading_block_joins_its_store() {
 fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2330,7 +2330,7 @@ fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
 fn a_defer_fed_by_a_read_only_block_is_consumed_inside_its_store() {
     let code = indoc! {r#"
         out: Feed(_)
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2352,8 +2352,8 @@ fn a_defer_fed_by_a_read_only_block_is_consumed_inside_its_store() {
 fn a_cross_domain_read_coexists_with_a_second_store() {
     let code = indoc! {r#"
         cnt := 0
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             cnt := cnt + 1
             with begin():
@@ -2385,7 +2385,7 @@ fn a_cross_domain_read_coexists_with_a_second_store() {
 fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
     let code = indoc! {r#"
         cnt := 0
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for x in [1, 2, 3, 4]:
             if x > 2:
                 cnt := cnt + 1
@@ -2405,13 +2405,13 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
 #[test]
 fn a_writer_source_may_be_computed_from_an_earlier_store_s_await() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
+        a: Cell(Int) := 100
         for r in [10]:
             with begin():
                 a := a - r
         fa = await_final(a)
         reqs = [x + fa for x in [1, 2]]
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for r in reqs:
             with begin():
                 b := b + r
@@ -2434,14 +2434,14 @@ fn a_writer_source_may_be_computed_from_an_earlier_store_s_await() {
 #[test]
 fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 100
+        a: Cell(Int) := 100
         for r in [10]:
             with begin():
                 a := a - r
         acc := await_final(a)
         for x in [1, 2]:
             acc := acc + 1
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for r in [1]:
             with begin():
                 b := b + acc
@@ -2464,8 +2464,8 @@ fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
 #[test]
 fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2523,8 +2523,8 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
 #[test]
 fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
     let code = indoc! {r#"
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -2579,8 +2579,8 @@ fn final_key_notifications_wait_for_every_requested_key() {
     let code = indoc! {r#"
         finite = test_sink()
         pair = test_sink()
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for x in [1, 2]:
             with begin():
                 a += x
@@ -2645,8 +2645,8 @@ fn final_key_notifications_wait_for_every_requested_key() {
 #[test]
 fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
     let code = indoc! {r#"
-        total: Mut(Int, Txn) := 0
-        limit: Mut(Int, Txn) := 100
+        total: Cell(Int) := 0
+        limit: Cell(Int) := 100
         for req in source1():
             with begin():
                 total := total + req + limit
@@ -2695,7 +2695,7 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
 fn bare_txn_read_outside_tx_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with begin():
                 pool := pool - 10
             pool
@@ -2739,7 +2739,7 @@ fn computed_live_cross_endpoint_read_compiles() {
         run std::http::serve(port="0", method="GET", path="/g") as http_get_resps
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
-        latest: Mut(String, Txn) := ""
+        latest: Cell(String) := ""
         for msg in set_reqs:
             with begin():
                 latest := msg
@@ -2771,7 +2771,7 @@ fn live_read_combining_request_and_store_compiles() {
         run std::http::serve(port="0", method="GET", path="/get") as http_get_resps
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
-        a: Mut(String, Txn) := "a0"
+        a: Cell(String) := "a0"
         for msg in set_reqs:
             with begin():
                 a := msg
@@ -2805,7 +2805,7 @@ fn live_reply_combines_request_and_store() {
 
     let code = indoc! {r#"
         resps: Feed(_)
-        store: Mut(Int, Txn) := 0
+        store: Cell(Int) := 0
         for r in [10, 20, 30]:
             with begin():
                 store := store + r
@@ -2855,7 +2855,7 @@ fn live_reply_combines_request_and_store() {
 fn old_tx_marker_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with tx():
                 pool := pool - 10
         "#},
@@ -2868,7 +2868,7 @@ fn old_tx_marker_rejected() {
 fn nested_transactions_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             with begin():
                 with begin():
                     pool := pool - 1
@@ -2886,8 +2886,8 @@ fn nested_transactions_rejected() {
 fn tx_if_else_routes_across_keys() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 2:
@@ -2912,8 +2912,8 @@ fn tx_if_else_routes_across_keys() {
 fn tx_if_else_absolute_writes_route_across_keys() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 2:
@@ -2935,7 +2935,7 @@ fn tx_if_else_absolute_writes_route_across_keys() {
 fn tx_if_elif_first_match() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [3, 2, 1]:
                 with begin():
                     if x >= 3:
@@ -2956,7 +2956,7 @@ fn tx_if_elif_first_match() {
 fn tx_if_elif_leading_deny() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     if x >= 3:
@@ -2978,8 +2978,8 @@ fn tx_if_elif_leading_deny() {
 fn multiple_if_guards_route_independently() {
     check_tile(
         indoc! {r#"
-            a: Mut(Int, Txn) := 0
-            b: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
             for r in [5]:
                 with begin():
                     if a >= 0:
@@ -3035,7 +3035,7 @@ fn induction_write_inside_begin_block_rejected() {
 fn guarded_induction_write_in_mixed_block_rejected() {
     check_compile_error(
         indoc! {r#"
-            total: Mut(Int, Txn) := 0
+            total: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
@@ -3058,7 +3058,7 @@ fn guarded_induction_write_in_mixed_block_rejected() {
 fn induction_write_reading_past_a_lifted_write_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             cnt2: Mut(Int) := 0
             for r in [10, 20, 30]:
@@ -3080,7 +3080,7 @@ fn induction_write_reading_past_a_lifted_write_rejected() {
 fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 5
             m: Mut(Map(Int, Int)) := box(map([(0, 0)]))
             for x in [1, 2]:
@@ -3101,7 +3101,7 @@ fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
 fn out_of_block_txn_write_rejected() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 100
+            store: Cell(Int) := 100
             store := 50
             0
         "#},
@@ -3156,12 +3156,12 @@ fn txn_mut_var_in_def_body_is_refused() {
     check_compile_error(
         indoc! {r#"
             def f(x):
-                v: Mut(Int, Txn) := 0
+                v: Cell(Int) := 0
                 x
             v = 5
             v
         "#},
-        "is a transactional mutable variable, which belongs to the run",
+        "a Cell belongs to the run and must be declared at a module's top level",
     );
 }
 
@@ -3172,7 +3172,7 @@ fn txn_mut_var_in_def_body_is_refused() {
 fn transaction_handle_binding_rejected() {
     check_compile_error(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with t = begin():
                     pool := pool - r
@@ -3191,7 +3191,7 @@ fn transaction_handle_binding_rejected() {
 /// captures or a `Mut(_, Txn)` parameter; and the requirement may be written as a clause.
 #[rstest]
 #[case::a_call_statement(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
@@ -3201,8 +3201,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 94)]
 #[case::a_bound_call_then_a_guard(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         log := log + 1
@@ -3215,7 +3215,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 1943)]
 #[case::calls_as_operands_in_order(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3224,7 +3224,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 100 + 99 * 100 + 97)]
 #[case::a_read_after_a_call_writing_it(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3233,7 +3233,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 99 + 99)]
 #[case::a_read_after_a_call_writing_it_in_a_loop(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3243,7 +3243,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 2 * (198 - 2))]
 #[case::through_a_function_that_calls_it(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
@@ -3255,8 +3255,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 100 - 2 * (1 + 2))]
 #[case::a_guards_condition(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3267,8 +3267,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 97 * 10 + 1)]
 #[case::under_and(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3280,8 +3280,8 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 98 * 10 + 1)]
 #[case::left_of_and(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
-    log: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 100
+    log: Cell(Int) := 0
     def take(n: Int) => Int:
         stock := stock - n
         stock
@@ -3293,7 +3293,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock) * 10 + await_final(log)
 "#}, 97 * 10 + 1)]
 #[case::a_read(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def less(n: Int) => Int:
         stock - n
     with begin():
@@ -3311,7 +3311,7 @@ fn transaction_handle_binding_rejected() {
     await_final(store)
 "#}, 100)]
 #[case::a_written_clause(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def double(n: Int) => Int requires Transaction:
         n * 2
     with begin():
@@ -3319,7 +3319,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 90)]
 #[case::ending_in_a_write(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int):
         stock -= n
     with begin():
@@ -3327,7 +3327,7 @@ fn transaction_handle_binding_rejected() {
     await_final(stock)
 "#}, 95)]
 #[case::a_top_clause(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int causes only WriteTxn(*):
         stock := stock - n
         n
@@ -3349,7 +3349,7 @@ fn a_function_requiring_a_transaction_runs_in_its_callers_block(
 #[test]
 fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
     let inventory = indoc! {r#"
-        stock: Mut(Int, Txn) := 100
+        stock: Cell(Int) := 100
         pub def reserve(qty: Int) => Int requires Transaction:
             stock := stock - qty
             qty
@@ -3358,7 +3358,7 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
     "#};
     let root = indoc! {r#"
         run inventory as inv
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for q in [3, 4]:
             with begin():
                 total := total + inv::reserve(q) + inv::left(0) * 1000
@@ -3374,7 +3374,7 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
 /// call, whether it reads, writes, or states the requirement.
 #[rstest]
 #[case::a_write(indoc! {r#"
-    stock: Mut(Int, Txn) := 100
+    stock: Cell(Int) := 100
     def take(n: Int) => Int:
         stock := stock - n
         n
@@ -3648,8 +3648,8 @@ fn root_cells_belong_to_each_run() {
 #[test]
 fn a_write_in_a_later_conditions_call_is_refused() {
     let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        stock: Mut(Int, Txn) := 100
-        log: Mut(Int, Txn) := 0
+        stock: Cell(Int) := 100
+        log: Cell(Int) := 0
         def take(n: Int) => Int:
             stock := stock - n
             stock
@@ -3677,7 +3677,7 @@ fn a_write_in_a_later_conditions_call_is_refused() {
 #[test]
 fn a_block_calling_only_what_does_nothing_is_refused() {
     let errors = super::modules::compile_errors(&LoadedProgram::test(indoc! {r#"
-        stock: Mut(Int, Txn) := 100
+        stock: Cell(Int) := 100
         def peek(n: Int) => Int:
             stock + n
         with begin():
@@ -3698,7 +3698,7 @@ fn a_block_calling_only_what_does_nothing_is_refused() {
 fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
     check_compile_error(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             def f(x):
                 x + 1
             f(store)
@@ -3724,7 +3724,7 @@ fn bare_mut_var_arg_to_ordinary_fn_is_gated() {
 fn like_named_comprehension_var_does_not_panic() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 100
+            store: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     store := store - sum([store for store in [1, 2, 3]])
@@ -3745,7 +3745,7 @@ fn like_named_loop_var_is_not_a_store_read() {
     check_tile(
         indoc! {r#"
             out: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             for store in [1, 2, 3]:
                 out << store + 1
             out
@@ -3765,7 +3765,7 @@ fn mixed_txn_and_induction_reply_reads_accumulator() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3786,7 +3786,7 @@ fn mixed_txn_and_induction_reply_reads_accumulator() {
 fn mixed_txn_and_induction_store_accumulates() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3809,7 +3809,7 @@ fn mixed_txn_and_induction_write_inside_block() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3829,7 +3829,7 @@ fn mixed_txn_and_induction_write_inside_block() {
 fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 with begin():
@@ -3853,7 +3853,7 @@ fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
 fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [1, 2]:
                 with begin():
@@ -3876,7 +3876,7 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
 fn two_txn_loops_lifting_writes_to_one_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [1, 2]:
                 with begin():
@@ -3902,7 +3902,7 @@ fn two_txn_loops_lifting_writes_to_one_accumulator() {
 fn induction_write_reads_a_binding_made_after_the_write() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             cnt2: Mut(Int) := 0
             for r in [10, 20, 30]:
@@ -3927,7 +3927,7 @@ fn induction_write_reads_a_binding_made_after_the_write() {
 fn commit_decision_reads_induction_accumulator() {
     check_tile(
         indoc! {r#"
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -3960,7 +3960,7 @@ fn commit_decision_reads_cross_loop_accumulator_broadcast() {
             for i in [1, 2, 3]:
                 cnt := cnt + 1
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20]:
                 with begin():
                     pool := pool - cnt
@@ -3988,7 +3988,7 @@ fn broadcast_read_races_a_second_writer() {
             for i in [1, 2, 3]:
                 cnt := cnt + 1
             out: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10]:
                 with begin():
                     pool := pool - cnt
@@ -4019,7 +4019,7 @@ fn broadcast_off_async_source_sibling_loop() {
         for x in src():
             cnt := cnt + 1
         out: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - cnt
@@ -4073,7 +4073,7 @@ fn commit_decision_reads_induction_accumulator_with_reply() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -4099,7 +4099,7 @@ fn commit_gated_reply_reading_induction_counter() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             cnt: Mut(Int) := 0
             for r in [70, 50, 20]:
                 cnt := cnt + 1
@@ -4124,7 +4124,7 @@ fn commit_ordered_reply_reading_induction_counter() {
     check_tile(
         indoc! {r#"
             resps: Feed(_)
-            store: Mut(Int, Txn) := 0
+            store: Cell(Int) := 0
             cnt: Mut(Int) := 0
             for r in [10, 20, 30]:
                 cnt := cnt + 1
@@ -4148,7 +4148,7 @@ fn in_block_reply_with_deny_replies_at_committing_items() {
     check_tile(
         indoc! {r#"
             resp: Feed(_)
-            q: Mut(Int, Txn) := 0
+            q: Cell(Int) := 0
             for r in [0, 1, 2]:
                 with begin():
                     if r != 0:
@@ -4182,7 +4182,7 @@ fn live_read_progresses_past_deny() {
 
     let code = indoc! {r#"
         resps: Feed(_)
-        total: Mut(Int, Txn) := 0
+        total: Cell(Int) := 0
         for r in [10, 0, 20]:
             with begin():
                 if r != 0:
@@ -4296,8 +4296,8 @@ fn cross_function_transfer_conserves_total() {
 fn heterogeneous_multi_key_store_reads_string_key() {
     check_tile(
         indoc! {r#"
-            label: Mut(String, Txn) := "init"
-            count: Mut(Int, Txn) := 0
+            label: Cell(String) := "init"
+            count: Cell(Int) := 0
             for x in [1, 2, 3]:
                 with begin():
                     count := count + x
@@ -4333,8 +4333,8 @@ fn heterogeneous_multi_key_store_reads_string_key() {
 fn txn_off_path_guarded_division_does_not_fault() {
     check_tile(
         indoc! {r#"
-            d: Mut(Int, Txn) := 3
-            acc: Mut(Int, Txn) := 100
+            d: Cell(Int) := 3
+            acc: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if d != 0:
@@ -4360,7 +4360,7 @@ fn txn_off_path_guarded_division_does_not_fault() {
 fn interleaved_two_writer_commit_abort_through_store() {
     check_tile(
         indoc! {r#"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 200]:
                 with begin():
                     if pool >= r:
@@ -4394,7 +4394,7 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
                     v
                 case Option::none:
                     0
-        n: Mut(Int, Txn) := 0
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + or_zero(Option::some(r))
@@ -4412,8 +4412,8 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
 #[test]
 fn a_map_valued_mut_var_reads_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+        n: Cell(Int) := 0
         for r in [1, 2, 3]:
             with begin():
                 hit = m["a"]
@@ -4433,7 +4433,7 @@ fn a_map_valued_mut_var_reads_inside_a_block() {
 #[test]
 fn a_keyed_write_reaches_a_transactional_store() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+        m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
         for r in [1, 2, 3]:
             with begin():
                 m["c"] := 3
@@ -4464,7 +4464,7 @@ fn a_keyed_write_reaches_a_transactional_store() {
 #[test]
 fn keyed_writes_at_distinct_keys_compose_across_transactions() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
         for x in [3, 4]:
             with begin():
                 m[x] := 99
@@ -4540,7 +4540,7 @@ fn a_one_entry_seed_reaches_a_keyed_write() {
 #[test]
 fn a_one_entry_seed_reaches_a_transactional_keyed_write() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := box(map([("a", 1)]))
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
         for r in [1, 2]:
             with begin():
                 m["c"] := 3
@@ -4596,7 +4596,7 @@ fn a_keyed_write_through_a_mut_parameter() {
 #[test]
 fn an_empty_map_seeds_a_transactional_store() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := empty_map()
+        m: Cell(Map(String, Int)) := empty_map()
         for k in ["a", "b", "c"]:
             with begin():
                 m[k] := 1
@@ -4617,7 +4617,7 @@ fn an_empty_map_seeds_a_transactional_store() {
 #[test]
 fn an_empty_map_takes_repeated_writes_to_one_key() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(String, Int), Txn) := empty_map()
+        m: Cell(Map(String, Int)) := empty_map()
         for n in [1, 2, 3]:
             with begin():
                 m["c"] := n
@@ -4670,7 +4670,7 @@ fn map_entries_int(v: &Value) -> Vec<(i64, i64)> {
 fn a_keyed_write_reads_back_through_a_checked_lookup() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     m["c"] := 3
@@ -4695,7 +4695,7 @@ fn a_keyed_write_reads_back_through_a_checked_lookup() {
 fn a_product_keys_a_mutable_collection() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map({Int, Int}, Int), Txn) := box(map([((1, 1), 1)]))
+            m: Cell(Map({Int, Int}, Int)) := box(map([((1, 1), 1)]))
             for r in [1, 2, 3]:
                 with begin():
                     m[(r, r)] := r
@@ -4722,7 +4722,7 @@ fn a_product_keys_a_mutable_collection() {
 fn a_shared_key_component_keys_a_mutable_collection() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map({Int, String}, Int), Txn) := box(map([((1, "BTC"), 5)]))
+            m: Cell(Map({Int, String}, Int)) := box(map([((1, "BTC"), 5)]))
             for r in [1, 2]:
                 with begin():
                     m[(1, "BTC")] := r
@@ -4743,7 +4743,7 @@ fn a_shared_key_component_keys_a_mutable_collection() {
 fn a_checked_lookup_on_a_mut_var_answers_none_for_an_absent_key() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     m["c"] := 3
@@ -4775,8 +4775,8 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
                     v
                 case Option::none:
                     0
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        n: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 n := n + or_zero(m[r])
@@ -4806,8 +4806,8 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
 #[test]
 fn a_keyed_write_commits_a_computed_value_at_a_computed_key() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        n: Cell(Int) := 0
         for x in [3, 4]:
             with begin():
                 n := n + 1
@@ -4831,7 +4831,7 @@ fn a_keyed_write_commits_a_computed_value_at_a_computed_key() {
 fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
     check_scalar(
         indoc! {r#"
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+            m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
             out: Feed(_)
             for r in [1, 2, 1]:
                 with begin():
@@ -4859,8 +4859,8 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
                         v
                     case Option::none:
                         0
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10), (2, 20)]))
-            n: Mut(Int, Txn) := 0
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+            n: Cell(Int) := 0
             for r in [3]:
                 with begin():
                     n := n + or_zero(m[r])
@@ -4883,8 +4883,8 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
                     v
                 case Option::none:
                     0
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
-        n: Mut(Int, Txn) := 0
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
+        n: Cell(Int) := 0
         out: Feed(_)
         for k in src():
             with begin():
@@ -4930,7 +4930,7 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
 fn a_checked_lookup_reads_its_own_transactions_snapshot() {
     check_sink(
         indoc! {r#"
-            m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+            m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
             out = test_sink()
             for r in [5, 7]:
                 with begin():
@@ -4988,8 +4988,8 @@ fn a_counter_over_an_induction_map_at_an_absent_key() {
 #[test]
 fn a_keyed_write_at_a_mutable_variable_key() {
     let value = final_mut_var_value(indoc! {r#"
-        n: Mut(Int, Txn) := 0
-        log: Mut(Map(Int, Int), Txn) := empty_map()
+        n: Cell(Int) := 0
+        log: Cell(Map(Int, Int)) := empty_map()
         for r in [1, 2, 3]:
             with begin():
                 n := n + 1
@@ -5004,7 +5004,7 @@ fn a_keyed_write_at_a_mutable_variable_key() {
 #[test]
 fn a_keyed_write_of_a_conditional_value_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
         for r in [1, 2]:
             with begin():
                 m[r] := 5 if r > 1 else 6
@@ -5019,7 +5019,7 @@ fn a_keyed_write_of_a_conditional_value_inside_a_block() {
 #[test]
 fn a_keyed_write_under_an_if_inside_a_block() {
     let value = final_mut_var_value(indoc! {r#"
-        m: Mut(Map(Int, Int), Txn) := box(map([(1, 10)]))
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
         for r in [1, 2]:
             with begin():
                 if r > 1:
@@ -5038,7 +5038,7 @@ fn a_keyed_write_under_an_if_inside_a_block() {
 fn match_dispatch_inside_a_transaction_block() {
     check_scalar(
         indoc! {"
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
                     match m:
@@ -5059,7 +5059,7 @@ fn match_arm_reply_inside_a_transaction_block() {
     check_scalar(
         indoc! {"
             resp: Feed(_)
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
                     match m:
@@ -5082,7 +5082,7 @@ fn match_arm_reply_inside_a_transaction_block() {
 fn guarded_induction_write_in_a_match_arm_is_rejected() {
     check_compile_error(
         indoc! {"
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             cnt := 0
             for m in [`dep(10), `wd(3)]:
                 with begin():
@@ -5120,7 +5120,7 @@ fn a_transactional_variable_seeds_from_a_long_loops_result(#[case] n: i64, #[cas
                 first := 0
                 for x in [{items}]:
                     first += x
-                total: Mut(Int, Txn) := first
+                total: Cell(Int) := first
                 for r in [1]:
                     with begin():
                         total := total - r
@@ -5145,7 +5145,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         (
             "one loop",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
+                total: Cell(Int) := 0
                 for x in source1():
                     with begin():
                         total := total + x
@@ -5155,7 +5155,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         (
             "two loops over one variable",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
+                total: Cell(Int) := 0
                 for x in source1():
                     with begin():
                         total := total + x
@@ -5168,7 +5168,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
         (
             "one loop with two blocks",
             formatdoc! {"
-                total: Mut(Int, Txn) := 0
+                total: Cell(Int) := 0
                 for x in source1():
                     with begin():
                         total := total + x
@@ -5200,7 +5200,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
 /// code after it reads that commit's value.
 #[rstest]
 #[case::after_its_write(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         pool := pool - 10
         pool * 2
@@ -5209,7 +5209,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
 // Each branch ends in its value. The block reads what the loop above it committed, because the
 // code after a block reads the value it committed, and `await_final` the last commit.
 #[case::a_branch_value_after_a_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [1, 2]:
         with begin():
             pool := pool + r
@@ -5233,7 +5233,7 @@ fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
 fn a_list_reads_a_binding_that_commits() {
     check_scalar(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             def take(n: Int):
                 with begin():
                     stock := stock - n
@@ -5252,7 +5252,7 @@ fn a_list_reads_a_binding_that_commits() {
 fn a_block_value_in_a_list_is_refused() {
     check_compile_error(
         indoc! {"
-            stock: Mut(Int, Txn) := 10
+            stock: Cell(Int) := 10
             x = with begin():
                 stock := stock - 1
                 stock
@@ -5267,7 +5267,7 @@ fn a_block_value_in_a_list_is_refused() {
 /// where the bare `if` fails there is no deny.
 #[rstest]
 #[case::the_written_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [10, 20, 30]:
         left = with begin():
@@ -5276,7 +5276,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[90, 70, 40]")]
 #[case::a_binding_in_the_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [10, 20, 30]:
         y = r * 2
@@ -5286,7 +5286,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[80, 40, -20]")]
 #[case::each_branch_ends_in_its_value(indoc! {r#"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [30, 50, 40, 20]:
         msg = with begin():
@@ -5298,8 +5298,8 @@ fn a_block_value_in_a_list_is_refused() {
         out << msg
 "#}, r#"["ok", "ok", "insufficient", "ok"]"#)]
 #[case::a_path_that_writes_nothing(indoc! {"
-    pool: Mut(Int, Txn) := 100
-    seen: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 100
+    seen: Cell(Int) := 0
     out = test_sink()
     for r in [30, 50, 40, 20]:
         left = with begin():
@@ -5310,7 +5310,7 @@ fn a_block_value_in_a_list_is_refused() {
         out << left
 "}, "[701, 202, 203, 4]")]
 #[case::each_arm_ends_in_its_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out = test_sink()
     for r in [`take(30), `give(5), `take(200)]:
         msg = with begin():
@@ -5329,7 +5329,7 @@ fn a_block_value_in_a_list_is_refused() {
 // Over a concatenation, whose positions have no order: the blocks' transactions order no
 // loop, and each position keeps its own value.
 #[case::over_a_concatenation(indoc! {"
-    seen: Mut(Int, Txn) := 0
+    seen: Cell(Int) := 0
     out = test_sink()
     for x in [1, 2] ++ [3]:
         doubled = with begin():
@@ -5340,8 +5340,8 @@ fn a_block_value_in_a_list_is_refused() {
 // A block that writes nothing commits nothing: its value is one snapshot of the variables it
 // reads.
 #[case::a_snapshot(indoc! {"
-    a: Mut(Int, Txn) := 1
-    b: Mut(Int, Txn) := 2
+    a: Cell(Int) := 1
+    b: Cell(Int) := 2
     out = test_sink()
     x = with begin():
         (a, b)
@@ -5448,7 +5448,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
 "}, "[`out<<(()): 100, `out<<#1(()): 0]")]
 fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str) {
     check_sink(
-        &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
+        &format!("pool: Cell(Int) := 100\nout = test_sink()\n{code}"),
         expected,
     );
 }
@@ -5584,7 +5584,7 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
 "}, 91)]
 fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
+        &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
         Value::Int(expected),
     );
 }
@@ -5624,7 +5624,7 @@ fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
 "}, 90)]
 fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
+        &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
         Value::Int(expected),
     );
 }
@@ -5687,7 +5687,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
 "}, "[1: 102, 2: 103]")]
 fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
     check_sink(
-        &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
+        &format!("pool: Cell(Int) := 100\nout = test_sink()\n{code}"),
         expected,
     );
 }
@@ -5699,7 +5699,7 @@ fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
 fn a_feed_in_a_block_under_a_condition_on_a_binding() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             c = 3
             if c > 1:
@@ -5718,7 +5718,7 @@ fn a_feed_in_a_block_under_a_condition_on_a_binding() {
 fn a_block_value_in_a_branch_feeds_an_accumulator() {
     check_scalar(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             total := 0
             for r in [1, 2, 3]:
                 if r > 1:
@@ -5800,7 +5800,7 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
 "}, 2)]
 fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
-        &format!("pool: Mut(Int, Txn) := 100\nlog: Mut(Int, Txn) := 0\n{code}\n"),
+        &format!("pool: Cell(Int) := 100\nlog: Cell(Int) := 0\n{code}\n"),
         Value::Int(expected),
     );
 }
@@ -5812,8 +5812,8 @@ fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i6
 fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
     check_compile_error(
         indoc! {"
-            p: Mut(Int, Txn) := 0
-            q: Mut(Int, Txn) := 0
+            p: Cell(Int) := 0
+            q: Cell(Int) := 0
             for x in [1, 2] ++ [3]:
                 v = with begin():
                     p := p + x
@@ -5829,13 +5829,13 @@ fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
 /// A block in value position ends in a value on every path.
 #[rstest]
 #[case::a_write(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         pool := pool - 1
     x
 "}, "ends in an expression, or in an `if`, `match` or `try` whose blocks each end in one")]
 #[case::an_if_with_no_else(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     x = with begin():
         if pool > 1:
             pool := pool - 1
@@ -5855,7 +5855,7 @@ fn a_block_value_replies_while_its_source_is_open() {
 
     let code = indoc! {r#"
         resps: Feed(_)
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for req in source1():
             left = with begin():
                 if pool >= req:
@@ -5931,7 +5931,7 @@ fn a_block_value_replies_while_its_source_is_open() {
 /// phase.
 #[rstest]
 #[case::through_a_call_in_a_feed(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     def take(n):
         left = with begin():
             pool := pool - n
@@ -5943,7 +5943,7 @@ fn a_block_value_replies_while_its_source_is_open() {
     out
 "})]
 #[case::inside_a_nested_loop(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     for i in [1, 2]:
         for r in [10, 20]:
@@ -5967,7 +5967,7 @@ fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
 #[rstest]
 #[case::an_accumulator_of_the_loop(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         acc := 0
         for r in [10, 20, 30]:
@@ -5982,7 +5982,7 @@ fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
 )]
 #[case::a_binding_computed_from_an_accumulator(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out: Feed(_)
         acc := 0
         for r in [10, 20, 30]:
@@ -6014,7 +6014,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
 /// feed has no value to keep.
 #[rstest]
 #[case::a_variable(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def take(n):
         with begin():
@@ -6024,7 +6024,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
     out
 "})]
 #[case::a_call(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def twice(x):
         x * 2
@@ -6036,7 +6036,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
     out
 "})]
 #[case::an_if(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     def take(n):
         with begin():
@@ -6062,7 +6062,7 @@ fn a_function_ending_in_a_valued_block_is_refused(#[case] code: &str) {
 fn a_function_ending_in_a_bound_block_value_or_a_feed() {
     crate::it::differential::check_dispatched_outcomes(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             def take(n):
                 left = with begin():
@@ -6088,8 +6088,8 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
 fn a_block_value_reads_an_earlier_block_in_its_loop() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
-            seen: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            seen: Cell(Int) := 0
             out = test_sink()
             for r in [10, 20]:
                 a = with begin():
@@ -6109,8 +6109,8 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
 #[rstest]
 #[case::a_binding_computed_from_it(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
-        seen: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 100
+        seen: Cell(Int) := 0
         out = test_sink()
         for r in [10, 20]:
             a = with begin():
@@ -6126,8 +6126,8 @@ fn a_block_value_reads_an_earlier_block_in_its_loop() {
 )]
 #[case::a_block_in_statement_position(
     indoc! {"
-        pool: Mut(Int, Txn) := 100
-        seen: Mut(Int, Txn) := 0
+        pool: Cell(Int) := 100
+        seen: Cell(Int) := 0
         out = test_sink()
         for r in [10, 20]:
             a = with begin():
@@ -6152,7 +6152,7 @@ fn a_block_reads_an_earlier_blocks_value_through_a_binding_or_in_statement_posit
 fn a_block_in_statement_position_reads_a_binding_computed_from_an_accumulator() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             acc := 0
             for r in [10, 20, 30]:
@@ -6171,7 +6171,7 @@ fn a_block_in_statement_position_reads_a_binding_computed_from_an_accumulator() 
 fn a_block_value_feeds_an_accumulator() {
     check_scalar(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             total := 0
             for r in [10, 20]:
                 left = with begin():
@@ -6190,7 +6190,7 @@ fn a_block_value_feeds_an_accumulator() {
 fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             total := 0
             for r in [1, 2, 3]:
@@ -6211,7 +6211,7 @@ fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
 fn a_feed_under_a_condition_on_a_block_value() {
     check_sink(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             out = test_sink()
             for r in [10, 20]:
                 left = with begin():

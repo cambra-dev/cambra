@@ -797,7 +797,7 @@ fn a_misused_import_argument_is_refused(#[case] root: &str, #[case] needle: &str
 #[case::feed("pub events: Feed(Int)")]
 #[case::inferred_feed("pub events: Feed(_)")]
 #[case::mut_var("pub count := 0")]
-#[case::transactional_mut_var("pub count: Mut(Int, Txn) := 0")]
+#[case::transactional_mut_var("pub count: Cell(Int) := 0")]
 fn public_place_declarations_are_refused(#[case] declaration: &str) {
     let errors = compile_errors(&program("run producer", &[("producer", declaration)]));
     assert!(
@@ -819,9 +819,9 @@ fn public_place_declarations_are_refused(#[case] declaration: &str) {
     pub xs = stdin()
 "}, "its top level requires `ObserveWorld`", "stdin()")]
 #[case::a_transactional_variable(indoc! {"
-    stock: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 0
     pub n = 1
-"}, "its top level causes `WriteTxn(stock)`", "stock: Mut(Int, Txn) := 0")]
+"}, "its top level causes `WriteTxn(stock)`", "stock: Cell(Int) := 0")]
 #[case::a_route(indoc! {"
     run std::http::serve(port=\"8080\", method=\"GET\", path=\"/x\") as server
     pub n = 1
@@ -1215,7 +1215,7 @@ fn a_root_error_after_a_clean_run_has_no_copy_failure_label() {
     "#};
     let a = indoc! {"
         pub y = 1
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "};
     let errors = compile_errors(&program(root, &[("a", a)]));
     assert_eq!(report_count(&errors), 1, "{errors}");
@@ -1777,7 +1777,7 @@ fn a_rejected_run_reports_nothing_from_its_nonbinding_statements(
         visits := x
         visits := visits + 1
         visits := x + 1
-        committed: Mut(Int, Txn) := 0
+        committed: Cell(Int) := 0
         pub n = 1
     "};
     let mid = indoc! {r#"

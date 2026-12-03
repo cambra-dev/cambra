@@ -3763,7 +3763,7 @@ mod tests {
 
         let source = indoc::indoc! {"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for x in [1]:
                 with begin():
                     pool := pool - x

@@ -1,6 +1,6 @@
 import std::http as http_api
 # A scalar transactional mutable variable shared *live* across two endpoints: POST /set
-# overwrites `latest` (a `Mut(String, Txn)` scalar store) and replies "ok"; GET /get
+# overwrites `latest` (a `Cell(String)` scalar store) and replies "ok"; GET /get
 # reads the current value cross-endpoint inside a `with begin():` block that only reads.
 #
 # The GET block is a transaction of `latest`'s store like the POST block: it takes its
@@ -29,7 +29,7 @@ run std::http::serve(port="{PORT}", method="GET", path="/get") as http_get_resps
 http_get_resps_replies: Feed(http_api::Response)
 get_reqs = [request.body() for request in http_get_resps::requests]
 
-latest: Mut(String, Txn) := "(none)"
+latest: Cell(String) := "(none)"
 
 for msg in set_reqs:
     with begin():

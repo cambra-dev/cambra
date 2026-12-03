@@ -3981,7 +3981,7 @@ mod tests {
     #[test]
     fn a_function_ending_in_a_block_returns_its_value() {
         let v = out(indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             def take(n: Int):
                 with begin():
                     pool := pool - n
@@ -4505,7 +4505,7 @@ mod tests {
     fn an_augmented_write_is_a_write() {
         let v = out(indoc! {r#"
             out = test_sink()
-            b: Mut(Int, Txn) := 0
+            b: Cell(Int) := 0
             for r in [2, 3]:
                 with begin():
                     b += r
@@ -4525,7 +4525,7 @@ mod tests {
                     raise v
                 v
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             y = try:
                     for r in [10, 20, 5]:
                         with begin():
@@ -4548,7 +4548,7 @@ mod tests {
     fn two_with_sites_writing_one_variable_are_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            b: Mut(Int, Txn) := 0
+            b: Cell(Int) := 0
             for r in [2, 3]:
                 with begin():
                     b += r
@@ -4626,7 +4626,7 @@ mod tests {
     fn a_commit_in_a_call_in_a_loop_over_a_keyed_collection_is_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 0
             def take(r):
                 with begin():
                     pool := r
@@ -4929,7 +4929,7 @@ mod tests {
     fn a_txn_variable_read_in_a_block_that_does_not_write_it_is_refused() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1]:
                 with begin():
                     out << pool

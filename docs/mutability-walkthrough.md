@@ -141,7 +141,7 @@ acquiring `0..3`. The degenerate row is what a mutable variable gets when nothin
 statement sequence writes it, and it needs no letrec at all.
 
 **`Txn` is the exception to inference.** It is never inferred, always spelled at the
-introduction (`balance: Mut(Int, Txn) := 0`), because sharing state across concurrent
+introduction (`balance: Cell(Int) := 0`), because sharing state across concurrent
 writers is a semantic commitment the program has to make rather than acquire.
 
 **The introduction site fixes placement, not the domain.** What it constrains is that the
@@ -221,7 +221,7 @@ they are the answers to the three questions people usually ask:
 
 ```python
 cnt := 0                       # induction accumulator; domain inferred from its loop
-balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit order
+balance: Cell(Int) := 0    # transactional mutable variable over the commit order
 
 for req in reqs:
     with begin():
@@ -232,7 +232,7 @@ for req in reqs:
 - **`:=` introduces *and* writes** — the annotation does not. `Mut(𝑉)` is optional;
   `+=`/`-=`/… are compound forms of the same operator.
 - **`Txn` is never inferred.** Sharing state across concurrent writers is a semantic
-  commitment, so a transactional mutable variable is always spelled `Mut(𝑉, Txn)`.
+  commitment, so a transactional mutable variable is declared with `Cell(𝑉)`.
 - **A `:=`/`+=` to a name that is not mutable is a type error**, not a silent rebind.
   This is the one rule that makes "declare it with `:=`" a real discipline.
 - **`Mut(𝑉)` is legal as a parameter annotation** — a borrowed parameter, so a callee writes
@@ -269,7 +269,7 @@ replies nothing.
 
 ```python
 out: Feed(_)
-pool: Mut(Int, Txn) := 100
+pool: Cell(Int) := 100
 for r in [70, 50]:
     with begin():
         if pool >= r:
@@ -287,7 +287,7 @@ every iteration regardless of what the transaction decided, riding the loop's ow
 
 ```python
 resps: Feed(_)
-store: Mut(Int, Txn) := 0
+store: Cell(Int) := 0
 cnt: Mut(Int) := 0
 for r in [10, 20, 30]:
     with begin():
@@ -436,7 +436,7 @@ program actually gives it work to do, and the other is simply unchanged by it.
 ```python
 # Example A — an induction accumulator  # Example B — a transactional variable
 x := 0                                  out: Feed(_)
-for i in [1, 2, 3]:                     pool: Mut(Int, Txn) := 100
+for i in [1, 2, 3]:                     pool: Cell(Int) := 100
     x += i                              for r in [10, 20, 30]:
 x                                           with begin():
                                                 pool := pool - r
@@ -476,7 +476,7 @@ would: the singleton `[unit]`, one item and so one transaction.
 
 ```
 let out = defer
-in pool : Mut(Int, Txn) := 100
+in pool : Cell(Int) := 100
 in for r in [10, 20, 30] ▷ Iterable::elements do
      begin { pool := pool - r; feed(out, pool); unit }; unit;
    begin { pool := pool - 5; feed(out, pool); unit };
@@ -733,12 +733,12 @@ above with a `→ FanOut#N` where the engine should be. §8 draws what is behind
 ### The mixed program
 
 The design doc's [worked example](../src/ccl/design/mutability.md#worked-example) puts both in one
-program across two HTTP endpoints — a `Mut(Int, Txn)` variable and an induction counter written in
+program across two HTTP endpoints — a `Cell(Int)` variable and an induction counter written in
 the same block, replying on one endpoint and reading the variable in a block that only reads on the
 other. It is worth reading once you have these two, because it shows the one thing neither shows
 alone: **the two domains are independent**. The counter advances per request; only `Txn`-domain
 variables join the atomic commit. A program that wants the counter transactionally consistent
-declares it `Mut(Int, Txn)`.
+declares it `Cell(Int)`.
 
 ## 8. Engines
 

@@ -6548,7 +6548,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
     0
 "#})]
 #[case::transactional(indoc! {r#"
-    m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+    m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
     for r in [1, 2, 3]:
         with begin():
             m["c"] := 3
@@ -6567,7 +6567,7 @@ fn a_keyed_write_types_against_the_collection(#[case] code: &str) {
 fn a_keyed_write_checks_key_and_value_separately(#[case] write: &str, #[case] expected: &str) {
     let code = indoc::formatdoc!(
         r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     {write}
