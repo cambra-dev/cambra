@@ -47,16 +47,19 @@ pub enum AggregateKind {
 /// ([`From<AggregateKind>`](#impl-From<AggregateKind>-for-Aggregates)).
 ///
 /// The fields are distinct and sorted by name. A partial kind (`Sole`) is only ever a list's one
-/// component with no field: a fault in one field would fail the fold of every other field.
+/// component with no field: a fault in one field would fail the fold of every other field. A
+/// component with a `keep` field folds only the elements whose `keep` field holds.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Aggregates(Arc<[AggregateComponent]>);
 
-/// One fold of [`Aggregates`]: the field it folds, or `None` for the elements themselves, and
-/// the kind it folds by.
+/// One fold of [`Aggregates`]: the field it folds, or `None` for the elements themselves, the
+/// kind it folds by and, where it has one, the `Bool` field of each element that says whether
+/// the element is folded.
 #[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AggregateComponent {
     pub field: Option<SmolStr>,
     pub kind: AggregateKind,
+    pub keep: Option<SmolStr>,
 }
 
 impl AggregateKind {
@@ -392,21 +395,34 @@ impl AggregateKind {
     }
 }
 
-/// Prints a component with no field as its kind, `Sum`, and fielded components as
-/// `{n: Sum, top: Max}`.
+/// Prints a component with no field as its kind, `Sum`, and fielded components with their keep
+/// fields as `{n: Sum, top: Max if top?}`.
 impl std::fmt::Debug for Aggregates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(kind) = self.whole() {
             return kind.fmt(f);
         }
-        f.debug_map().entries(self.fields()).finish()
+        let components: Vec<String> = self
+            .0
+            .iter()
+            .zip(self.fields())
+            .map(|(c, (field, kind))| match &c.keep {
+                Some(keep) => format!("{field}: {kind:?} if {keep}"),
+                None => format!("{field}: {kind:?}"),
+            })
+            .collect();
+        write!(f, "{{{}}}", components.join(", "))
     }
 }
 
 /// The single aggregation `kind`: one component with no field.
 impl From<AggregateKind> for Aggregates {
     fn from(kind: AggregateKind) -> Self {
-        Aggregates(Arc::new([AggregateComponent { field: None, kind }]))
+        Aggregates(Arc::new([AggregateComponent {
+            field: None,
+            kind,
+            keep: None,
+        }]))
     }
 }
 
@@ -433,6 +449,14 @@ impl Aggregates {
             components.windows(2).all(|w| w[0].field != w[1].field),
             "an aggregation's fields are distinct: {components:?}"
         );
+        debug_assert!(
+            components
+                .iter()
+                .all(|c| c.keep.as_ref().is_none_or(|keep| components
+                    .iter()
+                    .all(|other| other.field.as_ref() != Some(keep)))),
+            "a keep field is no component's field: {components:?}"
+        );
         Aggregates(components.into())
     }
 
@@ -443,7 +467,11 @@ impl Aggregates {
     /// The kind of the one component with no field, which folds the elements themselves.
     fn whole(&self) -> Option<AggregateKind> {
         match &*self.0 {
-            [AggregateComponent { field: None, kind }] => Some(*kind),
+            [
+                AggregateComponent {
+                    field: None, kind, ..
+                },
+            ] => Some(*kind),
             _ => None,
         }
     }
@@ -468,8 +496,8 @@ impl Aggregates {
 
     /// The shape the fold leaves where the values it folded stood
     /// ([`AggregateKind::output_tiling`]): a fielded list leaves a record of each component's.
-    /// `None` where a fielded list's `input` is not a record holding each component's field, or
-    /// a component cannot fold what it folds.
+    /// `None` where a fielded list's `input` is not a record holding each component's field and
+    /// each keep field as `Bool` cells, or a component cannot fold what it folds.
     pub fn output_tiling(&self, input: &Tiling) -> Option<Tiling> {
         if let Some(kind) = self.whole() {
             return kind.output_tiling(input);
@@ -478,7 +506,12 @@ impl Aggregates {
             return None;
         };
         let mut out = std::collections::HashMap::new();
-        for (field, kind) in self.fields() {
+        for (c, (field, kind)) in self.0.iter().zip(self.fields()) {
+            if let Some(keep) = &c.keep
+                && *fields.get(keep)? != Tiling::cells(Extent::Base(BaseType::Bool))
+            {
+                return None;
+            }
             out.insert(field.clone(), kind.output_tiling(fields.get(field)?)?);
         }
         Some(Tiling::Record(out))
@@ -520,13 +553,24 @@ impl Aggregates {
             absent.values().all(|rows| rows.is_empty()),
             "an aggregation's elements have every field: {absent:?}"
         );
-        for (field, kind) in self.fields() {
-            kind.accumulate(
-                acc.get_mut(field).expect("the accumulator has every field"),
-                &vs[field],
-                start,
-                end,
-            );
+        for (c, (field, kind)) in self.0.iter().zip(self.fields()) {
+            let acc = acc.get_mut(field).expect("the accumulator has every field");
+            let Some(keep) = &c.keep else {
+                kind.accumulate(acc, &vs[field], start, end);
+                continue;
+            };
+            let Tile::Scalar(ColumnValue::Bools(kept)) = &vs[keep] else {
+                panic!("a keep field is a column of `Bool`s, got {:?}", vs[keep])
+            };
+            // A run with every row kept folds in place; otherwise its kept rows are gathered.
+            if kept[start..end].iter().all(|&k| k) {
+                kind.accumulate(acc, &vs[field], start, end);
+                continue;
+            }
+            let rows: Vec<usize> = (start..end).filter(|&row| kept[row]).collect();
+            if !rows.is_empty() {
+                kind.accumulate(acc, &vs[field].select_rows(&rows), 0, rows.len());
+            }
         }
     }
 
@@ -535,7 +579,8 @@ impl Aggregates {
     /// contributes nothing, and a field of `accumulator` that holds none takes `other`'s.
     ///
     /// Merging does not go through [`accumulate`](Self::accumulate). A record's row count is
-    /// its widest field's, so a field holding no value beside a seeded one would read as a row.
+    /// its widest field's, so a field holding no value beside a seeded one would read as a row,
+    /// and `accumulate` reads a kept component's keep field, which no accumulator holds.
     pub fn merge(&self, accumulator: &mut Tile, other: Tile) {
         if let Some(kind) = self.whole() {
             return merge_value(kind, accumulator, other);
@@ -663,11 +708,16 @@ mod tests {
         ))
     }
 
-    fn component(field: &str, kind: AggregateKind) -> AggregateComponent {
+    fn component(field: &str, kind: AggregateKind, keep: Option<&str>) -> AggregateComponent {
         AggregateComponent {
             field: Some(field.into()),
             kind,
+            keep: keep.map(SmolStr::from),
         }
+    }
+
+    fn bools(v: &[bool]) -> Tile {
+        Tile::Scalar(ColumnValue::Bools(v.to_vec()))
     }
 
     fn record(fields: Vec<(&str, Tile)>) -> Tile {
@@ -678,8 +728,8 @@ mod tests {
     #[test]
     fn an_aggregation_folds_each_field_by_its_own_kind() {
         let kind = Aggregates::new(vec![
-            component("top", AggregateKind::Max),
-            component("n", AggregateKind::Sum),
+            component("top", AggregateKind::Max, None),
+            component("n", AggregateKind::Sum, None),
         ]);
         let elements = Tiling::Record(
             [
@@ -716,8 +766,8 @@ mod tests {
     #[test]
     fn an_aggregation_awaits_its_extreme_without_an_identity() {
         let kind = Aggregates::new(vec![
-            component("least", AggregateKind::Min),
-            component("n", AggregateKind::Sum),
+            component("least", AggregateKind::Min, None),
+            component("n", AggregateKind::Sum, None),
         ]);
         let elements = Tiling::Record(
             [
@@ -748,12 +798,13 @@ mod tests {
     }
 
     /// A contribution whose extreme holds no value yet merges without reading that field as a
-    /// row. An accumulator whose extreme holds none takes the contribution's.
+    /// row. An accumulator whose extreme holds none takes the contribution's. A kept component's
+    /// keep field, which no accumulator holds, is not read.
     #[test]
     fn merging_skips_a_field_holding_no_value() {
         let aggregates = Aggregates::new(vec![
-            component("least", AggregateKind::Min),
-            component("n", AggregateKind::Sum),
+            component("least", AggregateKind::Min, None),
+            component("n", AggregateKind::Sum, Some("n?")),
         ]);
         let mut acc = record(vec![("least", strings(&["b"])), ("n", ints(&[1]))]);
         aggregates.merge(
@@ -797,7 +848,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a fielded component is a total fold")]
     fn a_fielded_sole_is_refused() {
-        Aggregates::new(vec![component("one", AggregateKind::Sole)]);
+        Aggregates::new(vec![component("one", AggregateKind::Sole, None)]);
     }
 
     /// A single aggregation folds its values as they are, into a plain accumulator.
@@ -825,5 +876,79 @@ mod tests {
         assert_eq!(acc, strings(&["b"]));
         aggregates.merge(&mut acc, strings(&["a"]));
         assert_eq!(acc, strings(&["a"]));
+    }
+
+    /// A component with a keep field folds only the rows whose keep field holds, beside a
+    /// component that folds every row.
+    #[test]
+    fn a_kept_component_folds_only_its_kept_rows() {
+        let kind = Aggregates::new(vec![
+            component("all", AggregateKind::Sum, None),
+            component("big", AggregateKind::Sum, Some("big?")),
+        ]);
+        let elements = Tiling::Record(
+            [
+                ("all".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+                ("big".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+                ("big?".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
+            ]
+            .into(),
+        );
+        let accumulator = kind
+            .output_tiling(&elements)
+            .expect("an aggregation of int folds");
+        let mut acc = kind.initial_accumulator(&accumulator);
+        let rows = record(vec![
+            ("all", ints(&[1, 2, 3, 4])),
+            ("big", ints(&[1, 2, 3, 4])),
+            ("big?", bools(&[false, false, true, true])),
+        ]);
+        kind.accumulate(&mut acc, &rows, 0, 2);
+        kind.accumulate(&mut acc, &rows, 2, 4);
+        assert_eq!(
+            kind.extract(acc),
+            record(vec![("all", ints(&[10])), ("big", ints(&[7]))])
+        );
+    }
+
+    /// A kept extreme with no identity awaits its first kept element: a batch that keeps no row
+    /// leaves it without a value, and the next kept row seeds it.
+    #[test]
+    fn a_kept_extreme_awaits_its_first_kept_element() {
+        let kind = Aggregates::new(vec![component("least", AggregateKind::Min, Some("least?"))]);
+        let elements = Tiling::Record(
+            [
+                (
+                    "least".into(),
+                    Tiling::cells(Extent::Base(BaseType::String)),
+                ),
+                ("least?".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
+            ]
+            .into(),
+        );
+        let accumulator = kind
+            .output_tiling(&elements)
+            .expect("an aggregation of folds");
+        let mut acc = kind.initial_accumulator(&accumulator);
+        let rows = record(vec![
+            ("least", strings(&["a", "c", "b"])),
+            ("least?", bools(&[false, true, true])),
+        ]);
+        kind.accumulate(&mut acc, &rows, 0, 1);
+        assert!(kind.awaits_first_element(&acc));
+        kind.accumulate(&mut acc, &rows, 1, 3);
+        assert!(!kind.awaits_first_element(&acc));
+        assert_eq!(kind.extract(acc), record(vec![("least", strings(&["b"]))]));
+    }
+
+    /// A keep field that is not a column of `Bool`s is no input an aggregation folds.
+    #[test]
+    fn a_keep_field_is_a_bool_column() {
+        let kind = Aggregates::new(vec![component("n", AggregateKind::Sum, Some("n?"))]);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let elements = Tiling::Record([("n".into(), int()), ("n?".into(), int())].into());
+        assert!(kind.output_tiling(&elements).is_none());
+        let missing = Tiling::Record([("n".into(), int())].into());
+        assert!(kind.output_tiling(&missing).is_none());
     }
 }

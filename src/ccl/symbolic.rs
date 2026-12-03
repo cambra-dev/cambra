@@ -445,9 +445,13 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             let parts: Vec<String> = aggregates
                 .components()
                 .iter()
-                .map(|c| match &c.field {
-                    Some(field) => format!("{field}: {}", Builtin::for_aggregate(c.kind)),
-                    None => Builtin::for_aggregate(c.kind).to_string(),
+                .map(|c| {
+                    let kind = Builtin::for_aggregate(c.kind);
+                    match (&c.field, &c.keep) {
+                        (Some(field), Some(keep)) => format!("{field}: {kind} if {keep}"),
+                        (Some(field), None) => format!("{field}: {kind}"),
+                        (None, _) => kind.to_string(),
+                    }
                 })
                 .collect();
             (
@@ -1507,21 +1511,24 @@ mod tests {
         assert_eq!(symbolic(&expr), expected);
     }
 
-    /// An aggregation renders each component as its field and kind.
+    /// An aggregation renders each component as its field and kind, a kept one with `if` and its
+    /// keep field.
     #[test]
     fn test_symbolic_aggregation_names_its_components() {
         let aggregates = crate::ccl::Aggregates::new(vec![
             crate::ccl::AggregateComponent {
                 field: Some("b".into()),
                 kind: AggregateKind::Max,
+                keep: None,
             },
             crate::ccl::AggregateComponent {
                 field: Some("a".into()),
                 kind: AggregateKind::Sum,
+                keep: Some("a?".into()),
             },
         ]);
         let expr = Expr::builtin(crate::ccl::Builtin::Aggregates(aggregates));
-        assert_eq!(symbolic(&expr), "aggregates(a: sum, b: max)");
+        assert_eq!(symbolic(&expr), "aggregates(a: sum if a?, b: max)");
     }
 
     // -----------------------------------------------------------------------
