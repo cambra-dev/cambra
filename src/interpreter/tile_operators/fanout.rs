@@ -2125,6 +2125,7 @@ impl MemoProducer {
         self.record_change(|changes| {
             changes.changed = changes.changed.union(&held_part(&input, self.tiling()));
         });
+        cache.assert_store_appends_ascend(&input);
         let obsolete = self.obsolete_guard();
         let delta = self.append_in_order(&mut cache, |cache| {
             cache.append(input, &projection, self.tiling(), &obsolete)
@@ -2193,8 +2194,9 @@ fn flat_answer_keys<'a>(
 
 /// The part of a memo's cache that `answer`, an input answer of the cache's `tiling`, holds: a
 /// record's fields and a variant's arms one by one, a collection's outermost keys, deleted ones
-/// included, and a scalar or an aggregation where it holds a value. A store is named whole, since
-/// an append can move its frontier and its closures with no change of its own.
+/// included, a scalar or an aggregation where it holds a value, and a store's positions that its
+/// decided set or a changelog holds. An append that moves a store's frontier or its closures
+/// changes the store's statements, which the whole parts of a delta hold.
 fn held_part(answer: &Tile, tiling: &Tiling) -> TileGuard {
     match (answer, tiling) {
         (Tile::Record { fields, .. }, Tiling::Record(types)) => TileGuard::Record(
@@ -2224,7 +2226,21 @@ fn held_part(answer: &Tile, tiling: &Tiling) -> TileGuard {
         (Tile::Aggregation { terminal, .. }, Tiling::Aggregation { .. }) => {
             TileGuard::Aggregation(TileGuard::leaf(!terminal.is_empty()))
         }
-        (Tile::Store { .. }, Tiling::Store { .. }) => tiling.universal_guard(),
+        (Tile::Store { decided, .. }, Tiling::Store { .. }) => {
+            let Tile::DataFunction { domain, .. } = &**decided else {
+                unreachable!("a store's decided set is a collection, not {decided:?}")
+            };
+            let positions = answer
+                .store_keys()
+                .filter_map(|key| answer.store_changelog(key))
+                .fold(
+                    Predicate::from_column_value(domain),
+                    |positions, (written, _)| {
+                        positions.union(&Predicate::from_column_value(written))
+                    },
+                );
+            TileGuard::Function(FunctionGuard::Domain(positions))
+        }
         (answer, tiling) => unreachable!("an answer of {tiling:?} is no {answer:?}"),
     }
 }
@@ -2281,12 +2297,12 @@ fn released_parts(released: &TileGuard, tiling: &Tiling) -> (TileGuard, TileGuar
 }
 
 /// Whether a memo over `tiling` divides its cache into parts for its checkpoint deltas: a
-/// collection, a record or a variant does, and a scalar, an aggregation or a store does not
+/// collection, a record, a variant or a store does, and a scalar or an aggregation does not
 /// ([`Checkpointed::take_changes`]).
 fn divides_by_part(tiling: &Tiling) -> bool {
     matches!(
         tiling,
-        Tiling::DataFunction { .. } | Tiling::Record(_) | Tiling::Union(_)
+        Tiling::DataFunction { .. } | Tiling::Record(_) | Tiling::Union(_) | Tiling::Store { .. }
     )
 }
 
@@ -2485,9 +2501,9 @@ impl Checkpointed for MemoProducer {
     /// release dropped all or part of ([`CacheChanges`]). A first call starts gathering and
     /// answers [`Changes::Whole`].
     ///
-    /// A memo whose tiling is a scalar, an aggregation or a store answers [`Changes::Whole`] at
-    /// every call. A scalar's or an aggregation's cache is one value, which no region divides. A
-    /// store's keys are commit positions that a store row's changelog shares with every key's.
+    /// A memo whose tiling is a scalar or an aggregation answers [`Changes::Whole`] at every
+    /// call: its cache is one value, which no region divides. A store's parts are its positions,
+    /// each cut from every changelog and from the decided set at once ([`Tile::select_part`]).
     fn take_changes(&self) -> Changes {
         if !divides_by_part(self.tiling()) {
             return Changes::Whole;
@@ -6125,6 +6141,13 @@ pub(crate) mod memo_delta_tests {
         delta
     }
 
+    /// The bytes a copy of `memo` encodes of its state: the delta's part and whole parts, checked
+    /// as [`checked_delta`] does. Moves `state` to a fresh checkpoint.
+    pub(crate) fn copied_bytes(memo: &MemoProducer, state: &mut Vec<u8>) -> usize {
+        let delta = checked_delta(memo, state);
+        delta.region.len() + delta.whole.len()
+    }
+
     fn ints() -> Tiling {
         Tiling::Scalar(Extent::Base(BaseType::Int))
     }
@@ -6385,5 +6408,48 @@ pub(crate) mod memo_delta_tests {
         assert!(changed["n"].is_empty(), "{:?}", first.changed);
         memo.release(in_xs(cell_of_key_zero("b")));
         checked_delta(&memo, &mut state);
+    }
+    /// A memo over a variant whose arms hold scalars divides its cache arm by arm
+    /// (`Tiling::Union`), so a release of the arm a row carries takes a delta that applies exactly
+    /// and removes that arm's cell.
+    #[test]
+    fn a_variant_memo_with_scalar_arms_takes_exact_deltas() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::UnionArm;
+        let tag = |name: &str| FieldKey::Name(name.into());
+        let tiling = Tiling::Union(TagMap::from_arms(vec![
+            (tag("some"), ints()),
+            (tag("none"), Tiling::Scalar(Extent::Base(BaseType::Unit))),
+        ]));
+        let tile = Tile::Union(TagMap::from_arms(vec![
+            (
+                tag("some"),
+                UnionArm {
+                    rows: vec![0],
+                    tile: Tile::Scalar(ColumnValue::Ints(vec![7])),
+                },
+            ),
+            (
+                tag("none"),
+                UnionArm {
+                    rows: Vec::new(),
+                    tile: Tile::Scalar(ColumnValue::Units(0)),
+                },
+            ),
+        ]));
+        let (memo, mut state) = consumed(tile, &tiling);
+        memo.release(TileGuard::Union(TagMap::from_arms(vec![
+            (tag("some"), TileGuard::Scalar(Predicate::True)),
+            (tag("none"), TileGuard::Scalar(Predicate::False)),
+        ])));
+        let delta = checked_delta(&memo, &mut state);
+        let TileGuard::Union(removed) = &delta.removed else {
+            panic!("a variant memo's change is a variant: {:?}", delta.removed)
+        };
+        assert!(
+            removed.get(&tag("some")).is_some_and(|arm| !arm.is_empty()),
+            "the released arm's cell is removed: {:?}",
+            delta.removed
+        );
     }
 }

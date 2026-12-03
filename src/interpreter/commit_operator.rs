@@ -10908,23 +10908,29 @@ mod tests {
         assert!(!removed.covers_path(&[u(0), u(0)]), "{removed:?}");
     }
 
-    /// A record memo holding a store field changes the store whole at each consume, so a delta
-    /// carries the store's move to a later watermark.
-    #[test]
-    fn a_record_memo_with_a_store_field_carries_the_store_s_move() {
-        use crate::interpreter::tile_operators::memo_delta_tests::checked_delta;
+    /// A memo over a store, or over a record holding one, copies at each consume the positions
+    /// the consume added and the store's statements, so a copy's size does not grow with the
+    /// store's history. Each delta carries the store's move to a later watermark.
+    #[rstest]
+    fn a_memo_over_a_store_copies_the_positions_a_consume_added(
+        #[values(false, true)] in_record: bool,
+    ) {
+        use crate::interpreter::tile_operators::memo_delta_tests::copied_bytes;
         use crate::interpreter::tile_operators::test_helpers::{
             ConsumeInPipeline as _, ScriptedProducer,
         };
         use crate::interpreter::tile_operators::{Changes, MemoProducer};
         let store = store_tiling(&["n"]);
-        let tiling = Tiling::Record(HashMap::from([
-            (SmolStr::new("s"), store.clone()),
-            (
-                SmolStr::new("x"),
-                Tiling::Scalar(Extent::Base(BaseType::Int)),
-            ),
-        ]));
+        let tiling = match in_record {
+            false => store.clone(),
+            true => Tiling::Record(HashMap::from([
+                (SmolStr::new("s"), store.clone()),
+                (
+                    SmolStr::new("x"),
+                    Tiling::Scalar(Extent::Base(BaseType::Int)),
+                ),
+            ])),
+        };
         let commit = |engine: &mut CommitEngine, value: i64| {
             let snapshot = engine.watermark().clone();
             engine.attempt(Proposal {
@@ -10933,68 +10939,185 @@ mod tests {
                 writes: balances(&[("n", value)]),
             })
         };
-        let record = |engine: &CommitEngine| {
-            Tile::record(HashMap::from([
-                (SmolStr::new("s"), engine.render_full_store_tile(&store)),
-                (SmolStr::new("x"), Tile::Scalar(ColumnValue::Ints(vec![1]))),
-            ]))
+        let answer = |engine: &CommitEngine, after: u64| {
+            let answer = positions_after(engine.render_full_store_tile(&store), after);
+            match in_record {
+                false => answer,
+                true => Tile::record(HashMap::from([
+                    (SmolStr::new("s"), answer),
+                    (SmolStr::new("x"), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                ])),
+            }
         };
         let mut engine = CommitEngine::new(balances(&[("n", 0)]));
         commit(&mut engine, 1);
-        let (input, cell) = ScriptedProducer::new(record(&engine), tiling.clone());
+        let (input, cell) = ScriptedProducer::new(answer(&engine, 0), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
         memo.begin_run();
         assert!(matches!(memo.take_changes(), Changes::Whole));
         let mut state = memo.checkpoint();
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
-        checked_delta(&memo, &mut state);
-        commit(&mut engine, 2);
-        // The input answers the positions decided since its last answer, as a store's reader does.
-        let mut later = record(&engine);
-        let Tile::Record { fields, .. } = &mut later else {
-            unreachable!("the input answers a record")
+        copied_bytes(&memo, &mut state);
+        let mut bytes = Vec::new();
+        for tick in 2..=200 {
+            commit(&mut engine, tick as i64);
+            *cell
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = answer(&engine, tick - 1);
+            memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+            bytes.push(copied_bytes(&memo, &mut state));
+        }
+        assert!(
+            bytes[198] <= bytes[18] + 16,
+            "the copy after 200 commits encodes {} bytes, after 20 commits {}",
+            bytes[198],
+            bytes[18]
+        );
+        let cached =
+            crate::interpreter::tile_operators::checkpoint::decode::<Tile>(&memo.name(), &state);
+        let store_of = |cached: &Tile| match cached {
+            Tile::Record { fields, .. } => fields["s"].clone(),
+            store => store.clone(),
         };
-        let Some(Tile::Store {
+        assert_eq!(
+            store_frontier(&store_of(&cached)),
+            Some(engine.watermark().clone()),
+            "the store moved to the last commit"
+        );
+        // The cut finds a consume's positions by binary search, so it reads them and a
+        // logarithmic number of the 200 positions each changelog and the decided set hold.
+        use crate::interpreter::tiling::KEYS_TESTED;
+        commit(&mut engine, 201);
+        *cell
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = answer(&engine, 200);
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let Changes::Keyed { changed, .. } = memo.take_changes() else {
+            panic!("a memo gathering its changes names them")
+        };
+        KEYS_TESTED.set(0);
+        memo.checkpoint_delta(&changed);
+        assert!(
+            KEYS_TESTED.get() <= 64,
+            "the cut read {} positions",
+            KEYS_TESTED.get()
+        );
+    }
+
+    /// `store`, a render of a store, with only the positions above `after` in its decided set and
+    /// its changelogs: what a memo over the store takes from a reader that answers the positions
+    /// decided since its last answer.
+    fn positions_after(mut store: Tile, after: u64) -> Tile {
+        let Tile::Store {
             state: logs,
             decided,
             ..
-        }) = fields.get_mut("s")
+        } = &mut store
         else {
-            unreachable!("the record holds the store")
+            unreachable!("a render of a store is a store")
         };
-        let past_first = |collection: &mut Tile| {
+        let past = |collection: &mut Tile| {
             let Tile::DataFunction { domain, .. } = &*collection else {
                 unreachable!("a changelog and a decided set are collections")
             };
             let keep: Vec<bool> = (0..domain.len())
-                .map(|at| domain.index_at(at) > Value::UInt(1))
+                .map(|at| domain.index_at(at) > Value::UInt(after))
                 .collect();
             collection.retain_keys(&keep);
         };
-        past_first(decided);
+        past(decided);
         let Tile::Record { fields: logs, .. } = &mut **logs else {
             unreachable!("a store's state is a record of changelogs")
         };
-        logs.values_mut().for_each(past_first);
+        logs.values_mut().for_each(past);
+        store
+    }
+
+    /// A memo over a store whose engine reclaims a released prefix. `a` is written once, at
+    /// position 1, and every later commit writes `b`, so the reclaim keeps `a@1` as the carry
+    /// source of the live positions. `resend` makes the input answer every position the engine
+    /// holds, as a cyclic `FanOut`'s slot answers the store's published snapshot; otherwise it
+    /// answers the positions decided since its last answer. Answers the memo and the engine's
+    /// render after the reclaim and one more commit.
+    fn memo_over_a_reclaimed_store(
+        resend: bool,
+    ) -> (crate::interpreter::tile_operators::MemoProducer, Vec<u8>) {
+        use crate::interpreter::tile_operators::memo_delta_tests::checked_delta;
+        use crate::interpreter::tile_operators::test_helpers::{
+            ConsumeInPipeline as _, ScriptedProducer,
+        };
+        use crate::interpreter::tile_operators::{Changes, MemoProducer};
+        let store = store_tiling(&["a", "b"]);
+        let commit = |engine: &mut CommitEngine, writes: &[(&str, i64)]| {
+            let snapshot = engine.watermark().clone();
+            engine.attempt(Proposal {
+                snapshot,
+                reads: HashMap::new(),
+                writes: balances(writes),
+            })
+        };
+        let answer = |engine: &CommitEngine, after: u64| match resend {
+            false => positions_after(engine.render_full_store_tile(&store), after),
+            true => engine.render_full_store_tile(&store),
+        };
+        let mut engine = CommitEngine::new(balances(&[("a", 0), ("b", 0)]));
+        commit(&mut engine, &[("a", 1), ("b", 1)]);
+        commit(&mut engine, &[("b", 2)]);
+        commit(&mut engine, &[("b", 3)]);
+        let (input, cell) = ScriptedProducer::new(answer(&engine, 0), store.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &store);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        let mut state = memo.checkpoint();
+        memo.consume_in_pipeline(InputId::ONLY, store.universal_guard());
+        checked_delta(&memo, &mut state);
+        // Positions 4 and 5 stay live, and both read `a` from its write at 1.
+        commit(&mut engine, &[("b", 4)]);
+        commit(&mut engine, &[("b", 5)]);
+        engine.gc_released_prefix(&pos(3));
+        assert_eq!(
+            engine.read_as_of(&pos(5), &acct("a")),
+            Some(int(1)),
+            "the reclaim keeps `a`'s carry source"
+        );
         *cell
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = later;
-        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
-        let delta = checked_delta(&memo, &mut state);
-        let TileGuard::Record(changed) = &delta.changed else {
-            panic!("a record memo's change is a record: {:?}", delta.changed)
-        };
-        assert!(changed["s"].is_universal(), "{:?}", delta.changed);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = answer(&engine, 3);
+        memo.consume_in_pipeline(InputId::ONLY, store.universal_guard());
+        checked_delta(&memo, &mut state);
+        (memo, state)
+    }
+
+    /// An answer cut to the positions decided since the last one leaves out a reclaimed engine's
+    /// carry source, so each delta holds the positions a consume added and applies exactly.
+    #[test]
+    fn a_memo_over_a_reclaimed_store_takes_no_carry_source_again() {
+        let (memo, state) = memo_over_a_reclaimed_store(false);
         let cached =
             crate::interpreter::tile_operators::checkpoint::decode::<Tile>(&memo.name(), &state);
-        let Tile::Record { fields, .. } = &cached else {
-            panic!("a record memo caches a record: {cached:?}")
+        let Tile::Store { decided, .. } = &cached else {
+            panic!("a memo over a store caches a store: {cached:?}")
         };
+        let Tile::DataFunction { domain, .. } = &**decided else {
+            panic!("a store's decided set is a collection: {decided:?}")
+        };
+        assert_eq!(**domain, Tile::from_uints(vec![1, 2, 3, 4, 5]));
         assert_eq!(
-            store_frontier(&fields["s"]),
-            Some(engine.watermark().clone()),
-            "the store moved to the second commit"
+            cached
+                .store_changelog("a")
+                .map(|(written, _)| written.clone()),
+            Some(Tile::from_uints(vec![1])),
+            "`a` holds its one write once"
         );
+    }
+
+    /// An input that answers the store's whole render sends the carry source `a@1` and the
+    /// positions the memo already holds again. The memo's append concatenates a store's
+    /// changelogs, so it refuses the answer rather than hold a position twice.
+    #[test]
+    #[should_panic(expected = "a store's append holds positions strictly above")]
+    fn a_memo_over_a_store_refuses_an_answer_that_resends_a_position() {
+        memo_over_a_reclaimed_store(true);
     }
 
     /// A base and the deltas of a transaction store's engine, applied in order, give the engine:

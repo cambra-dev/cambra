@@ -2,11 +2,15 @@
 //! delta holds of its cache (`crate::interpreter::tile_operators::fanout`, `MemoProducer`).
 //!
 //! A root value stands over one row. A region of it names a record's parts field by field, a
-//! variant's arm by arm, a collection's by outermost key, and a scalar, an aggregation or a store
-//! whole or not at all. A collection reached through records and arms alone is a root collection.
-//! It stands over its value's row, or over no row where it is the payload of an arm the row does
-//! not carry, and a collection over no row holds no key. So each key of a root collection is one
-//! row of its codomain, and the part under a key is that row whole.
+//! variant's arm by arm, a collection's by outermost key, a store's by position, and a scalar or an
+//! aggregation whole or not at all. A collection reached through records and arms alone is a root
+//! collection. It stands over its value's row, or over no row where it is the payload of an arm the
+//! row does not carry, and a collection over no row holds no key. So each key of a root collection
+//! is one row of its codomain, and the part under a key is that row whole.
+//!
+//! A store's changelogs and its decided set are root collections keyed by position, so a store's
+//! part at some positions is each of them cut to those positions. A store's seed, frontier and
+//! closures are its statements.
 //!
 //! A variant's arms are the tags its tile holds. A whole merge into a variant that carries no row
 //! takes the arms of the tile merged in (`Tile::merge_part`), so a tile can hold fewer arms than its
@@ -15,8 +19,8 @@
 //! Both operations keep a key's group, its values and its deleted mark together, and leave every
 //! level's statement as the value has it. A level's statement is one predicate over all of the
 //! level's paths, and no subset of the keys holds it. No other region shape has an exact cut here,
-//! and both operations panic on one: a guard naming paths beneath a key, a qualified key, a part of
-//! a scalar's or an aggregation's cell, or some of a store's positions.
+//! and both operations panic on one: a guard naming paths beneath a key, a qualified key or a
+//! store's positions qualified by enclosing rows, or a part of a scalar's or an aggregation's cell.
 use super::*;
 use intervalsets::Bounding;
 
@@ -56,6 +60,62 @@ impl Tile {
         (1..domain.len()).all(|at| domain.index_at(at - 1) <= domain.index_at(at))
     }
 
+    /// Check that `incoming`, a later answer appended to this value, holds each store's positions
+    /// strictly above the ones this value's store holds, ascending, in the decided set and in each
+    /// changelog. A store reached through records and arms alone is checked; a store under a
+    /// collection is one row per key, which a part holds whole. Reads the positions of `incoming`
+    /// and the last position of each of this value's collections.
+    ///
+    /// A store's part is cut by binary search (`select_part`), and an append concatenates a
+    /// store's collections (`Tile::merge_part`), so both rest on this order.
+    ///
+    /// # Panics
+    ///
+    /// Where a store's positions in `incoming` do not ascend strictly from this value's last.
+    pub(crate) fn assert_store_appends_ascend(&self, incoming: &Tile) {
+        match (self, incoming) {
+            (
+                Tile::Store { state, decided, .. },
+                Tile::Store {
+                    state: added_state,
+                    decided: added_decided,
+                    ..
+                },
+            ) => {
+                positions_ascend_from(decided, added_decided, "the decided set");
+                let (
+                    Tile::Record { fields: logs, .. },
+                    Tile::Record {
+                        fields: added_logs, ..
+                    },
+                ) = (&**state, &**added_state)
+                else {
+                    panic!("a store's state is a record of changelogs, not {state:?}")
+                };
+                for (name, added) in added_logs {
+                    if let Some(log) = logs.get(name) {
+                        positions_ascend_from(log, added, &format!("the changelog of {name}"));
+                    }
+                }
+            }
+            (Tile::Record { fields, .. }, Tile::Record { fields: added, .. }) => {
+                for (name, added) in added {
+                    if let Some(field) = fields.get(name) {
+                        field.assert_store_appends_ascend(added);
+                    }
+                }
+            }
+            (Tile::Union(arms), Tile::Union(added)) => {
+                for (tag, added) in added.iter() {
+                    if let Some(arm) = arms.get(tag) {
+                        arm.tile.assert_store_appends_ascend(&added.tile);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Drop the part `dropped` names, put `part` in its place, and take every statement from
     /// `statements`. `part` is [`select_part`](Self::select_part) of a later state of this value
     /// at a region inside `dropped`, and `statements` is that state's
@@ -76,8 +136,9 @@ impl Tile {
     }
 
     /// This value with no part: every level's statement and what its keys follow, the arms of each
-    /// variant with the rows they carry, and the absent cells of each record, which `replace_part`
-    /// takes from the statements rather than from the part.
+    /// variant with the rows they carry, the absent cells of each record, and each store's seed,
+    /// frontier and closures. `replace_part` takes the absent cells and a store's seed, frontier
+    /// and closures from the statements rather than from the part.
     pub(crate) fn statements(&self) -> Tile {
         match self {
             Tile::DataFunction {
@@ -106,9 +167,20 @@ impl Tile {
                 rows: arm.rows.clone(),
                 tile: arm.tile.statements(),
             })),
-            Tile::Scalar(_) | Tile::Aggregation { .. } | Tile::Store { .. } => {
-                self.select_rows(&[])
-            }
+            Tile::Store {
+                state,
+                seed,
+                decided,
+                frontier,
+                closures,
+            } => Tile::Store {
+                state: Box::new(state.statements()),
+                seed: seed.clone(),
+                decided: Box::new(decided.statements()),
+                frontier: frontier.clone(),
+                closures: closures.clone(),
+            },
+            Tile::Scalar(_) | Tile::Aggregation { .. } => self.select_rows(&[]),
         }
     }
 
@@ -184,6 +256,31 @@ fn select(tile: &Tile, region: Option<&TileGuard>, keys_ascend: bool) -> Tile {
         }
         (Tile::DataFunction { .. }, TileGuard::Function(FunctionGuard::Domain(keys))) => {
             select_keys(tile, &keys_in(tile, keys, keys_ascend))
+        }
+        (
+            Tile::Store {
+                state,
+                seed,
+                decided,
+                frontier,
+                closures,
+            },
+            TileGuard::Function(FunctionGuard::Domain(positions)),
+        ) => {
+            let cut = |positions_of: &Tile| {
+                debug_assert!(
+                    positions_of.root_keys_ascend(),
+                    "a store's changelogs and decided set ascend: {positions_of:?}"
+                );
+                select_keys(positions_of, &keys_in(positions_of, positions, true))
+            };
+            Tile::Store {
+                state: Box::new(changelogs(state, |_, log| cut(log))),
+                seed: seed.clone(),
+                decided: Box::new(cut(decided)),
+                frontier: frontier.clone(),
+                closures: closures.clone(),
+            }
         }
         (tile, region) => panic!("no exact cut of {tile:?} to the part {region:?}"),
     }
@@ -275,10 +372,119 @@ fn replace(tile: &mut Tile, dropped: Option<&TileGuard>, part: Tile, statements:
             }
             tile.take_statements_from(statements);
         }
+        (
+            Tile::Store {
+                state,
+                seed,
+                decided,
+                frontier,
+                closures,
+            },
+            Tile::Store {
+                state: part_state,
+                decided: part_decided,
+                ..
+            },
+            Tile::Store {
+                state: stated_state,
+                seed: stated_seed,
+                decided: stated_decided,
+                frontier: stated_frontier,
+                closures: stated_closures,
+            },
+        ) => {
+            if let Some(dropped) = dropped
+                && !matches!(dropped, TileGuard::Function(FunctionGuard::Domain(_)))
+            {
+                panic!("no exact cut of a store to drop the part {dropped:?}")
+            }
+            // Each changelog and the decided set are root collections keyed by position, so the
+            // positions `dropped` names are replaced in each as a collection's keys are.
+            let Tile::Record {
+                fields: mut part_logs,
+                ..
+            } = *part_state
+            else {
+                panic!("a store's part holds a record of changelogs, not {part_state:?}")
+            };
+            let Tile::Record {
+                fields: stated_logs,
+                ..
+            } = &**stated_state
+            else {
+                panic!("a store's statements hold a record of changelogs, not {stated_state:?}")
+            };
+            **state = changelogs(state, |name, log| {
+                let mut log = log.clone();
+                let part = part_logs
+                    .remove(name)
+                    .unwrap_or_else(|| panic!("a part of a store holds the changelog of {name}"));
+                replace(&mut log, dropped, part, &stated_logs[name]);
+                log
+            });
+            assert!(
+                part_logs.is_empty(),
+                "a store's tiling fixes its changelogs, so a part holds none the store lacks: {:?}",
+                part_logs.keys().collect::<Vec<_>>()
+            );
+            replace(decided, dropped, *part_decided, stated_decided);
+            for positions_of in std::iter::once(&**decided).chain(store_logs(state)) {
+                assert!(
+                    positions_of.root_keys_ascend(),
+                    "a store's part holds positions above the ones it keeps: {positions_of:?}"
+                );
+            }
+            *seed = stated_seed.clone();
+            *frontier = stated_frontier.clone();
+            *closures = stated_closures.clone();
+        }
         (tile, ..) => match dropped {
             None => tile.take_statements_from(statements),
             Some(dropped) => panic!("no exact cut of {tile:?} to drop the part {dropped:?}"),
         },
+    }
+}
+
+/// `state`, a store's record of changelogs, with each changelog mapped by `map`, which takes the
+/// changelog's key name.
+///
+/// # Panics
+///
+/// Where `state` is no record.
+fn changelogs(state: &Tile, mut map: impl FnMut(&SmolStr, &Tile) -> Tile) -> Tile {
+    let Tile::Record { fields, absent } = state else {
+        panic!("a store's state is a record of changelogs, not {state:?}")
+    };
+    Tile::Record {
+        fields: fields
+            .iter()
+            .map(|(name, log)| (name.clone(), map(name, log)))
+            .collect(),
+        absent: absent.clone(),
+    }
+}
+
+/// The changelogs of `state`, a store's record of changelogs.
+fn store_logs(state: &Tile) -> impl Iterator<Item = &Tile> {
+    let Tile::Record { fields, .. } = state else {
+        panic!("a store's state is a record of changelogs, not {state:?}")
+    };
+    fields.values()
+}
+
+/// Panics unless each position of `added`, a store's collection appended to `held`, lies
+/// strictly above the one before it, from `held`'s last on. `name` names the collection.
+fn positions_ascend_from(held: &Tile, added: &Tile, name: &str) {
+    let (held, added) = (root_domain(held), root_domain(added));
+    let mut last = held.len().checked_sub(1).map(|at| held.index_at(at));
+    for at in 0..added.len() {
+        let position = added.index_at(at);
+        assert!(
+            last.as_ref().is_none_or(|last| *last < position),
+            "a store's append holds positions strictly above the ones it is appended to, \
+             ascending: {name} appends {position:?} after {last:?}"
+        );
+        last = Some(position);
     }
 }
 

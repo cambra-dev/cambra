@@ -1033,16 +1033,18 @@ impl Tile {
             }
             // Change-append: `other`'s new positions are strictly greater than any already
             // present (a changelog only grows forward), so appending preserves the ascending
-            // order the fold relies on. A store's changelogs hold one row per store, so they
-            // merge the way the store itself does: a whole store's two arrivals describe its
-            // one row, and a store under a collection level is one row per enclosing row,
+            // order the fold relies on. A memo checks this at each consume
+            // (`Tile::assert_store_appends_ascend`). A store's changelogs hold one row per store,
+            // so they merge the way the store itself does: a whole store's two arrivals describe
+            // its one row, and a store under a collection level is one row per enclosing row,
             // whose logs follow one another. A whole store's frontier advances to the later
             // of the two watermarks, and stores under a collection follow one another row by
             // row. The `terminal` flag ORs, since either side declaring the domain closed
             // closes it, and `closed_keys` unions for the same reason: closure is monotone,
-            // so a key either side reports closed stays closed. A store releases by physically
-            // dropping a decided prefix (see `remove_guarded`), never by logical tombstoning,
-            // which is why it carries no `deleted`.
+            // so a key either side reports closed stays closed. A store's engine reclaims a
+            // released prefix physically (`CommitEngine::gc_released_prefix`), and
+            // `remove_guarded` leaves a store as it is. A store never tombstones, which is why it
+            // carries no `deleted`.
             (
                 Tile::Store {
                     state: s_state,

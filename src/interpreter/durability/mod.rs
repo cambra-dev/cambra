@@ -189,9 +189,13 @@
 //!   collection's keys do not ascend, and every key in each field of a record and each arm of a
 //!   variant. A rekey's cut tests every key of its output. A store's cut visits each key of its
 //!   changelog and each row of its engine tree.
-//! - A memo over a scalar, an aggregation or a store copies its whole cache at each copy. A memo
-//!   over a collection changes and removes each key whole where a release names some fields' cells
-//!   beneath it, and a memo over a record changes a store field whole at each consume.
+//! - A memo over an aggregation answers `Changes::Whole`, so each copy after a touch encodes its
+//!   whole accumulator. A `Sole` accumulator holds an element of any shape, a collection included,
+//!   and that copy grows with the collection.
+//! - A memo over a collection changes and removes each key whole where a release names some
+//!   fields' cells beneath it, so the delta carries the cells the release left under each such key.
+//!   The guard algebra has no difference of a key with cells beneath it
+//!   (`tile_operators::guard_covers`), and `Tile::replace_part` has no cut beneath a key.
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.

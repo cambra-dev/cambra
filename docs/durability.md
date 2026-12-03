@@ -1107,8 +1107,8 @@ than a fresh checkpoint's. A memo's delta-applied cache holds a collection's key
 order, and its live cache holds them in arrival order. A rekey's live output marks released keys
 deleted, and a delta drops them.
 
-The keyed breakers are `MapAggregate`, `RekeySorted`, `Memo` over a collection, a record or a
-variant, the transaction store and the induction store:
+The keyed breakers are `MapAggregate`, `RekeySorted`, `Memo` over a collection, a record, a variant
+or a store, the transaction store and the induction store:
 
 - `MapAggregate`. Its changed region names the groups each fold reached and the keys a fold or a
   release left with nothing beneath, and its removed region is its obsolete guard. Its whole part is
@@ -1116,24 +1116,30 @@ variant, the transaction store and the induction store:
 - `RekeySorted`. Its changed region names the keys each consume merged into its output, and its
   removed region the keys released. Its whole part is the rows held above a gap, the keys called
   complete, the input consumed, and the keys its output states complete.
-- `Memo` (`MemoProducer`) whose tiling is a collection, a record or a variant. Its regions name
-  parts of the cache: a record's field by field, a variant's arm by arm, a collection's by
-  outermost key, and a scalar, an aggregation or a store whole. The changed region names the parts
-  of each input answer a consume merged, and the outermost keys of each row a release altered by
-  naming a path or a cell beneath the key. The removed region names the parts a release dropped
-  all or part of. A store field is changed whole at each consume and never removed, since a release
-  leaves a cached store as it is. A delta holds the cache's part at the changed region
-  (`Tile::select_part`), deleted keys included. The whole part is the cache's statements
-  (`Tile::statements`): each level's statement and what its keys follow, each variant's arms with
-  the rows they carry, and each record's absent cells. Applying a delta drops the changed and the
-  removed region and puts the part in its place (`Tile::replace_part`), which appends a
-  collection's carried keys after the ones it keeps. A variant takes its arms from the part. An arm
-  that carries the row before and after is replaced within. Every other arm is taken whole: it
-  holds no key, or its keys arrived or left with its tag. A record takes its absent cells from the
-  statements. Applying a chain then sorts each collection's keys ascending (`Tile::in_key_order`),
-  and two copies compare with their keys sorted. A memo over a scalar, an aggregation or a store
-  copies its whole cache. A scalar's or an aggregation's cache is one value, and a store's keys are
-  commit positions that a store row's changelog shares with every key's.
+- `Memo` (`MemoProducer`) whose tiling is a collection, a record, a variant or a store. Its regions
+  name parts of the cache: a record's field by field, a variant's arm by arm, a collection's by
+  outermost key, a store's by position, and a scalar or an aggregation whole. The changed region
+  names the parts of each input answer a consume merged, and the outermost keys of each row a
+  release altered by naming a path or a cell beneath the key. A store's parts in an answer are the
+  positions its decided set and its changelogs hold. The removed region names the parts a release
+  dropped all or part of. A store is never removed, since a release leaves a cached store as it is.
+  A delta holds the cache's part at the changed region (`Tile::select_part`), deleted keys included.
+  A store's part holds each changelog's entries and the decided positions at the region. The whole
+  part is the cache's statements (`Tile::statements`): each level's statement and what its keys
+  follow, each variant's arms with the rows they carry, each record's absent cells, and each store's
+  seed, frontier and closures. Applying a delta drops the changed and the removed region and puts
+  the part in its place (`Tile::replace_part`), which appends a collection's carried keys after the
+  ones it keeps. A store's changelogs and decided set are collections keyed by position, replaced
+  the same way. The memo's append panics where a consume's positions in a changelog or the decided
+  set do not ascend strictly from the last one the cache holds
+  (`Tile::assert_store_appends_ascend`). So the positions decided since the latest copy lie above
+  the ones the copy kept, and the replace panics where they do not. A variant takes its arms from
+  the part. An arm that carries the row before and after is replaced within. Every other arm is
+  taken whole: it holds no key, or its keys arrived or left with its tag. A record takes its absent
+  cells from the statements. Applying a chain then sorts each collection's keys ascending
+  (`Tile::in_key_order`), and two copies compare with their keys sorted. A memo over a scalar or an
+  aggregation copies its whole cache, which is one value. A `Sole` aggregation's value can be a
+  collection, so its copy grows with that collection.
 - The transaction store (`CommitProducer`) and the induction store (`InductionStoreProducer`).
   Their regions name positions of a store, under the rows above it for a nested induction store.
   A store keeps no change set: a copy compares each store with where it stood at the copy before
@@ -1152,7 +1158,8 @@ variant, the transaction store and the induction store:
 A memo's delta cuts the cache through `Tile::select_part`. `Tile::restrict_to` would not serve:
 it cuts the cache's completion statement to the projection as a reader reads it, so a
 restricted cache states more than the cache does. `select_part` has an exact cut only for regions
-of the shapes above, and panics on a region naming paths beneath a key.
+of the shapes above, and panics on a region naming paths beneath a key or a store's positions
+qualified by enclosing rows.
 
 The cost of cutting a keyed breaker's state to its changed region depends on how the state is
 kept:
@@ -1166,7 +1173,9 @@ kept:
   a release keeps it. Any other append leaves the order unknown, and the next copy reads every key
   to learn it. Where the keys ascend and the changed region is a set of intervals, the cut finds
   each interval's keys by binary search (`Tile::select_part_of_ascending`). Otherwise it tests
-  every outermost key, as it does in each field of a record and each arm of a variant.
+  every outermost key, as it does in each field of a record and each arm of a variant. A store's
+  changelogs and decided set ascend, so where the changed region is a set of intervals the cut
+  finds a store's positions by binary search.
 - `RekeySorted` merges each consume's rows into its output in the order they arrive, so its cut
   tests every key of its output.
 - A store's changelog is a map per key from position to value. Its cut visits each key once: the

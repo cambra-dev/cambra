@@ -11,7 +11,7 @@ use crate::interpreter::TileGuard;
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-pub(crate) const FORMAT: u8 = 5 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+pub(crate) const FORMAT: u8 = 6 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -103,6 +103,9 @@ mod tests {
     const PINNED: [u8; 22] = [
         8, 1, 4, 115, 111, 109, 101, 0, 0, 5, 3, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 4,
     ];
+
+    /// [`the_encoding_is_pinned`]'s collection tile, encoded.
+    const PINNED_TILE: [u8; 17] = [3, 1, 0, 0, 2, 2, 2, 5, 0, 1, 2, 1, 6, 1, 0, 0, 2];
 
     fn decodes_to_itself<T: Serialize + DeserializeOwned + PartialEq + Debug>(state: T) {
         assert_eq!(decode::<T>("a test", &encode("a test", &state)), state);
@@ -306,6 +309,17 @@ mod tests {
             encode("a test", &(value, guard))[1..],
             PINNED,
             "the encoding after the format byte"
+        );
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![2, 5]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![-1, 3]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert_eq!(
+            encode("a test", &tile)[1..],
+            PINNED_TILE,
+            "a collection tile's encoding after the format byte"
         );
     }
 
