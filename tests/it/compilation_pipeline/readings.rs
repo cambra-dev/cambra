@@ -12,11 +12,11 @@ use super::helpers::check_program_scalar;
 
 /// `root`, loaded against the std root, whose `std::random::next()` is the random reading.
 fn with_random(root: &str) -> LoadedProgram {
-    with_random_and(root, &[])
+    with_modules(root, &[])
 }
 
-/// [`with_random`] with the user modules `modules`, each a path and its text.
-fn with_random_and(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
+/// `root` loaded against the std root and the user modules `modules`, each a path and its text.
+fn with_modules(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
     let mut files = modules
         .iter()
         .fold(InMemory::default(), |files, (path, text)| {
@@ -27,7 +27,7 @@ fn with_random_and(root: &str, modules: &[(&str, &str)]) -> LoadedProgram {
         module: None,
         text: root.to_owned(),
     };
-    crate::it::std_root::load_against_std(root, &mut files)
+    LoadedProgram::load(root, &mut files)
 }
 
 #[rstest]
@@ -238,13 +238,17 @@ fn a_builtin_declaration_the_compiler_does_not_supply_is_refused(
 /// A reading requires `ObserveWorld`, which only the run supplies: a module whose top level takes
 /// one is run, and one whose functions take one is imported (`docs/chl-spec.md`, "Inputs from
 /// outside the program").
-#[test]
-fn a_module_whose_top_level_takes_a_reading_is_run() {
-    let stamps = indoc! {"
-        import std::random
-        pub first = random::next()
-    "};
-    let errors = super::modules::compile_errors(&with_random_and(
+#[rstest]
+#[case::random(indoc! {"
+    import std::random
+    pub first = random::next()
+"})]
+#[case::time(indoc! {"
+    import std::time
+    pub first = time::now()
+"})]
+fn a_module_whose_top_level_takes_a_reading_is_run(#[case] stamps: &str) {
+    let errors = super::modules::compile_errors(&with_modules(
         indoc! {"
             import stamps
             stamps::first
@@ -257,21 +261,20 @@ fn a_module_whose_top_level_takes_a_reading_is_run() {
     );
 }
 
-#[test]
-fn a_module_whose_functions_take_readings_is_imported() {
-    let stamps = indoc! {"
-        import std::random
-        pub def pair():
-            (random::next(), random::next())
-    "};
-    let program = with_random_and(
-        indoc! {"
-            import stamps
-            p = stamps::pair()
-            p.0 != p.1
-        "},
-        &[("stamps", stamps)],
-    );
+#[rstest]
+#[case::random(indoc! {"
+    import std::random
+    pub def pair():
+        (random::next(), random::next())
+"}, "p = stamps::pair()\np.0 != p.1")]
+#[case::time(indoc! {"
+    import std::time
+    pub def pair():
+        t = time::now()
+        (t, time::from_unix_nanoseconds(time::unix_nanoseconds(t)))
+"}, "p = stamps::pair()\np.0 == p.1")]
+fn a_module_whose_functions_take_readings_is_imported(#[case] stamps: &str, #[case] root: &str) {
+    let program = with_modules(&format!("import stamps\n{root}"), &[("stamps", stamps)]);
     check_program_scalar(&program, Value::Bool(true));
 }
 
@@ -452,8 +455,5 @@ const PAIRS: &str = indoc! {"
 "})]
 #[timeout(Duration::from_secs(10))]
 fn each_call_of_a_function_value_takes_its_own_reading(#[case] root: &str) {
-    check_program_scalar(
-        &with_random_and(root, &[("pairs", PAIRS)]),
-        Value::Bool(true),
-    );
+    check_program_scalar(&with_modules(root, &[("pairs", PAIRS)]), Value::Bool(true));
 }

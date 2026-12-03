@@ -1,4 +1,4 @@
-# Wall-clock time: the current instant, durations between instants, conversions to and from
+# Wall-clock time: the current instant, durations between instants, and conversions to and from
 # integer counts.
 #
 # `std::time` declares no state and opens no source, so a module imports it
@@ -14,33 +14,31 @@
 # Both types count nanoseconds in an `Int`: an `Instant` since the Unix epoch, 1970-01-01T00:00:00Z,
 # and a `Duration` of elapsed time. The count is part of the contract: `Duration::new` and
 # `extract` are the conversions in nanoseconds, and the named conversions below cover the other
-# units. Only `now()` reads the runtime's clock.
+# units. Only `now()` reads the runtime's clock. Results outside the range of `Int` are undefined
+# (docs/chl-spec.md, "Partiality is not yet defined [Open]"). Nominal constructors and methods are
+# not yet supported in constant evaluation, so these functions cannot yet supply run parameters
+# that require constants.
 #
 # Example, a deadline 30 minutes after a request, kept for a later transaction to compare against:
 #
 #     import std::time
 #
-#     deadlines: Mut(Map(String, time::Instant), Txn) := Map::empty
+#     deadlines: Mut(Map(String, time::Instant), Txn) := empty_map()
 #
 #     for r in requests:
 #         with begin():
 #             deadlines[r.id] := time::now() + time::minutes(30)
 #
-# Status: [Decided] (docs/chl-spec.md, "7.5 Time [Decided]"). Embedding it in the std root is
-# [Planned] (docs/chl-spec.md, "9.16 The std root"). `[proposed]` marks each construct the compiler
-# lacks.
+# Status: implemented (docs/chl-spec.md, "7.5 Time [Decided]"). Alarms are [Open]
+# (docs/chl-spec.md, "Alarms").
+
+import std use Addable, Subtractable, Multipliable, Divisible, Equatable, Orderable
 
 # A point on the UTC timeline: nanoseconds since the Unix epoch, negative before it.
 #
 # Instants compare with `==` and `!=`, and order with `<`, `<=`, `>` and `>=`.
 # `Instant + Duration` and `Instant - Duration` are `Instant`s, and `Instant - Instant` is a
 # `Duration`.
-#
-# [proposed] instances of the operator traits on a declared nominal type (docs/chl-spec.md, "A
-# nominal type is opaque", and "Declaring an instance", both Planned): the bodiless opt-in to
-# `Equatable` and `Orderable`, and `Addable(Instant, Duration, Output=Instant)`,
-# `Subtractable(Instant, Duration, Output=Instant)` and `Subtractable(Instant, Instant,
-# Output=Duration)`.
 pub type Instant = Int
 
 # A length of time in nanoseconds: positive, zero or negative.
@@ -49,11 +47,47 @@ pub type Instant = Int
 # `Duration // Duration` is the `Int` count of whole divisor lengths in the dividend, rounded toward
 # negative infinity as `Int` division is. Division by a zero `Duration` is undefined, as `Int`
 # division by zero is (docs/chl-spec.md, "Partiality is not yet defined [Open]").
-#
-# [proposed] as `Instant`, with the instances `Addable(Duration, Duration, Output=Duration)`,
-# `Subtractable(Duration, Duration, Output=Duration)`, `Multipliable(Duration, Int,
-# Output=Duration)` and `Divisible(Duration, Duration, Output=Int)`.
 pub type Duration = Int
+
+instance Equatable(Instant, Instant)
+instance Orderable(Instant, Instant)
+instance Equatable(Duration, Duration)
+instance Orderable(Duration, Duration)
+
+instance Addable(Instant, Duration):
+    Output = Instant
+    def add(t, d):
+        Instant::new(t.extract() + d.extract())
+
+instance Subtractable(Instant, Duration):
+    Output = Instant
+    def sub(t, d):
+        Instant::new(t.extract() - d.extract())
+
+instance Subtractable(Instant, Instant):
+    Output = Duration
+    def sub(t, u):
+        Duration::new(t.extract() - u.extract())
+
+instance Addable(Duration, Duration):
+    Output = Duration
+    def add(d, e):
+        Duration::new(d.extract() + e.extract())
+
+instance Subtractable(Duration, Duration):
+    Output = Duration
+    def sub(d, e):
+        Duration::new(d.extract() - e.extract())
+
+instance Multipliable(Duration, Int):
+    Output = Duration
+    def mul(d, n):
+        Duration::new(d.extract() * n)
+
+instance Divisible(Duration, Duration):
+    Output = Int
+    def div(d, e):
+        d.extract() // e.extract()
 
 # The runtime's clock, in nanoseconds since the Unix epoch: a reading, whose value the compiler
 # supplies (docs/chl-spec.md, "9.16 The std root").
@@ -67,7 +101,8 @@ def clock() => Int requires ObserveWorld
 #   can return different readings, including two in one transaction.
 # - A call at a module's top level reads the clock once, when the program first starts.
 #   [Decided] A reload and a restart keep that reading (docs/chl-spec.md, "Inputs from outside
-#   the program").
+#   the program"). The runtime currently retains readings across reloads only when their operators
+#   continue; it does not persist them across restarts.
 # - A reading orders nothing, and commit order never consults one: a transaction that commits after
 #   another can hold an earlier reading. Both rules describe this clock, whose readings carry no
 #   order; a clock whose readings the commit engine places in commit order would order them.

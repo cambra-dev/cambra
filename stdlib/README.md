@@ -117,6 +117,6 @@ compiler's std root, which holds only the modules that compile, with the compile
 program, and every std module it reaches, must parse and resolve its module paths. A module that no
 program loads fails the test.
 
-HTTP runtime tests compile and exercise the embedded module. Other proposed modules are only
-loaded. The `[proposed]` lines record what each module waits on. The compiler's tests compile
-`Option` and the compiler traits through the prelude.
+The programs for implemented libraries also compile against the compiler's embedded std root.
+Runtime tests exercise the implemented functions and HTTP serving. Proposed modules are loaded
+but not checked. Their `[proposed]` lines name the constructs they require.
