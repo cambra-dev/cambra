@@ -83,6 +83,10 @@ implemented, or syntax copied from a program that does not compile.
   `hash::hmac_verify_hex(key, message, tag)` or `hash::hmac_verify_base64(key, message, tag)`, and
   write one with `hash::hmac_tag_to_hex` or `hash::hmac_tag_to_base64`
   ([7.9 Hashing](../../../docs/chl-spec.md#79-hashing)).
+- **Integer functions are in `std::math`.** After `import std::math`: `math::abs(n)`,
+  `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)`, and
+  `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
+  ([7.10 Math](../../../docs/chl-spec.md#710-math)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).

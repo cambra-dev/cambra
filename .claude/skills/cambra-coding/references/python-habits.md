@@ -21,7 +21,8 @@ rule.
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
 | `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: `Expected a function, found {String where …}`; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
-| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
+| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%` operator: `math::mod(7, 2)`, after `import std::math`, is Python's `7 % 2`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
+| `abs(x)`, `max(a, b)`, `min(a, b)` | `import std::math`, then `math::abs(x)`, `math::max_of(a, b)` and `math::min_of(a, b)`; `max` and `min` are aggregates over one collection | `Unbound variable: 'abs'` / `aggregate functions require exactly one argument` |
 | `f"{x}"`, `str(x)` | no formatting: `string::from_int(n)` converts an `Int`, and `+` concatenates `String`s | parse error / `Unbound variable: 'str'` |
 | `if x:` on an `Int` | an explicit comparison; there is no truthiness | `Type mismatch for Case guard: expected Bool, found Int` |
 | `y = a if c else b` | the same: the ternary is an expression (spec [3.6 Ternary](../../../../docs/chl-spec.md#36-ternary)) | — |
@@ -88,8 +89,9 @@ rule.
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
 and the operator traits come from `std` and need no import. `std::http` is the one std module a
-program runs, `std::string` holds the string functions, `std::encoding` the encodings, and
-`std::hash` the hashes ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+program runs, `std::string` holds the string functions, `std::encoding` the encodings, `std::hash`
+the hashes, and `std::math` the integer functions
+([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
