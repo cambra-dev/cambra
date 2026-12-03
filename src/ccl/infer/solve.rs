@@ -1746,11 +1746,16 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
         use crate::ccl::capabilities::{Capabilities, Effect, Repr};
         match capabilities.repr() {
             Repr::Written(_) => None,
-            Repr::Known(set) if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_))) => None,
+            Repr::Known(set)
+                if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_)))
+                    && set.requires.iter().all(|r| r.types().is_empty()) =>
+            {
+                None
+            }
             Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
                 capabilities
                     .set_reading(self.solver, &mut self.read.read)
-                    .with_raises_resolved(self.solver),
+                    .with_types_resolved(self.solver),
             )),
         }
     }
@@ -2309,7 +2314,7 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         if slot.is_pending() {
             *slot = crate::ccl::capabilities::Capabilities::known(
-                slot.set_in(solver).with_raises_resolved(solver),
+                slot.set_in(solver).with_types_resolved(solver),
             );
         }
     }

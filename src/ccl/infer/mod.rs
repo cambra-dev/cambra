@@ -1938,7 +1938,7 @@ fn attempt_run(
                 (crate::ccl::capabilities::Capability::Requires(requirement), _)
                     if requirement.transaction_realm().is_some() =>
                 {
-                    requirement.to_string()
+                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
                 }
                 _ => return None,
             };

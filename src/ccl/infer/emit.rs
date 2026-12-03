@@ -3698,7 +3698,9 @@ pub(super) fn emit_mut_decl<C: Typing>(
         .history_parts()
         .and_then(|(domain, _, _)| domain.transaction_realm())
     {
-        ctx.require_realm(realm, init.node_id())?;
+        ctx.require_realm(realm, init.node_id(), &|| {
+            format!("a cell in realm `{realm}`")
+        })?;
     }
     let history = ctx.in_statement(init.node_id(), |ctx| {
         // A failed initializer is recovered from: the variable is bound at its
@@ -3869,7 +3871,9 @@ pub(super) fn emit_begin<C: Typing>(
     let realm = domain
         .transaction_realm()
         .expect("a block's domain is a commit domain");
-    ctx.require_realm(realm, body.node_id())?;
+    ctx.require_realm(realm, body.node_id(), &|| {
+        format!("a `begin({realm})` block")
+    })?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
     ctx.transaction_body(domain, valued, |ctx| {

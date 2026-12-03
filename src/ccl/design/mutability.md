@@ -327,7 +327,16 @@ realm's domain renders `Txn`, and any other renders `Txn(R)`.
 
 Each block's domain travels on its `Begin` marker, and each cell's domain travels on its history
 type. Inference requires `std::txn::Realm(R)` of every cell's and block's realm through the trait
-solver, the default realm's included. A block discharges `Transaction(R)` for its own realm `R`.
+solver, the default realm's included.
+
+The `Transaction` requirement carries the realm type `R`, not the commit domain, so a use of a
+function whose clause names a realm type parameter instantiates the realm with the use's other
+types. A block discharges a requirement whose resolved realm is its own (`Requirement::implied_by`),
+and reports one whose resolved realm is not by the same test (`InferCtx::transaction_realm_errors`).
+A realm instantiated at a use resolves as emission constrains the use's types, so a resolution
+computed before then may not yet discharge the requirement. Settlement invalidates cached
+capability resolutions (`capability_types_settled`), and the block's filter decides again by the
+resolved realm, as each `try` decides by resolved exception types (`settle_catches`).
 
 The transaction phase forms stores from connected cell footprints. A block's footprint keeps only
 the cells of its own realm: every read, write or loan of a cell requires the cell's

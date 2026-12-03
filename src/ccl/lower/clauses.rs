@@ -673,9 +673,23 @@ fn context_requirement(
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction_in(
             &ctx.default_realm(ty.name_span)?,
         ))),
-        ("Transaction", [realm]) => Ok(Lowered::Capability(Requirement::transaction_in(
-            &super::transactions::lower_realm(realm, ctx)?,
-        ))),
+        ("Transaction", [realm]) => {
+            let ty = lower_type_expr(realm, ctx)?;
+            match ty {
+                crate::ccl::Type::Nominal(..) | crate::ccl::Type::Param(_) => {
+                    Ok(Lowered::Capability(Requirement::transaction_in(&ty)))
+                }
+                // `docs/chl-spec.md`, "Inferred realms".
+                crate::ccl::Type::Hole => Err(LoweringError::internal(
+                    realm.span,
+                    "inferring a written realm, `Transaction(_)`, is not built yet",
+                )),
+                _ => Err(LoweringError::unsupported(
+                    realm.span,
+                    "a transaction requirement takes a realm type",
+                )),
+            }
+        }
         (name, _) => Err(arity(item.span, name)),
     }
 }
