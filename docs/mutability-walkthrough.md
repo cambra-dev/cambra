@@ -1,9 +1,5 @@
 # Mutability end to end
 
-> **Superseded.** This walkthrough follows [mutability.md](../src/ccl/design/mutability.md). Its
-> proposed replacement, [mutability-model.md](../src/ccl/design/mutability-model.md), is under
-> review.
-
 A walkthrough of how `:=`, `for`-loop accumulation, `with begin():` transactions, and
 `<<` feeds become pure dataflow. Written for people who work on Cambra but have not
 worked *inside* the mutability machinery.
@@ -12,8 +8,9 @@ This is a tour, not a specification. The two documents it is a tour *of* are:
 
 - [chl-spec.md](chl-spec.md#8-mutability-transactions-and-feeds) — the observable
   contract: what a programmer writes and what they may rely on.
-- [mutability.md](../src/ccl/design/mutability.md) — the realization: every mechanism,
-  in full.
+- [mutability.md](../src/ccl/design/mutability.md) — the design and its realization: every
+  mechanism, in full. This tour covers the realization; the design of places, cells and
+  references is in the first half of that document.
 
 Everything here is checkable. Every CCL listing below is **real compiler output**,
 re-wrapped for reading — the compiler dumps its intermediate form after each stage under

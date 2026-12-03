@@ -28,8 +28,8 @@ no owner in that model. A key has one: the program's config realm.
 
 ## Vocabulary
 
-- **Config realm**: `config::Config`, a realm ([mutability-model.md,
-  "Realms"](../src/ccl/design/mutability-model.md#realms)) that holds the program's configuration.
+- **Config realm**: `config::Config`, a realm ([mutability.md,
+  "Realms"](../src/ccl/design/mutability.md#realms)) that holds the program's configuration.
   Program code reads it and never writes it.
 - **Key**: a named cell of the config realm. A key holds one value or is absent.
 - **Key name**: a string matching `[a-z][a-z0-9_]*`, such as `payments_key`. The control port, the
@@ -84,18 +84,18 @@ for c in charges:
 - **A library run more than once with different configuration takes the key name as a constant.**
   The key name is a `const param`, or the library takes the `Ref` or the value as a `param`.
 - **A read is a transaction in the config realm.** A transaction runs in one realm
-  ([mutability-model.md, "Realms"](../src/ccl/design/mutability-model.md#realms)), so a transaction
+  ([mutability.md, "Realms"](../src/ccl/design/mutability.md#realms)), so a transaction
   in the program's realm does not read a key. `config::read(k)` runs a read-only transaction in
   `config::Config` and returns the value as plain data. Code inside a transaction takes the value as
   a parameter.
 - **A configuration change never reruns a use.** A request handled before a change keeps the value
   it read. A transaction that read the old value can commit after the `config set` is acknowledged
   ([Open questions](#open-questions)).
-- **Dataflow code reads `history(k)`**, a feed of the key's committed values ([mutability-model.md,
-  "history and await_final"](../src/ccl/design/mutability-model.md#history-and-await_final)). A
+- **Dataflow code reads `history(k)`**, a feed of the key's committed values ([mutability.md,
+  "history and await_final"](../src/ccl/design/mutability.md#history-and-await_final)). A
   program that joins configuration with its own data declares a deferred materialized view of the
-  key in its own realm ([mutability-model.md, "Deferred materialized
-  views"](../src/ccl/design/mutability-model.md#deferred-materialized-views)).
+  key in its own realm ([mutability.md, "Deferred materialized
+  views"](../src/ccl/design/mutability.md#deferred-materialized-views)).
 
 ### Reading several keys
 
@@ -168,8 +168,8 @@ A value is written as JSON and decoded at the reader type:
 - **A refinement is checked at decoding.** A value that fails `{Int where _ > 0}` does not decode at
   it.
 - **A reader type requires no transaction.** A reader type mentions no version-indexed type
-  ([mutability-model.md, "Types that require a
-  transaction"](../src/ccl/design/mutability-model.md#types-that-require-a-transaction)), so no
+  ([mutability.md, "Types that require a
+  transaction"](../src/ccl/design/mutability.md#types-that-require-a-transaction)), so no
   refinement in it reads a cell. `config::key` with `T=UserKey`, `T=List(UserKey)` or
   `T=Map(UserKey, Int)` is a compile error. Whether a stored value decodes therefore depends on the
   value alone, and no commit in the program's realm changes it. A program that needs a `UserKey`
@@ -294,8 +294,8 @@ this, and none of them is particular to secrets:
   `Secret`. `map`, `map2` and `sequence` call their functions inside a function they pass to
   `flat_map`, and their written parameter types state the same bound.
 - **The function a combinator applies reads no cell.** Its requirements are `Context except
-  ReadCell(*)`. A transaction's footprint names each place it reads, per path ([mutability-model.md,
-  "Footprints and elision"](../src/ccl/design/mutability-model.md#footprints-and-elision)). A read
+  ReadCell(*)`. A transaction's footprint names each place it reads, per path ([mutability.md,
+  "Footprints and elision"](../src/ccl/design/mutability.md#footprints-and-elision)). A read
   of `limits[k]` inside `key.map(\k -> limits[k])` would put the key into the footprint,
   `limits["sk_live_…"]`, and no redaction covers footprints. A program reads a cell before the
   combinator and captures the value.
@@ -612,10 +612,10 @@ These belong to a security design that comes later:
 - A realm that program code reads and never writes. Program code causes no `WriteCell` in it,
   declares no cell or materialized view in it, calls no `Ref::new` in its transactions, and
   maintains no in-transaction materialized view inside its transactions. The control port commits
-  transactions to it. This is a new rule for [mutability-model.md,
-  "Realms"](../src/ccl/design/mutability-model.md#realms), and it covers both kinds of
-  materialized view ([mutability-model.md, "Two kinds of materialized
-  view"](../src/ccl/design/mutability-model.md#two-kinds-of-materialized-view)).
+  transactions to it. This is a new rule for [mutability.md,
+  "Realms"](../src/ccl/design/mutability.md#realms), and it covers both kinds of
+  materialized view ([mutability.md, "Two kinds of materialized
+  view"](../src/ccl/design/mutability.md#two-kinds-of-materialized-view)).
 - A config realm outside the branch table: branch-and-reload neither copies it nor pairs it, and
   every branch's versions read one copy ([program-evolution.md, "A branch is created by
 branch-and-reload"](../src/ccl/design/program-evolution.md#a-branch-is-created-by-branch-and-reload)).
@@ -625,7 +625,7 @@ branch-and-reload"](../src/ccl/design/program-evolution.md#a-branch-is-created-b
 - A `--config FILE` flag on the `cambra` CLI, which commits one `config set` before a start
   installs a version ([The first start](#the-first-start)).
 - Cells, transactions, `history` and per-path footprints as
-  [mutability-model.md](../src/ccl/design/mutability-model.md) proposes them, including
+  [mutability.md](../src/ccl/design/mutability.md) proposes them, including
   `ReadCell(*)` for the bound on a combinator's function.
 - A primitive by which a sink writes a `Secret` value, with outbound telemetry redacting what it
   records of that write. Every sink is built into the engine today, and each one that handles a
