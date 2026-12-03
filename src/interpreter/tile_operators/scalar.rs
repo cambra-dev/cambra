@@ -37,9 +37,8 @@ impl Constant {
     /// keys but not the domain they are drawn from. Every caller has the node's type,
     /// which does.
     ///
-    /// The column is the one the extent's values take ([`ColumnValue::from_values`]), so it
-    /// merges with what any other producer at the extent delivers: a variant's is a union
-    /// column, where [`ColumnValue::single`] would hold the value whole.
+    /// [`Tile::from_values`] constructs the tile representation required by the extent, so it
+    /// can merge with tiles other producers deliver at that extent.
     pub fn new(value: Value, extent: Extent) -> Self {
         Self::of(
             Tile::from_values(vec![value], &extent),
