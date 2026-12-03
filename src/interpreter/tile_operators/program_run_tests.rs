@@ -3748,7 +3748,7 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 }
 
 /// A run recovers from its durable checkpoints alone and answers as one run, whether it stops at
-/// the first delivery's pause or crashes at any crash point of its two deliveries ([`recovers`]).
+/// the first delivery's pause or crashes at a crash point of its two deliveries ([`recovers`]).
 /// The recovered run also releases every source position.
 ///
 /// After the stop, the test drops the run's context, compiled program, producers and source. A
@@ -3762,6 +3762,9 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 /// finds nothing. With `retains`, it holds everything, as a topic does, so such a breaker counts
 /// the position twice.
 ///
+/// The test crashes at the steps [`at_crash_points`] names: a sample that ends at the run's last
+/// step, or every step with `CAMBRA_EVERY_CRASH_POINT=1`.
+///
 /// Each crash point is tried over a store that makes each step's batch durable after the step, and
 /// over one that makes the batches durable after every [`LAG`]-th step, so a crash loses the
 /// batches of up to `LAG - 1` steps and the release gates keep every source position those batches
@@ -3769,10 +3772,12 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 /// durable kept, as a store that stops partway through making them durable leaves. A step's records
 /// form one batch (`DurableRun::step`), so no crash keeps part of a step.
 ///
-/// Every case runs at one worker and at four. With four the coordinator's steps, and so the crash
-/// points, differ from run to run: a rerun that cuts at a crash point may end before reaching it,
-/// and two writers may commit in another order, so their replies hold for some order of their
-/// commits ([`Answer::SomeSerialOrder`]).
+/// Every case runs in four of the eight configurations of `rows`, `retains` and `workers`, in which
+/// each two of the parameters take every pair of their values. With `CAMBRA_EVERY_CRASH_POINT=1`,
+/// each also runs its complement, which flips all three, so the eight are covered. With four
+/// workers the coordinator's steps, and so the crash points, differ from run to run: a rerun that
+/// cuts at a crash point may end before reaching it, and two writers may commit in another order,
+/// so their replies hold for some order of their commits ([`Answer::SomeSerialOrder`]).
 #[rstest_log::rstest]
 #[case::a_map(
     "[x * 10 for x in source1()]",
@@ -3971,60 +3976,146 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
 fn a_run_recovered_from_a_checkpoint_answers_as_one_run(
     #[case] source: &str,
     #[case] expected: Answer,
-    #[values(1, usize::MAX)] rows: usize,
-    #[values(false, true)] retains: bool,
-    #[values(1, 4)] workers: usize,
+    #[values((1, false, 1), (1, true, 4), (usize::MAX, true, 1), (usize::MAX, false, 4))]
+    configuration: (usize, bool, usize),
 ) {
-    let run = Run {
+    let every = every_crash_point();
+    let (rows, retains, workers) = configuration;
+    let complement = (
+        if rows == 1 { usize::MAX } else { 1 },
+        !retains,
+        if workers == 1 { 4 } else { 1 },
+    );
+    let configurations = if every {
+        vec![configuration, complement]
+    } else {
+        vec![configuration]
+    };
+    for (rows, retains, workers) in configurations {
+        recovers_at_crash_points(
+            &Run {
+                source,
+                expected: &expected,
+                rows,
+                retains,
+                workers,
+            },
+            every,
+        );
+    }
+}
+
+/// Whether `CAMBRA_EVERY_CRASH_POINT=1` asks the recovery tests to try every crash point and every
+/// configuration rather than a sample ([`at_crash_points`]).
+fn every_crash_point() -> bool {
+    std::env::var("CAMBRA_EVERY_CRASH_POINT").is_ok_and(|value| value == "1")
+}
+
+/// The steps [`at_crash_points`] tries first: every step through [`EVERY_STEP_THROUGH`], then each
+/// step half again past the one before, or every step where `every` is set.
+fn crash_steps(every: bool) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(1), move |&step: &usize| {
+        Some(if every || step < EVERY_STEP_THROUGH {
+            step + 1
+        } else {
+            step + step.div_ceil(2)
+        })
+    })
+}
+
+/// The last step through which [`crash_steps`] tries every step. It is at least [`LAG`], so a run
+/// whose writer thread has committed nothing by its crash crashed at fewer than `LAG` steps.
+const EVERY_STEP_THROUGH: usize = 8;
+const _: () = assert!(EVERY_STEP_THROUGH >= LAG);
+
+/// Crash after each step [`crash_steps`] names until `crash` answers that the run ended before its
+/// crash point, then after the run's last step. The last step lies between the last step that
+/// crashed and the first that did not, and halving that gap finds it in a number of crashes that
+/// grows with the gap's logarithm. With every step tried the gap is one step. A run of 𝑛 steps
+/// crashes about 8 + log₁.₅ 𝑛 + log₂ 𝑛 times instead of 𝑛. Answers how many crashes ran.
+fn at_crash_points(every: bool, mut crash: impl FnMut(usize) -> bool) -> usize {
+    let (mut crashed, mut reached) = (0, 0);
+    for step in crash_steps(every) {
+        if crash(step) {
+            crashed += 1;
+            reached = step;
+            continue;
+        }
+        let mut ended = step;
+        while ended - reached > 1 {
+            let middle = reached + (ended - reached) / 2;
+            if crash(middle) {
+                crashed += 1;
+                reached = middle;
+            } else {
+                ended = middle;
+            }
+        }
+        return crashed;
+    }
+    unreachable!("a run ends before some crash point")
+}
+
+/// Crash `run` after each step [`crash_steps`] names, over each store
+/// [`a_run_recovered_from_a_checkpoint_answers_as_one_run`] tries, and recover it.
+fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
+    let Run {
         source,
-        expected: &expected,
         rows,
         retains,
         workers,
-    };
+        ..
+    } = *run;
     assert!(
-        recovers(&run, Durable::Lagging(LAG), None).is_some(),
+        recovers(run, Durable::Lagging(LAG), None).is_some(),
         "a run checkpointed at its first pause recovers: {source}"
     );
     for lag in [1, LAG] {
-        let mut step = 1;
-        while let Some(pending) = recovers(&run, Durable::Lagging(lag), Some(Crash::after(step))) {
+        let crashed = at_crash_points(every, |step| {
+            let Some(pending) = recovers(run, Durable::Lagging(lag), Some(Crash::after(step)))
+            else {
+                return false;
+            };
             for kept in 1..pending {
                 let crash = Crash {
                     after: step,
                     kept: Some(kept),
                 };
-                let reached = recovers(&run, Durable::Lagging(lag), Some(crash)).is_some();
+                let reached = recovers(run, Durable::Lagging(lag), Some(crash)).is_some();
                 assert!(
                     reached || workers > 1,
-                    "a run that reached a crash point reaches it again"
+                    "a run that reached a crash point reaches it again: {source}, {rows} rows, \
+                     retains {retains}"
                 );
             }
-            step += 1;
-        }
-        assert!(step > 1, "a run takes a step: {source}");
+            true
+        });
+        assert!(crashed > 0, "a run takes a step: {source}");
     }
     // Through the writer thread, whose log commits only when the test lets it, a crash keeps what
     // the thread had committed by the crash point. The log in a redb file runs only with every row
-    // in one pull, no retention and one worker, since each of its commits waits for the disk.
-    let kinds = if rows == usize::MAX && !retains && workers == 1 {
+    // in one pull, a retaining source and one worker, since each of its commits waits for the disk.
+    let kinds = if rows == usize::MAX && retains && workers == 1 {
         &[LogKind::Memory, LogKind::Redb][..]
     } else {
         &[LogKind::Memory]
     };
     for &kind in kinds {
-        let mut step = 1;
         let mut uncommitted = 0;
-        while let Some(pending) = recovers(&run, Durable::Writer(kind), Some(Crash::after(step))) {
+        let crashed = at_crash_points(every, |step| {
+            let Some(pending) = recovers(run, Durable::Writer(kind), Some(Crash::after(step)))
+            else {
+                return false;
+            };
             uncommitted = uncommitted.max(pending);
-            step += 1;
-        }
+            true
+        });
         assert!(
-            step > 1,
+            crashed > 0,
             "a run through the writer thread takes a step: {source}"
         );
         assert!(
-            uncommitted > 0 || step <= LAG,
+            uncommitted > 0 || crashed < LAG,
             "a run through the writer thread crashes with a batch uncommitted: {source}"
         );
     }
@@ -4845,7 +4936,7 @@ fn compiled_over_source1(
 /// With `crash` `None`, the process stops at the first delivery's pause and every write is
 /// durable there. Otherwise it crashes as `crash` says ([`Persisting`]), and the writes not yet
 /// durable are lost. Both runs use `workers` workers. The crash points are the coordinator's
-/// top-level steps, so the test is quadratic in a program's steps.
+/// top-level steps, and a crash after step 𝑠 runs the 𝑠 steps before it again.
 fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usize> {
     let Run {
         source,

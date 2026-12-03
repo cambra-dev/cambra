@@ -1217,36 +1217,37 @@ nothing upstream, and a recovered drive emits an attempt again for every item it
 so a reader whose durable record needs a reclaimed row reads it again.
 
 A test over an in-memory store whose batches become durable at every third crash point recovers
-after a crash at any crash point. A crash point is a package or a finish that the coordinator runs,
-or a drained boundary, and the run steps at each (`Persisting` in `program_run_tests.rs`). Every
-program the test runs reads a live source. A loop's store's release of its body stops at the drive's
-gate, so the drive reclaims an emitted row only once a durable checkpoint of the store holds the
-decision the row fed. The test also crashes with each prefix of the batches not yet durable kept
+after a crash at a sample of the crash points that ends at a run's last step, and at every crash
+point with `CAMBRA_EVERY_CRASH_POINT=1`. A crash point is a package or a finish that the coordinator
+runs, or a drained boundary, and the run steps at each (`Persisting` in `program_run_tests.rs`).
+Every program the test runs reads a live source. A loop's store's release of its body stops at the
+drive's gate, so the drive reclaims an emitted row only once a durable checkpoint of the store holds
+the decision the row fed. The test also crashes with each prefix of the batches not yet durable kept
 (`a_run_recovered_from_a_checkpoint_answers_as_one_run`). The test also runs each program through a
 `WriterThread` over a log that commits only every third crash point, and a crash there keeps what
-the log had committed. With every row in one pull, no retention and one worker, the test also runs
-it over a `RedbLog`, and the recovered process opens a copy of the file taken at the crash point. A
-transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
-readers released (`TileProducer::reader_released`), since a row it emitted again would carry another
-frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
-from the stores and drives. A body reader whose record took less of a row than the holder in front
-of it takes the row again: the first round or attempt after the restore queues each such reader the
-region its holder states, since the drive's re-emit reaches no reader behind a holder whose record
-took the row. A reader's region is queued only once every pipeline the reader reads is quiescent, no
-other waiting region is for a pipeline upstream of it, and no nested loop upstream of it has work. A
-reader that also reads a pipeline the same redelivery feeds therefore reads that pipeline's whole
-region. While a region waits, the body's step and a peer writer's decision wait too, and so does the
-release of the body's followers unless the region's reader reads one of them. A nested loop queues a
-row once its drive's source has delivered it. When a body is planned, each nested loop is offered
-the rows that the holders it reads state. A nested loop that has decided the round's whole row runs
-no request for it, so the redelivery gives the readers behind it the row its store states. A
-transaction writer's body holds no nested loop. A nested loop is the recurrence of a mutable write.
-Lowering refuses a `for` in a `with begin():` block. The transaction phase refuses a write that a
-call in the block reaches where the block cannot order it, which includes a write in a called
-function's loop (`src/ccl/transact_phase.rs`). A constructor's tag encodes its declaration as a
-fingerprint of the declaration's content, so a checkpoint decodes in another process that compiled
-the same text. A breaker's only identity across compilations is its position in a walk of the
-graph.
+the log had committed. With every row in one pull, a retaining source and one worker, the test also
+runs it over a `RedbLog`, and the recovered process opens a copy of the file taken at the crash
+point. A transaction drive recovered from an older checkpoint emits its next attempt past every
+attempt its readers released (`TileProducer::reader_released`), since a row it emitted again would
+carry another frontier. A loop's or a transaction's open request is not written: the recovered run
+rebuilds it from the stores and drives. A body reader whose record took less of a row than the
+holder in front of it takes the row again: the first round or attempt after the restore queues each
+such reader the region its holder states, since the drive's re-emit reaches no reader behind a
+holder whose record took the row. A reader's region is queued only once every pipeline the reader
+reads is quiescent, no other waiting region is for a pipeline upstream of it, and no nested loop
+upstream of it has work. A reader that also reads a pipeline the same redelivery feeds therefore
+reads that pipeline's whole region. While a region waits, the body's step and a peer writer's
+decision wait too, and so does the release of the body's followers unless the region's reader reads
+one of them. A nested loop queues a row once its drive's source has delivered it. When a body is
+planned, each nested loop is offered the rows that the holders it reads state. A nested loop that
+has decided the round's whole row runs no request for it, so the redelivery gives the readers behind
+it the row its store states. A transaction writer's body holds no nested loop. A nested loop is the
+recurrence of a mutable write. Lowering refuses a `for` in a `with begin():` block. The transaction
+phase refuses a write that a call in the block reaches where the block cannot order it, which
+includes a write in a called function's loop (`src/ccl/transact_phase.rs`). A constructor's tag
+encodes its declaration as a fingerprint of the declaration's content, so a checkpoint decodes in
+another process that compiled the same text. A breaker's only identity across compilations is its
+position in a walk of the graph.
 
 The command-line test (`tests/it/durable_cli.rs`) runs each process through
 `cambra --durable=STORE`. `CAMBRA_ABORT_AFTER_STEPS` aborts a run after that many abort points. An
