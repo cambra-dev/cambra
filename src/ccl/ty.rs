@@ -4521,6 +4521,18 @@ impl Type {
         }
     }
 
+    /// What [`Builtin::Entries`](crate::ccl::Builtin::Entries) gives of a collection of this
+    /// type: over the same keys, and the same witness for a sum, each value beside its key.
+    /// `None` for a type that is not a collection.
+    pub fn entries_of(&self) -> Option<Type> {
+        let (keys, values) = (self.domain()?, self.codomain()?);
+        Some(Type::fun_like(
+            self,
+            keys.clone(),
+            Type::Tuple(vec![keys, values]),
+        ))
+    }
+
     /// Rebuild a function type copying `name` and `kind` from an `exemplar`
     /// `Fun`, so a downstream rebuild (lambda elimination, inlining, planning)
     /// can never silently flip a data function to compute or drop its Pi binder. A
@@ -4541,18 +4553,6 @@ impl Type {
     /// witness — dropping that binder is the same silent loss as flipping the kind, and
     /// it is worse, because the rebuilt domain is usually the witness itself and a
     /// `WitnessRef` outside its binder means nothing at all.
-    /// What [`Builtin::Entries`](crate::ccl::Builtin::Entries) gives of a collection of this
-    /// type: over the same keys, and the same witness for a sum, each value beside its key.
-    /// `None` for a type that is not a collection.
-    pub fn entries_of(&self) -> Option<Type> {
-        let (keys, values) = (self.domain()?, self.codomain()?);
-        Some(Type::fun_like(
-            self,
-            keys.clone(),
-            Type::Tuple(vec![keys, values]),
-        ))
-    }
-
     pub fn fun_like_in(vars: &mut dyn Vars, exemplar: &Type, domain: Self, codomain: Self) -> Self {
         match exemplar {
             Type::Fun {

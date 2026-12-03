@@ -225,7 +225,11 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
                 .map(|c| decl.instantiate(&mut Closed::default(), &c.payload(), args))
                 .unwrap_or(Type::Hole);
             Value::Nominal {
-                ty: decl.name.to_string(),
+                ty: if crate::ccl::nominal::StdCollection::of(decl).is_some() {
+                    format!("std::{}", decl.name)
+                } else {
+                    decl.name.to_string()
+                },
                 ctor,
                 payload: Box::new(convert(*inner, &payload)),
             }

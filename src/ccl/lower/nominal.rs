@@ -2127,6 +2127,22 @@ fn abstract_extract_owner(ctx: &LoweringContext) -> Option<Rc<NominalDecl>> {
 /// The refusal of another module naming the constructor or `extract` called `name` of the
 /// abstract type `decl`, written at `at`.
 fn abstract_member_refusal(decl: &NominalDecl, name: &str, at: Span) -> LoweringError {
+    if matches!(
+        StdCollection::of(decl),
+        Some(StdCollection::Set | StdCollection::Map)
+    ) {
+        return LoweringError::unsupported(
+            at,
+            format!(
+                "the compiler supplies `{}`'s representation, so `{}::{name}` is private",
+                decl.name, decl.name,
+            ),
+        )
+        .with_related(
+            decl.span,
+            "declared with a compiler-supplied representation",
+        );
+    }
     let module = decl.module.join("::");
     LoweringError::unsupported(
         at,

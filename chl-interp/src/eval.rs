@@ -1123,18 +1123,18 @@ enum StdCollection {
 impl StdCollection {
     fn of(ty: &str) -> Option<Self> {
         match ty {
-            "Set" => Some(StdCollection::Set),
-            "Map" => Some(StdCollection::Map),
-            "FullMap" => Some(StdCollection::FullMap),
+            "std::Set" => Some(StdCollection::Set),
+            "std::Map" => Some(StdCollection::Map),
+            "std::FullMap" => Some(StdCollection::FullMap),
             _ => None,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
-            StdCollection::Set => "Set",
-            StdCollection::Map => "Map",
-            StdCollection::FullMap => "FullMap",
+            StdCollection::Set => "std::Set",
+            StdCollection::Map => "std::Map",
+            StdCollection::FullMap => "std::FullMap",
         }
     }
 
@@ -3891,6 +3891,20 @@ fn builtin_function(
 mod tests {
     use super::*;
     use indoc::indoc;
+
+    #[test]
+    fn a_root_map_is_not_the_std_map() {
+        let payload = Collection::from_list(vec![Value::Int(1)]);
+        let user = Value::Nominal {
+            ty: "Map".to_string(),
+            ctor: "rep".to_string(),
+            payload: Box::new(Value::Collection(payload.clone())),
+        };
+        assert!(StdCollection::unwrap(&user).is_none());
+        let std = StdCollection::Map.wrap(payload);
+        assert!(StdCollection::unwrap(&std).is_some());
+        assert_ne!(user, std);
+    }
 
     fn out(source: &str) -> Value {
         run(source)

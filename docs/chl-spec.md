@@ -1282,8 +1282,10 @@ the collection can establish that it lacks the key. A set's value at a present k
 
 Proven lookup `c[k]!` requires the key's type to establish that it belongs to the collection's
 domain. It reads the value directly. A key of type `K` satisfies this rule for a
-`FullMap(K, V)`. An entry read from a `Map` provides its key and value; its key type alone does
-not establish membership in the map's particular domain.
+`FullMap(K, V)`. The key drawn from iteration over a collection belongs to the domain of
+the function its `Indexable::entries` supplies. Ordinary subtyping checks that key against the
+domain, including the domain witness of a `Map` or `Set`. **[Planned]** — the compiler does not
+yet carry this witness through all iteration binders.
 
 Both forms read the key-to-value function returned by `std`'s `Indexable::entries`. A structural
 collection provides itself, and a nominal collection provides that function through its
@@ -2788,8 +2790,10 @@ domains in sums, introduced by `box`.
   [Iteration](#46-for--iteration); storage order does not establish a source-language ordering.
 - Iteration binds the elements specified under [Iteration](#46-for--iteration). Numeric
   `sum` over a map's values can use `sum([v for _ -> v in m])`.
-- **[Planned]** — membership expressions and the lazy view methods `keys`, `values` and `items`.
-  See [Membership expressions](#membership-expressions-decided) for the membership rule.
+- **[Planned]** — membership expressions and lazy collection views. `m.keys()`, `m.values()`
+  and `m.items()` on a `Map` or `FullMap` expose its keys, values and entries; `s.keys()` on
+  a `Set` exposes its keys. See [Membership expressions](#membership-expressions-decided)
+  for the membership rule.
 
 - Arrays and lists share the `[…]` literal, chosen by annotation or usage. A set or a map is
   always built by `set([…])` or `map([…])`, since nothing re-keys a literal implicitly. The
@@ -3476,6 +3480,10 @@ value.
 - **A value names its declaration.** A value of a declared nominal type carries the declaration its
   constructor belongs to, as the version of the program that built it defines it, and compares in
   that declaration's order ([Equality and order](#equality-and-order)).
+- **[Open] — erasure after inference.** Operator conversion reads the shape of a nominal value
+  from its constructors' parameter types. Whether a value retains its whole nominal type,
+  including its type arguments, past inference is undecided.
+
 #### Associated functions and methods
 
 ```ebnf
