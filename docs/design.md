@@ -83,10 +83,11 @@ Lists do carry an integer *addressing* structure (`xs[i]` is well-defined), but 
 
 > **Direction [Decided] — sequential and parallel contexts.** Under
 > [chl-sequencing.md](chl-sequencing.md#sequential-and-parallel-contexts), a write to a `Mut` no
-> longer orders a loop by itself. Statements and loop iterations run in a parallel context by
-> default. A sequential context runs them in written order: a `with seq::begin():` block, a
-> transaction, or the body of a function that requires `Seq`. A loop that writes a `Mut` declared
-> outside it is an error outside a sequential context.
+> longer orders a loop by itself. The context decides whether statements and loop iterations
+> written one after another run in written order or concurrently. A module's top level is a
+> parallel context, and a function body is a sequential one. `with seq::begin():` and
+> `with par::begin():` change the context of their bodies. A loop that writes a `Mut` declared
+> outside it is an error in a parallel context.
 
 ### Comprehensions and generators are the query language
 

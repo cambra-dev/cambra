@@ -725,9 +725,10 @@ a finite function from `0..n` to values, so `xs[i]` is well-defined
 section is implemented.
 
 > **Direction [Decided] — loops are ordered only in a sequential context.** Under
-> [chl-sequencing.md](chl-sequencing.md#loops), a loop is ordered where a sequential context
-> encloses it or where an exception leaves its body. A body that writes a `Mut` declared outside
-> the loop requires `Seq`, so outside a sequential context that loop is an error rather than an
+> [chl-sequencing.md](chl-sequencing.md#loops), a loop's iterations are juxtaposed under the
+> context in which the loop is written. They run in order in a sequential context, and
+> concurrently in a parallel one. A loop is also ordered where an exception leaves its body. A body
+> that writes a `Mut` declared outside the loop is an error in a parallel context rather than an
 > ordered loop. No loop has a header that sets its order.
 
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
@@ -5521,11 +5522,13 @@ observable:
 ### 8.5 Ordering and concurrency
 
 > **Direction [Decided] — sequential and parallel contexts.** [chl-sequencing.md](chl-sequencing.md)
-> revises the dependency-edge model in this section. Statements run in a parallel context by
-> default. `with seq::begin():` runs its body as if in written order, with every call to the world
-> in written order. Data dependencies still order effects, and a sequential context also orders
-> effects that share no data. `with begin():` supplies the same sequential context, so two
-> transactions written in one sequential context commit in written order. Program start is no
+> revises the dependency-edge model in this section. The context holds `IsSeq`, which is `seq` or
+> `par`. Statements written one after another run as if in written order where it is `seq`, with
+> every call to the world in written order, and concurrently where it is `par`. A module's top
+> level is `par`, and a function body is `seq`. `with seq::begin():` and `with par::begin():` set
+> it for their bodies. Data dependencies still order effects, and a sequential context also orders
+> effects that share no data. `with begin():` is spelled `with txn::begin():` and sets `seq`, so two
+> transactions juxtaposed in a sequential context commit in written order. Program start is no
 > longer an event: an external call, a reading or a transaction requires `Temporal`, which holds
 > only where an event, such as a request reaching a source, anchors the computation.
 
