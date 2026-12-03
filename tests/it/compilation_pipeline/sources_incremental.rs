@@ -3,6 +3,7 @@
 //! incremental global aggregate, mutation loop over a source, and incremental
 //! group-by aggregates.
 
+use crate::it::compilation_pipeline::helpers::std_collection_value;
 use crate::it::serving::PublishRows as _;
 use std::collections::HashMap;
 use std::sync::PoisonError;
@@ -1470,7 +1471,7 @@ fn test_incremental_constant_mutation_loop_over_nothing() {
 
 #[test_log::test]
 fn test_incremental_aggregates() {
-    let code = "[sum(x) for x in groupby(source1(), \\x -> x // 10)]";
+    let code = "[sum(x) for _ -> x in groupby(source1(), \\x -> x // 10)]";
     let mut ctx = GlobalContext::default();
 
     let test_source = TestDataSource::new(
@@ -2027,7 +2028,7 @@ fn a_constant_arm_waits_for_its_constant_after_a_filtered_batch(#[case] code: &s
 fn a_shared_streamed_group_accepts_another_item_after_release() {
     let code = indoc! {r"
         xs = groupby(source1(), \x -> x // 10)
-        sum([sum(g) for g in xs]) + sum([sum(g) for g in xs])
+        sum([sum(g) for _ -> g in xs]) + sum([sum(g) for _ -> g in xs])
     "};
     let tile = run_in_batches(code, &[(&[(0, 5)], 0), (&[(1, 6)], 1)]);
     assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![22])));
@@ -2041,7 +2042,7 @@ fn a_shared_streamed_group_accepts_another_item_after_release() {
 #[timeout(Duration::from_secs(10))]
 fn a_group_arriving_below_one_held_is_not_released_early() {
     let tile = run_in_batches(
-        "[sum(x) for x in groupby(source1(), \\x -> x // 10)]",
+        "[sum(x) for _ -> x in groupby(source1(), \\x -> x // 10)]",
         &[(&[(0, 20)], 0), (&[(1, 10)], 1)],
     );
     assert_eq!(
@@ -2313,7 +2314,7 @@ fn a_map_of_collections_read_from_a_source_holds_each_collection_under_its_key()
     let [row] = rows.as_slice() else {
         panic!("one value, got {rows:?}")
     };
-    let Value::Function(entries) = row.output.clone().in_key_order() else {
+    let Value::Function(entries) = std_collection_value(&row.output).clone().in_key_order() else {
         panic!("a map, got {:?}", row.output)
     };
     let held: Vec<(Value, Vec<Value>)> = entries
@@ -2385,7 +2386,7 @@ fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
             (k, items)
         })
         .collect();
-    let map = row.output.clone().in_key_order();
+    let map = std_collection_value(&row.output).clone().in_key_order();
     let actual: Vec<_> = map
         .as_function()
         .iter()

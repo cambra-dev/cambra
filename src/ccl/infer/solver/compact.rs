@@ -3655,13 +3655,14 @@ fn fun_kind_correspondence(
 /// the correspondence has renamed every spelling reaching it onto them.
 fn eliminated_acc(
     solver: &mut Solver,
+    sum: &Type,
     fun_kind: &crate::ccl::ty::FunKind,
     rest: &Subst,
     term: &Rc<crate::ccl::TypedExpr>,
 ) -> Subst {
     use crate::ccl::ty::FunKind;
     match fun_kind {
-        FunKind::Data(Some(ws)) => rest.clone().discharged_through(ws, term),
+        FunKind::Data(Some(ws)) => rest.discharged_through(solver, ws, term, sum),
         FunKind::Var(k) => {
             let correspondence = fun_kind_correspondence(solver, fun_kind, rest);
             Subst::then(solver, &correspondence, &Subst::kind_elim(k, term))
@@ -4080,7 +4081,7 @@ fn compact_go_inner(
             // function binds none. The correspondence renames an arm's spelling onto this
             // kind's binders first, so the elimination then finds every occurrence.
             let (owned_acc, eliminated) = match subst_acc.top_elim() {
-                Some((term, rest)) => (eliminated_acc(solver, fun_kind, &rest, &term), true),
+                Some((term, rest)) => (eliminated_acc(solver, ty, fun_kind, &rest, &term), true),
                 None => (fun_kind_correspondence(solver, fun_kind, subst_acc), false),
             };
             let subst_acc = &owned_acc;
@@ -5093,7 +5094,7 @@ mod tests {
     /// The sums of the groups of `depth` nested filters.
     fn grouped_nested_filters(depth: usize) -> String {
         format!(
-            "[sum(g) for g in groupby({}, \\x -> x // 2)]\n",
+            "[sum(g) for _ -> g in groupby({}, \\x -> x // 2)]\n",
             filters(depth)
         )
     }

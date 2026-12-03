@@ -34,6 +34,7 @@ use super::barrier::EdgeReport;
 use super::smt::{ScopeEnv, SmtError};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
+    variable_below,
 };
 use super::type_level;
 use crate::ccl::FieldKey;
@@ -1392,10 +1393,10 @@ fn constrain_type_kinds(
 /// which `UIntRanges` refuses whatever the range. A candidate list naming the witness itself
 /// admits it by equality.
 ///
-/// **Nothing is eager.** An unresolved `d` records `k` on its variable in every kind, drawing
-/// no bound; materialization decides it ([`admits_resolved`]), and the coalesce pass decides one
-/// recorded on a suspension, which no tree position holds. In [`Membership::Check`] it abstains
-/// instead.
+/// **Nothing is eager but a subtype edge.** An unresolved `d` records `k` on its variable,
+/// drawing no bound; materialization decides it ([`admits_resolved`]), and the coalesce pass
+/// decides one recorded on a suspension, which no tree position holds. `SubtypesOf` is the edge
+/// `d <: 𝐾` alone, so it is drawn at once. In [`Membership::Check`] it abstains instead.
 ///
 /// Pass the whole type, including refinements: a refined range is not a dense range.
 /// See `src/ccl/design/type-inference.md`, "Membership is decided at materialization".
@@ -1430,6 +1431,13 @@ fn admits(
         Type::Infer(v) => {
             if mode == Membership::Check {
                 return Ok(());
+            }
+            // **`SubtypesOf` is an edge.** Its membership is `d <: 𝐾` and nothing else, so the
+            // edge is drawn now rather than decided at materialization: a bound on `𝐾` that
+            // only the candidate gives (a nominal collection's key type) reaches it as the
+            // candidate's other bounds do.
+            if let TypeKind::SubtypesOf(b) = k {
+                return constrain_go(solver, d, b, sl, sr, cache, scope);
             }
             // The requirement is on `𝑣` as this edge reads it: through `sl`, the variable
             // that stands for it there.
@@ -1819,7 +1827,7 @@ fn eliminate_at(solver: &mut Solver, ty: &Type, s: &Subst) -> Option<(Type, Subs
             capabilities,
         } => {
             let parts = match fun_kind {
-                FunKind::Data(Some(ws)) => rest.discharged_through(ws, &term),
+                FunKind::Data(Some(ws)) => rest.discharged_through(solver, ws, &term, ty),
                 FunKind::Var(k) => Subst::then(solver, &rest, &Subst::kind_elim(k, &term)),
                 // Nothing to eliminate: the sum over no binders, or not a collection.
                 FunKind::Data(None) | FunKind::Compute => return Some((ty.clone(), rest)),
@@ -1878,7 +1886,25 @@ fn constrain_go_impl(
         }
         seen.push((sl.clone(), sr.clone()));
     }
+    constrain_shapes(solver, lhs, rhs, sl, sr, cache, scope)
+}
 
+/// [`constrain_go_impl`] past its short-circuit and cycle check: the edge decomposed by the
+/// two sides' shapes.
+///
+/// An extrusion constrains its copy here, past the check its original edge just recorded.
+/// The copy derives every witness of the original ([`crate::ccl::ty::Witness::map_types`]), and a witness is
+/// equal to itself whatever its range, so the copy is equal to the original and the check
+/// would take it for the edge it was made to carry.
+fn constrain_shapes(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Result<(), ConstrainError> {
     match (lhs, rhs) {
         // A type a finished run determined nothing about imposes nothing on a run reading it
         // later, a check of the typed tree or planning, and nothing that run relates it to
@@ -1925,13 +1951,13 @@ fn constrain_go_impl(
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
         // function's domain does, swapping the two sides' morphisms. An invariant one
-        // equates in both directions under no morphism, as a history's children do: both
-        // directions carrying the sides' morphisms would meet two non-invertible
-        // morphisms at one variable. The second direction relates the sides the other way
-        // round, so it swaps them as a contravariant argument does, and its left side is the
-        // demand's. A nominal type relates to no other type, so every
-        // other pairing falls to the catch-all `Mismatch` below (`docs/chl-spec.md`, "A
-        // nominal type is opaque").
+        // relates in both directions as a data domain does, each direction carrying the
+        // sides' morphisms: an argument reading a binder the edge discharges, as a
+        // group-by's key domain reads the element it groups, crosses the edge with the
+        // discharge applied. The second direction relates the sides the other way round,
+        // so it swaps them as a contravariant argument does. A nominal type relates to no
+        // other type, so every other pairing falls to the catch-all `Mismatch` below
+        // (`docs/chl-spec.md`, "A nominal type is opaque").
         (Type::Nominal(d0, a0), Type::Nominal(d1, a1)) if d0 == d1 => {
             for ((x, y), v) in a0.iter().zip(a1).zip(&d0.body().variances) {
                 match v {
@@ -1940,21 +1966,17 @@ fn constrain_go_impl(
                         cache.swapped(|cache| constrain_go(solver, y, x, sr, sl, cache, scope))?
                     }
                     Variance::Invariant => {
-                        constrain_go(solver, x, y, &Subst::id(), &Subst::id(), cache, scope)?;
-                        cache.swapped(|cache| {
-                            constrain_go(solver, y, x, &Subst::id(), &Subst::id(), cache, scope)
-                        })?;
+                        constrain_go(solver, x, y, sl, sr, cache, scope)?;
+                        cache.swapped(|cache| constrain_go(solver, y, x, sr, sl, cache, scope))?;
                     }
                     // The output sides relate as a covariant argument does and the input
                     // sides as a contravariant one. An argument that is not split is both
-                    // sides, so two of those relate both ways, as an invariant pair does, and
-                    // with no morphism carried in, as an invariant pair's.
+                    // sides, so two of those relate both ways, as an invariant pair does.
                     Variance::Bipolar => {
                         let ((xi, xo), (yi, yo)) = (sides(x), sides(y));
-                        constrain_go(solver, xo, yo, &Subst::id(), &Subst::id(), cache, scope)?;
-                        cache.swapped(|cache| {
-                            constrain_go(solver, yi, xi, &Subst::id(), &Subst::id(), cache, scope)
-                        })?;
+                        constrain_go(solver, xo, yo, sl, sr, cache, scope)?;
+                        cache
+                            .swapped(|cache| constrain_go(solver, yi, xi, sr, sl, cache, scope))?;
                     }
                 }
             }
@@ -2652,7 +2674,11 @@ fn constrain_go_impl(
                 .with_origin(cache.origins.0);
             crate::ccl::infer_var::enforce_bound_scope(solver, barrier, "lower", &bound);
             barrier.bounds_mut(solver).lower_mut().push(bound);
-            notify_barrier_lower(solver, barrier, lhs, cache)
+            let into = edge_into_holder(solver, sl, sr);
+            let at = into
+                .copying(crate::ccl::Ids::Kept)
+                .transport_type_in(solver, lhs);
+            notify_barrier_lower(solver, barrier, &at, cache)
         }
         // There is deliberately **no deref arm here.** A mutable variable mention that denotes
         // its value is dereffed by the rule that emits it (`emit::emit_value_read`), so a
@@ -2726,7 +2752,15 @@ fn constrain_go_impl(
             };
             // A collection above a watched operand answers a trait that reads collections,
             // and a nominal type above a receiver answers a method call.
-            notify_upper(solver, lv, rhs, cache)?;
+            let into = edge_into_holder(solver, sr, sl);
+            if into.is_id() {
+                notify_upper(solver, lv, rhs, cache)?;
+            } else {
+                let at = into
+                    .copying(crate::ccl::Ids::Kept)
+                    .apply_type_in(solver, rhs);
+                notify_upper(solver, lv, &at, cache)?;
+            }
             // **No join here.** A variable's lower bounds are joined where every other
             // join is: at compaction, off these same bounds. Assembling one here as well
             // would compute it twice, by two rules, and — because this arm runs again on
@@ -2847,38 +2881,25 @@ fn constrain_go_impl(
             // land the concrete type here. The one path that bypasses the closure is
             // `extrude`, which seeds a proxy's bounds by direct writes; it copies the
             // watch list instead.
-            // A family application's terms are read where the variable stands, so the edge's
-            // substitution on its side reaches them before it is delivered.
-            if let Type::FamilyApp(_) = lhs.peel_refinements() {
-                let into = edge_into_holder(solver, sl, sr);
+            // The contribution is delivered where the variable stands, the edge's substitution
+            // applied: an obligation compares it with its assumptions and reports it, and both
+            // read it in the operand's frame.
+            let into = edge_into_holder(solver, sl, sr);
+            if into.is_id() {
+                notify_lower(solver, rv, lhs, cache)?;
+            } else {
                 let at = into
                     .copying(crate::ccl::Ids::Kept)
                     .apply_type_in(solver, lhs);
                 notify_lower(solver, rv, &at, cache)?;
-            } else {
-                notify_lower(solver, rv, lhs, cache)?;
             }
-            match lhs {
-                Type::Infer(barrier) if barrier.is_barrier() => {
-                    link_barrier_watches(solver, barrier, rv, cache)?
+            if let Some(lv) = variable_below(lhs) {
+                let into = edge_into_holder(solver, sl, sr);
+                if lv.is_barrier() {
+                    link_barrier_watches(solver, lv, rv, &into, cache)?;
+                } else {
+                    link_watches(solver, lv, rv, &into, cache)?;
                 }
-                Type::Infer(lv) => {
-                    let into = edge_into_holder(solver, sl, sr);
-                    link_watches(solver, lv, rv, &into, cache)?
-                }
-                // A refinement offers what its base does, so the watch follows the edge down to
-                // a refined variable as to a bare one: a map loop's positions are its key
-                // variable refined by membership.
-                Type::Refinement(inner, _) => {
-                    if let Type::Infer(lv) = &**inner {
-                        let into = edge_into_holder(solver, sl, sr);
-                        link_watches(solver, lv, rv, &into, cache)?;
-                    }
-                }
-                // A barrier variable's lowers are not closed against `rv`'s uppers, and
-                // `notify_lower` offers nothing for it, so the watch follows the edge
-                // down as it does for a var-var edge.
-                _ => {}
             }
             let mut not_compiled = DeferredNotCompiled::default();
             for up in ups.iter() {
@@ -2920,7 +2941,7 @@ fn constrain_go_impl(
                 lv.level(solver),
                 cache.extruded.entry(lv.level(solver)).or_default(),
             );
-            constrain_go(solver, lhs, &new_rhs, sl, sr, cache, scope)
+            constrain_shapes(solver, lhs, &new_rhs, sl, sr, cache, scope)
         }
         (_, Type::Infer(rv)) => {
             if let Some(param) = escaping_param(lhs, rv.level(solver)) {
@@ -2933,7 +2954,7 @@ fn constrain_go_impl(
                 rv.level(solver),
                 cache.extruded.entry(rv.level(solver)).or_default(),
             );
-            constrain_go(solver, &new_lhs, rhs, sl, sr, cache, scope)
+            constrain_shapes(solver, &new_lhs, rhs, sl, sr, cache, scope)
         }
 
         // A type parameter is a subtype of whatever its bound is a subtype of

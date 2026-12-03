@@ -1612,7 +1612,7 @@ mod tests {
             "[y + 1 for y in ys]",
             "max(ys)",
             "sum(ys)",
-            "max([max(g) for g in groupby(ys, \\x -> x - (x // 8) * 8)])",
+            "max([max(g) for _ -> g in groupby(ys, \\x -> x - (x // 8) * 8)])",
         ] {
             let source = format!("xs = [{values}]\nys = [x * 2 for x in xs]\n{tail}");
             let inline = evaluate(&source, 1);

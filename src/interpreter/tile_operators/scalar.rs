@@ -36,6 +36,9 @@ impl Constant {
     /// arm set it belongs to, and a `Value::Function` binding table knows its own
     /// keys but not the domain they are drawn from. Every caller has the node's type,
     /// which does.
+    ///
+    /// [`Tile::from_values`] constructs the tile representation required by the extent, so it
+    /// can merge with tiles other producers deliver at that extent.
     pub fn new(value: Value, extent: Extent) -> Self {
         Self::of(
             Tile::from_values(vec![value], &extent),
