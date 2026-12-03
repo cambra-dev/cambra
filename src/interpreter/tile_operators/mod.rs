@@ -2280,10 +2280,8 @@ pub trait TileProducer: Send + Sync {
                 if both == Projection::Nothing {
                     continue;
                 }
-                let mut last = previous.tile.clone();
-                let mut now = result.clone();
-                last.restrict_to(&both, self.tiling());
-                now.restrict_to(&both, self.tiling());
+                let last = previous.tile.restricted_to(&both, self.tiling());
+                let now = result.restricted_to(&both, self.tiling());
                 let violation = if previous.sequence > before {
                     overlapping_violation(
                         &self.name(),
@@ -3432,8 +3430,11 @@ pub(crate) mod test_helpers {
         impl TileProducer for PausedSnapshot {
             impl_producer_base!();
             fn get_impl(&self, guard: TileGuard) -> Tile {
-                let mut tile = self.tile.read().unwrap().clone();
-                tile.restrict_to(&guard.projection_for(self), self.tiling());
+                let tile = self
+                    .tile
+                    .read()
+                    .unwrap()
+                    .restricted_to(&guard.projection_for(self), self.tiling());
                 if self.pause_next_read.swap(false, Ordering::SeqCst) {
                     self.entered.send(()).unwrap();
                     self.released
