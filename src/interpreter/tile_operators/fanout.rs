@@ -1703,13 +1703,15 @@ impl MemoProducer {
     /// The cache cut to `projection`: it holds whatever was read, which can be more than the
     /// pull asks for.
     fn answer(&self, projection: &Projection) -> Tile {
-        Tile::restricted_from(
-            self.cached_tile
+        let mut answer = {
+            let cache = self
+                .cached_tile
                 .read()
-                .unwrap_or_else(PoisonError::into_inner),
-            projection,
-            self.tiling(),
-        )
+                .unwrap_or_else(PoisonError::into_inner);
+            projection.gather(std::borrow::Cow::Borrowed(&*cache), self.tiling())
+        };
+        projection.finish(&mut answer, self.tiling());
+        answer
     }
 }
 

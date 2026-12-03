@@ -492,7 +492,7 @@ impl TileProducer for ExtractAggregateProducer {
             return self.tiling().empty_tile();
         }
         // An extracted record of values is pulled at a part of it as any record is.
-        state.extracted.restricted_to(&projection, self.tiling())
+        projection.apply(&state.extracted, self.tiling())
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1172,8 +1172,7 @@ impl MapAggregateState {
                 *domain_predicate = stated.predicate.clone();
             }
         }
-        out.restrict_to(projection, tiling);
-        out
+        projection.apply(out, tiling)
     }
 }
 

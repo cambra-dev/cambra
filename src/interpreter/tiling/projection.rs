@@ -1,6 +1,7 @@
 //! The projection guards a producer restates: [`Projection`].
 //! See `src/interpreter/design-operators.md`, "Projection guards".
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use smol_str::SmolStr;
@@ -1488,18 +1489,18 @@ impl Tile {
     ///
     /// For a tile with no collection at `level`.
     pub fn restrict_to_paths(&mut self, level: CurryLevel, keys: &Predicate) {
-        if let Some(selected) = self.select_path_keys(level, keys) {
-            *self = selected;
-        }
+        let tile = take_tile(self);
+        *self = Self::gather_keys(Cow::Owned(tile), level, keys);
         self.restrict_statements(level, keys);
     }
 
-    /// The same restriction starting from a borrowed tile. A cache can copy just the
-    /// selected rows and keep the original available for another reader.
-    pub(crate) fn restricted_to_paths(&self, level: CurryLevel, keys: &Predicate) -> Tile {
-        let mut answer = self
-            .select_path_keys(level, keys)
-            .unwrap_or_else(|| self.clone());
+    fn gather_keys(tile: Cow<'_, Tile>, level: CurryLevel, keys: &Predicate) -> Tile {
+        tile.select_path_keys(level, keys)
+            .unwrap_or_else(|| tile.into_owned())
+    }
+
+    fn restricted_to_paths(&self, level: CurryLevel, keys: &Predicate) -> Tile {
+        let mut answer = Self::gather_keys(Cow::Borrowed(self), level, keys);
         answer.restrict_statements(level, keys);
         answer
     }
@@ -1653,7 +1654,7 @@ impl Tile {
     fn within_part(&self, projection: &Projection, tiling: &Tiling) -> Result<(), String> {
         let mut live = self.clone();
         live.compact();
-        let cut = live.restricted_to(projection, tiling);
+        let cut = projection.apply(&live, tiling);
         if live == cut {
             Ok(())
         } else {
@@ -1987,74 +1988,6 @@ impl Tile {
         }
     }
 
-    /// Return an owned answer from a borrowed tile. Gather a key selection directly,
-    /// and recurse into selected record fields and union arms before copying payloads.
-    pub(crate) fn restricted_to(&self, projection: &Projection, tiling: &Tiling) -> Tile {
-        Self::restricted_from(self, projection, tiling)
-    }
-
-    /// Take the cache read guard itself when one is available, so a mixed-field cut can
-    /// finish on the owned rows after releasing the guard.
-    pub(crate) fn restricted_from(
-        snapshot: impl std::ops::Deref<Target = Tile>,
-        projection: &Projection,
-        tiling: &Tiling,
-    ) -> Tile {
-        match projection {
-            Projection::Nothing => tiling.empty_tile(),
-            Projection::Everything => (*snapshot).clone(),
-            Projection::Keys { level, keys } => snapshot.restricted_to_paths(*level, keys),
-            Projection::Fields { .. } => {
-                let (Tile::Record { fields, absent }, Tiling::Record(types)) = (&*snapshot, tiling)
-                else {
-                    panic!("{projection:?} cuts a record of values, got {tiling}");
-                };
-                Tile::Record {
-                    fields: fields
-                        .iter()
-                        .map(|(name, field)| {
-                            (
-                                name.clone(),
-                                field.restricted_to(&projection.field(name), &types[name]),
-                            )
-                        })
-                        .collect(),
-                    absent: absent.clone(),
-                }
-            }
-            Projection::Arms(parts) => {
-                let (Tile::Union(arms), Tiling::Union(types)) = (&*snapshot, tiling) else {
-                    panic!("{projection:?} requires a tagged tile");
-                };
-                let rows = super::tile::kept_row_numbers(&kept_arm_rows(arms, parts));
-                Tile::Union(arms.map(|tag, arm| {
-                    let part = parts.get(tag).expect("a projection covers its union");
-                    let ty = types.get(tag).expect("tile arm belongs to its tiling");
-                    if *part == Projection::Nothing {
-                        return crate::interpreter::UnionArm {
-                            rows: Vec::new(),
-                            tile: ty.empty_at_no_rows(),
-                        };
-                    }
-                    crate::interpreter::UnionArm {
-                        rows: arm
-                            .rows
-                            .iter()
-                            .map(|&row| rows[row].expect("selected arm"))
-                            .collect(),
-                        tile: arm.tile.restricted_to(part, ty),
-                    }
-                }))
-            }
-            Projection::Within { .. } | Projection::Or(_) => {
-                let mut answer = snapshot.rows_for_partial_projection(projection, tiling);
-                drop(snapshot);
-                answer.restrict_to(projection, tiling);
-                answer
-            }
-        }
-    }
-
     /// Keep original key paths and completion statements for the guard-based value cut.
     /// A union of requests can touch fewer outer rows even if it has no single key range.
     fn rows_for_partial_projection(&self, projection: &Projection, tiling: &Tiling) -> Tile {
@@ -2083,10 +2016,10 @@ impl Tile {
         released: TileGuard,
     ) -> Tile {
         if released.is_empty() || *projection == Projection::Nothing {
-            return self.restricted_to(projection, tiling);
+            return projection.apply(self, tiling);
         }
         if matches!(projection, Projection::Keys { .. } | Projection::Everything) {
-            let mut answer = self.restricted_to(projection, tiling);
+            let mut answer = projection.apply(self, tiling);
             answer.remove_guarded(released);
             return answer;
         }
@@ -2098,48 +2031,154 @@ impl Tile {
 
     /// Cut this tile to the requested values and the completeness it can restate there.
     pub fn restrict_to(&mut self, projection: &Projection, tiling: &Tiling) {
-        match projection {
-            Projection::Arms(parts) => {
-                let Tile::Union(arms) = self else {
-                    panic!("{projection:?} requires a tagged tile")
+        *self = projection.apply(take_tile(self), tiling);
+    }
+}
+
+// A moved-out slot gets an allocation-free placeholder until its answer is installed.
+fn take_tile(tile: &mut Tile) -> Tile {
+    std::mem::replace(
+        tile,
+        Tile::Scalar(crate::interpreter::ColumnValue::Units(0)),
+    )
+}
+
+impl<'a> From<&'a Tile> for Cow<'a, Tile> {
+    fn from(tile: &'a Tile) -> Self {
+        Cow::Borrowed(tile)
+    }
+}
+
+impl From<Tile> for Cow<'_, Tile> {
+    fn from(tile: Tile) -> Self {
+        Cow::Owned(tile)
+    }
+}
+
+impl Projection {
+    /// An owned tile contributes its existing buffers; a borrowed tile contributes the
+    /// requested cells. Both obey the same projection and completion rules.
+    pub fn apply<'a>(&self, tile: impl Into<Cow<'a, Tile>>, tiling: &Tiling) -> Tile {
+        let mut answer = self.gather(tile.into(), tiling);
+        self.finish(&mut answer, tiling);
+        answer
+    }
+
+    /// Take an owned copy of the requested data before doing guard and statement work.
+    /// A Memo can release its cache read lock between these two phases.
+    pub(crate) fn gather(&self, tile: Cow<'_, Tile>, tiling: &Tiling) -> Tile {
+        match self {
+            Self::Everything => tile.into_owned(),
+            Self::Nothing => tiling.empty_tile(),
+            Self::Keys { level, keys } => Tile::gather_keys(tile, *level, keys),
+            Self::Within { .. } | Self::Or(_) => match tile {
+                Cow::Borrowed(source) => source.rows_for_partial_projection(self, tiling),
+                Cow::Owned(source) => source,
+            },
+            Self::Fields { .. } => {
+                let Tiling::Record(types) = tiling else {
+                    panic!("field projection requires a record")
                 };
-                let keep = kept_arm_rows(arms, parts);
-                if keep.contains(&false) {
-                    self.retain_rows(&keep);
-                }
-                let (Tile::Union(arms), Tiling::Union(types)) = (self, tiling) else {
-                    unreachable!()
-                };
-                for (tag, arm) in arms.iter_mut() {
-                    let part = parts.get(tag).unwrap();
-                    let ty = types.get(tag).unwrap();
-                    if *part == Projection::Nothing {
-                        arm.tile = ty.empty_at_no_rows();
-                    } else {
-                        arm.tile.restrict_to(part, ty);
+                let gather = |name: &SmolStr, field| self.field(name).gather(field, &types[name]);
+                match tile {
+                    Cow::Owned(Tile::Record { mut fields, absent }) => {
+                        for (name, field) in &mut fields {
+                            *field = gather(name, Cow::Owned(take_tile(field)));
+                        }
+                        Tile::Record { fields, absent }
                     }
+                    Cow::Borrowed(Tile::Record { fields, absent }) => Tile::Record {
+                        fields: fields
+                            .iter()
+                            .map(|(name, field)| (name.clone(), gather(name, Cow::Borrowed(field))))
+                            .collect(),
+                        absent: absent.clone(),
+                    },
+                    _ => panic!("field projection requires a record"),
                 }
             }
-            Projection::Within { .. } | Projection::Or(_) => {
-                self.state_derived();
-                self.cut_guard(
-                    Some(&projection.guard(tiling)),
+            Self::Arms(parts) => {
+                let (Tile::Union(arms), Tiling::Union(types)) = (&*tile, tiling) else {
+                    panic!("arm projection requires a tagged tile")
+                };
+                let keep = kept_arm_rows(arms, parts);
+                let renumber = keep
+                    .contains(&false)
+                    .then(|| super::tile::kept_row_numbers(&keep));
+                let gather = |tag: &FieldKey, rows: Cow<'_, [usize]>, payload: Cow<'_, Tile>| {
+                    let part = parts.get(tag).expect("a projection covers its union");
+                    let ty = types.get(tag).expect("tile arm belongs to its tiling");
+                    if *part == Self::Nothing {
+                        return crate::interpreter::UnionArm {
+                            rows: Vec::new(),
+                            tile: ty.empty_at_no_rows(),
+                        };
+                    }
+                    let rows = match &renumber {
+                        Some(numbers) => rows
+                            .iter()
+                            .map(|&row| numbers[row].expect("selected arm"))
+                            .collect(),
+                        None => rows.into_owned(),
+                    };
+                    crate::interpreter::UnionArm {
+                        rows,
+                        tile: part.gather(payload, ty),
+                    }
+                };
+                match tile {
+                    Cow::Owned(Tile::Union(mut arms)) => {
+                        for (tag, arm) in arms.iter_mut() {
+                            *arm = gather(
+                                tag,
+                                Cow::Owned(std::mem::take(&mut arm.rows)),
+                                Cow::Owned(take_tile(&mut arm.tile)),
+                            );
+                        }
+                        Tile::Union(arms)
+                    }
+                    Cow::Borrowed(Tile::Union(arms)) => Tile::Union(arms.map(|tag, arm| {
+                        gather(tag, Cow::Borrowed(&arm.rows), Cow::Borrowed(&arm.tile))
+                    })),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Finish on the owned answer. Nested cuts, including those inside records and
+    /// union arms, run after the Memo read lock is dropped.
+    pub(crate) fn finish(&self, answer: &mut Tile, tiling: &Tiling) {
+        match self {
+            Self::Everything | Self::Nothing => {}
+            Self::Keys { level, keys } => answer.restrict_statements(*level, keys),
+            Self::Within { .. } | Self::Or(_) => {
+                answer.state_derived();
+                answer.cut_guard(
+                    Some(&self.guard(tiling)),
                     tiling,
                     &[Vec::new()],
                     &Predicate::False,
                     &Predicate::False,
                 );
             }
-            Projection::Everything => {}
-            Projection::Nothing => *self = tiling.empty_tile(),
-            Projection::Keys { level, keys } => self.restrict_to_paths(*level, keys),
-            Projection::Fields { .. } => {
-                let (Tile::Record { fields, .. }, Tiling::Record(tilings)) = (&mut *self, tiling)
-                else {
-                    panic!("{projection:?} cuts a record of values, got {tiling}")
+            Self::Fields { .. } => {
+                let (Tile::Record { fields, .. }, Tiling::Record(types)) = (answer, tiling) else {
+                    unreachable!()
                 };
-                for (name, field) in fields.iter_mut() {
-                    field.restrict_to(&projection.field(name), &tilings[name]);
+                for (name, field) in fields {
+                    self.field(name).finish(field, &types[name]);
+                }
+            }
+            Self::Arms(parts) => {
+                let (Tile::Union(arms), Tiling::Union(types)) = (answer, tiling) else {
+                    unreachable!()
+                };
+                for (tag, arm) in arms.iter_mut() {
+                    parts
+                        .get(tag)
+                        .unwrap()
+                        .finish(&mut arm.tile, types.get(tag).unwrap());
                 }
             }
         }
@@ -2743,6 +2782,38 @@ mod tests {
     }
 
     #[test]
+    fn projecting_an_owned_record_moves_the_kept_column_and_a_borrowed_record_stays_readable() {
+        let values = vec![3, 5, 8];
+        let allocation = values.as_ptr();
+        let tile = Tile::record(
+            [
+                ("keep".into(), Tile::from_uints(values)),
+                ("skip".into(), Tile::from_uints(vec![1, 2, 4])),
+            ]
+            .into(),
+        );
+        let uint = Tiling::cells(Extent::Base(BaseType::UInt));
+        let ty = Tiling::Record([("keep".into(), uint.clone()), ("skip".into(), uint)].into());
+        let projection = Projection::of_field("keep", Projection::Everything);
+        let borrowed = projection.apply(&tile, &ty);
+        let Tile::Record { fields, .. } = &tile else {
+            unreachable!()
+        };
+        assert_eq!(fields["skip"], Tile::from_uints(vec![1, 2, 4]));
+        let owned = projection.apply(tile, &ty);
+        assert_eq!(owned, borrowed);
+        let Tile::Record { fields, .. } = owned else {
+            unreachable!()
+        };
+        let Tile::Scalar(ColumnValue::UInts(values)) = &fields["keep"] else {
+            unreachable!()
+        };
+        assert_eq!(values.as_ptr(), allocation);
+        assert_eq!(values, &[3, 5, 8]);
+        assert!(fields["skip"].is_empty());
+    }
+
+    #[test]
     fn borrowed_record_selection_renumbers_only_the_requested_union_arms() {
         use crate::interpreter::UnionArm;
         let int = Tiling::cells(Extent::Base(BaseType::Int));
@@ -2780,7 +2851,7 @@ mod tests {
                 Projection::Everything,
             ])),
         );
-        let answer = input.restricted_to(&projection, &ty);
+        let answer = projection.apply(&input, &ty);
         let mut reference = input.clone();
         reference.restrict_to(&projection, &ty);
         assert_eq!(answer, reference);
@@ -2832,7 +2903,7 @@ mod tests {
         ] {
             let mut reference = input.clone();
             reference.restrict_to(&asked, &ty);
-            assert_eq!(input.restricted_to(&asked, &ty), reference);
+            assert_eq!(asked.apply(&input, &ty), reference);
             let actual = input.restricted_after_release(&asked, &ty, release.clone());
             let mut reference = input.clone();
             reference.remove_guarded(release.clone());
