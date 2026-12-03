@@ -391,25 +391,18 @@ fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[c
 }
 
 /// Pinned: a `def` returning an empty re-keyed literal keeps its key type as a candidate of the
-/// sum it returns, which instantiation does not generalize, so a call's annotation reaches the
-/// definition's own variable after the definition was read. A debug build stops at the solver's
-/// ordering assertion; a release build reaches the refusal that nothing determines the key.
-/// Expected: `0`.
+/// sum it returns, which instantiation does not generalize, so a call's annotation does not
+/// determine it. Expected: `0`.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "ordering invariant"))]
-#[cfg_attr(
-    not(debug_assertions),
-    should_panic(expected = "Nothing determines the type of this expression")
-)]
 fn a_def_returning_an_empty_set_takes_no_key_from_its_calls_yet() {
-    check_scalar(
+    check_compile_error(
         indoc! {"
             def mk():
                 box(set([]))
             a: Set(String) = mk()
             sum([1 for _ in a])
         "},
-        Value::Int(0),
+        "Nothing determines the type of this expression",
     );
 }
 
