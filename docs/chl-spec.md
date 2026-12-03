@@ -5363,6 +5363,65 @@ def json_member(name: String, value: String) => String:
     encoding::json_quote(name) + ": " + encoding::json_quote(value)
 ```
 
+### 7.9 Hashing
+
+`std::hash` holds hashes of strings. A module imports it, `import std::hash`, and calls each
+function qualified: `hash::sha256_hex(s)`.
+
+- **A hash reads its arguments' UTF-8 bytes.**
+- **A hash is fixed by its algorithm.** It is the same in every run of every program, so a value
+  computed from one can be stored and compared later.
+- **Every function is total.**
+- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int64` answer text
+  and an `Int`, so a program cannot compute a base64-encoded digest. An HMAC tag is the exception:
+  an `HmacSha256` holds 32 bytes, and `hash::hmac_tag_to_base64` writes them as base64.
+- **An HMAC key and tag are nominal types, not strings.** `hash::HmacKey` and `hash::HmacSha256`
+  are `pub abstract type`s: a program holds their values and builds them only through this table's
+  functions. Neither has an `Equatable` instance, so `tag == received` and
+  `encoding::base64_encode(tag)` are type errors. A program checks a received tag with
+  `hash::hmac_verify`, which takes the same time wherever the tag differs, and names the encoding
+  of each tag and key it reads.
+
+| Function | Result |
+|---|---|
+| `hash::sha256_hex(s: String) => String` | The SHA-256 digest of `s` (FIPS 180-4), in lowercase hexadecimal. |
+| `hash::hmac_key_utf8(s: String) => HmacKey` | The key whose bytes are the UTF-8 bytes of `s`. |
+| `hash::hmac_key_base64(s: String) => Option(HmacKey)` | `Option::some` of the key whose bytes `s` encodes in base64, as `encoding::base64_encode` writes it, and `Option::none` where `s` is not such an encoding. The bytes need not be UTF-8. |
+| `hash::hmac_sha256(key: HmacKey, message: String) => HmacSha256` | The HMAC (RFC 2104) of `message`'s UTF-8 bytes under `key`, with SHA-256. |
+| `hash::hmac_verify(key: HmacKey, message: String, tag: HmacSha256) => Bool` | Whether `tag` is `hash::hmac_sha256(key, message)`. |
+| `hash::hmac_tag_from_hex(s: String) => Option(HmacSha256)` | `Option::some` of the tag that `s` writes as 64 hexadecimal digits of either case, and `Option::none` for any other text. |
+| `hash::hmac_tag_from_base64(s: String) => Option(HmacSha256)` | `Option::some` of the tag that `s` writes as the base64 of its 32 bytes, and `Option::none` where `s` is not that encoding of 32 bytes. |
+| `hash::hmac_tag_to_hex(tag: HmacSha256) => String` | `tag` in lowercase hexadecimal, 64 digits. |
+| `hash::hmac_tag_to_base64(tag: HmacSha256) => String` | `tag` as the base64 of its 32 bytes, with the standard alphabet and `=` padding. |
+| `hash::sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}` | The first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its highest bit cleared. |
+
+Each hexadecimal result holds 64 digits: `hash::sha256_hex("abc")` is
+`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int64(s)` is
+from `0` through `9223372036854775807`. Distinct strings can share a `hash::sha256_int64`: among
+_n_ strings, the probability that two share one is at most _n_²/2⁶⁴.
+
+A webhook body signed with a base64 tag is checked by reading the tag and the key, each by its
+encoding:
+
+```python
+import std::hash
+
+def authentic(secret: String, body: String, header: String) => Bool:
+    match (hash::hmac_key_base64(secret), hash::hmac_tag_from_base64(header)):
+        case (Option::some(key), Option::some(tag)): hash::hmac_verify(key, body, tag)
+        case _: false
+```
+
+Dividing by 2⁶⁰ keeps the top three bits of a `hash::sha256_int64`, so `partition` answers `0`
+through `7`:
+
+```python
+import std::hash
+
+def partition(key: String) => Int:
+    hash::sha256_int64(key) // 2 ** 60
+```
+
 ## 8. Mutability, transactions, and feeds
 
 CHL programs reassign variables, accumulate in loops, run transactions,
@@ -6734,7 +6793,8 @@ in every module, a module that declares its own `Option` included.
 `std::http` is embedded and importable; it declares nominal HTTP values and pure helpers.
 `std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
 `std::encoding` is embedded and importable; it declares the functions of
-[7.8 Encoding](#78-encoding).
+[7.8 Encoding](#78-encoding). `std::hash` is embedded and importable; it declares the functions of
+[7.9 Hashing](#79-hashing).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
@@ -6773,6 +6833,19 @@ pub def starts_with(s: String, prefix: String) => Bool
 
 @Builtin
 pub def len(s: String) => {Int where _ >= 0}
+```
+
+A parameter or result of a pure `@Builtin def` may be a nominal type of its module declared in the
+single-constructor form `type N = R` over `Int`, `Bool` or `String`, and the primitive then
+computes with `R`. The call reads such an argument through `N::extract` and builds such a result
+with `N::new`, so the module decides who can make an `N`. `std::hash` declares a tag this way, and
+no program outside it can build one or compare two:
+
+```python
+pub abstract type HmacSha256 = String
+
+@Builtin
+pub def hmac_tag_to_base64(tag: HmacSha256) => String
 ```
 
 A `@Builtin type T` is a type the compiler supplies, with no parameters and no constructors. A

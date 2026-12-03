@@ -1,0 +1,6 @@
+# A program that imports `std::hash`: each input line answers its SHA-256 digest and the `Int`
+# taken from it.
+
+import std::hash
+
+[(hash::sha256_hex(line), hash::sha256_int64(line)) for line in stdin()]
