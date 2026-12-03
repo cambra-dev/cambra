@@ -2,7 +2,7 @@
 //! holder's release until a checkpoint covering it is durable (`docs/durability.md`,
 //! "Checkpoints").
 //!
-//! A [`CheckpointCommitter`] writes through a thread of its own to a
+//! A store that writes through a thread of its own is a [`CheckpointCommitter`] over a
 //! [`committer::CheckpointStorage`]: a write queues its batch and returns, and the thread commits
 //! the batches queued since its last commit in one commit, under the fence the committer's open
 //! answered. The storage on disk is a [`redb_storage::RedbStorage`], which keeps the latest record
@@ -57,13 +57,17 @@
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
-//! the step that issues it, and a gate passes a release on at a later step. A commit, the writer's
-//! acknowledgement of the attempt it decided and the drive's finish of the attempt's item are
-//! operations of the store's group ([`capture`]), whose copy writes their records in one batch, so
-//! a crash keeps all of them or none. The drive's finish does not wait for the body's release of
-//! the attempt's row. `docs/durability.md` has the commit operator acknowledge a commit once the
-//! decision's entry in the observation log is durable. A run keeps no observation log, so the
-//! group's batch takes the entry's place: it holds the store's record of the commit.
+//! the step that issues it, and a gate passes a release on at a later step. A durable run gates
+//! each transaction store's publication instead ([`BreakingProducer::gate_publication`]). The store
+//! publishes a commit, and acknowledges it to its writer, only once the store's record of the
+//! commit is durable. `docs/durability.md` has the commit operator acknowledge a commit once the
+//! decision's entry in the observation log is durable. A run keeps no observation log, so the batch
+//! that holds the store's record of the commit takes the entry's place. The store's record holds
+//! each commit it has not acknowledged, so a recovered store acknowledges a commit whose
+//! acknowledgement a crash cut off. The drive's finish does not wait for the body's release of the
+//! attempt's row. A writer's step that leaves a commit unpublished waits until the store's record
+//! is durable, then publishes (`WriterPhase::publish_durable`), so the step blocks its worker for
+//! the commit of that record.
 //!
 //! A transaction drive is a holder with no gate ([`Holding::Ungated`]).
 //! Reclaiming a row releases nothing upstream: the drive releases its source at an item's
@@ -100,7 +104,8 @@
 //! drive reclaims an emitted row, and releases its source, only once a durable checkpoint of the
 //! store holds the decision that row fed. The recovery test crashes loops, nested loops and
 //! transactions over a held store ([`CheckpointCommitter::held`]), which commits only at the
-//! crash points the test names, and with each prefix of the batches not yet durable kept
+//! crash points the test names and while a writer waits, and with each prefix of the batches not
+//! yet durable kept
 //! (`program_run_tests::a_run_recovered_from_a_checkpoint_answers_as_one_run`).
 //!
 //! A copy runs while no operation on the breaker is in flight and holds the count of them, so no
@@ -403,6 +408,7 @@ impl DurableRun {
                 );
             });
         }
+        walk_roots(roots, &mut |breaker| gate_publication(breaker));
         let mut installed = Vec::new();
         assert!(
             visit_holders(roots, &mut |holder| { installed.push(gate(holder)) }),
@@ -437,16 +443,19 @@ impl DurableRun {
             .collect()
     }
 
-    /// Retry each breaker copy an operation deferred, then pass on to each data holder what durable
-    /// records cover ([`ReleaseGate::durable`]). The operations write the records themselves
-    /// ([`capture`](self::capture)); the step only reads what the store has made durable.
+    /// Retry each store group's copy an operation deferred, then pass on to each data holder what
+    /// durable records cover ([`ReleaseGate::durable`]). The operations write the records
+    /// themselves ([`capture`](self::capture)), and the commit thread makes them durable within
+    /// [`COMMIT_INTERVAL`](committer::COMMIT_INTERVAL) of their write, so a batch reaches the gates
+    /// at a step after its commit.
     ///
     /// Answers the store's refusal where it has refused a write. The run's records stopped there
     /// and its gates hold every release since, so the caller ends the run and reports it.
     ///
     /// # Panics
     ///
-    /// Where the step reaches a data holder that the start did not gate (`assert_gated_at_start`).
+    /// Where the step reaches a data holder or a transaction store that the start did not gate
+    /// (`assert_gated_at_start`).
     pub(crate) fn step(&mut self, roots: &[ProducerSlot]) -> Result<(), StoreError> {
         if let Some(failed) = self.recorder.failure() {
             return Err(failed);
@@ -456,6 +465,9 @@ impl DurableRun {
                 capture.retry();
             }
         }
+        walk_roots(roots, &mut |breaker| {
+            assert_gated_at_start(!breaker.publishes_ungated(), || breaker.name());
+        });
         let recorder = self.recorder.clone();
         let covered = move |token: u64| recorder.covered(token);
         visit_holders(roots, &mut |holder| {
@@ -476,13 +488,37 @@ pub(crate) fn touch(base: &ProducerBase) {
     }
 }
 
-/// Check that a data holder a step reaches has a gate (`gated`). Only [`DurableRun::start`]
-/// installs one, so a holder with no gate is one the run created after its start. `name` names it
-/// in the panic.
+/// Gate `breaker`'s publication where it is a transaction store with no gate yet
+/// ([`BreakingProducer::gate_publication`]), and touch it where this installs a gate.
+fn gate_publication(breaker: &dyn BreakingProducer) {
+    let ungated = breaker.publishes_ungated();
+    let gated = breaker.gate_publication();
+    // The step's check of a store reads `publishes_ungated`, so it agrees with what
+    // `gate_publication` installs.
+    debug_assert_eq!(
+        ungated,
+        gated,
+        "a breaker publishes ungated exactly where it installs a publication gate: {}",
+        breaker.name()
+    );
+    debug_assert!(
+        !breaker.publishes_ungated(),
+        "a gated breaker publishes through its gate: {}",
+        breaker.name()
+    );
+    if gated {
+        touch(breaker.base());
+    }
+}
+
+/// Check that a data holder or a transaction store a step reaches has a gate (`gated`). Only
+/// [`DurableRun::start`] installs one, so a holder or store with no gate is one the run created
+/// after its start. `name` names it in the panic.
 ///
 /// A durable run creates every producer before its start: each `TileOperator::subscribe` runs
 /// while the program compiles, and a durable run refuses a reload. A release to a holder with no
-/// gate reclaims before a durable batch covers the breaker that issued it.
+/// gate reclaims before a durable batch covers the breaker that issued it. A store with no gate
+/// publishes a commit before a durable batch covers the commit.
 ///
 /// # Panics
 ///
@@ -490,8 +526,8 @@ pub(crate) fn touch(base: &ProducerBase) {
 fn assert_gated_at_start(gated: bool, name: impl FnOnce() -> String) {
     if !gated {
         panic!(
-            "a durable run gates every data holder at its start, and creates none after it: {} \
-             has no gate",
+            "a durable run gates every data holder and transaction store at its start, and creates \
+             none after it: {} has no gate",
             name()
         );
     }

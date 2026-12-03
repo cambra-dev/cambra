@@ -3871,6 +3871,22 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
                 pool := pool + y
     await_final(pool)
 "}, "85")]
+#[case::two_writers_replying_on_one_store(indoc! {"
+    out: Feed(_)
+    pool: Mut(Int, Txn) := 100
+    for x in source1():
+        with begin():
+            pool := pool - x
+            out << pool
+    for y in source1():
+        with begin():
+            pool := pool + 10 * y
+            out << pool
+    out
+"}, Answer::SomeSerialOrder {
+    start: 100,
+    writers: &[("`out<<", &[-1, -2, -3, -4, -5]), ("`out<<#1", &[10, 20, 30, 40, 50])],
+})]
 #[case::a_memo_read_twice(indoc! {"
     xs = source1()
     [x + sum(xs) for x in xs]
@@ -4039,10 +4055,12 @@ fn recovers_at_crash_points(run: &Run<'_>, every: bool) {
     }
 }
 
-/// A durable run with no live source takes steps, and ends with the answer one run gives, over a
-/// storage in memory and over a redb file.
+/// A durable run with no live source ends in one pass with the answer one run gives, over a storage
+/// in memory and over a redb file, while each writer's step waits for the durable record of its
+/// commit (`WriterPhase::publish_durable`). At one worker it takes steps. At four, the workers can
+/// claim every package, and the coordinator then steps nowhere.
 #[rstest_log::rstest]
-fn a_durable_run_with_no_live_source_answers_as_one_run(
+fn a_durable_run_with_no_live_source_publishes_its_commits(
     #[values(false, true)] through_redb: bool,
     #[values(1, 4)] workers: usize,
 ) {
@@ -4076,11 +4094,11 @@ fn a_durable_run_with_no_live_source_answers_as_one_run(
                 .unwrap_or_else(|refused| panic!("{refused}")),
             crate::interpreter::dispatcher::Ended::Done(_)
         ),
-        "a run with no live source ends: {source}"
+        "a run with no live source ends without pausing: {source}"
     );
     assert!(
-        observer.steps > 0,
-        "a run with no live source takes steps: {source}"
+        workers > 1 || observer.steps > 0,
+        "a run with no live source takes steps at one worker: {source}"
     );
     let value = main.kept.value().expect("the `main` output's value");
     assert_eq!(rendered_in_key_order(&value), "94");
@@ -4217,6 +4235,10 @@ fn serial_replies(rendered: &str, start: i64, writers: &[(&str, &[i64])]) -> boo
     false
 }
 
+/// How many times [`recovers`] runs a process again after the last delivery before it calls the
+/// run stuck. Each run pauses at its first drained boundary.
+const RUNS_TO_END: usize = 64;
+
 /// How many crash points the store of [`a_run_recovered_from_a_checkpoint_answers_as_one_run`] lets
 /// pass before it makes their batches durable ([`Durable`]).
 const LAG: usize = 3;
@@ -4242,7 +4264,8 @@ struct Crashed;
 
 /// How a recovery test's store makes batches durable: a held commit thread
 /// ([`CheckpointCommitter::held`](crate::interpreter::durability::CheckpointCommitter::held)) over
-/// `storage`, which the test lets commit after every `lag`-th crash point ([`TestStore`]).
+/// `storage`, which the test lets commit after every `lag`-th crash point ([`TestStore`]). A
+/// writer's step that waits for a batch lets its commit through at once.
 #[derive(Clone, Copy)]
 struct Durable {
     lag: usize,
@@ -4630,10 +4653,15 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
             written.set_yield_predicate(batches[1].1.clone());
             drop(written);
             delivered.set(2);
-            assert!(
-                !run(&mut observer),
-                "the last delivery's run ends: {source}"
-            );
+            // The run pauses at each drained boundary, so it runs again until it ends.
+            let mut pauses = 0;
+            while run(&mut observer) {
+                pauses += 1;
+                assert!(
+                    pauses < RUNS_TO_END,
+                    "the last delivery's run ends: {source}"
+                );
+            }
         }));
         match (crashed, crash) {
             (Ok(()), None) => observer.store.flush(),
@@ -4711,10 +4739,14 @@ fn recovers(run: &Run<'_>, durable: Durable, crash: Option<Crash>) -> Option<usi
         written.set_yield_predicate(batches[1].1.clone());
         drop(written);
     }
-    assert!(
-        matches!(run(), Ended::Done(_)),
-        "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
-    );
+    let mut pauses = 0;
+    while !matches!(run(), Ended::Done(_)) {
+        pauses += 1;
+        assert!(
+            pauses < RUNS_TO_END,
+            "the recovered run ends after the last delivery: {source}, crash after {crash:?}"
+        );
+    }
     observer.settle();
     let holding = observer.durable_run.holding();
     assert_eq!(

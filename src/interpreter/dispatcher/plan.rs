@@ -273,6 +273,8 @@ pub trait RunObserver {
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
+    ///
+    /// A durable run's observer steps here (`DurableRun::step`).
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
     /// The coordinator has run a top-level package or finish. It holds no operator, though a
     /// worker may, and a loop's or a transaction's open request may be open. A durable run

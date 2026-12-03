@@ -1895,9 +1895,14 @@ pub enum ReaderEvent<'a> {
     /// whatever the other readers have released. The transaction writer acknowledges the drive's
     /// attempt whose decision committed (`TransactWriterProducer::ack_through`), and the drive
     /// finishes the attempt's item there, while its row stays until every reader releases it.
-    /// The store acknowledges a commit as it makes it. The fan-out forwards it with its shared
+    /// The store acknowledges a commit as it makes it, or, where a durable run gates it, as it
+    /// publishes it (`CommitProducer::publish_through`). The fan-out forwards it with its shared
     /// state read-locked.
     Acknowledged(&'a TileGuard),
+    /// A gated transaction store has committed this writer's decision for the source position
+    /// named, and acknowledges it once a durable record holds the commit
+    /// (`CommitProducer::commit_ready`). Forwarded as [`Acknowledged`](Self::Acknowledged) is.
+    CommitPending(&'a crate::interpreter::Position),
 }
 
 /// A loop's or a transaction's drive, as a durable run restores it
@@ -2121,11 +2126,27 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
         self.entry_placement(input).into_iter().collect()
     }
 
-    /// Whether this breaker's releases to its inputs are acknowledgements that its inputs need in
-    /// order to go on within one step: the commit operator's release to a writer acknowledges its
-    /// commit, and a writer's release to its driver finishes a position (`docs/durability.md`,
-    /// "Checkpoints"). A durable run gates no input of such a breaker.
+    /// Whether this breaker's releases to its inputs are acknowledgements that its inputs wait for
+    /// to go on: the commit operator's release to a writer acknowledges its commit, and a writer's
+    /// release to its driver finishes a position (`docs/durability.md`, "Checkpoints"). A durable
+    /// run gates no input of such a breaker, since a gate would hold the release for a further
+    /// step.
     fn releases_acknowledge(&self) -> bool {
+        false
+    }
+
+    /// Whether this breaker publishes commits and has no publication gate
+    /// ([`gate_publication`](Self::gate_publication)). `false` for a breaker that publishes no
+    /// commits.
+    fn publishes_ungated(&self) -> bool {
+        false
+    }
+
+    /// Gate this breaker's publication, where it publishes commits: from now on it publishes a
+    /// commit only once the store's record that holds it is durable, when the committing writer has
+    /// waited for that record (`CommitProducer::publish_through`). Answers whether it gated one: a
+    /// breaker that publishes no commits answers `false`.
+    fn gate_publication(&self) -> bool {
         false
     }
 }

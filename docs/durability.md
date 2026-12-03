@@ -1025,12 +1025,14 @@ opens once, and every batch it takes carries the fence its open answered. A late
 storage replaces the fence, and the committer then refuses every batch of the earlier open.
 
 The committer writes to a `CheckpointStorage`. Its `write` queues the batch and returns, so no
-operation waits for storage. Its thread takes every batch queued since its last commit, commits them
-to the storage in one commit, and then advances `durable_through`. The storage on disk is a
-`RedbStorage`: a redb file that keeps the latest record of each key and commits each group in one
-write transaction with immediate durability. redb locks the file for the process that opens it, so
-the fence excludes only a `CheckpointCommitter` whose storage another `CheckpointCommitter` in the
-same process opened later.
+operation waits for storage. The commit thread commits when a caller waits for a batch to become
+durable, or once the oldest queued batch has waited `COMMIT_INTERVAL` (10 ms). It then takes every
+batch queued since its last commit, commits them to the storage in one commit, and advances
+`durable_through`. So every batch becomes durable within the interval, whether or not the run's
+coordinator steps. The storage on disk is a `RedbStorage`: a redb file that keeps the latest record
+of each key and commits the batches of one commit in one write transaction with immediate
+durability. redb locks the file for the process that opens it, so the fence excludes only a
+`CheckpointCommitter` whose storage another `CheckpointCommitter` in the same process opened later.
 
 ##### Release gates
 
@@ -1043,10 +1045,10 @@ own released region through `reclaimed_guard`, so no producer passes a held regi
 Only a holder's reclaim waits for a gate. The one producer whose progress waits on a reclaim, a
 transaction drive, has no gate.
 
-Only the run's start installs a gate. A run subscribes each producer while its program compiles,
-and a durable run refuses a reload, so it creates no holder after its start. The run's step asserts
-that every holder it reaches has a gate (`assert_gated_at_start` in
-`src/interpreter/durability/mod.rs`).
+Only the run's start installs a gate, the publication gates of its transaction stores included. A
+run subscribes each producer while its program compiles, and a durable run refuses a reload, so it
+creates no holder and no store after its start. The run's step asserts that every holder and store
+it reaches has a gate (`assert_gated_at_start` in `src/interpreter/durability/mod.rs`).
 
 ##### Records and tokens
 
@@ -1093,16 +1095,44 @@ shared handle or the store cell, has calls that run as no operation of its own, 
 it at every end. A debug build compares a fresh copy of each skipped member with its latest
 record.
 
+##### Publishing a commit
+
+A durable run gates each transaction store's publication (`BreakingProducer::gate_publication`). The
+store publishes a commit only once the store's record of the commit is durable: the frontier, the
+values, and every feed inside the transaction, which leaves as a tap on the commit record ([Outputs
+are keyed](#outputs-are-keyed)). It acknowledges the commit to its writer when it publishes it, so
+the drive finishes the item, and releases it from its source, only once the commit is durable. That
+is the order [Checkpoints](#checkpoints) sets for the commit operator's acknowledgement, with the
+store's group batch in the place of the decision's entry, since a run keeps no observation log.
+
+A proposal reads the published frontier, and the engine decides it against every commit, so it goes
+stale where an unpublished commit wrote a key it read. The store tells the writer when it commits a
+decision (`ReaderEvent::CommitPending`), and the writer decides none of the attempts the drive
+emits for that item before the acknowledgement. A decision the writer took before the notice is a
+duplicate, and the store folds it into the pending acknowledgement. The store's record holds the
+commits it has not acknowledged, so a crash between a commit and its acknowledgement keeps the
+commit, and the recovered store acknowledges it once it publishes it.
+
+A writer's step that leaves a commit unpublished waits until the store's record is durable, then
+publishes through the tick its borrow decided (`WriterPhase::publish_durable`). The wait is outside
+every borrow of the store, and blocks the step's worker until the commit thread commits the record.
+The writer's batch is queued before the wait, and the wait commits at once every batch queued since
+the last commit, so the batches the writer's step wrote before its own go out with it in one storage
+commit. The redb storage makes that commit durable with one fsync. The batches queued after the
+wait, such as the store's record of the publication, go out with the next writer's wait or once they
+have waited the commit interval.
+
+A store that publishes more wakes its writers and pushes what it states complete to its readers. A
+writer whose final attempt leaves a commit unacknowledged, or a stale item that only a commit not
+yet published can unblock, waits for the store to publish (`WriterPhase::AwaitingPublication`). The
+same step waits, publishes, and queues the final attempt again, so a run ends only once every commit
+is durable.
+
 A holder that only the commit operator's and a transaction writer's releases reach has no gate.
 Those releases acknowledge a commit and finish a position, which a gate would delay until the run's
-next step. The drive finishes an item on the writer's acknowledgement (`ReaderEvent::Acknowledged`)
-rather than once the body has also released the attempt's row. The commit, the acknowledgement and
-the drive's finish are operations of the store's group, so the group's batch holds the commit
-operator's record with the writer's and the drive's, and a crash keeps a commit exactly when it
-keeps their records of it. The prototype has no observation log, and the group's batch takes the
-place of the decision's entry. The drive holds no gate either: reclaiming a row releases nothing
-upstream, and a recovered drive emits an attempt again for every item it has not finished, so a
-reader whose durable record needs a reclaimed row reads it again.
+next step. The drive holds no gate either: reclaiming a row releases nothing upstream, and a
+recovered drive emits an attempt again for every item it has not finished, so a reader whose durable
+record needs a reclaimed row reads it again.
 
 ##### Recovery
 
@@ -1128,14 +1158,12 @@ runs programs over a live source through an observer that steps the run at each 
 (`Persisting`). A crash point is a package or a finish that the coordinator runs, or a drained
 boundary. The store is a `CheckpointCommitter` whose thread holds the queued batches
 (`CheckpointCommitter::held`). The test runs each case twice: once committing them at every crash
-point, and once at every third. A crash keeps what the storage has committed. The test recovers
-after a crash at a sample of the crash points that ends at a run's last step, and at every crash
-point with `CAMBRA_EVERY_CRASH_POINT=1`. It also crashes with each prefix of the queued batches
-committed. The storage is in memory. With every row in one pull, a retaining source and one worker,
-the test also runs each program over a `RedbStorage`, and the recovered process opens a copy of the
-file taken at the crash point. A loop's store's release of its body stops at the drive's gate, so
-the drive reclaims an emitted row only once a durable checkpoint of the store holds the decision the
-row fed.
+point, and once at every third. A writer's step that waits for a batch commits the queue at once. A
+crash keeps what the storage has committed. The test recovers after a crash at a sample of the crash
+points that ends at a run's last step, and at every crash point with `CAMBRA_EVERY_CRASH_POINT=1`.
+It also crashes with each prefix of the queued batches committed. The storage is in memory. With
+every row in one pull, a retaining source and one worker, the test also runs each program over a
+`RedbStorage`, and the recovered process opens a copy of the file taken at the crash point.
 
 ### Sinks persist their release
 
