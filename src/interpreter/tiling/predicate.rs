@@ -865,14 +865,22 @@ impl Predicate {
             (Predicate::Union { tags: ps, rest: pr }, Predicate::Union { tags: qs, rest: qr }) => {
                 Predicate::zip_tags((ps, *pr), (qs, *qr), Predicate::union)
             }
-            // Two componentwise predicates join into one where they agree on every component but
-            // one; otherwise the join is the two of them, which is what `Or` is for.
-            (a, b) => match Componentwise::of(a, b) {
-                Some((shape, first, second)) => shape
-                    .join(&first, &second)
-                    .unwrap_or_else(|| Predicate::flatten_or(vec![a.clone(), b.clone()])),
-                None => panic!("Cannot union incompatible predicates: {self:?} and {other:?}"),
-            },
+            (Predicate::Record(_), Predicate::Record(_))
+            | (Predicate::Qualified { .. }, _)
+            | (_, Predicate::Qualified { .. }) => {
+                if let Some(merged) = join(self, other) {
+                    return merged;
+                }
+                // The pair cannot merge. Keep the covering arm if there is one.
+                if self.subsumes(other) {
+                    self.clone()
+                } else if other.subsumes(self) {
+                    other.clone()
+                } else {
+                    Predicate::Or(vec![self.clone(), other.clone()])
+                }
+            }
+            _ => panic!("Cannot union incompatible predicates: {self:?} and {other:?}"),
         }
     }
 
@@ -3072,6 +3080,25 @@ mod tests {
             ),
         ]));
         assert_eq!(grouped, expected);
+    }
+
+    #[test]
+    fn direct_union_checks_containment_when_two_record_fields_differ() {
+        let broad = record_pred(&[
+            ("x", uint_intervals(&[1, 2])),
+            ("y", uint_intervals(&[3, 4])),
+        ]);
+        let inside = record_pred(&[("x", uint_intervals(&[1])), ("y", uint_intervals(&[3]))]);
+        assert_eq!(broad.union(&inside), broad);
+        assert_eq!(inside.union(&broad), broad);
+
+        let crossing = record_pred(&[("x", uint_intervals(&[1])), ("y", uint_intervals(&[3, 5]))]);
+        for (left, right) in [(&broad, &crossing), (&crossing, &broad)] {
+            assert_eq!(
+                left.union(right),
+                Predicate::Or(vec![left.clone(), right.clone()])
+            );
+        }
     }
 
     #[test]
