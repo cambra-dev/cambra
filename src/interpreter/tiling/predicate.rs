@@ -297,6 +297,9 @@ impl Predicate {
     /// variants.  Returns the single element directly when `arms` has length
     /// one to avoid gratuitous wrapping.
     pub fn flatten_or(arms: Vec<Predicate>) -> Predicate {
+        Self::normalize_union(arms, false)
+    }
+    fn normalize_union(arms: Vec<Predicate>, disjoint: bool) -> Predicate {
         let mut flat = Vec::with_capacity(arms.len());
         for arm in arms {
             match arm {
@@ -322,6 +325,13 @@ impl Predicate {
                 arm = merged;
             }
             joined.insert(slot.min(joined.len()), arm);
+        }
+        if disjoint {
+            return if joined.len() == 1 {
+                joined.pop().unwrap()
+            } else {
+                Predicate::Or(joined)
+            };
         }
         let flat = joined;
         // Drop any arm that is subsumed by another arm in the list.
@@ -1451,6 +1461,10 @@ impl Predicate {
                             .collect();
                         groups.entry(key).or_default().push(row);
                     }
+                    let unique_last = groups.len() > 1 && {
+                        let mut seen = std::collections::HashSet::with_capacity(len);
+                        (0..len).all(|row| seen.insert(last_column.index_at(row)))
+                    };
                     let mut groups: Vec<_> = groups.into_iter().collect();
                     groups.sort_unstable_by_key(|(_, rows)| rows[0]);
                     let arms = groups
@@ -1466,7 +1480,10 @@ impl Predicate {
                             Predicate::Record(arm)
                         })
                         .collect();
-                    return Predicate::flatten_or(arms);
+                    if unique_last {
+                        return Predicate::Or(arms);
+                    }
+                    return Predicate::normalize_union(arms, true);
                 }
                 // Records have no interval spelling, so the set is one point per row,
                 // which `flatten_or` joins where the rows fill one componentwise predicate.
@@ -2944,6 +2961,33 @@ mod tests {
                     observed.iter().any(|v| v & mask == candidate),
                     "width={width}, key={candidate}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_group_optimization_keeps_sparse_pairs_and_mergeable_rectangles() {
+        for mask in 1u32..(1 << 9) {
+            let present = |a: u64, b: u64| mask & (1 << (3 * a + b)) != 0;
+            let (mut aa, mut bb) = (Vec::new(), Vec::new());
+            for n in (0..9).rev() {
+                let (a, b) = (n % 3, n / 3);
+                if present(a, b) {
+                    aa.push(a);
+                    bb.push(b);
+                }
+            }
+            aa.push(aa[0]);
+            bb.push(bb[0]);
+            let p = Predicate::from_column_value(&pairs(&aa, &bb));
+            for a in 0..3 {
+                for b in 0..3 {
+                    assert_eq!(p.contains(&pairs(&[a], &[b]).index_at(0)), present(a, b));
+                }
+            }
+            // All nine cells can still coalesce into one rectangle.
+            if mask == 511 {
+                assert_eq!(arm_count(&p), 1);
             }
         }
     }
