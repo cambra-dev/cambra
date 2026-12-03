@@ -1771,24 +1771,29 @@ impl TileProducer for MapResultWithSourceProducer {
                 .unwrap()
                 .reclaim(&self.obsolete_guard(), &Predicate::False);
         }
-        let fields = &self.fields;
         let values_at = CurryLevel::values_of(self.input.tiling());
-        let rows = values_at.enclosing().map(|level| {
-            input_tile
-                .paths_at(level)
-                .iter()
-                .fold(Predicate::False, |rows, path| {
-                    rows.union(&Predicate::exactly(path))
-                })
-        });
-        let mut tile = process_tile_result(self.tiling(), input_tile, move |codomain| {
-            source.get_fields(codomain, fields)
-        });
-        if let Some(rows) = rows {
-            tile.values_at_mut(values_at)
-                .map_level_predicates(&mut |depth, pred| pred.qualified_by(&rows, depth));
+        let keys = std::mem::replace(
+            input_tile.values_at_mut(values_at),
+            Tile::Scalar(ColumnValue::Units(0)),
+        );
+        let mut values = column_value_to_tile(
+            source.get_fields(keys, &self.fields),
+            self.tiling().values_at(values_at),
+        );
+        if let Some(level) = values_at.enclosing() {
+            // A source's nested completion applies only to the rows in this read.
+            // Flat values have no level statements; an empty group may still state completion.
+            let mut rows = None;
+            values.map_level_predicates(&mut |depth, pred| {
+                if pred.is_false() {
+                    return Predicate::False;
+                }
+                let rows = rows.get_or_insert_with(|| input_tile.paths_predicate(level));
+                pred.qualified_by(rows, depth)
+            });
         }
-        tile
+        *input_tile.values_at_mut(values_at) = values;
+        input_tile
     }
 
     fn release_impl(&self, _obsolete_guard: TileGuard) {
@@ -4073,6 +4078,62 @@ mod source_projection_tests {
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn an_empty_source_collection_closes_only_beneath_the_fetched_parent() {
+        use crate::ccl::Type;
+        let uint = Extent::Base(BaseType::UInt);
+        let ty = Type::Base(BaseType::UInt);
+        let orders = Extent::Function {
+            domain: Box::new(uint.clone()),
+            codomain: Box::new(uint.clone()),
+        };
+        let source =
+            TestDataSource::new("orders", Type::data_fun(ty.clone(), ty), orders.clone()).runtime();
+        source
+            .write()
+            .unwrap()
+            .add_data(&[(Value::UInt(0), Value::Function(vec![]))]);
+
+        // Both parents refer to source row 0. Only customer 7 is in this read.
+        let positions = Tile::data_function(
+            Tile::from_uints(vec![7, 9]),
+            Box::new(Tile::from_uints(vec![0, 0])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _, _) = ProjectionSpy::new(
+            positions,
+            Tiling::data_function(uint.clone(), Tiling::cells(uint.clone())),
+        );
+        let out = Tiling::data_function(uint, Tiling::from_extent(&orders));
+        let mut read = MapResultWithSourceProducer::new(
+            ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &out),
+            Box::new(input),
+            source,
+            vec![],
+            None,
+        );
+        let answer = read.read_in_pipeline(keys_between(7, 7));
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = answer
+        else {
+            panic!("expected customer rows")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![7]));
+        let Tile::DataFunction {
+            domain,
+            domain_predicate,
+            ..
+        } = *codomain
+        else {
+            panic!("expected orders")
+        };
+        assert!(domain.is_empty());
+        assert!(domain_predicate.within(&[Value::UInt(7)], 0).is_true());
+        assert!(domain_predicate.within(&[Value::UInt(9)], 0).is_false());
     }
 
     #[test]
