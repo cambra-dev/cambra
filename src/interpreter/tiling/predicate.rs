@@ -3,7 +3,7 @@
 
 use smol_str::SmolStr;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use bit_set::BitSet;
@@ -214,6 +214,90 @@ impl NormalizingUnion {
     }
 }
 
+#[derive(Clone, Copy)]
+enum KeyOperation {
+    Union,
+    Intersect,
+    Minus,
+}
+
+/// Try set membership when the operands enumerate individual record keys.
+fn record_key_operation<'a>(
+    left: &'a Predicate,
+    right: &'a Predicate,
+    op: KeyOperation,
+) -> Option<Predicate> {
+    use Predicate::{Or, Record};
+    let (left, right) = match (left, right) {
+        (Or(a), Or(b)) => (a.as_slice(), b.as_slice()),
+        (Or(a), Record(_)) => (a.as_slice(), std::slice::from_ref(right)),
+        (Record(_), Or(b)) => (std::slice::from_ref(left), b.as_slice()),
+        _ => return None,
+    };
+    let sample = if left.len() <= right.len() {
+        left
+    } else {
+        right
+    };
+    let Record(schema) = sample.first()? else {
+        return None;
+    };
+    // Use the same field order on both sides, independent of the maps' iteration order.
+    let fields: Vec<_> = schema
+        .iter()
+        .map(|(name, p)| Some((name, std::mem::discriminant(p.single_key_value()?))))
+        .collect::<Option<_>>()?;
+    let key = |arm: &'a Predicate| -> Option<Vec<&'a Value>> {
+        let Record(record) = arm else { return None };
+        if record.len() != fields.len() {
+            return None;
+        }
+        fields
+            .iter()
+            .map(|(name, kind)| {
+                let value = record.get(*name)?.single_key_value()?;
+                (std::mem::discriminant(value) == *kind).then_some(value)
+            })
+            .collect()
+    };
+
+    match op {
+        KeyOperation::Union => {
+            let mut keys = HashSet::with_capacity(left.len() + right.len());
+            let mut arms = Vec::new();
+            for arm in left.iter().chain(right) {
+                if keys.insert(key(arm)?) {
+                    arms.push(arm);
+                }
+            }
+            // Two different points can merge exactly when dropping one field makes them
+            // equal. If any can merge, give normalization the surviving points in input order.
+            let mergeable = (0..fields.len()).any(|i| {
+                let mut projections = HashSet::with_capacity(keys.len());
+                keys.iter()
+                    .any(|k| !projections.insert((&k[..i], &k[i + 1..])))
+            });
+            let kept = arms.into_iter().cloned().collect();
+            Some(if mergeable {
+                Predicate::union_disjoint_arms(kept)
+            } else {
+                Predicate::from_normalized_arms(kept)
+            })
+        }
+        KeyOperation::Intersect | KeyOperation::Minus => {
+            let right_keys = right.iter().map(key).collect::<Option<HashSet<_>>>()?;
+            let mut kept = Vec::new();
+            for arm in left {
+                if right_keys.contains(&key(arm)?) == matches!(op, KeyOperation::Intersect) {
+                    kept.push(arm.clone());
+                }
+            }
+            // These are a subset of the left operand's already normalized arms.
+            Some(Predicate::from_normalized_arms(kept))
+        }
+    }
+}
+
 /// A region of values or paths used for completeness and release.
 ///
 /// [`intervals`](Self::intervals) and [`flatten_or`](Self::flatten_or) build normalized
@@ -344,6 +428,46 @@ impl Predicate {
             Predicate::False
         } else {
             Predicate::flatten_or(arms)
+        }
+    }
+
+    /// Reassemble surviving arms whose pairwise normalization is already known.
+    fn from_normalized_arms(mut arms: Vec<Predicate>) -> Predicate {
+        match arms.len() {
+            0 => Predicate::False,
+            1 => arms.pop().unwrap(),
+            _ => Predicate::Or(arms),
+        }
+    }
+
+    fn union_disjoint_arms(arms: Vec<Predicate>) -> Predicate {
+        let mut union = NormalizingUnion::default();
+        for arm in arms {
+            union.insert(arm, true);
+        }
+        Self::from_normalized_arms(union.arms.into_iter().flatten().collect())
+    }
+
+    /// The scalar value of a point. A half-bounded interval can also be the
+    /// canonical spelling of a point at the boundary of its type.
+    fn single_key_value(&self) -> Option<&Value> {
+        let Predicate::Intervals(set) = self else {
+            return None;
+        };
+        let [run] = set.intervals().as_slice() else {
+            return None;
+        };
+        match (run.left(), run.right()) {
+            (Some(lo), Some(hi))
+                if lo.is_closed() && hi.is_closed() && lo.value() == hi.value() =>
+            {
+                Some(lo.value())
+            }
+            (None, Some(end)) | (Some(end), None) if end.is_closed() => {
+                let v = end.value();
+                (Predicate::point(v.clone()) == *self).then_some(v)
+            }
+            _ => None,
         }
     }
 
@@ -621,6 +745,9 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
     pub fn intersect(&self, other: &Predicate) -> Predicate {
+        if let Some(result) = record_key_operation(self, other, KeyOperation::Intersect) {
+            return result;
+        }
         match (self, other) {
             // True is the universal predicate: identity under intersection.
             (Predicate::True, p) | (p, Predicate::True) => p.clone(),
@@ -648,6 +775,9 @@ impl Predicate {
     ///
     /// `self ∖ other = { x | x ∈ self ∧ x ∉ other }`
     pub fn minus(&self, other: &Predicate) -> Predicate {
+        if let Some(result) = record_key_operation(self, other, KeyOperation::Minus) {
+            return result;
+        }
         match (self, other) {
             // p ∖ ∅ = p
             (s, o) if o.is_false() => s.clone(),
@@ -694,6 +824,9 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by either `self` or `other`.
     pub fn union(&self, other: &Predicate) -> Predicate {
+        if let Some(result) = record_key_operation(self, other, KeyOperation::Union) {
+            return result;
+        }
         match (self, other) {
             // True is the universal predicate: annihilator under union.
             (Predicate::True, _) | (_, Predicate::True) => Predicate::True,
@@ -1503,7 +1636,7 @@ impl Predicate {
                         )
                     })
                     .collect();
-                Predicate::flatten_or(arms)
+                Predicate::union_disjoint_arms(arms)
             }
             // Union domains: build one predicate per variant, tracking tags separately.
             Tile::Union(arms) => {
@@ -2982,6 +3115,183 @@ mod tests {
             ("seen".into(), Value::Bool(true)),
         ]));
         assert!(!p.contains(&missing));
+    }
+
+    #[test]
+    fn disjoint_record_prefixes_join_when_their_last_fields_match() {
+        let grouped = Predicate::from_column_value(&pairs(
+            &[7, 9, 7, 13, 9, 13],
+            &[101, 103, 103, 101, 101, 103],
+        ));
+        let expected = Predicate::record(HashMap::from([
+            (
+                "_0".into(),
+                Predicate::from_column_value(&Tile::from_uints(vec![7, 9, 13])),
+            ),
+            (
+                "_1".into(),
+                Predicate::from_column_value(&Tile::from_uints(vec![101, 103])),
+            ),
+        ]));
+        assert_eq!(grouped, expected);
+    }
+
+    #[test]
+    fn direct_union_checks_containment_when_two_record_fields_differ() {
+        let broad = record_pred(&[
+            ("x", uint_intervals(&[1, 2])),
+            ("y", uint_intervals(&[3, 4])),
+        ]);
+        let inside = record_pred(&[("x", uint_intervals(&[1])), ("y", uint_intervals(&[3]))]);
+        assert_eq!(broad.union(&inside), broad);
+        assert_eq!(inside.union(&broad), broad);
+
+        let crossing = record_pred(&[("x", uint_intervals(&[1])), ("y", uint_intervals(&[3, 5]))]);
+        for (left, right) in [(&broad, &crossing), (&crossing, &broad)] {
+            assert_eq!(
+                left.union(right),
+                Predicate::Or(vec![left.clone(), right.clone()])
+            );
+        }
+    }
+
+    #[test]
+    fn union_of_record_points_merges_disjoint_prefixes_and_keeps_holes() {
+        let keys = |xs, ys| Predicate::from_column_value(&pairs(xs, ys));
+        let left = keys(&[7, 11], &[101, 103]);
+        let right = keys(&[9, 11], &[101, 103]);
+        let joined = left.union(&right);
+        assert_eq!(arm_count(&joined), 2);
+        for customer in [7, 9, 11] {
+            for order in [101, 103] {
+                assert_eq!(
+                    joined.contains(&pair(customer, order)),
+                    matches!((customer, order), (7 | 9, 101) | (11, 103))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersecting_a_union_retains_whole_arms_on_either_side() {
+        let rows = Predicate::from_column_value(&pairs(&[7, 9, 11], &[2, 4, 6]));
+        for customers in [vec![13], vec![9], vec![7, 11], vec![7, 9, 11]] {
+            let orders = [2, 4, 6];
+            let survivors: Vec<_> = [7, 9, 11]
+                .into_iter()
+                .zip(orders)
+                .filter(|(customer, _)| customers.contains(customer))
+                .collect();
+            let (xs, ys): (Vec<_>, Vec<_>) = survivors.into_iter().unzip();
+            let expected = Predicate::from_column_value(&pairs(&xs, &ys));
+            let mask = Predicate::record(HashMap::from([
+                (
+                    "_0".into(),
+                    Predicate::from_column_value(&Tile::from_uints(customers)),
+                ),
+                ("_1".into(), Predicate::True),
+            ]));
+            assert_eq!(rows.intersect(&mask), expected);
+            assert_eq!(mask.intersect(&rows), expected);
+        }
+    }
+
+    #[test]
+    fn intersecting_clipped_arms_joins_their_common_field() {
+        let rows = Predicate::from_column_value(&pairs(&[7, 7, 9, 9], &[4, 5, 4, 6]));
+        assert_eq!(arm_count(&rows), 2);
+        let mask = Predicate::record(HashMap::from([
+            ("_0".into(), Predicate::True),
+            ("_1".into(), Predicate::point(Value::UInt(4))),
+        ]));
+        let expected = Predicate::from_column_value(&pairs(&[7, 9], &[4, 4]));
+        assert!(matches!(expected, Predicate::Record(_)));
+        assert_eq!(rows.intersect(&mask), expected);
+        assert_eq!(mask.intersect(&rows), expected);
+    }
+
+    #[test]
+    fn exact_record_membership_keeps_holes_at_any_width() {
+        // The extra fields are constant. The parity bit makes every two valid
+        // four-bit rows differ in at least two positions, though each field repeats.
+        for width in [4, 7, 12] {
+            let row = |bits: u8| {
+                Value::Record(
+                    (0..width)
+                        .map(|i| {
+                            let v = match i {
+                                0 => Value::Bool(bits & 1 != 0),
+                                1 => Value::String(if bits & 2 == 0 { "" } else { "day" }.into()),
+                                2 => Value::UInt(if bits & 4 == 0 { 0 } else { u64::MAX }),
+                                3 => Value::Int(if bits & 8 == 0 { i64::MIN } else { i64::MAX }),
+                                _ => Value::UInt(i as u64),
+                            };
+                            (format!("field_{i}").into(), v)
+                        })
+                        .collect(),
+                )
+            };
+            let keys = |range: std::ops::Range<u8>| {
+                Predicate::union_all(
+                    range
+                        .filter(|n| n.count_ones() % 2 == 0)
+                        .map(|n| Predicate::point(row(n)))
+                        .collect(),
+                )
+            };
+            let left = keys(0..12);
+            let right = keys(5..16);
+            for (op, result) in [
+                (KeyOperation::Union, left.union(&right)),
+                (KeyOperation::Intersect, left.intersect(&right)),
+                (KeyOperation::Minus, left.minus(&right)),
+            ] {
+                assert!(record_key_operation(&left, &right, op).is_some());
+                for n in 0u8..16 {
+                    let a = n < 12 && n.count_ones() % 2 == 0;
+                    let b = n >= 5 && n.count_ones() % 2 == 0;
+                    let expected = match op {
+                        KeyOperation::Union => a || b,
+                        KeyOperation::Intersect => a && b,
+                        KeyOperation::Minus => a && !b,
+                    };
+                    assert_eq!(
+                        result.contains(&row(n)),
+                        expected,
+                        "width={width}, bits={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_record_union_normalizes_a_new_mergeable_neighbor() {
+        let row = |customer, day, order| {
+            Value::Record(
+                [
+                    ("customer".into(), Value::UInt(customer)),
+                    ("day".into(), Value::UInt(day)),
+                    ("order".into(), Value::UInt(order)),
+                ]
+                .into(),
+            )
+        };
+        let a = Predicate::point(row(7, 1, 10));
+        let b = Predicate::point(row(7, 2, 11));
+        let c = Predicate::point(row(7, 1, 11));
+        let left = a.union(&b);
+        let out = record_key_operation(&left, &c, KeyOperation::Union).unwrap();
+        assert_eq!(arm_count(&out), 2);
+        assert!(
+            out.contains(&row(7, 1, 10))
+                && out.contains(&row(7, 1, 11))
+                && out.contains(&row(7, 2, 11))
+        );
+        assert!(!out.contains(&row(7, 2, 10)));
+        assert!(record_key_operation(&out, &left, KeyOperation::Minus).is_none());
+        let difference = out.minus(&left);
+        assert!(difference.contains(&row(7, 1, 11)) && !difference.contains(&row(7, 1, 10)));
     }
 
     #[test]
