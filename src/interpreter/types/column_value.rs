@@ -226,6 +226,11 @@ pub(super) fn field_slot(missing: Option<&bit_set::BitSet>, row: usize) -> Optio
     }
 }
 
+pub(super) fn union_row(arms: &TagMap<UnionArm>, row: usize) -> Option<(&FieldKey, &Tile, usize)> {
+    arms.iter()
+        .find_map(|(tag, arm)| arm.slot_of(row).map(|slot| (tag, &arm.tile, slot)))
+}
+
 impl Tile {
     pub fn len(&self) -> usize {
         self.rows()
@@ -277,10 +282,9 @@ impl Tile {
                             .is_some_and(|(column, slot)| column.has_value_at(slot))
                     })
             }
-            Tile::Union(arms) => arms.values().any(|arm| {
-                arm.slot_of(row)
-                    .is_some_and(|slot| arm.values().has_value_at(slot))
-            }),
+            Tile::Union(arms) => {
+                union_row(arms, row).is_some_and(|(_, payload, slot)| payload.has_value_at(slot))
+            }
             Tile::Scalar(column) => row < column.len(),
             _ => false,
         }
@@ -306,12 +310,10 @@ impl Tile {
                 Some(Value::Record(row))
             }
             Tile::Union(arms) => {
-                let (tag, arm, slot) = arms
-                    .iter()
-                    .find_map(|(tag, arm)| arm.slot_of(i).map(|slot| (tag, arm, slot)))?;
+                let (tag, payload, slot) = union_row(arms, i)?;
                 Some(Value::Union {
                     tag: tag.clone(),
-                    inner: Box::new(arm.values().value_at(slot)?),
+                    inner: Box::new(payload.value_at(slot)?),
                 })
             }
             _ => None,

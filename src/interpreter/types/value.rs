@@ -68,12 +68,11 @@ impl ValueOrder {
             }),
             (ValueOrder::Fields(fields), Value::Record(x), Value::Record(y)) => {
                 for (name, order) in fields {
-                    let field = |r: &HashMap<SmolStr, Value>| {
-                        r.get(name)
-                            .unwrap_or_else(|| panic!("an ordered product has its field `{name}`"))
-                            .clone()
-                    };
-                    match order.compare(&field(x), &field(y)) {
+                    let missing = || panic!("an ordered product has its field `{name}`");
+                    match order.compare(
+                        x.get(name).unwrap_or_else(missing),
+                        y.get(name).unwrap_or_else(missing),
+                    ) {
                         Ordering::Equal => continue,
                         unequal => return unequal,
                     }
