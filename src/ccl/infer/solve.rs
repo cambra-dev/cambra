@@ -2718,7 +2718,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         }
         TypedExprNode::UnaryOp(_, inner, _) => coalesce_node(solver, inner, level, ctx),
         TypedExprNode::Borrow(place) => {
-            for key in place.indices_mut() {
+            for key in place.operands_mut() {
                 coalesce_node(solver, key, level, ctx);
             }
             if let Some(root_ty) = &mut place.root_ty {
@@ -3091,8 +3091,17 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // (`collect_type_errors`, [`Strictness`]), so it surfaces only once a later phase
         // reads the slot and puts the type somewhere reachable.
         TypedExprNode::MutWrite { place, value } => {
-            for key in place.indices_mut() {
+            for key in place.operands_mut() {
                 coalesce_node(solver, key, level, ctx);
+            }
+            if let Some(root_ty) = &mut place.root_ty {
+                resolve_binder_slot(
+                    solver,
+                    root_ty,
+                    || format!("write to `{}`", place.root),
+                    level,
+                    ctx,
+                );
             }
             coalesce_node(solver, value, level, ctx);
         }

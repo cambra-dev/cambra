@@ -4889,6 +4889,17 @@ impl Type {
         }
     }
 
+    /// The content, realm and address type of a reference value.
+    pub(crate) fn reference_parts(&self) -> Option<(&Type, &Type, &Type)> {
+        let Self::Nominal(decl, args) = self.peel_refinements() else {
+            return None;
+        };
+        let [content, realm, addresses] = args.as_slice() else {
+            return None;
+        };
+        decl.is_std_ref().then_some((content, realm, addresses))
+    }
+
     /// The exact type of an ordinary value read. Mutable variables yield their
     /// value and Feeds yield their collection. Value refinements are retained.
     pub fn read_value_type(&self) -> &Type {
@@ -7055,18 +7066,37 @@ fn cmp_places_modulo_ty_slots(
     b: &crate::ccl::place::Place,
     pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
 ) -> std::cmp::Ordering {
-    use crate::ccl::place::Projection::{Field, Index};
+    use crate::ccl::place::{
+        PlaceRoot,
+        Projection::{Field, Index},
+    };
     use std::cmp::Ordering::{Greater, Less};
-    cmp_paired_refs(pairs, &a.root, &b.root)
-        .then_with(|| a.path.len().cmp(&b.path.len()))
-        .then_with(|| {
-            first_unequal(a.path.iter().zip(&b.path).map(|(x, y)| match (x, y) {
-                (Field { key: x, .. }, Field { key: y, .. }) => x.cmp(y),
-                (Index(x), Index(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
-                (Field { .. }, Index(_)) => Less,
-                (Index(_), Field { .. }) => Greater,
-            }))
-        })
+    match (&a.root, &b.root) {
+        (PlaceRoot::Binding(a), PlaceRoot::Binding(b)) => cmp_paired_refs(pairs, a, b),
+        (
+            PlaceRoot::Reference {
+                operand: a,
+                decl: ad,
+            },
+            PlaceRoot::Reference {
+                operand: b,
+                decl: bd,
+            },
+        ) => ad
+            .term_order(bd)
+            .then_with(|| cmp_term_modulo_ty_slots_go(a, b, pairs)),
+        (PlaceRoot::Binding(_), _) => Less,
+        (_, PlaceRoot::Binding(_)) => Greater,
+    }
+    .then_with(|| a.path.len().cmp(&b.path.len()))
+    .then_with(|| {
+        first_unequal(a.path.iter().zip(&b.path).map(|(x, y)| match (x, y) {
+            (Field { key: x, .. }, Field { key: y, .. }) => x.cmp(y),
+            (Index(x), Index(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+            (Field { .. }, Index(_)) => Less,
+            (Index(_), Field { .. }) => Greater,
+        }))
+    })
 }
 
 /// Recursive worker for [`cmp_term_modulo_ty_slots`].

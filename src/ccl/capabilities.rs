@@ -932,7 +932,10 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
         N::MutWrite { place, .. } => own.causes.iter().any(|effect| {
             effect
                 .footprint()
-                .is_some_and(|access| access.binding() == Some(&place.root))
+                .is_some_and(|access| match place.binding() {
+                    Some(name) => access.binding() == Some(name),
+                    None => access.root_overlaps(&place.footprint()),
+                })
         }),
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
@@ -2353,10 +2356,7 @@ impl Capability {
         Some(match self {
             Capability::Requires(r) => {
                 if let Some(region) = r.footprint() {
-                    Capability::Requires(Requirement::read_region_of(
-                        r.trait_.clone(),
-                        restate(region)?,
-                    ))
+                    self.with_region(restate(region)?)
                 } else if let Some(order) = r.ordering() {
                     Capability::Requires(r.with_ordering(
                         order.positions.clone(),
@@ -2366,9 +2366,8 @@ impl Capability {
                     Capability::Requires(r.clone())
                 }
             }
-            Capability::Causes(Effect::Write(p)) => Capability::Causes(Effect::Write(restate(p)?)),
-            Capability::Causes(Effect::WriteCell(p)) => {
-                Capability::Causes(Effect::WriteCell(restate(p)?))
+            Capability::Causes(Effect::Write(p) | Effect::WriteCell(p)) => {
+                self.with_region(restate(p)?)
             }
             Capability::Causes(e) => Capability::Causes(match e.variable() {
                 None => e.clone(),
@@ -2522,8 +2521,21 @@ impl Capability {
         Some(self.with_region(region))
     }
 
-    pub(crate) fn with_region(&self, region: Footprint) -> Self {
+    pub(crate) fn in_transactional_family(self) -> Self {
         match self {
+            Capability::Requires(r) if r.trait_ == Trait::read() => Capability::Requires(
+                Requirement::read_cell_region(r.footprint().expect("read region").clone()),
+            ),
+            Capability::Causes(Effect::Write(region)) => {
+                Capability::Causes(Effect::WriteCell(region))
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn with_region(&self, region: Footprint) -> Self {
+        let reference = matches!(region.root, crate::ccl::place::FootprintRoot::Cell { .. });
+        let item = match self {
             Capability::Requires(r) => {
                 Capability::Requires(Requirement::read_region_of(r.trait_.clone(), region))
             }
@@ -2532,6 +2544,11 @@ impl Capability {
                 Capability::Causes(Effect::WriteCell(region))
             }
             _ => unreachable!("only read and write capabilities have regions"),
+        };
+        if reference {
+            item.in_transactional_family()
+        } else {
+            item
         }
     }
 

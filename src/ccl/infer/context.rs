@@ -813,7 +813,7 @@ impl Declared {
 
 /// A variable a write or an append hands a value to ([`InferCtx::handed_out`]).
 struct HandedOut {
-    target: Name,
+    target: String,
     ty: Type,
     /// The variables living as long as the target ([`PlaceBinding::outlived_by`]).
     outlived_by: Telescope,
@@ -1530,7 +1530,7 @@ impl InferCtx {
                     return Some(located(
                         InferError::HandsOutAWriter {
                             effect: effect.to_string(),
-                            target: h.target.to_string(),
+                            target: h.target.clone(),
                             appends: h.appends,
                         },
                         h.node,
@@ -1542,7 +1542,7 @@ impl InferCtx {
                     InferError::HandsOutItsVariable {
                         item,
                         every: matches!(capability.item, Capability::Every(_)),
-                        target: h.target.to_string(),
+                        target: h.target.clone(),
                         appends: h.appends,
                     },
                     h.node,
@@ -1917,28 +1917,24 @@ impl InferCtx {
     /// and `WriteCell(x)` for a transactional `x`, whose history belongs to the run rather than
     /// to a scope (`docs/chl-spec.md`, "Discharging requirements and effects").
     fn of_family(&self, item: Capability) -> Capability {
-        let transactional = item
+        let transactional = item.footprint().is_some_and(|region| {
+            matches!(region.root, crate::ccl::place::FootprintRoot::Cell { .. })
+        }) || item
             .variable()
             .and_then(|x| self.places.get(x))
             .is_some_and(|b| b.transaction_domain.is_some());
-        let item = match item {
-            Capability::Causes(Effect::Write(x)) if transactional => {
-                Capability::Causes(Effect::WriteCell(x))
+        if transactional {
+            let item = item.in_transactional_family();
+            if let Some(region) = item.footprint()
+                && let Some(site) = region
+                    .binding()
+                    .and_then(|name| self.root_cell(name))
+                    .and_then(|cell| cell.site.as_ref())
+            {
+                item.with_region(region.at_cell_site(site))
+            } else {
+                item
             }
-            Capability::Requires(r) if transactional && *r.trait_() == Trait::read() => {
-                Capability::Requires(Requirement::read_cell_region(
-                    r.footprint().expect("a read names a region").clone(),
-                ))
-            }
-            item => item,
-        };
-        if let Some(region) = item.footprint()
-            && let Some(site) = region
-                .binding()
-                .and_then(|name| self.root_cell(name))
-                .and_then(|cell| cell.site.as_ref())
-        {
-            item.with_region(region.at_cell_site(site))
         } else {
             item
         }
@@ -4827,17 +4823,22 @@ impl Typing for InferCtx {
         });
     }
 
-    fn note_handed_out(&mut self, target: &Name, ty: &Type, appends: bool) {
-        let Some(binder) = self.places.get(target) else {
-            return;
+    fn note_handed_out(&mut self, target: &crate::ccl::place::Footprint, ty: &Type, appends: bool) {
+        let (target, outlived_by) = if let Some(name) = target.binding() {
+            let Some(binder) = self.places.get(name) else {
+                return;
+            };
+            (name.to_string(), binder.outlived_by.clone())
+        } else {
+            // A reference addresses run-owned storage, whatever site or key it names.
+            (target.to_string(), self.capability_frames[0].outer.clone())
         };
         self.handed_out.push(HandedOut {
-            target: target.clone(),
+            target,
             ty: ty.clone(),
-            outlived_by: binder.outlived_by.clone(),
+            outlived_by,
             appends,
             node: self.current_node_id,
-            // A write at the top level hands nothing past a scope the top level declares in.
             declares: if self.at_top_level() {
                 Declared::default()
             } else {
@@ -5283,6 +5284,19 @@ impl Typing for InferCtx {
         storage: Option<crate::ccl::StorageKind>,
     ) {
         self.bind_capability_name(name, ty, true, storage);
+    }
+
+    fn active_transaction_realm(&self) -> Option<&Type> {
+        for frame in self.node_capabilities.iter().rev() {
+            match &frame.inflow {
+                Inflow::DischargesTransaction(requirement) => {
+                    return requirement.transaction_realm();
+                }
+                Inflow::Closed => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     fn transaction_body<R>(

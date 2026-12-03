@@ -36,7 +36,7 @@ use crate::ccl::infer::solver::traits::{
     Assoc, InstanceHead, InstanceTable, StdTrait, Trait, compares_by_value, offered_head,
 };
 use crate::util::ScopeStack;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Post-inference structural type-check state.
@@ -135,7 +135,7 @@ pub(super) struct CheckCtx {
     facts: Vec<Expr>,
     /// The refinement predicates already typed by [`check_slot_predicates`], by address. A
     /// predicate shared across type slots is one term and is typed once.
-    checked_predicates: HashSet<crate::ccl::ty::PredicateId>,
+    checked_predicates: std::collections::HashSet<crate::ccl::ty::PredicateId>,
     /// The opened copies [`check_slot_predicates`] walked, kept alive for the rest of the
     /// check: `checked_predicates` keys by address, and a copy freed mid-walk lends its
     /// address to a later predicate, which would then be skipped as already checked.
@@ -1101,13 +1101,15 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     let recorded_ty = expr.ty.clone();
     let ty = match &mut expr.node {
         TypedExprNode::Borrow(place) => {
-            let root_ty = place.root_ty.as_deref().unwrap_or(&recorded_ty).clone();
-            let mut root = Expr::preserve(
-                place.occurrence.id(),
-                TypedExprNode::Var(place.root.clone()),
-            )
-            .with_ty(root_ty);
-            let root_ty = ctx.subexpr(&mut root)?;
+            let root_ty = if let Some(name) = place.binding() {
+                let root_ty = place.root_ty.as_deref().unwrap_or(&recorded_ty).clone();
+                let mut root =
+                    Expr::preserve(place.occurrence.id(), TypedExprNode::Var(name.clone()))
+                        .with_ty(root_ty);
+                ctx.subexpr(&mut root)?
+            } else {
+                super::emit::emit_reference_place(place, ctx)?
+            };
             super::emit::loan_type(place, &root_ty, ctx)?
         }
         TypedExprNode::Comprehension { .. } => {
@@ -1315,6 +1317,9 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         // A write checks its value subtree and, for a keyed write, its key: both are
         // ordinary value positions, and the key's type reaches no other slot.
         TypedExprNode::MutWrite { place, value } => {
+            if place.binding().is_none() {
+                super::emit::emit_reference_place(place, ctx)?;
+            }
             for key in place.indices_mut() {
                 ctx.subexpr(key)?;
             }

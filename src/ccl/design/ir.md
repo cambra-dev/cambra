@@ -463,15 +463,18 @@ distinct candidates of a sum and are merged under the sum's bound. See
 ### `Borrow` — a place argument
 
 `Borrow(place)` denotes a call-duration borrow, written `&x`. Both `Borrow` and `MutWrite`
-carry a `Place`, consisting of a root name, its source occurrence, and a path of projections.
-An empty path denotes the whole place. A product projection carries its field key; a collection
-projection carries an ordinary index expression. The index expressions are children in path
-order. The root is a reference to a declaration, not an expression that reads its value.
+carry a `Place`, consisting of a `PlaceRoot`, its source occurrence, and a path of projections.
+An empty path denotes the whole place. A binding root names a declaration without reading its
+value. A reference root evaluates a Ref operand and reaches its cell's content. A field projection
+carries its field key; a collection projection carries an index expression. The reference operand
+and index expressions are its children, the operand first and the indices in path order. They are
+unordered among themselves (`docs/chl-spec.md`, "Ordering within a statement").
 
 `Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
 `ParameterMode` records whether the parameter borrows. Inference checks projected writes and
 loans along the path ([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)).
-The loan carries the root history's type and has the history type of its selected content.
+A cell loan has the ordinary mutable-place type of its selected content and does not carry its
+commit domain. The root type supplies the typed read and the target for substitution.
 Dependent application reads the selected value; the borrow marker is not a value term.
 
 After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place

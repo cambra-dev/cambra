@@ -1,29 +1,31 @@
-//! Resolve reference reads to the ordinary reads of their possible root cells.
+//! Resolve reference accesses to the ordinary accesses of their possible root cells.
 
 use std::collections::HashMap;
 
 use crate::ccl::capabilities::Capabilities;
 use crate::ccl::ccl_utils::{PredMemo, walk_nodes_mut};
-use crate::ccl::place::{Footprint, root_address_sites};
+use crate::ccl::place::{Footprint, Place, PlaceRoot, root_address_sites};
 use crate::ccl::provenance::{self, Located};
 use crate::ccl::{
-    BaseType, Branch, Builtin, Expr, Label, Lit, Name, Occurrence, Pattern, PatternHead, Type,
-    TypedExprNode as Node,
+    BaseType, Branch, Builtin, Duplicate, Expr, Ids, Label, Lit, Name, Occurrence, Pattern,
+    PatternHead, Type, TypedExprNode as Node,
 };
 
-pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<String>> {
-    fn has_read(expr: &Expr) -> bool {
+pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<String>> {
+    fn has_access(expr: &Expr) -> bool {
         stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-            if matches!(expr.node, Node::Builtin(Builtin::CellDeref(_))) {
+            if matches!(expr.node, Node::Builtin(Builtin::CellDeref(_)))
+                || matches!(&expr.node, Node::MutWrite {place, ..} | Node::Borrow(place) if place.binding().is_none())
+            {
                 return true;
             }
             let mut found = false;
-            expr.walk_type_slots(|ty| ty.walk_held_terms(&mut |term| found |= has_read(term)));
-            found || expr.any_child(has_read)
+            expr.walk_type_slots(|ty| ty.walk_held_terms(&mut |term| found |= has_access(term)));
+            found || expr.any_child(has_access)
         })
     }
     let sites = crate::ccl::place::root_cell_sites(&expr);
-    if sites.is_empty() && !has_read(&expr) {
+    if sites.is_empty() && !has_access(&expr) {
         return Ok(expr);
     }
     let cells: HashMap<Label, (Name, Type)> = expr
@@ -40,7 +42,8 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
         })
         .collect();
     let map = |region: &Footprint, widen| {
-        region.at_root_cells(&|tag| cells.get(tag).map(|(name, _)| name.clone()), widen)
+        let binding = &|tag: &Label| cells.get(tag).map(|(name, _)| name.clone());
+        region.at_root_cells(binding, widen)
     };
     fn map_capabilities(
         caps: &mut Capabilities,
@@ -70,21 +73,37 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
         changed |= map_capabilities(&mut term.own_capabilities, &map);
         term.walk_type_slots_mut(|ty| changed |= map_type(ty, &map));
         let id = term.node_id();
-        let Node::Apply { function, argument } = &mut term.node else {
-            return changed;
-        };
-        let Node::Builtin(Builtin::CellDeref(decl)) = &function.node else {
-            return changed;
-        };
-        let Type::Nominal(_, args) = argument.ty.read_value_type().peel_refinements() else {
-            unreachable!("inference checked the reference operand");
-        };
-        let [_, _, addresses] = args.as_slice() else {
-            unreachable!("Ref has three type arguments");
+        let (operand, decl, addresses) = match &term.node {
+            Node::Apply { function, argument } => {
+                let Node::Builtin(Builtin::CellDeref(decl)) = &function.node else {
+                    return changed;
+                };
+                let (_, _, addresses) = argument
+                    .ty
+                    .read_value_type()
+                    .reference_parts()
+                    .expect("inference checked the reference operand");
+                (argument.as_ref(), decl.clone(), addresses.clone())
+            }
+            Node::MutWrite { place, .. } => {
+                let PlaceRoot::Reference { operand, decl } = &place.root else {
+                    return changed;
+                };
+                let (_, _, addresses) = place.reference_types().expect("typed reference place");
+                (operand.as_ref(), decl.clone(), addresses.clone())
+            }
+            Node::Borrow(place) if place.binding().is_none() => {
+                error = Some(Located::new(
+                    "a reference loan must be consumed by its call during inlining".into(),
+                    id,
+                ));
+                return false;
+            }
+            _ => return changed,
         };
         let invalid_address =
             || "a dereference needs a resolved address type naming linked root cells".to_string();
-        let Some(tags) = root_address_sites(addresses) else {
+        let Some(tags) = root_address_sites(&addresses) else {
             error = Some(Located::new(invalid_address(), id));
             return false;
         };
@@ -92,7 +111,8 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
             error = Some(Located::new(invalid_address(), id));
             return false;
         }
-        let _recording = provenance::enter(id, "transact.ref_read", provenance::Nature::Expansion);
+        let _recording =
+            provenance::enter(id, "transact.ref_access", provenance::Nature::Expansion);
         let branches = tags
             .into_iter()
             .map(|tag| {
@@ -103,9 +123,21 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
                         .filter(|region| region.binding() == Some(name))
                         .collect()
                 });
-                let body = Expr::var(name)
-                    .with_ty(ty.clone())
-                    .with_own_capabilities(own);
+                let body = match &term.node {
+                    Node::MutWrite { place, value } => {
+                        let direct = Place {
+                            path: place.path.copied(Ids::Fresh),
+                            ..Place::whole(name, Occurrence::mint())
+                        };
+                        let write = Expr::mut_write_place(direct, value.as_ref().duplicate())
+                            .with_ty(Type::Base(BaseType::Unit))
+                            .with_own_capabilities(own);
+                        Expr::expr_stmt(write, crate::ccl::ccl_utils::unit_expr())
+                    }
+                    _ => Expr::var(name)
+                        .with_ty(ty.clone())
+                        .with_own_capabilities(own),
+                };
                 Branch {
                     pattern: Some(Pattern {
                         head: PatternHead::Tag(tag.clone()),
@@ -131,12 +163,19 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
             refuted: Vec::new(),
         })
         .with_ty(term.ty.clone());
-        term.node = Node::Case {
-            scrutinee: Some(Box::new(std::mem::take(argument.as_mut()))),
+        let operand = operand.clone_preserving_ids();
+        let writing = matches!(term.node, Node::MutWrite { .. });
+        let dispatch = if writing {
+            Expr::expr_stmt(dispatch, crate::ccl::ccl_utils::unit_expr())
+        } else {
+            dispatch
+        };
+        let outer = Node::Case {
+            scrutinee: Some(Box::new(operand)),
             branches: vec![Branch {
                 pattern: Some(Pattern {
                     head: PatternHead::Constructor {
-                        decl: decl.clone(),
+                        decl,
                         ctor: "address".into(),
                     },
                     head_occurrence: Occurrence::mint(),
@@ -147,6 +186,14 @@ pub(crate) fn materialize_ref_reads(mut expr: Expr) -> Result<Expr, Located<Stri
                 body: dispatch,
             }],
             refuted: Vec::new(),
+        };
+        term.node = if writing {
+            Node::ExprStmt {
+                expr: Box::new(Expr::new(outer).with_ty(Type::Base(BaseType::Unit))),
+                body: Box::new(crate::ccl::ccl_utils::unit_expr()),
+            }
+        } else {
+            outer
         };
         term.own_capabilities = Capabilities::none();
         term.absorb_children_capabilities();

@@ -1041,6 +1041,29 @@ fn a_module_borrow_cannot_escape_in_an_exported_mutable_writer() {
 }
 
 #[test]
+fn a_module_receives_a_cell_reference() {
+    check_program_scalar(
+        &program(
+            indoc! {r#"
+        counter: Cell(Int) := 0
+        run accumulator(counter=ref(counter))
+        await_final(counter)
+    "#},
+            &[(
+                "accumulator",
+                indoc! {r#"
+        param counter: Ref(Int)
+        for value in [1, 2, 3]:
+            with begin():
+                *counter += value
+    "#},
+            )],
+        ),
+        Value::Int(6),
+    );
+}
+
+#[test]
 fn a_nominal_payload_keeps_the_source_domain_of_its_const_addressed_run() {
     let loaded = program(
         indoc! {r#"

@@ -490,7 +490,13 @@ pub(super) trait Typing {
     /// anything naming a variable whose scope ends before `target`'s. The value's type, not the
     /// target's: a capability naming a variable stops at a capability variable minted outside
     /// its scope, which the target's are. Check notes nothing.
-    fn note_handed_out(&mut self, _target: &Name, _ty: &Type, _appends: bool) {}
+    fn note_handed_out(
+        &mut self,
+        _target: &crate::ccl::place::Footprint,
+        _ty: &Type,
+        _appends: bool,
+    ) {
+    }
 
     /// How many links of associated effect types wait on their obligations
     /// ([`InferCtx::settle_effect_links`](super::context::InferCtx::settle_effect_links)).
@@ -647,6 +653,10 @@ pub(super) trait Typing {
         Self: Sized,
     {
         f(self)
+    }
+
+    fn active_transaction_realm(&self) -> Option<&Type> {
+        None
     }
 
     /// Run `f` as the body of a `with begin():` block, which supplies `Transaction` to

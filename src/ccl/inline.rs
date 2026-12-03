@@ -76,7 +76,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
-use crate::ccl::place::Place;
+use crate::ccl::place::{Place, PlaceRoot};
 use crate::ccl::{
     BindingTransparency, Expr, FunKind, HistoryKind, Lit, Name, ProjKey, Refinement, Type,
     TypedBinding, TypedExprNode,
@@ -562,11 +562,16 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     }
     match &expr.node {
         TypedExprNode::MutWrite {
-            place: Place { root: target, .. },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(target),
+                    ..
+                },
             ..
         } if target == name => true,
         TypedExprNode::Borrow(place) => {
-            &place.root == name && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
+            place.binding() == Some(name)
+                && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
         }
         _ => expr.any_child(|e| is_mut_written(name, e)),
     }
@@ -1934,7 +1939,7 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) if place.is_whole() => {
+        TypedExprNode::Borrow(place) if place.is_whole() && place.binding().is_some() => {
             place.read_term(&value.ty, crate::ccl::Ids::Kept)
         }
         TypedExprNode::Borrow(_) => return substitute(body, &param.name, &value),

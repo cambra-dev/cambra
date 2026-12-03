@@ -3601,19 +3601,23 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
             }
         });
         match &expr.node {
-            TypedExprNode::Borrow(place) if place.indices().next().is_some() => {
+            TypedExprNode::Borrow(place)
+                if place.binding().is_none() || place.indices().next().is_some() =>
+            {
                 indexed.loans = true;
                 indexed.writes = true;
             }
-            TypedExprNode::MutWrite { place, .. } if place.indices().next().is_some() => {
+            TypedExprNode::MutWrite { place, .. }
+                if place.binding().is_none() || place.indices().next().is_some() =>
+            {
                 indexed.writes = true;
             }
             _ => {}
         }
         expr.walk_children(|child| collect_places(child, places, indexed, storage_roots));
     }
-    /// Whether a loan, and a loan or a write, reaches an entry: only then can a key the scope
-    /// knows separate two regions in a check.
+    /// Whether a loan, and a loan or a write, reaches an entry or a cell through a reference:
+    /// only then can a key the scope knows separate two regions in a check.
     #[derive(Default)]
     struct Indexed {
         loans: bool,
@@ -3964,10 +3968,13 @@ fn exclusive_borrows(
         let parts = parts(argument, scope, indexed, &mut pushed);
         let mut borrowed: Vec<(&crate::ccl::place::Place, crate::ccl::place::Footprint)> =
             Vec::new();
-        let mut twice = |name: &Name| {
+        let mut twice = |place: &crate::ccl::place::Place| {
             errors.push(LocatedInferError::new(
                 InferError::Place {
-                    name: name.source_spelling().unwrap_or_default().to_string(),
+                    name: place.binding().map_or_else(
+                        || place.root.to_string(),
+                        |name| name.source_spelling().unwrap_or_default().to_string(),
+                    ),
                     defect: PlaceDefect::BorrowedTwice,
                 },
                 expr.node_id(),
@@ -3975,16 +3982,16 @@ fn exclusive_borrows(
         };
         for part in &parts {
             if let TypedExprNode::Borrow(place) = &part.node
-                && places
-                    .get(&place.root)
-                    .is_some_and(|kind| kind.is_exclusive())
+                && place
+                    .binding()
+                    .is_none_or(|name| places.get(name).is_some_and(|kind| kind.is_exclusive()))
             {
                 let region = place.footprint();
                 if borrowed
                     .iter()
                     .any(|(_, earlier_region)| region.overlaps_in(earlier_region, scope, storage))
                 {
-                    twice(&place.root);
+                    twice(place);
                 } else {
                     borrowed.push((place, region));
                 }
@@ -4002,7 +4009,7 @@ fn exclusive_borrows(
             let capabilities = capabilities.at_arguments(&arguments);
             for (place, region) in &borrowed {
                 if capabilities.accesses(region, scope, storage) {
-                    twice(&place.root);
+                    twice(place);
                 }
             }
         }
@@ -4013,7 +4020,7 @@ fn exclusive_borrows(
             if let Some((place, _)) = borrowed.iter().find(|(_, region)| {
                 find_latent_capability(&part.ty, &|c| c.accesses(region, scope, storage)).is_some()
             }) {
-                twice(&place.root);
+                twice(place);
             }
         }
         for _ in 0..pushed {

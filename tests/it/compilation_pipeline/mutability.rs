@@ -411,6 +411,16 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
         *r + bump()
     current
 "#})]
+#[case::write_through_a_reference_beside_a_read(indoc! {r#"
+    stock: Cell(Int) := 1
+    def put(r: Ref(Int)) => Int:
+        *r := 5
+        1
+    r = ref(stock)
+    current = with begin():
+        stock + put(r)
+    current
+"#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");
 }

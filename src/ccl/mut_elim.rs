@@ -52,7 +52,7 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::place::Place;
+use crate::ccl::place::{Place, PlaceRoot};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1211,10 +1211,13 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
             && let TypedExprNode::MutWrite { place, value } = effect.node
         {
             let Place {
-                root: name,
+                root: PlaceRoot::Binding(name),
                 occurrence: name_occurrence,
                 ..
-            } = place;
+            } = place
+            else {
+                unreachable!("reference places are resolved before induction lowering")
+            };
             // The shadowing `let` this mints is captured against the statement
             // node it replaces, with the `MutWrite` blamed. Neither is claimed
             // dead: both are absent from the output tree, so the boundary
@@ -1477,9 +1480,12 @@ fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
             (Some(&mut **init), Some(value_ty.clone()))
         }
         TypedExprNode::MutWrite {
-            place: Place {
-                root: name, path, ..
-            },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    path,
+                    ..
+                },
             value,
         } if path.is_empty() => (Some(&mut **value), value_tys.get(name).cloned()),
         _ => (None, None),
@@ -1638,7 +1644,7 @@ pub(crate) fn rewrite_projected_writes(expr: &mut Expr, value_ty: &impl Fn(&Name
     if place.is_whole() {
         return;
     }
-    let Some(root_ty) = value_ty(&place.root) else {
+    let Some(root_ty) = value_ty(place.binding_name()) else {
         return;
     };
     let _g = provenance::enter(
@@ -1646,7 +1652,7 @@ pub(crate) fn rewrite_projected_writes(expr: &mut Expr, value_ty: &impl Fn(&Name
         "transact.projected_write",
         provenance::Nature::Expansion,
     );
-    let root = tvar(&place.root, root_ty);
+    let root = tvar(place.binding_name(), root_ty);
     // Inlining can expose a place reference where ANF had named a value read.
     // Name such operands at their read types before building the value algebra:
     // neither an insert argument nor a reconstructed product can contain a place.
@@ -2032,7 +2038,10 @@ fn names_scoped_by(e: &Expr, out: &mut HashSet<Name>) {
         out.insert(name.clone());
     });
     if let TypedExprNode::MutWrite {
-        place: Place { root: name, .. },
+        place: Place {
+            root: PlaceRoot::Binding(name),
+            ..
+        },
         ..
     } = &e.node
     {
@@ -3091,7 +3100,7 @@ fn collect_writes_in(
     if let TypedExprNode::MutWrite {
         place:
             Place {
-                root: name,
+                root: PlaceRoot::Binding(name),
                 occurrence: name_occurrence,
                 ..
             },
@@ -3692,7 +3701,7 @@ impl<'a> WriterWalk<'a> {
                     TypedExprNode::MutWrite {
                         place:
                             Place {
-                                root: name,
+                                root: PlaceRoot::Binding(name),
                                 occurrence: name_occurrence,
                                 ..
                             },
@@ -4829,7 +4838,11 @@ fn rename_uses(e: &mut Expr, from: &Name, to: &Name) {
     match &mut e.node {
         TypedExprNode::Var(n) if n == from => *n = to.clone(),
         TypedExprNode::MutWrite {
-            place: Place { root: name, .. },
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
             ..
         } if name == from => *name = to.clone(),
         _ => {}

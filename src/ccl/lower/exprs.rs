@@ -830,15 +830,12 @@ fn require_root_cell(name: &str, span: Span, ctx: &LoweringContext) -> Result<()
 fn dereference_root<'a>(
     operand: &'a Spanned<ChlExpr>,
     ctx: &LoweringContext,
-) -> Result<(&'a str, Span), LoweringError> {
-    let (name, span) = operand.node.direct_cell_reference().ok_or_else(|| {
-        LoweringError::unsupported(
-            operand.span,
-            "dereferencing a reference currently requires `*ref(root_cell)`",
-        )
-    })?;
+) -> Result<Option<(&'a str, Span)>, LoweringError> {
+    let Some((name, span)) = operand.node.direct_cell_reference() else {
+        return Ok(None);
+    };
     require_root_cell(name, span, ctx)?;
-    Ok((name, span))
+    Ok(Some((name, span)))
 }
 
 /// Lower a name and its syntactic projections as a place, without lowering the
@@ -857,8 +854,20 @@ pub(super) fn lower_place(
             op: UnaryOp::Deref,
             operand,
         } => {
-            let (name, span) = dereference_root(operand, ctx)?;
-            Ok(Place::whole(name, ctx.occurrence_at(span)))
+            if let Some((name, span)) = dereference_root(operand, ctx)? {
+                return Ok(Place::whole(name, ctx.occurrence_at(span)));
+            }
+            let Some(decl) = ctx.std_ref.clone() else {
+                return Err(LoweringError::unsupported(
+                    operand.span,
+                    "dereference requires `std::Ref`",
+                ));
+            };
+            Ok(Place::reference(
+                lower_key(operand, ctx)?,
+                decl,
+                ctx.occurrence_at(expr.span),
+            ))
         }
         ChlExpr::Borrow(place) if allow_borrow => {
             lower_place(place, ctx, false, invalid_root, lower_key)
@@ -1036,9 +1045,9 @@ fn aug_binop(
     )
 }
 
-/// A compound write reads the same place it writes. Bind each computed index
-/// once, for the value read and the write. The bindings are A-normalization's own, so the
-/// indices stay operands of the write beside its right-hand side
+/// A compound write reads the same place it writes. Bind the reference operand and each
+/// computed index once, for the value read and the write. The bindings are A-normalization's
+/// own, so they stay operands of the write beside its right-hand side
 /// ([`crate::ccl::infer::check_places`]).
 pub(super) fn lower_projected_aug_write(
     path: &Spanned<ChlExpr>,
@@ -1049,7 +1058,7 @@ pub(super) fn lower_projected_aug_write(
 ) -> Result<Expr, LoweringError> {
     let mut place = lower_write_place(path, ctx)?;
     let mut bindings = Vec::new();
-    for key in place.indices_mut() {
+    for key in place.operands_mut() {
         let name = Name::anf_temp();
         let init = std::mem::replace(
             key,
@@ -1057,7 +1066,19 @@ pub(super) fn lower_projected_aug_write(
         );
         bindings.push((name, init));
     }
-    let read = place.read_path(Expr::var(&place.root), |key| {
+    let root = match &place.root {
+        crate::ccl::place::PlaceRoot::Binding(name) => Expr::var(name),
+        crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
+            let TypedExprNode::Var(name) = &operand.node else {
+                unreachable!("compound write names its reference operand")
+            };
+            Expr::apply(
+                Expr::var(name),
+                Expr::builtin(Builtin::CellDeref(decl.clone())),
+            )
+        }
+    };
+    let read = place.read_path(root, |key| {
         let TypedExprNode::Var(name) = &key.node else {
             unreachable!("all compound-write indices have a binding");
         };
@@ -1152,8 +1173,7 @@ pub(super) fn lower_unaryop(
         UnaryOp::Not => UnaryOpKind::Not,
         UnaryOp::NotRefined => UnaryOpKind::NotRefined,
         UnaryOp::Deref => {
-            if operand.node.direct_cell_reference().is_some() {
-                let (name, span) = dereference_root(operand, ctx)?;
+            if let Some((name, span)) = dereference_root(operand, ctx)? {
                 return Ok(ctx.reference(Name::raw(name), span));
             }
             let Some(decl) = ctx.std_ref.clone() else {
