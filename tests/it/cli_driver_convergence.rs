@@ -21,7 +21,7 @@ fn drive_main_output(code: &str) -> Tile {
 fn drive_scalar_int(code: &str) -> i64 {
     match drive_main_output(code) {
         cv @ Tile::Scalar(_) => match cv.as_single() {
-            Some(Value::Int(n)) => n,
+            Some(Value::Int(n)) => n.to_i64().unwrap(),
             other => panic!("expected a single Int, got {other:?}"),
         },
         other => panic!("expected a scalar tile, got {other:?}"),

@@ -965,7 +965,7 @@ impl MemoRows {
 
 fn outer_row_keys(keys: &Tile) -> Predicate {
     match keys {
-        Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::UInts(_)) => {
+        Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_) | ColumnValue::UInts(_)) => {
             Predicate::from_column_value(keys)
         }
         _ => Predicate::union_all(
@@ -1276,7 +1276,7 @@ mod tests {
     #[test]
     fn bulk_memo_row_keys_agree_with_the_union_of_exact_paths() {
         let uint = Value::UInt;
-        let int = Value::Int;
+        let int = Value::int;
         for paths in [
             vec![],
             vec![vec![]],
@@ -1303,9 +1303,11 @@ mod tests {
                 Some([Value::UInt(_)]) => MemoRows::Outer(Box::new(Tile::from_uints(
                     paths.iter().map(|p| p[0].as_uint()).collect(),
                 ))),
-                Some([Value::Int(_)]) => MemoRows::Outer(Box::new(Tile::from_ints(
-                    paths.iter().map(|p| p[0].as_int()).collect(),
-                ))),
+                Some([Value::Int(_)]) => {
+                    MemoRows::Outer(Box::new(Tile::Scalar(ColumnValue::from_int_values(
+                        paths.iter().map(|p| p[0].as_int().clone()).collect(),
+                    ))))
+                }
                 _ => MemoRows::Paths(paths),
             };
             assert_eq!(rows.keys(), expected);

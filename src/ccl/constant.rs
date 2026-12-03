@@ -392,8 +392,9 @@ impl ConstTerm {
     ///
     /// # Errors
     ///
-    /// An operation over values that has no result: an integer overflow, a division by
-    /// zero, a missing field, an index past the end, or an index into a tuple.
+    /// An operation over values that has no result: a division by zero, a missing field, an
+    /// index past the end, or an index into a tuple; or one whose result is larger than the
+    /// compiler builds ([`binop`]).
     pub fn normalized(self) -> Result<Self, NoValue> {
         match self {
             ConstTerm::BinOp(op, l, r) => match (&*l, &*r) {
@@ -407,10 +408,7 @@ impl ConstTerm {
                 _ => Ok(ConstTerm::BinOp(op, l, r)),
             },
             ConstTerm::Neg(t) => match *t {
-                ConstTerm::Lit(Lit::Int(n)) => n
-                    .checked_neg()
-                    .map(|n| ConstTerm::Lit(Lit::Int(n)))
-                    .ok_or_else(|| NoValue(format!("`-{n}` overflows an `Int`"))),
+                ConstTerm::Lit(Lit::Int(n)) => Ok(ConstTerm::Lit(Lit::Int(-n))),
                 t => Ok(ConstTerm::Neg(Box::new(t))),
             },
             ConstTerm::Not(t) => match *t {
@@ -439,8 +437,8 @@ impl ConstTerm {
             ConstTerm::Element(t, i) => match (*t, *i) {
                 (ConstTerm::List(items), ConstTerm::Lit(Lit::Int(i))) => {
                     let len = items.len();
-                    usize::try_from(i)
-                        .ok()
+                    i.to_u64()
+                        .and_then(|i| usize::try_from(i).ok())
                         .and_then(|i| items.into_iter().nth(i))
                         .ok_or_else(|| {
                             NoValue(format!("index {i} is past the end of {len} elements"))
@@ -457,7 +455,7 @@ impl ConstTerm {
                 let values = args
                     .iter()
                     .map(|arg| match arg {
-                        ConstTerm::Lit(Lit::Int(n)) => Some(ScalarValue::Int(*n)),
+                        ConstTerm::Lit(Lit::Int(n)) => Some(ScalarValue::Int(n.clone())),
                         ConstTerm::Lit(Lit::Bool(b)) => Some(ScalarValue::Bool(*b)),
                         ConstTerm::Lit(Lit::String(s)) => Some(ScalarValue::String(s.clone())),
                         _ => None,
@@ -502,14 +500,31 @@ pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
 }
 
 /// `a op b` ([`fold_binop`]), or the reason it has no result.
+///
+/// `Int` arithmetic always has a result except a division by zero, but the compiler builds an
+/// `Int` only up to a size (`MAX_FOLDED_INT_BITS` in `src/ccl/planning/const_fold.rs`), as it
+/// does a string, so a larger result is one this evaluator declines.
 fn binop(op: BinOpKind, a: &Lit, b: &Lit) -> Result<Lit, NoValue> {
     fold_binop(op, a, b).ok_or_else(|| {
-        NoValue(format!(
-            "`{} {} {}` has no value",
+        let term = format!(
+            "`{} {} {}`",
             ConstTerm::Lit(a.clone()),
             op.chl_sym(),
             ConstTerm::Lit(b.clone())
-        ))
+        );
+        let no_result = match (op.unrefined(), a, b) {
+            (BinOpKind::Arithmetic(ArithmeticKind::FloorDiv), _, Lit::Int(d)) if d.is_zero() => {
+                true
+            }
+            (BinOpKind::Arithmetic(ArithmeticKind::Pow), _, Lit::Int(e)) if e.is_negative() => true,
+            (BinOpKind::Arithmetic(_), Lit::Int(_), Lit::Int(_)) => false,
+            _ => true,
+        };
+        NoValue(if no_result {
+            format!("{term} has no value")
+        } else {
+            format!("{term} is too large to compute at compile time")
+        })
     })
 }
 
@@ -591,7 +606,7 @@ mod tests {
     use rstest::rstest;
 
     fn int(n: i64) -> ConstTerm {
-        ConstTerm::Lit(Lit::Int(n))
+        ConstTerm::Lit(Lit::int(n))
     }
 
     fn op(kind: ArithmeticKind, l: ConstTerm, r: ConstTerm) -> ConstTerm {

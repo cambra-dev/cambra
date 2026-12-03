@@ -5956,7 +5956,7 @@ mod tests {
         let (n, domain, values) = record_fields(&held);
         assert_eq!(
             n,
-            vec![Value::Int(1), Value::Int(2)],
+            vec![Value::int(1), Value::int(2)],
             "row 0 keeps the cell held"
         );
         assert_eq!(
@@ -5964,7 +5964,7 @@ mod tests {
             vec![Value::UInt(100), Value::UInt(101), Value::UInt(200)],
             "row 0's collection grows by the key delivered"
         );
-        assert_eq!(values, vec![Value::Int(10), Value::Int(11), Value::Int(20)]);
+        assert_eq!(values, vec![Value::int(10), Value::int(11), Value::int(20)]);
         assert_eq!(absent_rows(&held, "n"), Vec::<usize>::new());
     }
 
@@ -6057,7 +6057,7 @@ mod tests {
         let mut released = tile.clone();
         released.remove_guarded(n_alone.clone());
         let (n, domain, _) = record_fields(&released);
-        assert_eq!(n, vec![Value::Int(2)], "row 0's cell of `n` is gone");
+        assert_eq!(n, vec![Value::int(2)], "row 0's cell of `n` is gone");
         assert_eq!(domain.len(), 2, "both rows stay, each still holding `xs`");
         let Tile::DataFunction { codomain, .. } = &released else {
             unreachable!()
@@ -6368,9 +6368,9 @@ mod tests {
         assert_eq!(
             record_fields(&tile),
             (
-                vec![Value::Int(7)],
+                vec![Value::int(7)],
                 vec![Value::UInt(100), Value::UInt(200)],
-                vec![Value::Int(10), Value::Int(20)]
+                vec![Value::int(10), Value::int(20)]
             ),
             "both deliveries' entries sit in the one group, over the one scalar value"
         );
@@ -6475,9 +6475,9 @@ mod tests {
         assert_eq!(
             record_fields(&tile),
             (
-                vec![Value::Int(7)],
+                vec![Value::int(7)],
                 vec![Value::UInt(200)],
-                vec![Value::Int(20)]
+                vec![Value::int(20)]
             ),
             "the released inner key is physically gone"
         );
@@ -7110,9 +7110,9 @@ mod tests {
         // The level is whole for every parent it names, so each key present is done —
         // whether further keys arrive stays the region the input claimed.
         assert!(
-            domain_predicate.contains(&Value::Int(7)) && domain_predicate.contains(&Value::Int(8))
+            domain_predicate.contains(&Value::int(7)) && domain_predicate.contains(&Value::int(8))
         );
-        assert!(!domain_predicate.contains(&Value::Int(9)));
+        assert!(!domain_predicate.contains(&Value::int(9)));
     }
 
     /// A deeper tile's outermost keys own groups a later tile can still add to, so appending

@@ -4698,7 +4698,7 @@ mod tests {
             counter,
             Occurrence::mint(),
             history,
-            Expr::lit(Lit::Int(0)).with_ty(int),
+            Expr::lit(Lit::int(0)).with_ty(int),
             body,
         )
         .with_ty(Type::Base(BaseType::Unit));
@@ -4880,7 +4880,7 @@ mod tests {
         let mut expr = Expr::binop(
             Expr::var("x"),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
         );
         // The blame is the innermost rule that saw the error — the `Var` node,
         // not the enclosing `BinOp` that propagated it.
@@ -4908,7 +4908,7 @@ mod tests {
     fn emit_errors_are_blamed_on_the_raising_node() {
         // An unbound `Var` under two layers of structure: the `Var`'s own rule
         // raises, so neither the `Tuple` nor the `Lit` sibling may take the blame.
-        let mut expr = Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::var("nope")]);
+        let mut expr = Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::var("nope")]);
         let var_id = match &expr.node {
             TypedExprNode::Tuple(elts) => elts[1].node_id(),
             other => panic!("expected a Tuple, got {other:?}"),
@@ -4928,7 +4928,7 @@ mod tests {
         let annotation_id = annotation.occurrence.id();
         let mut expr = Expr::new(TypedExprNode::Let {
             binding: TypedBinding::new_annotated("x", Occurrence::mint(), annotation),
-            bound_expr: Box::new(Expr::lit(Lit::Int(1))),
+            bound_expr: Box::new(Expr::lit(Lit::int(1))),
             body: Box::new(Expr::var("x")),
         });
         let errors = infer(
@@ -4945,9 +4945,9 @@ mod tests {
         // A constraint failure inside a `BinOp`: `require_sub` raises under the
         // `BinOp`'s rule, so the operator node owns it rather than either operand.
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::BoolLogic(LogicKind::And),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         let binop_id = expr.node_id();
         let errors = infer(
@@ -4966,7 +4966,7 @@ mod tests {
     fn test_infer_literals() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         assert_eq!(
-            infer(&mut Expr::lit(Lit::Int(42)), &mut ctx),
+            infer(&mut Expr::lit(Lit::int(42)), &mut ctx),
             Ok(int_lit_ty(42))
         );
         assert_eq!(
@@ -5013,7 +5013,7 @@ mod tests {
         // Apply(λ x → x, 42) should annotate x : 42 and return 42 — the identity
         // returns its argument, so the argument's own type flows all the way out.
         let mut expr = Expr::apply(
-            Expr::lit(Lit::Int(42)),
+            Expr::lit(Lit::int(42)),
             Expr::lambda("x", Occurrence::mint(), Type::infer(solver), Expr::var("x")),
         );
         let ty = infer(&mut expr, &mut ctx).unwrap();
@@ -5033,7 +5033,7 @@ mod tests {
     fn test_infer_list() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // [10, 20]  =>  Fun(UIntRange(2), Int)
-        let mut expr = Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]);
+        let mut expr = Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]);
         let ty = infer(&mut expr, &mut ctx).unwrap();
         // A list literal is a **data** function (domain).
         assert_eq!(
@@ -5072,9 +5072,9 @@ mod tests {
     #[test]
     fn test_infer_unbound_feed_target() {
         let cases = [
-            Expr::feed("ghost", Occurrence::mint(), Expr::lit(Lit::Int(1))),
-            Expr::define("ghost", Occurrence::mint(), Expr::lit(Lit::Int(1))),
-            Expr::mut_write("ghost", Occurrence::mint(), Expr::lit(Lit::Int(1))),
+            Expr::feed("ghost", Occurrence::mint(), Expr::lit(Lit::int(1))),
+            Expr::define("ghost", Occurrence::mint(), Expr::lit(Lit::int(1))),
+            Expr::mut_write("ghost", Occurrence::mint(), Expr::lit(Lit::int(1))),
         ];
         for mut expr in cases {
             let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
@@ -5157,7 +5157,7 @@ mod tests {
         // [x for x in [10, 20]] — unannotated; infer should annotate both lambdas.
         let mut expr = list_comp_unannotated(
             solver,
-            Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
+            Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]),
             "x",
             Expr::var("x"),
         );
@@ -5176,9 +5176,9 @@ mod tests {
         // [42 for x in [10, 20]]
         let mut expr = list_comp_unannotated(
             solver,
-            Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
+            Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]),
             "x",
-            Expr::lit(Lit::Int(42)),
+            Expr::lit(Lit::int(42)),
         );
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         infer(&mut expr, &mut ctx).unwrap();
@@ -5196,11 +5196,11 @@ mod tests {
         let body = Expr::binop(
             Expr::var("x"),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         let mut expr = list_comp_unannotated(
             solver,
-            Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
+            Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]),
             "x",
             body,
         );
@@ -5220,7 +5220,7 @@ mod tests {
         // Both outer and inner comp lambdas start unannotated.
         let inner_comp = list_comp_unannotated(
             solver,
-            Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
+            Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]),
             "x",
             Expr::var("x"),
         );
@@ -5520,9 +5520,9 @@ mod tests {
     fn test_infer_collection_node_annotation_needs_box() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ints = vec![
-            Expr::lit(Lit::Int(1)),
-            Expr::lit(Lit::Int(2)),
-            Expr::lit(Lit::Int(3)),
+            Expr::lit(Lit::int(1)),
+            Expr::lit(Lit::int(2)),
+            Expr::lit(Lit::int(3)),
         ];
         let mut expr = Expr::new(TypedExprNode::List(ints))
             .with_user_annotation(Type::collection_of(Type::Base(BaseType::Int)));
@@ -5602,9 +5602,9 @@ mod tests {
     fn test_infer_list_node_annotation_needs_box() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ints = vec![
-            Expr::lit(Lit::Int(1)),
-            Expr::lit(Lit::Int(2)),
-            Expr::lit(Lit::Int(3)),
+            Expr::lit(Lit::int(1)),
+            Expr::lit(Lit::int(2)),
+            Expr::lit(Lit::int(3)),
         ];
         let mut expr = Expr::new(TypedExprNode::List(ints))
             .with_user_annotation(Type::list_of(Type::Base(BaseType::Int)));
@@ -5617,7 +5617,7 @@ mod tests {
 
         // A `List(Str)` annotation over an int list is a conflict.
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
-        let mut bad = Expr::new(TypedExprNode::List(vec![Expr::lit(Lit::Int(1))]))
+        let mut bad = Expr::new(TypedExprNode::List(vec![Expr::lit(Lit::int(1))]))
             .with_user_annotation(Type::list_of(Type::Base(BaseType::String)));
         assert!(
             infer(&mut bad, &mut ctx).is_err(),
@@ -5643,7 +5643,7 @@ mod tests {
                 transparency: BindingTransparency::Transparent,
                 site: None,
             },
-            bound_expr: Box::new(Expr::lit(Lit::Int(42))),
+            bound_expr: Box::new(Expr::lit(Lit::int(42))),
             body: Box::new(Expr::var("x")),
         });
         assert_eq!(
@@ -5662,9 +5662,9 @@ mod tests {
     fn mut_write_to_non_mutable_rejected() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // let x = 0 in (x := 5)  =>  MutWriteToNonMutable
-        let write = Expr::mut_write("x", Occurrence::mint(), Expr::lit(Lit::Int(5)));
+        let write = Expr::mut_write("x", Occurrence::mint(), Expr::lit(Lit::int(5)));
         let write_id = write.node_id();
-        let mut expr = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(0)), write);
+        let mut expr = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(0)), write);
         let errors = infer(&mut expr, &mut ctx).expect_err("an immutable write fails inference");
         assert_eq!(errors[0].node_id, write_id);
         assert_eq!(
@@ -5684,9 +5684,9 @@ mod tests {
             "x",
             Occurrence::mint(),
             Type::mutable(Type::Hole, Type::Hole),
-            Expr::lit(Lit::Int(0)),
+            Expr::lit(Lit::int(0)),
             Expr::expr_stmt(
-                Expr::mut_write("x", Occurrence::mint(), Expr::lit(Lit::Int(5))),
+                Expr::mut_write("x", Occurrence::mint(), Expr::lit(Lit::int(5))),
                 Expr::var("x"),
             ),
         );
@@ -5704,7 +5704,7 @@ mod tests {
                 Type::Base(BaseType::String),
                 Expr::var("x"),
             )),
-            argument: Box::new(Expr::lit(Lit::Int(42))),
+            argument: Box::new(Expr::lit(Lit::int(42))),
         });
         let result = infer(&mut expr, &mut ctx);
         assert!(
@@ -5760,7 +5760,7 @@ mod tests {
             Expr::let_bind(
                 "x",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(42)),
+                Expr::lit(Lit::int(42)),
                 TypedExpr::new(TypedExprNode::Apply {
                     function: Box::new(f_string),
                     argument: Box::new(Expr::var("x")),
@@ -5826,9 +5826,9 @@ mod tests {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // 1 < 2  =>  Bool
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::Less),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Bool)));
     }
@@ -5837,9 +5837,9 @@ mod tests {
     fn test_infer_binop_compare_returns_bool_with_caret_operators() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::LessRefined),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         // TODO: pinned on `^<`, whose result records its operation. Restate what this test
         // checks once the refined operators land.
@@ -5905,9 +5905,9 @@ mod tests {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Int + Int → Int, left and right constrained equal.
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Int)));
     }
@@ -5916,9 +5916,9 @@ mod tests {
     fn test_binop_int_add_with_caret_operators() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         // TODO: pinned on `^+`, whose result records its operation. Restate what this test
         // checks once the refined operators land.
@@ -5933,7 +5933,7 @@ mod tests {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // Int + Bool → type error; Int ⊔ Bool is inexpressible under inference.
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
             Expr::lit(Lit::Bool(true)),
         );
@@ -5948,9 +5948,9 @@ mod tests {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // 1 < 2 → Bool.
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::Less),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Bool)));
     }
@@ -5959,9 +5959,9 @@ mod tests {
     fn test_binop_compare_bool_result_with_caret_operators() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::LessRefined),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         // TODO: pinned on `^<`, whose result records its operation. Restate what this test
         // checks once the refined operators land.
@@ -6030,9 +6030,9 @@ mod tests {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
             Expr::list(vec![
-                Expr::lit(Lit::Int(1)),
-                Expr::lit(Lit::Int(2)),
-                Expr::lit(Lit::Int(3)),
+                Expr::lit(Lit::int(1)),
+                Expr::lit(Lit::int(2)),
+                Expr::lit(Lit::int(3)),
             ]),
             AggregateKind::Sum,
         );
@@ -6047,7 +6047,7 @@ mod tests {
     fn test_infer_aggregate_max_int_list() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::aggregate(
-            Expr::list(vec![Expr::lit(Lit::Int(10)), Expr::lit(Lit::Int(20))]),
+            Expr::list(vec![Expr::lit(Lit::int(10)), Expr::lit(Lit::int(20))]),
             AggregateKind::Max,
         );
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Int)));
@@ -6096,7 +6096,7 @@ mod tests {
     #[test]
     fn test_infer_aggregate_non_function_input_mismatch() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
-        let mut expr = Expr::aggregate(Expr::lit(Lit::Int(42)), AggregateKind::Sum);
+        let mut expr = Expr::aggregate(Expr::lit(Lit::int(42)), AggregateKind::Sum);
         // `map_constrain_err` reports a non-function where a function is expected as
         // `ExpectedFunction`.
         let errs =
@@ -6121,7 +6121,7 @@ mod tests {
         // The list-comp CCL: λ __list_comp_var → __list_comp_var ▷ [1, 2] ▷ (λ x → x)
         let comp = list_comp_unannotated(
             solver,
-            Expr::list(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+            Expr::list(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
             "x",
             Expr::var("x"),
         )
@@ -6148,9 +6148,9 @@ mod tests {
         );
         let call = Expr::apply(
             Expr::list(vec![
-                Expr::lit(Lit::Int(1)),
-                Expr::lit(Lit::Int(2)),
-                Expr::lit(Lit::Int(3)),
+                Expr::lit(Lit::int(1)),
+                Expr::lit(Lit::int(2)),
+                Expr::lit(Lit::int(3)),
             ]),
             Expr::var("total"),
         );
@@ -6215,7 +6215,7 @@ mod tests {
             Expr::binop(
                 Expr::var("a"),
                 BinOpKind::Compare(CompareKind::Equals),
-                Expr::lit(Lit::Int(0)),
+                Expr::lit(Lit::int(0)),
             ),
         );
         let g = Expr::lambda(
@@ -6285,9 +6285,9 @@ mod tests {
             Expr::tuple(vec![t0g, t2g]),
         );
         let tuple_012 = Expr::tuple(vec![
-            Expr::lit(Lit::Int(0)),
-            Expr::lit(Lit::Int(1)),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(0)),
+            Expr::lit(Lit::int(1)),
+            Expr::lit(Lit::int(2)),
         ]);
         let inner = Expr::let_bind(
             "f",
@@ -6393,7 +6393,7 @@ mod tests {
                 }],
                 body: Box::new(Expr::var("x")),
             })),
-            argument: Box::new(Expr::lit(Lit::Int(42))),
+            argument: Box::new(Expr::lit(Lit::int(42))),
         });
         let errs = infer_bare(&mut expr, &mut ctx).expect_err("expected error under inference");
         assert!(
@@ -6676,7 +6676,7 @@ mod tests {
     fn test_unary_neg_int() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         use crate::ccl::UnaryOpKind;
-        let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::Int(5)));
+        let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::int(5)));
         assert_eq!(infer(&mut expr, &mut ctx), Ok(Type::Base(BaseType::Int)));
     }
 
@@ -6732,7 +6732,7 @@ mod tests {
     fn test_infer_record_literal() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::new(TypedExprNode::Record(vec![
-            RecordEntry::new("x", Occurrence::mint(), Expr::lit(Lit::Int(1))),
+            RecordEntry::new("x", Occurrence::mint(), Expr::lit(Lit::int(1))),
             RecordEntry::new("y", Occurrence::mint(), Expr::lit(Lit::String("hi".into()))),
         ]));
         let ty = infer(&mut expr, &mut ctx).unwrap();
@@ -6790,11 +6790,11 @@ mod tests {
                 body: Expr::let_bind(
                     "x",
                     Occurrence::mint(),
-                    Expr::lit(Lit::Int(42)),
+                    Expr::lit(Lit::int(42)),
                     Expr::binop(
                         Expr::var("x"),
                         BinOpKind::Arithmetic(ArithmeticKind::Add),
-                        Expr::lit(Lit::Int(1)),
+                        Expr::lit(Lit::int(1)),
                     ),
                 ),
             }],
@@ -6816,11 +6816,11 @@ mod tests {
                 body: Expr::let_bind(
                     "x",
                     Occurrence::mint(),
-                    Expr::lit(Lit::Int(42)),
+                    Expr::lit(Lit::int(42)),
                     Expr::binop(
                         Expr::var("x"),
                         BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
-                        Expr::lit(Lit::Int(1)),
+                        Expr::lit(Lit::int(1)),
                     ),
                 ),
             }],
@@ -6843,12 +6843,12 @@ mod tests {
                 Branch {
                     pattern: None,
                     guard: Expr::lit(Lit::Bool(true)),
-                    body: Expr::lit(Lit::Int(1)),
+                    body: Expr::lit(Lit::int(1)),
                 },
                 Branch {
                     pattern: None,
                     guard: Expr::lit(Lit::Bool(true)),
-                    body: Expr::lit(Lit::Int(2)),
+                    body: Expr::lit(Lit::int(2)),
                 },
             ],
             refuted: Vec::new(),
@@ -6879,7 +6879,7 @@ mod tests {
     /// A literal with a concrete type passes the fully-typed check.
     #[test]
     fn test_check_fully_typed_ok_literal() {
-        let expr = Expr::lit(Lit::Int(42)).with_ty(Type::Base(BaseType::Int));
+        let expr = Expr::lit(Lit::int(42)).with_ty(Type::Base(BaseType::Int));
         assert_eq!(check_fully_typed(&expr), Ok(()));
     }
 
@@ -6899,7 +6899,7 @@ mod tests {
                 transparency: BindingTransparency::Transparent,
                 site: None,
             }],
-            body: Box::new(Expr::lit(Lit::Int(0)).with_ty(Type::Base(BaseType::Int))),
+            body: Box::new(Expr::lit(Lit::int(0)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Fun {
             binder: crate::ccl::FunBinder::None,
@@ -6910,7 +6910,7 @@ mod tests {
         });
         let expr = Expr::new(TypedExprNode::Apply {
             function: Box::new(lambda),
-            argument: Box::new(Expr::lit(Lit::Int(42)).with_ty(Type::Base(BaseType::Int))),
+            argument: Box::new(Expr::lit(Lit::int(42)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Base(BaseType::Int));
         assert_eq!(check_fully_typed(&expr), Ok(()));
@@ -6926,7 +6926,7 @@ mod tests {
     #[test]
     fn test_check_fully_typed_bounded_hole_survivor() {
         let expr =
-            Expr::lit(Lit::Int(1)).with_ty(Type::BoundedHole(Box::new(Type::Base(BaseType::Int))));
+            Expr::lit(Lit::int(1)).with_ty(Type::BoundedHole(Box::new(Type::Base(BaseType::Int))));
         assert_eq!(
             check_fully_typed(&expr),
             Err(vec![InferError::UnresolvedBoundedHole { at: "1".into() }])
@@ -6942,7 +6942,7 @@ mod tests {
             requires: vec![],
             body: Type::Hole,
         }));
-        let expr = Expr::lit(Lit::Int(1)).with_ty(Type::tuple(vec![
+        let expr = Expr::lit(Lit::int(1)).with_ty(Type::tuple(vec![
             Type::BoundedHole(Box::new(Type::Hole)),
             poly,
         ]));
@@ -6964,7 +6964,7 @@ mod tests {
     #[test]
     fn test_check_fully_typed_hole_on_root() {
         // TypedExpr::new sets ty: Type::Hole — don't call with_ty.
-        let expr = Expr::lit(Lit::Int(1));
+        let expr = Expr::lit(Lit::int(1));
         assert_eq!(
             check_fully_typed(&expr),
             Err(vec![InferError::UnresolvedHole { at: "1".into() }])
@@ -6977,7 +6977,7 @@ mod tests {
     #[test]
     fn test_check_fully_typed_hole_in_child() {
         // The Apply node itself has a concrete type, but the argument still has Hole.
-        let arg = Expr::lit(Lit::Int(42)); // ty: Hole
+        let arg = Expr::lit(Lit::int(42)); // ty: Hole
         let func = Expr::new(TypedExprNode::Lambda {
             params: vec![TypedBinding {
                 parameter_mode: Default::default(),
@@ -6988,7 +6988,7 @@ mod tests {
                 transparency: BindingTransparency::Transparent,
                 site: None,
             }],
-            body: Box::new(Expr::lit(Lit::Int(0)).with_ty(Type::Base(BaseType::Int))),
+            body: Box::new(Expr::lit(Lit::int(0)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Fun {
             binder: crate::ccl::FunBinder::None,
@@ -7018,7 +7018,7 @@ mod tests {
     #[test]
     fn test_check_fully_typed_infer_on_root() {
         let id = crate::ccl::infer_var::next_infer_var_id();
-        let expr = Expr::lit(Lit::Int(1)).with_ty(Type::Undetermined(id));
+        let expr = Expr::lit(Lit::int(1)).with_ty(Type::Undetermined(id));
         assert_eq!(
             check_fully_typed(&expr),
             Err(vec![InferError::UnresolvedInfer { id, at: "1".into() }])
@@ -7043,7 +7043,7 @@ mod tests {
                 transparency: BindingTransparency::Transparent,
                 site: None,
             }],
-            body: Box::new(Expr::lit(Lit::Int(0)).with_ty(Type::Base(BaseType::Int))),
+            body: Box::new(Expr::lit(Lit::int(0)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Fun {
             binder: crate::ccl::FunBinder::None,
@@ -7065,7 +7065,7 @@ mod tests {
     #[test]
     fn test_check_fully_typed_hole_inside_fun_type() {
         // The node type is Fun(Hole, Int) — the Hole is inside the compound type.
-        let expr = Expr::lit(Lit::Int(1)).with_ty(Type::Fun {
+        let expr = Expr::lit(Lit::int(1)).with_ty(Type::Fun {
             binder: crate::ccl::FunBinder::None,
             fun_kind: crate::ccl::ty::FunKind::Compute,
             domain: Box::new(Type::Hole),
@@ -7089,7 +7089,7 @@ mod tests {
         // Apply((1, "hello", true), .2)  =>  Bool
         let mut expr = Expr::apply(
             Expr::new(TypedExprNode::Tuple(vec![
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
                 Expr::lit(Lit::String("hello".into())),
                 Expr::lit(Lit::Bool(true)),
             ])),
@@ -7107,7 +7107,7 @@ mod tests {
         // whole, singleton included.
         let mut expr = Expr::apply(
             Expr::new(TypedExprNode::Record(vec![
-                RecordEntry::new("x", Occurrence::mint(), Expr::lit(Lit::Int(42))),
+                RecordEntry::new("x", Occurrence::mint(), Expr::lit(Lit::int(42))),
                 RecordEntry::new("y", Occurrence::mint(), Expr::lit(Lit::String("hi".into()))),
             ])),
             Expr::proj_field("x"),
@@ -7125,9 +7125,9 @@ mod tests {
     fn test_typecheck_valid_arithmetic() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(typecheck_against_std(&expr), Ok(()));
@@ -7151,9 +7151,9 @@ mod tests {
     fn test_typecheck_valid_compare() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::Less),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(typecheck_against_std(&expr), Ok(()));
@@ -7174,7 +7174,7 @@ mod tests {
     fn test_typecheck_valid_unary_neg() {
         use crate::ccl::UnaryOpKind;
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
-        let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::Int(5)));
+        let mut expr = Expr::unary(UnaryOpKind::Neg, Expr::lit(Lit::int(5)));
         infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(typecheck_against_std(&expr), Ok(()));
     }
@@ -7184,9 +7184,9 @@ mod tests {
     fn test_typecheck_valid_list() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::list(vec![
-            Expr::lit(Lit::Int(1)),
-            Expr::lit(Lit::Int(2)),
-            Expr::lit(Lit::Int(3)),
+            Expr::lit(Lit::int(1)),
+            Expr::lit(Lit::int(2)),
+            Expr::lit(Lit::int(3)),
         ]);
         infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(typecheck_against_std(&expr), Ok(()));
@@ -7197,7 +7197,7 @@ mod tests {
     fn test_typecheck_valid_apply() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::apply(
-            Expr::lit(Lit::Int(42)),
+            Expr::lit(Lit::int(42)),
             Expr::lambda(
                 "x",
                 Occurrence::mint(),
@@ -7221,7 +7221,7 @@ mod tests {
     #[test]
     fn typecheck_surfaces_a_propagated_error() {
         let empty_case =
-            Expr::match_expr(Expr::lit(Lit::Int(1)), Vec::new()).with_ty(Type::Base(BaseType::Int));
+            Expr::match_expr(Expr::lit(Lit::int(1)), Vec::new()).with_ty(Type::Base(BaseType::Int));
         let errs = crate::ccl::infer::check_against_std(&empty_case)
             .expect_err("an empty Case must be reported, not silently accepted");
         assert!(
@@ -7259,9 +7259,9 @@ mod tests {
     fn test_typecheck_compare_wrong_result_type() {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let mut expr = Expr::binop(
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::Less),
-            Expr::lit(Lit::Int(2)),
+            Expr::lit(Lit::int(2)),
         );
         infer(&mut expr, &mut ctx).unwrap();
         // Corrupt the node type to Int instead of Bool.
@@ -7303,7 +7303,7 @@ mod tests {
     fn test_typecheck_list_heterogeneous() {
         // Build a list whose elements have different concrete types by
         // constructing the node directly with pre-typed children.
-        let int_elem = Expr::lit(Lit::Int(1)).with_ty(Type::Base(BaseType::Int));
+        let int_elem = Expr::lit(Lit::int(1)).with_ty(Type::Base(BaseType::Int));
         let str_elem = Expr::lit(Lit::String("hello".into())).with_ty(Type::Base(BaseType::String));
         let list_ty = Type::Fun {
             binder: crate::ccl::FunBinder::None,
@@ -7353,7 +7353,7 @@ mod tests {
         });
         let expr = Expr::new(TypedExprNode::Apply {
             function: Box::new(lambda),
-            argument: Box::new(Expr::lit(Lit::Int(42)).with_ty(Type::Base(BaseType::Int))),
+            argument: Box::new(Expr::lit(Lit::int(42)).with_ty(Type::Base(BaseType::Int))),
         })
         .with_ty(Type::Base(BaseType::String));
         let result = typecheck_against_std(&expr);
@@ -7400,7 +7400,7 @@ mod tests {
             Expr::new(TypedExprNode::BinOp {
                 op: BinOpKind::Arithmetic(ArithmeticKind::Add),
                 left: Box::new(Expr::apply(Expr::var("p"), Expr::proj_index(0))),
-                right: Box::new(Expr::lit(Lit::Int(0))),
+                right: Box::new(Expr::lit(Lit::int(0))),
                 obligation: Default::default(),
             }),
             Expr::apply(Expr::var("p"), Expr::proj_index(1)),
@@ -7540,7 +7540,7 @@ mod tests {
             "x",
             Occurrence::mint(),
             refined,
-            Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1)),
+            Expr::lit(Lit::int(1)).with_ty(int_lit_ty(1)),
         );
         typecheck_against_std(&tree)
             .expect("before planning, a predicate holding a `defer` is source form");
@@ -7564,8 +7564,8 @@ mod tests {
             .with_ty(Type::Base(BaseType::Bool));
         let body_ty =
             Type::refined_one(int.clone(), crate::ccl::ty::Refinement::born(Rc::new(at_y)));
-        let body = Expr::lit(Lit::Int(1)).with_ty(body_ty);
-        let bound = Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1));
+        let body = Expr::lit(Lit::int(1)).with_ty(body_ty);
+        let bound = Expr::lit(Lit::int(1)).with_ty(int_lit_ty(1));
         let tree = Expr::let_bind("y", Occurrence::mint(), bound, body)
             .with_ty(Type::Base(BaseType::String));
         let errs = typecheck_planned_against_std(&tree, &HashMap::new());
@@ -7590,15 +7590,15 @@ mod tests {
                 crate::ccl::ty::Refinement::born(Rc::new(predicate)),
             )
         };
-        let body = Expr::lit(Lit::Int(1)).with_ty(equals(Expr::var("y").with_ty(int.clone())));
-        let bound = Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1));
+        let body = Expr::lit(Lit::int(1)).with_ty(equals(Expr::var("y").with_ty(int.clone())));
+        let bound = Expr::lit(Lit::int(1)).with_ty(int_lit_ty(1));
         let let_bound = |recorded: Type| {
             Expr::let_bind("y", Occurrence::mint(), bound.duplicate(), body.duplicate())
                 .with_ty(recorded)
         };
         let check = |tree: &Expr| typecheck_planned_against_std(tree, &HashMap::new());
-        let one = Expr::lit(Lit::Int(1)).with_ty(int_lit_ty(1));
-        let two = Expr::lit(Lit::Int(2)).with_ty(int_lit_ty(2));
+        let one = Expr::lit(Lit::int(1)).with_ty(int_lit_ty(1));
+        let two = Expr::lit(Lit::int(2)).with_ty(int_lit_ty(2));
         check(&let_bound(equals(one))).expect("the closed body type is the recorded one");
         assert!(
             check(&let_bound(equals(two))).is_err(),

@@ -7,8 +7,10 @@ use std::collections::HashMap;
 
 pub use crate::scalar_ops::{ArithmeticKind, BinOpKind, CompareKind, LogicKind};
 use crate::scalar_ops::{
-    zip_arithmetic, zip_bool_compare, zip_bool_logic, zip_compare, zip_concat,
+    zip_big_arithmetic, zip_big_uint_difference, zip_bool_compare, zip_bool_logic, zip_compare,
+    zip_concat, zip_int_arithmetic, zip_uint_arithmetic, zip_uint_difference,
 };
+use crate::view::View;
 
 use super::{BaseType, ColumnValue, ColumnView, Extent, Value};
 
@@ -24,6 +26,10 @@ pub fn binop_output_extent(op: &BinOpKind) -> Extent {
 /// The empty column that holds the result of `op` over operands shaped like `left`.
 pub fn binop_result_column(op: BinOpKind, left: &ColumnView) -> Tile {
     match op {
+        // The difference of two `UInt`s is an `Int` (`std.cambra`'s `Subtractable(UInt, UInt)`).
+        BinOpKind::Arithmetic(ArithmeticKind::Sub) if matches!(left, ColumnView::UInts(_)) => {
+            Tile::Scalar(ColumnValue::Ints(Vec::new()))
+        }
         BinOpKind::Arithmetic(_) => left.empty_like(),
         BinOpKind::Concat => Tile::Scalar(ColumnValue::Strings(Vec::new())),
         BinOpKind::BoolLogic(_) | BinOpKind::Compare(_) => {
@@ -40,6 +46,20 @@ fn binop_result_column_of(op: BinOpKind, left: &Tile) -> Tile {
         // Only the comparison of two products reads a column that is not of a base type.
         None => Tile::Scalar(ColumnValue::Bools(Vec::new())),
     }
+}
+
+/// `$body` with `$l` and `$r` bound to the typed views of `$left` and `$right`, two views of
+/// `Int`s in either form.
+macro_rules! int_views {
+    ($left:expr, $right:expr, |$l:ident, $r:ident| $body:expr) => {
+        match ($left, $right) {
+            (ColumnView::Ints($l), ColumnView::Ints($r)) => $body,
+            (ColumnView::Ints($l), ColumnView::BigInts($r)) => $body,
+            (ColumnView::BigInts($l), ColumnView::Ints($r)) => $body,
+            (ColumnView::BigInts($l), ColumnView::BigInts($r)) => $body,
+            (l, r) => panic!("views of `Int`s, got {l:?} and {r:?}"),
+        }
+    };
 }
 
 /// Apply a binary operation element-wise on two column views, appending the result to `out`.
@@ -61,16 +81,22 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
     match (op, left, right, out) {
         (
             BinOpKind::Arithmetic(op),
-            ColumnView::Ints(l),
-            ColumnView::Ints(r),
-            Tile::Scalar(ColumnValue::Ints(o)),
-        ) => zip_arithmetic(op, l, r, o),
+            l @ (ColumnView::Ints(_) | ColumnView::BigInts(_)),
+            r @ (ColumnView::Ints(_) | ColumnView::BigInts(_)),
+            out @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
+        ) => int_arithmetic(op, &l, &r, out),
+        (
+            BinOpKind::Arithmetic(ArithmeticKind::Sub),
+            ColumnView::UInts(l),
+            ColumnView::UInts(r),
+            out @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
+        ) => uint_difference(l, r, out),
         (
             BinOpKind::Arithmetic(op),
             ColumnView::UInts(l),
             ColumnView::UInts(r),
             Tile::Scalar(ColumnValue::UInts(o)),
-        ) => zip_arithmetic(op, l, r, o),
+        ) => zip_uint_arithmetic(op, l, r, o),
         (
             BinOpKind::BoolLogic(op),
             ColumnView::Bools(l),
@@ -91,10 +117,10 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
         ) => zip_compare(op, l, r, o),
         (
             BinOpKind::Compare(op),
-            ColumnView::Ints(l),
-            ColumnView::Ints(r),
+            l @ (ColumnView::Ints(_) | ColumnView::BigInts(_)),
+            r @ (ColumnView::Ints(_) | ColumnView::BigInts(_)),
             Tile::Scalar(ColumnValue::Bools(o)),
-        ) => zip_compare(op, l, r, o),
+        ) => int_views!(&l, &r, |l, r| zip_compare(op, *l, *r, o)),
         (
             BinOpKind::Compare(op),
             ColumnView::UInts(l),
@@ -111,6 +137,59 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
             panic!("Unsupported binop: {op:?} on {left:?}, {right:?}, into a column {out:?}")
         }
     }
+}
+
+/// `Int` arithmetic on two views of `Int`s, appended to `out`, a column of `Int`s.
+///
+/// Two `Ints` views take the machine-arithmetic fast path ([`zip_int_arithmetic`]); where it
+/// reports a result outside `i64`, `out` becomes a `BigInts` column and the rows are computed
+/// again as [`crate::int::Int`]s into it. Where an operand is a `BigInts` view, the rows are
+/// computed as `Int`s and appended through [`Tile::extend_ints`], which keeps `out` an `Ints`
+/// column where every result fits.
+fn int_arithmetic(op: ArithmeticKind, left: &ColumnView, right: &ColumnView, out: &mut Tile) {
+    if let (ColumnView::Ints(l), ColumnView::Ints(r)) = (left, right) {
+        let fits = match out {
+            Tile::Scalar(ColumnValue::Ints(o)) => zip_int_arithmetic(op, *l, *r, o),
+            Tile::Scalar(ColumnValue::BigInts(o)) => {
+                let mut small = Vec::with_capacity(l.len());
+                let fits = zip_int_arithmetic(op, *l, *r, &mut small);
+                if fits {
+                    o.extend(small.into_iter().map(crate::int::Int::small));
+                }
+                fits
+            }
+            other => panic!("`Int` arithmetic writes a column of `Int`s, got {other:?}"),
+        };
+        if fits {
+            return;
+        }
+        // Some result lies outside `i64`, so `out` is a `BigInts` column whatever the others are,
+        // and the exact results are written to it directly.
+        zip_big_arithmetic(op, *l, *r, out.big_ints_mut());
+        return;
+    }
+    let mut results = Vec::with_capacity(left.len().min(right.len()));
+    int_views!(left, right, |l, r| zip_big_arithmetic(
+        op,
+        *l,
+        *r,
+        &mut results
+    ));
+    out.extend_ints(results);
+}
+
+/// `UInt - UInt`, an `Int` column appended to `out`: the machine-arithmetic fast path
+/// ([`zip_uint_difference`]), or the differences as [`crate::int::Int`]s where one lies outside
+/// `i64`.
+fn uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut Tile) {
+    if let Tile::Scalar(ColumnValue::Ints(o)) = out
+        && zip_uint_difference(l, r, o)
+    {
+        return;
+    }
+    let mut results = Vec::with_capacity(l.len());
+    zip_big_uint_difference(l, r, &mut results);
+    out.extend_ints(results);
 }
 
 /// Apply a binary operation element-wise on two `Tile`s, appending the result to `out`,
@@ -292,6 +371,7 @@ mod tests {
     use std::time::Duration;
 
     use super::apply_binop_into;
+    use crate::int::Int;
     use crate::interpreter::*;
     use test_log::test;
 
@@ -590,5 +670,86 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, Tile::Scalar(ColumnValue::Ints(Vec::new())));
+    }
+
+    /// `2^63`, one past `i64::MAX`.
+    fn past_max() -> Int {
+        Int::from(1_u64 << 63)
+    }
+
+    fn ints(values: &[i64]) -> Tile {
+        Tile::Scalar(ColumnValue::Ints(values.to_vec()))
+    }
+
+    /// One result outside `i64` makes the whole result column `BigInts`; an operation over that
+    /// column whose results all fit writes machine integers again.
+    #[test]
+    fn an_overflowing_column_is_big_ints_and_a_fitting_one_is_not() {
+        let (add, sub) = (
+            BinOpKind::Arithmetic(ArithmeticKind::Add),
+            BinOpKind::Arithmetic(ArithmeticKind::Sub),
+        );
+        let sum = apply_binop_column(add, &ints(&[i64::MAX, 1]), &ints(&[1, 1]));
+        assert!(
+            matches!(&sum, Tile::Scalar(ColumnValue::BigInts(v)) if *v == [past_max(), Int::small(2)]),
+            "{sum:?}"
+        );
+        let back = apply_binop_column(sub, &sum, &ints(&[1, 1]));
+        assert!(
+            matches!(&back, Tile::Scalar(ColumnValue::Ints(v)) if *v == [i64::MAX, 1]),
+            "{back:?}"
+        );
+    }
+
+    /// A column an earlier call made `BigInts` takes later machine results as `Int`s.
+    #[test]
+    fn a_big_ints_column_takes_later_machine_results() {
+        let add = BinOpKind::Arithmetic(ArithmeticKind::Add);
+        let mut out = ints(&[]);
+        apply_binop_into(add, &ints(&[i64::MAX]), &ints(&[1]), &mut out);
+        apply_binop_into(add, &ints(&[1, 2]), &ints(&[10, 20]), &mut out);
+        let want = vec![past_max(), Int::small(11), Int::small(22)];
+        assert!(
+            matches!(&out, Tile::Scalar(ColumnValue::BigInts(v)) if *v == want),
+            "{out:?}"
+        );
+    }
+
+    /// A `BigInts` column and a column of machine integers compare by value.
+    #[test]
+    fn integers_compare_across_column_forms() {
+        let big = Tile::Scalar(ColumnValue::BigInts(vec![
+            past_max(),
+            -past_max() - Int::ONE,
+            Int::small(3),
+        ]));
+        let small = ints(&[i64::MAX, i64::MIN, 3]);
+        let compare = |op, l: &Tile, r: &Tile| apply_binop_column(BinOpKind::Compare(op), l, r);
+        assert_eq!(
+            compare(CompareKind::Greater, &big, &small),
+            Tile::Scalar(ColumnValue::Bools(vec![true, false, false]))
+        );
+        assert_eq!(
+            compare(CompareKind::Equals, &small, &big),
+            Tile::Scalar(ColumnValue::Bools(vec![false, false, true]))
+        );
+    }
+
+    /// `UInt - UInt` is an `Int` column: machine integers while every difference fits.
+    #[test]
+    fn a_uint_difference_outside_i64_is_big_ints() {
+        let sub = BinOpKind::Arithmetic(ArithmeticKind::Sub);
+        let uints = |v: &[u64]| Tile::Scalar(ColumnValue::UInts(v.to_vec()));
+        let diff = apply_binop_column(sub, &uints(&[0, 5]), &uints(&[u64::MAX, 7]));
+        let want = vec![-Int::from(u64::MAX), Int::small(-2)];
+        assert!(
+            matches!(&diff, Tile::Scalar(ColumnValue::BigInts(v)) if *v == want),
+            "{diff:?}"
+        );
+        let diff = apply_binop_column(sub, &uints(&[5]), &uints(&[7]));
+        assert!(
+            matches!(&diff, Tile::Scalar(ColumnValue::Ints(v)) if *v == [-2]),
+            "{diff:?}"
+        );
     }
 }

@@ -1681,7 +1681,7 @@ mod tests {
         let discharged = Bound::with_subst(
             solver,
             dep("x"),
-            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::Int(7))),
+            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::int(7))),
         );
         assert!(bound_scope_gaps(solver, &scope, &discharged).is_empty());
         // Discharged to a term naming a binder the holder cannot name: what lands in the holder
@@ -1761,13 +1761,13 @@ mod tests {
             Type::Hole,
             opaque_let(
                 &nested,
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
                 TypedExpr::var(nested.clone()),
             ),
         );
         let definiens = opaque_let(
             &in_definiens,
-            TypedExpr::lit(Lit::Int(2)),
+            TypedExpr::lit(Lit::int(2)),
             TypedExpr::var(in_definiens.clone()),
         );
         let body = opaque_let(&outer, definiens, lambda);

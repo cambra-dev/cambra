@@ -649,7 +649,7 @@ mod tests {
         let no_types = |ty: &Type| panic!("no type is read, read {ty}");
         let mut parser = Parser::new(&no_types);
         let x = parser.emit(Instr::Input { path: Vec::new() });
-        let one = parser.emit(Instr::Const(Value::Int(1)));
+        let one = parser.emit(Instr::Const(Value::int(1)));
         let add = InterpreterBinOp::from(BinOpKind::Arithmetic(ArithmeticKind::Add));
         let sum = parser.emit(Instr::Bin(add, x, one));
         assert!(parser.root_of(&Val::Slot(sum, int())).is_some());

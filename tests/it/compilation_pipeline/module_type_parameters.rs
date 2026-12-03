@@ -76,22 +76,22 @@ const NEST: &str = indoc! {"
 #[case::a_value(indoc! {"
     run box(T=Int, x=3) as b
     b::held
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::a_function(indoc! {"
     run box(T=Int, x=3) as b
     b::get(5)
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::a_used_function(indoc! {"
     run box(T=Int, x=3) as b use get
     get(5)
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::two_runs_at_two_types(
     indoc! {r#"
         run box(T=String, x="a") as s
         run box(T=Int, x=3) as i
         i::held
     "#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::a_local_alias(
     indoc! {"
@@ -99,7 +99,7 @@ const NEST: &str = indoc! {"
         run box(T=Pos, x=3) as b
         b::held
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::a_refinement_reading_a_local_value(
     indoc! {"
@@ -107,18 +107,18 @@ const NEST: &str = indoc! {"
         run box(T={Int where _ > lo}, x=3) as b
         b::held
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::an_inferred_kind(indoc! {"
     run adder(T=Int, x=4) as a
     a::y
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::a_default_over_another_parameter(
     indoc! {"
         run keyed(K=Int, x=(5, 6)) as k
         k::held
     "},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case::a_type_member(
     indoc! {"
@@ -126,7 +126,7 @@ const NEST: &str = indoc! {"
         x: h::Pair = (h::first=1, h::second=2)
         x.h::second
     "},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[case::a_used_type_member(
     indoc! {"
@@ -134,14 +134,14 @@ const NEST: &str = indoc! {"
         x: Pair = (h::first=1, h::second=2)
         x.h::second
     "},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[case::a_nested_run_at_a_type_over_a_parameter(
     indoc! {"
         run nest(U=Int, y=4) as n
         n::out.n::a
     "},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case::a_type_member_through_a_member(
     indoc! {"
@@ -149,7 +149,7 @@ const NEST: &str = indoc! {"
         x: s::k::Pair = (s::k::first=1, s::k::second=2)
         x.s::k::first
     "},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case::a_module_type_over_a_parameter(
     indoc! {"
@@ -157,13 +157,13 @@ const NEST: &str = indoc! {"
         run typed(T=Int, m=b) as t
         t::v
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 #[case::a_root_parameter_takes_its_default(indoc! {"
     param T = Int
     x: T = 3
     x
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[timeout(Duration::from_secs(10))]
 fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
     check_program_scalar(
@@ -203,13 +203,13 @@ fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
 #[case::a_value(indoc! {"
     import valued(T=Int)
     valued::z.valued::a
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::a_refinement_of_literals(
     indoc! {"
         import valued(T={Int where _ > 0})
         valued::z.valued::a
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::a_type_member(
     indoc! {"
@@ -217,7 +217,7 @@ fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
         x: holder::Pair = (holder::first=1, holder::second=2)
         x.holder::first
     "},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case::a_used_type_member(
     indoc! {"
@@ -225,7 +225,7 @@ fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
         x: Pair = (holder::first=1, holder::second=2)
         x.holder::first
     "},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case::another_imports_member(
     indoc! {"
@@ -234,7 +234,7 @@ fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
         x: g::Pair = (g::first=(h::first=1, h::second=2), g::second=(h::first=3, h::second=4))
         x.g::second.h::first
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case::another_imports_member_below(
     indoc! {"
@@ -243,7 +243,7 @@ fn a_run_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
         x: h::Pair = (h::first=(g::first=1, g::second=2), h::second=(g::first=3, g::second=4))
         x.h::second.g::first
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[timeout(Duration::from_secs(10))]
 fn an_import_takes_its_type_arguments(#[case] root: &str, #[case] expected: Value) {
@@ -343,7 +343,7 @@ fn imports_at_one_type_written_two_ways_reach_one_shared_import() {
         "{:?}",
         shared_imports(&program)
     );
-    check_program_scalar(&program, Value::Int(3));
+    check_program_scalar(&program, Value::int(3));
 }
 
 #[rstest]

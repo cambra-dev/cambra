@@ -49,7 +49,7 @@ fn union(tag: &str, inner: Value) -> Value {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // A payload-carrying constructor, and the nullary form.
-#[case("`some(1)", union("some", Value::Int(1)))]
+#[case("`some(1)", union("some", Value::int(1)))]
 #[case("`none", union("none", Value::Unit))]
 // `` `tag() `` is the same as `` `tag ``: a tag naming no payload injects `Unit`.
 #[case("`none()", union("none", Value::Unit))]
@@ -59,7 +59,7 @@ fn union(tag: &str, inner: Value) -> Value {
 
         a: Int = 20
         `some(a + 1)"#},
-    union("some", Value::Int(21))
+    union("some", Value::int(21))
 )]
 // Tags are structural and undeclared, so any spelling constructs.
 #[case("`widget(\"x\")", union("widget", Value::String("x".into())))]
@@ -102,7 +102,7 @@ fn test_variant_construction(#[case] code: &str, #[case] expected: Value) {
 
         x = `some(1)
         x"#},
-    union("some", Value::Int(1))
+    union("some", Value::int(1))
 )]
 // Two hops of let-binding, so the value is memoised more than once.
 #[case(
@@ -131,14 +131,14 @@ fn test_let_bound_variant_payload_column(#[case] code: &str, #[case] expected: V
 
         c: Bool = True
         `some(1) if c else `some(2)"#},
-    union("some", Value::Int(1))
+    union("some", Value::int(1))
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         `some(1) if c else `some(2)"#},
-    union("some", Value::Int(2))
+    union("some", Value::int(2))
 )]
 // A `Unit` payload in the same position — both column holes at once.
 #[case(
@@ -154,7 +154,7 @@ fn test_let_bound_variant_payload_column(#[case] code: &str, #[case] expected: V
 
         n: Int = 5
         `some(n) if n > 1 else `some(0)"#},
-    union("some", Value::Int(5))
+    union("some", Value::int(5))
 )]
 fn test_conditional_variant_arms(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -164,9 +164,9 @@ fn test_conditional_variant_arms(#[case] code: &str, #[case] expected: Value) {
 /// predicate of each of the conditional's arms, where it selects one value and sweeps nothing.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::first_arm("`a(9) if c else `c(-1)", Value::Int(10))]
-#[case::nullary_arm("`b if c else `c(-1)", Value::Int(20))]
-#[case::last_arm("`a(9) if 2 > 3 else `c(-1)", Value::Int(10))]
+#[case::first_arm("`a(9) if c else `c(-1)", Value::int(10))]
+#[case::nullary_arm("`b if c else `c(-1)", Value::int(20))]
+#[case::last_arm("`a(9) if 2 > 3 else `c(-1)", Value::int(10))]
 fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: Value) {
     let code = formatdoc! {"
         def pick(o):
@@ -208,7 +208,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 v + 1
             case `none:
                 0"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // The other tag selects the other arm, and a binder-less `case` still matches.
 #[case(
@@ -220,7 +220,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 v + 1
             case `none:
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 // Arm order does not matter: the arms are tag-disjoint.
 #[case(
@@ -232,7 +232,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 0
             case `some(v):
                 v + 1"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // A single-arm `match` — the degenerate partition needs no union at all.
 #[case(
@@ -242,7 +242,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
         match x:
             case `some(v):
                 v * 10"#},
-    Value::Int(30)
+    Value::int(30)
 )]
 // The arm body is a block, not just a trailing expression: a `let` then a value.
 #[case(
@@ -255,7 +255,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 d + 1
             case `none:
                 0"#},
-    Value::Int(9)
+    Value::int(9)
 )]
 // The scrutinee is an expression, not a bound name.
 #[case(
@@ -266,7 +266,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 v - 1
             case `none:
                 0"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // `_` over a payload-carrying tag: there *is* a payload and the arm declines to read
 // it. The payload-less spelling `` case `some: `` is a different claim and is rejected
@@ -280,7 +280,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 1
             case `none:
                 0"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // The arm body reads an outer binding alongside its payload.
 #[case(
@@ -293,7 +293,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 v + k
             case `none:
                 k"#},
-    Value::Int(107)
+    Value::int(107)
 )]
 // A non-`Int` arm result — tag dispatch is value-agnostic.
 #[case(
@@ -317,7 +317,7 @@ fn test_a_match_as_a_conditional_s_guard(#[case] value: &str, #[case] expected: 
                 `some(v * 3)
             case `none:
                 `some(0)"#},
-    union("some", Value::Int(6))
+    union("some", Value::int(6))
 )]
 fn test_match_scalar(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -339,7 +339,7 @@ fn test_match_scalar(#[case] code: &str, #[case] expected: Value) {
             case `none:
                 0
         n"},
-    Value::Int(8)
+    Value::int(8)
 )]
 // The one-line form, parenthesised because the value position has no bracket of
 // its own.
@@ -348,7 +348,7 @@ fn test_match_scalar(#[case] code: &str, #[case] expected: Value) {
         x = `some(7)
         n = (match x: case `some(v): v + 1 case `none: 0)
         n"},
-    Value::Int(8)
+    Value::int(8)
 )]
 // A one-line `match` as a call argument — a bracket the source already carries.
 #[case(
@@ -357,7 +357,7 @@ fn test_match_scalar(#[case] code: &str, #[case] expected: Value) {
             k * 2
         x = `none
         double(match x: case `some(v): v case `none: 21)"},
-    Value::Int(42)
+    Value::int(42)
 )]
 // A nested one-line `match` inside an arm body, under its own bracket.
 #[case(
@@ -365,7 +365,7 @@ fn test_match_scalar(#[case] code: &str, #[case] expected: Value) {
         x = `some(`none)
         n = (match x: case `some(w): (match w: case `some(v): v case `none: 3) case `none: 9)
         n"},
-    Value::Int(3)
+    Value::int(3)
 )]
 fn test_match_as_an_assigned_value(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -384,7 +384,7 @@ fn test_match_as_an_assigned_value(#[case] code: &str, #[case] expected: Value) 
                 v + 1
             case Option::none:
                 0"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -395,7 +395,7 @@ fn test_match_as_an_assigned_value(#[case] code: &str, #[case] expected: Value) 
                 v + 1
             case Option::none:
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -423,7 +423,7 @@ fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
                 v
             case `none:
                 0"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // Several unreachable arms, including ones whose payload is never mentioned.
 #[case(
@@ -437,7 +437,7 @@ fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
                 1
             case `none:
                 2"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // An unreachable arm that **reads** its binder. Nothing can reach the arm, so no
 // value ever flows through `v` — but the read still states what it needs of it,
@@ -451,7 +451,7 @@ fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
                 v + v
             case `none:
                 7"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 // The same, drawing on a different requirement: `*` has no `String` row where `+`
 // does, so the choice cannot be coming from a fixed default.
@@ -464,7 +464,7 @@ fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
                 v * v
             case `none:
                 8"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // A unary read, whose single row forces the choice with nothing else to go on.
 #[case(
@@ -476,7 +476,7 @@ fn test_match_annotated_option(#[case] code: &str, #[case] expected: Value) {
                 -v
             case `none:
                 9"#},
-    Value::Int(9)
+    Value::int(9)
 )]
 fn test_match_keeps_unreachable_arms(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -497,7 +497,7 @@ fn an_unreachable_arm_payload_takes_its_type_from_the_join() {
                 case `b(w):
                     `p(w)
         "},
-        union("p", Value::Int(1)),
+        union("p", Value::int(1)),
     );
 }
 
@@ -507,15 +507,15 @@ fn an_unreachable_arm_payload_takes_its_type_from_the_join() {
 #[timeout(Duration::from_secs(10))]
 #[case::one_tag(
     "(`circle(1), 2) if c else (`circle(5), 3)",
-    make_tuple(&[union("circle", Value::Int(1)), Value::Int(2)])
+    make_tuple(&[union("circle", Value::int(1)), Value::int(2)])
 )]
 #[case::two_tags(
     "(`circle(1), 2) if c else (`dot(()), 3)",
-    make_tuple(&[union("circle", Value::Int(1)), Value::Int(2)])
+    make_tuple(&[union("circle", Value::int(1)), Value::int(2)])
 )]
 #[case::two_tags_second_arm(
     "(`circle(1), 2) if not c else (`dot(()), 3)",
-    make_tuple(&[union("dot", Value::Unit), Value::Int(3)])
+    make_tuple(&[union("dot", Value::Unit), Value::int(3)])
 )]
 fn a_product_of_variants_joins(#[case] join: &str, #[case] expected: Value) {
     check_scalar(
@@ -577,7 +577,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 v + 1
             case _:
                 0"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // No tagged arm matches — the scrutinee's tag is one no arm names, which is the
 // case `the default arm exists for and the one the subset rule used to reject.
@@ -590,7 +590,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 v + 1
             case _:
                 99"#},
-    Value::Int(99)
+    Value::int(99)
 )]
 // The default arm reads an outer binding rather than a payload (it binds none).
 #[case(
@@ -603,7 +603,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 v
             case _:
                 k"#},
-    Value::Int(42)
+    Value::int(42)
 )]
 // Several tagged arms plus a default; a tagged one still wins.
 #[case(
@@ -617,7 +617,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 w + 20
             case _:
                 0"#},
-    Value::Int(22)
+    Value::int(22)
 )]
 // The arm body is the **bare payload binder**. This is the shape that pins the
 // payload edge: with the arms' variant merely related to a common supertype of the
@@ -634,7 +634,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 v
             case _:
                 0"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // The same shape at a non-`Int` payload, so nothing about it is arithmetic-specific.
 #[case(
@@ -659,7 +659,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 7
             case _:
                 0"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 // A default arm on a `match` over a **function parameter**, where the scrutinee is
 // still an inference variable when the arms' variant is demanded of it — so the
@@ -674,7 +674,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                 case _:
                     0
         pick(`a(1))"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // A variant payload matched again inside the arm, both levels with a default.
 #[case(
@@ -688,7 +688,7 @@ fn an_unreachable_arm_payload_its_reads_reject_is_a_type_error(#[case] payload: 
                         v + 1
             case _:
                 0"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 fn test_match_default_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -717,7 +717,7 @@ fn test_match_default_arm(#[case] code: &str, #[case] expected: Value) {
         match x:
             case _:
                 7"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 // A non-variant scrutinee. No arm names a tag, so nothing demands one.
 #[case(
@@ -727,7 +727,7 @@ fn test_match_default_arm(#[case] code: &str, #[case] expected: Value) {
         match x:
             case _:
                 7"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 // The arm reads an outer binding; the scrutinee decides nothing.
 #[case(
@@ -737,7 +737,7 @@ fn test_match_default_arm(#[case] code: &str, #[case] expected: Value) {
         match `a(99):
             case _:
                 k + 4"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 fn test_match_with_only_a_default_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -783,7 +783,7 @@ fn test_default_only_match_still_types_its_scrutinee() {
                 case `b(w):
                     w + 100
         pick(`a(1))"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // **Two call sites with different tags** — each arm is selected by a different
 // caller, so this is the N-arm fan-out actually dispatching: 1 + (2 + 100).
@@ -797,7 +797,7 @@ fn test_default_only_match_still_types_its_scrutinee() {
                 case `b(w):
                     w + 100
         pick(`a(1)) + pick(`b(2))"#},
-    Value::Int(103)
+    Value::int(103)
 )]
 // A non-`Int` payload, to pin that nothing here is arithmetic-specific.
 #[case(
@@ -839,7 +839,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(\x -> x * 10, `some(2))
     "},
-    Value::Int(20)
+    Value::int(20)
 )]
 // The other arm, taken.
 #[case(
@@ -853,7 +853,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(\x -> x * 10, `none)
     "},
-    Value::Int(0)
+    Value::int(0)
 )]
 // The payload bound by an assignment from the `match`, then applied.
 #[case(
@@ -868,7 +868,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(\x -> x * 10, `some(2))
     "},
-    Value::Int(20)
+    Value::int(20)
 )]
 // A named `def` passed for `f` instead of a lambda.
 #[case(
@@ -885,7 +885,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(times_ten, `some(2))
     "},
-    Value::Int(20)
+    Value::int(20)
 )]
 // `f` read twice, beside a compound argument nested in a constructor.
 #[case(
@@ -899,7 +899,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(\x -> x + 1, `some(2 + 3))
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 // No `match`: the same `Let`-wrapped argument tuple, with `f` applied directly.
 #[case(
@@ -909,7 +909,7 @@ fn test_match_on_parameter(#[case] code: &str, #[case] expected: Value) {
 
         ap(\x -> x * 10, 2 + 3)
     "},
-    Value::Int(50)
+    Value::int(50)
 )]
 fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -936,7 +936,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
                     0
         pick((v=`b(5)))
     "#},
-    Value::Int(0)
+    Value::int(0)
 )]
 // The named arm still matches, so the narrowed reading does not cost the tag it keeps.
 #[case(
@@ -949,7 +949,7 @@ fn test_function_parameter_beside_a_compound_argument(#[case] code: &str, #[case
                     0
         pick((v=`a(5)))
     "#},
-    Value::Int(6)
+    Value::int(6)
 )]
 fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -977,7 +977,7 @@ fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: V
         n: Int = 1
         x: {`some{Int} | `none} = `some(n)
         x"#},
-    union("some", Value::Int(1))
+    union("some", Value::int(1))
 )]
 #[case(
     indoc::indoc! {r#"
@@ -993,7 +993,7 @@ fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: V
         n: Int = 1
         x: {`none | `some{Int}} = `some(n)
         x"#},
-    union("some", Value::Int(1))
+    union("some", Value::int(1))
 )]
 // More than two arms, with distinct payload types.
 #[case(
@@ -1010,7 +1010,7 @@ fn test_default_arm_under_a_record_field(#[case] code: &str, #[case] expected: V
         n: Int = 1
         x: {`outer{`some{Int} | `none} | `done} = `outer(`some(n))
         x"#},
-    union("outer", union("some", Value::Int(1)))
+    union("outer", union("some", Value::int(1)))
 )]
 fn test_variant_type_annotation(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1031,7 +1031,7 @@ fn test_variant_type_annotation(#[case] code: &str, #[case] expected: Value) {
                 v
             case `none:
                 0"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -1042,7 +1042,7 @@ fn test_variant_type_annotation(#[case] code: &str, #[case] expected: Value) {
                 v
             case `none:
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 fn test_variant_type_dispatches_like_option(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1066,7 +1066,7 @@ fn test_variant_type_dispatches_like_option(#[case] code: &str, #[case] expected
 
         x <: {`some{Int} | `none} = `some(1)
         x"#},
-    union("some", Value::Int(1))
+    union("some", Value::int(1))
 )]
 // One arm suffices, because `x` carries one tag. The exact form of the same program
 // is a rejection — see `test_variant_type_rejections`.
@@ -1077,7 +1077,7 @@ fn test_variant_type_dispatches_like_option(#[case] code: &str, #[case] expected
         match x:
             case `some(v):
                 v"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // Handling more tags than the value carries stays legal under either form: the extra
 // arm is unreachable and kept.
@@ -1090,7 +1090,7 @@ fn test_variant_type_dispatches_like_option(#[case] code: &str, #[case] expected
                 v
             case `none:
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 // At a parameter, where the same asymmetry motivated the split.
 #[case(
@@ -1101,7 +1101,7 @@ fn test_variant_type_dispatches_like_option(#[case] code: &str, #[case] expected
                 case `some(w):
                     w + 1
         f(`some(1))"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 fn test_bounded_variant_annotation(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1247,7 +1247,7 @@ fn test_a_named_payload_is_not_optional(#[case] code: &str) {
                 v
             case `none:
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -1258,7 +1258,7 @@ fn test_a_named_payload_is_not_optional(#[case] code: &str) {
                 v
             case `none(_):
                 0"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 fn test_empty_payload_arm_matches_a_payload_less_tag(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1365,7 +1365,7 @@ fn test_pipe_is_still_logical_or(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2, 3]:
             acc := `some(i)
         acc"#},
-    union("some", Value::Int(3))
+    union("some", Value::int(3))
 )]
 // A `` `none `` seed with `` `some `` writes — the seed is the *other* arm, so the value
 // space is the join and the emitted column has to carry both tags.
@@ -1376,7 +1376,7 @@ fn test_pipe_is_still_logical_or(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2, 3]:
             acc := `some(i)
         acc"#},
-    union("some", Value::Int(3))
+    union("some", Value::int(3))
 )]
 // A conditional write choosing between the two tags per iteration.
 #[case(
@@ -1386,7 +1386,7 @@ fn test_pipe_is_still_logical_or(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2, 3]:
             acc := `some(i) if i > 2 else `none
         acc"#},
-    union("some", Value::Int(3))
+    union("some", Value::int(3))
 )]
 // The last write takes the *other* tag, so the surviving value is the seed's arm
 // rather than the one the writes mostly used.
@@ -1407,7 +1407,7 @@ fn test_pipe_is_still_logical_or(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2, 3]:
             acc := `some(i)
         acc"#},
-    union("some", Value::Int(3))
+    union("some", Value::int(3))
 )]
 // A nominal `Option` held in a mutable variable is one type, whatever its seed and
 // writes build, and is held as the same union.
@@ -1418,7 +1418,7 @@ fn test_pipe_is_still_logical_or(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2, 3]:
             acc := Option::some(i) if i > 2 else Option::none
         acc"#},
-    union("some", Value::Int(3))
+    union("some", Value::int(3))
 )]
 fn test_variant_valued_mut_var(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1459,7 +1459,7 @@ fn test_match_over_conditional_collection() {
         xs = [1, 2]
         ys = [`a(v) if v > 1 else `a(0) for v in xs]
         sum([unwrap(m) for m in ys])"#};
-    check_scalar(code, Value::Int(2));
+    check_scalar(code, Value::int(2));
 }
 
 /// Control for [`test_match_over_conditional_collection`]: the same two-arm `match`
@@ -1479,7 +1479,7 @@ fn test_multi_arm_match_over_plain_collection() {
         xs = [1, 2]
         ys = [`a(v) for v in xs]
         sum([unwrap(m) for m in ys])"#};
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 /// A **list literal of variants**.
@@ -1502,7 +1502,7 @@ fn test_multi_arm_match_over_plain_collection() {
                     v
         xs = [`a(1), `a(2)]
         sum([unwrap(m) for m in xs])"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 // **Mixed tags in one literal** — the case `a per-element extent cannot describe.
 #[case(
@@ -1516,7 +1516,7 @@ fn test_multi_arm_match_over_plain_collection() {
                     w + 100
         xs = [`a(1), `b(2)]
         sum([unwrap(m) for m in xs])"#},
-    Value::Int(103)
+    Value::int(103)
 )]
 // A `Unit`-payload arm alongside a payload-carrying one.
 #[case(
@@ -1530,7 +1530,7 @@ fn test_multi_arm_match_over_plain_collection() {
                     7
         xs = [`a(1), `none]
         sum([unwrap(m) for m in xs])"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // A nested variant payload, so the constant recursion is exercised.
 #[case(
@@ -1544,7 +1544,7 @@ fn test_multi_arm_match_over_plain_collection() {
                             v
         xs = [`a(`b(4))]
         sum([unwrap(m) for m in xs])"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // Two levels of nesting: A-normalization names each payload, so the element holds
 // a chain of two bindings and the flattening has to reach both.
@@ -1561,7 +1561,7 @@ fn test_multi_arm_match_over_plain_collection() {
                                     v
         xs = [`a(`b(`c(4)))]
         sum([unwrap(m) for m in xs])"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 fn test_list_literal_of_variants(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1576,7 +1576,7 @@ fn test_list_literal_of_variants(#[case] code: &str, #[case] expected: Value) {
 #[timeout(Duration::from_secs(10))]
 #[case(indoc::indoc! {r#"
     x: {`a{Int}} = `a(1)
-    x"#}, union("a", Value::Int(1)))]
+    x"#}, union("a", Value::int(1)))]
 // The nullary arm both ways: bare, and with its unit payload written out. Those
 // agree because the empty product *is* unit, so the two spell one type.
 #[case(indoc::indoc! {r#"
@@ -1594,7 +1594,7 @@ fn test_list_literal_of_variants(#[case] code: &str, #[case] expected: Value) {
         for i in [1, 2]:
             acc := `a(i)
         acc"#},
-    union("a", Value::Int(2))
+    union("a", Value::int(2))
 )]
 // A `|`-chain nested as a one-arm variant's payload. The inner variant reuses
 // the arm's braces rather than doubling them — the form `Type`'s `Display`
@@ -1603,7 +1603,7 @@ fn test_list_literal_of_variants(#[case] code: &str, #[case] expected: Value) {
     indoc::indoc! {r#"
         x: {`a{`some{Int} | `none}} = `a(`some(1))
         x"#},
-    union("a", union("some", Value::Int(1)))
+    union("a", union("some", Value::int(1)))
 )]
 // A tag's braces are the payload type's own, elided, so the one-tuple's comma is
 // what makes this a one-tuple payload — `` `a{Int} `` (above) is a bare `Int`.
@@ -1613,19 +1613,19 @@ fn test_list_literal_of_variants(#[case] code: &str, #[case] expected: Value) {
     indoc::indoc! {r#"
         x: {`a{Int,}} = `a((1,))
         x"#},
-    union("a", make_tuple(&[Value::Int(1)]))
+    union("a", make_tuple(&[Value::int(1)]))
 )]
 #[case(
     indoc::indoc! {r#"
         x: {`a{Int,}} = `a(1,)
         x"#},
-    union("a", make_tuple(&[Value::Int(1)]))
+    union("a", make_tuple(&[Value::int(1)]))
 )]
 // The tag's parens are the product term's, so a constructor reads like a call:
 // several values need no second bracket, and a record payload is written once.
 #[case(indoc::indoc! {r#"
     x: {`a{Int, Bool}} = `a(1, True)
-    x"#}, union("a", make_tuple(&[Value::Int(1), Value::Bool(true)])))]
+    x"#}, union("a", make_tuple(&[Value::int(1), Value::Bool(true)])))]
 fn test_one_arm_variant_type(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1745,7 +1745,7 @@ fn test_two_call_sites_of_a_match_udf() {
         p = unwrap(`a(1))
         q = unwrap(`a(2))
         p + q"#};
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 /// Control for [`test_two_call_sites_of_a_match_udf`]: a **single-arm** `match`
@@ -1764,7 +1764,7 @@ fn test_single_arm_match_udf_takes_two_call_sites() {
         p = unwrap(`a(1))
         q = unwrap(`a("s"))
         p"#};
-    check_scalar(code, Value::Int(1));
+    check_scalar(code, Value::int(1));
 }
 
 // A `match` arm that does not mention its payload binder is a constant function
@@ -1783,7 +1783,7 @@ fn test_single_arm_match_udf_takes_two_call_sites() {
                 base + n
             case `none:
                 base + 0
-    t"}, Value::Int(6))]
+    t"}, Value::int(6))]
 // As the program's final expression.
 #[case(indoc! {"
     base = 3
@@ -1791,12 +1791,12 @@ fn test_single_arm_match_udf_takes_two_call_sites() {
         case `some(n):
             base + n
         case `none:
-            base + 0"}, Value::Int(6))]
+            base + 0"}, Value::int(6))]
 // The one-line form.
 #[case(indoc! {"
     base = 3
     t = (match `none: case `some(n): base + n case `none: base * 2)
-    t"}, Value::Int(6))]
+    t"}, Value::int(6))]
 // The arm the scrutinee does not take is the computing one.
 #[case(indoc! {"
     base = 10
@@ -1805,7 +1805,7 @@ fn test_single_arm_match_udf_takes_two_call_sites() {
                 base + n
             case `none:
                 base * 2
-    t"}, Value::Int(20))]
+    t"}, Value::int(20))]
 // Nested: the outer arm is binder-free, and the `match` inside it is what the
 // lift has to reach.
 #[case(indoc! {"
@@ -1819,7 +1819,7 @@ fn test_single_arm_match_udf_takes_two_call_sites() {
                         base + 1
             case `none:
                 0
-    t"}, Value::Int(5))]
+    t"}, Value::int(5))]
 fn test_const_lifted_arm_is_point_free(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1837,7 +1837,7 @@ fn test_const_lifted_arm_is_point_free(#[case] code: &str, #[case] expected: Val
                 acc += 1
             case `b:
                 acc += 10
-    acc"}, Value::Int(12))]
+    acc"}, Value::int(12))]
 // `case _:` is already the fallback the trailing `true` guard names.
 #[case(indoc! {"
     acc := 0
@@ -1847,7 +1847,7 @@ fn test_const_lifted_arm_is_point_free(#[case] code: &str, #[case] expected: Val
                 acc += 1
             case _:
                 acc += 10
-    acc"}, Value::Int(12))]
+    acc"}, Value::int(12))]
 // An arm that does not write an accumulator is that accumulator's carry
 // position, as an `if` without an `else` is. Each arm here writes one of the
 // two, so each is a non-writing arm for the other.
@@ -1860,7 +1860,7 @@ fn test_const_lifted_arm_is_point_free(#[case] code: &str, #[case] expected: Val
                 acc += 1
             case `b:
                 other += 100
-    acc"}, Value::Int(2))]
+    acc"}, Value::int(2))]
 #[case(indoc! {"
     acc := 0
     other := 0
@@ -1870,7 +1870,7 @@ fn test_const_lifted_arm_is_point_free(#[case] code: &str, #[case] expected: Val
                 acc += 1
             case `b:
                 other += 100
-    other"}, Value::Int(100))]
+    other"}, Value::int(100))]
 fn test_match_in_a_for_loop_body(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1889,7 +1889,7 @@ fn test_match_in_a_for_loop_body(#[case] code: &str, #[case] expected: Value) {
                 acc += n
             case `b(k):
                 acc += k
-    acc"}, Value::Int(10))]
+    acc"}, Value::int(10))]
 fn test_match_arm_reading_its_payload_in_a_loop(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1908,7 +1908,7 @@ fn test_match_arm_reading_its_payload_in_a_loop(#[case] code: &str, #[case] expe
                 o << n
             case `b(k):
                 o << k * 100
-    sum(o)"}, Value::Int(307))]
+    sum(o)"}, Value::int(307))]
 // The `case _:` fallback feeds too, so the fan-out spans a tagged arm and the
 // default one.
 #[case(indoc! {"
@@ -1919,7 +1919,7 @@ fn test_match_arm_reading_its_payload_in_a_loop(#[case] code: &str, #[case] expe
                 o << n
             case _:
                 o << 100
-    sum(o)"}, Value::Int(107))]
+    sum(o)"}, Value::int(107))]
 fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1930,8 +1930,8 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
 // positions only, while the record commits on every arm's.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum(o)", Value::Int(2))]
-#[case("acc", Value::Int(3))]
+#[case("sum(o)", Value::int(2))]
+#[case("acc", Value::int(3))]
 fn test_feed_and_accumulator_in_one_match(#[case] tail: &str, #[case] expected: Value) {
     let loop_program = indoc! {"
         o: Feed(_)
@@ -1963,7 +1963,7 @@ fn test_every_arm_feeds_beside_an_accumulator() {
                         o << 100
                         acc += k
             sum(o)"},
-        Value::Int(102),
+        Value::int(102),
     );
 }
 
@@ -1983,7 +1983,7 @@ fn test_a_tap_value_reads_the_accumulator() {
                     case `b(k):
                         acc += k
             sum(o)"},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1994,8 +1994,8 @@ fn test_a_tap_value_reads_the_accumulator() {
 /// `variant_project` answers.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum(o)", Value::Int(7))]
-#[case("acc", Value::Int(3))]
+#[case("sum(o)", Value::int(7))]
+#[case("acc", Value::int(3))]
 fn test_a_tap_value_reads_its_payload(#[case] tail: &str, #[case] expected: Value) {
     let loop_program = indoc! {"
         o: Feed(_)
@@ -2031,7 +2031,7 @@ fn test_a_tap_value_reads_its_payload_and_the_accumulator() {
                     case `b(k):
                         acc += k
             sum(o)"},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -2039,8 +2039,8 @@ fn test_a_tap_value_reads_its_payload_and_the_accumulator() {
 /// other counts. The shape a `match` in a loop is written for.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum(out)", Value::Int(30))]
-#[case("errors", Value::Int(1))]
+#[case("sum(out)", Value::int(30))]
+#[case("errors", Value::int(1))]
 fn test_a_match_in_a_loop_partitions_a_tagged_stream(#[case] tail: &str, #[case] expected: Value) {
     let loop_program = indoc! {"
         out: Feed(_)
@@ -2068,7 +2068,7 @@ fn test_a_match_in_a_loop_partitions_a_tagged_stream(#[case] tail: &str, #[case]
                 acc += seq
             case `close:
                 acc += 1
-    acc"}, Value::Int(8))]
+    acc"}, Value::int(8))]
 fn test_the_spec_match_in_a_loop_example(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2096,7 +2096,7 @@ fn test_the_spec_match_in_a_loop_example(#[case] code: &str, #[case] expected: V
         case `none:
             0"#})]
 fn a_collection_payload_is_one_variant_value(#[case] code: &str) {
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 /// One variant per row when each row's payload is a collection: the groups `[1]`, `[2, 3]`
@@ -2209,7 +2209,7 @@ fn a_mutable_variable_holds_a_collection_payload(#[case] program: &str, #[case] 
                     sum(xs)
                 case Held::none:
                     0"},
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -2247,7 +2247,7 @@ fn a_conditional_joins_distinct_collection_payload_tags(#[case] left: &str, #[ca
             case `right(y):
                 sum(y)
     "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2269,7 +2269,7 @@ fn a_conditional_joins_collection_and_scalar_payload_tags(
             case `single(y):
                 y
     "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2297,6 +2297,6 @@ fn a_collection_payload_match_under_two_loops(
                             pass
             total
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }

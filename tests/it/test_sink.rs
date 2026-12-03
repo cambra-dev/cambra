@@ -480,7 +480,7 @@ fn a_sink_accumulates_across_two_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
@@ -505,7 +505,7 @@ fn a_sink_accumulates_across_two_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -545,8 +545,8 @@ fn a_sink_accumulates_across_a_reload() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -563,8 +563,8 @@ fn a_sink_accumulates_across_a_reload() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(2), Value::Int(3)),
-            (Value::UInt(3), Value::Int(4)),
+            (Value::UInt(2), Value::int(3)),
+            (Value::UInt(3), Value::int(4)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -633,7 +633,7 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
@@ -661,7 +661,7 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);

@@ -21,7 +21,7 @@ use super::modules::compile_errors;
             t.0
         first((1, 2)) + first((10, 20, 30))
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
 #[case::an_open_bound_on_a_parameter(
     indoc! {"
@@ -29,7 +29,7 @@ use super::modules::compile_errors;
             t.0
         first((1, 2)) + first((10, 20, 30))
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
 #[case::an_open_bound_on_a_type_parameter(
     indoc! {"
@@ -37,7 +37,7 @@ use super::modules::compile_errors;
             t.1
         second((1, 2)) + second((1, 20, 3))
     "},
-    Value::Int(22),
+    Value::int(22),
 )]
 // The binding keeps its value's own type, so a position past the bound's is readable.
 #[case::an_open_bound_on_a_binding(
@@ -45,7 +45,7 @@ use super::modules::compile_errors;
         x <: {Int, ..} = (1, "a", 3)
         x.2
     "#},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::an_open_tuple_as_a_tuple_component(
     indoc! {"
@@ -53,7 +53,7 @@ use super::modules::compile_errors;
             t.0.0 + t.1
         f(((1, 2, 3), 4))
     "},
-    Value::Int(5),
+    Value::int(5),
 )]
 #[case::an_open_tuple_as_a_record_field(
     indoc! {"
@@ -61,7 +61,7 @@ use super::modules::compile_errors;
             r.p.0
         f((p=(5, 6)))
     "},
-    Value::Int(5),
+    Value::int(5),
 )]
 // `A` is in no value parameter's annotation, but in the bound of `T`, which is, so each
 // call determines it.
@@ -72,7 +72,7 @@ use super::modules::compile_errors;
         p = tag_first((1, 2, 3))
         p.0 + p.1.2
     "},
-    Value::Int(4),
+    Value::int(4),
 )]
 // A type parameter's bound is an open tuple only as a whole, so a nested one bounds a type
 // parameter of its own, which each call determines through the bound naming it.
@@ -82,7 +82,7 @@ use super::modules::compile_errors;
             t.0.0 + t.1
         f(((1, 2, 3), 4)) + f(((10,), 20))
     "},
-    Value::Int(35),
+    Value::int(35),
 )]
 #[case::an_open_result_behind_a_type_parameter(
     indoc! {"
@@ -90,7 +90,7 @@ use super::modules::compile_errors;
             f(1).0
         mk(\\x -> (x, x)) + mk(\\x -> (x, 2, 3))
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 // Named, the inner tuple can be the result, at the width the argument has.
 #[case::a_named_inner_tuple_keeps_its_width(
@@ -99,7 +99,7 @@ use super::modules::compile_errors;
             r.p
         inner((p=(5, 6, 7))).2
     "},
-    Value::Int(7),
+    Value::int(7),
 )]
 fn open_tuples_check_and_run(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);

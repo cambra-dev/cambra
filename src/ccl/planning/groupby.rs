@@ -545,7 +545,7 @@ mod tests {
                 Expr::binop(
                     Expr::var(Name::elem()),
                     BinOpKind::Compare(CompareKind::Less),
-                    Expr::lit(Lit::Int(2)),
+                    Expr::lit(Lit::int(2)),
                 ),
             ),
             (

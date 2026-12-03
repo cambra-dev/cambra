@@ -424,7 +424,7 @@ mod tests {
         else {
             panic!("a collection's release names its keys")
         };
-        assert!(released.contains(&Value::Int(2)), "{released:?}");
+        assert!(released.contains(&Value::int(2)), "{released:?}");
     }
 
     /// A sink that keeps each tile it is handed.
@@ -470,7 +470,7 @@ mod tests {
     }
 
     fn through(key: i64) -> Predicate {
-        Predicate::at_or_below(Value::Int(key))
+        Predicate::at_or_below(Value::int(key))
     }
 
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
@@ -680,7 +680,7 @@ mod tests {
         let output = SinkOutput::new(Arc::new(Recording::default()));
         let mut group = tagged_group(10, 0, &[1]);
         let release = group.to_guard();
-        assert!(!release.whole_keys().contains(&Value::Int(10)));
+        assert!(!release.whole_keys().contains(&Value::int(10)));
         output.record(&group, &release);
         assert!(
             !output.already_delivered(&group),
@@ -751,16 +751,16 @@ mod tests {
         *slot.write().unwrap() = Some(Box::new(spy));
         let member = Projection::keys_at(
             CurryLevel::new(1),
-            Predicate::exactly(&[Value::Int(10), Value::Int(1)]),
+            Predicate::exactly(&[Value::int(10), Value::int(1)]),
         )
         .guard(&tiling);
         let breaker = SinkBreaker::new(slot.clone(), consumer.sink());
         breaker.consume_in_pipeline(InputId::ONLY, member.clone());
         assert!(obsolete(&slot).subsumes(&member));
-        assert!(!obsolete(&slot).covers_path(&[Value::Int(10)]));
+        assert!(!obsolete(&slot).covers_path(&[Value::int(10)]));
         assert_eq!(
             sink.0.lock().unwrap()[0].paths_at(CurryLevel::new(1)),
-            [vec![Value::Int(10), Value::Int(1)]]
+            [vec![Value::int(10), Value::int(1)]]
         );
         *script.write().unwrap() = group(
             if unseen { vec![10, 11] } else { vec![10] },

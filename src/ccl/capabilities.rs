@@ -5238,8 +5238,8 @@ mod tests {
             path: vec![FootprintStep::Index(k)],
         };
         let any = key(None);
-        let first = key(Some(EvaluatedKey::Literal(Lit::Int(1))));
-        let second = key(Some(EvaluatedKey::Literal(Lit::Int(2))));
+        let first = key(Some(EvaluatedKey::Literal(Lit::int(1))));
+        let second = key(Some(EvaluatedKey::Literal(Lit::int(2))));
         assert!(root.covers(&a));
         assert!(!a.covers(&root));
         assert!(!a.overlaps(&b));
@@ -5376,11 +5376,11 @@ mod tests {
         let mut set = CapabilitySet::default();
         set.causes.insert(Effect::WriteCell(region.clone()));
         let expr = Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set));
-        let replacement = Rc::new(Expr::lit(Lit::Int(3)));
+        let replacement = Rc::new(Expr::lit(Lit::int(3)));
         let restated = Subst::discharge(key.clone(), replacement).apply_expr(&expr);
         assert!(!restated.own_capabilities.names(&key));
         let expected = Footprint {
-            path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::Int(
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::int(
                 3,
             ))))],
             ..region
@@ -5444,7 +5444,7 @@ mod tests {
         assert!(capabilities.names(&Name::pi_bound(1, &outer)));
         assert!(capabilities.names(&Name::pi_bound(0, &inner)));
         assert!(!capabilities.names(&outer));
-        let actual = Expr::lit(Lit::Int(3)).with_ty(int.clone());
+        let actual = Expr::lit(Lit::int(3)).with_ty(int.clone());
         let opened = discharge_at_binder(&FunBinder::Whole(outer), &actual, &closed);
         let Type::Fun { capabilities, .. } = opened else {
             unreachable!()
@@ -5456,7 +5456,7 @@ mod tests {
                 .causes
                 .contains(&Effect::WriteCell(Footprint {
                     root,
-                    path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::Int(
+                    path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::int(
                         3
                     ))))],
                 }))

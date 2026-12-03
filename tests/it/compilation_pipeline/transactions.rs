@@ -594,7 +594,7 @@ fn final_mut_var_value(code: &str) -> Value {
         with begin():
             p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(70), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(70), Value::int(30)]))]
 // Conditional tuple write with a deny: r=60 commits (100≥60 → (40,60)); r=60 again
 // denies (40≥60 false) → stays (40,60).
 #[case(indoc! {r#"
@@ -604,7 +604,7 @@ fn final_mut_var_value(code: &str) -> Value {
             if p.0 >= r:
                 p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(40), Value::Int(60)]))]
+"#}, make_tuple(&[Value::int(40), Value::int(60)]))]
 // if/else both arms write a tuple: r=3 → r>2 arm → (3, 30).
 #[case(indoc! {r#"
     p: Cell({Int, Int}) := (0, 0)
@@ -615,7 +615,7 @@ fn final_mut_var_value(code: &str) -> Value {
             else:
                 p := (r, r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(3), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(3), Value::int(30)]))]
 // Named record mutable variable.
 #[case(indoc::indoc! {r#"
 
@@ -623,7 +623,7 @@ fn final_mut_var_value(code: &str) -> Value {
     for r in [10, 20]:
         with begin():
             p := (x=p.x - r, y=p.y + r)
-    await_final(p)"#}, make_record(&[("x", Value::Int(70)), ("y", Value::Int(30))]))]
+    await_final(p)"#}, make_record(&[("x", Value::int(70)), ("y", Value::int(30))]))]
 // Mixed multi-key store: a scalar key `s` and a tuple key `p`, atomic per commit.
 // s = 10+20 = 30; p = (70, 30); both read at completion.
 #[case(indoc! {r#"
@@ -634,7 +634,7 @@ fn final_mut_var_value(code: &str) -> Value {
             s := s + r
             p := (p.0 - r, p.1 + r)
     (await_final(s), await_final(p))
-"#}, make_tuple(&[Value::Int(30), make_tuple(&[Value::Int(70), Value::Int(30)])]))]
+"#}, make_tuple(&[Value::int(30), make_tuple(&[Value::int(70), Value::int(30)])]))]
 fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
     assert_eq!(final_mut_var_value(code), expected);
 }
@@ -729,7 +729,7 @@ fn a_boxed_write_enters_its_declared_sum() {
         "#}),
         Value::Function(vec![cambra::interpreter::FuncBinding {
             input: Value::String("z".into()),
-            output: Value::Int(3),
+            output: Value::int(3),
         }]),
     );
 }
@@ -745,7 +745,7 @@ fn test_compound_txn_mut_var_field() {
                         p := (p.0 - r, p.1 + r)
                 await_final(p).0
             "#}),
-        Value::Int(70),
+        Value::int(70),
     );
 }
 
@@ -2111,7 +2111,7 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
 ) {
     let code = format!("x: Cell(Int) := 0\ny: Cell(Int) := 0\n{body}\nawait_final(x)\n");
     assert_eq!(writer_footprints(&code), vec![footprint]);
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// Two mutable variables written by separate transactions, with no transaction mentioning
@@ -2532,7 +2532,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     // terminal yield predicate — so `b`'s writer never drains.
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
 
     let result = producer.run();
 
@@ -2594,7 +2594,7 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
 
     let result = producer.run();
 
@@ -2646,7 +2646,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2656,7 +2656,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
         panic!("sink rows")
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].output, Value::Int(3));
+    assert_eq!(rows[0].output, Value::int(3));
     assert!(pair.value().is_err(), "b is still live");
     source
         .write()
@@ -2669,7 +2669,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].output,
-        make_tuple(&[Value::Int(3), Value::Int(103)])
+        make_tuple(&[Value::int(3), Value::int(103)])
     );
 }
 
@@ -2712,7 +2712,7 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(5))]);
+        .add_data(&[(Value::UInt(0), Value::int(5))]);
 
     let result = producer.run();
     assert_eq!(
@@ -2871,8 +2871,8 @@ fn live_reply_combines_request_and_store() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(5)),
-            (Value::UInt(1), Value::Int(15)),
+            (Value::UInt(0), Value::int(5)),
+            (Value::UInt(1), Value::int(15)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -3379,7 +3379,7 @@ fn a_function_requiring_a_transaction_runs_in_its_callers_transaction(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A run's public function requiring `Transaction` runs in the transaction of the module calling
@@ -3406,7 +3406,7 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_transaction() {
     "#};
     check_program_scalar(
         &super::modules::program(root, &[("inventory", inventory)]),
-        Value::Int(3 + 97 * 1000 + 4 + 93 * 1000),
+        Value::int(3 + 97 * 1000 + 4 + 93 * 1000),
     );
 }
 
@@ -3552,7 +3552,7 @@ fn a_function_requiring_a_transaction_outside_a_block_is_refused(#[case] code: &
 "#}, 23)]
 #[timeout(Duration::from_secs(10))]
 fn root_cells_lend_content(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 #[test]
@@ -3594,7 +3594,7 @@ fn a_cell_loan_is_not_the_cells_history() {
     let mut count = 0;
     check_loans(&inferred, &mut count);
     assert_eq!(count, 2);
-    check_scalar(code, Value::Int(2));
+    check_scalar(code, Value::int(2));
 }
 
 #[rstest]
@@ -3722,7 +3722,7 @@ fn named_realm_cells_compile_and_run() {
             final = await_final(stock)
             final.held + final.n * 10 + await_final(log)
         "},
-        Value::Int(43),
+        Value::int(43),
     );
 }
 
@@ -3768,7 +3768,7 @@ fn the_default_realm_is_the_one_std_txn_declares() {
                 stock += 3
             await_final(stock)
         "},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -3785,7 +3785,7 @@ fn named_realm_valued_block_reads_the_committed_domain() {
                 stock
             current + await_final(stock)
         "},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -3835,7 +3835,7 @@ fn named_realm_valued_block_reads_the_committed_domain() {
     await_final(stock) + await_final(other)
 "}, 33)]
 fn a_declared_top_reaches_only_its_blocks_realm(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A transaction's disjoint captured write and explicit loan share one root
@@ -3926,7 +3926,7 @@ fn a_declared_top_reaches_only_its_blocks_realm(#[case] code: &str, #[case] expe
     final.a * 10 + final.b
 "#})]
 fn footprint_disjoint_capture(#[case] code: &str) {
-    check_scalar(code, Value::Int(79));
+    check_scalar(code, Value::int(79));
 }
 
 #[test]
@@ -4145,7 +4145,7 @@ fn uint_int_entries(value: Value) -> Vec<(u64, i64)> {
     let mut entries: Vec<_> = bindings
         .into_iter()
         .map(|b| match (b.input, b.output) {
-            (Value::UInt(k), Value::Int(v)) => (k, v),
+            (Value::UInt(k), Value::Int(v)) => (k, v.to_i64().unwrap()),
             pair => panic!("expected UInt and Int, got {pair:?}"),
         })
         .collect();
@@ -4213,7 +4213,7 @@ fn footprint_callbacks_through_one_parameter_share_its_effects() {
     sum(await_final(stock)) * 10 + await_final(other)
 "#}, 62)]
 fn indexed_block_writes_without_a_capture(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 const SYMBOLIC_COMPOUND_CAPTURE: &str = indoc! {r#"
@@ -4285,7 +4285,7 @@ fn footprint_symbolic_compound_capture_typechecks() {
 "#}, 422)]
 #[timeout(Duration::from_secs(10))]
 fn indexed_writes_in_a_block(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 #[test]
@@ -4510,7 +4510,7 @@ fn footprint_symbolic_overlap_is_refused(#[case] code: &str) {
     final.a * 10 + final.b
 "#}, 12)]
 fn footprint_projected_read_and_write(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 #[rstest]
@@ -4568,7 +4568,7 @@ fn root_cells_belong_to_each_run() {
     "#};
     check_program_scalar(
         &super::modules::program(root, &[("inventory", inventory)]),
-        Value::Int(97096),
+        Value::int(97096),
     );
 }
 
@@ -4963,9 +4963,9 @@ fn broadcast_off_async_source_sibling_loop() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(3)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
         ]);
     // A *complete* finite source: all keys available, no more coming — so the
     // sibling loop terminates and `cnt`'s final (3) is decided.
@@ -5135,7 +5135,7 @@ fn live_read_progresses_past_deny() {
     // Request 0 (req = 100) arrives first and latches whatever the store has then.
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(0u64)));
@@ -5145,7 +5145,7 @@ fn live_read_progresses_past_deny() {
     let _ = producer.run();
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(200))]);
+        .add_data(&[(Value::UInt(1), Value::int(200))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -5322,7 +5322,7 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
                 n := n + or_zero(Option::some(r))
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
 /// A `Map`-valued root cell, read inside a block and never written.
@@ -5342,7 +5342,7 @@ fn a_map_valued_mut_var_reads_inside_a_block() {
                 n := n + 1
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
 /// A keyed write `m[k] := v` reaching a transactional store.
@@ -5437,7 +5437,7 @@ fn a_one_entry_seed_reads_as_a_map() {
             m: Mut(Map(String, Int)) := box(map([("a", 1)]))
             sum(m)
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -5557,7 +5557,7 @@ fn map_entries(v: &Value) -> Vec<(String, i64)> {
     let mut out: Vec<(String, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::String(k), Value::Int(n)) => (k.to_string(), *n),
+            (Value::String(k), Value::Int(n)) => (k.to_string(), n.to_i64().unwrap()),
             other => panic!("expected String ↦ Int, got {other:?}"),
         })
         .collect();
@@ -5573,7 +5573,7 @@ fn map_entries_int(v: &Value) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::Int(k), Value::Int(n)) => (*k, *n),
+            (Value::Int(k), Value::Int(n)) => (k.to_i64().unwrap(), n.to_i64().unwrap()),
             other => panic!("expected Int ↦ Int, got {other:?}"),
         })
         .collect();
@@ -5603,7 +5603,7 @@ fn a_keyed_write_reads_back_through_a_checked_lookup() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -5628,7 +5628,7 @@ fn a_product_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -5655,7 +5655,7 @@ fn a_shared_key_component_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -5676,7 +5676,7 @@ fn a_checked_lookup_on_a_mut_var_answers_none_for_an_absent_key() {
                 case Option::none:
                     0
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
@@ -5704,7 +5704,7 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
                 n := n + or_zero(m[r])
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(30));
+    assert_eq!(value, Value::int(30));
 }
 
 /// A keyed write whose **key and value are both computed**, on the transactional domain.
@@ -5762,7 +5762,7 @@ fn a_checked_lookup_of_an_absent_key_in_a_read_only_transaction_answers_none() {
                         case Option::none: 0)
             sum(out)
         "#},
-        Value::Int(20),
+        Value::int(20),
     );
 }
 
@@ -5788,7 +5788,7 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
                     n := n + or_zero(m[r])
             await_final(n)
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
@@ -5823,9 +5823,9 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(1)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(1)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -5969,7 +5969,7 @@ fn match_dispatch_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             await_final(bal)"},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -5991,7 +5991,7 @@ fn match_arm_reply_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             sum(resp)"},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -6145,7 +6145,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
     x * 1000 + await_final(pool)
 "}, 2206)]
 fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A list may read a binding whose value commits a transaction: the elements read the value,
@@ -6163,7 +6163,7 @@ fn a_list_reads_a_binding_that_commits() {
             x = take(1)
             sum([x, x + 1]) * 100 + await_final(stock)
         "},
-        Value::Int(309),
+        Value::int(309),
     );
 }
 
@@ -6507,7 +6507,7 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
 fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -6547,7 +6547,7 @@ fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
 fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Cell(Int) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -6652,7 +6652,7 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
                     total := total + 1000
             total
         "},
-        Value::Int(1193),
+        Value::int(1193),
     );
 }
 
@@ -6723,7 +6723,7 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
 fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Cell(Int) := 100\nlog: Cell(Int) := 0\n{code}\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -6801,8 +6801,8 @@ fn a_block_value_replies_while_its_source_is_open() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(30)),
-            (Value::UInt(1), Value::Int(50)),
+            (Value::UInt(0), Value::int(30)),
+            (Value::UInt(1), Value::int(50)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -6836,7 +6836,7 @@ fn a_block_value_replies_while_its_source_is_open() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(2), Value::Int(40))]);
+        .add_data(&[(Value::UInt(2), Value::int(40))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -7102,7 +7102,7 @@ fn a_block_value_feeds_an_accumulator() {
                 total := total + left
             total
         "},
-        Value::Int(160),
+        Value::int(160),
     );
 }
 
@@ -7184,7 +7184,7 @@ fn a_block_reading_a_channel_its_loop_declares_is_refused() {
     h(\k -> k * 10)
 "#}, 60)]
 fn a_cell_top_does_not_reach_a_local(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A function is written only whole, so an entry of one is no place.
@@ -7220,5 +7220,5 @@ fn a_clause_naming_a_write_the_body_never_makes() {
             bad(1)
         sum(await_final(stock))
     "#};
-    check_scalar(code, Value::Int(7));
+    check_scalar(code, Value::int(7));
 }

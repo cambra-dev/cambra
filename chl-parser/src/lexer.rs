@@ -14,6 +14,7 @@
 use crate::ast::{FileId, Span, is_type_name};
 use crate::builtins::SurfaceBuiltin;
 use logos::Logos;
+use num_bigint::BigInt;
 use smol_str::SmolStr;
 use std::fmt;
 
@@ -330,12 +331,12 @@ pub enum Token {
     At,
 
     // -- Literals ---------------------------------------------------------
-    /// Decimal integer literal, with optional `_` digit separators: `1_000_000`.
+    /// Decimal integer literal, of any size, with optional `_` digit separators: `1_000_000`.
     /// The regex takes every digit and `_` after the first digit, so a malformed
     /// run (`1_`, `1__0`) is one invalid token rather than an integer followed by
     /// an identifier.
     #[regex(r"[0-9][0-9_]*", |lex| parse_int(lex.slice()))]
-    Int(i64),
+    Int(BigInt),
 
     /// String literal in either double-quoted (`"…"`) or single-quoted
     /// (`'…'`) form, with surrounding quotes stripped and the basic Python
@@ -731,10 +732,10 @@ fn push_comment(
     }
 }
 
-/// The value of an integer literal's text, or `None` for a malformed one: a
-/// separator `_` stands between two digits (`docs/chl-spec.md`, "1.7 Literals"),
-/// as in Python (PEP 515) and Go, and the value fits an `i64`.
-fn parse_int(text: &str) -> Option<i64> {
+/// The value of an integer literal's text, of any size, or `None` for a malformed
+/// one: a separator `_` stands between two digits (`docs/chl-spec.md`, "1.7
+/// Literals"), as in Python (PEP 515) and Go.
+fn parse_int(text: &str) -> Option<BigInt> {
     if text.ends_with('_') || text.contains("__") {
         return None;
     }
@@ -1807,16 +1808,37 @@ mod tests {
 
     #[test]
     fn just_a_literal() {
-        assert_eq!(tokens("42"), vec![Token::Int(42), Token::Newline]);
+        assert_eq!(tokens("42"), vec![Token::Int(42.into()), Token::Newline]);
     }
 
     #[test]
     fn digit_separators_join_one_integer() {
         assert_eq!(
             tokens("1_000_000"),
-            vec![Token::Int(1_000_000), Token::Newline]
+            vec![Token::Int(1_000_000.into()), Token::Newline]
         );
-        assert_eq!(tokens("1_2_3"), vec![Token::Int(123), Token::Newline]);
+        assert_eq!(
+            tokens("1_2_3"),
+            vec![Token::Int(123.into()), Token::Newline]
+        );
+    }
+
+    /// An integer literal has no size limit: past `i64` it is the integer the digits spell.
+    #[test]
+    fn an_integer_literal_has_no_size_limit() {
+        let past: BigInt = "9_223_372_036_854_775_808"
+            .replace('_', "")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            tokens("9_223_372_036_854_775_808"),
+            vec![Token::Int(past), Token::Newline]
+        );
+        let digits = "1".repeat(60);
+        assert_eq!(
+            tokens(&digits),
+            vec![Token::Int(digits.parse().unwrap()), Token::Newline]
+        );
     }
 
     /// A separator stands between two digits. A malformed run of digits and
@@ -2436,7 +2458,7 @@ mod tests {
                 Token::Ident("x".into()),
                 Token::StarStar,
                 Token::Eq,
-                Token::Int(2),
+                Token::Int(2.into()),
                 Token::Newline,
             ]
         );

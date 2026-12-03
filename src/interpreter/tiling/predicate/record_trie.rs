@@ -2,6 +2,7 @@
 //! rejects the key. An edge at the last field accepts it. Edges are disjoint and
 //! sorted. Compatible tries combine by sweeping their edges.
 use super::*;
+use crate::int::Int;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -19,7 +20,9 @@ enum Kind {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Cut {
     Bool(bool),
-    Int(i64),
+    // `Int` has no least value: this boundary comes before every `Int`.
+    BeforeInts,
+    Int(Int),
     UInt(u64),
     // UInt predicates distinguish a finite interval ending at MAX from an
     // open-ended one. This boundary comes after every materializable UInt.
@@ -32,7 +35,7 @@ impl Kind {
     fn bounds(self) -> (Cut, Cut) {
         let start = match self {
             Self::Bool => Cut::Bool(false),
-            Self::Int => Cut::Int(i64::MIN),
+            Self::Int => Cut::BeforeInts,
             Self::UInt => Cut::UInt(0),
             Self::Text => Cut::Text(SmolStr::default(), false),
         };
@@ -45,8 +48,8 @@ impl Kind {
                 (true, true) => Cut::End,
                 _ => Cut::Bool(*v || after),
             },
-            (Self::Int, Value::Int(v)) if after => v.checked_add(1).map_or(Cut::End, Cut::Int),
-            (Self::Int, Value::Int(v)) => Cut::Int(*v),
+            (Self::Int, Value::Int(v)) if after => Cut::Int(v + &Int::from(1)),
+            (Self::Int, Value::Int(v)) => Cut::Int(v.clone()),
             (Self::UInt, Value::UInt(v)) if after => {
                 v.checked_add(1).map_or(Cut::AfterUIntMax, Cut::UInt)
             }
@@ -59,7 +62,7 @@ impl Kind {
     fn sample(self) -> Value {
         match self {
             Self::Bool => Value::Bool(false),
-            Self::Int => Value::Int(0),
+            Self::Int => Value::Int(Int::from(0)),
             Self::UInt => Value::UInt(0),
             Self::Text => Value::String(SmolStr::default()),
         }
@@ -92,8 +95,14 @@ impl Kind {
                 Interval::closed(Value::Bool(false), Value::Bool(false))
             }
             (Cut::Bool(lo), Cut::End) => Interval::closed(Value::Bool(*lo), Value::Bool(true)),
-            (Cut::Int(lo), Cut::Int(end)) => Interval::closed(Value::Int(*lo), Value::Int(end - 1)),
-            (Cut::Int(lo), Cut::End) => Interval::closed(Value::Int(*lo), Value::Int(i64::MAX)),
+            (Cut::BeforeInts, Cut::Int(end)) => {
+                Interval::unbound_closed(Value::Int(end - &Int::from(1)))
+            }
+            (Cut::BeforeInts, Cut::End) => Interval::unbounded(),
+            (Cut::Int(lo), Cut::Int(end)) => {
+                Interval::closed(Value::Int(lo.clone()), Value::Int(end - &Int::from(1)))
+            }
+            (Cut::Int(lo), Cut::End) => Interval::closed_unbound(Value::Int(lo.clone())),
             (Cut::UInt(lo), Cut::UInt(end)) => {
                 Interval::closed(Value::UInt(*lo), Value::UInt(end - 1))
             }
@@ -295,7 +304,7 @@ impl Op {
 enum Coordinate {
     Unit,
     Bool(bool),
-    Int(i64),
+    Int(Int),
     UInt(u64),
     Text(SmolStr),
     Record(Vec<(SmolStr, Coordinate)>),
@@ -307,7 +316,7 @@ impl Coordinate {
         Some(match value {
             Value::Unit => Self::Unit,
             Value::Bool(v) => Self::Bool(*v),
-            Value::Int(v) => Self::Int(*v),
+            Value::Int(v) => Self::Int(v.clone()),
             Value::UInt(v) => Self::UInt(*v),
             Value::String(v) => Self::Text(v.clone()),
             Value::Record(fields) => Self::Record(
@@ -1490,13 +1499,28 @@ mod tests {
             assert_eq!(uint.interval(&lo, &end), interval);
         }
         let signed = Kind::Int;
-        assert_eq!(signed.cut(&Value::Int(i64::MAX), true), Some(Cut::End));
-        for n in [i64::MIN, -1, 0, i64::MAX] {
-            let v = Value::Int(n);
+        let beyond = Int::from(i64::MAX) + Int::from(1);
+        assert_eq!(
+            signed.cut(&Value::int(i64::MAX), true),
+            Some(Cut::Int(beyond))
+        );
+        let least = Value::Int(Int::from(i64::MIN) - Int::from(1));
+        for v in [
+            least,
+            Value::int(i64::MIN),
+            Value::int(-1),
+            Value::int(0),
+            Value::int(i64::MAX),
+        ] {
             let lo = signed.cut(&v, false).unwrap();
             let end = signed.cut(&v, true).unwrap();
             assert_eq!(signed.interval(&lo, &end), Interval::closed(v.clone(), v));
         }
+        assert_eq!(signed.bounds(), (Cut::BeforeInts, Cut::End));
+        assert_eq!(
+            signed.interval(&Cut::BeforeInts, &Cut::End),
+            Interval::unbounded()
+        );
     }
 
     #[test]

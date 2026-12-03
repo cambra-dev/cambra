@@ -12,8 +12,10 @@
 use smol_str::SmolStr;
 
 use crate::ccl::{FieldKey, Label, TagMap, V_NONE, V_SOME};
+use crate::int::Int;
 use crate::primitive::{Primitive, ResultType, ScalarType, row};
 use crate::view::Iter;
+use itertools::Either;
 
 use super::{ColumnValue, ColumnView, Tile, UnionArm, tuple_field};
 
@@ -53,34 +55,44 @@ fn strings<'a>(operand: &ColumnView<'a>) -> Iter<'a, SmolStr> {
     }
 }
 
-/// The values of an operand of type `Int`, as [`strings`] reads a `String` one.
-fn ints<'a>(operand: &ColumnView<'a>) -> Iter<'a, i64> {
+/// The values of an operand of type `Int`, as [`strings`] reads a `String` one: a machine
+/// integer made an [`Int`] without allocating, or a `BigInts` column's value shared.
+fn ints<'a>(operand: &ColumnView<'a>) -> impl Iterator<Item = Int> + 'a {
     match operand {
-        ColumnView::Ints(values) => values.iter(),
+        ColumnView::Ints(values) => Either::Left(values.iter().map(|&n| Int::small(n))),
+        ColumnView::BigInts(values) => Either::Right(values.iter().cloned()),
         other => panic!("an `Int` parameter reads a column of `Int`, got {other:?}"),
     }
 }
 
-/// The values of `out`, a column of `String`.
-fn string_column(out: &mut Tile) -> &mut Vec<SmolStr> {
+/// The values of an operand of the saturating kind, each clamped to `i64`
+/// ([`Int::saturating_i64`]): a machine integer is its own clamp.
+fn saturating_ints<'a>(operand: &ColumnView<'a>) -> impl Iterator<Item = i64> + 'a {
+    match operand {
+        ColumnView::Ints(values) => Either::Left(values.iter().copied()),
+        ColumnView::BigInts(values) => Either::Right(values.iter().map(Int::saturating_i64)),
+        other => panic!("an `Int` parameter reads a column of `Int`, got {other:?}"),
+    }
+}
+
+/// Append `values` to `out`, a column of `String`.
+fn extend_strings(out: &mut Tile, values: impl IntoIterator<Item = SmolStr>) {
     match out {
-        Tile::Scalar(ColumnValue::Strings(values)) => values,
+        Tile::Scalar(ColumnValue::Strings(column)) => column.extend(values),
         other => panic!("a `String` result is appended to a column of `String`, got {other:?}"),
     }
 }
 
-/// The values of `out`, a column of `Int`.
-fn int_column(out: &mut Tile) -> &mut Vec<i64> {
-    match out {
-        Tile::Scalar(ColumnValue::Ints(values)) => values,
-        other => panic!("an `Int` result is appended to a column of `Int`, got {other:?}"),
-    }
+/// Append `values` to `out`, a column of `Int`, which [`Tile::extend_ints`] keeps a column of
+/// machine integers while they fit. A row function answers an `i64` or an [`Int`].
+fn extend_ints<U: Into<Int>>(out: &mut Tile, values: impl IntoIterator<Item = U>) {
+    out.extend_ints(values.into_iter().map(Into::into));
 }
 
-/// The values of `out`, a column of `Bool`.
-fn bool_column(out: &mut Tile) -> &mut Vec<bool> {
+/// Append `values` to `out`, a column of `Bool`.
+fn extend_bools(out: &mut Tile, values: impl IntoIterator<Item = bool>) {
     match out {
-        Tile::Scalar(ColumnValue::Bools(values)) => values,
+        Tile::Scalar(ColumnValue::Bools(column)) => column.extend(values),
         other => panic!("a `Bool` result is appended to a column of `Bool`, got {other:?}"),
     }
 }
@@ -94,8 +106,8 @@ fn arm(arms: &mut TagMap<UnionArm>, tag: Label) -> &mut UnionArm {
 }
 
 /// Append one row per value of `values` to `out`, a column of `Option` of a base type: `some`
-/// holding the value where there is one, and `none` elsewhere. `payloads` reads the values of
-/// `some`'s column, as [`int_column`] does for `Option(Int)`.
+/// holding the value where there is one, and `none` elsewhere. `extend` appends values to
+/// `some`'s column, as [`extend_ints`] does for `Option(Int)`.
 ///
 /// The new rows are numbered from `out`'s length, as appending to a union column numbers them. A
 /// program's output holding earlier blocks numbers a block's rows by their input positions, and an
@@ -103,7 +115,7 @@ fn arm(arms: &mut TagMap<UnionArm>, tag: Label) -> &mut UnionArm {
 fn extend_options<T>(
     out: &mut Tile,
     values: impl Iterator<Item = Option<T>>,
-    payloads: fn(&mut Tile) -> &mut Vec<T>,
+    extend: impl FnOnce(&mut Tile, Vec<T>),
 ) {
     let first = out.len();
     let Tile::Union(arms) = out else {
@@ -119,7 +131,7 @@ fn extend_options<T>(
             None => absent.push(row),
         }
     }
-    arm(arms, V_SOME).extend_rows(present, |column| payloads(column).extend(values_present));
+    arm(arms, V_SOME).extend_rows(present, |column| extend(column, values_present));
     let absences = absent.len();
     arm(arms, V_NONE).extend_rows(absent, |column| match column {
         Tile::Scalar(ColumnValue::Units(len)) => *len += absences,
@@ -138,42 +150,54 @@ pub fn apply_primitive_views(p: Primitive, operands: &[ColumnView<'_>], out: &mu
             strings($arg).map(SmolStr::as_str)
         };
         (Int, $arg:ident) => {
-            ints($arg).copied()
+            ints($arg)
+        };
+        (SaturatingInt, $arg:ident) => {
+            saturating_ints($arg)
         };
     }
-    macro_rules! column {
+    // An exact `Int` parameter's row function borrows the value.
+    macro_rules! arg {
+        (Int, $value:ident) => {
+            &$value
+        };
+        ($kind:ident, $value:ident) => {
+            $value
+        };
+    }
+    macro_rules! extend {
         (String) => {
-            string_column
+            extend_strings
         };
         (Int) => {
-            int_column
+            extend_ints
         };
         (Bool) => {
-            bool_column
+            extend_bools
         };
     }
     macro_rules! append {
         (Base, $ty:ident, $values:expr) => {
-            column!($ty)(out).extend($values)
+            extend!($ty)(out, $values)
         };
         (Option, $ty:ident, $values:expr) => {
-            extend_options(out, $values, column!($ty))
+            extend_options(out, $values, |column, values| extend!($ty)(column, values))
         };
     }
     macro_rules! apply {
         ($func:ident, $a:ident: $at:ident) => {
-            input!($at, $a).map(row::$func)
+            input!($at, $a).map(|a| row::$func(arg!($at, a)))
         };
         ($func:ident, $a:ident: $at:ident, $b:ident: $bt:ident) => {
             input!($at, $a)
                 .zip(input!($bt, $b))
-                .map(|(a, b)| row::$func(a, b))
+                .map(|(a, b)| row::$func(arg!($at, a), arg!($bt, b)))
         };
         ($func:ident, $a:ident: $at:ident, $b:ident: $bt:ident, $c:ident: $ct:ident) => {
             input!($at, $a)
                 .zip(input!($bt, $b))
                 .zip(input!($ct, $c))
-                .map(|((a, b), c)| row::$func(a, b, c))
+                .map(|((a, b), c)| row::$func(arg!($at, a), arg!($bt, b), arg!($ct, c)))
         };
     }
     macro_rules! dispatch {
@@ -261,7 +285,7 @@ mod tests {
                 .params
                 .iter()
                 .map(|t| match t {
-                    ScalarType::Int => ScalarValue::Int(2),
+                    ScalarType::Int => ScalarValue::Int(Int::small(2)),
                     ScalarType::Bool => ScalarValue::Bool(true),
                     ScalarType::String => ScalarValue::String("7".into()),
                 })
