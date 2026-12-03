@@ -69,6 +69,9 @@ impl TileProducer for BreakerReader {
     fn acknowledge(&self, acknowledged: &TileGuard) {
         self.operate(|breaker| breaker.acknowledge(acknowledged));
     }
+    fn commit_pending(&self, item: &crate::interpreter::Position) {
+        self.operate(|breaker| breaker.commit_pending(item));
+    }
     fn shared_breaker(&self) -> Option<BreakerHandle> {
         Some(self.handle.clone())
     }

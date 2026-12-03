@@ -10,7 +10,6 @@ use smol_str::SmolStr;
 
 use super::loop_scope::{self, Body, Member, induction};
 use super::scope::{Scope, ScopePipeline, ScopeSteps};
-#[cfg(test)]
 use super::transaction_scope::WriterPhase;
 use super::workers::{WorkerBreaker, WorkerPipeline, WorkerPool, WorkerTarget};
 use super::*;
@@ -277,6 +276,10 @@ pub trait RunObserver {
     fn polled(&mut self) {}
     /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
+    ///
+    /// A durable run's observer steps here (`DurableRun::step`). A run whose transaction stores
+    /// wait for a durable batch can drain with every live source closed, and only a step tells the
+    /// stores that a batch has become durable (`Execution::publish_durable_commits`).
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
     /// The coordinator has run a top-level package or finish. It holds no operator, though a
     /// worker may, and a loop's or a transaction's open request may be open. A durable run
@@ -1308,6 +1311,109 @@ impl Execution {
         }
     }
 
+    /// Publish what durable batches have come to cover in each transaction store, as a live
+    /// source's arrival is polled, and answer whether any store published more or any writer
+    /// resumed. A store that publishes wakes its writers, pushes what it now states complete to its
+    /// readers outside its cycle, and has every scope queue the requests that wakes. A store a
+    /// worker holds is skipped, and the next poll publishes it.
+    fn publish_durable_commits(&self, dispatcher: &Dispatcher) -> bool {
+        let mut seen: Vec<*const ()> = Vec::new();
+        let mut published = false;
+        for handler in &self.handlers {
+            let Handler::Request(scope) = handler else {
+                continue;
+            };
+            let Scope::Writer { store, .. } = &**scope else {
+                continue;
+            };
+            let address = Arc::as_ptr(store).cast::<()>();
+            if seen.contains(&address) {
+                continue;
+            }
+            seen.push(address);
+            let Ok(mut borrow) = store.try_write() else {
+                continue;
+            };
+            let transaction = borrow
+                .as_transaction_store_mut()
+                .expect("a writer's store is a transaction store");
+            if transaction.publish_durable() {
+                transaction.wake_writers();
+                // The pushes land on the pipeline of a writer of this store that is neither
+                // draining nor finished, under that writer's phase lock: a writer's pipeline
+                // finishes only from `Draining` (`take_finish`), which its step sets under the same
+                // lock, so it cannot finish while the pushes land. A finished writer's phase is
+                // `Inactive` again, so its pipeline's phase tells it apart. A store none of whose
+                // writers can take them is finishing, and its finish pushes what it holds.
+                for (pipeline, phase) in self.writer_phases(store) {
+                    let Ok(phase) = phase.try_lock() else {
+                        continue;
+                    };
+                    if matches!(*phase, WriterPhase::Draining)
+                        || dispatcher.states[pipeline.0].phase.load() != Phase::Running
+                    {
+                        continue;
+                    }
+                    let mut pushes = dispatcher.pushes(pipeline);
+                    transaction.push_store(&mut pushes);
+                    dispatcher.land(pushes);
+                    break;
+                }
+                published = true;
+            }
+        }
+        // A store acknowledges commits in its writers' attempts too, so a writer that waited for
+        // one may be ready although this poll published nothing: its peer's progress marked its
+        // waiting positions ready (`TransactionRun::settle`), or its final attempt can resume.
+        let mut resumed = false;
+        for handler in &self.handlers {
+            if let Handler::Request(scope) = handler {
+                resumed |= scope.try_queue_requests(dispatcher);
+                resumed |= scope.resume_published(dispatcher);
+            }
+        }
+        published || resumed
+    }
+
+    /// The pipeline and the phase of each writer of `store`, each pipeline the request pipeline of
+    /// one writer's scope.
+    fn writer_phases<'a>(
+        &'a self,
+        store: &'a StoreCell,
+    ) -> impl Iterator<Item = (PipelineId, &'a Mutex<WriterPhase>)> + 'a {
+        self.handlers
+            .iter()
+            .enumerate()
+            .filter_map(move |(at, handler)| match handler {
+                Handler::Request(scope) => match &**scope {
+                    Scope::Writer {
+                        store: own, phase, ..
+                    } if Arc::ptr_eq(own, store) => Some((PipelineId(at), phase)),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    /// Whether a transaction store holds a commit it has not published: a durable run's store waits
+    /// for a durable batch to cover it, so the run can wait with every live source closed. A store
+    /// a worker holds counts as pending.
+    fn publication_pending(&self) -> bool {
+        self.handlers.iter().any(|handler| {
+            let Handler::Request(scope) = handler else {
+                return false;
+            };
+            let Scope::Writer { store, .. } = &**scope else {
+                return false;
+            };
+            store.try_write().map_or(true, |borrow| {
+                borrow.as_transaction_store().is_some_and(
+                    crate::interpreter::commit_operator::CommitProducer::publication_pending,
+                )
+            })
+        })
+    }
+
     /// Have each scope queue the requests offered to it where they can run. A push that offers
     /// them lands in a consume, and a store opens on the consume of its seed, both before the
     /// pushing pipeline finishes and closes the queue of the scope's pipeline that reads it.
@@ -1399,10 +1505,12 @@ impl Execution {
         true
     }
 
-    /// Run a batch with no live source to its end. Answers whether it ended.
+    /// Run a batch with no live source to its end. Answers whether it ended, or `false` where
+    /// `observer` stopped it at a drained boundary.
     ///
-    /// The observer is told of each step, as over live sources ([`drive_live`]), so a durable run's
-    /// gates pass releases on while the run goes on.
+    /// The observer is told of each step and each drained boundary, as over live sources
+    /// ([`drive_live`]): a durable run's transaction stores publish a commit only once a durable
+    /// batch covers it, so such a run drains while it waits for one, and steps make it durable.
     fn drive(
         &self,
         dispatcher: &Dispatcher,
@@ -1421,10 +1529,24 @@ impl Execution {
             }
         }
         workers.start_scopes(dispatcher);
-        match self.claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped()) {
-            Claimed::Done | Claimed::Failed => true,
-            Claimed::Quiescent => {
-                panic!("an acyclic run with no pending loop has a pipeline that may finish")
+        loop {
+            match self.claim_until_quiescent(dispatcher, reach, workers, &mut || observer.stepped())
+            {
+                Claimed::Done => return true,
+                Claimed::Failed => return true,
+                Claimed::Quiescent => {
+                    if self.publish_durable_commits(dispatcher) {
+                        continue;
+                    }
+                    assert!(
+                        self.publication_pending(),
+                        "an acyclic run with no pending loop has a pipeline that may finish"
+                    );
+                    if observer.drained(false).is_break() {
+                        return false;
+                    }
+                    self.publish_durable_commits(dispatcher);
+                }
             }
         }
     }
@@ -3656,7 +3778,7 @@ fn drive_live(
                 .check_for_new_data();
         }
         observer.polled();
-        let mut changed = false;
+        let mut changed = execution.publish_durable_commits(dispatcher);
         for at in live.iter_mut() {
             if at.poll(dispatcher, execution, reach) {
                 changed = true;
@@ -3672,10 +3794,18 @@ fn drive_live(
         {
             Claimed::Done => return true,
             Claimed::Failed => return false,
-            Claimed::Quiescent => assert!(
-                live.iter().any(|at| !at.closed),
-                "a run whose live pipelines have all closed has a pipeline that may finish"
-            ),
+            Claimed::Quiescent => {
+                // A writer can wait for acknowledgements a peer's attempt delivered after the
+                // poll, so the run polls again before it calls itself stuck.
+                if execution.publish_durable_commits(dispatcher) {
+                    continue;
+                }
+                assert!(
+                    live.iter().any(|at| !at.closed) || execution.publication_pending(),
+                    "a run whose live pipelines have all closed, and whose stores have published \
+                     every commit, has a pipeline that may finish"
+                );
+            }
         }
         #[cfg(debug_assertions)]
         execution.assert_nothing_in_flight(dispatcher);

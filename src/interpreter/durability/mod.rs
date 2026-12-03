@@ -46,13 +46,16 @@
 //!
 //! A holder that only the releases of acknowledging breakers reach has no gate
 //! ([`BreakingProducer::releases_acknowledge`]). Such a breaker's inputs need the release within
-//! the step that issues it, and a gate passes a release on at a later step. A commit, the writer's
-//! acknowledgement of the attempt it decided and the drive's finish of the attempt's item are
-//! operations of the store's group ([`capture`]), whose copy writes their records in one batch, so
-//! a crash keeps all of them or none. The drive's finish does not wait for the body's release of
-//! the attempt's row. `docs/durability.md` has the commit operator acknowledge a commit once the
-//! decision's entry in the observation log is durable. No observation log exists yet. The group's
-//! batch takes the entry's place: it holds the store's record of the commit.
+//! the step that issues it, and a gate passes a release on at a later step. A durable run gates
+//! each transaction store's publication instead ([`PublicationGate`]). The store publishes a
+//! commit, and acknowledges it to its writer, only once the store's record of the commit is
+//! durable. `docs/durability.md` has the commit operator acknowledge a commit once the decision's
+//! entry in the observation log is durable. No observation log exists yet, and the batch that holds
+//! the store's record of the commit takes the entry's place. The store's record holds each commit
+//! it has not acknowledged, so a recovered store acknowledges a commit whose acknowledgement a
+//! crash cut off. The drive's finish does not wait for the body's release of the attempt's row. The
+//! run learns of a publication by polling the stores between claims, as it polls live sources
+//! (`Execution::publish_durable_commits`).
 //!
 //! A transaction drive is a holder with no gate ([`TileProducer::releases_wait_for_checkpoints`]).
 //! Reclaiming a row releases nothing upstream: the drive releases its source at an item's
@@ -104,7 +107,8 @@
 //!   That holds only between two compilations of one text in one version.
 //! - `FanOutShared::released_position`, which a reload's handover reads, is not rebuilt.
 //! - A holder created after the run starts has no gate until a step reaches it, so a release in
-//!   between reclaims before a durable batch covers the breaker that issued it.
+//!   between reclaims before a durable batch covers the breaker that issued it. A transaction store
+//!   created after the start publishes ungated until a step gates it the same way.
 //! - A source's credit does not count the releases its gate holds, so a store that makes batches
 //!   durable slowly grows what each holder keeps instead of slowing the source.
 //! - No record holds a release that a non-breaker decides from state it built on a pull. Where no
@@ -133,6 +137,7 @@
 
 mod capture;
 mod gate;
+mod publication;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -143,6 +148,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use capture::{Capture, Operation, as_issued, begin, current};
 pub(crate) use gate::ReleaseGate;
+pub(crate) use publication::PublicationGate;
 #[cfg(test)]
 pub(crate) use store::MemoryStore;
 pub(crate) use store::{CheckpointKey, CheckpointStore, StoreError};
@@ -201,6 +207,10 @@ pub(crate) struct DurableRun {
     shared: Arc<capture::Shared>,
     /// Every breaker's capture, whose deferred copies the step retries.
     captures: Vec<Arc<Capture>>,
+    /// The publication gate of each transaction store beneath the roots
+    /// ([`BreakingProducer::gate_publication`]), which each step advances to what the durable
+    /// records cover.
+    publications: Vec<Arc<PublicationGate>>,
     /// Every gate the run installed, in the order it installed them.
     #[cfg(test)]
     installed: Vec<std::sync::Weak<ReleaseGate>>,
@@ -353,6 +363,10 @@ impl DurableRun {
                     Some(Capture::sink(&shared, at, record, handed.clone()));
             });
         }
+        let mut publications = Vec::new();
+        walk_roots(roots, &mut |breaker| {
+            publications.extend(gate_publication(breaker));
+        });
         let mut installed = Vec::new();
         assert!(
             visit_holders(roots, &mut |holder| { installed.push(gate(holder)) }),
@@ -361,6 +375,7 @@ impl DurableRun {
         Ok(Self {
             shared,
             captures,
+            publications,
             #[cfg(test)]
             installed: installed.iter().map(Arc::downgrade).collect(),
         })
@@ -403,8 +418,17 @@ impl DurableRun {
                 capture.retry();
             }
         }
+        // A transaction store the run created after its start is gated here, as a data holder is
+        // below.
+        let publications = &mut self.publications;
+        walk_roots(roots, &mut |breaker| {
+            publications.extend(gate_publication(breaker));
+        });
         let shared = self.shared.clone();
         let covered = move |token: u64| shared.covered(token);
+        for publication in &self.publications {
+            publication.durable(&covered);
+        }
         #[cfg(test)]
         let installed = &mut self.installed;
         visit_holders(roots, &mut |holder| {
@@ -428,6 +452,16 @@ pub(crate) fn touch(base: &ProducerBase) {
     if let Some(capture) = &base.capture {
         capture.touch();
     }
+}
+
+/// Gate `breaker`'s publication where it is a transaction store with no gate yet
+/// ([`BreakingProducer::gate_publication`]), and touch it where this installs a gate.
+fn gate_publication(breaker: &mut dyn BreakingProducer) -> Option<Arc<PublicationGate>> {
+    let publication = breaker.gate_publication();
+    if publication.is_some() {
+        touch(breaker.base());
+    }
+    publication
 }
 
 /// Install a gate on `holder` that has released what it has, and answer it.

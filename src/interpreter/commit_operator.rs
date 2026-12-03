@@ -170,6 +170,35 @@ pub struct CommitEngine {
 }
 
 impl CommitEngine {
+    /// This engine as it stood once it had decided through `tick`: the changes and decided
+    /// positions at or below it, with `tick` the frontier where it decided past it.
+    pub fn through(&self, tick: &Position) -> CommitEngine {
+        CommitEngine {
+            seed: self.seed.clone(),
+            changes: self
+                .changes
+                .iter()
+                .map(|(key, log)| {
+                    let kept = log
+                        .range(..=tick.clone())
+                        .map(|(at, value)| (at.clone(), value.clone()))
+                        .collect();
+                    (key.clone(), kept)
+                })
+                .collect(),
+            decided: self
+                .decided
+                .clone()
+                .map(|decided| decided.min(tick.clone())),
+            decided_positions: self
+                .decided_positions
+                .iter()
+                .filter(|at| *at <= tick)
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// The values this engine holds: each key's seed, every change it keeps, and the
     /// positions it decided.
     pub fn held_values(&self) -> usize {
@@ -1535,6 +1564,30 @@ impl BreakingProducer for CommitProducer {
         true
     }
 
+    /// Every commit the store holds at the start is durable: a recovered store's engine is its
+    /// record's, and a new store's holds only the seed. Answers `None` for a store gated already.
+    fn gate_publication(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::interpreter::durability::PublicationGate>> {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.publication.is_some() {
+            return None;
+        }
+        let durable = state
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.decided_watermark().cloned())
+            .unwrap_or_else(commit_clock_start);
+        let gate = std::sync::Arc::new(crate::interpreter::durability::PublicationGate::new(
+            durable.clone(),
+        ));
+        state.publication = Some((gate.clone(), durable));
+        Some(gate)
+    }
+
     /// The commit ticks the store has decided, through its watermark, and everything once it is
     /// terminal. A reader of the store's changelog (`StoreValueStream`) takes the ticks as they are
     /// decided, and a reader of its final value takes it once the store is terminal.
@@ -1624,6 +1677,12 @@ impl Checkpointed for CommitProducer {
                     .iter()
                     .map(|item| item.as_ref().map(|item| item.value().clone()))
                     .collect(),
+                unacknowledged: state.unacknowledged.clone(),
+                last_committed: state
+                    .last_committed
+                    .iter()
+                    .map(|item| item.as_ref().map(|item| item.value().clone()))
+                    .collect(),
                 consumed: state.consumed.clone(),
                 writer_terminal: state.writer_terminal.clone(),
                 seed: state.seed.clone(),
@@ -1650,6 +1709,12 @@ impl Checkpointed for CommitProducer {
         let state = &mut *guard;
         state.stale = saved
             .stale
+            .into_iter()
+            .map(|item| item.map(Position::new))
+            .collect();
+        state.unacknowledged = saved.unacknowledged;
+        state.last_committed = saved
+            .last_committed
             .into_iter()
             .map(|item| item.map(Position::new))
             .collect();
@@ -2700,6 +2765,9 @@ impl TileOperator for CommitOperator {
                 seed: self.seed.clone(),
                 seed_producers,
                 engine: None,
+                publication: None,
+                unacknowledged: Vec::new(),
+                last_committed: vec![None; n],
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
@@ -2709,11 +2777,28 @@ impl TileOperator for CommitOperator {
     }
 }
 
+/// A commit a gated store has made and not acknowledged to its writer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Unacknowledged {
+    /// The commit's tick, by its value.
+    tick: Value,
+    writer: usize,
+    /// The latest proposal step of the writer for the commit's item: the committed decision's,
+    /// or a later duplicate's. The acknowledgement releases the writer's steps through it.
+    step: u64,
+    /// The item the commit decided, by its value.
+    item: Value,
+}
+
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CommitCheckpoint {
     /// Each writer's stale item ([`CommitState::stale`]), by its position's value.
     stale: Vec<Option<Value>>,
+    /// [`CommitState::unacknowledged`].
+    unacknowledged: Vec<Unacknowledged>,
+    /// [`CommitState::last_committed`], each item by its value.
+    last_committed: Vec<Option<Value>>,
     consumed: Vec<u64>,
     writer_terminal: Vec<bool>,
     seed: HashMap<Value, Value>,
@@ -2766,6 +2851,23 @@ struct CommitState {
     /// only when the whole seed is in hand — a key whose own seed settles later would
     /// otherwise stand at no value at all, and nothing asks again.
     engine: Option<CommitEngine>,
+    /// Where a durable run gates the store's publication
+    /// ([`BreakingProducer::gate_publication`]): the gate, and the tick through which the store
+    /// has published. The engine decides past it, and the store renders only through it.
+    publication: Option<(
+        std::sync::Arc<crate::interpreter::durability::PublicationGate>,
+        Position,
+    )>,
+    /// The commits the store has not acknowledged to their writers, in the order made. A gated
+    /// store acknowledges a commit only once it publishes it, so its writer's item stays in
+    /// flight until a durable batch covers the commit. A store with no gate acknowledges each
+    /// commit as it makes it and holds none here.
+    unacknowledged: Vec<Unacknowledged>,
+    /// Per writer, the item of its latest commit. A writer's drive keeps one item in flight and
+    /// emits it again at each new frontier until the store acknowledges its commit, so a gated
+    /// store can take another decision for that item after committing one. Such a decision is a
+    /// duplicate, and the store commits none ([`CommitProducer::commit_ready`]).
+    last_committed: Vec<Option<Position>>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
     /// Every key a render has reported in `closed_keys`, for the check that no commit
@@ -2809,22 +2911,33 @@ impl CommitProducer {
 
     /// Publish the store's commits under its state's lock ([`publish_commits`](Self::publish_commits)),
     /// so an attempt reads what the store has committed.
+    ///
+    /// A publication here can acknowledge another writer's commit, so it wakes the writers as the
+    /// run's poll does (`CommitProducer::wake_writers`): a writer whose request waits for that
+    /// acknowledgement has parked.
     pub(crate) fn begin_attempt(&mut self) {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-        self.publish_commits(state);
+        let advanced = {
+            let mut state_guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = &mut *state_guard;
+            self.publish_commits(state)
+        };
+        if advanced && self.run.is_some() {
+            self.wake_writers();
+        }
     }
 
     /// Take what writer `writer`'s attempt proposed, attempt every decision taken and publish the
-    /// store. Answers whether the attempt progressed: it committed a decision, changed an input's
-    /// release, found a decision stale, or found a writer's proposal stream terminal for the first
-    /// time. A terminal stream can close a key and make the store terminal (`render_store`). A
-    /// reclaim alone is not progress: it changes the store without changing what a later attempt
-    /// reads, because `CommitEngine::gc_released_prefix` keeps the versions every live position
-    /// reads and the frontier stays.
+    /// store. Answers whether the attempt progressed: it committed a decision, published a commit,
+    /// changed an input's release, found a decision stale, or found a writer's proposal stream
+    /// terminal for the first time. A publication moves the frontier a peer's next attempt reads,
+    /// and a peer whose decision went stale waits for that frontier. A terminal stream can close a
+    /// key and make the store terminal (`render_store`). A reclaim alone is not progress: it
+    /// changes the store without changing what a later attempt reads, because
+    /// `CommitEngine::gc_released_prefix` keeps the versions every live position reads and the
+    /// frontier stays.
     ///
     /// A stale decision changes neither the store nor a release, since the store releases only a
     /// committed decision's step. It still counts as progress: the writer's drive emits the item
@@ -2845,13 +2958,17 @@ impl CommitProducer {
         let terminal_before = state.writer_terminal[writer];
         let decisions = self.take(state, writer);
         let (stale, committed) = self.commit_ready(state, writer, decisions);
-        self.publish_commits(state);
+        let published = self.publish_commits(state);
         let after = self.input_released_in_state(state, input);
         debug_assert!(
             committed || !stale || after == before,
             "a stale decision releases nothing of its writer's source: writer {writer}'s release moved from {before:?} to {after:?}"
         );
-        stale || committed || after != before || state.writer_terminal[writer] != terminal_before
+        stale
+            || committed
+            || published
+            || after != before
+            || state.writer_terminal[writer] != terminal_before
     }
     /// The proposal stream has stated its end and the drive has released the whole
     /// source. A stale proposal retains its source item until its retry commits.
@@ -2866,6 +2983,56 @@ impl CommitProducer {
                 .is_universal();
         debug_assert!(!done || state.stale[writer].is_none());
         done
+    }
+
+    /// Publish what a durable batch has come to cover since the store last published, where a
+    /// durable run gates the store ([`PublicationGate`]). Answers whether it published more.
+    ///
+    /// [`PublicationGate`]: crate::interpreter::durability::PublicationGate
+    pub(crate) fn publish_durable(&mut self) -> bool {
+        let mut state_guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state_guard;
+        let Some((gate, published)) = &state.publication else {
+            return false;
+        };
+        let publishable = gate.publishable();
+        let acknowledges = state
+            .unacknowledged
+            .iter()
+            .any(|commit| Position::new(commit.tick.clone()) <= publishable);
+        if state.engine.is_none() || (publishable == *published && !acknowledges) {
+            return false;
+        }
+        self.publish_commits(state);
+        true
+    }
+
+    /// Whether writer `writer` has a commit the store has not acknowledged to it.
+    pub(crate) fn has_unacknowledged(&self, writer: usize) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unacknowledged
+            .iter()
+            .any(|commit| commit.writer == writer)
+    }
+
+    /// Whether the store holds a commit it has not published, where a durable run gates it.
+    pub(crate) fn publication_pending(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.publication.as_ref().is_some_and(|(gate, published)| {
+            gate.holds()
+                || state
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.decided_watermark() != Some(published))
+        })
     }
 
     /// The item of writer `writer`'s last attempted decision, where that decision went stale and
@@ -3178,7 +3345,28 @@ impl CommitProducer {
     /// writer of which is terminal closed.
     fn render_store(&self, state: &mut CommitState) -> Tile {
         let tiling = self.tiling().clone();
-        let mut store = self.open_engine(state).render_full_store_tile(&tiling);
+        let published = state
+            .publication
+            .as_ref()
+            .map(|(_, published)| published.clone());
+        let engine = self.open_engine(state);
+        // A gated store renders its engine only through what it has published, and copies it to
+        // cut it there only where a commit is unpublished.
+        let unpublished = published
+            .as_ref()
+            .filter(|published| engine.decided_watermark() != Some(*published));
+        let mut store = match unpublished {
+            Some(published) => engine.through(published).render_full_store_tile(&tiling),
+            None => engine.render_full_store_tile(&tiling),
+        };
+        // A writer is terminal once its proposal stream is, which is once the store has
+        // acknowledged every decision it proposed. A gated store acknowledges a commit as it
+        // publishes it, so every commit of a terminal writer is published, and a key every writer
+        // of which is terminal reads its final value from the published store.
+        debug_assert!(
+            unpublished.is_none() || !state.writer_terminal.iter().all(|&t| t),
+            "a store whose writers are all terminal has published every commit"
+        );
         // Signal terminality once every writer is done: the store is then fully
         // decided (no more commits), so the watermark `at_or_below(w)` becomes
         // `True`. A downstream `read`/output gates on this to know the cycle has
@@ -3224,7 +3412,8 @@ impl CommitProducer {
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
     /// its proposal step and its item's position, in step order. Every decision retains its read
     /// set for validation, including an empty write set. The take releases nothing: the writer's
-    /// proposal step is released once the decision commits ([`commit_ready`](Self::commit_ready)).
+    /// proposal step is released once the store acknowledges the decision
+    /// ([`commit_ready`](Self::commit_ready)).
     fn take(&self, state: &mut CommitState, k: usize) -> Vec<(u64, Position, Proposal)> {
         self.new_proposals(state, k)
             .into_iter()
@@ -3245,8 +3434,12 @@ impl CommitProducer {
     /// Attempt writer `k`'s `decisions` in step order, and answer whether any was stale and
     /// whether any committed.
     ///
-    /// A committed decision's proposal step is released to its writer, which acknowledges the
-    /// attempt to its drive, and the drive releases the item from its source. A stale decision is
+    /// A committed decision's proposal step is released to its writer when the store acknowledges
+    /// the commit, and the writer acknowledges the attempt to its drive, which releases the item
+    /// from its source. A store acknowledges a commit at once, or, where a durable run gates it,
+    /// once it publishes the commit ([`publish_commits`](Self::publish_commits)). A gated store
+    /// tells the writer at the commit ([`TileProducer::commit_pending`]), and folds a later
+    /// decision for the same item into the pending acknowledgement. A stale decision is
     /// released to nobody: its item stays in the drive's window and in its source, and the drive
     /// emits it again at the frontier the store publishes next.
     fn commit_ready(
@@ -3267,6 +3460,21 @@ impl CommitProducer {
         }
         let (mut stale, mut committed) = (false, false);
         for (step, item, proposal) in decisions {
+            // A decision for the item this writer last committed is a duplicate: the drive
+            // emitted the item again while its commit waited for publication. The store commits
+            // none. It folds the duplicate's step into the pending acknowledgement, or, with the
+            // commit acknowledged already, releases the step at once, so the writer drops it.
+            if state.last_committed[k].as_ref() == Some(&item) {
+                match state
+                    .unacknowledged
+                    .iter_mut()
+                    .find(|commit| commit.writer == k && commit.item == *item.value())
+                {
+                    Some(commit) => commit.step = commit.step.max(step),
+                    None => self.release_steps(state, k, step),
+                }
+                continue;
+            }
             // `finish_request` reads `stale[k]` as the item the drive holds in flight, so a later
             // decision of `k` in this batch must not overwrite a stale item. The drive holds one
             // item in flight until its decision commits, so no decision follows a stale one.
@@ -3279,10 +3487,29 @@ impl CommitProducer {
             #[cfg(debug_assertions)]
             let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             match self.open_engine(state).attempt(proposal) {
-                CommitOutcome::Committed { .. } => {
+                CommitOutcome::Committed { ts } => {
                     #[cfg(debug_assertions)]
                     self.debug_assert_committed(state, k, &written);
-                    self.release_steps(state, k, step);
+                    match &state.publication {
+                        Some((gate, _)) => {
+                            gate.committed(ts.clone(), crate::interpreter::durability::current());
+                            // A writer's drive keeps one item in flight until the store
+                            // acknowledges its commit, so a writer has at most one commit pending.
+                            debug_assert!(
+                                state.unacknowledged.iter().all(|commit| commit.writer != k),
+                                "writer {k} has one commit the store has not acknowledged"
+                            );
+                            state.unacknowledged.push(Unacknowledged {
+                                tick: ts.into_value(),
+                                writer: k,
+                                step,
+                                item: item.value().clone(),
+                            });
+                            state.last_committed[k] = Some(item.clone());
+                            state.writer_producers[k].commit_pending(&item);
+                        }
+                        None => self.release_steps(state, k, step),
+                    }
                     state.stale[k] = None;
                     committed = true;
                 }
@@ -3303,7 +3530,30 @@ impl CommitProducer {
     /// pulls the store directly there after a pull that found the cell held and read the
     /// published tile. A snapshot older than that tile would hold the changelog a release has
     /// since reclaimed, and the direct pull would answer it again.
-    fn publish_commits(&self, state: &mut CommitState) {
+    fn publish_commits(&self, state: &mut CommitState) -> bool {
+        let mut advanced = false;
+        if let Some((gate, published)) = &mut state.publication {
+            let publishable = gate.publishable();
+            debug_assert!(
+                publishable >= *published,
+                "a store's publication only grows: {publishable:?} below {published:?}"
+            );
+            advanced = *published != publishable;
+            *published = publishable;
+        }
+        // A published commit is durable, so the store acknowledges it to its writer now
+        // (`docs/durability.md`, "The implementation"), in the order the store made the commits.
+        if let Some((_, published)) = &state.publication {
+            let published = published.clone();
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.unacknowledged)
+                .into_iter()
+                .partition(|commit| Position::new(commit.tick.clone()) <= published);
+            state.unacknowledged = waiting;
+            for commit in ready {
+                self.release_steps(state, commit.writer, commit.step);
+                advanced = true;
+            }
+        }
         let cycle = state
             .breaker
             .cycle
@@ -3312,6 +3562,7 @@ impl CommitProducer {
         let tile = self.render_store(state);
         state.breaker.publish(tile);
         self.read_cycle_inputs(state, &cycle);
+        advanced
     }
 
     /// Settle the store once every input has finished. An open store publishes its tile and
@@ -7474,10 +7725,16 @@ impl TransactDriverProducer {
         // The item in flight is emitted again at every new frontier until its decision commits:
         // a stale decision leaves its row in the window and its item in the source, and the
         // frontier a retry reads is past the commit that made it stale.
+        //
+        // A full window emits no retry. The frontier can move twice before the writer decides the
+        // newest attempt and supersedes the older ones, as where a durable run publishes a peer's
+        // commits at its poll. The writer's decision releases the superseded rows, and its retry
+        // advances the drive again, which then emits at the frontier it reads.
         if let Some(path) = &next_item
             && let Some(frontier) = frontier
             && let pos = Position::new(path[0].clone())
             && state.latest_emit.as_ref() != Some(&(pos.clone(), frontier.clone()))
+            && state.window.inner_row_count() < MAX_LIVE_ATTEMPTS
         {
             #[cfg(test)]
             if state
@@ -7711,9 +7968,9 @@ impl TileProducer for TransactDriverProducer {
 
     /// The writer's acknowledgement of the newest row finishes the row's item: the drive drops it
     /// from its source and releases it there, as an operation of the store's group, so the
-    /// group's next batch holds the drive's finish with the commit
-    /// (`crate::interpreter::durability`). The store acknowledges a commit as it makes it. The row
-    /// stays until every reader releases it ([`release_impl`](TileProducer::release_impl)).
+    /// group's next batch holds the drive's finish (`crate::interpreter::durability`). The store
+    /// acknowledges a commit as it makes it, or, where a durable run gates it, as it publishes it.
+    /// The row stays until every reader releases it ([`release_impl`](TileProducer::release_impl)).
     ///
     /// Only the newest row's acknowledgement finishes the item. An older row is a superseded
     /// retry, and the window is all one item, so the newest row is the last.
@@ -7729,10 +7986,12 @@ impl TileProducer for TransactDriverProducer {
         {
             let finished = row.item_position.clone();
             let path = one_component(finished.clone());
-            if state.source.items.remove(&path).is_some() {
-                state.source.held.remove(&path);
-                self.release_source_region(state, Predicate::point(finished.into_value()));
-            }
+            // A recovered store acknowledges the commits it recorded before the drive's first
+            // pull, so the drive may not have decoded the item yet. Its release finishes it all
+            // the same: a decode drops every item the drive has released (`advance`).
+            state.source.items.remove(&path);
+            state.source.held.remove(&path);
+            self.release_source_region(state, Predicate::point(finished.into_value()));
         }
     }
 
@@ -8369,6 +8628,8 @@ impl TileOperator for TransactWriter {
                 driver_terminal: false,
                 committed_base: 0,
                 emitted: Vec::new(),
+                pending_commit: None,
+                newest_row: None,
             }),
         })
     }
@@ -8411,6 +8672,8 @@ struct TransactWriterCheckpoint {
     driver_terminal: bool,
     committed_base: u64,
     emitted: Vec<InFlightProposal>,
+    pending_commit: Option<Position>,
+    newest_row: Option<(Position, Position)>,
 }
 
 struct TransactWriterProducer {
@@ -8446,6 +8709,14 @@ struct TransactionWriterState {
     /// Proposals not yet released — append-only within the live window. The
     /// entry at vector index `i` is absolute position `committed_base + i`.
     emitted: Vec<InFlightProposal>,
+    /// The item whose decision a gated store has committed and not acknowledged
+    /// ([`TileProducer::commit_pending`]). The drive emits the item again at each new frontier
+    /// until the acknowledgement, and the writer decides none of those attempts.
+    pending_commit: Option<Position>,
+    /// The newest driver row the writer has read, as its attempt and its item. The
+    /// acknowledgement of a pending commit acknowledges through it, since the writer releases the
+    /// committed attempt's row as superseded once the drive emits the item again.
+    newest_row: Option<(Position, Position)>,
 }
 
 impl TransactWriterProducer {
@@ -8792,7 +9063,26 @@ impl Breaker for TransactWriterProducer {
         // new item, or a retry of this one at a moved frontier); an unchanged one
         // is either already decided — the driver suppresses re-emitting at an
         // unchanged `(item, frontier)` — or a not-ready decision to re-read.
+        if let Some(pos) = &newest {
+            let item = Position::new(item_position_at(&driver_tile, pos));
+            state.newest_row = Some((pos.clone(), item));
+        }
+        // An attempt at an item whose decision the store has committed is not decided: its
+        // decision would commit the item a second time.
+        let pending = state
+            .newest_row
+            .as_ref()
+            .is_some_and(|(_, item)| state.pending_commit.as_ref() == Some(item));
+        // A store tile behind the attempt's snapshot cannot answer the reads at it: a fan-out
+        // serves its cached tile while the store is borrowed, and the drive may have emitted the
+        // attempt from a later pull. `store_value_at` answers a tick past the tile's frontier with
+        // the tile's latest value, so the attempt waits for a pull that reaches its snapshot.
+        let readable = snapshot
+            .as_ref()
+            .is_some_and(|at| store_frontier(&store_tile).is_some_and(|frontier| frontier >= *at));
         if let Some(pos) = newest
+            && !pending
+            && readable
             && Some(&pos) != state.last_decided_pos.as_ref()
             && let Some(frontier) = snapshot
         {
@@ -8907,6 +9197,8 @@ impl Checkpointed for TransactWriterProducer {
                 driver_terminal: state.driver_terminal,
                 committed_base: state.committed_base,
                 emitted: state.emitted.clone(),
+                pending_commit: state.pending_commit.clone(),
+                newest_row: state.newest_row.clone(),
             },
         )
     }
@@ -8923,6 +9215,8 @@ impl Checkpointed for TransactWriterProducer {
         state.driver_terminal = saved.driver_terminal;
         state.committed_base = saved.committed_base;
         state.emitted = saved.emitted;
+        state.pending_commit = saved.pending_commit;
+        state.newest_row = saved.newest_row;
     }
 
     /// The drive learns from the replayed releases which attempts its readers released, and
@@ -9013,6 +9307,13 @@ impl TileProducer for TransactWriterProducer {
         tile
     }
 
+    fn commit_pending(&self, item: &Position) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_commit = Some(item.clone());
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let mut state_guard = self
             .state
@@ -9038,7 +9339,14 @@ impl TileProducer for TransactWriterProducer {
             .filter(|(i, _)| pred.contains(&Value::UInt(state.committed_base + uint_of_row(*i))))
             .map(|(_, p)| p.attempt.clone())
             .max();
-        if let Some(pos) = ack {
+        if let Some(mut pos) = ack {
+            if let Some(item) = state.pending_commit.take()
+                && let Some((newest, newest_item)) = &state.newest_row
+                && *newest_item == item
+                && *newest > pos
+            {
+                pos = newest.clone();
+            }
             self.ack_through(state, &pos);
         }
         // Drop the released leading prefix and advance the window base. Releases
@@ -10615,6 +10923,40 @@ mod tests {
             CommitOutcome::Stale
         );
         assert_eq!(e.decided_watermark(), Some(&pos(1)));
+    }
+
+    /// An engine cut at a tick holds the changes and decided positions at or below it, with the
+    /// tick as its frontier, and a cut past its frontier changes nothing.
+    #[test]
+    fn an_engine_through_a_tick_holds_what_it_had_decided_there() {
+        let mut e = CommitEngine::new(balances(&[("alice", 100), ("bob", 50)]));
+        e.attempt(Proposal {
+            snapshot: pos(0),
+            reads: balances(&[("alice", 100)]),
+            writes: balances(&[("alice", 70)]),
+        });
+        e.attempt(Proposal {
+            snapshot: pos(1),
+            reads: balances(&[("bob", 50)]),
+            writes: balances(&[("bob", 80)]),
+        });
+        let ticks = |engine: &CommitEngine| {
+            let mut ticks: Vec<Position> = engine
+                .changes
+                .values()
+                .flat_map(|log| log.keys().cloned())
+                .collect();
+            ticks.sort();
+            ticks
+        };
+        let cut = e.through(&pos(1));
+        assert_eq!(cut.decided_watermark(), Some(&pos(1)));
+        assert_eq!(cut.decided_positions, vec![pos(0), pos(1)]);
+        assert_eq!(ticks(&cut), vec![pos(1)], "bob's change at 2 is cut away");
+        assert_eq!(cut.seed, e.seed);
+        let past = e.through(&pos(5));
+        assert_eq!(past.decided_watermark(), Some(&pos(2)));
+        assert_eq!(ticks(&past), vec![pos(1), pos(2)]);
     }
 
     /// Two writers touch *disjoint* keys from the same snapshot: both commit, no

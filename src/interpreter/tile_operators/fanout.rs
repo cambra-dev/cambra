@@ -1665,6 +1665,21 @@ impl TileProducer for FanOutProducer {
         }
     }
 
+    fn commit_pending(&self, item: &Position) {
+        let input = self
+            .shared()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .producer
+            .clone();
+        if let Some(Inner::Owned(producer)) = input {
+            producer
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .commit_pending(item);
+        }
+    }
+
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);

@@ -1054,16 +1054,33 @@ store without touching them, and touches what it changes. A member that another 
 rather than a handle or the store cell, has no lock of its own to touch, so the group copies it at
 every end. A debug build compares a fresh copy of each skipped member with its latest record.
 
-A holder that only the commit operator's and a transaction writer's releases reach has no gate,
-because those releases acknowledge a commit and finish a position, which a gate would delay until
-the run's next step. The drive finishes an item on the writer's acknowledgement
-(`TileProducer::acknowledge`) rather than once the body has also released the attempt's row. The
-commit, the acknowledgement and the drive's finish are operations of the store's group, so the
-group's batch holds the commit operator's record with the writer's and the drive's, and a crash
-keeps a commit exactly when it keeps their records of it. The prototype has no observation log, and
-the group's batch takes the place of the decision's entry. The drive holds no gate: reclaiming a row
-releases nothing upstream, and a recovered drive emits an attempt again for every item it has not
-finished, so a reader whose durable record needs a reclaimed row reads it again.
+A durable run gates each transaction store's publication (`PublicationGate`). The store publishes a
+commit only once the store's record of the commit is durable: the frontier, the values, and every
+feed inside the transaction, which leaves as a tap on the commit record ([Outputs are
+keyed](#outputs-are-keyed)). It acknowledges the commit to its writer when it publishes it, so the
+drive finishes the item, and releases it from its source, only once the commit is durable. That is
+the order [Checkpoints](#checkpoints) sets for the commit operator's acknowledgement, with the
+store's group batch in the place of the decision's entry, since no observation log exists yet. A
+proposal reads the published frontier, and the engine decides it against every commit, so it goes
+stale where an unpublished commit wrote a key it read. The store tells the writer when it commits a
+decision (`TileProducer::commit_pending`), and the writer decides none of the attempts the drive
+emits for that item before the acknowledgement. A decision the writer took before the notice is a
+duplicate, and the store folds it into the pending acknowledgement. The store's record holds the
+commits it has not acknowledged, so a crash between a commit and its acknowledgement keeps the
+commit, and the recovered store acknowledges it once it publishes it.
+
+The tick a store may publish through advances at the run's step, outside every consume. The store
+publishes up to it at the start of a writer's next attempt, or when the run polls it between claims,
+as the run polls a live source. A store that publishes more wakes its writers and pushes what it
+states complete to its readers. A writer whose final attempt leaves a commit unacknowledged, or a
+stale item that only a commit not yet published can unblock, waits for the store to publish
+(`WriterPhase::AwaitingPublication`), so a run ends only once every commit is durable. The run
+learns that a batch is durable only at its step, so its observer steps at each drained boundary
+(`RunObserver::drained`). A holder that only the commit operator's and a transaction writer's
+releases reach has no gate, because those releases acknowledge a commit and finish a position, which
+a gate would delay until the run's next step. The drive holds no gate: reclaiming a row releases
+nothing upstream, and a recovered drive emits an attempt again for every item it has not finished,
+so a reader whose durable record needs a reclaimed row reads it again.
 
 A test over an in-memory store whose batches become durable at every third crash point recovers
 after a crash at any crash point. A crash point is a package or a finish that the coordinator runs,
