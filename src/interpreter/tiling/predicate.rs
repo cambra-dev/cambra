@@ -406,6 +406,25 @@ impl Predicate {
         }
     }
 
+    /// Restrict each arm of a normalized union. Removing whole arms preserves the
+    /// survivors' normalization. A clipped arm may now join or cover a neighbor.
+    fn restrict_arms(arms: &[Predicate], restrict: impl Fn(&Predicate) -> Predicate) -> Predicate {
+        let mut kept = Vec::with_capacity(arms.len());
+        let mut clipped = false;
+        for arm in arms {
+            let remainder = restrict(arm);
+            if !remainder.is_false() {
+                clipped = clipped || remainder != *arm;
+                kept.push(remainder);
+            }
+        }
+        if clipped && kept.len() > 1 {
+            Self::flatten_or(kept)
+        } else {
+            Self::from_normalized_arms(kept)
+        }
+    }
+
     /// Union of nonempty, pairwise disjoint arms. An exact merge leaves its result
     /// disjoint from the remaining arms, so there is no containment to check.
     fn union_disjoint_arms(arms: Vec<Predicate>) -> Predicate {
@@ -754,12 +773,8 @@ impl Predicate {
                 Predicate::intervals(a.intersection(b))
             }
             // Or distributes over intersect: (A | B) & C = (A & C) | (B & C).
-            (Predicate::Or(arms), _) => {
-                Predicate::flatten_or(arms.iter().map(|a| a.intersect(other)).collect())
-            }
-            (_, Predicate::Or(arms)) => {
-                Predicate::flatten_or(arms.iter().map(|a| self.intersect(a)).collect())
-            }
+            (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.intersect(other)),
+            (_, Predicate::Or(arms)) => Self::restrict_arms(arms, |a| self.intersect(a)),
             // Union: intersect tag by tag over every tag either names, and over the tags neither
             // names (`zip_tags`).
             (Predicate::Union { tags: ps, rest: pr }, Predicate::Union { tags: qs, rest: qr }) => {
@@ -792,24 +807,7 @@ impl Predicate {
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
             // Or ∖ p: distribute the subtraction over each arm.
-            (Predicate::Or(arms), _) => {
-                let mut kept = Vec::with_capacity(arms.len());
-                let mut clipped = false;
-                for arm in arms {
-                    let remainder = arm.minus(other);
-                    if !remainder.is_false() {
-                        clipped |= remainder != *arm;
-                        kept.push(remainder);
-                    }
-                }
-                // Removing whole arms preserves the normalization of the surviving arms.
-                // A clipped arm can now join a neighbor or be covered by one.
-                if clipped && kept.len() > 1 {
-                    Predicate::flatten_or(kept)
-                } else {
-                    Predicate::from_normalized_arms(kept)
-                }
-            }
+            (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.minus(other)),
             (s, Predicate::Or(arms)) => {
                 let mut res = s.clone();
                 for arm in arms {
@@ -3160,6 +3158,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn intersecting_a_union_retains_whole_arms_on_either_side() {
+        let rows = Predicate::from_column_value(&pairs(&[7, 9, 11], &[2, 4, 6]));
+        for customers in [vec![13], vec![9], vec![7, 11], vec![7, 9, 11]] {
+            let orders = [2, 4, 6];
+            let survivors: Vec<_> = [7, 9, 11]
+                .into_iter()
+                .zip(orders)
+                .filter(|(customer, _)| customers.contains(customer))
+                .collect();
+            let (xs, ys): (Vec<_>, Vec<_>) = survivors.into_iter().unzip();
+            let expected = Predicate::from_column_value(&pairs(&xs, &ys));
+            let mask = Predicate::record(HashMap::from([
+                (
+                    "_0".into(),
+                    Predicate::from_column_value(&Tile::from_uints(customers)),
+                ),
+                ("_1".into(), Predicate::True),
+            ]));
+            assert_eq!(rows.intersect(&mask), expected);
+            assert_eq!(mask.intersect(&rows), expected);
+        }
+    }
+
+    #[test]
+    fn intersecting_clipped_arms_joins_their_common_field() {
+        let rows = Predicate::from_column_value(&pairs(&[7, 7, 9, 9], &[4, 5, 4, 6]));
+        assert_eq!(arm_count(&rows), 2);
+        let mask = Predicate::record(HashMap::from([
+            ("_0".into(), Predicate::True),
+            ("_1".into(), Predicate::point(Value::UInt(4))),
+        ]));
+        let expected = Predicate::from_column_value(&pairs(&[7, 9], &[4, 4]));
+        assert!(matches!(expected, Predicate::Record(_)));
+        assert_eq!(rows.intersect(&mask), expected);
+        assert_eq!(mask.intersect(&rows), expected);
     }
 
     #[test]
