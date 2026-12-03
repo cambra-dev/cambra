@@ -11,8 +11,8 @@ use super::{Instr, ScalarProgram};
 use crate::ccl::TagMap;
 use crate::interpreter::RowIndex;
 use crate::interpreter::{
-    ColumnValue, ColumnView, UnionArm, Value, apply_binop_views, apply_unaryop_views,
-    binop_result_column, unaryop_result_column,
+    ColumnValue, ColumnView, UnionArm, Value, apply_binop_views, apply_primitive_views,
+    apply_unaryop_views, binop_result_column, primitive_result_column, unaryop_result_column,
 };
 use crate::view::View;
 
@@ -139,11 +139,13 @@ impl Scratch<'_> {
                 .unwrap_or_else(|| panic!("the input at {path:?} is a column of a base type"))
                 .range(self.start..self.start + self.len),
             Instr::Const(value) => const_view(value, self.len),
-            Instr::Bin(..) | Instr::Un(..) | Instr::Case { .. } => self.buffers.slots[slot]
-                .as_ref()
-                .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
-                .view()
-                .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type")),
+            Instr::Bin(..) | Instr::Un(..) | Instr::Prim(..) | Instr::Case { .. } => {
+                self.buffers.slots[slot]
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("s{slot} is written before an instruction reads it"))
+                    .view()
+                    .unwrap_or_else(|| panic!("the result s{slot} is a column of a base type"))
+            }
             Instr::Record(_) | Instr::Wrap { .. } => {
                 unreachable!("no instruction views the constructor s{slot}")
             }
@@ -201,7 +203,7 @@ impl Scratch<'_> {
             self.buffers.slots[slot] = Some(column);
             return;
         }
-        if !matches!(instr, Instr::Bin(..) | Instr::Un(..)) {
+        if !instr.is_operation() {
             return;
         }
         let mut column = self.slot_column(program, slot, instr);
@@ -219,6 +221,7 @@ impl Scratch<'_> {
         match instr {
             Instr::Un(op, a) => unaryop_result_column(*op, &self.view(program, *a as usize)),
             Instr::Bin(op, a, _) => binop_result_column(*op, &self.view(program, *a as usize)),
+            Instr::Prim(p, _) => primitive_result_column(*p),
             Instr::Input { .. }
             | Instr::Const(_)
             | Instr::Record(_)
@@ -238,6 +241,13 @@ impl Scratch<'_> {
                     self.view(program, *b as usize),
                 );
                 apply_binop_views(*op, &a, &b, out);
+            }
+            Instr::Prim(p, args) => {
+                let views: Vec<_> = args
+                    .iter()
+                    .map(|a| self.view(program, *a as usize))
+                    .collect();
+                apply_primitive_views(*p, &views, out);
             }
             Instr::Record(fields) => {
                 let Tile::Record {
@@ -320,13 +330,17 @@ impl Scratch<'_> {
                     None => Captured::Column(column, self.start),
                 }
             }
-            Instr::Bin(..)
-            | Instr::Un(..)
-            | Instr::Case {
-                constructs: false, ..
-            } => Captured::View(self.view(program, slot)),
-            // `case_block` numbers a union's rows from the block's first, as `Captured::Owned`
-            // reads them.
+            Instr::Bin(..) | Instr::Un(..) => Captured::View(self.view(program, slot)),
+            instr @ (Instr::Prim(..) | Instr::Case { .. }) if !instr.is_constructor() => {
+                Captured::View(self.view(program, slot))
+            }
+            // A constructing `Prim` or `Case` builds the block into an empty column, so a union's
+            // rows are numbered from the block's first, as `Captured::Owned` reads them.
+            Instr::Prim(..) => {
+                let mut column = self.buffers.empties[slot].clone();
+                self.run(program, slot, &mut column);
+                Captured::Owned(column)
+            }
             Instr::Case { .. } => {
                 let mut column = self.buffers.empties[slot].clone();
                 self.case_block(program, slot, &mut column);
@@ -430,6 +444,7 @@ impl ScalarProgram {
                         .expect("an operand is a column of a base type");
                     binop_result_column(*op, &operand)
                 }
+                Instr::Prim(p, _) => primitive_result_column(*p),
                 Instr::Record(fields) => Tile::record(
                     fields
                         .iter()
@@ -613,11 +628,7 @@ mod tests {
         let buffers: Vec<Option<*const u8>> =
             body.iter().map(|slot| slot.as_ref().map(pointer)).collect();
         for (slot, instr) in buffers.iter().zip(&fused.program.instrs) {
-            assert_eq!(
-                slot.is_some(),
-                matches!(instr, Instr::Bin(..) | Instr::Un(..)),
-                "{instr}"
-            );
+            assert_eq!(slot.is_some(), instr.is_operation(), "{instr}");
         }
         for start in [BLOCK_ROWS, 2 * BLOCK_ROWS] {
             scratch.block(&fused.program, start, BLOCK_ROWS, &mut out);

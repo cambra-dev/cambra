@@ -749,6 +749,42 @@ drops a position once each reader's releases cover every key of its rows that be
 position's components (`Extensions`), so a position stays while any inner row extending it may
 still be read.
 
+## Primitives
+
+`Builtin::Primitive(p)` is the body of a pure `@Builtin` std function, such as
+`std::string::len` (`docs/chl-spec.md`, "9.16 The std root"). `crate::primitive` holds what each
+primitive computes on one row's values (`primitive::row`) and the types it reads and answers, below
+both CCL and the interpreter. Lowering chooses the primitive by the function's path
+(`builtin_body`). The body applies the primitive to the one parameter, `𝑥 ▷ primitive(𝑝)`, or to the
+tuple of the parameters, `(𝑥₁, …, 𝑥ₙ) ▷ primitive(𝑝)`, as the point-free `Builtin::BinOp` takes its
+operands.
+
+The declaration is the primitive's type. Lowering stamps the declared `𝐴 ⇒ 𝐵`, or
+`(𝐴₁, …, 𝐴ₙ) ⇒ 𝐵`, on the node (`stamp_primitive`). Inference takes it as it takes any builtin's
+stamped type, and types its predicates as a written annotation's. A refinement the declaration
+writes is taken as given, so `len`'s `{Int | __elem >= 0}` is the type of every call's result.
+Lowering refuses a declaration that leaves a parameter's type or the result type unwritten, and one
+whose result type reads a parameter. It also refuses one whose parameter count, or whose types
+under any refinement, differ from the implementation's (`Primitive::signature`): a base type for
+each parameter, and a base type or std's `Option` of one for the result. That check supplies no
+type.
+
+Inlining copies the body to each call, and lambda elimination keeps the primitive point-free. At
+every arity, operator conversion applies it as `FunctionDef::Primitive`, and the scalar-expression
+compiler as `Instr::Prim`, with one operand per parameter. Both run one loop per primitive over
+the operands' columns (`apply_primitive_views`), and answer the column the primitive's result type
+shapes, a union for an `Option` ([design-operators.md, "Pointwise
+functions"](../../interpreter/design-operators.md#pointwise-functions)).
+
+The refinement encoding has no reading of a primitive's application. A predicate that applies one
+is unencodable (`smt.rs`, `Path::of`). So a refinement needing a primitive's value beyond what its
+declared result type states is not proven, including at a literal argument.
+
+The link-time constant evaluator reads a pure primitive as a constant function over its parameters.
+It folds an application at constant values using the primitive's row implementation. An
+application over a module's unresolved constant parameters remains a term until linking supplies
+them. Capability checking applies to these calls as to ordinary function calls.
+
 ## Exceptions
 
 `Raise { value }` raises `value`, and `Try { body, handlers }` evaluates `body` and, where it

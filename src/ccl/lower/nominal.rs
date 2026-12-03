@@ -839,7 +839,14 @@ pub(in crate::ccl::lower) fn predicate_holds(term: &crate::ccl::constant::ConstT
         ConstTerm::BinOp(_, l, r) => predicate_holds(l) && predicate_holds(r),
         ConstTerm::Neg(t) | ConstTerm::Not(t) => predicate_holds(t),
         ConstTerm::If(c, t, e) => predicate_holds(c) && predicate_holds(t) && predicate_holds(e),
-        ConstTerm::Tuple(_) | ConstTerm::Record(_) | ConstTerm::List(_) => false,
+        ConstTerm::Tuple(_)
+        | ConstTerm::Record(_)
+        | ConstTerm::List(_)
+        | ConstTerm::OptionValue(_) => false,
+        ConstTerm::Primitive(p, args) => {
+            matches!(p.signature().result, crate::primitive::ResultType::Base(_))
+                && args.iter().all(predicate_holds)
+        }
         // A field or an element of a constant reads a tuple, a record or a list.
         ConstTerm::Field(..) | ConstTerm::Element(..) => false,
         // A predicate holds a call as its function's body over the arguments.
@@ -863,6 +870,44 @@ pub(in crate::ccl::lower) fn predicate_term(
                 .inlined()
                 .expect("a predicate holds the call's body over its arguments");
             return predicate_term(&inlined, param, span, ctx);
+        }
+        ConstTerm::Primitive(p, args) => {
+            use crate::primitive::{ResultType, ScalarType};
+            let base = |t| {
+                Type::Base(match t {
+                    ScalarType::Int => crate::ccl::BaseType::Int,
+                    ScalarType::Bool => crate::ccl::BaseType::Bool,
+                    ScalarType::String => crate::ccl::BaseType::String,
+                })
+            };
+            let signature = p.signature();
+            let ResultType::Base(result) = signature.result else {
+                unreachable!("a predicate holds only base primitive results");
+            };
+            let pack_ty = |mut types: Vec<Type>| {
+                if types.len() == 1 {
+                    types.pop().unwrap()
+                } else {
+                    Type::Tuple(types)
+                }
+            };
+            let domain = pack_ty(signature.params.iter().copied().map(base).collect());
+            let mut args: Vec<_> = args
+                .iter()
+                .map(|arg| predicate_term(arg, param, span, ctx))
+                .collect();
+            let argument = if args.len() == 1 {
+                args.pop().unwrap()
+            } else {
+                ctx.tag_machinery(Expr::tuple(args), span, "lower.constant_primitive")
+            };
+            let function = ctx.tag_machinery(
+                Expr::builtin(crate::ccl::Builtin::Primitive(*p))
+                    .with_ty(Type::fun(domain, base(result))),
+                span,
+                "lower.constant_primitive",
+            );
+            Expr::apply(argument, function)
         }
         ConstTerm::Lit(lit) => Expr::lit(lit.clone()),
         ConstTerm::Param(p) => Expr::var(param(p)),

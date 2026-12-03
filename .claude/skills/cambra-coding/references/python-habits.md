@@ -19,10 +19,10 @@ rule.
 | --- | --- | --- |
 | `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
-| `s[0]` on a string | no string indexing; strings support `==` and `+` only | `Expected a function, found {String where …}` |
+| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `Expected a function, found {String where …}` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
 | `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
-| `f"{x}"`, `str(x)` | no formatting or conversion, `Int` to `String` included; concatenate `String`s with `+` | parse error / `Unbound variable: 'str'` |
+| `f"{x}"`, `str(x)` | no formatting: `string::from_int(n)` converts an `Int`, and `+` concatenates `String`s | parse error / `Unbound variable: 'str'` |
 | `if x:` on an `Int` | an explicit comparison; there is no truthiness | `Type mismatch for Case guard: expected Bool, found Int` |
 | `y = a if c else b` | the same: the ternary is an expression (spec [3.6 Ternary](../../../../docs/chl-spec.md#36-ternary)) | — |
 | `y = if c: …` with statements in a branch | an `if` block is a statement, not a value. Write a helper whose body is the `if`/`else` and bind its call; `y = with begin(): …` is the only block allowed on the right of `=` | `found 'else', expected statement` |
@@ -87,13 +87,15 @@ rule.
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import, and `std::http` is the one std module a
-program runs ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+and the operator traits come from `std` and need no import. `std::http` is the one std module a
+program runs, and `std::string` holds the string functions
+([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
 | `len(xs)`, `count(xs)` | `sum([1 for x in xs])` | `Unbound variable: 'len'` |
-| `s.split(" ")`, `s.startswith(p)`, `int(s)` | none exist: strings support `==` and `+` only. Compare a whole string against each string expected, or take each value on its own route or input | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
+| `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.7 Strings](../../../../docs/chl-spec.md#77-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
+| `s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()` | `string::find(s, p)`, an `Option(Int)` where Python answers `-1`; `string::repeat(s, n)`; `string::code_point(c)` and `string::from_code_point(n)`, each an `Option`; `string::is_digit(s)`, which accepts ASCII digits only | ``no type this module declares or reaches has a method `find` `` / ``No Multipliable instance for `*`: operand 1 is String, …`` / `Unbound variable: 'ord'` |
 | `os.environ["API_KEY"]`, a config file | configuration is not supported: there is no environment, file or configuration access. Write the value as a literal | `Unbound variable: 'env'` |
 | `import time`, `import random` | there is no clock and no randomness: `std::time` and `std::random` are not modules of the std root | ``no module `std::time`: the std root has no module `time` `` |
 | `del m[k]` | no deletion | parse error |

@@ -1504,7 +1504,19 @@ release. That release suppresses further emissions and releases both inputs univ
 
 Pointwise functions are applied through `MapResult(input, Constant(FunctionDef))`, not standalone
 operators. The variants are `BinOp(op)` over a `{_0, _1}` record column, `UnaryOp(op)` over one
-column, `RecordField(f)` projecting a field, and `Scalar(program)` evaluating a fused chain.
+column, `Primitive(p)` applying a std primitive, `RecordField(f)` projecting a field, and
+`Scalar(program)` evaluating a fused chain. A primitive of one parameter reads its argument's
+column, and one of several reads the record column `{_0, _1, …}` of its arguments' tuple, one
+field per parameter ([ir.md, "Primitives"](../ccl/design/ir.md#primitives)).
+
+`apply_primitive_views` (`primitive_op.rs`) applies a primitive to one view per parameter. It
+matches the primitive and the columns' types once, then maps the primitive's `primitive::row`
+function over the views and appends the results to a typed column. The unfused `Primitive(p)` calls
+it once on whole columns, and a program's `Prim` calls it once per block. A primitive answering a
+base type writes that column. One answering an `Option` writes a union column with the arms `none`
+and `some` (`primitive_result_column`), numbering its rows from the column's length as appending
+to a union numbers them. Conversion checks that column against the extent of the declared result
+type (`apply_primitive`).
 
 #### Scalar programs
 
@@ -1517,15 +1529,16 @@ defines slot 𝑖, and operands refer only to earlier slots. The last instructio
 | `Const(value)` | One value of type `Unit`, `Int`, `UInt`, `String`, or `Bool`, repeated over the input rows |
 | `Bin(op, a, b)` | Binary operation on slots `a` and `b` |
 | `Un(op, a)` | Unary operation on slot `a` |
+| `Prim(p, args)` | The std primitive `p` on the slots `args`, one per parameter in order |
 | `Record(fields)` | Record column with a slot per field, sorted by field name |
 | `Wrap { tag, payload }` | Union column whose one arm, `tag`, holds every row, with its payloads in slot `payload` |
 | `Case { case, captures, constructs, shape }` | A conditional applied to the slots `captures` ([Conditional programs](#conditional-programs)) |
 
-`Record`, `Wrap` and a `Case` that constructs are the constructors. Operations consume columns of
-`Int`, `UInt`, `String` and `Bool`, never a constructor or a `Unit` or union column
-(`ScalarProgram::operands_have_views`). A constructor is the last instruction or a field, payload or
-capture of a later constructor or `Case`, so constructors build only the result
-(`ScalarProgram::constructors_build_only_the_result`). A variant constant is
+`Record`, `Wrap`, a `Prim` answering an `Option`, and a `Case` that constructs are the
+constructors. Operations consume columns of `Int`, `UInt`, `String` and `Bool`, never a constructor
+or a `Unit` or union column (`ScalarProgram::operands_have_views`). A constructor is the last
+instruction or a field, payload or capture of a later constructor or `Case`, so constructors build
+only the result (`ScalarProgram::constructors_build_only_the_result`). A variant constant is
 recognized as the `Wrap` of its payload.
 
 `==` and `!=` are expanded during recognition (`Parser::comparison`). Two records compare the fields
@@ -1557,9 +1570,11 @@ Its eligible forms, operation-count threshold, and operator-conversion boundarie
 `Int`, `UInt`, `String` and `Bool` are borrowed [column views](#column-views), with no scratch
 column. Each intermediate operation writes
 a scratch column that is cleared and reused for the next block. The last instruction appends
-directly to the output: an operation runs its kernel, and a constructor appends each field's or its
-payload's block, recursively for nested constructors. A `Wrap` numbers the block's rows by their
-input positions (`UnionArm::extend_rows`). A `Unit` or union input has no view, so a constructor
+directly to the output: an operation or a `Prim` runs its kernel, and another constructor appends
+each field's or its payload's block, recursively for nested constructors. A `Wrap` numbers the
+block's rows by their input positions (`UnionArm::extend_rows`), and a `Prim` answering an `Option`
+numbers them from the output's length, which is the same position.
+A `Unit` or union input has no view, so a constructor
 copies its block (`ColumnValue::slice`), and a `Unit` constant adds rows to a `Units` column.
 Output capacity for all input rows is reserved before evaluation, except in a union column, whose
 arms grow block by block. Intermediate columns hold at most one block each rather than one column
@@ -1582,7 +1597,8 @@ conditionals nest by recursion.
 
 A `Case` hands its `CaseFn` each capture's block as a `Captured`: a view of a column the program
 already holds, the input's own column with the block's offset, or a column built for the block, for
-a `Case` that constructs. `CaseFn::eval_into` keeps the rows no arm has taken as a `Rows`: the whole
+a `Case` that constructs or a `Prim` answering an `Option`.
+`CaseFn::eval_into` keeps the rows no arm has taken as a `Rows`: the whole
 block, which lists no position, or ascending positions. A `Holds` gate whose program holds at every
 row of that set moves the whole set to its arm, and one that holds at no row leaves the set as it
 is. A `Holds` gate that holds at some rows and not others lists positions and splits the set row by

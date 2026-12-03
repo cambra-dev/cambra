@@ -5195,6 +5195,109 @@ is written as `int_to_uint` of an `Int` literal.
 
 A negative `x` has no `UInt` equal to it. Applying `int_to_uint` to one is a runtime error.
 
+### 7.7 Strings
+
+`std::string` holds the functions on `String`s beyond concatenation with `+` and comparison. A
+module imports it, `import std::string`, and calls each function qualified: `string::len(s)`.
+
+- **A string is a sequence of characters**, each a Unicode scalar value. A length counts
+  characters, not bytes.
+- **Every function is total.** It answers every argument of its parameter types, except
+  `string::repeat`, and `string::pad_start` and `string::pad_end` through it, where the result
+  would be longer than the largest string an implementation holds. That result is not defined, as
+  integer overflow is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+- **No function normalizes.** Two strings are equal when they hold the same characters in the same
+  order ([3.4 Comparisons](#34-comparisons)).
+
+| Function | Result |
+|---|---|
+| `string::len(s: String) => {Int where _ >= 0}` | The number of characters in `s`. |
+| `string::from_int(n: Int) => String` | `n` in decimal: ASCII digits, with a leading `-` when `n` is negative and no leading zero except in `"0"`. |
+| `string::parse_int(s: String) => Option(Int)` | `Option::some` of the `Int` that `s` spells, and `Option::none` where `s` spells none. |
+| `string::code_point(s: String) => Option({Int where _ >= 0 and _ <= 1114111 and (_ < 55296 or _ > 57343)})` | `Option::some` of the Unicode scalar value of `s`'s one character, and `Option::none` where `s` holds no character or more than one. |
+| `string::from_code_point(n: Int) => Option(String)` | `Option::some` of the string of the one character whose scalar value is `n`, and `Option::none` where `n` is no scalar value. |
+| `string::to_lower(s: String) => String` | `s` with its full Unicode lowercase mapping, including contextual mappings. |
+| `string::to_upper(s: String) => String` | `s` with each character replaced by its Unicode uppercase mapping. |
+| `string::casefold(s: String) => String` | `s` with each character replaced by its full Unicode case folding. |
+| `string::trim(s: String) => String` | `s` without the whitespace at either end. |
+| `string::trim_start(s: String) => String` | `s` without the whitespace at its start. |
+| `string::trim_end(s: String) => String` | `s` without the whitespace at its end. |
+| `string::is_digit(s: String) => Bool` | Whether `s` holds at least one character and each is an ASCII digit, `0` through `9`. |
+| `string::is_alpha(s: String) => Bool` | Whether `s` holds at least one character and each has Unicode's `Alphabetic` property. |
+| `string::is_space(s: String) => Bool` | Whether `s` holds at least one character and each is whitespace. |
+| `string::is_alnum(s: String) => Bool` | Whether `s` holds at least one character and each is accepted by `string::is_alpha` or `string::is_digit`. |
+| `string::is_upper(s: String) => Bool` | Whether `s` holds at least one uppercase character and no lowercase or titlecase one. |
+| `string::is_lower(s: String) => Bool` | Whether `s` holds at least one lowercase character and no uppercase or titlecase one. |
+| `string::contains(s: String, part: String) => Bool` | Whether `part` occurs in `s` as a run of consecutive characters. |
+| `string::find(s: String, part: String) => Option({Int where _ >= 0})` | `Option::some` of the position of the first occurrence of `part` in `s`, counting from `0`, and `Option::none` where `part` does not occur. |
+| `string::rfind(s: String, part: String) => Option({Int where _ >= 0})` | `Option::some` of the position of the last occurrence of `part` in `s`, and `Option::none` where `part` does not occur. |
+| `string::count(s: String, part: String) => {Int where _ >= 0}` | The number of occurrences of `part` in `s`. |
+| `string::starts_with(s: String, prefix: String) => Bool` | Whether `s` begins with `prefix`. |
+| `string::ends_with(s: String, suffix: String) => Bool` | Whether `s` ends with `suffix`. |
+| `string::strip_prefix(s: String, prefix: String) => String` | `s` without `prefix` at its start, and `s` where it does not begin with `prefix`. |
+| `string::strip_suffix(s: String, suffix: String) => String` | `s` without `suffix` at its end, and `s` where it does not end with `suffix`. |
+| `string::slice(s: String, start: Int, end: Int) => String` | The characters of `s` at positions `start` up to and excluding `end`, counting from `0`. |
+| `string::replace(s: String, part: String, replacement: String) => String` | `s` with each occurrence of `part` replaced by `replacement`. |
+| `string::repeat(s: String, n: Int) => String` | `s` repeated `n` times, and the empty string where `n` is `0` or negative. |
+| `string::pad_start(s: String, width: Int, fill: String) => String` | `s` padded at its start to `width` characters, by repeating and truncating `fill`. |
+| `string::pad_end(s: String, width: Int, fill: String) => String` | `s` padded at its end to `width` characters, by repeating and truncating `fill`. |
+
+Whitespace is each character with Unicode's `White_Space` property, and the control characters
+U+001C through U+001F.
+
+`s` spells an `Int` when `string::trim(s)` is an optional sign, `+` or `-`, followed by ASCII
+digits, and its value is within `Int`'s range. A single `_` may stand between two digits, and
+leading zeros are allowed: `" -1_000\n"` spells `-1000` and `"007"` spells `7`. Whitespace inside,
+an `_` at either end of the digits or doubled, and digits of other scripts are not: `"- 1"`, `"_1"`,
+`"1__0"` and `"١"` spell no `Int`. Every string `string::from_int` answers spells the `Int` it was
+given.
+
+Unicode classification and case mappings use the Unicode data versions of the implementation.
+Results may change between builds with different Unicode tables. A stored key computed with
+case folding may need recomputation when the folding table changes.
+
+Lowercase conversion uses contextual Unicode mappings: `string::to_lower("ΟΣ")` is `"ος"`.
+A case mapping can hold several characters, so its result's length can differ from its argument's:
+`string::to_upper("ß")` is `"SS"`. The empty string occurs in every string, at both ends, so
+`string::contains(s, "")`, `string::starts_with(s, "")` and `string::ends_with(s, "")` are `True`.
+
+`string::slice` adds `string::len(s)` to a negative position, so `-1` is the last character. It
+then clamps each position to `0` through `string::len(s)`, and its result is empty where `end` is
+at or before `start`: `string::slice("hello", -3, -1)` is `"ll"` and
+`string::slice("hello", 3, 99)` is `"lo"`. `string::slice(s, -2, string::len(s))` is the last two
+characters of `s`.
+`string::replace` finds the occurrences left to right without overlap, so
+`string::replace("aaa", "aa", "b")` is `"ba"`. The empty string occurs before each character and at
+the end, so `string::replace("ab", "", "-")` is `"-a-b-"`. `string::count` counts the occurrences
+`string::replace` replaces: `string::count("aaaa", "aa")` is `2`, and `string::count(s, "")` is
+`string::len(s) + 1`. `string::find(s, "")` is `Option::some(0)` and `string::rfind(s, "")` is
+`Option::some(string::len(s))`.
+
+`string::is_digit` accepts the digits `string::parse_int` reads, so `string::is_digit("١")` is
+`False`. `string::is_alpha` accepts the letters of every script and the letter numbers and marks
+Unicode's `Alphabetic` property holds with them. Uppercase and lowercase are Unicode's `Uppercase`
+and `Lowercase` properties, and titlecase is the category `Lt`, letters such as `ǅ`.
+`string::is_upper` and `string::is_lower` ignore characters of none of the three, such as digits:
+`string::is_upper("A1")` is `True` and `string::is_upper("1")` is `False`.
+
+Case folding is for comparing strings without case: `string::casefold("Straße")` and
+`string::casefold("STRASSE")` are both `"strasse"`. Padding repeats and truncates its fill pattern to reach the requested
+width in characters. When `fill` is empty or `s` already holds at least `width` characters, the
+result is `s`. `string::pad_start("7", 4, "ab")` is `"aba7"`.
+
+A Unicode scalar value is an `Int` from `0` through `1114111` (U+10FFFF), except the surrogates
+`55296` through `57343` (U+D800 through U+DFFF). `string::code_point(c)` is `Option::some(n)`
+exactly where `string::from_code_point(n)` is `Option::some(c)`: `string::code_point("A")` is
+`Option::some(65)`.
+
+```python
+import std::string
+
+def label(raw: String) => String:
+    word = string::trim(raw)
+    string::to_upper(word) + " (" + string::from_int(string::len(word)) + ")"
+```
+
 ## 8. Mutability, transactions, and feeds
 
 CHL programs reassign variables, accumulate in loops, run transactions,
@@ -6564,6 +6667,7 @@ that answer an `Option`, the lookup `c[k]` and the unwrap `e!`
 in every module, a module that declares its own `Option` included.
 
 `std::http` is embedded and importable; it declares nominal HTTP values and pure helpers.
+`std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its
@@ -6587,6 +6691,21 @@ def clock() => Int requires ObserveWorld
 
 pub def now() => Instant:
     Instant::new(clock())
+```
+
+A pure `@Builtin def` runs a primitive, as a `@Builtin` instance's function does. Each call applies
+it to the call's arguments. The declaration is the primitive's type, and it writes each
+parameter's type and the result type. A refinement it writes is taken as given, so every call's
+result has it. The result type reads no parameter. Under any refinement, each type is the one the
+primitive computes with, and the compiler refuses a declaration that differs. `std::string`
+declares its functions this way:
+
+```python
+@Builtin
+pub def starts_with(s: String, prefix: String) => Bool
+
+@Builtin
+pub def len(s: String) => {Int where _ >= 0}
 ```
 
 A `@Builtin type T` is a type the compiler supplies, with no parameters and no constructors. A
@@ -6743,7 +6862,9 @@ pub type Capped = {Int where _ <= limit}
 - **A function may be called in a constant when its body reads only its own parameters, constants,
   and functions that may be, and it requires nothing and causes nothing**
   ([6.9 Capabilities](#69-capabilities)). Requiring and causing nothing is not
-  enough alone: a function that captures a value the run computes is not one. A call computes the
+  enough alone: a function that captures a value the run computes is not one. A pure compiler
+  primitive may be called in a constant under the same rules: its body reads only its arguments.
+  A reading of the world is not a constant. A call computes the
   function's body with each parameter its argument. **[Planned]** — a body holding more than `=`
   bindings and its value, each a constant expression over the parameters, and a call of a prelude
   function such as `sum`. Functions carry no marker. The check follows a `def` through its body and
@@ -6906,7 +7027,8 @@ with parser-level support that lowering rejects:
   (§1.6), but only for transaction blocks `with begin():` (§8.2); it does
   not carry Python's general context-manager meaning.
 - **Float arithmetic** — no `f64` type at the surface.
-- **String operations** beyond `+` concatenation.
+- **String operations** beyond `+` concatenation and the functions of
+  [7.7 Strings](#77-strings): subscripting a string, splitting, joining and formatting.
 - **Surface refinement type syntax** — refinement types (§6) are
   inferred today only via built-ins like `groupby`; the decided
   surface form is `{T where p(_)}` (**[Decided]**, §6.4), not yet in

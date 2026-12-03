@@ -25,6 +25,10 @@ pub enum FunctionDef {
     Scalar(crate::interpreter::ScalarProgram),
     /// Unary arithmetic or boolean operation applied element-wise to a single column.
     UnaryOp(UnaryOpKind),
+    /// A std primitive applied element-wise to its argument: the column itself for one parameter,
+    /// and the record column of the arguments' tuple for several
+    /// ([`crate::interpreter::apply_primitive_column`]).
+    Primitive(crate::primitive::Primitive),
     RecordField(SmolStr),
     /// `insert(m, k, v)` — the collection with one key's value replaced, inserting the key
     /// where it was absent. Applied to a `Records` column of the tupled argument
@@ -153,6 +157,19 @@ impl FunctionDef {
                     *present = input.has_value_at(row);
                 }
             }
+            Self::Primitive(p) => {
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = if p.arity() == 1 {
+                        input.has_value_at(row)
+                    } else {
+                        (0..p.arity()).all(|i| {
+                            input
+                                .field_row(row, &tuple_field(i))
+                                .is_some_and(|(column, slot)| column.has_value_at(slot))
+                        })
+                    };
+                }
+            }
             Self::Insert => {
                 let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
                 for (row, present) in keep.iter_mut().enumerate() {
@@ -189,6 +206,7 @@ impl FunctionDef {
             ),
             (FunctionDef::Scalar(program), cv) => program.eval(&cv),
             (FunctionDef::UnaryOp(op), cv) => apply_unaryop_column(*op, &cv),
+            (FunctionDef::Primitive(p), cv) => crate::interpreter::apply_primitive_column(*p, &cv),
             (FunctionDef::RecordField(f), Tile::Record { mut fields, .. }) => fields
                 .remove(f)
                 .unwrap_or_else(|| panic!("Missing field {f}")),
@@ -322,6 +340,7 @@ impl std::fmt::Display for FunctionDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FunctionDef::UnaryOp(op) => write!(f, "UnaryOp({op:?})"),
+            FunctionDef::Primitive(p) => write!(f, "{}", p.spelling()),
             FunctionDef::BinOp(op) => write!(f, "BinOp({})", fmt_binop(op)),
             FunctionDef::Scalar(program) => write!(f, "Scalar({program})"),
             FunctionDef::RecordField(field) => write!(f, ".{field}"),

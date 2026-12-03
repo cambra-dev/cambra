@@ -1190,6 +1190,19 @@ impl Printer<'_, '_> {
                 let (_, arg) = argument.written();
                 written((Prec::Postfix, format!("box({arg})")))
             }
+            // A primitive reads as a call of the `@Builtin def` that runs it, its argument the
+            // one parameter or the tuple of the parameters.
+            TypedExprNode::Builtin(Builtin::Primitive(p)) => {
+                let args = match argument {
+                    Val::Tuple(parts) => parts
+                        .into_iter()
+                        .map(|v| v.written().1)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    one @ Val::Written(..) => one.written().1,
+                };
+                written((Prec::Postfix, format!("{}({args})", p.spelling())))
+            }
             TypedExprNode::Builtin(_) => None,
             // A trait function that reads a collection as itself, as a loop source's
             // `elements` call does, is the collection the program wrote.

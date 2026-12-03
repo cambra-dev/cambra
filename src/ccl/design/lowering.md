@@ -61,8 +61,11 @@ arity is refused. A call of the `Qualifier`-kind `summon` is refused: the parser
 `summon(T)::f` itself. Any other name, including a builtin of another kind, lowers as a call to a
 registered source when one has that name and as an ordinary application otherwise. An ordinary
 application with no arguments applies the callee to the unit, `f()` → `unit ▷ f`, and a function of
-no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's top level
-takes the body the compiler supplies for its path, a `Reading` node (`builtin_body`). The `with`
+no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's
+top level takes the body the compiler supplies for its path (`builtin_body`): a `Reading` node for a
+function of no parameters ([ir.md, "Readings"](ir.md#readings)), and a primitive applied to the
+parameters for a function of one or more, typed by the declaration
+([ir.md, "Primitives"](ir.md#primitives)). The `with`
 block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both through the same
 table. A `@Builtin` type or value of `std::http::serve` takes what the compiler supplies for its
 path (`HttpBuiltin::supplied_by`).

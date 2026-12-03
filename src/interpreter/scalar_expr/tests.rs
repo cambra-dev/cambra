@@ -674,6 +674,98 @@ fn a_chain_of_unary_operations_fuses_without_a_zip() {
     );
 }
 
+/// A primitive reads one slot per parameter, as `zip(id, "-", "+") ≫ replace ≫ len` does: the
+/// tuple's arms are its arguments in order, and its result feeds the next operation. A lone
+/// primitive keeps its own conversion, as a lone unary operation does.
+#[test]
+fn a_primitive_reads_a_slot_per_parameter() {
+    use crate::primitive::Primitive;
+    let text = |s: &str| {
+        Expr::apply(
+            Expr::lit(Lit::String(s.into())),
+            Expr::builtin(Builtin::Const),
+        )
+    };
+    let string = || Type::Base(BaseType::String);
+    let chain = [
+        zip(vec![id(), text("-"), text("+")]),
+        Expr::builtin(Builtin::Primitive(Primitive::StringReplace)).with_ty(Type::fun(
+            Type::Tuple(vec![string(), string(), string()]),
+            string(),
+        )),
+        Expr::builtin(Builtin::Primitive(Primitive::StringLen))
+            .with_ty(Type::fun(string(), Type::Base(BaseType::Int))),
+    ];
+    let extent_of = |ty: &Type| match ty {
+        Type::Base(b) => Some(Extent::Base(b.clone())),
+        _ => None,
+    };
+    let string_extent = Extent::Base(BaseType::String);
+    let fused = fuse_prefix(&chain, &string_extent, &extent_of).expect("a zip and two primitives");
+    assert_eq!(fused.consumed, 3);
+    let input = Tile::Scalar(ColumnValue::Strings(
+        ["a-b", "", "--"].map(SmolStr::new).to_vec(),
+    ));
+    assert_eq!(
+        fused.program.eval(&input),
+        Tile::Scalar(ColumnValue::Ints(vec![3, 0, 2]))
+    );
+    assert!(fuse_prefix(&chain[2..], &string_extent, &extent_of).is_none());
+}
+
+/// A primitive answering an `Option` builds the result's union, block by block, as the unfused
+/// operator builds it on the whole column: `zip(id, "0") ≫ ++ ≫ parse_int`.
+#[test]
+fn a_primitive_answering_an_option_builds_the_result() {
+    use crate::primitive::Primitive;
+    let chain = [
+        Expr::compose(vec![
+            zip(vec![
+                id(),
+                Expr::apply(
+                    Expr::lit(Lit::String("0".into())),
+                    Expr::builtin(Builtin::Const),
+                ),
+            ]),
+            binop(BinOpKind::Concat),
+        ]),
+        Expr::builtin(Builtin::Primitive(Primitive::StringParseInt))
+            .with_ty(Type::fun(Type::Base(BaseType::String), option_type())),
+    ];
+    let string = Extent::Base(BaseType::String);
+    let fused = fuse_prefix(&chain, &string, &|ty| {
+        assert_eq!(
+            *ty,
+            option_type(),
+            "only the primitive's result type is read"
+        );
+        Some(option_extent())
+    })
+    .expect("a concatenation and a primitive");
+    assert_eq!(fused.consumed, 2);
+    let words: Vec<SmolStr> = (0..2 * BLOCK_ROWS + 5)
+        .map(|i| match i % 3 {
+            0 => SmolStr::new("x"),
+            _ => smol_str::format_smolstr!("{i}"),
+        })
+        .collect();
+    let suffixed: Vec<SmolStr> = words
+        .iter()
+        .map(|w| smol_str::format_smolstr!("{w}0"))
+        .collect();
+    assert_eq!(
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Strings(words))),
+        crate::interpreter::apply_primitive_column(
+            Primitive::StringParseInt,
+            &Tile::Scalar(ColumnValue::Strings(suffixed))
+        ),
+        "{}",
+        fused.program
+    );
+}
+
 /// A `let` reads its definiens once, and each of its variable's reads reads that column:
 /// `let y = 𝑥 * 3 in (y, y) ▷ zip ≫ add`, then `+ 1`, holds one product. Lowering's wrap of a
 /// function's result, `let __output = 𝑒 in __output`, reads as `𝑒` the same way.

@@ -516,6 +516,10 @@ impl Parser<'_> {
                 Instr::Bin(*op, a, b)
             }
             Instr::Un(op, a) => Instr::Un(*op, copy(*a, instrs, captures)),
+            Instr::Prim(p, args) => Instr::Prim(
+                *p,
+                args.iter().map(|a| copy(*a, instrs, captures)).collect(),
+            ),
             Instr::Record(fields) => Instr::Record(
                 fields
                     .iter()
@@ -1050,6 +1054,14 @@ mod tests {
         );
     }
 
+    /// A `match` on the `Option` a primitive answers reads the union the program builds for each
+    /// block: ``parse_int ≫ ((variant_project(`some) ≫ 𝑥 * 2) ⊔ (variant_project(`none) ≫ -1))``.
+    #[test]
+    fn a_match_reads_the_union_a_primitive_answers() {
+        let chain = vec![parse_int(), match_option(None)];
+        a_match_on_parsed_options(&chain, 2);
+    }
+
     /// A `match` on a `let` variable reads the variable's union in each arm, here the input's:
     /// ``let o = id in (o ≫ variant_project(`some) ≫ 𝑥 * 2) ⊔ (o ≫ variant_project(`none) ≫ -1)``,
     /// the form lambda elimination gives a `match` whose scrutinee it binds.
@@ -1178,6 +1190,30 @@ mod tests {
         );
     }
 
+    /// A `match` on a `let` variable holding the `Option` a primitive answers reads the union the
+    /// program builds before the conditional, as `unwrap_or` inlined reads its receiver:
+    /// ``let o = parse_int in (o ≫ variant_project(`some) ≫ 𝑥 * 2) ⊔ (o ≫ variant_project(`none)
+    /// ≫ -1)``.
+    #[test]
+    fn a_match_reads_a_let_bound_union_a_primitive_answers() {
+        let o = Name::from("o");
+        let chain = vec![Expr::let_bind(
+            o.clone(),
+            Occurrence::mint(),
+            parse_int(),
+            match_option(Some(&o)),
+        )];
+        a_match_on_parsed_options(&chain, 1);
+    }
+
+    /// `string::parse_int : String ⇒ {`none | `some{Int}}`.
+    fn parse_int() -> Expr {
+        Expr::builtin(Builtin::Primitive(
+            crate::primitive::Primitive::StringParseInt,
+        ))
+        .with_ty(Type::fun(Type::Base(BaseType::String), option_type()))
+    }
+
     /// ``(variant_project(`some) ≫ 𝑥 * 2) ⊔ (variant_project(`none) ≫ -1)``, each arm first
     /// reading `scrutinee` where one is given.
     fn match_option(scrutinee: Option<&Name>) -> Expr {
@@ -1203,6 +1239,38 @@ mod tests {
             ],
             int_ty(),
         )
+    }
+
+    /// `chain` fuses whole, `consumed` elements, and answers `𝑛 * 2` at each of 2,500 rows that
+    /// spells `𝑛` and `-1` at each that spells none.
+    fn a_match_on_parsed_options(chain: &[Expr], consumed: usize) {
+        let int_ty = || Type::Base(BaseType::Int);
+        let types = [
+            (option_type(), option_extent()),
+            (int_ty(), int()),
+            (Type::Base(BaseType::Unit), Extent::Base(BaseType::Unit)),
+        ];
+        let fused = fuse_typed(chain, &Extent::Base(BaseType::String), &types)
+            .expect("the arms name every tag of the primitive's union");
+        assert_eq!(fused.consumed, consumed);
+        let n = 2_500;
+        let words: Vec<SmolStr> = (0..n)
+            .map(|i| match i % 3 {
+                0 => SmolStr::new("x"),
+                _ => smol_str::format_smolstr!("{i}"),
+            })
+            .collect();
+        let want = (0..n)
+            .map(|i| if i % 3 == 0 { -1 } else { i * 2 })
+            .collect();
+        assert_eq!(
+            fused
+                .program
+                .eval(&Tile::Scalar(ColumnValue::Strings(words))),
+            Tile::Scalar(ColumnValue::Ints(want)),
+            "{}",
+            fused.program
+        );
     }
 
     /// ``variant_project(`name) : {`none | `some{Int}} ⇒ payload``.

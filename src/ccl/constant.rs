@@ -26,6 +26,7 @@ use smol_str::SmolStr;
 use crate::ccl::{
     ArithmeticKind, BinOpKind, CompareKind, Label, Lit, LogicKind, ProjKey, TypeParam, TypeParamId,
 };
+use crate::primitive::{Primitive, ScalarResult, ScalarValue};
 
 /// A `const` value parameter of a module (`docs/chl-spec.md`, "9.4 Parameters").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +54,10 @@ impl ConstParam {
 pub enum ConstTerm {
     Lit(Lit),
     Param(ConstParam),
+    /// A pure primitive over constant arguments.
+    Primitive(Primitive, Vec<ConstTerm>),
+    /// The value of a primitive returning std's nominal Option.
+    OptionValue(Option<Lit>),
     Tuple(Vec<ConstTerm>),
     /// A record, its fields in label order.
     Record(Vec<(Label, ConstTerm)>),
@@ -117,7 +122,7 @@ impl ConstTerm {
     /// Whether the term is a value: it reads no parameter.
     pub fn is_value(&self) -> bool {
         match self {
-            ConstTerm::Lit(_) => true,
+            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => true,
             ConstTerm::Tuple(items) | ConstTerm::List(items) => items.iter().all(Self::is_value),
             ConstTerm::Record(fields) => fields.iter().all(|(_, t)| t.is_value()),
             _ => false,
@@ -136,13 +141,15 @@ impl ConstTerm {
             walked: &mut HashSet<*const ConstFunction>,
         ) {
             match term {
-                ConstTerm::Lit(_) => {}
+                ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => {}
                 ConstTerm::Param(p) => {
                     if !own.contains(p) && !out.contains(&p) {
                         out.push(p);
                     }
                 }
-                ConstTerm::Tuple(items) | ConstTerm::List(items) => {
+                ConstTerm::Tuple(items)
+                | ConstTerm::List(items)
+                | ConstTerm::Primitive(_, items) => {
                     items.iter().for_each(|t| go(t, own, out, walked));
                 }
                 ConstTerm::Record(fields) => {
@@ -199,7 +206,12 @@ impl ConstTerm {
     ) -> Result<Self, NoValue> {
         let mut boxed = |t: &ConstTerm| f(t).map(Box::new);
         let term = match self {
-            ConstTerm::Lit(_) | ConstTerm::Param(_) => return Ok(self.clone()),
+            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) | ConstTerm::Param(_) => {
+                return Ok(self.clone());
+            }
+            ConstTerm::Primitive(p, args) => {
+                ConstTerm::Primitive(*p, args.iter().map(&mut *f).collect::<Result<_, _>>()?)
+            }
             ConstTerm::Tuple(items) => {
                 ConstTerm::Tuple(items.iter().map(&mut *f).collect::<Result<_, _>>()?)
             }
@@ -254,7 +266,10 @@ impl ConstTerm {
                 }
                 ConstTerm::BinOp(*op, Box::new(l), boxed(r)?)
             }
-            ConstTerm::Lit(_) => return Ok(self.clone()),
+            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => return Ok(self.clone()),
+            ConstTerm::Primitive(p, args) => {
+                ConstTerm::Primitive(*p, args.iter().map(sub).collect::<Result<_, _>>()?)
+            }
             ConstTerm::Param(p) => match values.get(&p.id) {
                 Some(term) => return Ok(term.clone()),
                 None => return Ok(self.clone()),
@@ -368,6 +383,32 @@ impl ConstTerm {
                 ))),
                 (t, i) => Ok(ConstTerm::Element(Box::new(t), Box::new(i))),
             },
+            ConstTerm::Primitive(p, args) if args.iter().all(Self::is_value) => {
+                let values = args
+                    .iter()
+                    .map(|arg| match arg {
+                        ConstTerm::Lit(Lit::Int(n)) => Some(ScalarValue::Int(*n)),
+                        ConstTerm::Lit(Lit::Bool(b)) => Some(ScalarValue::Bool(*b)),
+                        ConstTerm::Lit(Lit::String(s)) => Some(ScalarValue::String(s.clone())),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let literal = |v| match v {
+                    ScalarValue::Int(n) => Lit::Int(n),
+                    ScalarValue::Bool(b) => Lit::Bool(b),
+                    ScalarValue::String(s) => Lit::String(s),
+                };
+                match values.and_then(|values| p.evaluate(&values)) {
+                    Some(ScalarResult::Base(value)) => Ok(ConstTerm::Lit(literal(value))),
+                    Some(ScalarResult::Option(value)) => {
+                        Ok(ConstTerm::OptionValue(value.map(literal)))
+                    }
+                    None => Err(NoValue(format!(
+                        "`{}` has no value at these arguments",
+                        p.spelling()
+                    ))),
+                }
+            }
             ConstTerm::Call { function, args, .. } if args.iter().all(Self::is_value) => {
                 function.applied(args)
             }
@@ -458,6 +499,15 @@ impl fmt::Display for ConstTerm {
             ConstTerm::Field(t, ProjKey::Index(i)) => write!(f, "{t}.{i}"),
             ConstTerm::Field(t, ProjKey::Field(l)) => write!(f, "{t}.{}", l.name()),
             ConstTerm::Element(t, i) => write!(f, "{t}[{i}]!"),
+            ConstTerm::Primitive(p, args) => {
+                write!(f, "{}(", p.spelling())?;
+                list(f, args)?;
+                write!(f, ")")
+            }
+            ConstTerm::OptionValue(Some(lit)) => {
+                write!(f, "Option::some({})", ConstTerm::Lit(lit.clone()))
+            }
+            ConstTerm::OptionValue(None) => write!(f, "Option::none"),
             ConstTerm::Call { name, args, .. } => {
                 write!(f, "{name}(")?;
                 list(f, args)?;

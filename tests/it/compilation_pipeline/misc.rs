@@ -51,6 +51,20 @@ use super::helpers::*;
 #[case::through_a_three_arm_match_on_a_conditional(THREE_ARM_MATCH_ON_A_CONDITIONAL)]
 #[case::through_a_match_on_a_call(MATCH_ON_A_CALL)]
 #[case::through_a_match_on_a_match(MATCH_ON_A_MATCH)]
+#[case::through_a_parsed_option(indoc! {r#"
+    import std::string
+    [string::parse_int(w).unwrap_or(0) + 1 for w in ["1", "x", "3"]]
+"#})]
+#[case::through_a_match_on_a_parse(indoc! {r#"
+    import std::string
+    def doubled(w: String) => Int:
+        match string::parse_int(w):
+            case Option::some(n):
+                n * 2
+            case Option::none:
+                -1
+    [doubled(w) + 1 for w in ["1", "x", "3"]]
+"#})]
 fn test_no_fan_outs(#[case] code: &str) {
     let loaded = LoadedProgram::test(code);
     let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
