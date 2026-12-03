@@ -186,7 +186,7 @@ impl TileProducer for ConstantProducer {
         } else if obsolete.is_universal() {
             self.tiling().empty_tile()
         } else {
-            self.operator.tile.restricted_to(&projection, self.tiling())
+            projection.apply(&self.operator.tile, self.tiling())
         }
     }
 
