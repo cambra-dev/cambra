@@ -82,10 +82,11 @@ Lists do carry an integer *addressing* structure (`xs[i]` is well-defined), but 
 > **Direction [Decided].** The target collections model is more nuanced: `Array` and `List` are genuinely ordered — their domain *is* a range, a sequencing domain totally ordered by construction — while `Set`, `Map`, and `Collection` stay unordered, and an order-dependent operation over them takes its ordering explicitly as a contextual `Ord` instance rather than fabricating one. Ordering is therefore derived from the domain's species, not stored per collection. Design of record: [src/ccl/design/collections.md](../src/ccl/design/collections.md).
 
 > **Direction [Decided] — sequential and parallel contexts.** Under
-> [chl-sequencing.md](chl-sequencing.md#sequential-and-parallel-contexts), data dependencies no
-> longer order iterations or effects. Statements and loop iterations run in a parallel context by
-> default, and a `with seq:` block or a transaction orders them. A loop that writes a `Mut` declared
-> outside it is an error unless such a block encloses it.
+> [chl-sequencing.md](chl-sequencing.md#sequential-and-parallel-contexts), a write to a `Mut` no
+> longer orders a loop by itself. Statements and loop iterations run in a parallel context by
+> default. A sequential context runs them in written order: a `with seq::begin():` block, a
+> transaction, or the body of a function that requires `Seq`. A loop that writes a `Mut` declared
+> outside it is an error outside a sequential context.
 
 ### Comprehensions and generators are the query language
 

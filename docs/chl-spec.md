@@ -3979,9 +3979,10 @@ footprints and `await_final` dependencies even when the body makes no assignment
 
 > **Direction [Decided] — the top level is not temporal.** Under
 > [chl-sequencing.md](chl-sequencing.md#anchors), a reading, an external call and a transaction
-> require `Temporal`, which iterating a source's arrivals supplies. Program start is not an arrival,
-> so `t = time::now()` at a module's top level is an error. A program that acts at startup iterates
-> a source of startup events.
+> require `Temporal`, which holds only where an event anchors the computation. Consuming a temporal
+> value, such as iterating a source's stream, discharges it. No event anchors a module's top level,
+> so `t = time::now()` there is an error. A program that acts at startup iterates a source of
+> startup events.
 
 `ObserveWorld` is the requirement of every input from outside the program:
 
@@ -5520,12 +5521,13 @@ observable:
 ### 8.5 Ordering and concurrency
 
 > **Direction [Decided] — sequential and parallel contexts.** [chl-sequencing.md](chl-sequencing.md)
-> replaces the dependency-edge model in this section. Statements run in a parallel context by
-> default. `with seq:` runs its body as if in written order, with every call to the world in written
-> order. Data dependencies no longer order effects. `with begin():` supplies the same sequential
-> context, so two transactions written in one sequential context commit in written order. Program
-> start is no longer an event: an external call, a reading or a transaction requires `Temporal`,
-> which only an arrival from a source supplies.
+> revises the dependency-edge model in this section. Statements run in a parallel context by
+> default. `with seq::begin():` runs its body as if in written order, with every call to the world
+> in written order. Data dependencies still order effects, and a sequential context also orders
+> effects that share no data. `with begin():` supplies the same sequential context, so two
+> transactions written in one sequential context commit in written order. Program start is no
+> longer an event: an external call, a reading or a transaction requires `Temporal`, which holds
+> only where an event, such as a request reaching a source, anchors the computation.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:
