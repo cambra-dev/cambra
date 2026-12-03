@@ -352,7 +352,9 @@ impl WorkerPool {
             call(&*target.handle, InputId::ONLY)
         };
         if target.concurrent {
-            reach(pipeline, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(pipeline, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
         // No follower hold, unlike a consume: the finish lands everything the breaker completed,
         // and a hold taken once the scope's body is inactive is never released.
@@ -389,7 +391,9 @@ impl WorkerPool {
     pub(super) fn finishing(&self, p: PipelineId, reach: &mut Reach<'_>) {
         if matches!(&self.pipelines[p.0], Some(WorkerPipeline::Breaker(target)) if target.concurrent)
         {
-            reach(p, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(p, &mut |breaker, _| {
+                breaker.finish_parallel_input();
+            });
         }
     }
 

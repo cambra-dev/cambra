@@ -1,0 +1,915 @@
+//! The commit thread: the one thread that writes a durable run's checkpoint batches to storage and
+//! makes them durable, several batches to one commit (`docs/durability.md`, "The implementation").
+//!
+//! [`CheckpointCommitter`] writes over a [`CheckpointStorage`]. Its `write` queues the batch, hands
+//! out its LSN, and returns, so no step of a run waits for the storage. The thread takes every
+//! batch queued since its last commit and commits them to the storage in one commit, under the
+//! fence its open answered. Then it advances
+//! [`durable_through`](CheckpointCommitter::durable_through) to the last of them, and runs the
+//! durable run's pass, which passes on what the durable records cover
+//! ([`CheckpointCommitter::after_commit`]). LSNs are a `CheckpointCommitter`'s own: a new one over
+//! the same storage starts again at the first.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::store::{Batch, CheckpointKey, Fence, Lsn, StoreError, check_batch};
+
+/// Storage that makes batches durable in the order committed: a crash keeps a prefix of the
+/// batches committed, each batch whole or not at all. Of each key it keeps the latest durable
+/// record.
+pub(crate) trait CheckpointStorage: Send + Sync {
+    /// Take the storage for one process running `program`, as [`CheckpointCommitter::open`] does.
+    /// Answers [`StoreError::Storage`] where the storage fails.
+    fn open(&self, program: u64) -> Result<(Fence, HashMap<CheckpointKey, Vec<u8>>), StoreError>;
+
+    /// Write `batches`, in order, and return once every one of them is durable. Refuses the
+    /// batches of a fence an open has replaced ([`StoreError::Fenced`]), and answers
+    /// [`StoreError::Storage`] where the storage fails.
+    fn commit(&self, fence: Fence, batches: Vec<Batch>) -> Result<(), StoreError>;
+}
+
+/// Where a run's checkpoints are written, through a thread of its own (the module doc), as batches
+/// of records that become durable whole: a crash keeps every record of a batch or none of them. A
+/// write returns before its batch is durable, and the run reads
+/// [`durable_through`](Self::durable_through) to learn which batches are. The storage keeps, per
+/// key, only the latest durable record.
+///
+/// A committer opens once, and a process that opens the storage again makes a new committer over
+/// it, so every batch a committer takes carries the one fence its open answered. An open by another
+/// committer of the same storage replaces that fence. From then on the committer refuses every
+/// batch, at the write or at the commit that would have made it durable, and a batch refused at its
+/// commit never becomes durable. No batch of the committer becomes durable after a refused one, so
+/// `durable_through` never reaches a batch that is not durable.
+pub(crate) struct CheckpointCommitter {
+    state: Arc<CheckpointCommitterState>,
+    thread: Option<JoinHandle<()>>,
+    /// The storage, where it is a [`MemoryStorage`] a test reads back
+    /// ([`in_memory`](Self::in_memory)).
+    #[cfg(test)]
+    memory: Option<Arc<MemoryStorage>>,
+}
+
+struct CheckpointCommitterState {
+    storage: Arc<dyn CheckpointStorage>,
+    // shared-state-ok: the committer's queue, which every write and the commit thread reach; no
+    // operator reads it.
+    queue: Mutex<Queue>,
+    /// Signalled when a batch is queued or the store closes.
+    queued: Condvar,
+    /// Signalled when the thread has committed the batches it took, been refused, or stopped.
+    committed: Condvar,
+    /// The last LSN the storage has made durable, `0` before the first.
+    durable: AtomicU64,
+    /// What runs after each commit, on the thread that committed
+    /// ([`CheckpointCommitter::after_commit`]).
+    after_commit: std::sync::OnceLock<AfterCommit>,
+}
+
+/// A durable run's pass over its gates after a commit. It answers whether it left work, which the
+/// commit thread then runs it again for after [`PASS_AGAIN`].
+pub(crate) type AfterCommit = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// How long the commit thread waits before it runs an after-commit pass again that left work, such
+/// as a store a reader held.
+const PASS_AGAIN: Duration = Duration::from_millis(10);
+
+struct Queue {
+    /// The batches queued and not committed yet, in LSN order.
+    batches: Vec<(Lsn, Batch)>,
+    /// The last LSN handed out.
+    last: u64,
+    /// Whether the thread is committing batches it has taken from `batches`.
+    committing: bool,
+    /// Whether the store is dropping: the thread stops once the queue is empty.
+    closed: bool,
+    /// The fence the store's one open answered, which every write carries. `None` before it.
+    fence: Option<Fence>,
+    /// Whether the storage refused a commit under the fence: another store's open of the storage
+    /// replaced it. Every write after it is refused, and the thread drops the queued batches.
+    fenced: bool,
+    /// Whether the thread has stopped: a commit panicked. Every write and wait after it is
+    /// refused with [`StoreError::Stopped`].
+    stopped: bool,
+    /// The storage failure a commit answered ([`StoreError::Storage`]). The thread commits nothing
+    /// after it, and every write and wait after it is refused with it.
+    failed: Option<StoreError>,
+    /// Whether the thread leaves the queued batches for a test to commit
+    /// ([`CheckpointCommitter::flush_first`]).
+    #[cfg(test)]
+    held: bool,
+    /// Whether an after-commit pass is due or running. A commit's end sets it under the lock that
+    /// clears `committing`, and the pass's end clears it.
+    forwarding: bool,
+    /// When the thread runs the after-commit pass again with no commit, where the last pass left
+    /// work.
+    again_at: Option<Instant>,
+}
+
+impl Queue {
+    /// Why a write is refused, where it is.
+    fn refusal(&self) -> Option<StoreError> {
+        if self.stopped {
+            return Some(StoreError::Stopped);
+        }
+        if let Some(failed) = &self.failed {
+            return Some(failed.clone());
+        }
+        self.fenced.then_some(StoreError::Fenced)
+    }
+
+    /// Whether a commit or an after-commit pass can still pass a release on: a batch the thread
+    /// will commit, a commit in flight, or a pass due, running or scheduled again.
+    fn settling(&self) -> bool {
+        self.committing
+            || self.forwarding
+            || self.again_at.is_some()
+            || (!self.batches.is_empty() && !self.held_back() && self.refusal().is_none())
+    }
+
+    /// Whether the thread leaves the queued batches where they are: a test holds them.
+    fn held_back(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.held
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+impl CheckpointCommitter {
+    /// A store that writes through `storage` on a thread it starts.
+    pub(crate) fn new(storage: Arc<dyn CheckpointStorage>) -> Self {
+        let state = Arc::new(CheckpointCommitterState {
+            storage,
+            queue: Mutex::new(Queue {
+                batches: Vec::new(),
+                last: 0,
+                committing: false,
+                closed: false,
+                fence: None,
+                fenced: false,
+                stopped: false,
+                failed: None,
+                #[cfg(test)]
+                held: false,
+                forwarding: false,
+                again_at: None,
+            }),
+            queued: Condvar::new(),
+            committed: Condvar::new(),
+            durable: AtomicU64::new(0),
+            after_commit: std::sync::OnceLock::new(),
+        });
+        let thread = std::thread::Builder::new()
+            .name("checkpoint-commit".to_owned())
+            .spawn({
+                let state = state.clone();
+                move || state.run()
+            })
+            .expect("the checkpoint commit thread starts");
+        Self {
+            state,
+            thread: Some(thread),
+            #[cfg(test)]
+            memory: None,
+        }
+    }
+
+    /// Run `pass` after each commit, on the thread that committed: the commit thread, or a test's
+    /// [`flush_first`](Self::flush_first). A pass that answers `true` left work, and the commit
+    /// thread runs it again after [`PASS_AGAIN`], commit or not.
+    ///
+    /// # Panics
+    ///
+    /// Where a pass is set already.
+    pub(crate) fn after_commit(&self, pass: AfterCommit) {
+        assert!(
+            self.state.after_commit.set(pass).is_ok(),
+            "a store serves one durable run"
+        );
+    }
+
+    /// Whether a commit or an after-commit pass can still pass a release on (`Queue::settling`):
+    /// a run that is otherwise quiescent waits for it.
+    pub(crate) fn settling(&self) -> bool {
+        self.state.queue().settling()
+    }
+
+    /// Wait until the storage has committed or refused every batch written so far. Answers
+    /// [`StoreError::Stopped`] where the thread has stopped, and the refusal where a later open
+    /// fenced the committer or the storage failed: the batches it refused never become durable.
+    pub(crate) fn wait_until_committed(&self) -> Result<(), StoreError> {
+        let mut queue = self.state.queue();
+        while !queue.stopped
+            && !queue.fenced
+            && queue.failed.is_none()
+            && (!queue.batches.is_empty() || queue.committing)
+        {
+            queue = self
+                .state
+                .committed
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if queue.stopped {
+            return Err(StoreError::Stopped);
+        }
+        if queue.fenced {
+            return Err(StoreError::Fenced);
+        }
+        queue.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// How many batches are written and not committed yet.
+    #[cfg(test)]
+    pub(crate) fn uncommitted(&self) -> usize {
+        let queue = self.state.queue();
+        let durable = self.state.durable.load(Ordering::SeqCst);
+        usize::try_from(queue.last - durable).expect("a count of batches fits a usize")
+    }
+
+    /// A store over `storage` whose thread commits nothing until the test commits it
+    /// ([`flush_first`](Self::flush_first)).
+    #[cfg(test)]
+    pub(crate) fn held(storage: Arc<dyn CheckpointStorage>) -> Self {
+        let committer = Self::new(storage);
+        committer.state.queue().held = true;
+        committer
+    }
+
+    /// A held store over a new [`MemoryStorage`].
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self::over_memory(Arc::new(MemoryStorage::default()))
+    }
+
+    #[cfg(test)]
+    fn over_memory(storage: Arc<MemoryStorage>) -> Self {
+        let mut committer = Self::held(storage.clone());
+        committer.memory = Some(storage);
+        committer
+    }
+
+    /// The store a crash leaves now: a held store over what the in-memory storage has committed.
+    ///
+    /// # Panics
+    ///
+    /// Where the storage is not a [`MemoryStorage`].
+    #[cfg(test)]
+    pub(crate) fn crashed(&self) -> Self {
+        Self::over_memory(Arc::new(self.memory().crashed()))
+    }
+
+    /// A store of another process over the same in-memory storage, while this one still runs.
+    #[cfg(test)]
+    pub(crate) fn another_process(&self) -> Self {
+        Self::over_memory(self.memory().clone())
+    }
+
+    #[cfg(test)]
+    fn memory(&self) -> &Arc<MemoryStorage> {
+        self.memory
+            .as_ref()
+            .expect("a store over in-memory storage (`in_memory`)")
+    }
+
+    /// Commit every batch queued so far, and wait for the commit.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        self.flush_first(usize::MAX);
+    }
+
+    /// Commit the first `count` batches queued and not committed, in LSN order, as a store that
+    /// stops partway through committing them does. A commit the storage refuses drops them.
+    #[cfg(test)]
+    pub(crate) fn flush_first(&self, count: usize) {
+        let (fence, taken) = {
+            let mut queue = self.quiet();
+            if queue.refusal().is_some() || queue.batches.is_empty() || count == 0 {
+                return;
+            }
+            let count = count.min(queue.batches.len());
+            let taken: Vec<_> = queue.batches.drain(..count).collect();
+            queue.committing = true;
+            let fence = queue
+                .fence
+                .expect("a store takes writes only after its open");
+            (fence, taken)
+        };
+        let committed = self.state.commit(fence, taken);
+        if !self.state.committed(committed) {
+            self.state.run_after_commit();
+        }
+    }
+
+    /// The queue, once no commit and no after-commit pass is in flight. The thread starts neither
+    /// while the caller holds it, so a copy of the storage taken under it holds no commit in part,
+    /// and the gates read under it hold no pass in part.
+    #[cfg(test)]
+    fn quiet(&self) -> MutexGuard<'_, Queue> {
+        let mut queue = self.state.queue();
+        while queue.committing || queue.forwarding {
+            queue = self
+                .state
+                .committed
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        queue
+    }
+}
+
+/// What the commit thread leaves if a commit unwinds: the store stopped, so that no write or
+/// wait expects the thread again.
+struct StopOnUnwind<'a>(&'a CheckpointCommitterState);
+
+impl Drop for StopOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut queue = self.0.queue();
+            queue.stopped = true;
+            queue.committing = false;
+            queue.batches.clear();
+            drop(queue);
+            self.0.committed.notify_all();
+        }
+    }
+}
+
+impl CheckpointCommitterState {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The commit thread: commit every batch queued since the last commit in one commit per wait,
+    /// until the store closes with nothing queued.
+    fn run(&self) {
+        let _stop = StopOnUnwind(self);
+        loop {
+            let (fence, taken) = {
+                let mut queue = self.queue();
+                // A test's `flush_first` commits on its own thread; this thread takes no batch
+                // while that commit is in flight, so the commits follow LSN order.
+                while (queue.batches.is_empty() || queue.held_back() || queue.committing)
+                    && !queue.closed
+                {
+                    let now = Instant::now();
+                    if queue.again_at.is_some_and(|again| now >= again) {
+                        queue.again_at = None;
+                        queue.forwarding = true;
+                        drop(queue);
+                        self.run_after_commit();
+                        queue = self.queue();
+                        continue;
+                    }
+                    queue = match queue.again_at {
+                        Some(again) => {
+                            self.queued
+                                .wait_timeout(queue, again.saturating_duration_since(now))
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0
+                        }
+                        None => self
+                            .queued
+                            .wait(queue)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    };
+                }
+                if queue.batches.is_empty() {
+                    return;
+                }
+                queue.committing = true;
+                let fence = queue
+                    .fence
+                    .expect("a store takes writes only after its open");
+                (fence, std::mem::take(&mut queue.batches))
+            };
+            let committed = self.commit(fence, taken);
+            if self.committed(committed) {
+                return;
+            }
+            self.run_after_commit();
+        }
+    }
+
+    /// Run the after-commit pass where a durable run set one, and schedule it again where it left
+    /// work. The queue's lock is not held: the pass writes batches.
+    fn run_after_commit(&self) {
+        let again = self.after_commit.get().is_some_and(|pass| pass());
+        let mut queue = self.queue();
+        queue.forwarding = false;
+        if again {
+            queue.again_at = Some(Instant::now() + PASS_AGAIN);
+        }
+        drop(queue);
+        self.committed.notify_all();
+        self.queued.notify_all();
+    }
+
+    /// Record the end of a commit that answered `committed`, and wake every waiter. Answers
+    /// whether the thread stops: the storage failed.
+    fn committed(&self, committed: Result<bool, StoreError>) -> bool {
+        let mut queue = self.queue();
+        queue.committing = false;
+        queue.forwarding = matches!(committed, Ok(true)) && self.after_commit.get().is_some();
+        let stop = match committed {
+            Ok(true) => false,
+            Ok(false) => {
+                queue.fenced = true;
+                queue.batches.clear();
+                false
+            }
+            Err(failed) => {
+                queue.failed = Some(failed);
+                queue.batches.clear();
+                true
+            }
+        };
+        drop(queue);
+        self.committed.notify_all();
+        // The thread waits on `queued` while another thread's commit is in flight.
+        self.queued.notify_all();
+        stop
+    }
+
+    /// Commit `batches` to the storage in one commit under `fence`, and advance `durable` past its
+    /// last LSN. Answers whether the storage committed it, `false` where the storage refused the
+    /// fence, or the storage failure after which the thread commits nothing more.
+    ///
+    /// # Panics
+    ///
+    /// Where the storage refuses a commit for a reason other than a fence or a storage failure.
+    fn commit(&self, fence: Fence, batches: Vec<(Lsn, Batch)>) -> Result<bool, StoreError> {
+        let (lsns, batches): (Vec<Lsn>, Vec<Batch>) = batches.into_iter().unzip();
+        let (Some(first), Some(last)) = (lsns.first(), lsns.last()) else {
+            unreachable!("the thread commits only where a batch is queued")
+        };
+        debug_assert!(
+            first.0 > self.durable.load(Ordering::SeqCst),
+            "the LSNs of a commit's batches lie past the durable one"
+        );
+        debug_assert!(
+            lsns.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+            "the LSNs of a commit's batches are consecutive"
+        );
+        match self.storage.commit(fence, batches) {
+            Ok(()) => {
+                self.durable.store(last.0, Ordering::SeqCst);
+                Ok(true)
+            }
+            Err(StoreError::Fenced) => Ok(false),
+            Err(failed @ StoreError::Storage(_)) => Err(failed),
+            Err(other) => panic!("the storage refuses a commit with {other:?}"),
+        }
+    }
+}
+
+impl CheckpointCommitter {
+    /// Take the storage for one process running `program`, a digest of the program's text, and
+    /// answer the latest durable record of each key. Records the open's fence, which every write of
+    /// this committer carries. The first open of the storage records `program`, and every later
+    /// open refuses another.
+    ///
+    /// # Panics
+    ///
+    /// Where an earlier open of this committer succeeded.
+    pub(crate) fn open(&self, program: u64) -> Result<HashMap<CheckpointKey, Vec<u8>>, StoreError> {
+        let mut queue = self.state.queue();
+        assert!(
+            queue.fence.is_none(),
+            "a commit thread opens once; a later open makes a new commit thread"
+        );
+        let (fence, records) = self.state.storage.open(program)?;
+        queue.fence = Some(fence);
+        Ok(records)
+    }
+
+    /// Queue `batch` for the thread and hand out its LSN, without waiting for the storage. The
+    /// commit writes each record of `batch` as its key's latest checkpoint, all of them durable
+    /// together. The caller passes a batch that holds at least one write and names each key once.
+    /// Refuses every batch once the storage has refused the committer's fence, and once the thread
+    /// has stopped.
+    ///
+    /// # Panics
+    ///
+    /// Where the committer has not opened.
+    pub(crate) fn write(&self, batch: Batch) -> Result<Lsn, StoreError> {
+        check_batch(&batch);
+        let mut queue = self.state.queue();
+        assert!(
+            queue.fence.is_some(),
+            "a store takes writes only after its open"
+        );
+        if let Some(refusal) = queue.refusal() {
+            return Err(refusal);
+        }
+        queue.last += 1;
+        let lsn = Lsn(queue.last);
+        queue.batches.push((lsn, batch));
+        drop(queue);
+        self.state.queued.notify_one();
+        Ok(lsn)
+    }
+
+    /// The LSN through which every batch is durable, `None` before the first is.
+    pub(crate) fn durable_through(&self) -> Option<Lsn> {
+        match self.state.durable.load(Ordering::SeqCst) {
+            0 => None,
+            durable => Some(Lsn(durable)),
+        }
+    }
+
+    /// Why the committer refuses every write from now on, where it does: a later open fenced it
+    /// out, or its storage failed. The durable run reports it (`DurableRun::failure`).
+    pub(crate) fn failure(&self) -> Option<StoreError> {
+        self.state.queue().refusal()
+    }
+}
+
+impl Drop for CheckpointCommitter {
+    /// Commit what is queued, then stop the thread, and raise a panic the thread ended with.
+    fn drop(&mut self) {
+        self.state.queue().closed = true;
+        self.state.queued.notify_all();
+        // The last handle can drop on the commit thread itself, at the end of an after-commit
+        // pass whose run ended meanwhile. The thread then stops on its own once the queue drains.
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+            && let Err(panic) = thread.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// Storage in memory that keeps every commit, for a test of a run through the commit thread
+/// ([`crashed`](Self::crashed)).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryStorage {
+    // shared-state-ok: the storage's own records, which the commit thread and a test reach.
+    state: Mutex<MemoryStorageState>,
+}
+
+#[cfg(test)]
+#[derive(Default, Clone)]
+struct MemoryStorageState {
+    program: Option<u64>,
+    fence: u64,
+    durable: HashMap<CheckpointKey, Vec<u8>>,
+    /// How many commits the storage has taken, and how many batches.
+    commits: usize,
+    batches: usize,
+}
+
+#[cfg(test)]
+impl MemoryStorage {
+    fn state(&self) -> MutexGuard<'_, MemoryStorageState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The storage a crash leaves now: every record committed so far, and nothing written later.
+    pub(crate) fn crashed(&self) -> MemoryStorage {
+        MemoryStorage {
+            state: Mutex::new(self.state().clone()),
+        }
+    }
+
+    /// How many commits the storage has taken, and how many batches they held.
+    pub(crate) fn commits(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.commits, state.batches)
+    }
+}
+
+#[cfg(test)]
+impl CheckpointStorage for MemoryStorage {
+    fn open(&self, program: u64) -> Result<(Fence, HashMap<CheckpointKey, Vec<u8>>), StoreError> {
+        let mut state = self.state();
+        if state.program.is_some_and(|recorded| recorded != program) {
+            return Err(StoreError::OtherProgram);
+        }
+        state.program = Some(program);
+        state.fence += 1;
+        Ok((Fence(state.fence), state.durable.clone()))
+    }
+
+    fn commit(&self, fence: Fence, batches: Vec<Batch>) -> Result<(), StoreError> {
+        let mut state = self.state();
+        if fence.0 != state.fence {
+            return Err(StoreError::Fenced);
+        }
+        state.commits += 1;
+        state.batches += batches.len();
+        for (key, record) in batches.into_iter().flatten() {
+            state.durable.insert(key, record);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{CheckpointCommitter, CheckpointStorage, MemoryStorage};
+    use crate::interpreter::durability::store::{CheckpointKey, Fence, StoreError};
+
+    /// Storage whose commits wait until the test lets them through, so batches queue behind a
+    /// commit in flight.
+    #[derive(Default)]
+    struct Held {
+        storage: MemoryStorage,
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Held {
+        fn let_through(&self) {
+            *self
+                .open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl CheckpointStorage for Held {
+        fn open(
+            &self,
+            program: u64,
+        ) -> Result<(Fence, std::collections::HashMap<CheckpointKey, Vec<u8>>), StoreError>
+        {
+            self.storage.open(program)
+        }
+
+        fn commit(&self, fence: Fence, batches: Vec<super::Batch>) -> Result<(), StoreError> {
+            let mut open = self.open.lock().expect("no test panics");
+            while !*open {
+                open = self.opened.wait(open).expect("no test panics");
+            }
+            drop(open);
+            self.storage.commit(fence, batches)
+        }
+    }
+
+    /// Lets a held storage's commits through when dropped, so a test that fails while the writer
+    /// thread waits in a commit fails rather than hangs in the writer's drop.
+    struct LetThrough(Arc<Held>);
+
+    impl Drop for LetThrough {
+        fn drop(&mut self) {
+            self.0.let_through();
+        }
+    }
+
+    fn record(key: usize, value: u8) -> super::Batch {
+        vec![(CheckpointKey::Breaker(key), vec![value])]
+    }
+
+    /// Wait until the commit thread has taken the queued batches into a commit.
+    fn committing(writer: &CheckpointCommitter) {
+        while !writer.state.queue().committing {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_write_returns_before_its_commit_and_batches_queued_behind_one_commit_together() {
+        let held = Arc::new(Held::default());
+        let writer = CheckpointCommitter::new(held.clone());
+        let _let_through = LetThrough(held.clone());
+        let _ = writer.open(7).expect("empty storage opens");
+        let first = writer.write(record(0, 1)).expect("the fence writes");
+        committing(&writer);
+        let second = writer.write(record(1, 2)).expect("the fence writes");
+        let third = writer.write(record(0, 3)).expect("the fence writes");
+        assert!(first < second && second < third, "LSNs rise in write order");
+        assert!(writer.durable_through().is_none(), "nothing is durable yet");
+        held.let_through();
+        writer.wait_until_committed().expect("the storage commits");
+        assert!(writer.durable_through() == Some(third));
+        assert_eq!(
+            held.storage.commits(),
+            (2, 3),
+            "the batches queued behind the first commit commit together"
+        );
+        let (_, records) = held
+            .storage
+            .crashed()
+            .open(7)
+            .expect("the same program opens");
+        assert_eq!(
+            records,
+            std::collections::HashMap::from([
+                (CheckpointKey::Breaker(0), vec![3]),
+                (CheckpointKey::Breaker(1), vec![2]),
+            ]),
+            "each key keeps its latest record"
+        );
+    }
+
+    #[test]
+    fn a_commit_refused_as_fenced_refuses_every_later_write() {
+        let storage = Arc::new(MemoryStorage::default());
+        let writer = CheckpointCommitter::new(storage.clone());
+        let _ = writer.open(7).expect("empty storage opens");
+        storage.open(7).expect("another process opens the storage");
+        writer.write(record(0, 1)).expect("the write is queued");
+        assert!(
+            matches!(writer.wait_until_committed(), Err(StoreError::Fenced)),
+            "a refused batch is dropped, and the wait answers the refusal"
+        );
+        assert!(writer.durable_through().is_none());
+        assert!(matches!(
+            writer.write(record(0, 2)),
+            Err(StoreError::Fenced)
+        ));
+    }
+
+    #[test]
+    fn a_later_writer_writes_after_an_earlier_writers_fence_is_refused() {
+        let held = Arc::new(Held::default());
+        let _let_through = LetThrough(held.clone());
+        let earlier_writer = CheckpointCommitter::new(held.clone());
+        let _ = earlier_writer.open(7).expect("empty storage opens");
+        earlier_writer
+            .write(record(0, 1))
+            .expect("the write is queued");
+        let later_writer = CheckpointCommitter::new(held.clone());
+        let _ = later_writer.open(7).expect("the same program opens again");
+        let first = later_writer
+            .write(record(1, 2))
+            .expect("the later fence writes");
+        held.let_through();
+        assert!(
+            matches!(
+                earlier_writer.wait_until_committed(),
+                Err(StoreError::Fenced)
+            ),
+            "the storage refuses the earlier fence's batch"
+        );
+        later_writer
+            .wait_until_committed()
+            .expect("the later fence's batch commits");
+        assert!(
+            earlier_writer.durable_through().is_none(),
+            "the earlier writer's refused batch is never durable"
+        );
+        assert!(
+            matches!(earlier_writer.write(record(0, 9)), Err(StoreError::Fenced)),
+            "the earlier writer refuses every write after its fence's refusal"
+        );
+        assert!(later_writer.durable_through() == Some(first));
+        let (_, records) = held
+            .storage
+            .crashed()
+            .open(7)
+            .expect("the same program opens");
+        assert_eq!(
+            records,
+            std::collections::HashMap::from([(CheckpointKey::Breaker(1), vec![2])]),
+            "the earlier fence's batch never became durable"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a commit thread opens once")]
+    fn a_writer_thread_refuses_a_second_open() {
+        let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
+        writer.open(7).expect("empty storage opens");
+        let _ = writer.open(7);
+    }
+
+    /// Storage whose commits panic.
+    struct Panics;
+
+    impl CheckpointStorage for Panics {
+        fn open(
+            &self,
+            _: u64,
+        ) -> Result<(Fence, std::collections::HashMap<CheckpointKey, Vec<u8>>), StoreError>
+        {
+            Ok((Fence(1), std::collections::HashMap::new()))
+        }
+
+        fn commit(&self, _: Fence, _: Vec<super::Batch>) -> Result<(), StoreError> {
+            panic!("the storage fails");
+        }
+    }
+
+    #[test]
+    fn a_commit_that_panics_stops_the_store_and_its_drop_raises_the_panic() {
+        let writer = CheckpointCommitter::new(Arc::new(Panics));
+        let _ = writer.open(7).expect("the storage opens");
+        writer.write(record(0, 1)).expect("the write is queued");
+        assert!(matches!(
+            writer.wait_until_committed(),
+            Err(StoreError::Stopped)
+        ));
+        assert!(matches!(
+            writer.write(record(0, 2)),
+            Err(StoreError::Stopped)
+        ));
+        let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(writer)));
+        assert!(dropped.is_err(), "the drop raises the thread's panic");
+    }
+
+    #[test]
+    fn dropping_the_store_commits_what_is_queued() {
+        let storage = Arc::new(MemoryStorage::default());
+        let writer = CheckpointCommitter::new(storage.clone());
+        let _ = writer.open(7).expect("empty storage opens");
+        for value in 0..5 {
+            writer.write(record(0, value)).expect("the fence writes");
+        }
+        drop(writer);
+        let (_, records) = storage.crashed().open(7).expect("the same program opens");
+        assert_eq!(records.get(&CheckpointKey::Breaker(0)), Some(&vec![4]));
+    }
+
+    #[test]
+    fn a_batch_is_read_back_once_durable_and_lost_before() {
+        let store = CheckpointCommitter::in_memory();
+        let records = store.open(7).expect("an empty store opens");
+        assert!(records.is_empty());
+        let first = store.write(record(0, 1)).expect("the open's fence writes");
+        assert!(store.durable_through().is_none());
+        store.flush();
+        assert!(store.durable_through() == Some(first));
+        let second = store.write(record(0, 2)).expect("the open's fence writes");
+        assert!(second > first);
+        let records = store.crashed().open(7).expect("the same program opens");
+        assert_eq!(
+            records,
+            std::collections::HashMap::from([(CheckpointKey::Breaker(0), vec![1])]),
+            "a crash keeps the latest durable record"
+        );
+    }
+
+    #[test]
+    fn a_crash_keeps_a_prefix_of_the_batches_each_whole_or_not_at_all() {
+        let store = CheckpointCommitter::in_memory();
+        let _ = store.open(7).expect("an empty store opens");
+        let batch = |value| {
+            vec![
+                (CheckpointKey::Breaker(0), vec![value]),
+                (CheckpointKey::Sink(0), vec![value]),
+            ]
+        };
+        store.write(batch(1)).expect("the open's fence writes");
+        store.write(batch(2)).expect("the open's fence writes");
+        store.flush_first(1);
+        assert_eq!(store.uncommitted(), 1);
+        let records = store.crashed().open(7).expect("the same program opens");
+        assert_eq!(
+            records,
+            std::collections::HashMap::from([
+                (CheckpointKey::Breaker(0), vec![1]),
+                (CheckpointKey::Sink(0), vec![1]),
+            ]),
+            "a crash keeps each record of the durable batch and none of the later one"
+        );
+    }
+
+    #[test]
+    fn a_store_refuses_another_program() {
+        let store = CheckpointCommitter::in_memory();
+        store.open(7).expect("an empty store opens");
+        assert!(matches!(
+            store.another_process().open(8),
+            Err(StoreError::OtherProgram)
+        ));
+    }
+
+    #[test]
+    fn a_batch_written_before_another_process_opens_is_refused_at_its_commit() {
+        let store = CheckpointCommitter::in_memory();
+        let _ = store.open(7).expect("an empty store opens");
+        store.write(record(0, 1)).expect("the open's fence writes");
+        let other = store.another_process();
+        other.open(7).expect("the same program opens again");
+        store.flush();
+        assert!(
+            store.durable_through().is_none(),
+            "the refused batch is never durable"
+        );
+        assert!(matches!(store.write(record(0, 2)), Err(StoreError::Fenced)));
+        let records = store.crashed().open(7).expect("the same program opens");
+        assert!(records.is_empty(), "the refused batch left no record");
+    }
+
+    #[test]
+    fn waiting_with_nothing_written_returns_at_once() {
+        let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
+        writer.wait_until_committed().expect("nothing waits");
+    }
+}

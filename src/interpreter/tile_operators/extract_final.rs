@@ -313,7 +313,7 @@ impl TileProducer for ExtractFinalProducer {
         let state = &mut *state_guard;
 
         let projection = projection_of_one_value(&self.name(), "extracts one final value", &guard);
-        if projection == Projection::Nothing || self.obsolete_guard().is_universal() {
+        if projection == Projection::Nothing || self.reclaimed_guard().is_universal() {
             return self.tiling().empty_tile();
         }
         // A final record of values is pulled at a part of it as any record is.
@@ -357,12 +357,12 @@ impl Breaker for ExtractFinalProducer {
     /// released whole, or the default it fell back to has not converged. A dispatcher issues no
     /// `consume_impl` after the finish, so nothing would read that default again, and pushing
     /// nothing would leave the reader with no value.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
         assert!(
-            self.obsolete_guard().is_universal() || state.final_tile.is_some(),
+            self.reclaimed_guard().is_universal() || state.final_tile.is_some(),
             "{} finishes after it extracted its value: the source released whole and any \
              default it fell back to converged",
             self.name()
@@ -385,9 +385,9 @@ impl Breaker for ExtractFinalProducer {
         }
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.obsolete_guard().is_universal() || state.complete {
+        if self.reclaimed_guard().is_universal() || state.complete {
             return;
         }
         self.source.release(self.source.tiling().universal_guard());
@@ -411,7 +411,7 @@ impl ExtractFinalProducer {
             "{} consumes a guard of its source's tiling: {guard:?}",
             self.name()
         );
-        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
+        if self.reclaimed_guard().is_universal() || guard.is_empty() || self.extracted() {
             return false;
         }
         let mut answered = self.source.get(guard);
@@ -421,7 +421,7 @@ impl ExtractFinalProducer {
         let state = &mut *state_guard;
         // A peer can extract the value and its reader can reclaim it during the pull.
         // Completion survives that release even though the cached tile is gone.
-        if state.complete || self.obsolete_guard().is_universal() {
+        if state.complete || self.reclaimed_guard().is_universal() {
             self.source.release(upstream_guard);
             return false;
         }
@@ -491,6 +491,28 @@ impl BreakingProducer for ExtractFinalProducer {
             true => self.tiling().universal_guard(),
             false => self.tiling().empty_guard(),
         }
+    }
+}
+
+impl Checkpointed for ExtractFinalProducer {
+    /// The final value once there is one, whether it is complete, and the row at the greatest key
+    /// merged so far.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(
+            &self.name(),
+            &(&state.final_tile, state.complete, &state.merged),
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let (final_tile, complete, merged) =
+            checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {
+            final_tile,
+            complete,
+            merged,
+        };
     }
 }
 

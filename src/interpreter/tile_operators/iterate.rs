@@ -347,7 +347,7 @@ impl TileProducer for IterateExtentProducer {
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         if matches!(&self.iteration, Iteration::Cartesian(_)) {
             let tiling = self.tiling().clone();
-            let obsolete = self.obsolete_guard().clone();
+            let obsolete = self.reclaimed_guard().clone();
             let Iteration::Cartesian(cartesian) = &self.iteration else {
                 unreachable!()
             };
@@ -392,13 +392,13 @@ impl TileProducer for IterateExtentProducer {
         // A release accumulates its region into the producer's base before `release_impl` adds it
         // to `direct.released`, and a pull on another thread can fall between the two. The base's
         // region, read after the pull began, holds every release that region misses.
-        tile.remove_guarded(self.obsolete_guard());
+        tile.remove_guarded(self.reclaimed_guard());
         tile
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let name = self.name();
-        let obsolete = self.obsolete_guard().clone();
+        let obsolete = self.reclaimed_guard().clone();
         match &self.iteration {
             Iteration::Cartesian(cartesian) => cartesian
                 .write()

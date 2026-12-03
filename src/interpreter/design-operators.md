@@ -785,13 +785,31 @@ After `release(𝑅)`, the consumer must not request data in 𝑅 again and the 
 return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
 universal release, every subsequent result must be empty.
 
-Release permits reclamation and prevents duplicate delivery. Under scalar values a repeated
-collection key stays as two entries, which `validate_tile` reports in debug builds. A top-level
-scalar column has implicit positions and appends the second cell. The producer wrapper checks
-for returned released data in debug builds, but the contract applies in every build.
-An operator must also forward the releases permitted by its input
-usage. `FanOut` forwards the intersection of its slots' releases; a slot that retains a
-region prevents the shared input from reclaiming it.
+Release permits reclamation and prevents duplicate delivery. A durable run defers the reclamation
+(below). Under scalar values a repeated collection key stays as two entries, which `validate_tile`
+reports in debug builds. A top-level scalar column has implicit positions and appends the second
+cell. The producer wrapper checks for returned released data in debug builds, but the contract
+applies in every build. An operator must also forward the releases permitted by its input usage.
+`FanOut` forwards the intersection of its slots' releases; a slot that retains a region prevents the
+shared input from reclaiming it. A fan-out also reports each slot's release to its producer
+(`ReaderEvent::Released`), whether or not it moves the intersection. A producer whose
+rendering of a position depends on when it renders uses that report to render no released position
+again; the transaction drive emits its next attempt past the highest attempt released.
+
+In a durable run, a release to a data holder takes effect in two phases ([The
+implementation](../../docs/durability.md#the-implementation)). A data holder is a breaker, a
+producer with no inputs, or a producer that releases a data source itself
+(`Holding::ReleasesASource`), and it carries a release gate. `release` issues the region to the gate
+at once: the holder's `obsolete_guard` includes it, its consumers and the dispatcher read the region
+as released, and the `get` wrapper cuts it from answers. The holder reclaims the region at a later
+step of the run, once the checkpoints that cover the release are durable. The run then passes the
+region on through `release_past_gate`, which accumulates it into the reclaimed region and calls
+`release_impl`. A producer reads its own released region through `reclaimed_guard`, so it passes no
+held region on to its input. A holder whose `holding` answers `Holding::Ungated`, the transaction
+drive, has no gate and reclaims at once. A breaker whose `releases_acknowledge` answers `true`
+leaves its inputs ungated, because its releases acknowledge work that its inputs wait for: the
+commit operator's release to a writer acknowledges a commit, and a writer's release to its drive
+finishes a position.
 
 `release_impl` must honor or reject the incoming guard. The wrapper accumulates it before
 calling the implementation, so ignoring it does not cancel the promise. Operators that only
@@ -1020,8 +1038,11 @@ transaction store, which consumes one per writer. `consume_impl`, `input_tiling`
 which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
 adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`,
 the placement of the entry at an input, which a planner sets to that input's pipeline. Its
-`as_producer` answers itself, and the driver's push after each consume and `Breaker`'s default
-`finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
+supertrait `Checkpointed` holds `checkpoint` and `restore`, which encode the breaker's state as
+bytes and install it into the same breaker of a graph compiled again from the same text; a durable
+run (`src/interpreter/durability/`) is their only caller. Its `as_producer` answers itself, and the
+driver's push after each consume and `Breaker`'s default `finish` push through that producer.
+A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
 
 | Call | What it does |
@@ -1115,10 +1136,16 @@ has no group.
 
 A release of a `Converse` names its output region exactly. Upstream it is forwarded in two parts:
 the input rows the region covers among those it holds, at once, and each later row of a released
-group on the next release after a read first holds it. An input guard names
-rows by key, and a group is the rows whose value is the group's key, so no input guard names a group
-before its rows are read. The two parts together release exactly the region named, as
+group on the next release after a read first holds it. An input guard names rows by key, and a
+group is the rows whose value is the group's key, so no input guard names a group before its rows
+are read. The two parts together release exactly the region named, as
 [Guard operations are exact](#guard-operations-are-exact) requires.
+
+A read answers no row of a released group, deleted or live, as a producer that had reclaimed the
+rows would answer (`cut_held`, `tile_operators/mod.rs`). Until the next release forwards them, the
+input answers those rows again. A consumer handed them deleted would release them again by path, one
+predicate per row, although it has already released their region. A recovered `Converse` holds no
+rows, so it reads every row of every group its replayed release names.
 
 ### ExtractFinal
 
@@ -1204,6 +1231,12 @@ above it releases its body through what the body states complete and holds no de
 transaction drive releases its source through what it has read past, so either releases such a
 position without waiting for a later one to be decided. The dispatcher's finish checks that a
 store's input released every morsel the pipeline consumed.
+
+A loop's drive restored from a checkpoint may have emitted a position past the path its store has
+decided: the run stopped between the drive's emit and the store's step. Until it emits again, the
+drive answers that position from `Drive::emitted_undecided`, and the loop's next round runs
+it again. A running drive answers `None`, since a running loop plans its rounds ahead
+([The implementation](../../docs/durability.md#the-implementation)).
 
 `run_program` plans a transaction store's pipelines where it reaches a reader slot of the store's
 fan-out (`TileProducer::store_read`), one per input, numbered one after another. The pipeline of an

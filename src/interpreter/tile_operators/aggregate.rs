@@ -245,7 +245,7 @@ impl TileProducer for AggregateProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-        if self.obsolete_guard().is_universal() {
+        if self.reclaimed_guard().is_universal() {
             return self.tiling().empty_tile();
         }
         self.answer()
@@ -281,7 +281,7 @@ impl AggregateProducer {
     /// accumulator, and releases the input at what the answer stated.
     fn consume_input(&self, guard: TileGuard) -> bool {
         assert!(guard.check_from(self.input.tiling()));
-        if self.obsolete_guard().is_universal() || guard.is_empty() {
+        if self.reclaimed_guard().is_universal() || guard.is_empty() {
             return false;
         }
         let released = self.fold_input(guard);
@@ -301,7 +301,7 @@ impl Breaker for AggregateProducer {
         }
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         self.input.release(self.input.tiling().universal_guard());
         self.mark_terminal();
     }
@@ -321,13 +321,13 @@ impl Breaker for AggregateProducer {
     /// Where the output is not released and the input has not been released whole. A dispatcher
     /// issues no `consume_impl` after the finish, so the accumulator would stay partial and the
     /// reader would get no value.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         assert!(
-            self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
+            self.reclaimed_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} finishes after its input was released whole",
             self.name()
         );
-        if !self.obsolete_guard().is_universal() {
+        if !self.reclaimed_guard().is_universal() {
             let Tile::Aggregation { accumulator, .. } = &*self
                 .accumulator
                 .read()
@@ -366,6 +366,28 @@ impl BreakingProducer for AggregateProducer {
             true => self.tiling().empty_guard(),
             false => self.tiling().universal_guard(),
         }
+    }
+}
+
+impl Checkpointed for AggregateProducer {
+    /// The accumulator, final or partial: a partial one is the fold of the input already
+    /// released, which nothing upstream holds any more.
+    fn checkpoint(&self) -> Vec<u8> {
+        checkpoint::encode(
+            &self.name(),
+            &*self
+                .accumulator
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let accumulator = checkpoint::decode::<Tile>(&self.name(), state);
+        *self
+            .accumulator
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = accumulator;
     }
 }
 
@@ -543,7 +565,7 @@ impl Breaker for ExtractAggregateProducer {
             self.name()
         );
         if !state.extracted.is_empty()
-            || self.obsolete_guard().is_universal()
+            || self.reclaimed_guard().is_universal()
             || guard.projection(&self.input.name()) == Projection::Nothing
         {
             return;
@@ -569,6 +591,22 @@ impl BreakingProducer for ExtractAggregateProducer {
             false => self.tiling().empty_guard(),
             true => self.tiling().universal_guard(),
         }
+    }
+}
+
+impl Checkpointed for ExtractAggregateProducer {
+    /// The extracted value and whether it is complete, which outlives the value's reclamation.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(&self.name(), &(&state.extracted, state.complete))
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let (extracted, complete) = checkpoint::decode::<(Tile, bool)>(&self.name(), state);
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = ExtractedAggregate {
+            extracted,
+            complete,
+        };
     }
 }
 
@@ -1195,9 +1233,18 @@ impl MapAggregateState {
     }
 }
 
+/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MapAggregateCheckpoint {
+    accumulators: HashMap<Vec<Value>, GroupAccumulator>,
+    keys_with_nothing_beneath: HashSet<Vec<Value>>,
+    stated: Option<Stated>,
+}
+
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1207,6 +1254,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1360,7 +1408,7 @@ impl TileProducer for MapAggregateProducer {
     fn release_impl(&self, guard: TileGuard) {
         // In canonical form, so a release of every group beneath a key releases the key
         // ([`TileGuard::flatten_or`]).
-        let obsolete = TileGuard::flatten_or(vec![self.obsolete_guard()]);
+        let obsolete = TileGuard::flatten_or(vec![self.reclaimed_guard()]);
         self.state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1389,7 +1437,7 @@ impl MapAggregateProducer {
         let released = tile.to_guard();
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
+        let stated = state.fold(&tile, self.tiling(), &self.reclaimed_guard());
         let before = state.stated.take();
         let after = match &before {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
@@ -1422,7 +1470,7 @@ impl Breaker for MapAggregateProducer {
         self.consume_input(guard, Some(pushes));
     }
 
-    fn finish_parallel_input(&self) {
+    fn finish_parallel_input_impl(&self) {
         self.input.release(self.input.tiling().universal_guard());
     }
 
@@ -1430,7 +1478,7 @@ impl Breaker for MapAggregateProducer {
     /// group any more: every group is complete, whatever the answers stated of it. An answer
     /// beneath the groups' keys states only the members it reached, so without this a group
     /// whose last statement was partial would stay open, held back as undecided above.
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish_impl(&self, _: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} states every group complete only after its input was released whole",
@@ -1512,6 +1560,30 @@ impl BreakingProducer for MapAggregateProducer {
             .map(|path| &path[0])
             .collect();
         cut_at_keys(guard, outer.into_iter().cloned(), rows, self.tiling())
+    }
+}
+
+impl Checkpointed for MapAggregateProducer {
+    /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
+    /// The kind is the compiled program's.
+    fn checkpoint(&self) -> Vec<u8> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        checkpoint::encode(
+            &self.name(),
+            &MapAggregateCheckpoint {
+                accumulators: state.accumulators.clone(),
+                keys_with_nothing_beneath: state.keys_with_nothing_beneath.clone(),
+                stated: state.stated.clone(),
+            },
+        )
+    }
+
+    fn restore(&self, state: &[u8]) {
+        let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.accumulators = saved.accumulators;
+        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
+        state.stated = saved.stated;
     }
 }
 
@@ -4770,6 +4842,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),
