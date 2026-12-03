@@ -940,8 +940,8 @@ pub struct TypeVarFixed {
     /// resolution does not: those the lambda body it annotates binds
     /// (`src/ccl/design/type-inference.md`, "A lambda's codomain drops the body's opaque
     /// binders"). It stands under them, so its telescope holds them. Its lower bounds are not
-    /// closed against its upper bounds: it resolves to their join with the refinements at its
-    /// positive positions dropped, and `solver::barrier::solve_barrier_vars` checks each upper
+    /// closed against its upper bounds: it resolves to their join with opaque-dependent positive
+    /// refinements removed, and `solver::barrier::solve_barrier_vars` checks each upper
     /// bound against that resolution. `None` for every other variable.
     opaque: Option<Rc<[Name]>>,
 }

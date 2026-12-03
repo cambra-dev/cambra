@@ -1407,6 +1407,36 @@ a == b
     )
 }
 
+#[test]
+fn a_borrowed_writer_returns_the_refinement_of_its_unchanged_argument() {
+    check_scalar(
+        indoc! {r#"
+            def update(p: Mut(Int), x):
+                p := p + x
+                x
+            stock: Mut(Int) := 0
+            result: {Int where _ > 0} = update(&stock, 3)
+            result + stock
+        "#},
+        Value::Int(6),
+    );
+}
+
+#[test]
+fn a_borrowed_writer_cannot_strengthen_its_returned_argument() {
+    check_compile_error(
+        indoc! {r#"
+            def update(p: Mut(Int), x):
+                p := p + x
+                x
+            stock: Mut(Int) := 0
+            result: {Int where _ > 0} = update(&stock, 0)
+            result
+        "#},
+        "Annotation mismatch",
+    );
+}
+
 /// A `_` output annotation leaves the codomain to inference, so it is not
 /// concrete and `f`'s result still passes through a barrier variable that drops
 /// the refinement naming `r`, as in

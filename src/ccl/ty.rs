@@ -8051,6 +8051,12 @@ impl RefinementSet {
         )
     }
 
+    /// Drop predicates that read an opaque binder hidden by a function's result barrier.
+    pub(crate) fn hide_opaque(&mut self, opaque: &[crate::ccl::Name]) {
+        self.0
+            .retain(|r| ccl_utils::free_among(opaque, &r.predicate).is_empty());
+    }
+
     pub fn contains(&self, r: &Refinement) -> bool {
         self.0.contains(r)
     }
