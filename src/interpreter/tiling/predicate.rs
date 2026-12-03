@@ -149,6 +149,26 @@ fn join(a: &Predicate, b: &Predicate) -> Option<Predicate> {
     if let (Predicate::Intervals(a), Predicate::Intervals(b)) = (a, b) {
         return Some(Predicate::intervals(a.union(b)));
     }
+    if let (Predicate::Record(left), Predicate::Record(right)) = (a, b) {
+        assert!(
+            left.len() == right.len() && left.keys().all(|k| right.contains_key(k)),
+            "records over one domain have one schema: {a:?} and {b:?}"
+        );
+        let mut differences = left.iter().filter(|(k, f)| !same_region(f, &right[*k]));
+        let first = differences.next();
+        if differences.next().is_some() {
+            return None;
+        }
+        let mut fields = left.clone();
+        if let Some((name, value)) = first {
+            fields.insert(name.clone(), value.union(&right[name]));
+        }
+        return Some(if fields.values().any(Predicate::is_false) {
+            Predicate::False
+        } else {
+            Predicate::Record(fields)
+        });
+    }
     let (shape, first, second) = Componentwise::of(a, b)?;
     shape.join(&first, &second)
 }
@@ -794,6 +814,13 @@ impl Predicate {
                     && ps.keys().chain(qs.keys()).all(|tag| {
                         Predicate::at_tag(ps, *pr, tag).subsumes(&Predicate::at_tag(qs, *qr, tag))
                     })
+            }
+            (Predicate::Record(left), Predicate::Record(right)) => {
+                assert!(
+                    left.len() == right.len() && left.keys().all(|k| right.contains_key(k)),
+                    "records over one domain have one schema: {self:?} and {other:?}"
+                );
+                left.iter().all(|(k, f)| f.subsumes(&right[k]))
             }
             (a, b) => match Componentwise::of(a, b) {
                 // `other` is nonempty, having passed the first arm.
