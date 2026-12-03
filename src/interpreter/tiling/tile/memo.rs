@@ -1707,7 +1707,7 @@ mod tests {
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![7])),
                 Box::new(Tile::Aggregation {
-                    kind: AggregateKind::Sum,
+                    aggregates: crate::ccl::AggregateKind::Sum.into(),
                     accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![amount]))),
                     terminal: vec![true],
                 }),
@@ -1721,7 +1721,7 @@ mod tests {
             total(99),
             &Projection::Everything,
             &keyed(Tiling::Aggregation {
-                kind: AggregateKind::Sum,
+                aggregates: crate::ccl::AggregateKind::Sum.into(),
                 accumulator: Box::new(integer()),
             }),
         );

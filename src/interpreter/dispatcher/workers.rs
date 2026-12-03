@@ -703,11 +703,11 @@ mod tests {
                 let output = Tiling::data_function(
                     Extent::uint_range(KEYS),
                     Tiling::Aggregation {
-                        kind: AggregateKind::Sum,
+                        aggregates: AggregateKind::Sum.into(),
                         accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                     },
                 );
-                let producer = map_aggregate_over(input, &output, AggregateKind::Sum);
+                let producer = map_aggregate_over(input, &output, AggregateKind::Sum.into());
                 let chain =
                     crate::interpreter::tile_operators::test_helpers::first_breaker(&*producer)
                         .unwrap();
@@ -1090,7 +1090,7 @@ mod tests {
                     (
                         "total".into(),
                         Tiling::Aggregation {
-                            kind: AggregateKind::Sum,
+                            aggregates: AggregateKind::Sum.into(),
                             accumulator: Box::new(int.clone()),
                         },
                     ),
@@ -1108,7 +1108,7 @@ mod tests {
                     (
                         "total".into(),
                         Tile::Aggregation {
-                            kind: AggregateKind::Sum,
+                            aggregates: AggregateKind::Sum.into(),
                             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(totals.into()))),
                             terminal: finished.into(),
                         },

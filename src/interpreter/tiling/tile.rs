@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use super::curry_level::CurryLevel;
 use super::guard::domain_prefix;
 use crate::{
-    ccl::{AggregateKind, TagMap},
+    ccl::{Aggregates, TagMap},
     interpreter::{
         ColumnValue, Extent, FunctionGuard, Position, Predicate, RowIndex, TileGuard, Tiling,
         Value, tuple_field,
@@ -196,7 +196,7 @@ pub enum Tile {
     /// A Tile representing the state of a scalar aggregation.
     Aggregation {
         /// The type of aggregate
-        kind: AggregateKind,
+        aggregates: Aggregates,
         /// The accumulator state of the specific aggregate, one value per row. A tile
         /// rather than a column because a fold may yield an *element*: `Sole` holds
         /// whatever shape the element has, levels included.
@@ -501,13 +501,15 @@ impl Tile {
             }
             (
                 Tile::Aggregation {
-                    kind, accumulator, ..
+                    aggregates,
+                    accumulator,
+                    ..
                 },
                 Tiling::Aggregation {
-                    kind: tiled,
+                    aggregates: tiled,
                     accumulator: accumulator_tiling,
                 },
-            ) => kind == tiled && accumulator.check_from_over(accumulator_tiling, levels),
+            ) => aggregates == tiled && accumulator.check_from_over(accumulator_tiling, levels),
             // The state is a changelog per key, which is what the tiling's own
             // `store_state` spells out; checking against that checks each key's change
             // ticks against the commit domain and its values against that key's tiling.
@@ -916,22 +918,23 @@ impl Tile {
             (s @ Tile::Scalar(_), o @ Tile::Scalar(_)) => s.append_column(o),
             (
                 Tile::Aggregation {
-                    kind: s_kind,
+                    aggregates: s_aggregates,
                     accumulator: s_acc,
                     terminal: s_term,
                 },
                 Tile::Aggregation {
-                    kind: o_kind,
+                    aggregates: o_aggregates,
                     accumulator: o_acc,
                     terminal: o_term,
                 },
             ) => {
-                assert_eq!(*s_kind, o_kind);
+                assert_eq!(*s_aggregates, o_aggregates);
                 // A whole aggregation is one row, and `other` is a later contribution to it,
-                // folded in by the aggregate's own law. Under a collection the two sides are
-                // different rows, each its own accumulator, so they follow one another.
+                // merged into it by the aggregation ([`Aggregates::merge`]). Under a collection
+                // the two sides are different rows, each its own accumulator, so they follow
+                // one another.
                 if whole {
-                    s_kind.accumulate(s_acc, &o_acc, 0, o_acc.rows());
+                    s_aggregates.merge(s_acc, *o_acc);
                     assert_eq!(
                         s_term.len(),
                         o_term.len(),
@@ -1219,11 +1222,11 @@ impl Tile {
                 ))
             }
             Tile::Aggregation {
-                kind,
+                aggregates,
                 accumulator,
                 terminal,
             } => Tile::Aggregation {
-                kind: *kind,
+                aggregates: aggregates.clone(),
                 accumulator: Box::new(accumulator.select_rows(rows)),
                 terminal: rows.iter().map(|&row| terminal[row]).collect(),
             },
@@ -4054,8 +4057,8 @@ fn merged_rows(
             }))
         }
         // An aggregation stands over rows without keys of its own. A row one side delivered
-        // is picked, and a row both sides delivered is that row's two contributions folded
-        // by the aggregate's own law, as a whole aggregation's two halves are
+        // is picked, and a row both sides delivered is that row's two contributions merged
+        // by the aggregation, as a whole aggregation's two halves are
         // ([`Tile::merge`]). A key reaches here from both sides when a record holds the
         // aggregation beside a level the delivery grew.
         (Tile::Aggregation { .. }, Tile::Aggregation { .. })
@@ -6280,7 +6283,7 @@ mod tests {
         );
         assert!(
             !Tile::Aggregation {
-                kind: AggregateKind::Sole,
+                aggregates: crate::ccl::AggregateKind::Sole.into(),
                 accumulator: Box::new(collection),
                 terminal: vec![false; 1],
             }
@@ -6365,7 +6368,7 @@ mod tests {
             Predicate::at_or_below(Value::UInt(100)),
         )));
         let mut tile = Tile::Aggregation {
-            kind: AggregateKind::Sole,
+            aggregates: crate::ccl::AggregateKind::Sole.into(),
             accumulator: Box::new(accumulator),
             terminal: vec![false; 2],
         };
@@ -8497,7 +8500,7 @@ mod tests {
     fn sums(acc: Vec<i64>) -> Tile {
         let rows = acc.len();
         Tile::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: crate::ccl::AggregateKind::Sum.into(),
             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(acc))),
             terminal: vec![true; rows],
         }
@@ -8575,7 +8578,7 @@ mod tests {
     }
 
     /// An aggregation beside a level the delivery grew is one row both sides delivered, at
-    /// every key they share, and folds its two contributions by the aggregate's law.
+    /// every key they share, and folds its two contributions by the aggregation.
     #[test]
     fn a_regrown_key_folds_the_aggregation_beside_it() {
         let keyed = |xs: u64, acc: Vec<i64>| {

@@ -2061,3 +2061,171 @@ fn a_nested_for_over_a_groups_rows() {
 fn a_set_of_key_dependent_elements(#[case] code: &str) {
     check_scalar(code, Value::Int(3));
 }
+
+// ---------------------------------------------------------------------------
+// Several aggregations of one collection
+// ---------------------------------------------------------------------------
+
+/// Aggregations that each fold an element-wise map of one collection fold as one `aggregates`
+/// (`src/ccl/design/optimization.md`, "Aggregations of one collection fold as one"). A filtered
+/// arm keeps its own fold.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_sum_and_a_count_per_group(
+    indoc! {r#"
+        sales = [
+            (region="east", amount=1),
+            (region="west", amount=2),
+            (region="east", amount=3),
+            (region="west", amount=5),
+            (region="north", amount=4),
+        ]
+        out = test_sink()
+        out << [(total=sum([s.amount for s in g]), n=sum([1 for s in g])) for g in groupby(sales, \r -> r.region)]
+    "#},
+    "[(): [\"east\": (n: 2, total: 4), \"north\": (n: 1, total: 4), \"west\": (n: 2, total: 7)]]"
+)]
+#[case::a_sum_and_a_max_per_group_in_a_tuple(
+    indoc! {r#"
+        out = test_sink()
+        out << [(sum([x for x in g]), max([x * 2 for x in g])) for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]
+    "#},
+    "[(): [(_0: 1, _1: 2), (_0: 5, _1: 6), (_0: 9, _1: 10)]]"
+)]
+#[case::a_filtered_arm_beside_a_whole_one(
+    indoc! {r#"
+        out = test_sink()
+        out << [(all=sum([x for x in g]), big=sum([x for x in g if x > 2])) for g in groupby([1, 2, 3, 4, 5], \x -> x // 2)]
+    "#},
+    "[(): [(all: 1, big: 0), (all: 5, big: 3), (all: 9, big: 9)]]"
+)]
+#[case::a_sum_a_count_and_a_max_of_one_collection(
+    indoc! {r#"
+        xs = [3, 1, 4, 1, 5]
+        out = test_sink()
+        out << (total=sum([x for x in xs]), n=sum([1 for x in xs]), top=max([x for x in xs]))
+    "#},
+    "[(): (n: 5, top: 5, total: 14)]"
+)]
+#[case::a_binding_that_reads_an_earlier_one(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        a = sum([x for x in xs])
+        out = test_sink()
+        out << (a=a, b=sum([x + a for x in xs]), n=sum([1 for x in xs]))
+    "#},
+    "[(): (a: 8, b: 32, n: 3)]"
+)]
+#[case::string_extremes_per_group(
+    indoc! {r#"
+        out = test_sink()
+        out << [(lo=min([s for s in g]), hi=max([s for s in g]), n=sum([1 for s in g])) for g in groupby(["b", "c", "a", "d"], \s -> s < "c")]
+    "#},
+    "[(): [false: (hi: \"d\", lo: \"c\", n: 2), true: (hi: \"b\", lo: \"a\", n: 2)]]"
+)]
+#[case::a_filtered_binding(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        out = test_sink()
+        out << (a=sum([x for x in xs]), b=sum([x for x in xs if x > 2]))
+    "#},
+    "[(): (a: 8, b: 7)]"
+)]
+// `n` counts `ys`, whose domain is `xs`'s, so it folds beside `t`; `m` reads `ys` itself.
+#[case::a_constant_fold_over_another_collection_of_one_domain(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        ys = [7, 8, 9]
+        out = test_sink()
+        out << (t=sum([x for x in xs]), n=sum([1 for y in ys]), m=max([y for y in ys]))
+    "#},
+    "[(): (m: 9, n: 3, t: 8)]"
+)]
+fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+/// The fused programs above compile to one fold of the groups, or of the collection.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::per_group(
+    r"[(t=sum([x for x in g]), n=sum([1 for x in g])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    1
+)]
+#[case::per_group_tuple(
+    r"[(sum([x for x in g]), max([x * 2 for x in g])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    1
+)]
+#[case::a_filtered_arm_is_not_fused(
+    r"[(a=sum([x for x in g]), b=sum([x for x in g if x > 2])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::one_collection(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        (t=sum([x for x in xs]), n=sum([1 for x in xs]))
+    "#},
+    "Aggregate",
+    1
+)]
+#[case::three_of_one_collection(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        (t=sum([x for x in xs]), n=sum([1 for x in xs]), m=max([x for x in xs]))
+    "#},
+    "Aggregate",
+    1
+)]
+#[case::a_count_over_another_domain_is_not_fused(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        ys = [1, 2]
+        (t=sum([x for x in xs]), n=sum([1 for y in ys]))
+    "#},
+    "Aggregate",
+    2
+)]
+#[case::a_filtered_binding_is_not_fused(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        (a=sum([x for x in xs]), b=sum([x for x in xs if x > 2]))
+    "#},
+    "Aggregate",
+    2
+)]
+#[case::a_constant_fold_over_another_collection_of_one_domain(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        ys = [7, 8, 9]
+        (t=sum([x for x in xs]), n=sum([1 for y in ys]), m=max([y for y in ys]))
+    "#},
+    "Aggregate",
+    2
+)]
+fn several_aggregations_fold_once(#[case] code: &str, #[case] kind: &str, #[case] count: usize) {
+    let kinds = operator_kinds_over_source1(code);
+    assert_eq!(
+        kinds.iter().filter(|k| **k == kind).count(),
+        count,
+        "{code}: {kinds:?}"
+    );
+}
+
+/// An aggregation holding an extreme with no identity has no value over an empty collection,
+/// and stops as the extreme alone does.
+#[test]
+#[should_panic(expected = "`min` of an empty collection has no value")]
+fn an_aggregation_over_nothing_with_an_extreme_has_no_value() {
+    check_sink(
+        indoc! {r#"
+            rs = [(name="a", v=1), (name="b", v=2)]
+            ys = [r for r in rs if r.v > 5]
+            out = test_sink()
+            out << (m=min([r.name for r in ys]), n=sum([r.v for r in ys]))
+        "#},
+        "",
+    );
+}

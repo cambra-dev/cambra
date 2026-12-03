@@ -302,7 +302,7 @@ pub(crate) fn materialize_collections(tile: Tile) -> Tile {
     match tile {
         cv @ Tile::Scalar(_) => cv,
         Tile::Aggregation {
-            kind,
+            aggregates,
             accumulator,
             terminal,
         } => {
@@ -310,7 +310,7 @@ pub(crate) fn materialize_collections(tile: Tile) -> Tile {
                 terminal.iter().all(|v| *v),
                 "a materialized aggregate is complete"
             );
-            materialize_collections(kind.extract(*accumulator))
+            materialize_collections(aggregates.extract(*accumulator))
         }
 
         Tile::Record { fields: m, absent } => Tile::record({

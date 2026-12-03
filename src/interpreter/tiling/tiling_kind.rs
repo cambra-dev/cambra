@@ -8,7 +8,7 @@ use bit_set::BitSet;
 
 use super::curry_level::CurryLevel;
 use crate::{
-    ccl::{AggregateKind, TagMap},
+    ccl::{Aggregates, TagMap},
     interpreter::{
         ColumnValue, Extent, FunctionGuard, Predicate, Tile, TileGuard, transform_hashmap_values,
         tuple_field,
@@ -38,7 +38,7 @@ pub enum Tiling {
     },
     /// Result of an aggregation
     Aggregation {
-        kind: AggregateKind,
+        aggregates: Aggregates,
         /// The shape the fold leaves, which for `Sole` is the element's own.
         accumulator: Box<Tiling>,
     },
@@ -247,8 +247,11 @@ impl Tiling {
                 Predicate::False,
                 BitSet::new(),
             ),
-            Tiling::Aggregation { kind, accumulator } => Tile::Aggregation {
-                kind: *kind,
+            Tiling::Aggregation {
+                aggregates,
+                accumulator,
+            } => Tile::Aggregation {
+                aggregates: aggregates.clone(),
                 terminal: Vec::new(),
                 accumulator: Box::new(accumulator.empty_at_no_rows()),
             },
@@ -442,8 +445,11 @@ impl fmt::Display for Tiling {
                 }
                 write!(f, "{node})")
             }
-            Tiling::Aggregation { kind, accumulator } => {
-                write!(f, "agg({kind:?}, {accumulator})")
+            Tiling::Aggregation {
+                aggregates,
+                accumulator,
+            } => {
+                write!(f, "agg({aggregates:?}, {accumulator})")
             }
         }
     }
@@ -492,7 +498,7 @@ mod tests {
     #[test]
     fn tiling_extent_aggregation() {
         let t = Tiling::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int())),
         };
         assert_eq!(t.extent(), int());
@@ -527,7 +533,7 @@ mod tests {
     #[test]
     fn universal_guard_aggregation() {
         let t = Tiling::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int())),
         };
         assert!(t.universal_guard().is_universal());
@@ -536,7 +542,7 @@ mod tests {
     #[test]
     fn empty_guard_aggregation() {
         let t = Tiling::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int())),
         };
         assert!(t.empty_guard().is_empty());
@@ -773,7 +779,7 @@ mod tests {
     #[test]
     fn display_aggregation() {
         let s = Tiling::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int())),
         }
         .to_string();

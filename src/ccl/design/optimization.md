@@ -421,7 +421,9 @@ engine during operator conversion. `planning::run` then performs these rewrites 
 7. Insert `map(filter_values(𝑞))` for supported refinements on inner, per-group collections, and
    refuse a narrowing none materializes (`reject_unmaterialized_narrowings`).
 8. Simplify the planned expression again.
-9. Prune projections: push the leaves each source's chain reads into the source.
+9. Fold several aggregations of one collection as one `aggregates`
+   ([Aggregations of one collection fold as one](#aggregations-of-one-collection-fold-as-one)).
+10. Prune projections: push the leaves each source's chain reads into the source.
 
 Constant folding evaluates supported operations through the runtime's `src/scalar_ops.rs` kernel
 on one-element columns. `src/ccl/planning/const_fold.rs` defines which expressions are excluded;
@@ -625,6 +627,58 @@ refuses a narrowing no per-group filter materializes, at every element of a chai
 standing alone, since operator conversion would compile the site without its filter. A
 `curry_over` site whose morphism begins with `filter_values`, a correlated filter on the pair,
 performs its narrowing.
+
+### Aggregations of one collection fold as one
+
+`fuse_aggregates::fuse_aggregates` rewrites aggregations that each fold an element-wise map of one
+collection into one `aggregates(𝑎₁: 𝛼₁, …)`, so the collection is read once and one accumulator per
+group holds every result. `aggregates` folds a collection of records by a list of kinds
+(`Aggregates`): each component folds one field by its own kind, and the result is the record of
+the components' results.
+
+A `zip` over a group's elements fuses when every arm folds an element-wise map of the zip's input:
+
+```text
+(𝑎₁: 𝑔₁ ▷ map ≫ 𝛼₁, …, 𝑎ₙ: 𝑔ₙ ▷ map ≫ 𝛼ₙ) ▷ zip
+    ⟹  (𝑎₁: 𝑔₁, …, 𝑎ₙ: 𝑔ₙ) ▷ zip ▷ map ≫ aggregates(𝑎₁: 𝛼₁, …, 𝑎ₙ: 𝛼ₙ)
+```
+
+The zip's input is `𝐷 ⤇ 𝑉`, and each `𝑔ᵢ` maps one element `𝑉 ⇒ 𝑊ᵢ`. A tuple zip names its
+fields by position. An arm takes one of three spellings:
+
+- `𝑔 ▷ map ≫ 𝛼`;
+- a bare `𝛼`, whose map `simplify` removed as `id`;
+- `(map_domain, 𝑐 ▷ const) ▷ curry_over ≫ 𝛼`, which the iteration walk writes for a
+  comprehension whose body reads no element. Over the input's own keys it is `(𝑐 ▷ const) ▷ map`.
+
+A run of adjacent `let`s fuses where each binding folds an element-wise map of one let-bound
+collection `𝑋`. ANF names each aggregation of a record's fields this way:
+
+```text
+let 𝑥₁ = (𝑋 ≫ 𝑔₁) ▷ 𝛼₁ in … let 𝑥ₙ = (𝑋 ≫ 𝑔ₙ) ▷ 𝛼ₙ in body
+    ⟹  let 𝑥 = (𝑋 ≫ (𝑔₁, …, 𝑔ₙ) ▷ zip) ▷ aggregates(_0: 𝛼₁, …) in let 𝑥₁ = 𝑥.0 in … body
+```
+
+A binding `(iterate ≫ 𝑐 ▷ const) ▷ 𝛼` joins the run when the `iterate`'s domain is `𝑋`'s domain,
+refinements included. Such a binding is a count or other constant fold over `𝑋`'s keys. The rule
+compares types, not collections: an `iterate` enumerates the keys its domain type names, so a
+constant fold over another collection of the same domain type joins the run too
+(`a_constant_fold_over_another_collection_of_one_domain` in
+`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). A binding whose map reads an earlier
+binding of the run ends the run. The rewrite reads a run from its first binding, before it rewrites
+the bindings inside the run.
+
+The rewrite fuses all arms of a `zip` or none. It does not fuse these:
+
+- `sole`, the partial kind, which is a list's only component, or an `aggregates` already fused;
+- an arm with a per-group filter, `𝑞 ▷ filter_values ▷ map ≫ …`, which folds fewer elements than
+  its siblings;
+- an arm that is not an aggregation, such as `sum / count`.
+
+The phase runs after the last `simplify`, so it reads each arm in the shape `simplify` leaves.
+Projection pruning follows it. Operator conversion compiles `aggregates(…)` composed after a
+collection of collections to one `MapAggregate`, and applied to a collection to one `Aggregate`
+([A lone aggregation folds its values whole](../../interpreter/design-operators.md#a-lone-aggregation-folds-its-values-whole)).
 
 ### Projection pruning
 

@@ -1428,17 +1428,26 @@ recorded by the producer and do not discard fields another consumer still needs.
 
 `Aggregate` folds a collection into one aggregation. `MapAggregate` folds the innermost collection
 of a chain with at least two levels, leaving its enclosing levels intact. Both choose their
-accumulator tiling through `AggregateKind::output_tiling`; construction fails if the kind does not
-support the input values. The implementation is in `tile_operators/aggregate.rs`.
+accumulator tiling through `Aggregates::output_tiling`; construction fails if a component does not
+support its field of the input values. The implementation is in `tile_operators/aggregate.rs`.
 
 Each pull reads the input universally, compacts the returned tile, and accumulates its live values.
 The producer releases the received tile's guard, captured before compaction so that it also covers
 deleted rows. `Aggregate` marks its result terminal when the input's accumulated obsolete guard is
 universal. An extremum without an identity emits an empty tile until its first element arrives;
-completion without an element panics through `AggregateKind::no_extreme_of_nothing`. Otherwise it
+completion without an element panics through `Aggregates::no_value_of_nothing`. Otherwise it
 re-emits the running accumulator until a universal output release, after which it returns empty
 tiles and releases the input universally. Empty releases have no effect; partial releases of its
 keyless aggregation are rejected.
+
+Both fold by an `Aggregates` list. In a list of fielded components, which folds a collection of
+records, each component's `AggregateKind` folds its own field, and the accumulator is the record of
+the components' accumulators. Each field is seeded with its component's identity. The value awaits
+its first element while any component awaits one. A component awaits one while it is an extreme with
+no identity at its type and has folded no element. A `Sole` component has no field. Two
+contributions to one whole aggregation merge field by field (`Aggregates::merge`). Planning writes a
+list of several components where it fuses aggregations of one collection
+([Aggregations of one collection fold as one](../ccl/design/optimization.md#aggregations-of-one-collection-fold-as-one)).
 
 `MapAggregate` stores one accumulator per complete parent path, not per final key alone: equal keys
 under different parents identify different groups. A group's terminal flag is set when
@@ -1456,7 +1465,7 @@ the unchanged enclosing levels with `through_shared_levels`, since an output acc
 an input collection. A universal release clears the accumulators and retained ancestor keys and
 releases the input universally.
 
-`ExtractAggregate` emits `AggregateKind::extract` only when its input has a terminal flag and that
+`ExtractAggregate` emits `Aggregates::extract` only when its input has a terminal flag and that
 flag is true. An empty aggregation tile is not a completed fold of an empty collection.
 Construction with `only_terminal: false` is unsupported and panics. A universal output release
 releases its input universally; an empty release has no effect.
@@ -1465,6 +1474,13 @@ releases its input universally; an empty release has no effect.
 It replaces that aggregation with the extracted value and retains only the innermost keys whose
 terminal flags are true. The enclosing levels remain intact. Releases pass through those shared
 levels; a partial release of an extracted value does not release its input aggregation.
+
+#### A lone aggregation folds its values whole
+
+A component with no field folds the input's values themselves, and its accumulator is the
+kind's own, not a record. Operator conversion compiles a single aggregation `𝛼`, such as a lone
+`sum`, as such a component (`Aggregates::from(𝛼)`), so its operator reads and returns plain
+values. A list with a component that has no field has no other component.
 
 ### Final-value extraction
 
@@ -1837,7 +1853,7 @@ This dispatch is mirrored exactly by the iteration-marking pass in
 `is_internalising_builtin_function` and `is_iteration_bearing` helpers both
 consult [`Builtin::iterates_arg`], the single per-builtin policy method for the
 input-internalising group. It derives that group's aggregate half from
-[`Builtin::as_aggregate`], so a newly added `AggregateKind` joins by construction rather
+[`Builtin::is_aggregation`], so a newly added aggregate joins by construction rather
 than by a second list agreeing.  The pass walks the AST inserting
 `Apply(true ▷ const, Iterate)` as the source at every iteration site and
 *applying* zero or more `restrict(p)` filter steps to it (one per refinement
@@ -2159,7 +2175,7 @@ row's key and the collection's keys are released with the row.
 ### Where a collection is materialized
 
 Materialization requires complete values. A terminal aggregate extracts its accumulator with
-`AggregateKind::extract` before its result becomes a cell. A variant withholds a partial payload,
+`Aggregates::extract` before its result becomes a cell. A variant withholds a partial payload,
 including an aggregate, until that payload is complete.
 
 A collection reaches an operator in one of two shapes. A **streamed** one carries its keys in

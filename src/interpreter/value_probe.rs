@@ -585,7 +585,7 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             }
         }
         Tile::Aggregation {
-            kind,
+            aggregates,
             accumulator,
             terminal,
         } => Rendered {
@@ -598,7 +598,7 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             )),
             note: None,
             rows: vec![ReadingRow {
-                key: Some(format!("{kind:?}")),
+                key: Some(format!("{aggregates:?}")),
                 value: position(accumulator, 0),
                 deleted: false,
             }],

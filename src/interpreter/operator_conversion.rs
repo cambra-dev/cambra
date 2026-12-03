@@ -10,7 +10,7 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
+        Aggregates, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
         TransactKey, Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
@@ -2651,13 +2651,13 @@ fn convert_impl_inner(
         // value-level inert.
         TypedExprNode::Cast { value, .. } => convert_impl(value, input, ctx),
 
-        // If we are applying an aggregate, then it is a global aggregate that should use the Aggregate operator.
+        // An applied aggregation folds the whole collection: the `Aggregate` operator.
         TypedExprNode::Apply { argument, function }
-            if let Some(kind) = as_builtin(function).and_then(|b| b.as_aggregate()) =>
+            if let Some(aggregates) = as_builtin(function).and_then(|b| b.as_aggregates()) =>
         {
             expect_no_input(input, "scalar aggregate")?;
             let input = convert_impl(argument, None, ctx)?;
-            apply_aggregate(input, kind)
+            apply_aggregate(input, aggregates)
         }
 
         // `FinalOrDefault` is the stream-to-scalar primitive that extracts the
@@ -3278,10 +3278,12 @@ fn convert_impl_inner(
                     apply_unaryop(input, op, ctx.level())
                 }
                 // If we have reached here, we are composing with sum, not applying it, so we are doing a MapAggregate
-                b if let Some(kind) = b.as_aggregate() => Ok(Arc::new(MapExtractAggregate::new(
-                    Arc::new(MapAggregate::new(input, kind)),
-                    kind,
-                ))),
+                b if let Some(aggregates) = b.as_aggregates() => {
+                    Ok(Arc::new(MapExtractAggregate::new(
+                        Arc::new(MapAggregate::new(input, aggregates.clone())),
+                        aggregates,
+                    )))
+                }
                 // Composed rather than applied would be a reduction per enclosing position, which
                 // nothing mints: a loop's trailing read is `final_read`, and a guard-`Case`
                 // is applied to its stream and its default.
@@ -6214,11 +6216,11 @@ fn apply_unaryop(
 
 fn apply_aggregate(
     input: Arc<dyn TileOperator>,
-    op: AggregateKind,
+    aggregates: Aggregates,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     Ok(Arc::new(ExtractAggregate::new(
-        Arc::new(Aggregate::new(input, op)),
-        op,
+        Arc::new(Aggregate::new(input, aggregates.clone())),
+        aggregates,
         true,
     )))
 }

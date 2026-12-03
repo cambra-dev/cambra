@@ -1953,7 +1953,7 @@ mod variant_projection_tests {
     fn wrapping_and_projecting_a_sum_follow_only_the_selected_layout() {
         let int = Extent::Base(BaseType::Int);
         let sum = Tiling::Aggregation {
-            kind: crate::ccl::AggregateKind::Sum,
+            aggregates: crate::ccl::AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int.clone())),
         };
         for sibling in [
@@ -1976,7 +1976,7 @@ mod variant_projection_tests {
             for selected in [sum.clone(), Tiling::cells(int.clone())] {
                 for terminal in [false, true] {
                     let payload = Tile::Aggregation {
-                        kind: crate::ccl::AggregateKind::Sum,
+                        aggregates: crate::ccl::AggregateKind::Sum.into(),
                         accumulator: Box::new(Tile::from_ints(vec![3])),
                         terminal: vec![terminal],
                     };
@@ -2036,11 +2036,11 @@ mod variant_projection_tests {
         for record in [false, true] {
             for complete in [false, true] {
                 let mut input_tiling = Tiling::Aggregation {
-                    kind: crate::ccl::AggregateKind::Sum,
+                    aggregates: crate::ccl::AggregateKind::Sum.into(),
                     accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                 };
                 let mut payload = Tile::Aggregation {
-                    kind: crate::ccl::AggregateKind::Sum,
+                    aggregates: crate::ccl::AggregateKind::Sum.into(),
                     accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
                     terminal: vec![complete],
                 };
