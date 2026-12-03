@@ -5220,7 +5220,7 @@ impl Typing for InferCtx {
         };
         // A written type's predicate reading a root cell makes the type one per
         // version, which needs a transaction to supply it and grants no access to the variable
-        // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
+        // (`src/ccl/design/mutability.md`, "Types that require a transaction").
         let version_only = place.transaction_domain.is_some() && self.written_type_predicates > 0;
         self.record_cell_access(name);
         if version_only {

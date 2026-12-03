@@ -5605,7 +5605,7 @@ refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a ch
 and its variable reaches the function's type beside the body's, since each call supplies what the
 parameter types read (`Typing::function_body`). A predicate's read of a root cell
 records `Transaction` and no `ReadCell`: the type is one per version, a transaction supplies the
-version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
+version, and the type grants no access to the variable (`src/ccl/design/mutability.md`,
 "Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type
 stands at a position of the variable's history, as a read in the body does. A comprehension's
 filter is not a written type: it runs, so its read is a read.
