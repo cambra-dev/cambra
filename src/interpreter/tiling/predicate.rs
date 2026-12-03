@@ -1422,23 +1422,23 @@ impl Predicate {
                 }
                 // Each group fixes every field except the last. Only that last field
                 // can be unioned independently without introducing absent combinations.
-                if len > 1
-                    && fields.values().all(
-                        |v| matches!(v, Tile::Scalar(c) if !matches!(c, ColumnValue::Variants(_))),
-                    )
-                {
-                    let columns: Vec<_> = crate::interpreter::fields_in_order(fields.keys())
-                        .into_iter()
-                        .map(|name| (name, &fields[name]))
+                let names = crate::interpreter::fields_in_order(fields.keys());
+                let (last_name, prefix) = names.split_last().expect("nonempty record column");
+                let prefix: Vec<_> = prefix.iter().map(|&name| (name, &fields[name])).collect();
+                let last = &fields[*last_name];
+                let group = |first: usize, suffix: &Tile| {
+                    let mut arm: HashMap<_, _> = prefix
+                        .iter()
+                        .map(|&(name, column)| {
+                            let value = column.slice(first..first + 1);
+                            (name.clone(), Predicate::from_column_value(&value))
+                        })
                         .collect();
-                    let (&(last_name, last_column), prefix) = columns.split_last().unwrap();
-                    if prefix.is_empty() {
-                        return Predicate::Record(HashMap::from([(
-                            last_name.clone(),
-                            Predicate::from_column_value(last_column),
-                        )]));
-                    }
-                    let mut groups = HashMap::<Vec<Value>, Vec<usize>>::new();
+                    arm.insert((*last_name).clone(), Predicate::from_column_value(suffix));
+                    Predicate::Record(arm)
+                };
+                let mut groups = HashMap::<Vec<Value>, Vec<usize>>::new();
+                if !prefix.is_empty() {
                     for row in 0..len {
                         let key = prefix
                             .iter()
@@ -1446,40 +1446,24 @@ impl Predicate {
                             .collect();
                         groups.entry(key).or_default().push(row);
                     }
-                    let mut groups: Vec<_> = groups.into_iter().collect();
-                    groups.sort_unstable_by_key(|(_, rows)| rows[0]);
-                    let arms = groups
-                        .into_iter()
-                        .map(|(key, rows)| {
-                            let mut arm: HashMap<_, _> = prefix
-                                .iter()
-                                .zip(key)
-                                .map(|(&(name, _), v)| (name.clone(), Predicate::point(v)))
-                                .collect();
-                            let last = last_column.select_indices(rows.iter().copied(), rows.len());
-                            arm.insert(last_name.clone(), Predicate::from_column_value(&last));
-                            Predicate::Record(arm)
-                        })
-                        .collect();
-                    return Predicate::flatten_or(arms);
                 }
-                // Records have no interval spelling, so the set is one point per row,
-                // which `flatten_or` joins where the rows fill one componentwise predicate.
-                Predicate::flatten_or(
-                    (0..len)
-                        .map(|i| {
-                            Predicate::Record(
-                                fields
-                                    .iter()
-                                    .map(|(k, cv)| {
-                                        let single = cv.select_indices(std::iter::once(i), 1);
-                                        (k.clone(), Predicate::from_column_value(&single))
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                )
+                // With a single prefix (including the empty prefix), the entire suffix
+                // column belongs to the first row's group.
+                if groups.len() <= 1 {
+                    return group(0, last);
+                }
+                let mut groups: Vec<_> = groups.into_values().collect();
+                groups.sort_unstable_by_key(|rows| rows[0]);
+                let arms = groups
+                    .into_iter()
+                    .map(|rows| {
+                        group(
+                            rows[0],
+                            &last.select_indices(rows.iter().copied(), rows.len()),
+                        )
+                    })
+                    .collect();
+                Predicate::flatten_or(arms)
             }
             // Union domains: build one predicate per variant, tracking tags separately.
             Tile::Union(arms) => {
@@ -2872,6 +2856,65 @@ mod tests {
             predicate,
             Predicate::from_column_value(&pairs(&outer, &inner))
         );
+    }
+
+    #[test]
+    fn record_groups_preserve_the_column_spelling_of_nested_and_variant_keys() {
+        let tags = vec![tagged_uint(0, 7), tagged_uint(1, 7), tagged_uint(0, 7)];
+        let tagged = Tile::Union(TagMap::from_arms(vec![
+            (
+                FieldKey::Index(0),
+                UnionArm::new(vec![0, 2], Tile::from_uints(vec![7, 7])),
+            ),
+            (
+                FieldKey::Index(1),
+                UnionArm::new(vec![1], Tile::from_uints(vec![7])),
+            ),
+        ]));
+        for prefix in [
+            Tile::Scalar(ColumnValue::Variants(tags)),
+            tagged,
+            pairs(&[1, 2, 1], &[7, 7, 7]),
+        ] {
+            let suffix = Tile::from_uints(vec![3, 5, 9]);
+            let tile = Tile::record(HashMap::from([
+                ("_0".into(), prefix.clone()),
+                ("_1".into(), suffix.clone()),
+            ]));
+            let grouped = Predicate::from_column_value(&tile);
+            let per_row = Predicate::union_all(
+                (0..3)
+                    .map(|row| {
+                        Predicate::Record(HashMap::from([
+                            (
+                                "_0".into(),
+                                Predicate::from_column_value(&prefix.slice(row..row + 1)),
+                            ),
+                            (
+                                "_1".into(),
+                                Predicate::from_column_value(&suffix.slice(row..row + 1)),
+                            ),
+                        ]))
+                    })
+                    .collect(),
+            );
+            assert!(same_region(&grouped, &per_row));
+            for (row, order, present) in [
+                (0, 3, true),
+                (0, 9, true),
+                (1, 5, true),
+                (1, 9, false),
+                (0, 5, false),
+            ] {
+                assert_eq!(
+                    grouped.contains(&Value::Record(HashMap::from([
+                        ("_0".into(), prefix.index_at(row)),
+                        ("_1".into(), Value::UInt(order)),
+                    ]))),
+                    present
+                );
+            }
+        }
     }
 
     #[test]
