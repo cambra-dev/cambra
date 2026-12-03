@@ -4963,6 +4963,19 @@ accepts statuses from 200 through 599. Header collections are `List(Header)` val
 order and repeated names. `http::ok_text(body)` and `http::ok_html(body)` construct 200
 responses with the corresponding UTF-8 Content-Type header.
 
+`http::path(target)` is a request target's path, as a route matches it before normalizing it: the
+part before its first `?`, without the scheme and authority of an absolute-form target, and with its
+percent-encodings as they are. `http::form_field(form, name)` reads a form body,
+`application/x-www-form-urlencoded`: fields separated by `&`, each a name, `=` and a value,
+percent-encoded with `+` for a space. It answers `Option::some` of the value of the first field
+whose name is `name`, both decoded, and `Option::none` where no field has that name or that field's
+value is not UTF-8. Empty fields and fields whose decoded name is not UTF-8 are skipped.
+A malformed percent escape stays literal. A field with no `=` has the empty value, and later
+fields of the same name are ignored even if the first field's value is invalid UTF-8.
+`http::query_param(target, name)` reads the target's query, the part after its first `?`, as
+`http::form_field` reads a form: `http::query_param("/items?id=7&q=a+b", "q")` is
+`Option::some("a b")`.
+
 Bodies are UTF-8 Strings. An invalid UTF-8 request body receives 400 before entering the request
 source. Binary bodies, streaming bodies, informational responses, protocol upgrades, and TLS are
 **[Open]**.
