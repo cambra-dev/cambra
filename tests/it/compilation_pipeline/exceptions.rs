@@ -1449,3 +1449,71 @@ fn an_exception_through_a_function_parameter(
         Value::Int(expected),
     );
 }
+
+#[test]
+fn each_nested_specialization_has_one_exception_per_use() {
+    use cambra::ccl::capabilities::Effect;
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::names::SyntheticKind;
+    use cambra::ccl::{Expr, Name, Type, TypedExprNode};
+
+    let code = indoc! {"
+        def fail(x):
+            if x > 0:
+                raise x
+            x
+        def relay(x):
+            fail(x)
+        y = try:
+                relay(1) + relay(2)
+            except Int as e:
+                e
+        y
+    "};
+
+    fn raises(e: &Expr, out: &mut Vec<(String, Vec<cambra::ccl::capabilities::Raised>)>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && let Name::Synthetic {
+                kind: SyntheticKind::Mono(src),
+                ..
+            } = &binding.name
+            && matches!(src.base(), "relay" | "fail")
+            && let Type::Fun { capabilities, .. } = bound_expr.ty.peel_refinements()
+        {
+            out.push((
+                src.base().to_string(),
+                capabilities
+                    .set()
+                    .causes
+                    .into_iter()
+                    .filter_map(|effect| match effect {
+                        Effect::Raise(raised) => Some(raised),
+                        _ => None,
+                    })
+                    .collect(),
+            ));
+        }
+        e.walk_children(|c| raises(c, out));
+    }
+
+    let loaded = cambra::ccl::load::LoadedProgram::test(code);
+    let expr = compile_to(&loaded, Phase::Infer).expect("the program compiles");
+    let mut instances = Vec::new();
+    raises(&expr, &mut instances);
+    assert_eq!(instances.len(), 4, "{instances:?}");
+    assert!(instances.iter().all(|(_, r)| r.len() == 1), "{instances:?}");
+    let keys = |name| -> std::collections::BTreeSet<_> {
+        instances
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, r)| r[0].key())
+            .collect()
+    };
+    assert_eq!(keys("relay").len(), 2);
+    assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
+    check_scalar(code, Value::Int(1));
+}
