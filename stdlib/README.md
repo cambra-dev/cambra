@@ -27,6 +27,7 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | `std::string` | [src/std/string.cambra](src/std/string.cambra) | `import std::string` | String length, case, whitespace, character classes, searching, substrings, replacement, repetition and padding, and conversions to and from `Int` and code points |
 | `std::encoding` | [src/std/encoding.cambra](src/std/encoding.cambra) | `import std::encoding` | Base64, URL percent-encoding, HTML escaping and JSON string literals |
 | `std::hash` | [src/std/hash.cambra](src/std/hash.cambra) | `import std::hash` | SHA-256 and HMAC-SHA-256 in hexadecimal, and an `Int` from SHA-256 |
+| `std::math` | [src/std/math.cambra](src/std/math.cambra) | `import std::math` | `abs`, `sign`, `max_of`, `min_of`, `clamp` and `mod` on `Int`s |
 | `std::time` | [src/std/time.cambra](src/std/time.cambra) | `import std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time |
 
 - **A module whose top level requires or causes something is run; every other module is imported.**
