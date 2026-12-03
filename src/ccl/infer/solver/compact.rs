@@ -665,6 +665,7 @@ fn own_bounds(solver: &mut Solver, v: &crate::ccl::infer_var::InferVar) -> Vec<O
         (Rc::clone(b.lower()), Rc::clone(b.upper()))
     };
     let mut out = Vec::new();
+    // A mirror carries no content ([`expand_variable`]).
     for b in lower.iter().chain(upper.iter()) {
         if b.self_subst.states_an_instance_of(solver, v) {
             continue;
@@ -2569,11 +2570,6 @@ fn compact_type_reading(
     let mut st = CompactState::new(collapse);
     st.capability_vars = capability_vars;
     st.origins = origins;
-    if capability_vars {
-        st.held_elsewhere = Some(Rc::new(crate::ccl::infer_var::var_edges_held_elsewhere(
-            solver,
-        )));
-    }
     let term = compact_walk(solver, ty, &mut st);
     CompactGraph {
         term,
@@ -2849,6 +2845,9 @@ impl ConsultedInputs {
 
     /// A bound's reads, spelled in its holder's frame.
     fn under(mut self, image: &NameImage) -> Self {
+        if image.0.is_empty() {
+            return self;
+        }
         self.reads.names = image.image_of(&self.reads.names);
         for edge in &mut self.edges {
             edge.image = image.after(&edge.image);
@@ -2866,11 +2865,12 @@ fn consulted_in(
     pol: bool,
     at: (bool, bool),
     barriers: &mut HashSet<InferVarId>,
-) -> Option<ConsultedInputs> {
+    out: &mut ConsultedInputs,
+) -> Option<()> {
     let fresh = (true, false);
     match ty {
         Type::Refinement(inner, refinements) => {
-            let mut out = consulted_in(solver, inner, pol, at, barriers)?;
+            consulted_in(solver, inner, pol, at, barriers, out)?;
             out.reads.witnesses = true;
             for r in refinements {
                 out.reads
@@ -2880,7 +2880,6 @@ fn consulted_in(
                     .names
                     .extend(crate::ccl::subst::refinement_free_vars(r));
             }
-            Some(out)
         }
         Type::Fun {
             fun_kind,
@@ -2892,14 +2891,15 @@ fn consulted_in(
             if !fun_kind.binder_ids(solver).is_empty() {
                 return None;
             }
-            let mut out = consulted_in(
+            consulted_in(
                 solver,
                 domain,
                 !pol,
                 (true, fun_kind.resolved_in(solver).is_data()),
                 barriers,
+                out,
             )?;
-            out.extend(consulted_in(solver, codomain, pol, fresh, barriers)?);
+            consulted_in(solver, codomain, pol, fresh, barriers, out)?;
             // The capability graph is fixed for this compaction. Its captured key names
             // consult the same substitution as the type's refinement predicates.
             out.reads.names.extend(
@@ -2911,99 +2911,74 @@ fn consulted_in(
                     .map(|n| (*n).clone()),
             );
             out.reads.witnesses = true;
-            Some(out)
         }
         Type::Nominal(decl, args) => {
-            let mut out = ConsultedInputs::default();
             for (t, v) in args.iter().zip(&decl.body().variances) {
                 match v {
                     Variance::Bipolar => {
                         let (input, output) = crate::ccl::nominal::sides(t);
-                        out.extend(consulted_in(solver, input, !pol, fresh, barriers)?);
-                        out.extend(consulted_in(solver, output, pol, fresh, barriers)?);
+                        consulted_in(solver, input, !pol, fresh, barriers, out)?;
+                        consulted_in(solver, output, pol, fresh, barriers, out)?;
                     }
                     Variance::Invariant => {
-                        out.extend(consulted_in(solver, t, pol, (true, true), barriers)?);
+                        consulted_in(solver, t, pol, (true, true), barriers, out)?;
                     }
-                    other => out.extend(consulted_in(
-                        solver,
-                        t,
-                        other.polarity(pol),
-                        fresh,
-                        barriers,
-                    )?),
+                    other => consulted_in(solver, t, other.polarity(pol), fresh, barriers, out)?,
                 }
             }
-            Some(out)
         }
         Type::Infer(barrier) if barrier.is_barrier() => {
             if !barriers.insert(barrier.uid) {
                 return None;
             }
             let lowers = barrier.bounds(solver).lower().to_vec();
-            let out = lowers
-                .iter()
-                .try_fold(ConsultedInputs::default(), |mut out, b| {
-                    let below = consulted_in(solver, &b.ty, true, fresh, barriers)?;
-                    out.extend(below.under(&NameImage::of(&b.render_subst(solver))));
-                    Some(out)
-                });
+            let read = lowers.iter().try_for_each(|b| {
+                let mut below = ConsultedInputs::default();
+                consulted_in(solver, &b.ty, true, fresh, barriers, &mut below)?;
+                out.extend(below.under(&NameImage::of(&b.render_subst(solver))));
+                Some(())
+            });
             barriers.remove(&barrier.uid);
-            out
+            read?;
         }
-        Type::Infer(state) => Some(ConsultedInputs {
-            edges: vec![ConsultedEdge {
-                var: Rc::clone(state),
-                pol,
-                at,
-                image: NameImage::default(),
-            }],
-            ..Default::default()
+        Type::Infer(state) => out.edges.push(ConsultedEdge {
+            var: Rc::clone(state),
+            pol,
+            at,
+            image: NameImage::default(),
         }),
-        Type::WitnessRef(_) => Some(ConsultedInputs {
-            reads: ConsultedReads {
-                witnesses: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
+        Type::WitnessRef(_) => out.reads.witnesses = true,
         Type::WitnessProjection(p) => {
-            let mut names = crate::ccl::subst::type_free_vars(ty);
-            names.extend(crate::ccl::subst::infer_var_scopes(&p.term));
-            Some(ConsultedInputs {
-                reads: ConsultedReads {
-                    names,
-                    witnesses: true,
-                },
-                ..Default::default()
-            })
+            out.reads
+                .names
+                .extend(crate::ccl::subst::type_free_vars(ty));
+            out.reads
+                .names
+                .extend(crate::ccl::subst::infer_var_scopes(&p.term));
+            out.reads.witnesses = true;
         }
         Type::FamilyApp(app) => {
-            let mut names = crate::ccl::subst::type_free_vars(ty);
+            out.reads
+                .names
+                .extend(crate::ccl::subst::type_free_vars(ty));
             for a in &app.args {
-                names.extend(crate::ccl::subst::infer_var_scopes(&a.term));
+                out.reads
+                    .names
+                    .extend(crate::ccl::subst::infer_var_scopes(&a.term));
             }
-            Some(ConsultedInputs {
-                reads: ConsultedReads {
-                    names,
-                    witnesses: true,
-                },
-                ..Default::default()
-            })
+            out.reads.witnesses = true;
         }
         other => {
-            let mut out = Some(ConsultedInputs::default());
+            let mut read = Some(());
             other.walk_children(|child| {
-                if let Some(reads) = &mut out {
-                    match consulted_in(solver, child, pol, fresh, barriers) {
-                        Some(more) => reads.extend(more),
-                        None => out = None,
-                    }
+                if read.is_some() {
+                    read = consulted_in(solver, child, pol, fresh, barriers, out);
                 }
             });
-            out
+            read?;
         }
     }
+    Some(())
 }
 
 /// The reads below a variable, including the images brought back by cycles. Completed
@@ -3048,17 +3023,42 @@ fn consulted_below(
                 (uppers, lowers)
             };
             let read_opposite = st.collapse && (at.0 || (!pol && at.1));
-            primary
+            let incoming = if pol || read_opposite {
+                bounds.incoming_variables().to_vec()
+            } else {
+                Vec::new()
+            };
+            let inputs = primary
                 .iter()
                 .map(|b| (b, pol))
                 .chain(opposite.iter().filter(|_| read_opposite).map(|b| (b, !pol)))
                 .try_fold(ConsultedInputs::default(), |mut out, (b, side)| {
-                    let below =
-                        consulted_in(solver, &b.ty, side, (false, at.1), &mut HashSet::new())?;
+                    let mut below = ConsultedInputs::default();
+                    consulted_in(
+                        solver,
+                        &b.ty,
+                        side,
+                        (false, at.1),
+                        &mut HashSet::new(),
+                        &mut below,
+                    )?;
                     let rendered = b.render_subst(solver);
                     out.extend(below.under(&NameImage::of(&rendered)));
                     Some(out)
-                })
+                });
+            inputs.and_then(|mut out| {
+                for v in incoming {
+                    consulted_in(
+                        solver,
+                        &Type::Infer(v),
+                        true,
+                        (false, at.1),
+                        &mut HashSet::new(),
+                        &mut out,
+                    )?;
+                }
+                Some(out)
+            })
         };
         if let Some(inputs) = &inputs {
             pending.extend(
@@ -3086,7 +3086,7 @@ fn consulted_below(
                         Some(done) => done.as_deref(),
                         None => reads[indices[&key]].as_ref(),
                     }?;
-                    out.names.extend(edge.image.image_of(&below.names));
+                    edge.image.extend_image(&below.names, &mut out.names);
                     out.witnesses |= below.witnesses;
                 }
                 Some(out)
@@ -3119,15 +3119,24 @@ impl NameImage {
     fn of(subst: &Subst) -> Self {
         NameImage(
             subst
-                .binders()
-                .map(|n| (n.clone(), subst.image_of(&BTreeSet::from([n.clone()]))))
-                .filter(|(n, image)| !(image.len() == 1 && image.contains(n)))
+                .binder_images()
+                .filter(|(n, image)| !(image.len() == 1 && image.contains(*n)))
+                .map(|(n, image)| (n.clone(), image))
                 .collect(),
         )
     }
 
     fn image_of(&self, names: &BTreeSet<Name>) -> BTreeSet<Name> {
         let mut out = BTreeSet::new();
+        self.extend_image(names, &mut out);
+        out
+    }
+
+    fn extend_image(&self, names: &BTreeSet<Name>, out: &mut BTreeSet<Name>) {
+        if self.0.is_empty() && out.is_empty() {
+            *out = names.clone();
+            return;
+        }
         for n in names {
             match self.0.get(n) {
                 Some(image) => out.extend(image.iter().cloned()),
@@ -3136,11 +3145,13 @@ impl NameImage {
                 }
             }
         }
-        out
     }
 
     /// `below`'s image, then this one's.
     fn after(&self, below: &NameImage) -> NameImage {
+        if below.0.is_empty() {
+            return self.clone();
+        }
         let mut moved: BTreeMap<Name, BTreeSet<Name>> = below
             .0
             .iter()
@@ -3260,10 +3271,6 @@ struct CompactState {
     /// ([`CapabilitySet::vars`](crate::ccl::capabilities::CapabilitySet::vars)): only a rendering of a
     /// polymorphic type reads them ([`compact_type_for_display`]).
     capability_vars: bool,
-    /// For a rendering, the edges between two variables that the other end holds
-    /// ([`crate::ccl::infer_var::var_edges_held_elsewhere`]): a parameter is named by which
-    /// variables stand together, and an edge is a fact about both of its ends.
-    held_elsewhere: Option<Rc<crate::ccl::infer_var::HeldElsewhere>>,
     /// The functions the walk is inside of, and the closing memo over them
     /// (`src/ccl/design/type-inference.md`, "Where the conversions run"): a
     /// refinement's references to enclosing binders become indices before
@@ -3296,6 +3303,8 @@ struct CompactState {
     /// The graph is fixed during this walk, and eligibility is independent of the incoming
     /// substitution, so revisits reuse the decision without splitting its morphism again.
     own_bounds: HashMap<(InferVarId, bool), Rc<Vec<bool>>>,
+    /// [`Self::incoming_below`], per variable: the graph is fixed during this walk.
+    incoming_below: HashMap<InferVarId, Rc<BTreeSet<InferVarId>>>,
     /// How many times the walk has produced more than a value: a recursive placeholder or its
     /// bound, a join violation, a widened candidate, a refinement naming a joined binder, or a
     /// reuse of a value whose walk did. A memoized value whose walk left the count unchanged is
@@ -3337,6 +3346,57 @@ impl CompactState {
         )
     }
 
+    /// The variables standing below `u` along mirrored edges, transitively: what the walk
+    /// reads of `u`'s mirrored bounds.
+    fn incoming_below(
+        &mut self,
+        solver: &Solver,
+        u: &Rc<crate::ccl::InferVar>,
+    ) -> Rc<BTreeSet<InferVarId>> {
+        if let Some(below) = self.incoming_below.get(&u.uid) {
+            return Rc::clone(below);
+        }
+        let mut below = BTreeSet::new();
+        let mut stack = vec![Rc::clone(u)];
+        while let Some(v) = stack.pop() {
+            for w in v.bounds(solver).incoming_variables() {
+                if below.insert(w.uid) {
+                    stack.push(Rc::clone(w));
+                }
+            }
+        }
+        let below = Rc::new(below);
+        self.incoming_below.insert(u.uid, Rc::clone(&below));
+        below
+    }
+
+    fn adjacency_cycle_at(
+        &mut self,
+        solver: &Solver,
+        state: &Rc<crate::ccl::InferVar>,
+        pos: Position<'_>,
+    ) -> bool {
+        if state.bounds(solver).incoming_variables().is_empty() {
+            return false;
+        }
+        let walked_at = if pos.invariant { None } else { Some(true) };
+        let structural_ancestor = |(v, p, _): &ComponentKey| {
+            *v != state.uid
+                && walked_at.is_none_or(|at| *p == at)
+                && !pos.parents.is_some_and(|parents| parents.contains(*v))
+        };
+        // Only a structural ancestor outside the current bound chain can close this cycle.
+        // Without one, the transitive adjacency set is unnecessary except for rendering.
+        if !self.components.expanding_keys().any(structural_ancestor) {
+            return false;
+        }
+        let below = self.incoming_below(solver, state);
+        self.components
+            .expanding_keys()
+            .filter(|k| structural_ancestor(k))
+            .any(|(v, _, _)| below.contains(v))
+    }
+
     fn own_bound_flags(
         &mut self,
         solver: &mut Solver,
@@ -3375,7 +3435,6 @@ impl CompactState {
             collapse,
             capability_vars: false,
             origins: false,
-            held_elsewhere: None,
             scope: RefinementScope::default(),
             data_domain_depth: 0,
             candidate_widened: None,
@@ -3383,6 +3442,7 @@ impl CompactState {
             join_violations: Vec::new(),
             own_content: Default::default(),
             own_bounds: HashMap::new(),
+            incoming_below: HashMap::new(),
             impure: 0,
             impure_entries: Vec::new(),
         }
@@ -4403,9 +4463,8 @@ fn compact_go_inner(
             // is under the identity: a refinement it does not act on keeps its predicate
             // (`Subst::force_refinement`). Witness operations are inert only where the
             // dependency summary rules out every shape they can affect.
-            // Display compaction also follows edges held by partner variables. The ordinary
-            // dependency summary covers only the edges this variable holds.
-            let below = if st.held_elsewhere.is_some() || (subst_acc.is_id() && !names_enclosing) {
+            // The dependency summary includes the incoming edges compaction can follow.
+            let below = if subst_acc.is_id() && !names_enclosing {
                 None
             } else {
                 consulted_below(solver, state, pol, at, st)
@@ -4459,6 +4518,9 @@ fn compact_go_inner(
             // substitution, so it reuses the value rather than walking that variable's own
             // components again.
             let memoizable_under = !memoizable;
+            // A completed expansion without an active adjacency cycle cannot answer an
+            // expansion under one. The recursive edge depends on the current path.
+            let adjacency_cycle = st.adjacency_cycle_at(solver, state, pos);
             let memoized = if memoizable {
                 st.memo.get(&memo_key)
             } else if memoizable_under {
@@ -4470,6 +4532,7 @@ fn compact_go_inner(
                 None
             };
             if let Some(done) = memoized
+                && !adjacency_cycle
                 && st.components.reuse(done.index)
             {
                 if !done.pure {
@@ -4545,7 +4608,7 @@ fn compact_go_inner(
                 st.rec_vars.insert(rec_uid, bound);
                 return CompactType::from_var(rec_uid);
             }
-            if complete && (memoizable || memoizable_under) {
+            if complete && !adjacency_cycle && (memoizable || memoizable_under) {
                 let pure = st.impure == impure_before;
                 let done = Memoized {
                     ty: bound.clone(),
@@ -4688,6 +4751,18 @@ fn expand_variable(
         prev: pos.parents,
     };
     let mut bound = CompactType::from_var(uid);
+    // Adjacency contributes no content. It supplies names for rendering and detects a
+    // variable reached again through a structural position rather than along a bound chain.
+    let incoming = if st.adjacency_cycle_at(solver, state, pos) {
+        state.bounds(solver).incoming_variables().to_vec()
+    } else {
+        if st.capability_vars && (pol || pos.invariant) {
+            bound
+                .vars
+                .extend(st.incoming_below(solver, state).iter().copied());
+        }
+        Vec::new()
+    };
     let primary_own = st.own_bound_flags(solver, uid, pol, &primary_bounds, renders_as_own);
     for (index, b) in primary_bounds.iter().enumerate() {
         if !primary_own[index] {
@@ -4704,31 +4779,36 @@ fn expand_variable(
         }
         bound = CompactType::merge(solver, pol, bound, bc);
     }
-    // **An edge between two variables is a fact about both.** Inference holds
-    // `𝑢 <: 𝑣` on one end, whichever the levels pick, so a rendering, which names a
-    // parameter by the variables standing together, reads the edges the other end
-    // holds too: the variables below this one at a positive position, above it at a
-    // negative one. A data function's domain is invariant, one type at either
-    // polarity, so there it reads every variable on either side.
-    if let Some(held) = st.held_elsewhere.clone() {
-        let mut partners: Vec<Rc<crate::ccl::InferVar>> = Vec::new();
-        if let Some((below, above)) = held.get(&uid) {
-            partners.extend(if pol { below } else { above }.iter().cloned());
-            if pos.invariant {
-                partners.extend(if pol { above } else { below }.iter().cloned());
-            }
-        }
-        if pos.invariant {
-            let s = state.bounds(solver);
-            partners.extend(
-                if pol { s.upper() } else { s.lower() }
-                    .iter()
-                    .filter(|b| b.self_subst.is_id() && b.ty_subst.is_id())
-                    .filter_map(|b| match &b.ty {
-                        Type::Infer(v) => Some(Rc::clone(v)),
-                        _ => None,
-                    }),
+    if pol {
+        for u in &incoming {
+            let bc = compact_bound(
+                solver,
+                &Type::Infer(Rc::clone(u)),
+                pol,
+                subst_acc,
+                pos.under(&new_parents),
+                st,
             );
+            bound = CompactType::merge(solver, pol, bound, bc);
+        }
+    }
+    // **An edge between two variables is a fact about both.** Inference records `𝑢 <: 𝑣` on
+    // both ends when they stand at one level, so the walk above reads the variables below this
+    // one at a positive position and above it at a negative one. A data function's domain is
+    // invariant, one type at either polarity, so a rendering, which names a parameter by the
+    // variables standing together, reads the variables on the other side there too.
+    if st.capability_vars && pos.invariant {
+        let s = state.bounds(solver);
+        let mut partners: Vec<Rc<crate::ccl::InferVar>> = if pol { s.upper() } else { s.lower() }
+            .iter()
+            .filter(|b| b.self_subst.is_id() && b.ty_subst.is_id())
+            .filter_map(|b| match &b.ty {
+                Type::Infer(v) => Some(Rc::clone(v)),
+                _ => None,
+            })
+            .collect();
+        if !pol {
+            partners.extend(incoming.iter().cloned());
         }
         for u in partners {
             let bc = compact_go(
@@ -4842,6 +4922,22 @@ fn expand_variable(
                 None => bc,
                 Some(acc) => CompactType::merge(solver, !pol, acc, bc),
             });
+        }
+        if !pol {
+            for u in &incoming {
+                let bc = compact_bound(
+                    solver,
+                    &Type::Infer(Rc::clone(u)),
+                    !pol,
+                    subst_acc,
+                    pos.under(&new_parents),
+                    st,
+                );
+                recovered = Some(match recovered {
+                    None => bc,
+                    Some(acc) => CompactType::merge(solver, !pol, acc, bc),
+                });
+            }
         }
     }
     match (recovered, no_concrete) {
@@ -4982,10 +5078,14 @@ mod tests {
                     Refinement::born(Rc::new(pred)),
                 )));
             let result = if through_partner {
-                // Display compaction follows this edge from v even though u holds it.
-                u.bounds_mut(solver)
-                    .upper_mut()
-                    .push(Bound::conc(Type::Infer(Rc::clone(&v))));
+                // Record the edge through ordinary closure, which delivers its content to v.
+                constrain_subtype(
+                    solver,
+                    &Type::Infer(Rc::clone(&u)),
+                    &Type::Infer(Rc::clone(&v)),
+                    &mut ConstrainCache::new(),
+                )
+                .unwrap();
                 v
             } else {
                 u
@@ -5303,6 +5403,58 @@ mod tests {
         )
         .unwrap();
         assert!(reads.names.contains(&hidden));
+    }
+
+    #[test]
+    fn an_incoming_subtype_contributes_only_at_positive_or_invariant_positions() {
+        let solver = &mut Solver::new();
+        let source = crate::ccl::InferVar::fresh(solver, 1);
+        let target = crate::ccl::InferVar::fresh(solver, 1);
+        let ty = Type::Infer(Rc::clone(&target));
+        constrain_subtype(
+            solver,
+            &Type::Infer(Rc::clone(&source)),
+            &ty,
+            &mut ConstrainCache::new(),
+        )
+        .unwrap();
+
+        let both = BTreeSet::from([source.uid, target.uid]);
+        let compute = compact_type_for_display(solver, &Type::fun(ty.clone(), ty.clone()));
+        let compute = compute.term.fun.unwrap();
+        assert_eq!(compute.domain.vars, BTreeSet::from([target.uid]));
+        assert_eq!(compute.codomain.vars, both);
+        let data = compact_type_for_display(solver, &Type::data_fun(ty.clone(), ty));
+        assert_eq!(data.term.fun.unwrap().domain.vars, both);
+    }
+
+    #[test]
+    fn consulted_names_follow_incoming_adjacency_at_the_selected_polarity() {
+        use super::super::test_helpers::dep_pred;
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut Solver::new();
+        let name = Name::raw("x");
+        let scope = Telescope::empty().extended(name.clone());
+        let source = InferVar::fresh_in(solver, 0, &scope);
+        let target = InferVar::fresh_in(solver, 0, &scope);
+        source
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::conc(Type::refined(
+                Type::Base(BaseType::Int),
+                RefinementSet::one(Refinement::born(dep_pred("x"))),
+            )));
+        target.record_incoming_variable(solver, source);
+
+        let mut st = CompactState::new(true);
+        for (pol, at, expected) in [
+            (true, (false, false), true),
+            (false, (false, false), false),
+            (false, (false, true), true),
+        ] {
+            let reads = consulted_below(solver, &target, pol, at, &mut st).unwrap();
+            assert_eq!(reads.names.contains(&name), expected, "{pol:?} {at:?}");
+        }
     }
 
     #[test]
@@ -6615,6 +6767,20 @@ mod tests {
             Some(RefinementSet::new()),
             "a value carrying no refinement erases it: an empty set is absorbing under intersect"
         );
+    }
+
+    #[test]
+    fn mirrored_cycle_detection_does_not_depend_on_other_positions() {
+        let solver = &mut Solver::new();
+        let u = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let v = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let r = Type::Infer(crate::ccl::InferVar::fresh(solver, 0));
+        let mut cache = ConstrainCache::new();
+        constrain_subtype(solver, &u, &v, &mut cache).unwrap();
+        constrain_subtype(solver, &u, &Type::fun(v.clone(), r), &mut cache).unwrap();
+        let forward = compact_type(solver, &Type::Tuple(vec![u.clone(), v.clone()]));
+        let backward = compact_type(solver, &Type::Tuple(vec![v, u]));
+        assert_eq!(forward.rec_vars.is_empty(), backward.rec_vars.is_empty());
     }
 
     /// A barrier variable `𝐵` whose lower bound `Int ⇒ 𝐵` reaches `𝐵` through structure

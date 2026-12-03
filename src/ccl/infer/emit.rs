@@ -4905,6 +4905,7 @@ fn for_each_gathered_bound<B>(
             continue;
         }
         let bounds = v.bounds(solver);
+        // Content reached this variable along the owning edge.
         for b in bounds.lower().iter().chain(bounds.upper().iter()) {
             match b.ty.peel_refinements() {
                 Type::Infer(next) => stack.push(std::rc::Rc::clone(next)),
