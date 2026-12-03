@@ -2196,8 +2196,8 @@ pub fn freshen_expr_type_slots(
 
 /// The copy of `obligation` this freshening makes: one exists where a variable it watches is
 /// above the cutoff, and freshening that variable copies the obligation with it
-/// ([`freshen_watches`]). An obligation watching none, which the enclosing scope minted, is
-/// its own.
+/// ([`freshen_watches`]). An obligation has no level. If no copied watch reached it,
+/// freshening copies it here.
 fn freshen_obligation(
     solver: &mut Solver,
     lim: Level,
