@@ -320,7 +320,8 @@ fn opened_levels(ty: &Type, levels: usize) -> (Vec<(Option<Name>, Type)>, Type) 
     let mut components = Vec::with_capacity(levels);
     let mut current = ty.clone();
     for _ in 0..levels {
-        let level = current.peel_refinements().clone();
+        // Each part holds the type `let`s it reads, so it stands alone as a component.
+        let level = current.lets_distributed().peel_refinements().clone();
         let Type::Fun {
             fun_kind: FunKind::Data(_),
             binder,
@@ -409,7 +410,7 @@ fn nest_as_product(contribution: Expr, generators: Vec<Generator>) -> Expr {
         // The keys this loop ranges over: its source's own refinements and, where it filters,
         // the ones its `cast` states, which the keys satisfy together. A present-key
         // refinement is not a filter and is not lifted.
-        let mut refinements: Vec<Refinement> = domains[index].refinements().to_vec();
+        let mut refinements: Vec<Refinement> = domains[index].standalone_refinements();
         if let TypedExprNode::Cast { target, .. } = &generator.iterated.node {
             for r in cast_target_refinement(target)
                 .expect("a loop filter's cast states the filter (`make_cast` asserts it)")
@@ -428,7 +429,10 @@ fn nest_as_product(contribution: Expr, generators: Vec<Generator>) -> Expr {
                     .all(|g| count_free(&g.param.name, &predicate) == 0),
                 "a product nest's filter reads no enclosing loop's variable ([`generator_nest`])"
             );
-            lifted.insert(Refinement::born(Rc::new(predicate)));
+            lifted.insert(Refinement::born(crate::ccl::ty::HeldTerm::derived(
+                predicate,
+                &r.predicate,
+            )));
         }
     }
     let keys = Type::refined(bare, lifted);
@@ -747,7 +751,7 @@ fn read_level(
     }
     // A source whose values depend on their position holds, at this one, its codomain read
     // there.
-    let item = match source.ty.read_view().peel_refinements() {
+    let item = match source.ty.read_view().lets_distributed().peel_refinements() {
         Type::Fun {
             binder: crate::ccl::FunBinder::Whole(k),
             codomain,

@@ -6,7 +6,11 @@ use super::{
     Solver,
     held::{Held, HeldVisitor, HoldsSolverState},
 };
-use crate::ccl::{Level, Type, capabilities::Requirement, expr::TypedExpr, ty::TypeParam};
+use crate::ccl::{
+    Level, Type,
+    capabilities::Requirement,
+    ty::{HeldTerm, TypeParam},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
@@ -18,7 +22,7 @@ struct Levels<'s> {
     solver: &'s Solver,
     purpose: Purpose,
     level: Level,
-    terms: HashSet<*const TypedExpr>,
+    terms: HashSet<*const HeldTerm>,
     target: Level,
     escaping: Option<Rc<TypeParam>>,
 }
@@ -62,7 +66,7 @@ impl HeldVisitor for Levels<'_> {
         false
     }
 
-    fn enter_term(&mut self, term: &Rc<TypedExpr>) -> bool {
+    fn enter_term(&mut self, term: &Rc<HeldTerm>) -> bool {
         // A term's type slots annotate a value, not a position in its containing
         // bound. Copying must still read them.
         self.purpose == Purpose::Copy && self.terms.insert(Rc::as_ptr(term))

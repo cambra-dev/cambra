@@ -278,6 +278,12 @@ pub struct Solver {
     /// The suspensions the reads in progress have minted, by the variable each suspends on
     /// ([`Self::read`]).
     pub(crate) read_suspensions: HashMap<InferVarId, Vec<(crate::ccl::subst::Subst, Rc<InferVar>)>>,
+    /// What the reads in progress have computed under substitutions
+    /// ([`crate::ccl::subst::ReadMemo`]).
+    pub(crate) read_memo: crate::ccl::subst::ReadMemo,
+    /// The name each definition the run's compactions hold is held under
+    /// ([`super::compact::TypeLetNames`]).
+    pub(crate) type_let_names: super::compact::TypeLetNames,
     /// What the run records about capabilities beyond each variable's state.
     capability_run: CapabilityRun,
     /// Partial catches already reported by [`crate::ccl::capabilities::partly_caught`].
@@ -294,9 +300,6 @@ pub struct Solver {
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
     pub(crate) suspended_memberships: SuspendedMemberships,
-    /// The predicate each predicate the run derived was derived from
-    /// ([`crate::ccl::ccl_utils::record_derivation`]).
-    pub(crate) derivations: crate::ccl::ccl_utils::Derivations,
     /// One list per materialization in progress, innermost last
     /// ([`crate::ccl::infer::solver::coalesce::collecting_memberships`]).
     pub(crate) pending_memberships:
@@ -304,9 +307,11 @@ pub struct Solver {
     /// The variables whose sums are being read, so a cycle through them answers no
     /// (`compact`'s `projects_a_uint_range`).
     pub(crate) reading_sums: HashSet<InferVarId>,
-    /// The distinct closed atoms met with each hash, in the order met, which tells apart two
-    /// unequal atoms whose hashes collide ([`crate::ccl::infer::solver::compact::ClosedAtom`]).
-    pub(crate) closed_atoms: HashMap<u64, Vec<Type>>,
+    /// The distinct closed atoms met with each hash, in the order met, each with the definitions
+    /// it reads, which tells apart two unequal atoms whose hashes collide
+    /// ([`crate::ccl::infer::solver::compact::ClosedAtom`]).
+    pub(crate) closed_atoms:
+        HashMap<u64, Vec<(Type, crate::ccl::infer::solver::compact::AtomReads)>>,
     /// The predicates the transport application in progress has rewritten
     /// ([`crate::ccl::subst::with_transport_memo`]).
     pub(crate) transport_memo: Option<crate::ccl::subst::TransportMemo>,
@@ -376,6 +381,8 @@ pub trait Vars {
     fn transport_memo_mut(&mut self) -> &mut Option<crate::ccl::subst::TransportMemo>;
     /// Whether a read is in progress ([`Solver::read`]); never for closed types.
     fn is_reading(&self) -> bool;
+    /// The definition copies the types share ([`Solver::type_let_names`]).
+    fn type_let_names_mut(&mut self) -> &mut crate::ccl::infer::solver::compact::TypeLetNames;
 }
 
 impl dyn Vars + '_ {
@@ -427,6 +434,9 @@ impl Vars for Solver {
     fn is_reading(&self) -> bool {
         Solver::is_reading(self)
     }
+    fn type_let_names_mut(&mut self) -> &mut crate::ccl::infer::solver::compact::TypeLetNames {
+        &mut self.type_let_names
+    }
 }
 
 /// The variables of closed types: a type outside every typing run holds no inference or barrier
@@ -437,6 +447,7 @@ pub struct Closed {
     unrecorded_kind: FunKindState,
     kind_classes: crate::ccl::ty::KindClasses,
     transport_memo: Option<crate::ccl::subst::TransportMemo>,
+    type_let_names: crate::ccl::infer::solver::compact::TypeLetNames,
 }
 
 impl Vars for Closed {
@@ -463,6 +474,9 @@ impl Vars for Closed {
     fn is_reading(&self) -> bool {
         false
     }
+    fn type_let_names_mut(&mut self) -> &mut crate::ccl::infer::solver::compact::TypeLetNames {
+        &mut self.type_let_names
+    }
 }
 
 impl Default for Solver {
@@ -484,6 +498,8 @@ impl Solver {
             orderings: Table::default(),
             reading: 0,
             read_suspensions: HashMap::new(),
+            read_memo: Default::default(),
+            type_let_names: Default::default(),
             capability_run: CapabilityRun::default(),
             partly_reported: Default::default(),
             kind_classes: Default::default(),
@@ -491,7 +507,6 @@ impl Solver {
             deferred_kind_deliveries: None,
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
-            derivations: Default::default(),
             pending_memberships: Vec::new(),
             reading_sums: Default::default(),
             closed_atoms: HashMap::new(),
@@ -645,6 +660,7 @@ impl Solver {
                 solver.reading -= 1;
                 if solver.reading == 0 {
                     solver.read_suspensions.clear();
+                    solver.read_memo.clear();
                 }
             },
             f,
@@ -690,10 +706,12 @@ impl Solver {
         }
         let reading = std::mem::take(&mut self.reading);
         let suspensions = std::mem::take(&mut self.read_suspensions);
+        let memo = std::mem::take(&mut self.read_memo);
         self.with_cleanup(
             |solver| {
                 solver.reading = reading;
                 solver.read_suspensions = suspensions;
+                solver.read_memo = memo;
             },
             |solver| {
                 let result = f(solver);

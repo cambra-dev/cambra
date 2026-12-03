@@ -467,7 +467,9 @@ spells it, which only the constructor's function, bound where the name is in sco
 variance requires. A contravariant pair is related in the flipped direction with the two sides'
 morphisms swapped, as a function's domain is, and an invariant pair in both directions. A bipolar
 pair relates its output sides as a covariant pair and its input sides as a contravariant one, so
-two arguments that are not split relate both ways. A nominal
+two arguments that are not split relate both ways. Each edge reads the arguments under the substitutions
+of their own sides. A bound that arrives later can then read the local definition at that instance,
+including when another instance binds the same name to a different value. A nominal
 type paired with any other type, including another nominal type, falls to the catch-all mismatch.
 
 Two families relate their bodies under the two sides' binders aligned, as two functions relate
