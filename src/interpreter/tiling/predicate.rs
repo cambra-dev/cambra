@@ -4,6 +4,7 @@
 use smol_str::SmolStr;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::PoisonError;
 
 use bit_set::BitSet;
@@ -144,6 +145,122 @@ fn join(a: &Predicate, b: &Predicate) -> Option<Predicate> {
     Componentwise::of(a, b)?.join()
 }
 
+/// A record can join only an arm equal on all but one field. Index the omitted-field
+/// projections. Fingerprints only select candidates; the existing join decides equality.
+#[derive(Default)]
+struct JoinBuckets {
+    slots: HashMap<u64, Vec<usize>>,
+    unindexed: Vec<usize>,
+}
+
+impl JoinBuckets {
+    /// Equal regions must have the same fingerprint. Canonical interval bounds and
+    /// named product or tag components have one spelling. An Or can have several.
+    fn fingerprint(p: &Predicate) -> Option<u64> {
+        fn bound(b: &intervalsets::Bound<Value>) -> (bool, &Value) {
+            (b.is_closed(), b.value())
+        }
+        let mut hash = DefaultHasher::new();
+        match p {
+            Predicate::Intervals(set) => {
+                let runs = set.intervals();
+                // Only the two endpoints are needed for a filter, even for sparse sets.
+                runs.first()?.left().map(bound).hash(&mut hash);
+                runs.last()?.right().map(bound).hash(&mut hash);
+            }
+            Predicate::Record(fields) => {
+                let mut product = 0;
+                for (name, field) in fields {
+                    product ^= Self::named(name, Self::fingerprint(field)?);
+                }
+                product.hash(&mut hash);
+            }
+            Predicate::Union { tags, rest } => {
+                rest.hash(&mut hash);
+                let mut named = 0;
+                for (tag, field) in tags.iter() {
+                    named ^= Self::named(tag, Self::fingerprint(field)?);
+                }
+                named.hash(&mut hash);
+            }
+            // A whole or empty component can also be spelled structurally. Let the
+            // semantic comparison handle it, qualifications, and alternate Or spellings.
+            Predicate::True | Predicate::False | Predicate::Qualified { .. } | Predicate::Or(_) => {
+                return None;
+            }
+        }
+        Some(hash.finish())
+    }
+
+    fn named(name: impl Hash, value: u64) -> u64 {
+        let mut hash = DefaultHasher::new();
+        name.hash(&mut hash);
+        value.hash(&mut hash);
+        hash.finish()
+    }
+
+    fn projections(arm: &Predicate) -> Option<Vec<u64>> {
+        let Predicate::Record(fields) = arm else {
+            return None;
+        };
+        if fields.is_empty() {
+            return None;
+        }
+        let mut whole = 0;
+        let mut parts = Vec::with_capacity(fields.len());
+        for (name, p) in fields {
+            let component = Self::named(name, Self::fingerprint(p)?);
+            whole ^= component;
+            parts.push(component ^ Self::named(name, 0));
+        }
+        // XOR removes the omitted component independent of map iteration order.
+        // Mixing its name back in keeps different projections in separate buckets.
+        for part in &mut parts {
+            *part ^= whole;
+        }
+        Some(parts)
+    }
+
+    fn add(&mut self, keys: Option<&[u64]>, slot: usize) {
+        if let Some(keys) = keys {
+            for key in keys {
+                self.slots.entry(*key).or_default().push(slot);
+            }
+        } else {
+            self.unindexed.push(slot);
+        }
+    }
+
+    fn remove(&mut self, arm: &Predicate, slot: usize) {
+        if let Some(keys) = Self::projections(arm) {
+            for key in keys {
+                if let std::collections::hash_map::Entry::Occupied(mut bucket) =
+                    self.slots.entry(key)
+                {
+                    bucket.get_mut().retain(|&s| s != slot);
+                    if bucket.get().is_empty() {
+                        bucket.remove();
+                    }
+                }
+            }
+        } else {
+            self.unindexed.retain(|&s| s != slot);
+        }
+    }
+
+    fn candidates(&self, keys: &[u64]) -> Vec<usize> {
+        let mut slots = self.unindexed.clone();
+        for key in keys {
+            if let Some(bucket) = self.slots.get(key) {
+                slots.extend(bucket);
+            }
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+}
+
 /// A union being normalized in input order. Unchanged arms came from a single
 /// normalized union, so only a new or clipped arm can join or cover one of them.
 #[derive(Default)]
@@ -152,24 +269,51 @@ struct NormalizingUnion {
     // in the same order as full normalization, including after a cascading merge.
     arms: Vec<Option<Predicate>>,
     changed: std::collections::BTreeSet<usize>,
+    buckets: Option<JoinBuckets>,
 }
 
 impl NormalizingUnion {
+    fn extend(&mut self, arms: impl Iterator<Item = (Predicate, bool)>) {
+        for (arm, changed) in arms {
+            match arm {
+                Predicate::Or(parts) => {
+                    for p in parts {
+                        self.insert(p, changed);
+                    }
+                }
+                p => self.insert(p, changed),
+            }
+        }
+    }
+
     fn insert(&mut self, mut arm: Predicate, mut changed: bool) {
         let mut slot = self.arms.len();
+        let mut keys;
         loop {
+            keys = self
+                .buckets
+                .as_ref()
+                .and_then(|_| JoinBuckets::projections(&arm));
             let try_join = |i: usize| Some((i, join(&arm, self.arms[i].as_ref()?)?));
-            let hit = if changed {
+            let hit = if let (Some(buckets), Some(keys)) = (&self.buckets, &keys) {
+                buckets.candidates(keys).into_iter().find_map(try_join)
+            } else if changed {
                 (0..self.arms.len()).find_map(try_join)
             } else {
                 self.changed.iter().copied().find_map(try_join)
             };
             let Some((i, merged)) = hit else { break };
+            if let Some(buckets) = &mut self.buckets {
+                buckets.remove(self.arms[i].as_ref().unwrap(), i);
+            }
             self.arms[i] = None;
             self.changed.remove(&i);
             slot = slot.min(i);
             arm = merged;
             changed = true;
+        }
+        if let Some(buckets) = &mut self.buckets {
+            buckets.add(keys.as_deref(), slot);
         }
         if slot == self.arms.len() {
             self.arms.push(Some(arm));
@@ -221,6 +365,47 @@ enum KeyOperation {
     Minus,
 }
 
+/// Field order and scalar kinds for comparing exact record points on one domain.
+struct PointFields<'a>(Vec<(&'a SmolStr, std::mem::Discriminant<Value>)>);
+
+impl<'a> PointFields<'a> {
+    fn of(arm: &'a Predicate) -> Option<Self> {
+        let Predicate::Record(schema) = arm else {
+            return None;
+        };
+        schema
+            .iter()
+            .map(|(name, p)| Some((name, std::mem::discriminant(p.single_key_value()?))))
+            .collect::<Option<_>>()
+            .map(Self)
+    }
+
+    fn key<'b>(&self, arm: &'b Predicate) -> Option<Vec<&'b Value>> {
+        let Predicate::Record(record) = arm else {
+            return None;
+        };
+        if record.len() != self.0.len() {
+            return None;
+        }
+        self.0
+            .iter()
+            .map(|(name, kind)| {
+                let value = record.get(*name)?.single_key_value()?;
+                (std::mem::discriminant(value) == *kind).then_some(value)
+            })
+            .collect()
+    }
+
+    fn distinct_in(arms: &[Predicate]) -> bool {
+        let Some(fields) = arms.first().and_then(PointFields::of) else {
+            return false;
+        };
+        let mut keys = HashSet::with_capacity(arms.len());
+        arms.iter()
+            .all(|p| fields.key(p).is_some_and(|key| keys.insert(key)))
+    }
+}
+
 /// Try set membership when the operands enumerate individual record keys.
 fn record_key_operation<'a>(
     left: &'a Predicate,
@@ -239,27 +424,8 @@ fn record_key_operation<'a>(
     } else {
         right
     };
-    let Record(schema) = sample.first()? else {
-        return None;
-    };
-    // Use the same field order on both sides, independent of the maps' iteration order.
-    let fields: Vec<_> = schema
-        .iter()
-        .map(|(name, p)| Some((name, std::mem::discriminant(p.single_key_value()?))))
-        .collect::<Option<_>>()?;
-    let key = |arm: &'a Predicate| -> Option<Vec<&'a Value>> {
-        let Record(record) = arm else { return None };
-        if record.len() != fields.len() {
-            return None;
-        }
-        fields
-            .iter()
-            .map(|(name, kind)| {
-                let value = record.get(*name)?.single_key_value()?;
-                (std::mem::discriminant(value) == *kind).then_some(value)
-            })
-            .collect()
-    };
+    let fields = PointFields::of(sample.first()?)?;
+    let key = |p: &'a Predicate| fields.key(p);
 
     match op {
         KeyOperation::Union => {
@@ -272,14 +438,14 @@ fn record_key_operation<'a>(
             }
             // Two different points can merge exactly when dropping one field makes them
             // equal. If any can merge, give normalization the surviving points in input order.
-            let mergeable = (0..fields.len()).any(|i| {
+            let mergeable = (0..fields.0.len()).any(|i| {
                 let mut projections = HashSet::with_capacity(keys.len());
                 keys.iter()
                     .any(|k| !projections.insert((&k[..i], &k[i + 1..])))
             });
             let kept = arms.into_iter().cloned().collect();
             Some(if mergeable {
-                Predicate::union_disjoint_arms(kept)
+                Predicate::normalize_batch(kept, true)
             } else {
                 Predicate::from_normalized_arms(kept)
             })
@@ -440,12 +606,37 @@ impl Predicate {
         }
     }
 
-    fn union_disjoint_arms(arms: Vec<Predicate>) -> Predicate {
+    fn normalize_batch(arms: Vec<Predicate>, disjoint: bool) -> Predicate {
+        // For small unions a direct scan is cheaper. Only enable the index for a
+        // batch of records on one schema; other shapes keep their usual join rules.
+        let indexed = arms.len() >= 8
+            && matches!(arms.first(), Some(Predicate::Record(schema))
+            if arms.iter().all(|p| matches!(p, Predicate::Record(fields)
+                if fields.len() == schema.len() && schema.keys().all(|k| fields.contains_key(k)))));
+        // A batch of distinct exact points stays disjoint through every join, even
+        // when it came through flatten_or without a column's disjointness guarantee.
+        let disjoint = disjoint || (indexed && PointFields::distinct_in(&arms));
         let mut union = NormalizingUnion::default();
         for arm in arms {
-            union.insert(arm, true);
+            // A large batch can still collapse into one arm throughout (for
+            // example, distinct customers with the same order). Keep scanning
+            // until there are enough actual slots to justify constructing the index.
+            if indexed && union.buckets.is_none() && union.arms.len() >= 8 {
+                let mut buckets = JoinBuckets::default();
+                for (i, p) in union.arms.iter().enumerate() {
+                    if let Some(p) = p {
+                        buckets.add(JoinBuckets::projections(p).as_deref(), i);
+                    }
+                }
+                union.buckets = Some(buckets);
+            }
+            union.extend(std::iter::once((arm, true)));
         }
-        Self::from_normalized_arms(union.arms.into_iter().flatten().collect())
+        if disjoint {
+            Self::from_normalized_arms(union.arms.into_iter().flatten().collect())
+        } else {
+            union.finish()
+        }
     }
 
     /// The scalar value of a point. A half-bounded interval can also be the
@@ -476,21 +667,12 @@ impl Predicate {
     /// one to avoid gratuitous wrapping.
     pub fn flatten_or(arms: Vec<Predicate>) -> Predicate {
         assert!(!arms.is_empty(), "flatten_or called with no arms");
-        Self::normalize_changes(arms.into_iter().map(|arm| (arm, true)))
+        Self::normalize_batch(arms, false)
     }
 
     fn normalize_changes(arms: impl Iterator<Item = (Predicate, bool)>) -> Predicate {
         let mut union = NormalizingUnion::default();
-        for (arm, changed) in arms {
-            match arm {
-                Predicate::Or(parts) => {
-                    for part in parts {
-                        union.insert(part, changed);
-                    }
-                }
-                other => union.insert(other, changed),
-            }
-        }
+        union.extend(arms);
         union.finish()
     }
 
@@ -1636,7 +1818,7 @@ impl Predicate {
                         )
                     })
                     .collect();
-                Predicate::union_disjoint_arms(arms)
+                Predicate::normalize_batch(arms, true)
             }
             // Union domains: build one predicate per variant, tracking tags separately.
             Tile::Union(arms) => {
@@ -3134,6 +3316,49 @@ mod tests {
             ),
         ]));
         assert_eq!(grouped, expected);
+    }
+
+    #[test]
+    fn bucketed_record_joins_match_the_scan_with_collisions_cascades_and_coverage() {
+        let row = |xs: &[u64], ys: &[u64]| {
+            record_pred(&[("x", uint_intervals(xs)), ("y", uint_intervals(ys))])
+        };
+        let mut arms: Vec<_> = (50..58).map(|i| row(&[i], &[i])).collect();
+        arms.extend([
+            row(&[1, 3, 5], &[10]),
+            row(&[1, 5], &[20]), // Same bounds, different interior.
+            row(&[1, 3, 5], &[20]),
+            row(&[1, 5], &[10]),
+            row(&[7], &[10, 20]),
+            row(&[8], &[30]),
+            row(&[9], &[40]),
+            row(&[10], &[50]),
+            row(&[1], &[10]), // Already covered by a wider rectangle.
+        ]);
+        for offset in 0..arms.len() {
+            let mut input = arms.clone();
+            input.rotate_left(offset);
+            let mut scan = NormalizingUnion::default();
+            scan.extend(input.iter().cloned().map(|p| (p, true)));
+            assert_eq!(Predicate::flatten_or(input), scan.finish());
+        }
+    }
+
+    #[test]
+    fn indexed_and_unindexed_records_can_join_in_either_order() {
+        let simple = uint_intervals(&[1, 3]);
+        let same = Predicate::Or(vec![simple.clone()]);
+        let arm = |x, y| record_pred(&[("x", x), ("y", uint_intervals(&[y]))]);
+        // A nested Or needs semantic region comparison. Even if its peer is indexed,
+        // probing either arm must consider the other.
+        let mut arms: Vec<_> = (0..8).map(|i| arm(uint_intervals(&[i + 10]), i)).collect();
+        arms.extend([arm(simple, 10), arm(same, 11)]);
+        for _ in 0..2 {
+            let mut scan = NormalizingUnion::default();
+            scan.extend(arms.iter().cloned().map(|p| (p, true)));
+            assert_eq!(Predicate::flatten_or(arms.clone()), scan.finish());
+            arms.swap(8, 9);
+        }
     }
 
     #[test]
