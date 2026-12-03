@@ -1704,6 +1704,13 @@ impl MemoProducer {
     /// The cache cut to `projection`: it holds whatever was read, which can be more than the
     /// pull asks for.
     fn answer(&self, projection: &Projection) -> Tile {
+        if let Projection::Keys { level, keys } = projection {
+            return self
+                .cached_tile
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .restricted_to_paths(*level, keys);
+        }
         let mut tile = self
             .cached_tile
             .read()

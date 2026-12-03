@@ -1488,46 +1488,107 @@ impl Tile {
     ///
     /// For a tile with no collection at `level`.
     pub fn restrict_to_paths(&mut self, level: CurryLevel, keys: &Predicate) {
+        if let Some(selected) = self.select_path_keys(level, keys) {
+            *self = selected;
+        }
+        self.restrict_statements(level, keys);
+    }
+
+    /// The same restriction starting from a borrowed tile. A cache can copy just the
+    /// selected rows and keep the original available for another reader.
+    pub(crate) fn restricted_to_paths(&self, level: CurryLevel, keys: &Predicate) -> Tile {
+        let mut answer = self
+            .select_path_keys(level, keys)
+            .unwrap_or_else(|| self.clone());
+        answer.restrict_statements(level, keys);
+        answer
+    }
+
+    fn restrict_statements(&mut self, level: CurryLevel, keys: &Predicate) {
         self.state_derived();
-        let Tile::DataFunction { domain, .. } = self.values_at_level_above(level) else {
-            panic!("only a collection has keys to restrict at {level}, got {self:?}")
+        let whole = if level == CurryLevel::OUTERMOST {
+            Vec::new()
+        } else {
+            whole_above(level, keys)
         };
-        if level == CurryLevel::OUTERMOST {
-            let mask: Vec<bool> = (0..domain.len())
-                .map(|key| keys.contains(&domain.index_at(key)))
-                .collect();
-            if !mask.iter().all(|kept| *kept) {
-                self.retain_keys(&mask);
-            }
-            cut_statements(self, 0, 0, keys, &[], Predicate::False);
-            return;
-        }
-        let through: Vec<Predicate> = (0..level.index())
-            .map(|above| through_at(keys, level, CurryLevel::new(above)))
-            .collect();
-        let whole = whole_above(level, keys);
-        let admitted = |path: &[Value]| match path.len() - 1 {
-            at if at == level.index() => keys.contains_path(path),
-            above => through[above].contains_path(path),
-        };
-        let mut all_kept = true;
-        for depth in 0..=level.index() {
-            let paths = self.paths_at(CurryLevel::new(depth));
-            all_kept &= paths.iter().all(|path| admitted(path));
-        }
-        if !all_kept {
-            self.retain_paths(level, &admitted);
-        }
         cut_statements(self, 0, level.index(), keys, &whole, Predicate::False);
     }
 
-    /// The tile holding `level`'s keys: this one at the outermost level, and the values of the
-    /// level above beneath it.
-    fn values_at_level_above(&self, level: CurryLevel) -> &Tile {
-        match level.enclosing() {
-            None => self,
-            Some(above) => self.values_at(above),
+    /// A replacement only when a row or key is removed. Walk each kept parent's own run,
+    /// so identical child keys under different parents stay distinct.
+    fn select_path_keys(&self, level: CurryLevel, keys: &Predicate) -> Option<Tile> {
+        let mut levels: Vec<_> = (0..level.index())
+            .map(|depth| through_at(keys, level, CurryLevel::new(depth)))
+            .collect();
+        levels.push(keys.clone());
+        let parents = (0..self.rows())
+            .map(|row| (row, Vec::new()))
+            .collect::<Vec<_>>();
+        self.select_path_runs(&parents, &levels)
+    }
+
+    fn select_path_runs(
+        &self,
+        parents: &[(usize, Vec<Value>)],
+        levels: &[Predicate],
+    ) -> Option<Tile> {
+        let Tile::DataFunction {
+            row_starts,
+            domain,
+            codomain,
+            domain_predicate,
+            deleted,
+            keys_follow_beneath,
+        } = self
+        else {
+            panic!("only a collection has key runs to restrict")
+        };
+        let mut starts = Vec::with_capacity(parents.len());
+        let mut picked = Vec::new();
+        let mut children = Vec::new();
+        for (row, path) in parents {
+            starts.push(picked.len());
+            let (start, end) = self.row_run(*row);
+            let first = picked.len();
+            let local;
+            let predicate = match &levels[0] {
+                qualified @ (Predicate::Qualified { .. } | Predicate::Or(_)) => {
+                    local = qualified.within(path, 0);
+                    &local
+                }
+                plain => plain,
+            };
+            select_run(domain, start..end, predicate, &mut picked);
+            if levels.len() > 1 {
+                children.extend(picked[first..].iter().map(|&index| {
+                    let mut child = path.clone();
+                    child.push(domain.index_at(index));
+                    (index, child)
+                }));
+            }
         }
+        let same = parents.len() == row_starts.len() && picked.len() == domain.len();
+        let below = if levels.len() > 1 {
+            codomain.select_path_runs(&children, &levels[1..])
+        } else {
+            None
+        };
+        if same && below.is_none() {
+            return None;
+        }
+        let moved = picked
+            .iter()
+            .enumerate()
+            .filter_map(|(to, &from)| deleted.contains(from).then_some(to))
+            .collect();
+        Some(Tile::DataFunction {
+            row_starts: starts,
+            domain: Box::new(domain.select_indices(picked.iter().copied(), picked.len())),
+            codomain: Box::new(below.unwrap_or_else(|| codomain.select_rows(&picked))),
+            domain_predicate: domain_predicate.clone(),
+            deleted: moved,
+            keys_follow_beneath: *keys_follow_beneath,
+        })
     }
 
     /// Whether this tile holds only what `projection` names, or why it does not.
@@ -1999,6 +2060,49 @@ fn names_a_key_of(keys: &Predicate, tiling: &Tiling) -> bool {
             .any(|tag| keys.under_tag(tag).is_none_or(|under| !under.is_false())),
         _ => !keys.is_false(),
     }
+}
+
+/// Keys within a group are unique but may arrive in any order.
+fn select_run(
+    domain: &Tile,
+    run: std::ops::Range<usize>,
+    keys: &Predicate,
+    picked: &mut Vec<usize>,
+) {
+    if keys.is_false() {
+        return;
+    }
+    if keys.is_true() {
+        picked.extend(run);
+    } else if let (Tile::Scalar(crate::interpreter::ColumnValue::UInts(column)), Some(range)) =
+        (domain, keys.as_uint_range())
+    {
+        let group = &column[run.clone()];
+        if let Some(span) = dense_interval(group, &range) {
+            picked.extend(run.start + span.start..run.start + span.end);
+        } else {
+            picked.extend(run.filter(|&index| range.contains(&column[index])));
+        }
+    } else {
+        picked.extend(run.filter(|&index| keys.contains(&domain.index_at(index))));
+    }
+}
+
+/// Try the offset the interval would occupy in a dense run. Verifying every candidate
+/// makes this exact even for reordered or sparse runs: the keys are unique within this
+/// group, and this many distinct keys in the interval exhaust it.
+fn dense_interval(
+    group: &[u64],
+    range: &std::ops::RangeInclusive<u64>,
+) -> Option<std::ops::Range<usize>> {
+    let len = usize::try_from(range.end().checked_sub(*range.start())?.checked_add(1)?).ok()?;
+    let start = usize::try_from(range.start().checked_sub(*group.first()?)?).ok()?;
+    let end = start.checked_add(len)?;
+    group
+        .get(start..end)?
+        .iter()
+        .all(|key| range.contains(key))
+        .then_some(start..end)
 }
 
 /// Cut what `tile` and the levels beneath it state to the paths of `level` that `keys` admits
@@ -2850,6 +2954,71 @@ mod tests {
             panic!("ints beneath two levels: {live:?}")
         };
         paths.into_iter().zip(values.iter().copied()).collect()
+    }
+
+    #[test]
+    fn a_path_read_matches_filtering_in_delivery_order_including_empty_and_deleted_groups() {
+        let input = Tile::data_function(
+            Tile::from_uints(vec![9, 7, 5]),
+            Box::new(Tile::grouped(
+                vec![0, 3, 6],
+                Tile::from_uints(vec![2, 4, 3, 4, 8, 2]),
+                Box::new(Tile::from_uints(vec![92, 94, 93, 74, 78, 72])),
+                Predicate::True,
+                [3].into_iter().collect(),
+            )),
+            Predicate::False,
+            [1].into_iter().collect(),
+        );
+        let level = CurryLevel::new(1);
+        for keys in [
+            positions(2, 4),
+            under(key(7), positions(2, 4)).union(&under(key(5), key(8))),
+            key(u64::MAX),
+            Predicate::True,
+        ] {
+            let through = through_at(&keys, level, CurryLevel::OUTERMOST);
+            let mut expected = input.clone();
+            expected.state_derived();
+            expected.retain_paths(level, &|path| match path.len() {
+                1 => through.contains_path(path),
+                _ => keys.contains_path(path),
+            });
+            cut_statements(
+                &mut expected,
+                0,
+                1,
+                &keys,
+                &whole_above(level, &keys),
+                Predicate::False,
+            );
+            assert_eq!(input.restricted_to_paths(level, &keys), expected);
+            let mut owned = input.clone();
+            owned.restrict_to_paths(level, &keys);
+            assert_eq!(owned, expected);
+        }
+    }
+
+    #[test]
+    fn an_integer_range_never_assumes_unchecked_keys_are_sorted() {
+        for column in [vec![0, 1, 3, 2, 4], vec![0, 1, 4, 2, 3], vec![3, 8, 2]] {
+            let input = Tile::data_function(
+                Tile::from_uints(column.clone()),
+                Box::new(Tile::from_uints(column.clone())),
+                Predicate::True,
+                BitSet::new(),
+            );
+            let answer = input.restricted_to_paths(CurryLevel::OUTERMOST, &positions(2, 3));
+            let expected: Vec<_> = column.into_iter().filter(|x| (2..=3).contains(x)).collect();
+            let Tile::DataFunction {
+                domain, codomain, ..
+            } = answer
+            else {
+                unreachable!()
+            };
+            assert_eq!(*domain, Tile::from_uints(expected));
+            assert_eq!(domain, codomain);
+        }
     }
 
     /// A cut at level 1 keeps the admitted paths and the keys they run through. What a level
