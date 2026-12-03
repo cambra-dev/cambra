@@ -48,6 +48,8 @@ macro_rules! primitives {
             EncodingUrlDecode, "std::encoding", "url_decode", url_decode(s: String) -> Option(String);
             EncodingHtmlEscape, "std::encoding", "html_escape", html_escape(s: String) -> Base(String);
             EncodingJsonQuote, "std::encoding", "json_quote", json_quote(s: String) -> Base(String);
+            HttpPath, "std::http", "path", path_owned(target: String) -> Base(String);
+            HttpFormField, "std::http", "form_field", form_field(form: String, name: String) -> Option(String);
         }
     };
 }
@@ -532,6 +534,46 @@ pub mod row {
     pub fn json_quote(s: &str) -> SmolStr {
         SmolStr::from(serde_json::to_string(s).expect("a string serializes as JSON"))
     }
+
+    /// The path of the request target `target`, the path before the HTTP server normalizes it to
+    /// find a route (`crate::interpreter::http_server`): the part before the first
+    /// `?`. Of an absolute-form target, `scheme://authority/path` (RFC 9112, section 3.2.2), it is
+    /// the part from the first `/` after the authority, or `/` where there is none. Percent-encodings
+    /// stay as they are. Python's `urllib.parse.urlsplit(target).path` also takes `#` to begin a
+    /// fragment, which no request target holds, and reads a target beginning with `//` as an
+    /// authority, where a request target's path may begin with an empty segment.
+    pub fn path(target: &str) -> &str {
+        let before_query = target.split('?').next().unwrap_or_default();
+        match before_query.split_once("://") {
+            Some((scheme, rest)) if !scheme.contains('/') => {
+                rest.find('/').map_or("/", |slash| &rest[slash..])
+            }
+            _ => before_query,
+        }
+    }
+
+    /// The value of the first field of `form` whose name is `name`, as Python's
+    /// `urllib.parse.parse_qsl(form, keep_blank_values=True)` lists the fields; `None` where no
+    /// field's name is `name`, or that field's value is not UTF-8. `form` is
+    /// `application/x-www-form-urlencoded`: fields separated by `&`, each a name, then `=` and a
+    /// value, with each `+` standing for a space. An empty field is skipped, and a field with no
+    /// `=` has the empty value. Names and values are decoded as [`url_decode`] decodes after the
+    /// `+`s are read, so a name that is not UTF-8 names no field. Python's `parse_qsl` replaces
+    /// bytes that are not UTF-8 with U+FFFD instead.
+    pub fn form_field(form: &str, name: &str) -> Option<SmolStr> {
+        let decode = |part: &str| url_decode(&part.replace('+', " "));
+        let (_, value) = form
+            .split('&')
+            .filter(|field| !field.is_empty())
+            .map(|field| field.split_once('=').unwrap_or((field, "")))
+            .find(|(field_name, _)| decode(field_name).as_deref() == Some(name))?;
+        decode(value)
+    }
+
+    /// The request path as a string value.
+    pub fn path_owned(target: &str) -> SmolStr {
+        SmolStr::from(path(target))
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +861,32 @@ mod tests {
             json_quote("\u{0}\u{1f}\u{7f}é🙂"),
             "\"\\u0000\\u001f\u{7f}é🙂\""
         );
+    }
+
+    #[test]
+    fn a_target_path_drops_the_query_and_an_absolute_form_authority() {
+        assert_eq!(path("/items?id=7"), "/items");
+        assert_eq!(path("/a%20b"), "/a%20b");
+        assert_eq!(path("/p?a?b"), "/p");
+        assert_eq!(path("//host/p?q=1"), "//host/p");
+        assert_eq!(path("http://example.com/greet?x=1"), "/greet");
+        assert_eq!(path("http://example.com"), "/");
+        assert_eq!(path("http://example.com?x"), "/");
+    }
+
+    #[test]
+    fn a_form_field_is_the_first_of_its_name() {
+        let field = |form, name| form_field(form, name).map(|v| v.to_string());
+        assert_eq!(field("a=1&b=2&a=3", "a").as_deref(), Some("1"));
+        assert_eq!(field("a=1&b=2", "c"), None);
+        // A field without `=` has the empty value, and empty fields are skipped.
+        assert_eq!(field("&&flag&", "flag").as_deref(), Some(""));
+        assert_eq!(field("=x", "").as_deref(), Some("x"));
+        // `+` is a space and `%2B` a plus, in names and values; the first `=` splits.
+        assert_eq!(field("a+b=c+d", "a b").as_deref(), Some("c d"));
+        assert_eq!(field("a%2Bb=1%2B1=2", "a+b").as_deref(), Some("1+1=2"));
+        assert_eq!(field("x=%zz", "x").as_deref(), Some("%zz"));
+        // A lone 0xe9 byte, which is not UTF-8.
+        assert_eq!(field("x=%e9", "x"), None);
     }
 }

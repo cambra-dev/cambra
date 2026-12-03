@@ -1,4 +1,5 @@
-# HTTP request and response values and pure response helpers.
+# HTTP request and response values, pure response helpers, and readers of a request target's path
+# and query parameters and of a form's fields.
 # Import this module for its types. Run std::http::serve for each route.
 # Bodies are UTF-8 Strings; header lists retain their order and repeated names.
 # Sending validates field syntax and reserves framing headers for the transport.
@@ -6,6 +7,9 @@
 #     import std::http
 #     reply = http::ok_text("hello")
 # Status: implemented.
+
+import std use Option
+import std::string
 
 pub type Header:
     new(name: String, value: String)
@@ -59,3 +63,33 @@ pub def ok_text(body: String) => Response:
 # A successful UTF-8 HTML response.
 pub def ok_html(body: String) => Response:
     Response::new(200, box([Header::new("Content-Type", "text/html; charset=utf-8")]), body)
+
+# Returns the path of a request target, the path before the HTTP server normalizes it to find a
+# route: the part before its first `?`, without an absolute-form target's scheme and authority.
+# `path("/items?id=7")` is `"/items"`, and `path("http://example.com/items")` is `"/items"`.
+# Percent-encodings stay as they are.
+@Builtin
+pub def path(target: String) => String
+
+# The query of a request target, the part after its first `?`, and the empty string where it has
+# none.
+def query(target: String) => String:
+    after = string::find(target, "?").unwrap_or(string::len(target)) + 1
+    string::slice(target, after, string::len(target))
+
+# Returns `Option::some` of the value of the first field named `name` in `form`, and `Option::none`
+# where no field has that name, or that field's value is not UTF-8. `form` is a form body,
+# `application/x-www-form-urlencoded`: fields separated by `&`, each a name, `=` and a value,
+# percent-encoded with `+` for a space. Empty fields and fields whose decoded name is not UTF-8
+# are skipped. A malformed percent escape stays literal. A field without `=` has the empty
+# value; only the first matching field is read, even if its value is invalid UTF-8:
+# `form_field("q=a+b&flag", "q")` is `Option::some("a b")`, and `form_field("q=a+b&flag", "flag")`
+# is `Option::some("")`.
+@Builtin
+pub def form_field(form: String, name: String) => Option(String)
+
+# Returns `Option::some` of the value of the first query parameter named `name` in a request
+# target, decoded as `form_field` decodes a field, and `Option::none` where there is none:
+# `query_param("/items?id=7&q=a+b", "q")` is `Option::some("a b")`.
+pub def query_param(target: String, name: String) => Option(String):
+    form_field(query(target), name)
