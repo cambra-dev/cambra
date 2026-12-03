@@ -1757,7 +1757,7 @@ impl Copied for Type {
             home: (),
             // Rescoped to the use ([`FreshenCache::copied_telescope`]).
             telescope: (),
-            // A barrier variable's copy is one, under the copies of its opaque binders, below.
+            // A barrier variable's copy is one, under the same opaque binders, below.
             opaque: (),
             // Freshened in `copy_recorded`, lower, upper and type kinds.
             bounds: (),
