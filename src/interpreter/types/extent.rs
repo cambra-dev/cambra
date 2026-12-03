@@ -12,8 +12,6 @@ use crate::ccl::TagMap;
 use crate::interpreter::{HasDifference, Predicate, Tile};
 use crate::util::fmt_record;
 
-use super::ColumnValue;
-
 /// An Extent represents the set of values a term can take on (its type).
 /// Each operator has an extent that corresponds exactly to its type.
 #[derive(Clone)]
@@ -355,7 +353,7 @@ pub type FieldPath = Vec<SmolStr>;
 /// component 𝑛 is the leaf at `paths[𝑛]`. This is
 /// [`DataSourceDomainExtentImpl::get_fields`] over a source's `get`. The paths are distinct and
 /// none lies inside another, since a leaf is moved out once.
-pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnValue {
+pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
     if paths.is_empty() {
         return values;
     }
@@ -363,14 +361,14 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
         let (last, steps) = path.split_last().expect("a path names at least one field");
         let mut column = &mut values;
         for field in steps {
-            let ColumnValue::Records(record) = column else {
+            let Tile::Record { fields: record, .. } = column else {
                 panic!("cannot step to field {field} of source values {column:?}")
             };
             column = record
                 .get_mut(field)
                 .unwrap_or_else(|| panic!("the source's values have no field {field}"));
         }
-        let ColumnValue::Records(record) = column else {
+        let Tile::Record { fields: record, .. } = column else {
             panic!("cannot step to field {last} of source values {column:?}")
         };
         record.remove(last).unwrap_or_else(|| {
@@ -379,7 +377,7 @@ pub fn project_leaves(mut values: ColumnValue, paths: &[FieldPath]) -> ColumnVal
     };
     match paths {
         [path] => take(path),
-        paths => ColumnValue::Records(
+        paths => Tile::record(
             paths
                 .iter()
                 .enumerate()
@@ -404,18 +402,18 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     fn morsels(&self, region: &Predicate, _rows: usize) -> Vec<Predicate> {
         vec![region.clone()]
     }
-    /// Returns the current set of domain elements as a ColumnValue, according to the stored
+    /// Returns the current set of domain elements as a Tile, according to the stored
     /// obsolete predicate of the producer.
-    fn get_elements(&self, producer: &str) -> ColumnValue;
+    fn get_elements(&self, producer: &str) -> Tile;
     /// Returns the [`Extent`] of each individual domain element.
-    /// Used to construct a typed empty [`ColumnValue`] when the domain is empty.
+    /// Used to construct a typed empty [`Tile`] when the domain is empty.
     fn element_extent(&self) -> Extent;
     /// Returns the output value for a given domain key.
     ///
     /// Used by [`crate::interpreter::tile_operators::MapResultWithSource`] to map each domain
     /// element to its corresponding output value when building a
     /// `DataFunction { domain, codomain: Scalar(output_values) }` tile.
-    fn get(&self, keys: ColumnValue) -> ColumnValue;
+    fn get(&self, keys: Tile) -> Tile;
     /// Returns the leaves at `paths` of the output value of each domain key, for a source whose
     /// values are records. A path is the field names to step through nested records.
     ///
@@ -427,7 +425,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// overrides this method to read the leaves alone, where the default builds the whole
     /// record of every key and moves the leaves out of it. Used by
     /// [`crate::interpreter::tile_operators::MapResultWithSource`] for a projected source read.
-    fn get_fields(&self, keys: ColumnValue, paths: &[FieldPath]) -> ColumnValue {
+    fn get_fields(&self, keys: Tile, paths: &[FieldPath]) -> Tile {
         project_leaves(self.get(keys), paths)
     }
     /// Returns the [`Extent`] of each output value produced by this source.

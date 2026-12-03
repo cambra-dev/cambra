@@ -3644,13 +3644,88 @@ fn drive_live(
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case(1)]
+    #[case(4)]
+    fn a_reopened_fanout_skips_a_released_operand_and_finishes(#[case] workers: usize) {
+        use crate::interpreter::tile_operators::{
+            Constant, FanOut, MapResult, TileOperator, test_helpers::ReadInPipeline,
+        };
+        use crate::interpreter::{ArithmeticKind, BinOpKind, FunctionDef, SubscribeContext};
+
+        let int = Extent::Base(BaseType::Int);
+        let pair = Tiling::tuple(&[Tiling::cells(int.clone()), Tiling::cells(int.clone())]);
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), pair.clone());
+        let data = Tile::data_function(
+            Tile::from_uints(vec![7, 8]),
+            Box::new(Tile::tuple(vec![
+                Tile::from_ints(vec![2, 20]),
+                Tile::from_ints(vec![3, 30]),
+            ])),
+            Predicate::True,
+            Default::default(),
+        );
+        let fan = FanOut::new(Arc::new(Constant::collection(data, tiling.clone())));
+        let mut cx = SubscribeContext::new();
+        let mut first = fan
+            .slot()
+            .subscribe(tiling.universal_guard(), Box::new(|| {}), &mut cx);
+        first.read_in_pipeline(tiling.universal_guard());
+        let left_at_seven = Projection::within(
+            CurryLevel::OUTERMOST,
+            Predicate::point(Value::UInt(7)),
+            Projection::of_field("_0", Projection::Everything),
+        );
+        first.release(left_at_seven.guard(&tiling));
+        drop(first);
+        fan.reopen();
+
+        let add = Arc::new(Constant::new(
+            Value::ComputableFunction(FunctionDef::BinOp(BinOpKind::Arithmetic(
+                ArithmeticKind::Add,
+            ))),
+            Extent::Function {
+                domain: Box::new(pair.extent()),
+                codomain: Box::new(int),
+            },
+        ));
+        let sum = Arc::new(MapResult::new_at(fan.slot(), add, CurryLevel::new(1)));
+        let (entry, placement) = Entry::unplaced(sum.tiling().clone());
+        let guard = sum.tiling().universal_guard();
+        let producer = sum.subscribe(guard, Box::new(entry), &mut cx);
+        fan.settle_handover();
+
+        let sink = Arc::new(Collected::default());
+        let target: RunTarget = (
+            Arc::new(RwLock::new(Some(producer))),
+            sink.clone(),
+            TargetEntry::Main(placement),
+        );
+        assert!(matches!(
+            run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
+            Ended::Done(_)
+        ));
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = sink.take().unwrap()
+        else {
+            panic!("expected a keyed sum")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![8]));
+        assert_eq!(*codomain, Tile::from_ints(vec![50]));
+        assert!(domain_predicate.is_true());
+    }
+
     #[test]
     fn overlapping_startup_arrivals_preserve_each_readers_regular_morsels() {
         use intervalsets::{Interval, IntervalSet};
 
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 6))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let keys = |values: &[u64]| {
             TileGuard::Function(FunctionGuard::Domain(
@@ -3791,7 +3866,7 @@ mod tests {
 
         let source = PipelineId(0);
         let sink = PipelineId(1);
-        let tiling = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let tile = Tile::Scalar(ColumnValue::Ints(vec![42]));
         let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);

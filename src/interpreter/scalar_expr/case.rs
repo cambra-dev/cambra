@@ -7,6 +7,7 @@
 //! is in `parse/join.rs`; the design is in `src/interpreter/design-operators.md`, "Conditional
 //! programs".
 
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 
 use std::collections::HashMap;
@@ -36,7 +37,7 @@ pub(super) struct CaseBuffers {
     left: Vec<RowIndex>,
     arms: Vec<ArmBuffers>,
     /// The merged block that `Scratch::append_case_block` copies into its program's result.
-    pub(super) merged: Option<ColumnValue>,
+    pub(super) merged: Option<Tile>,
 }
 
 /// One arm's buffers: its gate's input, program buffers and result, then its body's.
@@ -48,12 +49,12 @@ struct ArmBuffers {
     slots: Vec<RowIndex>,
     /// Whether this arm took a row of the current block.
     ran: bool,
-    gate_input: Option<ColumnValue>,
+    gate_input: Option<Tile>,
     gate: Buffers,
-    holds: Option<ColumnValue>,
-    input: Option<ColumnValue>,
+    holds: Option<Tile>,
+    input: Option<Tile>,
     body: Buffers,
-    result: Option<ColumnValue>,
+    result: Option<Tile>,
 }
 
 /// A set of rows of a block: every row, without listing them, or the positions listed. A `Holds`
@@ -93,10 +94,10 @@ impl Rows {
 /// The empty column of a `Case`'s result type, which finding a program's empty columns reads
 /// instead of evaluating an arm.
 ///
-/// `ColumnValue` has no `Hash`, so a shape hashes as nothing; `Eq` still compares it, which keeps
+/// `Tile` has no `Hash`, so a shape hashes as nothing; `Eq` still compares it, which keeps
 /// equal values hashing equally.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Shape(pub(super) ColumnValue);
+pub(super) struct Shape(pub(super) Tile);
 
 impl std::hash::Hash for Shape {
     fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
@@ -153,10 +154,10 @@ pub(super) enum Captured<'a> {
     /// The block's values, read through a view.
     View(ColumnView<'a>),
     /// The rows `offset..offset + len` of a column with no view, `len` being the block's.
-    Column(&'a ColumnValue, usize),
+    Column(&'a Tile, usize),
     /// A column built for the block: the result of a `Case` that constructs, its union rows
     /// numbered from the block's first.
-    Owned(ColumnValue),
+    Owned(Tile),
 }
 
 impl CaseFn {
@@ -180,7 +181,7 @@ impl CaseFn {
         captures: &[(SmolStr, Captured)],
         len: usize,
         buffers: &mut CaseBuffers,
-        out: &mut ColumnValue,
+        out: &mut Tile,
     ) {
         debug_assert!(out.is_empty(), "a `CaseFn` writes an empty column");
         if len == 0 {
@@ -232,7 +233,7 @@ impl CaseFn {
                         Some(view) => Some(view.select(slots).expect("a column's view is a slice")),
                         None => {
                             let copied = values.select_indices(slots.iter().copied(), slots.len());
-                            let ColumnValue::Records(fields) = &mut *input else {
+                            let Tile::Record { fields, .. } = &mut *input else {
                                 unreachable!("a `CaseFn`'s input is a record column")
                             };
                             fields.insert(PAYLOAD.into(), copied);
@@ -250,7 +251,7 @@ impl CaseFn {
             arm.body.eval_into(input, selection, body, result);
         }
         debug_assert!(rest.is_empty(), "the arms' gates split the rows");
-        let parts: Vec<(&ColumnValue, &[RowIndex])> = arms
+        let parts: Vec<(&Tile, &[RowIndex])> = arms
             .iter()
             .filter(|arm| arm.ran)
             .map(|arm| {
@@ -265,10 +266,7 @@ impl CaseFn {
 }
 
 /// The column in `kept`, cleared, or on its first use the column that `empty` makes.
-fn cleared(
-    kept: &mut Option<ColumnValue>,
-    empty: impl FnOnce() -> ColumnValue,
-) -> &mut ColumnValue {
+fn cleared(kept: &mut Option<Tile>, empty: impl FnOnce() -> Tile) -> &mut Tile {
     match kept {
         Some(column) => {
             column.clear();
@@ -291,7 +289,7 @@ impl CaseArm {
         rest: &mut Rows,
         left: &mut Vec<RowIndex>,
         buffers: &mut ArmBuffers,
-    ) -> Option<&'a ColumnValue> {
+    ) -> Option<&'a Tile> {
         let ArmBuffers {
             taken,
             slots,
@@ -321,7 +319,7 @@ impl CaseArm {
                 };
                 let holds = cleared(holds, || program.empty_result(input, selection, gate));
                 program.eval_into(input, selection, gate, holds);
-                let ColumnValue::Bools(holds) = holds else {
+                let Tile::Scalar(ColumnValue::Bools(holds)) = holds else {
                     unreachable!("a gate yields a `Bool` column, got {holds:?}")
                 };
                 debug_assert_eq!(
@@ -352,7 +350,7 @@ impl CaseArm {
                     Captured::Owned(column) => (column, 0),
                     Captured::View(_) => unreachable!("a union has no view"),
                 };
-                let ColumnValue::Union(arms) = union else {
+                let Tile::Scalar(ColumnValue::Union(arms)) = union else {
                     unreachable!("a `Tag` gate reads a union column, got {union:?}")
                 };
                 let arm = arms.get(tag)?;
@@ -402,10 +400,10 @@ fn gather_into<'k>(
     reads: &[SmolStr],
     positions: Option<&[RowIndex]>,
     len: usize,
-    kept: &'k mut Option<ColumnValue>,
-) -> &'k mut ColumnValue {
+    kept: &'k mut Option<Tile>,
+) -> &'k mut Tile {
     let record = kept.get_or_insert_with(|| {
-        let mut fields: HashMap<SmolStr, ColumnValue> = reads
+        let mut fields: HashMap<SmolStr, Tile> = reads
             .iter()
             .map(|name| {
                 let empty = match captured(captures, name) {
@@ -416,10 +414,10 @@ fn gather_into<'k>(
                 (name.clone(), empty)
             })
             .collect();
-        fields.insert(ROWS.into(), ColumnValue::Units(0));
-        ColumnValue::Records(fields)
+        fields.insert(ROWS.into(), Tile::Scalar(ColumnValue::Units(0)));
+        Tile::record(fields)
     });
-    let ColumnValue::Records(fields) = record else {
+    let Tile::Record { fields, .. } = record else {
         unreachable!("an arm's input is a record column")
     };
     let rows = positions.map_or(len, <[RowIndex]>::len);
@@ -457,13 +455,13 @@ fn gather_into<'k>(
             (Captured::Owned(source), None) => *column = source.clone(),
         }
     }
-    fields.insert(ROWS.into(), ColumnValue::Units(rows));
+    fields.insert(ROWS.into(), Tile::Scalar(ColumnValue::Units(rows)));
     record
 }
 
 /// One arm of a merged union column: its tag, the parts' payloads for it concatenated, and each
 /// row's position in the merged column with its index in those payloads.
-type MergedArm = (FieldKey, ColumnValue, Vec<(RowIndex, usize)>);
+type MergedArm = (FieldKey, Tile, Vec<(RowIndex, usize)>);
 
 /// Check the partition once before merging, reusing the gate's position buffer.
 #[cfg(debug_assertions)]
@@ -499,7 +497,7 @@ fn merge_rejects_an_overlap_even_when_the_count_matches() {
 /// One column of `len` rows from `parts`: the row at position `p` is the next row of the one part
 /// whose positions hold `p`. The parts' positions are ascending and together hold each of `0..len`
 /// once. A record merges field by field, and a union arm by arm, each row keeping its tag.
-fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut ColumnValue) {
+fn merge_into(parts: &[(&Tile, &[RowIndex])], len: usize, out: &mut Tile) {
     debug_assert!(out.is_empty(), "a merge writes an empty column");
     let first = parts.first().expect("a `Case` has an arm").0;
     if first.view().is_some() {
@@ -511,13 +509,13 @@ fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut Colum
         return;
     }
     match out {
-        ColumnValue::Units(rows) => *rows = len,
-        ColumnValue::Records(fields) => {
+        Tile::Scalar(ColumnValue::Units(rows)) => *rows = len,
+        Tile::Record { fields, .. } => {
             for (name, field) in fields.iter_mut() {
-                let field_parts: Vec<(&ColumnValue, &[RowIndex])> = parts
+                let field_parts: Vec<(&Tile, &[RowIndex])> = parts
                     .iter()
                     .map(|(column, positions)| {
-                        let ColumnValue::Records(fields) = column else {
+                        let Tile::Record { fields, .. } = column else {
                             panic!("parts of one type")
                         };
                         (fields.get(name).expect("parts of one type"), *positions)
@@ -526,13 +524,13 @@ fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut Colum
                 merge_into(&field_parts, len, field);
             }
         }
-        ColumnValue::Union(_) => {
+        Tile::Scalar(ColumnValue::Union(_)) => {
             // Each part's union rows are numbered within the part; a row's position in the
             // merged column is the part's position for it. An arm's payloads are the parts'
             // payloads for that tag, concatenated and then taken in position order.
             let mut by_tag: Vec<MergedArm> = Vec::new();
             for (column, positions) in parts {
-                let ColumnValue::Union(arms) = column else {
+                let Tile::Scalar(ColumnValue::Union(arms)) = column else {
                     panic!("parts of one type")
                 };
                 for (tag, arm) in arms.iter() {
@@ -551,10 +549,10 @@ fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut Colum
                             .enumerate()
                             .map(|(slot, &row)| (positions[row], base + slot)),
                     );
-                    values.append(arm.values().clone());
+                    values.append_column(arm.values().clone());
                 }
             }
-            *out = ColumnValue::Union(TagMap::from_arms(
+            *out = Tile::Scalar(ColumnValue::Union(TagMap::from_arms(
                 by_tag
                     .into_iter()
                     .map(|(tag, values, mut rows)| {
@@ -565,7 +563,7 @@ fn merge_into(parts: &[(&ColumnValue, &[RowIndex])], len: usize, out: &mut Colum
                         (tag, UnionArm::new(rows, values))
                     })
                     .collect(),
-            ));
+            )));
         }
         other => panic!("a `Case` merges columns of base types, records and unions, got {other:?}"),
     }

@@ -52,15 +52,12 @@ pub(super) mod tests {
 
     /// A one-level function tiling over a scalar codomain.
     pub(crate) fn scalar_function(domain: Extent, codomain: Extent) -> Tiling {
-        Tiling::data_function(domain, Tiling::Scalar(codomain))
+        Tiling::data_function(domain, Tiling::cells(codomain))
     }
 
     /// A two-level tiling, the shape most callers want.
     pub(crate) fn two_level(outer: Extent, inner: Extent, codomain: Extent) -> Tiling {
-        Tiling::data_function(
-            outer,
-            Tiling::data_function(inner, Tiling::Scalar(codomain)),
-        )
+        Tiling::data_function(outer, Tiling::data_function(inner, Tiling::cells(codomain)))
     }
 
     pub(crate) fn record_tiling(fields: &[(&str, Tiling)]) -> Tiling {

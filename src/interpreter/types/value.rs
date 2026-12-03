@@ -88,9 +88,14 @@ impl ValueOrder {
 impl FunctionDef {
     /// Project at the function's declared domain before a kernel reads columnar operands.
     /// A field projection on row-oriented records needs only the selected field.
-    pub(crate) fn apply_at(&self, input: ColumnValue, argument_extent: &Extent) -> ColumnValue {
+    pub(crate) fn apply_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
+        self.apply_selected_at(self.select_input(input), argument_extent)
+    }
+
+    /// The caller has already aligned every operand with its output key.
+    pub(crate) fn apply_selected_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
         match (self, input) {
-            (Self::RecordField(name), ColumnValue::Variants(rows)) => {
+            (Self::RecordField(name), Tile::Scalar(ColumnValue::Variants(rows))) => {
                 let field = &argument_extent.record_fields().expect("a record argument")[name];
                 let values = rows
                     .into_iter()
@@ -101,40 +106,106 @@ impl FunctionDef {
                         record.remove(name).expect("the projected field exists")
                     })
                     .collect();
-                ColumnValue::from_values(values, field)
+                Tile::from_values(values, field)
             }
             (_, mut input) => {
                 input.retain_declared_fields(argument_extent);
-                self.apply(input)
+                self.apply_selected(input)
             }
         }
     }
 
-    pub fn apply(&self, input: ColumnValue) -> ColumnValue {
+    /// Rows on which this kernel can read all of its operands. Dense
+    /// columns take the borrowed fast path without building a selection.
+    pub(crate) fn input_selection(&self, input: &Tile) -> Option<Vec<bool>> {
+        if input.is_complete_column() {
+            return None;
+        }
+        let mut keep = vec![false; input.rows()];
+        let field = |name: &SmolStr| super::TileRows::new(input).field(name);
+        match self {
+            Self::RecordField(name) => {
+                let Some(field) = field(name) else {
+                    return Some(keep);
+                };
+                for (row, _) in field.entries() {
+                    keep[row] = true;
+                }
+            }
+            Self::BinOp(_) => {
+                let (Some(left), Some(right)) = (field(&tuple_field(0)), field(&tuple_field(1)))
+                else {
+                    return Some(keep);
+                };
+                for (row, i, j) in left.common(&right) {
+                    keep[row] = left.column.has_value_at(i) && right.column.has_value_at(j);
+                }
+            }
+            Self::Scalar(program) => {
+                let Some(reads) = program.input_views(input) else {
+                    return Some(keep);
+                };
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = reads.iter().all(|v| v.has_value_at(row));
+                }
+            }
+            Self::UnaryOp(_) => {
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = input.has_value_at(row);
+                }
+            }
+            Self::Insert => {
+                let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = operands.iter().enumerate().all(|(i, field)| {
+                        input.field_row(row, field).is_some_and(|(column, slot)| {
+                            // An opened collection contributes its group, even when empty.
+                            (i == 0 && column.is_data_function())
+                                || column.has_materializable_row(slot)
+                        })
+                    });
+                }
+            }
+        }
+        keep.contains(&false).then_some(keep)
+    }
+
+    fn select_input(&self, mut input: Tile) -> Tile {
+        if let Some(keep) = self.input_selection(&input) {
+            input.retain_rows(&keep);
+        }
+        input
+    }
+
+    pub fn apply(&self, input: Tile) -> Tile {
+        self.apply_selected(self.select_input(input))
+    }
+
+    fn apply_selected(&self, input: Tile) -> Tile {
         match (self, input) {
-            (FunctionDef::BinOp(op), ColumnValue::Records(fields)) => apply_binop_column(
+            (FunctionDef::BinOp(op), Tile::Record { fields, .. }) => apply_binop_column(
                 *op,
                 fields.get(&tuple_field(0)).expect("Not a tuple"),
                 &fields[&tuple_field(1)],
             ),
             (FunctionDef::Scalar(program), cv) => program.eval(&cv),
             (FunctionDef::UnaryOp(op), cv) => apply_unaryop_column(*op, &cv),
-            (FunctionDef::RecordField(f), ColumnValue::Records(mut fields)) => fields
+            (FunctionDef::RecordField(f), Tile::Record { mut fields, .. }) => fields
                 .remove(f)
                 .unwrap_or_else(|| panic!("Missing field {f}")),
-            (FunctionDef::Insert, ColumnValue::Records(mut fields)) => {
+            (FunctionDef::Insert, Tile::Record { mut fields, .. }) => {
                 let maps = fields
                     .remove(&tuple_field(0))
                     .expect("insert: no collection");
                 let keys = fields.remove(&tuple_field(1)).expect("insert: no key");
                 let values = fields.remove(&tuple_field(2)).expect("insert: no value");
-                ColumnValue::Variants(
+                Tile::Scalar(ColumnValue::Variants(
                     (0..maps.len())
                         .map(|i| {
                             insert_binding(maps.index_at(i), keys.index_at(i), values.index_at(i))
                         })
                         .collect(),
-                )
+                ))
             }
             _ => panic!("Invalid function application"),
         }
@@ -217,7 +288,7 @@ impl FunctionDef {
             }
         }
         let mut keys = domain.clone();
-        keys.append(new_keys);
+        keys.append_column(new_keys);
         let mut values = (**codomain).clone();
         values.merge_rows(new_values);
         Tile::grouped(
@@ -911,7 +982,7 @@ mod tests {
         }
         Tile::grouped(
             starts,
-            ColumnValue::UInts(positions),
+            Tile::Scalar(ColumnValue::UInts(positions)),
             Box::new(Tile::Scalar(ColumnValue::Ints(elements))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
@@ -926,7 +997,7 @@ mod tests {
         // Row 0 is `{a: [1, 2]}`, row 1 is `{a: [3]}`.
         let level = Tile::grouped(
             vec![0, 1],
-            ColumnValue::Strings(vec!["a".into(), "a".into()]),
+            Tile::Scalar(ColumnValue::Strings(vec!["a".into(), "a".into()])),
             Box::new(int_lists(&[&[1, 2], &[3]])),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
@@ -957,7 +1028,11 @@ mod tests {
         assert_eq!(row_starts, vec![0, 1]);
         assert_eq!(
             domain,
-            ColumnValue::Strings(vec!["a".into(), "a".into(), "b".into()])
+            Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "a".into(),
+                "b".into()
+            ])))
         );
         assert_eq!(*codomain, int_lists(&[&[7], &[3], &[8, 9]]));
     }
@@ -969,7 +1044,11 @@ mod tests {
     fn apply_tile_writes_its_key_in_every_row() {
         let level = Tile::grouped(
             vec![0, 2],
-            ColumnValue::Strings(vec!["a".into(), "b".into(), "a".into()]),
+            Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+            ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
@@ -998,7 +1077,12 @@ mod tests {
         assert_eq!(row_starts, vec![0, 2]);
         assert_eq!(
             domain,
-            ColumnValue::Strings(vec!["a".into(), "b".into(), "a".into(), "c".into()])
+            Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+                "c".into()
+            ])))
         );
         assert_eq!(
             *codomain,

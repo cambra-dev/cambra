@@ -67,22 +67,22 @@ fn test_comprehensions_let_capture(#[case] code: &str, #[case] expected: Tile) {
 #[case("[y.0 for y in [(10, 'a'), (20, 'b')]]", make_int_list(&[10, 20]))]
 #[case(
     "[(y, 100) for y in [(10, 'a'), (20, 'b')]]",
-    Tile::data_function(ColumnValue::UInts(vec![0, 1]), Box::new(Tile::Scalar(ColumnValue::Records(HashMap::from([
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1])), Box::new(Tile::record(HashMap::from([
             (
                 tuple_field(0),
-                ColumnValue::Records(HashMap::from([
-                    (tuple_field(0), ColumnValue::Ints(vec![10, 20])),
+                Tile::record(HashMap::from([
+                    (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
                     (
                         tuple_field(1),
-                        ColumnValue::Strings(vec![
+                        Tile::Scalar(ColumnValue::Strings(vec![
                             "a".into(),
                             "b".into(),
-                        ]),
+                        ])),
                     ),
                 ])),
             ),
-            (tuple_field(1), ColumnValue::Ints(vec![100, 100])),
-        ])))), Predicate::True, BitSet::new())
+            (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![100, 100]))),
+        ]))), Predicate::True, BitSet::new())
 )]
 fn test_comprehensions_tuple_body(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -99,11 +99,11 @@ fn test_comprehensions_tuple_body(#[case] code: &str, #[case] expected: Tile) {
 #[case("[x for x in [1, 2, 3] if x > 10]", make_int_list(&[]))]
 #[case(
     "[x for x in [1, 2, 3] if x == 2]",
-    Tile::data_function(ColumnValue::UInts(vec![1]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2]))), Predicate::True, BitSet::new())
 )]
 #[case(
     "[x for x in [1, 2, 3, 4, 5] if x > 1 if x < 5]",
-    Tile::data_function(ColumnValue::UInts(vec![1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 2, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4]))), Predicate::True, BitSet::new())
 )]
 fn test_comprehensions_filtered(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -290,7 +290,7 @@ fn test_udf_used_inside_filter_predicate() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -311,7 +311,7 @@ fn test_udf_containing_filter() {
     check_tile(
         code,
         Tile::data_function(
-            ColumnValue::UInts(vec![1, 2]),
+            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -336,7 +336,7 @@ fn test_generator_expressions(#[case] code: &str, #[case] expected: Tile) {
 #[timeout(Duration::from_secs(10))]
 #[case(
     "(x for x in [1, 2, 3, 4, 5] if x > 2)",
-    Tile::data_function(ColumnValue::UInts(vec![2, 3, 4]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4, 5]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 4, 5]))), Predicate::True, BitSet::new())
 )]
 fn test_generator_expression_filtered(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -814,10 +814,10 @@ fn a_correlated_inner_comprehension_without_an_aggregate() {
     check_tile(
         "[[v * r for v in [1, 2]] for r in [1, 2]]",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 2, 4]))),
                 Predicate::False,
                 BitSet::new(),
@@ -1121,7 +1121,7 @@ fn a_correlated_comprehension_without_an_aggregate_over_a_collection() {
     let [(_, outer), (_, inner)] = levels.as_slice() else {
         panic!("one level per comprehension, so two here; got {levels:?}")
     };
-    let Tile::Scalar(values) = tile.deepest_values() else {
+    let values @ Tile::Scalar(_) = tile.deepest_values() else {
         panic!(
             "the values are one per innermost entry, got {:?}",
             tile.deepest_values()
@@ -1465,13 +1465,13 @@ fn a_correlated_comprehension_nests_without_an_aggregate() {
     check_tile(
         "[[[v * r * q for v in [1, 2]] for r in [1, 2]] for q in [1, 2]]",
         Tile::data_function(
-            ColumnValue::UInts(vec![0, 1]),
+            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                ColumnValue::UInts(vec![0, 1, 0, 1]),
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 Box::new(Tile::grouped(
                     vec![0, 2, 4, 6],
-                    ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1]),
+                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1])),
                     Box::new(Tile::Scalar(ColumnValue::Ints(vec![
                         1, 2, 2, 4, 2, 4, 4, 8,
                     ]))),
@@ -1953,9 +1953,9 @@ fn a_conditional_joins_variant_payloads_at_the_declared_width(#[case] program: &
     assert_eq!(arm.rows(), &[0, 1, 2]);
     assert_eq!(
         arm.values(),
-        &ColumnValue::Records(HashMap::from([(
+        &Tile::record(HashMap::from([(
             "a".into(),
-            ColumnValue::Ints(vec![1, 0, 3])
+            Tile::Scalar(ColumnValue::Ints(vec![1, 0, 3]))
         ),]))
     );
 }
@@ -2052,7 +2052,7 @@ fn a_fused_product_holds_each_arms_column(
     for (field, column) in fields {
         assert_eq!(
             extract_record_field(tile.clone(), field),
-            ColumnValue::Ints(column),
+            Tile::Scalar(ColumnValue::Ints(column)),
             "field {field} of {code}"
         );
     }
@@ -2067,13 +2067,13 @@ fn a_fused_nested_record_holds_a_record_column() {
     ));
     assert_eq!(
         extract_record_field(tile.clone(), "a"),
-        ColumnValue::Ints(vec![2, 3, 4, 5])
+        Tile::Scalar(ColumnValue::Ints(vec![2, 3, 4, 5]))
     );
-    let ColumnValue::Records(b) = extract_record_field(tile, "b") else {
+    let Tile::Record { fields: b, .. } = extract_record_field(tile, "b") else {
         panic!("field b is a column of records");
     };
-    assert_eq!(b["c"], ColumnValue::Ints(vec![0, 1, 2, 3]));
-    assert_eq!(b["d"], ColumnValue::Ints(vec![1, 1, 1, 1]));
+    assert_eq!(b["c"], Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 3])));
+    assert_eq!(b["d"], Tile::Scalar(ColumnValue::Ints(vec![1, 1, 1, 1])));
 }
 
 /// A fused column of records bound once and read twice is projected field by field downstream.

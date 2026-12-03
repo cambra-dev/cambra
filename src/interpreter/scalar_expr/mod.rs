@@ -7,6 +7,7 @@
 //! The program format and evaluation rules are in `src/interpreter/design-operators.md`, "Scalar
 //! programs". Conversion eligibility is in `src/ccl/design/optimization.md`, "Element-wise chains".
 
+use crate::interpreter::Tile;
 mod case;
 mod eval;
 mod parse;
@@ -49,7 +50,7 @@ enum Instr {
     Record(Vec<(SmolStr, Slot)>),
     /// A union column whose every row carries `tag`, with the payload in `payload`. The column
     /// holds only that arm, since an absent arm reads as an empty one
-    /// ([`ColumnValue::Union`](super::ColumnValue::Union)).
+    /// ([`Tile::Union`](super::Tile::Union)).
     ///
     /// A constructor, as [`Instr::Record`] is.
     Wrap {
@@ -96,6 +97,25 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
+    pub(crate) fn input_views<'a>(
+        &self,
+        input: &'a Tile,
+    ) -> Option<Vec<crate::interpreter::TileRows<'a>>> {
+        self.instrs
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instr::Input { path } => Some(path),
+                _ => None,
+            })
+            .map(|path| {
+                path.iter()
+                    .try_fold(crate::interpreter::TileRows::new(input), |rows, name| {
+                        rows.field(name)
+                    })
+            })
+            .collect()
+    }
+
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each
     /// input path, once each.
     pub(crate) fn input_fields(&self) -> Vec<SmolStr> {
@@ -166,14 +186,14 @@ impl ScalarProgram {
 
     /// Check operand views after outlining, including the captures and payloads of each case.
     fn operands_have_views(&self, input: &Extent) -> bool {
-        self.checked_output(&ColumnValue::from_values(Vec::new(), input))
+        self.checked_output(&Tile::from_values(Vec::new(), input))
             .is_some()
     }
 
     /// The empty output shape, if the program and every subprogram read valid operand views.
-    fn checked_output(&self, input: &ColumnValue) -> Option<ColumnValue> {
-        let mut shapes: Vec<ColumnValue> = Vec::with_capacity(self.instrs.len());
-        let captures_of = |captures: &[(SmolStr, Slot)], shapes: &[ColumnValue]| {
+    fn checked_output(&self, input: &Tile) -> Option<Tile> {
+        let mut shapes: Vec<Tile> = Vec::with_capacity(self.instrs.len());
+        let captures_of = |captures: &[(SmolStr, Slot)], shapes: &[Tile]| {
             captures
                 .iter()
                 .map(|(name, slot)| Some((name.clone(), shapes.get(*slot as usize)?.clone())))
@@ -184,13 +204,13 @@ impl ScalarProgram {
                 Instr::Input { path } => path
                     .iter()
                     .try_fold(input, |column, name| {
-                        let ColumnValue::Records(fields) = column else {
+                        let Tile::Record { fields, .. } = column else {
                             return None;
                         };
                         fields.get(name)
                     })?
                     .clone(),
-                Instr::Const(value) => ColumnValue::single(value.clone()).empty_like(),
+                Instr::Const(value) => Tile::single(value.clone()).empty_like(),
                 Instr::Un(op, operand) => {
                     let operand = shapes.get(*operand as usize)?.view()?;
                     super::unaryop_result_column(*op, &operand)
@@ -200,12 +220,12 @@ impl ScalarProgram {
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
                 }
-                Instr::Record(fields) => ColumnValue::Records(captures_of(fields, &shapes)?),
+                Instr::Record(fields) => Tile::record(captures_of(fields, &shapes)?),
                 Instr::Wrap { tag, payload } => {
-                    ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
+                    Tile::Scalar(ColumnValue::Union(crate::ccl::TagMap::from_arms(vec![(
                         tag.clone(),
                         super::UnionArm::new(Vec::new(), shapes.get(*payload as usize)?.clone()),
-                    )]))
+                    )])))
                 }
                 Instr::Case {
                     case,
@@ -219,12 +239,14 @@ impl ScalarProgram {
                         match &arm.gate {
                             CaseGate::Holds { program, .. } => {
                                 program
-                                    .checked_output(&ColumnValue::Records(inputs.clone()))?
+                                    .checked_output(&Tile::record(inputs.clone()))?
                                     .view()?;
                             }
                             CaseGate::Rest => {}
                             CaseGate::Tag { scrutinee, tag } => {
-                                let ColumnValue::Union(arms) = inputs.get(scrutinee)? else {
+                                let Tile::Scalar(ColumnValue::Union(arms)) =
+                                    inputs.get(scrutinee)?
+                                else {
                                     return None;
                                 };
                                 // The input extent can be narrower than the matched union.
@@ -235,7 +257,7 @@ impl ScalarProgram {
                                 inputs.insert(PAYLOAD.into(), arm.values().clone());
                             }
                         }
-                        arm.body.checked_output(&ColumnValue::Records(inputs))?;
+                        arm.body.checked_output(&Tile::record(inputs))?;
                     }
                     shape.0.clone()
                 }

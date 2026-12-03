@@ -1,6 +1,7 @@
 //! BinOp operator: the column dispatch over the scalar kernel in
 //! [`crate::scalar_ops`], which owns the operator enums and the element-wise semantics.
 
+use crate::interpreter::Tile;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 
@@ -21,21 +22,23 @@ pub fn binop_output_extent(op: &BinOpKind) -> Extent {
 }
 
 /// The empty column that holds the result of `op` over operands shaped like `left`.
-pub fn binop_result_column(op: BinOpKind, left: &ColumnView) -> ColumnValue {
+pub fn binop_result_column(op: BinOpKind, left: &ColumnView) -> Tile {
     match op {
         BinOpKind::Arithmetic(_) => left.empty_like(),
-        BinOpKind::Concat => ColumnValue::Strings(Vec::new()),
-        BinOpKind::BoolLogic(_) | BinOpKind::Compare(_) => ColumnValue::Bools(Vec::new()),
+        BinOpKind::Concat => Tile::Scalar(ColumnValue::Strings(Vec::new())),
+        BinOpKind::BoolLogic(_) | BinOpKind::Compare(_) => {
+            Tile::Scalar(ColumnValue::Bools(Vec::new()))
+        }
     }
 }
 
 /// The empty column that holds the result of `op` over operands shaped like `left`, a column of a
 /// base type or a record column.
-fn binop_result_column_of(op: BinOpKind, left: &ColumnValue) -> ColumnValue {
+fn binop_result_column_of(op: BinOpKind, left: &Tile) -> Tile {
     match left.view() {
         Some(view) => binop_result_column(op, &view),
         // Only the comparison of two products reads a column that is not of a base type.
-        None => ColumnValue::Bools(Vec::new()),
+        None => Tile::Scalar(ColumnValue::Bools(Vec::new())),
     }
 }
 
@@ -52,12 +55,7 @@ fn binop_result_column_of(op: BinOpKind, left: &ColumnValue) -> ColumnValue {
 /// still-empty final read): the result would read as terminal instead of waiting. The sibling
 /// half of this invariant is that `MapResultToConstProducer` emits an empty non-terminal tile
 /// rather than broadcasting an absent constant.
-pub fn apply_binop_views(
-    op: BinOpKind,
-    left: &ColumnView,
-    right: &ColumnView,
-    out: &mut ColumnValue,
-) {
+pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, out: &mut Tile) {
     let rows = left.len().min(right.len());
     let (left, right) = (left.prefix(rows), right.prefix(rows));
     match (op, left, right, out) {
@@ -65,49 +63,49 @@ pub fn apply_binop_views(
             BinOpKind::Arithmetic(op),
             ColumnView::Ints(l),
             ColumnView::Ints(r),
-            ColumnValue::Ints(o),
+            Tile::Scalar(ColumnValue::Ints(o)),
         ) => zip_arithmetic(op, l, r, o),
         (
             BinOpKind::Arithmetic(op),
             ColumnView::UInts(l),
             ColumnView::UInts(r),
-            ColumnValue::UInts(o),
+            Tile::Scalar(ColumnValue::UInts(o)),
         ) => zip_arithmetic(op, l, r, o),
         (
             BinOpKind::BoolLogic(op),
             ColumnView::Bools(l),
             ColumnView::Bools(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => zip_bool_logic(op, l, r, o),
         (
             BinOpKind::Concat,
             ColumnView::Strings(l),
             ColumnView::Strings(r),
-            ColumnValue::Strings(o),
+            Tile::Scalar(ColumnValue::Strings(o)),
         ) => zip_concat(l, r, o),
         (
             BinOpKind::Compare(op),
             ColumnView::Strings(l),
             ColumnView::Strings(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => zip_compare(op, l, r, o),
         (
             BinOpKind::Compare(op),
             ColumnView::Ints(l),
             ColumnView::Ints(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => zip_compare(op, l, r, o),
         (
             BinOpKind::Compare(op),
             ColumnView::UInts(l),
             ColumnView::UInts(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => zip_compare(op, l, r, o),
         (
             BinOpKind::Compare(op),
             ColumnView::Bools(l),
             ColumnView::Bools(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => zip_bool_compare(op, l, r, o),
         (op, left, right, out) => {
             panic!("Unsupported binop: {op:?} on {left:?}, {right:?}, into a column {out:?}")
@@ -115,17 +113,17 @@ pub fn apply_binop_views(
     }
 }
 
-/// Apply a binary operation element-wise on two `ColumnValue`s, appending the result to `out`,
+/// Apply a binary operation element-wise on two `Tile`s, appending the result to `out`,
 /// as [`apply_binop_views`] does for columns of a base type.
-fn apply_binop_into(op: BinOpKind, left: &ColumnValue, right: &ColumnValue, out: &mut ColumnValue) {
+fn apply_binop_into(op: BinOpKind, left: &Tile, right: &Tile, out: &mut Tile) {
     match (op, left, right, &mut *out) {
         // A product compares **componentwise**, which is the whole of what makes one
         // equatable (`src/ccl/design/type-inference.md`, "What the tables hold").
         (
             BinOpKind::Compare(op @ (CompareKind::Equals | CompareKind::NotEquals)),
-            ColumnValue::Records(l),
-            ColumnValue::Records(r),
-            ColumnValue::Bools(o),
+            Tile::Record { fields: l, .. },
+            Tile::Record { fields: r, .. },
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(compare_records(op, l, r)),
         // A tuple orders lexicographically by position (`docs/chl-spec.md`, "3.4
         // Comparisons"), and a nominal value by its fields in the order its declaration writes
@@ -137,23 +135,23 @@ fn apply_binop_into(op: BinOpKind, left: &ColumnValue, right: &ColumnValue, out:
                 | CompareKind::Greater
                 | CompareKind::GreaterOrEq),
             ),
-            l @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
-            r @ (ColumnValue::Records(_) | ColumnValue::Union(_)),
-            ColumnValue::Bools(o),
+            l @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
+            r @ (Tile::Record { .. } | Tile::Scalar(ColumnValue::Union(_))),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(order_rows(op, l, r)),
         // There is one unit, so units are equal row by row.
         (
             BinOpKind::Compare(op @ (CompareKind::Equals | CompareKind::NotEquals)),
-            ColumnValue::Units(l),
-            ColumnValue::Units(r),
-            ColumnValue::Bools(o),
+            Tile::Scalar(ColumnValue::Units(l)),
+            Tile::Scalar(ColumnValue::Units(r)),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(std::iter::repeat_n(op == CompareKind::Equals, (*l).min(*r))),
         // A nominal value compares by value: constructor, then argument.
         (
             BinOpKind::Compare(op @ (CompareKind::Equals | CompareKind::NotEquals)),
-            l @ (ColumnValue::Union(_) | ColumnValue::Variants(_)),
-            r @ (ColumnValue::Union(_) | ColumnValue::Variants(_)),
-            ColumnValue::Bools(o),
+            l @ (Tile::Scalar(ColumnValue::Union(_)) | Tile::Scalar(ColumnValue::Variants(_))),
+            r @ (Tile::Scalar(ColumnValue::Union(_)) | Tile::Scalar(ColumnValue::Variants(_))),
+            Tile::Scalar(ColumnValue::Bools(o)),
         ) => o.extend(equal_rows(op, l, r)),
         _ => match (left.view(), right.view()) {
             (Some(l), Some(r)) => apply_binop_views(op, &l, &r, out),
@@ -164,7 +162,7 @@ fn apply_binop_into(op: BinOpKind, left: &ColumnValue, right: &ColumnValue, out:
 
 /// Compare two tagged columns row by row under `==` or `!=` ([`equal_over_shared_fields`]): a
 /// value's tag, then its payload.
-fn equal_rows(op: CompareKind, left: &ColumnValue, right: &ColumnValue) -> Vec<bool> {
+fn equal_rows(op: CompareKind, left: &Tile, right: &Tile) -> Vec<bool> {
     let rows = left.len().min(right.len());
     (0..rows)
         .map(|i| {
@@ -199,7 +197,7 @@ fn equal_over_shared_fields(left: &Value, right: &Value) -> bool {
 
 /// Order two columns of tuples or nominal values row by row, by the values' own comparison,
 /// under an ordering comparator.
-fn order_rows(op: CompareKind, left: &ColumnValue, right: &ColumnValue) -> Vec<bool> {
+fn order_rows(op: CompareKind, left: &Tile, right: &Tile) -> Vec<bool> {
     let rows = left.len().min(right.len());
     (0..rows)
         .map(|i| {
@@ -225,10 +223,10 @@ pub fn order_holds(op: CompareKind, ord: std::cmp::Ordering) -> bool {
     }
 }
 
-/// Apply a binary operation element-wise on two `ColumnValue`s, into a newly allocated column.
+/// Apply a binary operation element-wise on two `Tile`s, into a newly allocated column.
 ///
 /// Neither operand's buffer is reused.
-pub fn apply_binop_column(op: BinOpKind, left: &ColumnValue, right: &ColumnValue) -> ColumnValue {
+pub fn apply_binop_column(op: BinOpKind, left: &Tile, right: &Tile) -> Tile {
     let mut out = binop_result_column_of(op, left);
     apply_binop_into(op, left, right, &mut out);
     out
@@ -256,8 +254,8 @@ pub(crate) fn compared_fields<'a, L, R>(
 /// one would truncate a result the named fields already decided.
 fn compare_records(
     op: CompareKind,
-    left: &HashMap<SmolStr, ColumnValue>,
-    right: &HashMap<SmolStr, ColumnValue>,
+    left: &HashMap<SmolStr, Tile>,
+    right: &HashMap<SmolStr, Tile>,
 ) -> Vec<bool> {
     let fields = compared_fields(left, right);
     let rows = fields
@@ -267,9 +265,9 @@ fn compare_records(
         .unwrap_or(0);
     let mut acc = vec![op == CompareKind::Equals; rows];
     for (_, l, r) in fields {
-        let mut field_eq = ColumnValue::Bools(Vec::new());
+        let mut field_eq = Tile::Scalar(ColumnValue::Bools(Vec::new()));
         apply_binop_into(BinOpKind::Compare(op), l, r, &mut field_eq);
-        let ColumnValue::Bools(field_eq) = field_eq else {
+        let Tile::Scalar(ColumnValue::Bools(field_eq)) = field_eq else {
             unreachable!("a comparison yields a Bool column")
         };
         // A nested product reports the length of one of its own fields, so a recursive
@@ -304,11 +302,11 @@ mod tests {
         let cmp = |op: CompareKind, l: bool, r: bool| -> bool {
             let result = apply_binop_column(
                 BinOpKind::Compare(op),
-                &ColumnValue::Bools(vec![l; 1]),
-                &ColumnValue::Bools(vec![r; 1]),
+                &Tile::Scalar(ColumnValue::Bools(vec![l; 1])),
+                &Tile::Scalar(ColumnValue::Bools(vec![r; 1])),
             );
             match result {
-                ColumnValue::Bools(v) => v[0],
+                Tile::Scalar(ColumnValue::Bools(v)) => v[0],
                 other => panic!("expected Bools, got {other:?}"),
             }
         };
@@ -348,15 +346,17 @@ mod tests {
     #[test]
     fn binop_unequal_lengths_combine_common_prefix_only() {
         // String concat: `l` longer than `r` → result is the 2-element prefix.
-        let l = ColumnValue::Strings(
+        let l = Tile::Scalar(ColumnValue::Strings(
             ["a", "b", "c"]
                 .into_iter()
                 .map(SmolStr::new)
                 .collect::<Vec<_>>(),
-        );
-        let r = ColumnValue::Strings(["1", "2"].into_iter().map(SmolStr::new).collect::<Vec<_>>());
+        ));
+        let r = Tile::Scalar(ColumnValue::Strings(
+            ["1", "2"].into_iter().map(SmolStr::new).collect::<Vec<_>>(),
+        ));
         match apply_binop_column(BinOpKind::Concat, &l, &r) {
-            ColumnValue::Strings(v) => {
+            Tile::Scalar(ColumnValue::Strings(v)) => {
                 assert_eq!(v, vec![SmolStr::new("a1"), SmolStr::new("b2")]);
             }
             other => panic!("expected Strings, got {other:?}"),
@@ -365,10 +365,10 @@ mod tests {
         // Arithmetic: `r` longer than `l` → result is the 1-element prefix.
         match apply_binop_column(
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            &ColumnValue::Ints(vec![10]),
-            &ColumnValue::Ints(vec![1, 2, 3]),
+            &Tile::Scalar(ColumnValue::Ints(vec![10])),
+            &Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
         ) {
-            ColumnValue::Ints(v) => assert_eq!(v, vec![11]),
+            Tile::Scalar(ColumnValue::Ints(v)) => assert_eq!(v, vec![11]),
             other => panic!("expected Ints, got {other:?}"),
         }
 
@@ -376,10 +376,10 @@ mod tests {
         // common prefix and drop the rest.
         match apply_binop_column(
             BinOpKind::Compare(CompareKind::Less),
-            &ColumnValue::Bools(vec![false; 3]),
-            &ColumnValue::Bools(vec![true; 1]),
+            &Tile::Scalar(ColumnValue::Bools(vec![false; 3])),
+            &Tile::Scalar(ColumnValue::Bools(vec![true; 1])),
         ) {
-            ColumnValue::Bools(v) => {
+            Tile::Scalar(ColumnValue::Bools(v)) => {
                 assert_eq!(v.len(), 1);
                 assert!(v[0]); // false < true
             }
@@ -387,10 +387,10 @@ mod tests {
         }
         match apply_binop_column(
             BinOpKind::BoolLogic(LogicKind::And),
-            &ColumnValue::Bools(vec![true; 1]),
-            &ColumnValue::Bools(vec![true; 4]),
+            &Tile::Scalar(ColumnValue::Bools(vec![true; 1])),
+            &Tile::Scalar(ColumnValue::Bools(vec![true; 4])),
         ) {
-            ColumnValue::Bools(v) => {
+            Tile::Scalar(ColumnValue::Bools(v)) => {
                 assert_eq!(v.len(), 1);
                 assert!(v[0]);
             }
@@ -404,8 +404,8 @@ mod tests {
         let len: usize = 1000000;
         let lv: Vec<i64> = (0..(len as i64)).collect();
         let rv: Vec<i64> = (0..(len as i64)).collect();
-        let l = ColumnValue::Ints(lv.clone());
-        let r = ColumnValue::Ints(rv.clone());
+        let l = Tile::Scalar(ColumnValue::Ints(lv.clone()));
+        let r = Tile::Scalar(ColumnValue::Ints(rv.clone()));
 
         let options = microbench::Options::default().time(Duration::new(1, 0));
         microbench::bench(&options, "native_iter", || {
@@ -499,35 +499,38 @@ mod tests {
     #[test]
     fn a_result_is_appended_to_the_callers_column() {
         let add = BinOpKind::Arithmetic(ArithmeticKind::Add);
-        let mut out = ColumnValue::Ints(vec![99; 8]);
+        let mut out = Tile::Scalar(ColumnValue::Ints(vec![99; 8]));
         out.clear();
         apply_binop_into(
             add,
-            &ColumnValue::Ints(vec![1, 2, 3]),
-            &ColumnValue::Ints(vec![10, 20]),
+            &Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            &Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
             &mut out,
         );
-        assert_eq!(out, ColumnValue::Ints(vec![11, 22]));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![11, 22])));
         apply_binop_into(
             add,
-            &ColumnValue::Ints(vec![1]),
-            &ColumnValue::Ints(vec![10]),
+            &Tile::Scalar(ColumnValue::Ints(vec![1])),
+            &Tile::Scalar(ColumnValue::Ints(vec![10])),
             &mut out,
         );
-        assert_eq!(out, ColumnValue::Ints(vec![11, 22, 11]));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![11, 22, 11])));
     }
 
     /// A comparison reads integers and writes a `Bool` column.
     #[test]
     fn a_comparison_writes_a_bool_column() {
-        let mut out = ColumnValue::Bools(Vec::new());
+        let mut out = Tile::Scalar(ColumnValue::Bools(Vec::new()));
         apply_binop_into(
             BinOpKind::Compare(CompareKind::Greater),
-            &ColumnValue::Ints(vec![1, 5, 9]),
-            &ColumnValue::Ints(vec![4, 4, 4]),
+            &Tile::Scalar(ColumnValue::Ints(vec![1, 5, 9])),
+            &Tile::Scalar(ColumnValue::Ints(vec![4, 4, 4])),
             &mut out,
         );
-        assert_eq!(out, ColumnValue::Bools(vec![false, true, true]));
+        assert_eq!(
+            out,
+            Tile::Scalar(ColumnValue::Bools(vec![false, true, true]))
+        );
     }
 
     /// A constant operand is read as one value: it combines with a slice from either side, and
@@ -536,7 +539,7 @@ mod tests {
     fn a_constant_operand_combines_without_a_column_of_repeats() {
         use crate::view::View;
         let sub = BinOpKind::Arithmetic(ArithmeticKind::Sub);
-        let column = ColumnValue::Ints(vec![10, 20, 30]);
+        let column = Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]));
         let five = 5;
         let constant = ColumnView::Ints(View::repeated(&five, 3));
         let slice = column.view().unwrap();
@@ -545,15 +548,24 @@ mod tests {
             apply_binop_views(sub, &l, &r, &mut out);
             out
         };
-        assert_eq!(apply(slice, constant), ColumnValue::Ints(vec![5, 15, 25]));
+        assert_eq!(
+            apply(slice, constant),
+            Tile::Scalar(ColumnValue::Ints(vec![5, 15, 25]))
+        );
         assert_eq!(
             apply(constant, slice),
-            ColumnValue::Ints(vec![-5, -15, -25])
+            Tile::Scalar(ColumnValue::Ints(vec![-5, -15, -25]))
         );
-        assert_eq!(apply(constant, constant), ColumnValue::Ints(vec![0, 0, 0]));
+        assert_eq!(
+            apply(constant, constant),
+            Tile::Scalar(ColumnValue::Ints(vec![0, 0, 0]))
+        );
         // The common prefix applies to a constant as to a slice.
         let long = ColumnView::Ints(View::repeated(&five, 10));
-        assert_eq!(apply(slice, long), ColumnValue::Ints(vec![5, 15, 25]));
+        assert_eq!(
+            apply(slice, long),
+            Tile::Scalar(ColumnValue::Ints(vec![5, 15, 25]))
+        );
     }
 
     /// Two constants over no rows combine nothing: a division by a constant zero, and the
@@ -569,14 +581,14 @@ mod tests {
         );
         let mut out = binop_result_column(floor_div, &l);
         apply_binop_views(floor_div, &l, &r, &mut out);
-        assert_eq!(out, ColumnValue::Ints(Vec::new()));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(Vec::new())));
         let smallest = i64::MIN;
-        let mut out = ColumnValue::Ints(Vec::new());
+        let mut out = Tile::Scalar(ColumnValue::Ints(Vec::new()));
         apply_unaryop_views(
             UnaryOpKind::Neg,
             &ColumnView::Ints(View::repeated(&smallest, 0)),
             &mut out,
         );
-        assert_eq!(out, ColumnValue::Ints(Vec::new()));
+        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(Vec::new())));
     }
 }

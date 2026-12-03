@@ -101,7 +101,7 @@ impl DataSink for TestSink {
 /// at the top level, and a collection's key count beneath one.
 fn tile_rows(tile: &Tile, rows: usize) -> Result<Vec<Value>, SinkReadError> {
     match tile {
-        Tile::Scalar(cv) => {
+        cv @ Tile::Scalar(_) => {
             // An empty column is one that has not arrived ("not ready" in `valid_over`),
             // not one that contradicts its row count.
             if cv.is_empty() && rows > 0 {
@@ -208,7 +208,7 @@ mod tests {
     use bit_set::BitSet;
 
     use super::*;
-    use crate::interpreter::{ColumnValue, Predicate};
+    use crate::interpreter::Predicate;
 
     fn read(tile: Tile) -> Result<Value, SinkReadError> {
         let sink = TestSink::default();
@@ -217,7 +217,7 @@ mod tests {
     }
 
     fn ints(v: Vec<i64>) -> Box<Tile> {
-        Box::new(Tile::Scalar(ColumnValue::from_ints(v)))
+        Box::new(Tile::from_ints(v))
     }
 
     /// A collection of collections: row `r` of the inner level owns the key run its
@@ -226,13 +226,13 @@ mod tests {
     fn a_nested_collection_reads_each_row_s_run() {
         let inner = Tile::grouped(
             vec![0, 2],
-            ColumnValue::from_uints(vec![0, 1, 0]),
+            Tile::from_uints(vec![0, 1, 0]),
             ints(vec![10, 11, 20]),
             Predicate::True,
             BitSet::new(),
         );
         let outer = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(inner),
             Predicate::True,
             BitSet::new(),
@@ -252,7 +252,7 @@ mod tests {
         let mut deleted = BitSet::new();
         deleted.insert(1);
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1, 2]),
+            Tile::from_uints(vec![0, 1, 2]),
             ints(vec![1, 2, 3]),
             Predicate::True,
             deleted,
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn values_that_have_not_arrived_are_incomplete() {
         let tile = Tile::data_function(
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             ints(vec![]),
             Predicate::False,
             BitSet::new(),
@@ -282,7 +282,7 @@ mod tests {
         let aggregation = || Tile::Aggregation {
             kind: crate::ccl::AggregateKind::Sum,
             accumulator: ints(vec![6]),
-            terminal: ColumnValue::Bools(vec![true; 1]),
+            terminal: vec![true; 1],
         };
         let store = crate::interpreter::commit_operator::full_store_tiling(
             crate::interpreter::Extent::Base(crate::interpreter::BaseType::UInt),
@@ -298,7 +298,7 @@ mod tests {
             Err(SinkReadError::NotASinkTiling(_))
         ));
         let nested = Tile::data_function(
-            ColumnValue::from_uints(vec![0]),
+            Tile::from_uints(vec![0]),
             Box::new(aggregation()),
             Predicate::True,
             BitSet::new(),
@@ -314,7 +314,7 @@ mod tests {
         // Built as the literal: the checked constructors refuse this tile.
         let tile = Tile::DataFunction {
             row_starts: vec![0],
-            domain: ColumnValue::from_uints(vec![0]),
+            domain: Box::new(Tile::from_uints(vec![0])),
             codomain: ints(vec![1, 2]),
             domain_predicate: Predicate::True,
             deleted: BitSet::new(),

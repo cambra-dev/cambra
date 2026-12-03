@@ -472,6 +472,7 @@ impl WorkerPool {
 
 #[cfg(test)]
 mod tests {
+    use crate::interpreter::ColumnValue;
     use indoc::formatdoc;
 
     use super::super::run_program_with_workers;
@@ -581,7 +582,7 @@ mod tests {
         let field = |key| if key == 0 { "left" } else { "right" };
         let record_tiling = Tiling::Record(
             [
-                ("left".into(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+                ("left".into(), Tiling::cells(Extent::Base(BaseType::Int))),
                 ("right".into(), two_levels_of_ints().1),
             ]
             .into(),
@@ -629,10 +630,7 @@ mod tests {
                 TestBreaker::RecordMemoReleasing | TestBreaker::RecordMemoDiscarded => {
                     let tile = Tile::record(
                         [
-                            (
-                                "left".into(),
-                                Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![11])),
-                            ),
+                            ("left".into(), Tile::Scalar(ColumnValue::Ints(vec![11]))),
                             ("right".into(), two_levels_of_ints().0),
                         ]
                         .into(),
@@ -648,7 +646,7 @@ mod tests {
                     };
                     **codomain = Tile::grouped(
                         vec![0, 1],
-                        crate::interpreter::ColumnValue::UInts(vec![0, 0]),
+                        Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
                         codomain.clone(),
                         Predicate::True,
                         Default::default(),
@@ -706,7 +704,7 @@ mod tests {
                     Extent::uint_range(KEYS),
                     Tiling::Aggregation {
                         kind: AggregateKind::Sum,
-                        accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+                        accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                     },
                 );
                 let producer = map_aggregate_over(input, &output, AggregateKind::Sum);
@@ -773,11 +771,7 @@ mod tests {
                 };
                 assert_eq!(
                     fields[field(key)].deepest_values(),
-                    &Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![if key == 0 {
-                        11
-                    } else {
-                        12
-                    }])),
+                    &Tile::Scalar(ColumnValue::Ints(vec![if key == 0 { 11 } else { 12 }])),
                 );
                 assert!(fields[field(1 - key)].is_empty());
             } else if nested {
@@ -803,7 +797,7 @@ mod tests {
                 };
                 assert_eq!(
                     tile.deepest_values(),
-                    &Tile::Scalar(crate::interpreter::ColumnValue::Ints(values))
+                    &Tile::Scalar(ColumnValue::Ints(values))
                 );
             } else {
                 assert_eq!(package.guard, claim(key));
@@ -833,12 +827,10 @@ mod tests {
             else {
                 panic!("sum")
             };
-            assert_eq!(terminal, crate::interpreter::ColumnValue::Bools(vec![true]));
+            assert_eq!(terminal, vec![true]);
             assert_eq!(
                 *accumulator,
-                Tile::Scalar(crate::interpreter::ColumnValue::Ints(vec![
-                    30 * key as i64 + 3
-                ]))
+                Tile::Scalar(ColumnValue::Ints(vec![30 * key as i64 + 3]))
             );
         };
         let timeout = Duration::from_secs(5);
@@ -927,7 +919,7 @@ mod tests {
     ) {
         use super::*;
         use crate::interpreter::{ColumnValue, CurryLevel, Tile, types::BaseType};
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(16),
             Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
@@ -940,7 +932,7 @@ mod tests {
             .into(),
         );
         let row = Tile::data_function(
-            ColumnValue::UInts(vec![7]),
+            Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(record),
             Predicate::False,
             Default::default(),
@@ -1068,7 +1060,7 @@ mod tests {
             ccl::AggregateKind,
             interpreter::{ColumnValue, StoreClosures, types::BaseType},
         };
-        let int = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
         let store = Tiling::Store {
             domain: Extent::uint_range(16),
             codomain: Box::new(Tiling::Record([("balance".into(), int.clone())].into())),
@@ -1109,7 +1101,7 @@ mod tests {
         );
         let rows = Tile::grouped(
             vec![0],
-            ColumnValue::UInts(vec![7, 8]),
+            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
             Box::new(Tile::record(
                 [
                     ("account".into(), accounts),
@@ -1118,7 +1110,7 @@ mod tests {
                         Tile::Aggregation {
                             kind: AggregateKind::Sum,
                             accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(totals.into()))),
-                            terminal: ColumnValue::Bools(finished.into()),
+                            terminal: finished.into(),
                         },
                     ),
                     ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
@@ -1229,7 +1221,7 @@ mod tests {
         let group = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                ColumnValue::UInts(keys),
+                Tile::Scalar(ColumnValue::UInts(keys)),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -1286,7 +1278,7 @@ mod tests {
         use super::*;
         use crate::interpreter::types::BaseType;
         let collection = |values| Tiling::data_function(Extent::uint_range(16), values);
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         collection(Tiling::Record(
             [
                 ("id".into(), scalar.clone()),

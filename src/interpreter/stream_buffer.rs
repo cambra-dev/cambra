@@ -6,6 +6,7 @@
 //! [`ProducerReleases`](crate::interpreter::producer_releases::ProducerReleases),
 //! which every source keeps rather than only these.
 
+use crate::interpreter::Tile;
 use intervalsets::{
     Bounding, Interval, IntervalSet,
     ops::{Difference, Intersection},
@@ -182,7 +183,7 @@ impl<T> UIntStreamBuffer<T> {
     }
 
     /// Return the non-obsolete indices in `[start_idx, ready_size)` for `producer`.
-    pub(crate) fn get_elements(&self, producer: &str) -> ColumnValue {
+    pub(crate) fn get_elements(&self, producer: &str) -> Tile {
         let obsolete = self
             .releases
             .of(producer)
@@ -197,7 +198,7 @@ impl<T> UIntStreamBuffer<T> {
                 ),
             }
         }
-        ColumnValue::UInts(indices)
+        Tile::Scalar(ColumnValue::UInts(indices))
     }
 
     /// Record where producers registering from now on start: the intersection
@@ -359,10 +360,7 @@ mod tests {
         buf.release("p", covering(3, 6));
         assert_eq!(buf.start_idx, 0, "index 0 is still wanted");
         assert_eq!(buf.buffer.len(), 8);
-        assert_eq!(
-            buf.get_elements("p"),
-            ColumnValue::from_uints(vec![0, 1, 2, 7])
-        );
+        assert_eq!(buf.get_elements("p"), Tile::from_uints(vec![0, 1, 2, 7]));
     }
 
     /// Two releases that meet form one run: adjacent intervals over a discrete
@@ -435,10 +433,7 @@ mod tests {
     fn a_producer_registering_at_the_start_reads_everything() {
         let mut buf = buffer_with(3);
         buf.release("p", Predicate::False);
-        assert_eq!(
-            buf.get_elements("p"),
-            ColumnValue::from_uints(vec![0, 1, 2])
-        );
+        assert_eq!(buf.get_elements("p"), Tile::from_uints(vec![0, 1, 2]));
     }
 
     /// Once the release state is carried, a producer registering from then on
@@ -459,14 +454,14 @@ mod tests {
         buf.release("late", Predicate::False);
         assert_eq!(
             buf.get_elements("late"),
-            ColumnValue::from_uints(Vec::new()),
+            Tile::from_uints(Vec::new()),
             "`p` handled every buffered index, so none is the new producer's"
         );
 
         buf.push(SmolStr::new("e3"));
         assert_eq!(
             buf.get_elements("late"),
-            ColumnValue::from_uints(vec![3]),
+            Tile::from_uints(vec![3]),
             "and what arrives next is"
         );
     }
@@ -480,7 +475,7 @@ mod tests {
         buf.releases.carry_to_new_producers(&Default::default());
         assert_eq!(
             buf.get_elements("early"),
-            ColumnValue::from_uints(vec![0, 1, 2]),
+            Tile::from_uints(vec![0, 1, 2]),
             "it applies at registration, not to whoever is already reading"
         );
     }
@@ -531,7 +526,7 @@ mod tests {
         buf.release("p3", Predicate::False);
         assert_eq!(
             buf.get_elements("p3"),
-            ColumnValue::from_uints(Vec::new()),
+            Tile::from_uints(Vec::new()),
             "and the next version starts after what `p2` handled, not before it",
         );
     }
@@ -554,7 +549,7 @@ mod tests {
         buf.release("late", Predicate::False);
         assert_eq!(
             buf.get_elements("late"),
-            ColumnValue::from_uints(vec![1, 2]),
+            Tile::from_uints(vec![1, 2]),
             "the unfinished indices are still the new producer's to read"
         );
     }
@@ -571,7 +566,7 @@ mod tests {
         buf.release("late", Predicate::False);
         assert_eq!(
             buf.get_elements("late"),
-            ColumnValue::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1]),
             "and the new producer reads exactly what is unreleased"
         );
     }

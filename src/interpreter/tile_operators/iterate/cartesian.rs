@@ -1,4 +1,5 @@
 use super::*;
+use crate::interpreter::Tile;
 use std::sync::PoisonError;
 
 struct Side {
@@ -65,7 +66,7 @@ pub(super) fn subscribe(
         .enumerate()
         .map(|(side, (name, extent))| {
             let tiling =
-                Tiling::data_function(extent.clone(), Tiling::Scalar(Extent::Base(BaseType::Unit)));
+                Tiling::data_function(extent.clone(), Tiling::cells(Extent::Base(BaseType::Unit)));
             Side {
                 name,
                 extent,
@@ -155,7 +156,7 @@ impl CartesianIteration {
             );
             let tiling = Tiling::data_function(
                 side.extent.clone(),
-                Tiling::Scalar(Extent::Base(BaseType::Unit)),
+                Tiling::cells(Extent::Base(BaseType::Unit)),
             );
             tile.restrict_to(&Projection::admitting(pending), &tiling);
             tile.compact();
@@ -170,7 +171,7 @@ impl CartesianIteration {
         }
     }
 
-    fn keys(&self, guard: &TileGuard, tiling: &Tiling) -> ColumnValue {
+    fn keys(&self, guard: &TileGuard, tiling: &Tiling) -> Tile {
         fn terms<'a>(predicate: &'a Predicate, into: &mut Vec<&'a Predicate>) {
             match predicate {
                 Predicate::Or(arms) => arms.iter().for_each(|arm| terms(arm, into)),
@@ -215,14 +216,14 @@ impl CartesianIteration {
                     )
                 })
                 .collect();
-            let mut product = ColumnValue::cartesian_product(columns);
+            let mut product = Tile::cartesian_product(columns);
             for key in product.drain_to_value_iter() {
                 if seen.insert(key.clone()) {
                     keys.push(key);
                 }
             }
         }
-        ColumnValue::from_values(
+        Tile::from_values(
             keys,
             &tiling.domain_extent().expect("product keys have a domain"),
         )
@@ -315,12 +316,7 @@ impl CartesianIteration {
         let pending = Projection::admitting(region.minus(&obsolete.whole_keys())).guard(tiling);
         let keys = self.keys(&pending, tiling);
         let decided = self.decided();
-        let mut tile = Tile::data_function(
-            keys.clone(),
-            Box::new(Tile::Scalar(keys)),
-            decided,
-            BitSet::new(),
-        );
+        let mut tile = Tile::data_function(keys.clone(), Box::new(keys), decided, BitSet::new());
         tile.restrict_to(&guard.projection("IterateExtent"), tiling);
         tile.remove_guarded(obsolete.clone());
         tile

@@ -2736,7 +2736,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
             *self.result.borrow_mut() = Some(self.work.borrow_mut().take().expect("one command")());
         }
         fn input_tiling(&self, _: InputId) -> Tiling {
-            Tiling::Scalar(Extent::Base(crate::interpreter::BaseType::Unit))
+            Tiling::cells(Extent::Base(crate::interpreter::BaseType::Unit))
         }
         fn input_released(&self, _: InputId) -> TileGuard {
             TileGuard::Scalar(if self.work.borrow().is_none() {
@@ -3294,7 +3294,7 @@ mod tests {
 
     #[test]
     fn disjoint_fields_can_be_claimed_on_the_same_row() {
-        let scalar = Tiling::Scalar(Extent::Base(BaseType::Int));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let tiling = Tiling::data_function(
             Extent::uint_range(2),
             Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
@@ -3585,7 +3585,7 @@ mod tests {
         use crate::interpreter::tile_operators::Predicate;
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 999_999))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let released = |through: u64| {
             TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
@@ -3615,7 +3615,7 @@ mod tests {
     fn a_seed_within_a_region_counts_only_its_positions() {
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 9))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
             IntervalSet::new(vec![
@@ -3644,7 +3644,7 @@ mod tests {
     fn a_seed_over_every_u64_is_cut_at_the_multiples_of_rows() {
         let input = Tiling::data_function(
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, u64::MAX))),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let morsels = seed(&input, 1 << 63);
         assert_eq!(morsels.len(), 2);
@@ -3663,7 +3663,7 @@ mod tests {
         let runs = IntervalSet::new(vec![Interval::closed(0, 3), Interval::closed(6, 8)]);
         let input = Tiling::data_function(
             Extent::UIntRange(runs),
-            Tiling::Scalar(Extent::Base(BaseType::Int)),
+            Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let morsels = seed(&input, 2);
         assert_eq!(partition_gap(&input.universal_guard(), &morsels), None);
