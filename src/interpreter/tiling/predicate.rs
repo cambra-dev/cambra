@@ -93,13 +93,20 @@ impl Componentwise {
     /// components, their union has a corner neither componentwise predicate has, so no single
     /// componentwise predicate is it.
     fn join(&self, a: &[&Predicate], b: &[&Predicate]) -> Option<Predicate> {
-        let differing: Vec<usize> = (0..a.len()).filter(|&i| !same_region(a[i], b[i])).collect();
-        let mut components: Vec<Predicate> = a.iter().map(|p| (*p).clone()).collect();
-        match differing.as_slice() {
-            [] => {}
-            [i] => components[*i] = a[*i].union(b[*i]),
-            _ => return None,
+        let mut differences = (0..a.len()).filter(|&i| !same_region(a[i], b[i]));
+        let differing = differences.next();
+        if differences.next().is_some() {
+            return None;
         }
+        let components = (0..a.len())
+            .map(|i| {
+                if Some(i) == differing {
+                    a[i].union(b[i])
+                } else {
+                    a[i].clone()
+                }
+            })
+            .collect();
         Some(self.build(components))
     }
 
