@@ -50,6 +50,7 @@
 
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
+use crate::interpreter::types::canonical;
 use bit_set::BitSet;
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -138,6 +139,7 @@ pub struct CommitEngine {
     /// changelog has no position below its first — see [`Tile::Store`]'s `seed`.
     /// A key absent here has no value until its first change (a collection-valued
     /// key, whose log starts empty).
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     seed: HashMap<Value, Value>,
     /// Per key, its **changelog**: the positions that wrote it, against the values written.
     /// A position a key's changelog omits is decided-absent for that key, its value holding
@@ -148,6 +150,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     changes: HashMap<Value, BTreeMap<Position, Value>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
@@ -1246,13 +1249,6 @@ impl Checkpointed for InductionStoreProducer {
         encode(&name, &InductionStoreCheckpoint { engines, ..whole })
     }
 
-    /// A store's changelog is a map of keys, which encodes in map order.
-    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
-        use crate::interpreter::tile_operators::checkpoint::decode;
-        let name = self.name();
-        decode::<InductionStoreCheckpoint>(&name, a) == decode::<InductionStoreCheckpoint>(&name, b)
-    }
-
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
@@ -1802,13 +1798,6 @@ impl Checkpointed for CommitProducer {
         };
         let whole = whole.expect("a chain applies at least one delta");
         encode(&name, &CommitCheckpoint { engine, ..whole })
-    }
-
-    /// The engine's changelog and the seed are maps of keys, which encode in map order.
-    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
-        use crate::interpreter::tile_operators::checkpoint::decode;
-        let name = self.name();
-        decode::<CommitCheckpoint>(&name, a) == decode::<CommitCheckpoint>(&name, b)
     }
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
@@ -2382,8 +2371,10 @@ enum EnginesPart {
 /// A store's entries at some of its positions, with its seed and frontier.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StorePart {
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     seed: HashMap<Value, Value>,
     decided: Option<Position>,
+    #[serde(serialize_with = "canonical::seq_by_encoding")]
     changes: Vec<(Value, Position, Value)>,
     decided_positions: Vec<Position>,
 }
@@ -3308,11 +3299,13 @@ struct CommitCheckpoint {
     last_committed: Vec<Option<Value>>,
     consumed: Vec<u64>,
     writer_terminal: Vec<bool>,
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     seed: HashMap<Value, Value>,
     engine: Option<CommitEngine>,
     /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
     opened: bool,
     #[cfg(debug_assertions)]
+    #[serde(serialize_with = "canonical::set_by_encoding")]
     reported_closed: std::collections::HashSet<Value>,
 }
 
@@ -9219,8 +9212,10 @@ struct InFlightProposal {
     /// The multi-key read set. Omits a key with no value yet: an append onto an
     /// empty store reads nothing, so it can never go stale (the empty-store
     /// bootstrap).
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     reads: HashMap<Value, Value>,
     /// The multi-key write set, mutable variable writes then fired taps.
+    #[serde(serialize_with = "canonical::map_by_encoding")]
     writes: HashMap<Value, Value>,
     /// The [`TransactDriver`] position this attempt was decided from. Acking it
     /// is how the driver learns the item is finished.
@@ -15518,5 +15513,52 @@ mod tests {
         };
         assert!(decode_row_seeds(&seeds(vec![]), 1).is_empty());
         assert_eq!(decode_row_seeds(&seeds(vec![3, 4]), 1).len(), 2);
+    }
+
+    /// A store part and an in-flight proposal, built twice from one set of entries in opposite
+    /// orders, encode to one sequence of bytes. Their maps iterate in hash order, and a store
+    /// part's changes are filled in that order.
+    #[test]
+    fn a_store_part_and_a_proposal_encode_their_entries_canonically() {
+        use crate::interpreter::tile_operators::checkpoint::encode;
+        let entries = |keys: &[u64]| -> HashMap<Value, Value> {
+            keys.iter()
+                .map(|&at| (Value::UInt(at), Value::Int(at as i64)))
+                .collect()
+        };
+        let part = |keys: &[u64]| StorePart {
+            seed: entries(keys),
+            decided: Some(Position::new(Value::UInt(2))),
+            changes: keys
+                .iter()
+                .flat_map(|&at| {
+                    [1, 2].map(|tick| {
+                        (
+                            Value::UInt(at),
+                            Position::new(Value::UInt(tick)),
+                            Value::Int(tick as i64),
+                        )
+                    })
+                })
+                .collect(),
+            decided_positions: vec![Position::new(Value::UInt(2))],
+        };
+        let proposal = |keys: &[u64]| InFlightProposal {
+            snapshot: Position::new(Value::UInt(1)),
+            reads: entries(keys),
+            writes: entries(keys),
+            attempt: Position::new(Value::UInt(3)),
+            item: Position::new(Value::UInt(4)),
+        };
+        let forward: Vec<u64> = (0..64).collect();
+        let backward: Vec<u64> = forward.iter().rev().copied().collect();
+        assert_eq!(
+            encode("a test", &part(&forward)),
+            encode("a test", &part(&backward))
+        );
+        assert_eq!(
+            encode("a test", &proposal(&forward)),
+            encode("a test", &proposal(&backward))
+        );
     }
 }

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use intervalsets::{Bounding, Interval, IntervalSet};
 
 use crate::ccl::TagMap;
+use crate::interpreter::types::canonical;
 use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
 
 /// Specifies a sub-region of interest within a [`Tile`](crate::interpreter::Tile), used for
@@ -23,7 +24,7 @@ pub enum TileGuard {
     /// True }`: under the enclosing paths `enclosing` admits, the value being the one cell
     /// its path ends in ([leaf rows](TileGuard::leaf_rows)).
     Scalar(Predicate),
-    Record(HashMap<SmolStr, TileGuard>),
+    Record(#[serde(serialize_with = "canonical::map_by_key")] HashMap<SmolStr, TileGuard>),
     /// One region per tag of a [`Tiling::Union`], each within the rows carrying that tag, as a
     /// [`Self::Record`] names one per field.
     Union(TagMap<TileGuard>),

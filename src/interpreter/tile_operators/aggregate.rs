@@ -1267,7 +1267,7 @@ impl MapAggregateState {
 
 /// A [`MapAggregateProducer`]'s state as a checkpoint copies it out, each part sorted by path
 /// ([`compare_paths`]), so a state encodes to one sequence of bytes however its maps were built.
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct MapAggregateCheckpoint {
     accumulators: Vec<(Vec<Value>, GroupAccumulator)>,
     keys_with_nothing_beneath: Vec<Vec<Value>>,
@@ -1325,7 +1325,7 @@ fn paths_guard(paths: &[Vec<Value>], tiling: &Tiling) -> TileGuard {
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
@@ -1335,7 +1335,7 @@ struct Stated {
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1740,13 +1740,6 @@ impl Checkpointed for MapAggregateProducer {
                 stated,
             },
         )
-    }
-
-    /// An accumulator holds values, whose records encode in map order.
-    fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
-        let name = self.name();
-        checkpoint::decode::<MapAggregateCheckpoint>(&name, a)
-            == checkpoint::decode::<MapAggregateCheckpoint>(&name, b)
     }
 }
 
@@ -5151,7 +5144,7 @@ mod map_aggregate_consuming_tests {
 }
 
 /// One group's accumulator in a map aggregate.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum GroupAccumulator {
     /// The group's elements folded by the aggregate's law ([`AggregateKind::accumulate`]).
     Fold(Tile),

@@ -12,6 +12,7 @@ use std::borrow::Cow;
 
 use super::curry_level::CurryLevel;
 use super::guard::domain_prefix;
+use crate::interpreter::types::canonical;
 use crate::{
     ccl::{AggregateKind, TagMap},
     interpreter::{
@@ -158,7 +159,9 @@ pub enum Tile {
     /// A field without an `absent` entry has a cell at every row, or at none before arrival.
     /// See `src/interpreter/design-operators.md`, "The release contract".
     Record {
+        #[serde(serialize_with = "canonical::map_by_key")]
         fields: HashMap<SmolStr, Tile>,
+        #[serde(serialize_with = "canonical::bit_sets_by_key")]
         absent: HashMap<SmolStr, BitSet>,
     },
     /// A variant whose payload holds a collection: the rows it stands over partitioned among
@@ -189,6 +192,7 @@ pub enum Tile {
         /// Logically removed keys. 1 = removed; empty means every key is present. `domain` is
         /// preserved so `to_guard` can report every key ever seen, enabling complete source
         /// releasing.
+        #[serde(serialize_with = "canonical::bit_set")]
         deleted: BitSet,
         /// Whether this level gains no key once the level beneath is complete under every path.
         /// A cut keeps it, and a merge unites the sides' statements ([`merged_follow`]).

@@ -184,9 +184,6 @@
 //! - A memo over a scalar, an aggregation or a store copies its whole cache at each copy. A memo
 //!   over a collection changes and removes each key whole where a release names some fields' cells
 //!   beneath it, and a memo over a record changes a store field whole at each consume.
-//! - A checkpoint holding a map encodes it in iteration order, so two equal states can differ in
-//!   bytes ([`Checkpointed::same_checkpoint`]), and a whole copy can be written again
-//!   unchanged.
 //! - An output can depend on a reading the run cannot repeat: a clock's, or the reply to a call
 //!   outside the program. No observation log records such a reading, and nothing holds the output
 //!   until one does.

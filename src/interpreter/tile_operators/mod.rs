@@ -2120,8 +2120,12 @@ pub trait Checkpointed: TileProducer {
     }
 
     /// Whether the checkpoints `a` and `b` decode to one state. The default compares the bytes.
-    /// A checkpoint that holds a map encodes it in the map's iteration order, so two equal states
-    /// can encode to different bytes, and a breaker whose deltas rebuild such a map decodes both.
+    /// Equal states encode to equal bytes, because a hash map or set encodes in an order that its
+    /// entries determine ([`canonical`](crate::interpreter::types::canonical)). Two breakers
+    /// override it to decode and compare, because their `apply_deltas` builds a layout other than a
+    /// fresh checkpoint's. A memo's delta-applied cache holds a collection's keys in ascending
+    /// order, and its live cache holds them in arrival order. A rekey's live output marks released
+    /// keys deleted, and a delta drops them.
     fn same_checkpoint(&self, a: &[u8], b: &[u8]) -> bool {
         a == b
     }

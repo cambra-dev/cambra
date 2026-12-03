@@ -1048,9 +1048,11 @@ A sink's breaker is no producer, so its `as_producer` answers
 A durable run copies only what changed in a keyed breaker. `take_changes` answers the regions
 changed and removed since its previous answer, `checkpoint_delta` encodes the state restricted to a
 changed region with the parts no region holds, and `apply_deltas` applies a chain of such deltas to
-a checkpoint. `same_checkpoint` compares two checkpoints by the state they decode to, for a breaker
-whose encoding follows a map's iteration order. The default `take_changes` answers the whole state,
-and a breaker that keeps that default overrides none of the other three
+a checkpoint. `same_checkpoint` decodes and compares for two breakers whose `apply_deltas` builds a
+layout other than a fresh checkpoint's. A memo's delta-applied cache holds a collection's keys in
+ascending order, and its live cache holds them in arrival order. A rekey's live output marks
+released keys deleted, and a delta drops them. The default `take_changes` answers the whole
+state, and a breaker that keeps that default overrides none of the other three
 ([The implementation](../../docs/durability.md#the-implementation)).
 
 `Breaker::input_taken` answers the guard a breaker has taken of an input: what it has released, and

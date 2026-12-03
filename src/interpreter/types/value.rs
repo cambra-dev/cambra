@@ -8,6 +8,7 @@ use intervalsets::numeric::Domain;
 use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
+use crate::interpreter::types::canonical;
 use crate::interpreter::{
     BinOpKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column, tuple_field,
 };
@@ -358,7 +359,7 @@ pub enum Value {
     /// A function value (collection of bindings)
     Function(Vec<FuncBinding>),
     /// A record value
-    Record(HashMap<SmolStr, Value>),
+    Record(#[serde(serialize_with = "canonical::map_by_key")] HashMap<SmolStr, Value>),
     /// A compiled function, which has no encoding: a checkpoint holding one fails to encode
     /// ([`checkpoint::encode`](crate::interpreter::tile_operators::checkpoint::encode)).
     ComputableFunction(#[serde(with = "no_encoding")] FunctionDef),

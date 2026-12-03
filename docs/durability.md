@@ -1096,6 +1096,14 @@ the chain holds positions `0..𝑛` and that each delta carries the base's gener
 checks each delta against a fresh copy: the delta applied to the latest record's state decodes to
 the breaker's checkpoint (`Checkpointed::same_checkpoint`).
 
+Equal breaker states encode to equal bytes, so a base record equal to the latest record's state
+writes nothing. A hash map or set in a checkpoint encodes in ascending order of its keys, or of the
+keys' encodings where the key type has no total order (`src/interpreter/types/canonical.rs`).
+`same_checkpoint` decodes and compares for two breakers whose `apply_deltas` builds a layout other
+than a fresh checkpoint's. A memo's delta-applied cache holds a collection's keys in ascending
+order, and its live cache holds them in arrival order. A rekey's live output marks released keys
+deleted, and a delta drops them.
+
 The keyed breakers are `MapAggregate`, `RekeySorted`, `Memo` over a collection, a record or a
 variant, the transaction store and the induction store:
 

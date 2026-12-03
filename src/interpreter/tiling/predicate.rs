@@ -14,6 +14,7 @@ use intervalsets::{
 };
 
 use super::interval_sets::{holds, right_ends_ascend, single_interval_set};
+use crate::interpreter::types::canonical;
 use crate::{
     ccl::{BaseType, FieldKey, TagMap},
     interpreter::{
@@ -169,7 +170,7 @@ pub enum Predicate {
     /// described field by field, as a [`Record`](Self::Record) or a union of them.
     Intervals(#[serde(with = "interval_set_encoding")] IntervalSet<Value>),
     /// A componentwise predicate over a record key: the AND of each field's predicate.
-    Record(HashMap<SmolStr, Predicate>),
+    Record(#[serde(serialize_with = "canonical::map_by_key")] HashMap<SmolStr, Predicate>),
     /// The union of multiple predicates — admits any value accepted by any arm.
     ///
     /// A union of componentwise predicates as [`Predicate::flatten_or`] leaves it: no two arms join

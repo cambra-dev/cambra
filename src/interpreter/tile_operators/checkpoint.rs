@@ -84,12 +84,16 @@ mod tests {
     use bit_set::BitSet;
     use intervalsets::{Interval, IntervalSet};
     use serde::{Serialize, de::DeserializeOwned};
+    use smol_str::SmolStr;
 
     use super::{decode, encode};
     use crate::ccl::nominal::{NominalCtor, NominalDecl};
     use crate::ccl::{BaseType, FieldKey, Label, TagMap, Type};
+    use crate::interpreter::commit_operator::CommitEngine;
     use crate::interpreter::tile_operators::test_helpers::two_levels_of_ints;
-    use crate::interpreter::{ColumnValue, FunctionDef, Predicate, Tile, Value};
+    use crate::interpreter::{
+        ColumnValue, FunctionDef, Position, Predicate, Tile, TileGuard, Value,
+    };
 
     const PINNED: [u8; 22] = [
         8, 1, 4, 115, 111, 109, 101, 0, 0, 5, 3, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 4,
@@ -152,6 +156,126 @@ mod tests {
         ));
     }
 
+    /// A hash set as a debug build's checkpoint holds one.
+    #[cfg(debug_assertions)]
+    #[derive(Serialize, PartialEq)]
+    struct Members(
+        #[serde(serialize_with = "crate::interpreter::types::canonical::set_by_encoding")]
+        std::collections::HashSet<Value>,
+    );
+
+    /// A commit engine seeded with `keys` and stepped once, writing each of them.
+    fn stepped_engine(keys: Vec<u64>) -> CommitEngine {
+        let mut engine = CommitEngine::seeded_at(
+            None,
+            keys.iter()
+                .map(|&at| (Value::UInt(at), Value::Int(-1)))
+                .collect(),
+        );
+        engine.step(
+            Position::new(Value::UInt(1)),
+            Some(
+                keys.iter()
+                    .map(|&at| (Value::UInt(at), Value::Int(at as i64)))
+                    .collect(),
+            ),
+        );
+        engine
+    }
+
+    /// A record tile with a field per key, each absent at its first row. Each absent bit set's
+    /// capacity follows the first key, so two orders of `keys` give the bit sets two capacities.
+    fn record_with_absent_rows(keys: Vec<u64>) -> Tile {
+        let capacity = 1 + 64 * keys[0] as usize;
+        let name = |at: u64| SmolStr::from(format!("f{at}"));
+        let absent = keys
+            .iter()
+            .map(|&at| {
+                let mut rows = BitSet::with_capacity(capacity);
+                rows.insert(0);
+                (name(at), rows)
+            })
+            .collect();
+        let fields = keys
+            .into_iter()
+            .map(|at| (name(at), Tile::Scalar(ColumnValue::UInts(vec![at, at]))))
+            .collect();
+        Tile::Record { fields, absent }
+    }
+
+    /// Each map and set a checkpoint holds, built twice from one set of entries in opposite
+    /// insertion orders, encodes to one sequence of bytes, as does a bit set at two capacities. Two
+    /// maps built apart iterate in different orders.
+    #[test]
+    fn equal_states_encode_to_equal_bytes() {
+        fn twice<T: Serialize + PartialEq>(build: impl Fn(Vec<u64>) -> T) {
+            let keys: Vec<u64> = (0..64).collect();
+            let (forward, backward) =
+                (build(keys.clone()), build(keys.into_iter().rev().collect()));
+            assert!(forward == backward, "the two builds hold one state");
+            assert_eq!(encode("a test", &forward), encode("a test", &backward));
+        }
+        let name = |at: u64| SmolStr::from(format!("f{at}"));
+        twice(|keys| {
+            Value::Record(
+                keys.into_iter()
+                    .map(|at| (name(at), Value::UInt(at)))
+                    .collect(),
+            )
+        });
+        twice(|keys| {
+            Tile::record(
+                keys.into_iter()
+                    .map(|at| (name(at), Tile::Scalar(ColumnValue::UInts(vec![at]))))
+                    .collect(),
+            )
+        });
+        twice(|keys| {
+            Predicate::Record(
+                keys.into_iter()
+                    .map(|at| (name(at), Predicate::point(Value::UInt(at))))
+                    .collect(),
+            )
+        });
+        twice(|keys| {
+            TileGuard::Record(
+                keys.into_iter()
+                    .map(|at| {
+                        (
+                            name(at),
+                            TileGuard::Scalar(Predicate::point(Value::UInt(at))),
+                        )
+                    })
+                    .collect(),
+            )
+        });
+        twice(stepped_engine);
+        twice(record_with_absent_rows);
+        #[cfg(debug_assertions)]
+        twice(|keys| Members(keys.into_iter().map(Value::UInt).collect()));
+        let mut wide = BitSet::with_capacity(1024);
+        wide.insert(0);
+        let deleted = |deleted: BitSet| {
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
+                Predicate::False,
+                deleted,
+            )
+        };
+        let (wide, narrow) = (deleted(wide), deleted(BitSet::from_bytes(&[0b1000_0000])));
+        assert_eq!(wide, narrow);
+        assert_eq!(encode("a test", &wide), encode("a test", &narrow));
+    }
+
+    #[test]
+    fn a_record_tile_and_a_commit_engine_decode_to_the_ones_encoded() {
+        let keys: Vec<u64> = (0..8).rev().collect();
+        decodes_to_itself(record_with_absent_rows(keys.clone()));
+        let engine = stepped_engine(keys);
+        assert!(decode::<CommitEngine>("a test", &encode("a test", &engine)) == engine);
+    }
+
     #[test]
     // postcard reports a custom error without its message.
     #[should_panic(expected = "a test encodes its state")]
@@ -167,11 +291,12 @@ mod tests {
             tag: tag("some"),
             inner: Box::new(Value::Int(-3)),
         };
-        let guard = crate::interpreter::TileGuard::Function(
-            crate::interpreter::FunctionGuard::Domain(Predicate::Intervals(IntervalSet::new(
-                vec![Interval::closed(Value::UInt(1), Value::UInt(4))],
-            ))),
-        );
+        let guard = TileGuard::Function(crate::interpreter::FunctionGuard::Domain(
+            Predicate::Intervals(IntervalSet::new(vec![Interval::closed(
+                Value::UInt(1),
+                Value::UInt(4),
+            )])),
+        ));
         assert_eq!(
             encode("a test", &(value, guard))[1..],
             PINNED,
