@@ -6,7 +6,9 @@ use bit_set::BitSet;
 use indoc::indoc;
 use rstest::rstest;
 
-use super::helpers::{check_compile_error, check_scalar, check_sink, check_tile, make_int_list};
+use super::helpers::{
+    check_compile_error, check_scalar, check_sink, check_tile, compile_panic, make_int_list,
+};
 
 use cambra::ccl::infer::{TypeInferenceContext, infer, typecheck};
 use cambra::ccl::lower::{LoweringContext, lower_stmts};
@@ -898,6 +900,92 @@ fn a_refined_divisor_entailed_by_the_argument() {
         "#},
         Value::Int(2),
     )
+}
+
+/// A refined result passed to a refined parameter, as a comprehension's element. `discount`'s
+/// result type is `off`'s parameter type, so the call is admitted.
+#[test]
+fn a_refined_result_passed_to_a_refined_parameter() {
+    check_scalar(
+        indoc! {r#"
+            def off(p: Int, pct: {Int where 0 <= _ and _ <= 100}) => Int:
+                p * (100 - pct) // 100
+            def discount(t: Int) => {Int where 0 <= _ and _ <= 100}:
+                if t > 5:
+                    10
+                else:
+                    0
+            sum([off(100, discount(c)) for c in [1, 9]])
+        "#},
+        Value::Int(190),
+    )
+}
+
+/// The call of [`a_refined_result_passed_to_a_refined_parameter`] in a comprehension's guard.
+/// `inline` meets the argument at the type `Int`, which does not entail the parameter's
+/// refinement, and panics rather than substitute it. Once the guard compiles as the element
+/// does, this returns `10` and the `should_panic` comes off.
+#[test]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "This needs a `restrict` lift, not a substitution")]
+fn a_refined_result_passed_to_a_refined_parameter_in_a_guard() {
+    check_scalar(
+        indoc! {r#"
+            def off(p: Int, pct: {Int where 0 <= _ and _ <= 100}) => Int:
+                p * (100 - pct) // 100
+            def discount(t: Int) => {Int where 0 <= _ and _ <= 100}:
+                if t > 5:
+                    10
+                else:
+                    0
+            sum([c for c in [1, 9] if off(100, discount(c)) > 0])
+        "#},
+        Value::Int(10),
+    )
+}
+
+/// `clamp`'s body does not meet its result annotation, since an `if` refines neither branch by
+/// its condition. Under `sum` the program is refused for that.
+#[test]
+fn a_result_annotation_its_body_does_not_meet_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            def half(p: {Int where _ >= 0}) => Int:
+                p // 2
+            def clamp(t: Int) => {Int where _ >= 0}:
+                if t > 0:
+                    t
+                else:
+                    0
+            sum([c for c in [1, 9] if half(clamp(c)) > 0])
+        "#},
+        "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int",
+    )
+}
+
+/// The program of [`a_result_annotation_its_body_does_not_meet_is_refused`] with the
+/// comprehension as its result. Substitution panics before the mismatch is reported. Once the
+/// program is refused as its neighbour is, the `should_panic` comes off.
+#[test]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "substitution dropped the type of a replaced occurrence")]
+fn a_result_annotation_its_body_does_not_meet_under_a_collection_result() {
+    let reported = compile_panic(indoc! {r#"
+        def half(p: {Int where _ >= 0}) => Int:
+            p // 2
+        def clamp(t: Int) => {Int where _ >= 0}:
+            if t > 0:
+                t
+            else:
+                0
+        [c for c in [1, 9] if half(clamp(c)) > 0]
+    "#});
+    assert!(
+        reported.contains("Annotation mismatch"),
+        "a pass panicked: {reported}"
+    );
 }
 
 /// A `let` bound to a call carries no refinement to compose with: `//` records no

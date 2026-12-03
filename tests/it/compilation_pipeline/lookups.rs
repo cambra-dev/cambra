@@ -1,6 +1,6 @@
 use indoc::indoc;
 
-use super::helpers::{check_compile_error, check_scalar};
+use super::helpers::{check_collection_tile, check_compile_error, check_scalar, make_int_list};
 
 use cambra::interpreter::Value;
 
@@ -98,5 +98,38 @@ xs = [1,2,3]
 xs[int_to_uint(5)]! == 2
         "#},
         "Type mismatch for this call: expected {UInt where _ < 3}, found {UInt where 5 == _}",
+    )
+}
+
+/// A guard over a record field computed from a checked lookup, summed.
+#[test]
+fn a_guard_over_a_field_computed_from_a_checked_lookup() {
+    check_scalar(
+        indoc! {r#"
+            prices = map(["pen" -> 150])
+            os = [(s="pen", q=2), (s="cap", q=1)]
+            ys = [(s=o.s, t=prices[o.s].unwrap_or(0) * o.q) for o in os]
+            sum([y.t for y in ys if y.t > 0])
+        "#},
+        Value::Int(300),
+    )
+}
+
+/// The comprehension of [`a_guard_over_a_field_computed_from_a_checked_lookup`] as the
+/// program's result. The check after lambda elimination rejects the tree. Once it compiles,
+/// this returns the one positive total, `[300]`, and the `should_panic` comes off.
+#[test]
+// Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
+// the gap closed, regressed, or went away, and nothing runs ignored tests here.
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn a_guard_over_a_field_computed_from_a_checked_lookup_as_the_result() {
+    check_collection_tile(
+        indoc! {r#"
+            prices = map(["pen" -> 150])
+            os = [(s="pen", q=2), (s="cap", q=1)]
+            ys = [(s=o.s, t=prices[o.s].unwrap_or(0) * o.q) for o in os]
+            [y.t for y in ys if y.t > 0]
+        "#},
+        make_int_list(&[300]),
     )
 }
