@@ -11,6 +11,30 @@ use cambra::interpreter::Value;
 
 use super::helpers::{check_compile_error, check_scalar, make_tuple};
 
+#[test]
+fn repeated_instance_parameters_bind_consistently() {
+    let decl = indoc! {"
+        type Duo(A, B) = {A, B}
+        trait Tag(C):
+            def tag(c: C) => Int
+        instance forall (T) Tag(Duo(T, T)):
+            def tag(c):
+                1
+    "};
+    let concrete = indoc! {"
+        instance Tag(Duo(Int, String)):
+            def tag(c):
+                2
+    "};
+    let call = r#"summon(Tag(_))::tag(Duo::new((1, "a")))"#;
+    check_scalar(&format!("{decl}{concrete}{call}"), Value::Int(2));
+    check_compile_error(&format!("{decl}{call}"), "No Tag instance for Tag::tag");
+    check_scalar(
+        &format!("{decl}summon(Tag(_))::tag(Duo::new((1, 2)))"),
+        Value::Int(1),
+    );
+}
+
 /// The declarations the declared-trait cases share: a shape with two nominal types, and a
 /// container over a list.
 const SHAPES: &str = indoc! {"
