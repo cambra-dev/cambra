@@ -11,6 +11,8 @@ repository = "https://github.com/cambra-dev/cambra"
 # absent and Cargo is what holds it out.
 [dependencies]
 chl-parser = { path = "../chl-parser" }
+num-bigint = "0.5"
+num-traits = "0.2"
 
 [dev-dependencies]
 indoc = "1.0"

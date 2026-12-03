@@ -118,7 +118,7 @@ fn test_joins(#[case] code: &str, #[case] expected: Tile) {
 fn a_join_side_holding_a_union() {
     check_scalar(
         "sum([a * b for a in [1, 2, 3] for b in [1, 2, 3, 4] if a + sum([1] ++ [1]) == b])",
-        Value::Int(11),
+        Value::int(11),
     );
 }
 
@@ -133,7 +133,7 @@ fn a_multi_arm_predicate_on_a_hash_join() {
                 for x in [1, 2, 3] for y in [30, 20, 10] for z in [1, 2, 3]
                 if x == z if y == z * 10 if y - x > 15])
         "},
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -143,18 +143,18 @@ fn a_multi_arm_predicate_on_a_hash_join() {
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum([1,2,3])", Value::Int(6))]
-#[case("max([x + 1 for x in [1,2,3]])", Value::Int(4))]
-#[case("max([x + sum([1,2,3]) for x in [1,2,3]])", Value::Int(9))]
+#[case("sum([1,2,3])", Value::int(6))]
+#[case("max([x + 1 for x in [1,2,3]])", Value::int(4))]
+#[case("max([x + sum([1,2,3]) for x in [1,2,3]])", Value::int(9))]
 // `Bool` is `Orderable`, with `False < True` (`docs/chl-spec.md`, "Trait requirements").
 #[case("max([False, True, False])", Value::Bool(true))]
 #[case("max([False, False])", Value::Bool(false))]
 #[case("min([False, True, False])", Value::Bool(false))]
 #[case("min([True, True])", Value::Bool(true))]
-#[case("min([x + 1 for x in [1,2,3]])", Value::Int(2))]
-#[case("min([x + sum([1,2,3]) for x in [1,2,3]])", Value::Int(7))]
-#[case("min([-3, 5, 0])", Value::Int(-3))]
-#[case("min([7])", Value::Int(7))]
+#[case("min([x + 1 for x in [1,2,3]])", Value::int(2))]
+#[case("min([x + sum([1,2,3]) for x in [1,2,3]])", Value::int(7))]
+#[case("min([-3, 5, 0])", Value::int(-3))]
+#[case("min([7])", Value::int(7))]
 fn test_aggregates(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -204,7 +204,7 @@ fn test_groupby(#[case] code: &str, #[case] expected: Tile) {
     sum([max(g) for g in groupby([1, 2, 3, 4], \x -> sum([z for z in ys if z > k]) + x // 2)])
 "}, 8)]
 fn a_group_by_key_filters_a_binding_outside_it(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 // A group-by whose element type is a singleton refinement (`[1]`, `[1, 1]`) keys the same
@@ -327,12 +327,12 @@ fn check_map_entries(code: &str, mut expected: Vec<(Value, Value)>) {
 // as the same list and nothing below the parser reads them differently.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[case("map([(1, 10), (2, 20)])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
-#[case("map([(3, 30), (1, 10), (2, 20)])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20)), (Value::Int(3), Value::Int(30))])]
-#[case("map([('a', 1), ('b', 2)])", vec![(Value::String("a".into()), Value::Int(1)), (Value::String("b".into()), Value::Int(2))])]
-#[case("map([(1, 10)])", vec![(Value::Int(1), Value::Int(10))])]
-#[case::entry_literal("map([1: 10, 2: 20])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
-#[case::entry_comprehension("map([k: k * 10 for k in [1, 2]])", vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::Int(20))])]
+#[case("map([(1, 10), (2, 20)])", vec![(Value::int(1), Value::int(10)), (Value::int(2), Value::int(20))])]
+#[case("map([(3, 30), (1, 10), (2, 20)])", vec![(Value::int(1), Value::int(10)), (Value::int(2), Value::int(20)), (Value::int(3), Value::int(30))])]
+#[case("map([('a', 1), ('b', 2)])", vec![(Value::String("a".into()), Value::int(1)), (Value::String("b".into()), Value::int(2))])]
+#[case("map([(1, 10)])", vec![(Value::int(1), Value::int(10))])]
+#[case::entry_literal("map([1: 10, 2: 20])", vec![(Value::int(1), Value::int(10)), (Value::int(2), Value::int(20))])]
+#[case::entry_comprehension("map([k: k * 10 for k in [1, 2]])", vec![(Value::int(1), Value::int(10)), (Value::int(2), Value::int(20))])]
 fn test_map(#[case] code: &str, #[case] expected: Vec<(Value, Value)>) {
     check_map_entries(code, expected);
 }
@@ -371,7 +371,7 @@ fn bug_duplicate_constant_map_key_panics_instead_of_compile_error() {
     sum([1 for k in set(s)])
 "#}, 1)]
 fn a_set_nested_as_a_comprehension_source_is_driven(#[case] code: &str, #[case] count: i64) {
-    check_scalar(code, Value::Int(count));
+    check_scalar(code, Value::int(count));
 }
 
 // Pinned: a set of a set fed to a sink does not compile. The outer set's key domain reads the
@@ -750,9 +750,9 @@ fn test_new_compile(#[case] code: &str, #[case] expected_ccl: &str, #[case] expe
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(0)),
-            (Value::UInt(1), Value::Int(10)),
-            (Value::UInt(2), Value::Int(20)),
+            (Value::UInt(0), Value::int(0)),
+            (Value::UInt(1), Value::int(10)),
+            (Value::UInt(2), Value::int(20)),
         ]);
     data_source
         .write()
@@ -786,14 +786,14 @@ fn test_new_compile(#[case] code: &str, #[case] expected_ccl: &str, #[case] expe
     indoc::indoc! {r#"
         g = groupby([1,2,3,4], \y -> y // 2)
         sum([sum(x) for x in g]) + sum([max(x) for x in g])"#},
-    Value::Int(18)
+    Value::int(18)
 )]
 // Three, including a repeat of the first.
 #[case(
     indoc::indoc! {r#"
         g = groupby([1,2,3,4], \y -> y // 2)
         sum([sum(x) for x in g]) + sum([max(x) for x in g]) + sum([sum(x) for x in g])"#},
-    Value::Int(28)
+    Value::int(28)
 )]
 fn test_shared_grouping(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -847,7 +847,7 @@ fn a_conditional_between_groups_at_two_keys_has_no_join() {
 fn groups_read_at_the_keys_of_nested_loops(#[case] body: &str, #[case] expected: i64) {
     check_scalar(
         &format!("g = groupby([1, 2, 3], \\x -> x > 1)\n{body}"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -887,7 +887,7 @@ fn groups_read_at_the_keys_of_nested_for_loops(#[case] body: &str, #[case] expec
                     {body}
             t
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -924,7 +924,7 @@ fn a_group_loop_nested_with_an_element_loop(#[case] nest: &str, #[case] expected
             {nest}
             t
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -955,7 +955,7 @@ fn a_group_s_filtered_elements_fed_per_group(#[case] body: &str, #[case] expecte
             ch: Feed(_)
             {body}sum([v for v in ch])
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1029,7 +1029,7 @@ fn a_guard_in_a_loop_over_the_outer_element_s_collection(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// The sharing [`test_shared_grouping`] *describes*, pinned.
@@ -1098,7 +1098,7 @@ fn test_grouping_built_once(#[case] code: &str) {
             case Option::none:
                 0
     "},
-    Value::Int(10)
+    Value::int(10)
 )]
 #[case::map_absent(
     indoc! {"
@@ -1109,7 +1109,7 @@ fn test_grouping_built_once(#[case] code: &str) {
             case Option::none:
                 0
     "},
-    Value::Int(0)
+    Value::int(0)
 )]
 // A `Set(K)` is `Map(K, unit)`, so its lookup is membership as a value.
 #[case::set_present(
@@ -1121,7 +1121,7 @@ fn test_grouping_built_once(#[case] code: &str) {
             case Option::none:
                 0
     "},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case::set_absent(
     indoc! {"
@@ -1132,7 +1132,7 @@ fn test_grouping_built_once(#[case] code: &str) {
             case Option::none:
                 0
     "},
-    Value::Int(0)
+    Value::int(0)
 )]
 fn checked_lookup_answers_presence(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1151,7 +1151,7 @@ fn checked_lookup_answers_presence(#[case] code: &str, #[case] expected: Value) 
             case Option::none:
                 0
     "},
-    Value::Int(304)
+    Value::int(304)
 )]
 #[case::absent(
     indoc! {"
@@ -1162,7 +1162,7 @@ fn checked_lookup_answers_presence(#[case] code: &str, #[case] expected: Value) 
             case Option::none:
                 0
     "},
-    Value::Int(0)
+    Value::int(0)
 )]
 fn checked_lookup_of_a_product_value(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1181,28 +1181,28 @@ fn checked_lookup_of_a_product_value(#[case] code: &str, #[case] expected: Value
         m = map([((1, 2), 10), ((3, 4), 20)])
         sum([v for v in m])
     "#},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::map_over_records(
     indoc! {r#"
         m = map([((a=1, b=2), 10), ((a=3, b=4), 20)])
         sum([v for v in m])
     "#},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::group_by_a_tuple(
     indoc! {r#"
         g = groupby([(1, 2), (1, 2), (3, 4)], \x -> x)
         sum([sum([y.1 for y in grp]) for grp in g])
     "#},
-    Value::Int(8)
+    Value::int(8)
 )]
 #[case::group_by_a_record(
     indoc! {r#"
         g = groupby([(a=1, b=2), (a=1, b=2), (a=3, b=4)], \x -> x)
         sum([sum([y.b for y in grp]) for grp in g])
     "#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // A key built from the element alone, a pair of it or a one-field record of it, which fuses into
 // one column of records: `Converse` inverts only a column.
@@ -1211,14 +1211,14 @@ fn checked_lookup_of_a_product_value(#[case] code: &str, #[case] expected: Value
         g = groupby([1, 1, 2], \x -> (x, x))
         sum([sum(grp) for grp in g])
     "#},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case::group_by_a_one_field_record_of_the_element(
     indoc! {r#"
         g = groupby([1, 1, 2], \x -> (k=x))
         sum([sum(grp) for grp in g])
     "#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // A component every key shares, which is the ordinary shape of keyed data — every row
 // for one account, every order for one SKU. That component's type is its own singleton
@@ -1230,21 +1230,21 @@ fn checked_lookup_of_a_product_value(#[case] code: &str, #[case] expected: Value
         m = map([((1, 2), 10), ((1, 4), 20)])
         sum([v for v in m])
     "#},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::map_over_records_sharing_a_field(
     indoc! {r#"
         m = map([((a=1, b=2), 10), ((a=1, b=4), 20)])
         sum([v for v in m])
     "#},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::one_entry_map_over_tuples(
     indoc! {r#"
         m = map([((1, 2), 10)])
         sum([v for v in m])
     "#},
-    Value::Int(10)
+    Value::int(10)
 )]
 fn a_product_keys_a_collection(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1253,8 +1253,8 @@ fn a_product_keys_a_collection(#[case] code: &str, #[case] expected: Value) {
 /// A tuple-keyed checked lookup, present and absent.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::present("(1, 2)", Value::Int(10))]
-#[case::absent("(9, 9)", Value::Int(0))]
+#[case::present("(1, 2)", Value::int(10))]
+#[case::absent("(9, 9)", Value::int(0))]
 fn a_product_key_decides_presence(#[case] key: &str, #[case] expected: Value) {
     let code = indoc! {r#"
         m = map([((1, 2), 10), ((3, 4), 20)])
@@ -1294,19 +1294,19 @@ fn a_surplus_column_does_not_reach_the_comparison(#[case] comparison: &str) {
         else:
             0
     "#};
-    check_scalar(&code, Value::Int(1));
+    check_scalar(&code, Value::int(1));
 }
 
 /// Equality on a product, which is what a keyed collection's group predicate compares and
 /// what a program can now write directly.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::tuple_equal("(1, 2) == (1, 2)", Value::Int(1))]
-#[case::tuple_unequal("(1, 2) == (1, 9)", Value::Int(0))]
-#[case::record_equal("(a=1, b=\"x\") == (a=1, b=\"x\")", Value::Int(1))]
-#[case::record_unequal("(a=1, b=\"x\") == (a=1, b=\"y\")", Value::Int(0))]
-#[case::nested("(1, (2, \"a\")) == (1, (2, \"a\"))", Value::Int(1))]
-#[case::not_equals("(1, 2) != (1, 9)", Value::Int(1))]
+#[case::tuple_equal("(1, 2) == (1, 2)", Value::int(1))]
+#[case::tuple_unequal("(1, 2) == (1, 9)", Value::int(0))]
+#[case::record_equal("(a=1, b=\"x\") == (a=1, b=\"x\")", Value::int(1))]
+#[case::record_unequal("(a=1, b=\"x\") == (a=1, b=\"y\")", Value::int(0))]
+#[case::nested("(1, (2, \"a\")) == (1, (2, \"a\"))", Value::int(1))]
+#[case::not_equals("(1, 2) != (1, 9)", Value::int(1))]
 fn products_compare_componentwise(#[case] comparison: &str, #[case] expected: Value) {
     check_scalar(
         &indoc::formatdoc!(
@@ -1340,7 +1340,7 @@ fn record_types_in_two_field_orders_compare(#[case] right: &str) {
         else:
             0
     "#};
-    check_scalar(&code, Value::Int(1));
+    check_scalar(&code, Value::int(1));
 }
 
 /// A group-by's groups are themselves collections, so a checked lookup on one would carry
@@ -1375,30 +1375,30 @@ fn a_group_valued_lookup_is_rejected_by_name() {
 /// `docs/chl-spec.md`, "4.10 `match` — tag dispatch" gives for per-element dispatch.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::both_present("sum([or_zero(m[k]) for k in [1, 2]])", Value::Int(30))]
-#[case::one_absent("sum([or_zero(m[k]) for k in [1, 9]])", Value::Int(10))]
-#[case::all_absent("sum([or_zero(m[k]) for k in [8, 9]])", Value::Int(0))]
+#[case::both_present("sum([or_zero(m[k]) for k in [1, 2]])", Value::int(30))]
+#[case::one_absent("sum([or_zero(m[k]) for k in [1, 9]])", Value::int(10))]
+#[case::all_absent("sum([or_zero(m[k]) for k in [8, 9]])", Value::int(0))]
 // A **filtered** key stream, which is where the answer's row alignment is load-bearing. A
 // `Restrict` marks a dropped key's row deleted rather than removing it, so a lookup that
 // searched its inputs uncompacted would answer the filtered-out key as present and sum it
 // (30 rather than 20 below), and would hand the answer a deletion set naming positions of a
 // column it no longer shares.
-#[case::filtered_keys("sum([or_zero(m[k]) for k in [1, 2, 3] if k > 1])", Value::Int(20))]
-#[case::filtered_to_absent("sum([or_zero(m[k]) for k in [1, 2, 3] if k > 2])", Value::Int(0))]
+#[case::filtered_keys("sum([or_zero(m[k]) for k in [1, 2, 3] if k > 1])", Value::int(20))]
+#[case::filtered_to_absent("sum([or_zero(m[k]) for k in [1, 2, 3] if k > 2])", Value::int(0))]
 // **Correlated**: an inner comprehension reading the outer binder, so the keys arrive as a
 // group per outer row and each is answered where it sits. Scaled by the row, then keyed by it,
 // then reading it beside the key: 10 + 20, (10 + 0) + (20 + 0), and (11 + 12) + (1 + 2).
 #[case::correlated_scaled(
     "sum([sum([or_zero(m[k]) * r for k in [1, 9]]) for r in [1, 2]])",
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::correlated_key(
     "sum([sum([or_zero(m[k + r]) for k in [1, 9]]) for r in [0, 1]])",
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case::correlated_beside_the_key(
     "sum([sum([or_zero(m[r]) + k for k in [1, 2]]) for r in [1, 9]])",
-    Value::Int(26)
+    Value::int(26)
 )]
 fn checked_lookup_over_a_key_stream(#[case] tail: &str, #[case] expected: Value) {
     let code = formatdoc! {"
@@ -1427,32 +1427,32 @@ fn checked_lookup_over_a_key_stream(#[case] tail: &str, #[case] expected: Value)
     indoc::indoc! {r#"
         g: FullMap(_, _) = groupby([1,2], \v -> v)
         sum([sum(v) for v in g])"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
         g: FullMap(_, _) = groupby([1,2,3,4], \v -> v // 2)
         sum([sum(v) for v in g])"#},
-    Value::Int(10)
+    Value::int(10)
 )]
 // Bounded: `g` keeps the group-by's own type, binder included.
 #[case(
     indoc::indoc! {r#"
         g <: FullMap(_, _) = groupby([1,2], \v -> v)
         sum([sum(v) for v in g])"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
         g <: FullMap(_, _) = groupby([1,2,3,4], \v -> v // 2)
         sum([sum(v) for v in g])"#},
-    Value::Int(10)
+    Value::int(10)
 )]
 #[case(
     indoc::indoc! {r#"
         g: Map(_, _) = box(groupby([1,2,3], \x -> x))
         sum([sum(v) for v in g])"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 fn a_keyed_annotation_compiles_and_runs(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1476,7 +1476,7 @@ fn a_binop_pairs_two_projections_at_the_grouped_row() {
             ]
             sum([sum([s.amount + s.qty for s in g]) for g in groupby(sales, \r -> r.region)])
         "#},
-        Value::Int(356),
+        Value::int(356),
     );
 }
 
@@ -1712,7 +1712,7 @@ fn a_filtered_comprehension_beside_another_over_each_row_keeps_its_filter(
 fn a_per_group_filter_keeps_each_elements_collection() {
     check_scalar(
         "sum([sum([sum(s.xs) for s in g if s.q > 1]) for g in groupby([(k=a > 1, q=a, xs=[a * j for j in [1, 2]]) for a in [1, 2, 3]], \\x -> x.k)])",
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -1746,7 +1746,7 @@ fn a_zip_with_a_constant_arm_pairs_at_the_groups(#[case] fast: &str, #[case] gen
 fn counting_the_groups_of_a_group_by() {
     check_scalar(
         r"sum([1 for g in groupby([1, 2, 3], \x -> x // 2)])",
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -1757,7 +1757,7 @@ fn counting_the_groups_of_a_group_by() {
 fn a_filter_over_the_groups_of_a_group_by() {
     check_scalar(
         r"sum([sum(g) for g in groupby([1, 2, 3, 4], \e -> e // 2) if sum(g) > 3])",
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -1768,7 +1768,7 @@ fn a_filter_over_the_groups_of_a_group_by() {
 #[case::summing_the_groups(r"1 if 0 < sum([sum(g) for g in groupby([1, 1, 2], \e -> e)]) else 0")]
 #[case::counting_the_groups(r"1 if 0 < sum([1 for g in groupby([1, 1, 2], \e -> e)]) else 0")]
 fn a_group_by_in_a_guard(#[case] program: &str) {
-    check_scalar(program, Value::Int(1));
+    check_scalar(program, Value::int(1));
 }
 
 /// A comprehension over each group of a group-by ranges over the group's own keys, which differ
@@ -1855,11 +1855,11 @@ fn a_comprehension_reading_only_the_element_under_a_further_level() {
 )]
 #[case::in_a_guard_s_chained_comparison(
     r"1 if 0 < sum([sum(g) for g in groupby([1, 1, 2], \e -> e)]) < 100 else 0",
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case::nested_in_a_key(
     r"sum([sum(g) for g in groupby([1, 1, 2], \e -> sum([sum(h) for h in groupby([1, 1, 2], \f -> f)]))])",
-    Value::Int(4)
+    Value::int(4)
 )]
 fn a_group_by_held_twice_is_iterated(#[case] program: &str, #[case] expected: Value) {
     check_scalar(program, expected);
@@ -1907,7 +1907,7 @@ fn a_group_by_under_a_loop_over_a_source_the_loop_filters() {
                 out << sum([1 for g in groupby([x for x in [1, 2, 3] if x > i], \e -> e // i)])
             sum([v for v in out])
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1923,7 +1923,7 @@ fn a_group_by_under_a_nest_whose_key_reads_both_loops() {
                     out << sum([1 for g in groupby([1, 2, 3], \e -> e // (i + j))])
             sum([v for v in out])
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2077,7 +2077,7 @@ fn a_nested_for_over_a_groups_rows() {
 #[case::record("sum([1 for u in set([(a=x ^+ 1, b=0) for x in [1, 2, 3]])])")]
 #[case::nested("sum([1 for u in set([((x ^+ 1, 0), (b=x ^+ 2)) for x in [1, 2, 3]])])")]
 fn a_set_of_key_dependent_elements(#[case] code: &str) {
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 /// A comprehension over a group that reads an outer value pairs the outer value with the group's

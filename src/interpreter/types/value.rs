@@ -8,6 +8,7 @@ use intervalsets::numeric::Domain;
 use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
+use crate::int::Int;
 use crate::interpreter::{
     BinOpKind, Extent, Tile, UnaryOpKind, apply_binop_column, apply_unaryop_column, tuple_field,
 };
@@ -352,7 +353,7 @@ impl std::fmt::Display for FunctionDef {
 /// Values in CCL
 #[derive(Clone, PartialEq, Eq)]
 pub enum Value {
-    Int(i64),
+    Int(Int),
     UInt(u64),
     String(SmolStr),
     Bool(bool),
@@ -684,8 +685,9 @@ impl Domain for Value {
             (Value::Bool(true), Side::Left) => Some(Value::from(false)),
             (Value::Bool(false), Side::Right) => Some(Value::from(true)),
             (Value::Bool(true), Side::Right) => None,
-            (Value::Int(i), Side::Left) => i.checked_sub(1).map(Value::from),
-            (Value::Int(i), Side::Right) => i.checked_add(1).map(Value::from),
+            // `Int` is unbounded, so every value has a neighbour on each side.
+            (Value::Int(i), Side::Left) => Some(Value::Int(i - &Int::ONE)),
+            (Value::Int(i), Side::Right) => Some(Value::Int(i + &Int::ONE)),
             (Value::UInt(i), Side::Left) => i.checked_sub(1).map(Value::from),
             (Value::UInt(i), Side::Right) => i.checked_add(1).map(Value::from),
             _ => None,
@@ -693,8 +695,22 @@ impl Domain for Value {
     }
 }
 
+#[cfg(test)]
+impl Value {
+    /// An `Int` value from an `i64`, which a literal in a test is.
+    pub(crate) fn int(v: i64) -> Self {
+        Value::Int(Int::small(v))
+    }
+}
+
 impl From<i64> for Value {
     fn from(v: i64) -> Self {
+        Value::Int(Int::small(v))
+    }
+}
+
+impl From<Int> for Value {
+    fn from(v: Int) -> Self {
         Value::Int(v)
     }
 }
@@ -725,9 +741,9 @@ impl Value {
         }
     }
 
-    pub fn as_int(&self) -> i64 {
+    pub fn as_int(&self) -> &Int {
         match self {
-            Value::Int(i) => *i,
+            Value::Int(i) => i,
             _ => panic!("Not int: {self:?}"),
         }
     }
@@ -833,8 +849,8 @@ mod tests {
 
     #[test]
     fn test_value_display_primitives() {
-        assert_eq!(Value::Int(42).to_string(), "42");
-        assert_eq!(Value::Int(-7).to_string(), "-7");
+        assert_eq!(Value::int(42).to_string(), "42");
+        assert_eq!(Value::int(-7).to_string(), "-7");
         assert_eq!(Value::UInt(3).to_string(), "u3");
         assert_eq!(Value::String("hello".into()).to_string(), "\"hello\"");
         assert_eq!(Value::Bool(true).to_string(), "true");
@@ -850,7 +866,7 @@ mod tests {
         assert_eq!(
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(7)),
+                inner: Box::new(Value::int(7)),
             }
             .to_string(),
             "`commit(7)"
@@ -887,11 +903,11 @@ mod tests {
         let f = Value::Function(vec![
             FuncBinding {
                 input: Value::String("x -> z".into()),
-                output: Value::Int(1),
+                output: Value::int(1),
             },
             FuncBinding {
                 input: Value::String("y".into()),
-                output: Value::Int(2),
+                output: Value::int(2),
             },
         ]);
         assert_eq!(f.to_string(), r#"Function [ "x -> z": 1, "y": 2 ]"#);
@@ -903,11 +919,11 @@ mod tests {
         let f = Value::Function(vec![
             FuncBinding {
                 input: Value::UInt(0),
-                output: Value::Int(10),
+                output: Value::int(10),
             },
             FuncBinding {
                 input: Value::UInt(2),
-                output: Value::Int(20),
+                output: Value::int(20),
             },
         ]);
         assert_eq!(f.to_string(), "Function [ u0: 10, u2: 20 ]");
@@ -934,13 +950,13 @@ mod tests {
             (
                 Value::UInt(1),
                 collection([
-                    (Value::UInt(1), Value::Int(4)),
-                    (Value::UInt(0), Value::Int(3)),
+                    (Value::UInt(1), Value::int(4)),
+                    (Value::UInt(0), Value::int(3)),
                 ]),
             ),
             (
                 Value::UInt(0),
-                collection([(Value::UInt(0), Value::Int(2))]),
+                collection([(Value::UInt(0), Value::int(2))]),
             ),
         ]);
         assert_eq!(
@@ -948,17 +964,17 @@ mod tests {
             "Function [ Function [ 2 ], Function [ 3, 4 ] ]"
         );
         let union = collection([
-            (arm(1, 0), Value::Int(7)),
-            (arm(0, 1), Value::Int(4)),
-            (arm(0, 0), Value::Int(2)),
+            (arm(1, 0), Value::int(7)),
+            (arm(0, 1), Value::int(4)),
+            (arm(0, 0), Value::int(2)),
         ]);
         assert_eq!(
             union.in_key_order().to_string(),
             "Function [ `0(u0): 2, `0(u1): 4, `1(u0): 7 ]"
         );
         let by_function = collection([
-            (collection([(Value::UInt(0), Value::Int(1))]), Value::Int(1)),
-            (collection([]), Value::Int(0)),
+            (collection([(Value::UInt(0), Value::int(1))]), Value::int(1)),
+            (collection([]), Value::int(0)),
         ]);
         assert_eq!(by_function.clone().in_key_order(), by_function);
     }
@@ -966,7 +982,7 @@ mod tests {
     #[test]
     fn test_value_display_record() {
         let mut fields = HashMap::new();
-        fields.insert("x".into(), Value::Int(1));
+        fields.insert("x".into(), Value::int(1));
         let r = Value::Record(fields);
         assert_eq!(r.to_string(), "{x: 1}");
     }

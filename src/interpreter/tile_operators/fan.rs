@@ -2315,7 +2315,7 @@ mod tests {
     fn make_record_reads_a_sibling_after_field_release_and_reports_its_inputs() {
         let int = Extent::Base(BaseType::Int);
         let field = |value| {
-            Arc::new(Constant::new(Value::Int(value), int.clone())) as Arc<dyn TileOperator>
+            Arc::new(Constant::new(Value::int(value), int.clone())) as Arc<dyn TileOperator>
         };
         let op = Arc::new(MakeRecord::new_named(vec![
             ("qty".into(), field(3)),

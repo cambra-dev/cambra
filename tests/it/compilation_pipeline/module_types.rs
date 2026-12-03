@@ -122,7 +122,7 @@ fn two_module_parameters_can_call_the_same_feed_writer() {
                 ),
             ],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -281,7 +281,7 @@ fn a_module_typed_parameter_reaches_its_arguments_members(
                 ),
             ],
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -948,7 +948,7 @@ fn a_module_typed_parameter_takes_its_arguments_type_members(
                 ),
             ],
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 

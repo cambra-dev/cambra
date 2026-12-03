@@ -61,7 +61,7 @@ fn across_a_reload(v1: &str, v2: &str) -> (Vec<i64>, Vec<i64>) {
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::uint_from_row(0), Value::Int(1))]);
+        .add_data(&[(Value::uint_from_row(0), Value::int(1))]);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -75,7 +75,7 @@ fn across_a_reload(v1: &str, v2: &str) -> (Vec<i64>, Vec<i64>) {
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::uint_from_row(1), Value::Int(2))]);
+        .add_data(&[(Value::uint_from_row(1), Value::int(2))]);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)

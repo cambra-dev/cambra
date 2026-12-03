@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use cambra::int::Int;
 use cambra::interpreter::Value;
 use indoc::indoc;
 use rstest_log::rstest;
@@ -10,7 +11,7 @@ use rstest_log::rstest;
 use super::helpers::{check_compile_error, check_scalar};
 
 fn check(expr: &str, expected: i64) {
-    check_scalar(&format!("import std::math\n{expr}"), Value::Int(expected));
+    check_scalar(&format!("import std::math\n{expr}"), Value::int(expected));
 }
 
 #[rstest]
@@ -62,7 +63,7 @@ fn a_refined_divisor_is_accepted() {
                 math::mod(value, n)
             bucket(-7, 3)
         "},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -77,18 +78,21 @@ fn refined_math_results_are_usable() {
                 n
             bounded(math::sign(-4)) + nonnegative(math::abs(-4))
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
+/// `Int` is unbounded, so the least `i64` has a magnitude: `2^63`, one past `i64`.
 #[test]
-#[should_panic(expected = "abs requires a representable magnitude")]
-fn abs_of_the_least_int_has_no_value() {
-    check("math::abs(-9223372036854775807 - 1)", 0);
+fn abs_past_i64_is_exact() {
+    check_scalar(
+        "import std::math\nmath::abs(-9223372036854775807 - 1)",
+        Value::Int(Int::from(1_i128 << 63)),
+    );
 }
 
 /// A constant is computed when the program is linked, before the divisor's refinement is
-/// checked, so an argument outside a primitive's domain has no value rather than a result.
+/// checked, so a divisor of zero has no value rather than a result.
 #[rstest]
 #[case::mod_by_zero(indoc! {"
     import std::math
@@ -96,12 +100,6 @@ fn abs_of_the_least_int_has_no_value() {
     pub type Capped = {Int where _ <= limit}
     1
 "}, "`math::mod` has no value at these arguments")]
-#[case::abs_of_the_least_int(indoc! {"
-    import std::math
-    limit = math::abs(-9223372036854775807 - 1)
-    pub type Capped = {Int where _ <= limit}
-    1
-"}, "`math::abs` has no value at these arguments")]
 fn a_constant_outside_the_domain_has_no_value(#[case] code: &str, #[case] needle: &str) {
     check_compile_error(code, needle);
 }

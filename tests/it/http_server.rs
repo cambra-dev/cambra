@@ -1158,7 +1158,7 @@ fn a_response_waits_for_its_complete_header_list() {
     control
         .write()
         .unwrap()
-        .add_data(&[(Value::UInt(0), Value::Int(7))]);
+        .add_data(&[(Value::UInt(0), Value::int(7))]);
     control
         .write()
         .unwrap()

@@ -9,6 +9,7 @@ language overview, CHL/CCL split, and the end-to-end execution pipeline, see
 | Path | Role | Design docs |
 | --- | --- | --- |
 | `ccl/` | Cambra Core Language: lowering (CHL AST → CCL), type inference, the optimization/compilation passes, and the typed AST programs lower into. | [design/](ccl/design/README.md) — IR, type inference, lowering, mutability, optimization; [CLAUDE.md](ccl/CLAUDE.md) |
+| `int.rs` | `Int`, CHL's `Int` at run time: an integer of any size, held inline as an `i64` and on the heap only outside `i64`. Below both `ccl/` and `interpreter/`, as constants and columns both hold it. | [design-operators.md](interpreter/design-operators.md), "`Int` columns" |
 | `inspector_model/` | The read-only model the program inspector serves: the payload, the span and name-binder indices, the per-pane node tables, and the pane-pair links. | [design.md](inspector_model/design.md) |
 | `interpreter/` | Dataflow runtime: the tile producer/consumer operators, tilings, the scheduler, and data sources/sinks. | [design-operators.md](interpreter/design-operators.md), [design-http-server.md](interpreter/design-http-server.md), [CLAUDE.md](interpreter/CLAUDE.md) |
 | `pretty_graph.rs`, `pretty_tree.rs` | Human-readable rendering of the operator graph and AST trees (debug / inspector output). | — |

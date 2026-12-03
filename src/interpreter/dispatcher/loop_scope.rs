@@ -1823,7 +1823,7 @@ mod tests {
         let disjoint = keys_between(0, 0).union(&keys_between(2, 2));
         advanced.dispatcher.queue_for(request, &disjoint);
         advanced.run_one_round();
-        assert_eq!(advanced.value(), Value::Int(1));
+        assert_eq!(advanced.value(), Value::int(1));
         assert_eq!(advanced.dispatcher.outstanding(request), 0);
     }
 
@@ -1896,7 +1896,7 @@ mod tests {
                 .is_universal(),
             "a terminal body whose every decision is stepped is released whole"
         );
-        assert_eq!(compiled.value(), Value::Int(6));
+        assert_eq!(compiled.value(), Value::int(6));
     }
 
     #[test]
@@ -1926,7 +1926,7 @@ mod tests {
         assert_eq!(compiled.dispatcher.outstanding(PipelineId(0)), 1);
         compiled.drain_request();
         assert!(compiled.snapshot().is_terminal());
-        assert_eq!(compiled.value(), Value::Int(6));
+        assert_eq!(compiled.value(), Value::int(6));
     }
 
     #[rstest_log::rstest]
@@ -2022,7 +2022,7 @@ mod tests {
                 .iter()
                 .all(|entry| entry.get().is_none() && entry.scope().is_none())
         );
-        assert_eq!(compiled.value(), Value::Int(expected));
+        assert_eq!(compiled.value(), Value::int(expected));
     }
 
     #[test]
@@ -2044,7 +2044,7 @@ mod tests {
 
         // This is the scope callback used by the worker that acknowledges the feeder.
         assert!(scope.try_queue_requests(dispatcher));
-        assert_eq!(compiled.value(), Value::Int(0));
+        assert_eq!(compiled.value(), Value::int(0));
         assert!(induction(&compiled.scope).final_guard().is_empty());
         assert!(!scope.try_queue_requests(dispatcher), "the seed opens once");
     }
@@ -2099,7 +2099,7 @@ mod tests {
             panic!("unlock alone must queue the missed check");
         };
         workers.run_visit(dispatcher, visit);
-        assert_eq!(compiled.value(), Value::Int(0));
+        assert_eq!(compiled.value(), Value::int(0));
     }
 
     #[rstest_log::rstest]
@@ -2186,7 +2186,7 @@ mod tests {
         });
         // Before any positions arrive the published seed is 0. After the missed close
         // the scope must have consumed all three positions and finished with 6.
-        assert_eq!(compiled.value(), Value::Int(expected));
+        assert_eq!(compiled.value(), Value::int(expected));
         dispatcher.acknowledge(package);
         drop(activity);
     }
@@ -2245,8 +2245,8 @@ mod tests {
         guarded.drain_request();
         assert!(sum.snapshot().is_terminal());
         assert!(guarded.snapshot().is_terminal());
-        assert_eq!(sum.value(), Value::Int(6));
-        assert_eq!(guarded.value(), Value::Int(5));
+        assert_eq!(sum.value(), Value::int(6));
+        assert_eq!(guarded.value(), Value::int(5));
     }
 
     #[test]
@@ -2318,7 +2318,7 @@ mod tests {
             .universal_guard();
         compiled.consume(whole);
         assert!(compiled.snapshot().is_terminal());
-        assert_eq!(compiled.value(), Value::Int(5));
+        assert_eq!(compiled.value(), Value::int(5));
     }
 
     /// The store holds the positions its rounds complete before it is terminal, and everything

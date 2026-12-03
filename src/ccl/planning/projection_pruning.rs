@@ -707,7 +707,7 @@ mod tests {
     fn a_repeated_field_is_read_once_and_a_constant_reads_nothing() {
         let one = |domain: Type| {
             Expr::apply(
-                Expr::lit(Lit::Int(1)).with_ty(int_ty()),
+                Expr::lit(Lit::int(1)).with_ty(int_ty()),
                 Expr::builtin(Builtin::Const)
                     .with_ty(fun_ty(int_ty(), fun_ty(domain.clone(), int_ty()))),
             )
@@ -919,7 +919,7 @@ mod tests {
     fn a_literal_and_a_const_read_no_field() {
         let mut reads = Vec::new();
         assert!(collect_reads(
-            &Expr::lit(Lit::Int(7)).with_ty(int_ty()),
+            &Expr::lit(Lit::int(7)).with_ty(int_ty()),
             Reach::Whole,
             &mut reads
         ));
@@ -1321,7 +1321,7 @@ mod strength_part_tests {
     /// A `const` arm reads nothing of the row.
     #[test]
     fn a_const_arm_reads_nothing() {
-        let seven = Expr::lit(Lit::Int(7)).with_ty(int_ty());
+        let seven = Expr::lit(Lit::int(7)).with_ty(int_ty());
         let constant = apply_primitive(seven, Builtin::Const, fun_ty(row(), int_ty()));
         let body = zip_of(vec![constant, arm(Read::Path(&[0, 0]))]);
         assert_eq!(

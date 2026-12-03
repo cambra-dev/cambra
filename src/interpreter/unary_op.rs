@@ -3,6 +3,8 @@
 use crate::interpreter::Tile;
 use std::iter::repeat_n;
 
+use crate::int::Int;
+use crate::scalar_ops::flagged;
 use crate::view::View;
 
 use super::{BaseType, ColumnValue, ColumnView, Extent};
@@ -42,8 +44,13 @@ pub fn unaryop_result_column(op: UnaryOpKind, operand: &ColumnView) -> Tile {
 
 /// `x` as a `UInt`. The type `int_to_uint` gives its result claims that result equals `x`,
 /// which no `UInt` does for a negative `x`, so execution stops there.
-fn int_to_uint(x: i64) -> u64 {
-    u64::try_from(x).unwrap_or_else(|_| panic!("int_to_uint applied to the negative Int {x}"))
+fn int_to_uint(x: &Int) -> u64 {
+    x.to_u64().unwrap_or_else(|| {
+        if x.is_negative() {
+            panic!("int_to_uint applied to the negative Int {x}")
+        }
+        panic!("int_to_uint applied to the Int {x}, above u64::MAX")
+    })
 }
 
 /// Apply a unary operation element-wise to a column view, appending the result to `out`.
@@ -53,12 +60,11 @@ fn int_to_uint(x: i64) -> u64 {
 /// reserves room for the new ones, and the call writes each result once into that room.
 pub fn apply_unaryop_views(op: UnaryOpKind, operand: &ColumnView, out: &mut Tile) {
     match (op, operand, out) {
-        (UnaryOpKind::Neg, ColumnView::Ints(v), Tile::Scalar(ColumnValue::Ints(o))) => match *v {
-            View::Slice(values) => o.extend(values.iter().map(|&x| -x)),
-            View::Selected { values, positions } => o.extend(positions.iter().map(|&p| -values[p])),
-            View::Constant { value, len } if len > 0 => o.extend(repeat_n(-*value, len)),
-            View::Constant { .. } => {}
-        },
+        (
+            UnaryOpKind::Neg,
+            v @ (ColumnView::Ints(_) | ColumnView::BigInts(_)),
+            out @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
+        ) => negate(v, out),
         (UnaryOpKind::Not, ColumnView::Bools(v), Tile::Scalar(ColumnValue::Bools(o))) => match *v {
             View::Slice(values) => o.extend(values.iter().map(|&x| !x)),
             View::Selected { values, positions } => o.extend(positions.iter().map(|&p| !values[p])),
@@ -66,20 +72,45 @@ pub fn apply_unaryop_views(op: UnaryOpKind, operand: &ColumnView, out: &mut Tile
             View::Constant { .. } => {}
         },
         (UnaryOpKind::IntToUint, ColumnView::Ints(v), Tile::Scalar(ColumnValue::UInts(o))) => {
+            let convert = |x: &i64| int_to_uint(&Int::small(*x));
             match *v {
-                View::Slice(values) => o.extend(values.iter().map(|&x| int_to_uint(x))),
+                View::Slice(values) => o.extend(values.iter().map(convert)),
                 View::Selected { values, positions } => {
-                    o.extend(positions.iter().map(|&p| int_to_uint(values[p])))
+                    o.extend(positions.iter().map(|&p| convert(&values[p])))
                 }
-                View::Constant { value, len } if len > 0 => {
-                    o.extend(repeat_n(int_to_uint(*value), len))
-                }
+                View::Constant { value, len } if len > 0 => o.extend(repeat_n(convert(value), len)),
                 View::Constant { .. } => {}
             }
         }
+        (
+            UnaryOpKind::IntToUint,
+            v @ ColumnView::BigInts(_),
+            Tile::Scalar(ColumnValue::UInts(o)),
+        ) => o.extend(v.int_values().iter().map(int_to_uint)),
         (op, operand, out) => {
             panic!("Unsupported unary op: {op:?} on {operand:?}, into a column {out:?}")
         }
+    }
+}
+
+/// `-x` over a view of `Int`s, appended to `out`, a column of `Int`s: machine negation over an
+/// `Ints` view, which only `i64::MIN` overflows, and [`Int`] negation otherwise.
+fn negate(operand: &ColumnView, out: &mut Tile) {
+    if let (ColumnView::Ints(v), Tile::Scalar(ColumnValue::Ints(o))) = (operand, &mut *out)
+        && flagged(o, |o, overflow| {
+            o.extend(v.iter().map(|x| {
+                let (negated, o) = x.overflowing_neg();
+                *overflow |= o;
+                negated
+            }))
+        })
+    {
+        return;
+    }
+    match operand {
+        ColumnView::Ints(v) => out.extend_ints(v.iter().map(|&x| -Int::small(x))),
+        ColumnView::BigInts(v) => out.extend_ints(v.iter().map(|x| -x)),
+        other => panic!("`-` negates a view of `Int`s, got {other:?}"),
     }
 }
 
@@ -171,6 +202,28 @@ mod tests {
         apply_unaryop_column(
             UnaryOpKind::IntToUint,
             &Tile::Scalar(ColumnValue::Ints(vec![2, -1])),
+        );
+    }
+
+    /// `-i64::MIN` is `2^63`, which makes the column `BigInts`; negating it back fits again.
+    #[test]
+    fn negating_the_smallest_machine_integer_gives_big_ints() {
+        let mut out = Tile::Scalar(ColumnValue::Ints(Vec::new()));
+        apply_unaryop_into(
+            UnaryOpKind::Neg,
+            &Tile::Scalar(ColumnValue::Ints(vec![1, i64::MIN])),
+            &mut out,
+        );
+        let want = vec![Int::small(-1), Int::from(1_u64 << 63)];
+        assert!(
+            matches!(&out, Tile::Scalar(ColumnValue::BigInts(v)) if *v == want),
+            "{out:?}"
+        );
+        let mut back = Tile::Scalar(ColumnValue::Ints(Vec::new()));
+        apply_unaryop_into(UnaryOpKind::Neg, &out, &mut back);
+        assert!(
+            matches!(&back, Tile::Scalar(ColumnValue::Ints(v)) if *v == [1, i64::MIN]),
+            "{back:?}"
         );
     }
 }

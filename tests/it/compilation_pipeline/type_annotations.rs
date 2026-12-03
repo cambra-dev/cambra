@@ -69,7 +69,7 @@ fn dependent_parameters_take_their_arguments(#[case] call: &str) {
         def f(a: Int, b: {Int where _ >= a}):
             b
     "#};
-    check_scalar(&format!("{definition}{call}"), Value::Int(5));
+    check_scalar(&format!("{definition}{call}"), Value::int(5));
 }
 
 /// A call whose later argument the earlier one does not bound is refused: an argument known
@@ -175,7 +175,7 @@ fn parameters_in_one_signature_have_distinct_names() {
     g((1, 2))
 "#})]
 fn complete_whole_input_annotation_from_component_parameters(#[case] code: &str) {
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn complete_component_annotation_from_whole_input_parameter() {
             g: {(a: Int), (b: Int)} => _ = \p: {Int, Int} -> p.0 ^+ p.1
             g((1, 2))
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -197,7 +197,7 @@ fn dependent_tuple_alias_keeps_its_contract() {
             q: {(x: Int), (y: {Int where _ >= x})} = p
             q.1
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -208,7 +208,7 @@ fn project_a_component_whose_bound_depends_on_an_earlier_projection() {
             p: {(a: Int), (b: {Int where _ >= a}), (c: {Int where _ >= b})} = (1, 2, 3)
             p.2
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -219,7 +219,7 @@ fn named_one_tuple_domain_keeps_its_width() {
             f: {(x: Int),} => Int = \p: {Int,} -> p.0
             f((7,))
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -252,7 +252,7 @@ fn output_annotation_base() {
 
             foo(4, -1)
             "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -292,7 +292,7 @@ fn output_annotation_singleton_matches_the_literal() {
 
             itsa_nine("dummy_arg")
             "#},
-        Value::Int(9),
+        Value::int(9),
     )
 }
 
@@ -320,7 +320,7 @@ fn function_type_annotation() {
             f: (Int => Int) = \x -> x + 1
             f(4)
             "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -335,7 +335,7 @@ fn function_type_annotation_refined_codomain() {
             f: (Int => {Int where _ == 9}) = \x -> 9
             f(4)
             "#},
-        Value::Int(9),
+        Value::int(9),
     )
 }
 
@@ -664,7 +664,7 @@ fn type_annotation_naming_a_parameter_is_unbound(#[case] code: &str, #[case] nam
     f(1, 2, 3)
     "#}, 4)]
 fn a_parameter_annotation_reads_an_earlier_parameter(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A function type names the parameters of its list, `(lo: Int, x: Int) => Int`, and is the
@@ -677,7 +677,7 @@ fn a_function_type_names_its_parameters() {
             h: (Int, Int) => Int = g
             h(1, 5)
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -759,7 +759,7 @@ fn a_message_names_the_parameters_a_type_reads() {
     second(t)
 "#}, 5)]
 fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A function parameter called at a parameter whose type reads an earlier one: the call's
@@ -799,7 +799,7 @@ fn a_written_dependent_tuple(#[case] code: &str, #[case] expected: i64) {
     outer(0, 0, \k -> \m -> k + m)
 "#}, 0)]
 fn a_function_parameter_called_at_a_dependent_parameter(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A value whose later component does not have its type with the earlier ones in place is
@@ -828,7 +828,7 @@ fn an_annotated_higher_order_callee_accepts_the_dependent_arguments() {
             fn(x, y)
         apply(f, 1, 5)
     "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -903,7 +903,7 @@ fn a_let_definition_naming_the_parameter_composes() {
                 x ^+ 2
             foo(1)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -917,7 +917,7 @@ fn a_nested_sum_with_no_let_refines_the_same_way() {
                 (t ^+ 3) ^+ 2
             foo(1)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -934,7 +934,7 @@ fn refined_arg_entailed_only_semantically() {
                 t
             foo((1 ^+ 3) ^+ 2)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -949,7 +949,7 @@ fn a_let_bound_constant_returned_directly() {
                 x
             foo(1)
         "#},
-        Value::Int(4),
+        Value::int(4),
     )
 }
 
@@ -968,7 +968,7 @@ fn a_refined_divisor_entailed_by_the_argument() {
 
             no_zero_no_one_div(4, 2)
         "#},
-        Value::Int(2),
+        Value::int(2),
     )
 }
 
@@ -987,7 +987,7 @@ fn a_let_bound_call_result_carries_no_refinement() {
                 x ^+ 2
             foo(2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -1011,7 +1011,7 @@ fn a_binder_is_assumed_equal_to_its_definition() {
             z: {Int where _ == x + 1} = w
             z
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -1029,7 +1029,7 @@ fn a_top_level_binder_is_assumed_at_its_own_type() {
 
             foo(2)
         "#},
-        Value::Int(4),
+        Value::int(4),
     )
 }
 
@@ -1047,7 +1047,7 @@ fn a_top_level_binder_whose_singleton_needs_resolving() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -1066,7 +1066,7 @@ fn assumptions_chain_through_a_binders_own_refinement() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -1192,7 +1192,7 @@ fn a_field_read_of_a_top_level_record_is_assumed() {
 
             foo(2)
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -1209,7 +1209,7 @@ fn a_field_read_of_the_parameter_and_of_a_record_in_scope() {
 
             foo((a=2, b=3))
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }
 
@@ -1297,7 +1297,7 @@ def f(p,q):
     p ^+ q ^+ g
 f(1,2)
         "#},
-        Value::Int(13),
+        Value::int(13),
     )
 }
 
@@ -1309,7 +1309,7 @@ def f(p,q):
     p ^+ q
 f(1,2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -1321,7 +1321,7 @@ def f(p):
     p ^+ p
 f(1)
         "#},
-        Value::Int(2),
+        Value::int(2),
     )
 }
 
@@ -1536,7 +1536,7 @@ def g(z):
 h = g(1)
 h(2)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -1555,7 +1555,7 @@ def g(h):
     h(f)
 g(k)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1642,7 +1642,7 @@ def g(a: Int):
     x ^+ a
 g(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1671,7 +1671,7 @@ y = x ^+ x
 z: {Int where _ >= 0} = y
 z
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -1777,7 +1777,7 @@ fn a_lambda_below_a_refined_function_annotation() {
             g: {Int where _ > 0} => Int = \x -> x
             g(3)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1789,28 +1789,28 @@ fn a_lambda_below_a_refined_function_annotation() {
         g = \x: {Int where _ > 0} -> x
         g(3)
     "#},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::bounded(
     indoc! {r#"
         g = \x <: Int -> x
         g(3)
     "#},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::a_function(
     indoc! {r#"
         g = \f: (Int => Int) -> f(1)
         g(\x -> x + 4)
     "#},
-    Value::Int(5),
+    Value::int(5),
 )]
 #[case::one_of_two(
     indoc! {r#"
         g = \x: {Int where _ > 0}, y -> x + y
         g(2, 3)
     "#},
-    Value::Int(5),
+    Value::int(5),
 )]
 fn a_lambda_parameter_states_its_type(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1836,21 +1836,21 @@ fn a_lambda_parameter_s_type_is_checked_at_the_argument() {
         g: Int => Int = \x -> 0
         g(3)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 #[case::record_codomain_the_body_widens(
     indoc! {r#"
         g: Int => {a: Int} = \x -> (a=x, b=x)
         g(4).a
     "#},
-    Value::Int(4),
+    Value::int(4),
 )]
 #[case::two_uses(
     indoc! {r#"
         g: Int => Int = \x -> 0
         g(3) + g(4)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 #[case::through_an_alias(
     indoc! {r#"
@@ -1858,7 +1858,7 @@ fn a_lambda_parameter_s_type_is_checked_at_the_argument() {
         h = g
         h(3)
     "#},
-    Value::Int(0),
+    Value::int(0),
 )]
 fn a_use_is_typed_at_the_function_annotation(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1892,7 +1892,7 @@ fn a_lambda_below_a_refined_function_annotation_is_checked_at_the_argument() {
     "#},
 )]
 fn a_use_meets_the_annotations_codomain_refinement(#[case] code: &str) {
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
 /// The specialization pin decides a refinement under the binders in scope at the use, so a
@@ -1905,7 +1905,7 @@ fn a_use_meets_a_codomain_refinement_naming_an_enclosing_binder() {
             g: Int => {Int where _ > n} = \x -> 5
             g(3)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1939,7 +1939,7 @@ fn an_opaque_let_body_entailed_under_an_enclosing_binder() {
 
             f(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -1956,7 +1956,7 @@ fn two_reads_of_a_refined_mut_meet_a_refined_annotation() {
             z: {Int where _ >= 0} = y
             z
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -1972,7 +1972,7 @@ t = if True:
         0
 t
         "#},
-        Value::Int(10),
+        Value::int(10),
     )
 }
 
@@ -2050,7 +2050,7 @@ zs
 fn pi_typed_collection() -> Type {
     let int = || Type::Base(BaseType::Int);
     let elem = || Expr::var(Name::elem());
-    let int_lit = |n| Expr::lit(Lit::Int(n));
+    let int_lit = |n: i64| Expr::lit(Lit::int(n));
     let refined = |predicate| Type::refined_one(int(), Refinement::born(Rc::new(predicate)));
 
     let keys = refined(Expr::binop(
@@ -2168,7 +2168,7 @@ fn dependent_function_composition() {
                 Expr::binop(
                     Expr::var("i"),
                     BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
-                    Expr::lit(Lit::Int(1)),
+                    Expr::lit(Lit::int(1)),
                 ),
             ),
         ])
@@ -2178,7 +2178,7 @@ fn dependent_function_composition() {
     let call = Expr::apply(
         Expr::lit(Lit::String("Hello".into())),
         Expr::apply(
-            Expr::lambda("s", Occurrence::mint(), Type::Hole, Expr::lit(Lit::Int(1))),
+            Expr::lambda("s", Occurrence::mint(), Type::Hole, Expr::lit(Lit::int(1))),
             Expr::var("fc"),
         ),
     );
@@ -2260,7 +2260,7 @@ x := 4
 y = x ^+ 1
 y ^+ 1
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -2292,7 +2292,7 @@ def f(x: Int):
 a = f(1)
 a.0
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -2430,7 +2430,7 @@ def f(x: Int):
 f1 = f(1)
 f1(-5)
         "#},
-        Value::Int(-5),
+        Value::int(-5),
     )
 }
 
@@ -2464,7 +2464,7 @@ def g(y):
     f(s)
 g(1)
         "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -2487,7 +2487,7 @@ p = id(f)
 q = id(g)
 3
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -2507,7 +2507,7 @@ def f(x: Int):
 i = f(1)
 7
         "#},
-        Value::Int(7),
+        Value::int(7),
     )
 }
 
@@ -2647,7 +2647,7 @@ i = f(1)
     35
 )]
 fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A definition returning a lambda whose filter reads the lambda's parameter, and the
@@ -2676,7 +2676,7 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
 // reading itself.
 #[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A written domain, a type parameter included, names a plain collection, so a type parameter
@@ -2721,7 +2721,7 @@ fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expecte
     3
 )]
 fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A written domain admits no sum, whether it is a type, a type parameter at one position or at
@@ -2828,7 +2828,7 @@ x1 == 1 and y1 == 2
             o.unwrap_or(d)
         f(Option::none, -3)
     "},
-    Value::Int(-3),
+    Value::int(-3),
 )]
 #[case::refined_payload_plain_default_some(
     indoc! {"
@@ -2836,7 +2836,7 @@ x1 == 1 and y1 == 2
             o.unwrap_or(d)
         f(Option::some(4), -3)
     "},
-    Value::Int(4),
+    Value::int(4),
 )]
 #[case::bounded_payload(
     indoc! {"
@@ -2844,7 +2844,7 @@ x1 == 1 and y1 == 2
             o.unwrap_or(d)
         f(Option::some(4), 9)
     "},
-    Value::Int(4),
+    Value::int(4),
 )]
 #[case::bounded_default(
     indoc! {"
@@ -2852,7 +2852,7 @@ x1 == 1 and y1 == 2
             o.unwrap_or(d)
         f(Option::none, 9)
     "},
-    Value::Int(9),
+    Value::int(9),
 )]
 #[case::none_with_record_default(
     indoc! {"
@@ -2860,7 +2860,7 @@ x1 == 1 and y1 == 2
         r = y.unwrap_or((a=5))
         r.a
     "},
-    Value::Int(5),
+    Value::int(5),
 )]
 fn unwrap_or_default_differs_from_payload(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -2916,12 +2916,12 @@ x1 == 1
     def f(o: {Option(Int) where not _.is_none()}) => Int:
         o!
     f(Option::some(4))
-"}, Value::Int(4))]
+"}, Value::int(4))]
 // A path names the same function a method call does, and a predicate reads it the same.
 #[case::is_none_by_path(indoc! {"
     y: {Option(Int) where not Option::is_none(_)} = Option::some(3)
     y!
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::value_by_path(indoc! {"
     y: {Option(Int) where Option::value(_) == 3} = Option::some(3)
     y.is_none()
@@ -2985,7 +2985,7 @@ fn unwrap_or_of_some_of_a_computed_value() {
             b = a + 1
             Option::some(b).unwrap_or(a)
         "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -3010,7 +3010,7 @@ fn unwrap_or_of_some_of_a_computed_value() {
             case Option::none:
                 0
     "},
-    Value::Int(6),
+    Value::int(6),
 )]
 fn some_of_a_computed_value(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -3027,7 +3027,7 @@ fn refined_add_of_a_computed_value_in_a_comprehension() {
             xs = [1, 2]
             sum([b ^+ x for x in xs])
         "},
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -3040,7 +3040,7 @@ fn unwrap_of_an_unwrap() {
             x = Option::some(Option::some(1))
             x!!
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -3052,7 +3052,7 @@ fn unwrap_of_an_annotated_option() {
             y: {Option(Int) where not _.is_none()} = Option::some(3)
             y!
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -3120,7 +3120,7 @@ fn unwrap_of_an_annotated_option() {
     20
 )]
 fn unwrap_in_a_comprehension(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A constructor states its payload whatever the payload's type. The refinement encoding reads
@@ -3190,7 +3190,7 @@ fn unwrap_of_a_string_payload() {
     f(Option::some(4))
 "})]
 fn unwrap_in_the_arm_that_matched_some(#[case] code: &str) {
-    check_scalar(code, Value::Int(4));
+    check_scalar(code, Value::int(4));
 }
 
 /// A `match` needs no arm for a constructor the scrutinee's refinement rules out.
@@ -3204,7 +3204,7 @@ fn an_arm_the_refinement_rules_out_is_omitted() {
                         v
             f(Option::some(4))
         "},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -3248,7 +3248,7 @@ fn an_arm_nothing_rules_out_is_required(#[case] code: &str) {
     y.unwrap_or(0)
 "})]
 fn another_types_method_of_the_same_name(#[case] code: &str) {
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 /// `f`'s parameter is inferred from both calls, so it admits `Option::none`, and `!`'s domain
@@ -3274,7 +3274,7 @@ f = \x -> x ^+ x
 v: {Int where _ == 6} = f(1) ^+ f(2)
 v
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -3290,7 +3290,7 @@ def g(y: Int):
     v
 g(0)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -3304,6 +3304,6 @@ def g(y: Int) => {Int where _ == 6}:
     f(1) ^+ f(2)
 g(0)
         "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }

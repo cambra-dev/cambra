@@ -56,7 +56,7 @@ fn an_encoding_function_answers_a_constant(#[case] expr: &str, #[case] expected:
 #[rstest]
 #[case::encoded_per_element(
     r#"sum([string::len(encoding::url_encode(w)) for w in ["a b", "é", "~"]])"#,
-    Value::Int(12)
+    Value::int(12)
 )]
 #[case::decoded_per_element(
     indoc! {r#"
@@ -68,7 +68,7 @@ fn an_encoding_function_answers_a_constant(#[case] expr: &str, #[case] expected:
                     -1
         sum([decodes(s) for s in ["aGk=", "aGk", "8J+Zgg=="]])
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[timeout(Duration::from_secs(10))]
 fn an_encoding_function_applies_per_element(#[case] expr: &str, #[case] expected: Value) {

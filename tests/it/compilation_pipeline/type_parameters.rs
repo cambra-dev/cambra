@@ -29,7 +29,7 @@ use super::helpers::{check_compile_error, check_scalar};
             a.at
         at((at=1, sku=2)) + at((at=5))
     "},
-    Value::Int(6),
+    Value::int(6),
 )]
 // `T: Type` is `T`, and `T: SubtypesOf(B)` is `T <: B` (`docs/chl-spec.md`, "Kinds and
 // bounds").
@@ -52,7 +52,7 @@ use super::helpers::{check_compile_error, check_scalar};
         p = stamp((at=2, sku=3))
         p.0 + p.1.sku
     "},
-    Value::Int(5),
+    Value::int(5),
 )]
 // `U <: T` relates the two, so their join is `T` rather than a collision.
 #[case::bound_naming_an_earlier_parameter(
@@ -61,7 +61,7 @@ use super::helpers::{check_compile_error, check_scalar};
             a if c else b
         pick(False, 1, 2)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 // A value of a bounded parameter's type is a value of its bound's type, so a join with
 // another record is their join through the bound. Checked alone: a call reaches the
@@ -73,7 +73,7 @@ use super::helpers::{check_compile_error, check_scalar};
             (a if c else (at=1)).at
         1
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 // Two parameters bounded by one type join at it.
 #[case::two_parameters_joined_through_their_bounds(
@@ -82,7 +82,7 @@ use super::helpers::{check_compile_error, check_scalar};
             a if c else b
         pick(False, 1, 2)
     "},
-    Value::Int(2),
+    Value::int(2),
 )]
 #[case::generic_calls_generic(
     indoc! {r#"
@@ -129,7 +129,7 @@ use super::helpers::{check_compile_error, check_scalar};
             x
         outer(1)
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 // A bound's refinement predicate is typed as the parameter is opened, so a use that
 // instantiates it meets a resolved predicate.
@@ -139,7 +139,7 @@ use super::helpers::{check_compile_error, check_scalar};
             x
         pos(3)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::refined_bound_through_an_alias(
     indoc! {"
@@ -148,7 +148,7 @@ use super::helpers::{check_compile_error, check_scalar};
             x
         pos(3)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::unused(
     indoc! {"
@@ -156,7 +156,7 @@ use super::helpers::{check_compile_error, check_scalar};
             a
         1
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 // The types the annotation-mismatch cases below print are annotations a program can write.
 #[case::printed_types_annotate_their_definitions(
@@ -169,7 +169,7 @@ use super::helpers::{check_compile_error, check_scalar};
         g: forall (A, B <: {at: A}) B => {A, B} = both
         f((1, 2)) + f((10, 20, 30)) + g((at=100, sku=1)).0
     "},
-    Value::Int(111),
+    Value::int(111),
 )]
 #[case::polymorphic_annotation_on_a_name(
     indoc! {"
@@ -178,7 +178,7 @@ use super::helpers::{check_compile_error, check_scalar};
         pick: forall (T) (T, T) => T = first
         pick(3, 4)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::polymorphic_annotation_on_a_lambda_through_an_alias(
     indoc! {r#"
@@ -207,7 +207,7 @@ use super::helpers::{check_compile_error, check_scalar};
             x
         f(3)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::refinement_of_a_parameter_in_a_bound(
     indoc! {"
@@ -215,7 +215,7 @@ use super::helpers::{check_compile_error, check_scalar};
             a
         f(1, 2)
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 // The lambda's own type, `𝑎 ⇒ 𝑎`, is below the annotation without being an instance of it.
 #[case::refinement_of_a_parameter_in_a_polymorphic_annotation(
@@ -223,7 +223,7 @@ use super::helpers::{check_compile_error, check_scalar};
         g: forall (T <: Int) {T where _ > 0} => Int = \\x -> x
         g(3)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -265,7 +265,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             a + b
         add(1, 2)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::requirement_with_a_base_operand(
     indoc! {"
@@ -273,7 +273,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             x + 1
         inc(4)
     "},
-    Value::Int(5),
+    Value::int(5),
 )]
 #[case::unary(
     indoc! {"
@@ -281,7 +281,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             -a
         neg(5)
     "},
-    Value::Int(-5),
+    Value::int(-5),
 )]
 // The clause answers the operator over a bounded parameter before the bound does, so
 // the sum is a `T`.
@@ -291,7 +291,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             a + b
         add(1, 2)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::generic_calls_generic(
     indoc! {r#"
@@ -335,7 +335,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             add_to(v, 1)
         scale(10)
     "#},
-    Value::Int(11),
+    Value::int(11),
 )]
 // A nested definition's clause is its own in each clone of the enclosing one.
 #[case::nested_definitions_with_requirements(
@@ -366,7 +366,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             a + b
         restock(1, 2)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 // The nested definition, checked alone in each clone of `outer`, specializes `add` at its
 // own opaque parameter, which its clause answers.
@@ -392,7 +392,7 @@ fn type_parameters_check_and_run(#[case] code: &str, #[case] expected: Value) {
             inner(x) + x
         outer(1)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 // Products of one shape over different parameters: each field's components are related
 // by the requirement on them, which need not be one type.
@@ -446,7 +446,7 @@ fn a_nested_member_bounded_by_the_enclosing_parameter() {
                 add_to(v, 1)
             scale(10)
         "#},
-        Value::Int(11),
+        Value::int(11),
     );
 }
 
@@ -1024,7 +1024,7 @@ fn a_generic_definition_inside_a_loop_body() {
                     yield same(x) * 2
             sum(doubled([1, 2]))
         "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 

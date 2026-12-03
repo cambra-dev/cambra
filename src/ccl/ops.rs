@@ -3,6 +3,8 @@
 //! enum, and projection keys.
 
 use smol_str::SmolStr;
+
+use crate::int::Int;
 use std::fmt;
 
 use crate::ccl::{AggregateKind, FieldKey, Label};
@@ -74,8 +76,8 @@ impl BaseType {
 /// an unrelated operator struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lit {
-    /// An integer constant.
-    Int(i64),
+    /// An integer constant, of any size.
+    Int(Int),
     /// A string constant.
     String(SmolStr),
     /// A boolean constant.
@@ -85,6 +87,11 @@ pub enum Lit {
 }
 
 impl Lit {
+    /// The integer constant `n`.
+    pub fn int(n: impl Into<Int>) -> Lit {
+        Lit::Int(n.into())
+    }
+
     /// The base type every value of this literal's kind has.
     pub fn base_type(&self) -> BaseType {
         match self {

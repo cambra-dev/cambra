@@ -964,7 +964,7 @@ fn join_plan_to_expr(
                     Expr::list(
                         indices_to_flatten
                             .iter()
-                            .map(|i| Expr::lit(Lit::Int(*i)).with_ty(Type::Base(BaseType::Int)))
+                            .map(|i| Expr::lit(Lit::int(*i)).with_ty(Type::Base(BaseType::Int)))
                             .collect(),
                     )
                     // A list literal is a collection, and the kinds are
@@ -1131,7 +1131,7 @@ fn convert_loop_join(
 
     let perm_arg = Expr::list(
         perm.iter()
-            .map(|&i| Expr::lit(Lit::Int(i)).with_ty(Type::Base(BaseType::Int)))
+            .map(|&i| Expr::lit(Lit::int(i)).with_ty(Type::Base(BaseType::Int)))
             .collect(),
     )
     // A list literal is a collection (`emit_list`), and the kinds are

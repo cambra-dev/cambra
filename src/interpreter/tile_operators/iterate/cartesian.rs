@@ -338,7 +338,7 @@ mod tests {
             .add_data(
                 &keys
                     .iter()
-                    .map(|&k| (Value::UInt(k), Value::Int(k as i64)))
+                    .map(|&k| (Value::UInt(k), Value::int(k as i64)))
                     .collect::<Vec<_>>(),
             );
         source

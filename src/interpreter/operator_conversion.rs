@@ -3900,7 +3900,7 @@ fn curried_levels(ty: &Type) -> usize {
 pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
     match &expr.node {
         TypedExprNode::Lit(lit) => Ok(match lit {
-            Lit::Int(n) => Value::Int(*n),
+            Lit::Int(n) => Value::Int(n.clone()),
             Lit::String(s) => Value::String(s.clone()),
             Lit::Bool(b) => Value::Bool(*b),
             Lit::Unit => Value::Unit,
@@ -3983,7 +3983,7 @@ pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
 /// Compile a CCL literal to a [`Constant`] scalar operator.
 fn compile_lit(lit: &Lit) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let (value, extent) = match lit {
-        Lit::Int(n) => (Value::Int(*n), Extent::Base(BaseType::Int)),
+        Lit::Int(n) => (Value::Int(n.clone()), Extent::Base(BaseType::Int)),
         Lit::String(s) => (Value::String(s.clone()), Extent::Base(BaseType::String)),
         Lit::Bool(b) => (Value::Bool(*b), Extent::Base(BaseType::Bool)),
         Lit::Unit => (Value::Unit, Extent::Base(BaseType::Unit)),
@@ -6752,7 +6752,11 @@ fn extract_usize_list(expr: &Expr) -> Result<Vec<usize>, ConversionError> {
                     "permute_domain requires literal list arg".into(),
                 ));
             };
-            Ok(*n as usize)
+            n.to_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    ConversionError::Unsupported("permute_domain position is not a `usize`".into())
+                })
         })
         .collect::<Result<Vec<_>, _>>()
 }
@@ -6830,7 +6834,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::let_bind(
                 "b",
                 Occurrence::mint(),
@@ -6873,7 +6877,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::tuple(vec![inner, outer_use]),
         );
 
@@ -6937,7 +6941,7 @@ mod variant_ctor_tests {
     /// the net-new `VariantCtor` op-conversion arm end-to-end (construct → read).
     #[test]
     fn variant_ctor_op_conversion_reads_back_union() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(7)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(7)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -6959,7 +6963,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(7)),
+                inner: Box::new(Value::int(7)),
             }
         );
     }
@@ -6999,7 +7003,7 @@ mod variant_ctor_tests {
     /// that lets a later branch emit a variant-shaped decision through the pipeline.
     #[test]
     fn variant_ctor_survives_channelize_and_lambda_elim() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(3)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(3)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -7023,7 +7027,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(3)),
+                inner: Box::new(Value::int(3)),
             }
         );
     }
@@ -7289,7 +7293,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Compare(CompareKind::Equals),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(0)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(0)), int_ty.clone())),
                 obligation: Default::default(),
             },
             Type::Base(CclBase::Bool),
@@ -7298,7 +7302,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Arithmetic(ArithmeticKind::Add),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(1)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(1)), int_ty.clone())),
                 obligation: Default::default(),
             },
             int_ty.clone(),
@@ -7388,7 +7392,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(1)),
+                inner: Box::new(Value::int(1)),
             }
         );
         assert_eq!(

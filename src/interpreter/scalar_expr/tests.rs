@@ -50,7 +50,7 @@ pub(super) fn id() -> Expr {
 }
 
 pub(super) fn constant(n: i64) -> Expr {
-    Expr::apply(Expr::lit(Lit::Int(n)), Expr::builtin(Builtin::Const))
+    Expr::apply(Expr::lit(Lit::int(n)), Expr::builtin(Builtin::Const))
 }
 
 pub(super) fn zip(arms: Vec<Expr>) -> Expr {
@@ -175,7 +175,7 @@ fn a_record_constant_fuses() {
             .collect(),
     );
     let pair = Expr::apply(
-        Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         Expr::builtin(Builtin::Const),
     );
     let eq = binop(BinOpKind::Compare(CompareKind::Equals));
@@ -204,7 +204,7 @@ fn tuple_of_ints(n: usize) -> Extent {
 
 /// The closed tuple of the integers `ns`, as a constant.
 fn closed_tuple(ns: &[i64]) -> Expr {
-    let lits = ns.iter().map(|&n| Expr::lit(Lit::Int(n))).collect();
+    let lits = ns.iter().map(|&n| Expr::lit(Lit::int(n))).collect();
     Expr::apply(Expr::tuple(lits), Expr::builtin(Builtin::Const))
 }
 
@@ -280,8 +280,8 @@ fn a_nested_record_comparison_is_taken_apart_to_base_fields() {
     );
     let nested = Expr::apply(
         Expr::tuple(vec![
-            Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
-            Expr::lit(Lit::Int(7)),
+            Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
+            Expr::lit(Lit::int(7)),
         ]),
         Expr::builtin(Builtin::Const),
     );
@@ -442,8 +442,8 @@ fn a_nested_record_differs_when_any_base_field_differs() {
         .collect(),
     );
     let nested = |last: i64| {
-        let inner = Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]);
-        let pair = Expr::tuple(vec![inner, Expr::lit(Lit::Int(last))]);
+        let inner = Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]);
+        let pair = Expr::tuple(vec![inner, Expr::lit(Lit::int(last))]);
         Expr::apply(pair, Expr::builtin(Builtin::Const))
     };
     let ne = |last| {
@@ -590,7 +590,7 @@ fn a_kernel_composes_nested_field_slots_without_reading_a_released_sibling() {
             Instr::Input {
                 path: vec!["outer".into(), "n".into()],
             },
-            Instr::Const(Value::Int(1)),
+            Instr::Const(Value::int(1)),
             Instr::Bin(BinOpKind::Arithmetic(ArithmeticKind::Add).into(), 0, 1),
         ],
     });
@@ -959,7 +959,7 @@ fn a_record_field_read_from_the_input_is_copied_field_by_field() {
 fn a_record_constant_field_is_repeated_field_by_field() {
     let record = Expr::apply(
         Expr::tuple(vec![
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             Expr::lit(Lit::String("s".into())),
         ]),
         Expr::builtin(Builtin::Const),
@@ -1128,7 +1128,7 @@ pub(super) fn none() -> Expr {
 
 /// ``(`some(n) ▷ const) : Int ⇒ {`none | `some{Int}}``.
 pub(super) fn some(n: i64) -> Expr {
-    let ctor = Expr::variant_ctor("some", Occurrence::mint(), Expr::lit(Lit::Int(n)));
+    let ctor = Expr::variant_ctor("some", Occurrence::mint(), Expr::lit(Lit::int(n)));
     Expr::apply(ctor, Expr::builtin(Builtin::Const))
         .with_ty(Type::fun(Type::Base(BaseType::Int), option_type()))
 }
@@ -1201,7 +1201,7 @@ fn a_union_field_of_the_input_is_copied_across_blocks() {
         .map(|i| Value::Union {
             tag: tag(if i % 2 == 0 { "some" } else { "none" }),
             inner: Box::new(if i % 2 == 0 {
-                Value::Int(i)
+                Value::int(i)
             } else {
                 Value::Unit
             }),
@@ -1342,7 +1342,7 @@ fn a_wrap_of_a_product_holds_a_column_of_records() {
 fn a_record_constant_holding_a_variant_is_a_field() {
     let entry = |name: &str, value: Expr| RecordEntry::new(name, Occurrence::mint(), value);
     let literal = Expr::new(TypedExprNode::Record(vec![
-        entry("a", Expr::lit(Lit::Int(1))),
+        entry("a", Expr::lit(Lit::int(1))),
         entry(
             "b",
             Expr::variant_ctor("none", Occurrence::mint(), Expr::lit(Lit::Unit)),
@@ -1438,7 +1438,7 @@ fn a_wrap_of_a_copied_union_holds_the_copy() {
             inner: Box::new(if i % 3 == 0 {
                 Value::Unit
             } else {
-                Value::Int(i)
+                Value::int(i)
             }),
         })
         .collect();
@@ -1574,7 +1574,7 @@ fn a_comparison_recurses_through_variant_payloads() {
             .with_ty(Type::fun(int_ty(), outer_ty.clone()))
     };
     let eq = || binop(BinOpKind::Compare(CompareKind::Equals));
-    let three = outer_of("inner", Expr::lit(Lit::Int(3)));
+    let three = outer_of("inner", Expr::lit(Lit::int(3)));
     let computed = vec![zip(vec![nested.duplicate(), three]), eq()];
     let fused = fuse_typed(&computed, &int(), &types).expect("the payloads are compared");
     assert_eq!(fused.consumed, 2);
@@ -1600,7 +1600,7 @@ fn a_comparison_recurses_through_variant_payloads() {
         wrap_into("r", pair_ty, r_ty.clone()),
     ]);
     let entry =
-        |name: &str, n: i64| RecordEntry::new(name, Occurrence::mint(), Expr::lit(Lit::Int(n)));
+        |name: &str, n: i64| RecordEntry::new(name, Occurrence::mint(), Expr::lit(Lit::int(n)));
     let literal = Expr::new(TypedExprNode::Record(vec![entry("a", 3), entry("b", 2)]));
     let constant = Expr::apply(
         Expr::variant_ctor("r", Occurrence::mint(), literal),
@@ -1638,7 +1638,7 @@ fn a_surplus_payload_field_is_compared_by_neither_path() {
     let literal = Expr::new(TypedExprNode::Record(vec![RecordEntry::new(
         "a",
         Occurrence::mint(),
-        Expr::lit(Lit::Int(3)),
+        Expr::lit(Lit::int(3)),
     )]));
     let three = Expr::apply(
         Expr::variant_ctor("r", Occurrence::mint(), literal),
@@ -1901,7 +1901,7 @@ fn an_operation_reads_only_a_column_with_a_view() {
     let ints = ScalarProgram {
         instrs: vec![
             Instr::Input { path: Vec::new() },
-            Instr::Const(Value::Int(1)),
+            Instr::Const(Value::int(1)),
             compare(0, 1),
         ],
     };
@@ -1933,7 +1933,7 @@ fn an_operation_reads_only_a_column_with_a_view() {
     let chained = ScalarProgram {
         instrs: vec![
             Instr::Input { path: Vec::new() },
-            Instr::Const(Value::Int(1)),
+            Instr::Const(Value::int(1)),
             compare(0, 1),
             Instr::Un(UnaryOpKind::Not, 2),
         ],
