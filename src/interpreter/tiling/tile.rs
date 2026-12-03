@@ -332,6 +332,11 @@ impl HeldPrefix {
 }
 
 impl Tile {
+    /// Move this tile out, leaving an allocation-free placeholder.
+    pub(crate) fn take(&mut self) -> Tile {
+        std::mem::replace(self, Tile::Scalar(ColumnValue::Units(0)))
+    }
+
     /// Whether every logical row can be read as a materialized value.
     pub(crate) fn is_complete_column(&self) -> bool {
         match self {

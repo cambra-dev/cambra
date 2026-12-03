@@ -841,10 +841,12 @@ impl Predicate {
     /// whole tile's paths would be about other rows too.
     pub(crate) fn within(&self, row: &[Value], depth: usize) -> Predicate {
         match self {
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.within(row, depth))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => Predicate::union_all(
+                arms.iter()
+                    .map(|arm| arm.within(row, depth))
+                    .filter(|arm| !arm.is_false())
+                    .collect(),
+            ),
             Predicate::Qualified { enclosing, here } => match depth {
                 0 => match enclosing.contains_path(row) {
                     true => (**here).clone(),
