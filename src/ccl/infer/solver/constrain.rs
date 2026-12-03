@@ -675,16 +675,10 @@ pub fn constrain_subtype_discharged_in(
     solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope))
 }
 
-/// `domain`, the domain of a function binding the parameter list `from`, with its parameters
-/// named as `to` names them: each component's name and each reference to it, so it meets a
-/// domain under `to`'s names component by component. `None` unless both are parameter lists of
-/// one length over a dependent tuple.
-fn onto_parameter_names(
-    solver: &mut Solver,
-    domain: &Type,
-    from: &FunBinder,
-    to: &FunBinder,
-) -> Option<Type> {
+/// Relabel a parameter-list domain's binders to those of another list. Return the
+/// renames separately: the constraint edge must carry them to live variables as well as
+/// to the terms in a parameter's type.
+fn onto_parameter_names(domain: &Type, from: &FunBinder, to: &FunBinder) -> Option<(Type, Subst)> {
     let (FunBinder::Parameters(from), FunBinder::Parameters(to)) = (from, to) else {
         return None;
     };
@@ -703,17 +697,15 @@ fn onto_parameter_names(
             (Some(from), Some(to)) if from != to => s.extended_rename(from, to),
             _ => s,
         });
-    Some(Type::DepTuple(
-        components
-            .iter()
-            .zip(to)
-            .map(|((name, ty), to)| {
-                (
-                    to.clone().or_else(|| name.clone()),
-                    renames.apply_type_in(solver, ty),
-                )
-            })
-            .collect(),
+    Some((
+        Type::DepTuple(
+            components
+                .iter()
+                .zip(to)
+                .map(|((name, ty), to)| (to.clone().or_else(|| name.clone()), ty.clone()))
+                .collect(),
+        ),
+        renames,
     ))
 }
 
@@ -843,7 +835,6 @@ fn constrain_capabilities(
     solver: &mut Solver,
     e0: &Capabilities,
     e1: &Capabilities,
-    lhs: &Type,
     sl: &Subst,
     sr: &Subst,
     cache: &ConstrainCache,
@@ -851,12 +842,11 @@ fn constrain_capabilities(
     if !cache.relates_capabilities {
         return;
     }
-    let keys = |solver: &mut Solver| edge_subst(solver, sr, lhs, sl).footprint_keys();
     match (e0.repr(), e1.repr()) {
         // Each label crossing the edge entered at the value's node: an argument passed where
         // a written function type bounds it is where a label beyond the bound is reported.
         (Repr::Var(v0), Repr::Var(v1)) => {
-            let keys = keys(solver);
+            let keys = sl.footprint_edge_keys(sr, |name| v1.binds_key(name));
             v1.flows_from(
                 solver,
                 v0,
@@ -872,7 +862,7 @@ fn constrain_capabilities(
         }
         (Repr::Known(set), Repr::Var(v1)) => {
             let filter = Filter {
-                keys: keys(solver),
+                keys: sl.footprint_edge_keys(sr, |name| v1.binds_key(name)),
                 ..Filter::default()
             };
             for item in set.items() {
@@ -1959,7 +1949,7 @@ fn constrain_go_impl(
             if n0.parameter_count() != n1.parameter_count() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            constrain_capabilities(solver, e0, e1, lhs, sl, sr, cache);
+            constrain_capabilities(solver, e0, e1, sl, sr, cache);
             // **Binders correspond by position across this edge.** A sum's binders are its
             // kind's positions, so position `i` of one side is position `i` of the other,
             // and the edge carries that correspondence in its own substitution — the Σ
@@ -2194,9 +2184,15 @@ fn constrain_go_impl(
                     // Two parameter lists correspond parameter by parameter, as their results do:
                     // the left's domain is read under the right's names, so a later parameter
                     // reads an earlier one in the frame the right's arguments are discharged in.
-                    let d0_aligned = onto_parameter_names(solver, d0, n0, n1);
-                    let d0 = d0_aligned.as_ref().unwrap_or(&**d0);
-                    cache.swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    if let Some((d0_aligned, renames)) = onto_parameter_names(d0, n0, n1) {
+                        let domain_sl = Subst::then(solver, &renames, sl);
+                        cache.swapped(|cache| {
+                            constrain_go(solver, d1, &d0_aligned, sr, &domain_sl, cache, scope)
+                        })?;
+                    } else {
+                        cache
+                            .swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    }
                 }
                 let entered = cache.codomain_binders.len();
                 cache

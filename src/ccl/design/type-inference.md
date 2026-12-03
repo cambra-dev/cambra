@@ -5455,8 +5455,14 @@ assignment's generated key alias.
 A nested function type may capture an enclosing parameter. At compaction the key closes under
 the existing Pi scope, one crossing deeper than its own parameter references. Type
 correspondences restate captured key names on capability edges, and opening, discharge and
-shifting traverse known capability keys with the other dependent type references. The
-compaction substitution summary includes the key names the capability graph reads, so it
+shifting traverse known capability keys with the other dependent type references. A live
+capability variable can acquire keys from its telescope, so a later parameter type containing
+such a variable is dependent if the telescope includes an earlier parameter. Parameter-list
+renames accompany the domain constraint; they apply to its capability edges as to its types.
+A key on an edge is first expressed in the two sides' common frame, then restated at a
+formal of the receiving variable whose actual is that same key (a value name or literal).
+If no such formal exists, the key must denote the same value in the receiving scope.
+The compaction substitution summary includes the key names the capability graph reads, so it
 retains discharges on a returning function's type even when no refinement predicate reads
 the parameter. A composition that cannot express its component's parameter-relative key
 widens that access. The place root's lifetime is unchanged.

@@ -2361,7 +2361,7 @@ impl InferCtx {
                     crate::ccl::place::FootprintKey::Value(n) => self.access_key(&n),
                     key => key,
                 });
-                Some((slot.clone(), key))
+                Some((crate::ccl::place::FootprintKey::Value(slot.clone()), key))
             })
             .collect();
         let call = CapabilityVar::fresh_with_keys(
@@ -4559,7 +4559,7 @@ impl Typing for InferCtx {
             .iter()
             .filter_map(|(name, slot)| {
                 Some((
-                    (*name)?.clone(),
+                    crate::ccl::place::FootprintKey::Value((*name)?.clone()),
                     Some(crate::ccl::place::FootprintKey::Value(slot.clone())),
                 ))
             })
@@ -5736,12 +5736,23 @@ fn reads_earlier_parameters(fn_ty: &Type) -> bool {
     else {
         return false;
     };
-    let names: Vec<&Name> = components.iter().filter_map(|(n, _)| n.as_ref()).collect();
     components.iter().enumerate().any(|(k, (_, t))| {
-        crate::ccl::subst::references_binder_within(t, k as u32)
+        let earlier: Vec<_> = components[..k]
+            .iter()
+            .filter_map(|(name, _)| name.as_ref())
+            .collect();
+        // A live capability variable may still acquire requirements in its telescope.
+        // It keeps those names until the type settles, unlike a closed written key.
+        let capability_depends = t.holds_type(&|ty| {
+            matches!(ty, Type::Fun { capabilities, .. }
+                if matches!(capabilities.repr(), Repr::Var(v)
+                    if earlier.iter().any(|name| v.telescope().contains_lexical(name))))
+        });
+        capability_depends
+            || crate::ccl::subst::references_binder_within(t, k as u32)
             || crate::ccl::subst::type_free_vars(t)
                 .iter()
-                .any(|v| names[..k.min(names.len())].contains(&v))
+                .any(|v| earlier.contains(&v))
     })
 }
 

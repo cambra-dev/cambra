@@ -2457,16 +2457,50 @@ impl Subst {
         }
     }
 
-    /// The portion of this substitution that restates named footprint keys.
-    pub(crate) fn footprint_keys(&self) -> Option<Rc<crate::ccl::capabilities::KeySubstitution>> {
-        (!self.binders.is_empty()).then(|| {
-            Rc::new(
-                self.binders
-                    .keys()
-                    .map(|n| (n.clone(), self.footprint_key(n)))
-                    .collect(),
-            )
-        })
+    /// Move a capability key between the source and holder frames of a constraint.
+    /// Both substitutions name the common frame. Pull back only exact keys the holder
+    /// can name; a variable read or literal may be the actual of a formal key.
+    pub(crate) fn footprint_edge_keys(
+        &self,
+        holder: &Self,
+        bound: impl Fn(&Name) -> bool,
+    ) -> Option<Rc<crate::ccl::capabilities::KeySubstitution>> {
+        use crate::ccl::place::FootprintKey;
+        let mut inverse: BTreeMap<FootprintKey, Option<FootprintKey>> = BTreeMap::new();
+        for name in holder.binders.keys().filter(|n| bound(n)) {
+            let Some(actual) = holder.footprint_key(name) else {
+                continue;
+            };
+            let formal = FootprintKey::Value(name.clone());
+            if actual == formal {
+                continue;
+            }
+            inverse
+                .entry(actual)
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(formal));
+        }
+        let pull_back = |key: FootprintKey| {
+            if let Some(Some(formal)) = inverse.get(&key) {
+                return Some(formal.clone());
+            }
+            // A name substituted on the holder side no longer denotes the common-frame
+            // value of that name. Do not retain it accidentally when there is no inverse.
+            key.mapped_names(&|name| {
+                let unchanged = FootprintKey::Value(name.clone());
+                (holder.footprint_key(name).as_ref() == Some(&unchanged)).then_some(unchanged)
+            })
+        };
+        let mut keys: crate::ccl::capabilities::KeySubstitution = inverse
+            .keys()
+            .map(|actual| (actual.clone(), pull_back(actual.clone())))
+            .collect();
+        for name in holder.binders.keys().chain(self.binders.keys()) {
+            let from = FootprintKey::Value(name.clone());
+            keys.insert(from, self.footprint_key(name).and_then(&pull_back));
+        }
+        keys.retain(|from, to| to.as_ref() != Some(from));
+        (!keys.is_empty()).then(|| Rc::new(keys))
     }
 
     /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one

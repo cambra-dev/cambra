@@ -1005,10 +1005,18 @@ impl Capabilities {
         map: &impl Fn(&Name) -> Option<Footprint>,
         map_key: &impl Fn(&Name) -> Option<FootprintKey>,
     ) -> Capabilities {
+        self.mapped_key_terms(map, &|key| key.mapped_names(map_key))
+    }
+
+    fn mapped_key_terms(
+        &self,
+        map: &impl Fn(&Name) -> Option<Footprint>,
+        map_key: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
+    ) -> Capabilities {
         let set = match self.repr() {
             Repr::Children(children) => {
                 return Capabilities(Rc::new(Repr::Children(
-                    children.map_parts(&mut |part| part.mapped(map, map_key)),
+                    children.map_parts(&mut |part| part.mapped_key_terms(map, map_key)),
                 )));
             }
             Repr::Known(set) => set,
@@ -1067,6 +1075,10 @@ impl Capabilities {
             return self.clone();
         }
         self.mapped(&|name| Some(name.clone().into()), map)
+    }
+
+    fn restate_key_terms(&self, map: &impl Fn(&FootprintKey) -> Option<FootprintKey>) -> Self {
+        self.mapped_key_terms(&|name| Some(name.clone().into()), map)
     }
 
     /// Close a written key that names one of the signature's parameters.
@@ -2155,7 +2167,7 @@ impl Capability {
     fn mapped_place(
         &self,
         map: &impl Fn(&Name) -> Option<Footprint>,
-        map_key: &impl Fn(&Name) -> Option<FootprintKey>,
+        map_key: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
         widen: bool,
     ) -> Option<Self> {
         let restate = |region: &Footprint| {
@@ -2168,7 +2180,7 @@ impl Capability {
             {
                 return None;
             }
-            Some(region.mapped_keys(map_key, widen)?.under(&prefix))
+            Some(region.mapped_key_terms(map_key, widen)?.under(&prefix))
         };
         Some(match self {
             Capability::Requires(r) => {
@@ -2180,7 +2192,7 @@ impl Capability {
                 } else if let Some(order) = r.ordering() {
                     Capability::Requires(r.with_ordering(
                         order.positions.clone(),
-                        order.capabilities.mapped(map, map_key),
+                        order.capabilities.mapped_key_terms(map, map_key),
                     ))
                 } else {
                     let mut requirement = r.clone();
@@ -2258,6 +2270,10 @@ impl Capability {
         if !self.any_key(&|_| true) {
             return self;
         }
+        self.map_key_terms(&|key| key.mapped_names(map))
+    }
+
+    fn map_key_terms(self, map: &impl Fn(&FootprintKey) -> Option<FootprintKey>) -> Self {
         self.mapped_place(&|name| Some(name.clone().into()), map, true)
             .expect("key mapping does not remove a positive capability")
     }
@@ -2455,7 +2471,7 @@ impl Hash for LocatedCapability {
 }
 
 /// Restated symbolic keys; an absent entry retains its name, a mapped None widens it.
-pub type KeySubstitution = BTreeMap<Name, Option<FootprintKey>>;
+pub type KeySubstitution = BTreeMap<FootprintKey, Option<FootprintKey>>;
 
 /// What an edge into a [`CapabilityVar`] lets through
 /// (`src/ccl/design/type-inference.md`, "Capability variables").
@@ -2652,20 +2668,18 @@ impl Filter {
         capability: &LocatedCapability,
     ) -> Option<LocatedCapability> {
         let mut passed = self.pass_unmapped(vars, capability)?;
-        if let Some(keys) = &self.keys
-            && passed.item.any_key(&|name| keys.contains_key(name))
-        {
-            passed.item = passed.item.map_keys(&|name| self.key_at_target(name));
+        if self.keys.is_some() {
+            passed.item = passed.item.map_key_terms(&|key| self.key_at_target(key));
         }
         Some(passed)
     }
 
-    fn key_at_target(&self, name: &Name) -> Option<FootprintKey> {
+    fn key_at_target(&self, key: &FootprintKey) -> Option<FootprintKey> {
         self.keys
             .as_ref()
-            .and_then(|keys| keys.get(name))
+            .and_then(|keys| keys.get(key))
             .cloned()
-            .unwrap_or_else(|| Some(FootprintKey::Value(name.clone())))
+            .unwrap_or_else(|| Some(key.clone()))
     }
 
     /// Restate a bound on the receiving side of this edge in the source's key scope.
@@ -2679,30 +2693,32 @@ impl Filter {
         source: &CapabilityVar,
         target: &CapabilityVar,
     ) -> CapabilitySet {
-        let mut set = if bound.key_names().is_empty() {
+        let mut set = if bound.key_names().is_empty() && self.keys.is_none() {
             bound.clone()
         } else {
-            let inverse = |name: &Name| {
-                let key = FootprintKey::Value(name.clone());
+            let expressible = |key: &FootprintKey| match key {
+                FootprintKey::Value(name) => source.binds_key(name),
+                FootprintKey::Literal(_) => true,
+            };
+            let inverse = |key: &FootprintKey| {
                 self.keys
                     .as_ref()
                     .and_then(|keys| {
                         keys.iter().find_map(|(from, to)| {
-                            (to.as_ref() == Some(&key) && source.binds_key(from))
-                                .then(|| FootprintKey::Value(from.clone()))
+                            (to.as_ref() == Some(key) && expressible(from)).then(|| from.clone())
                         })
                     })
                     .or_else(|| {
-                        (source.binds_key(name) && self.key_at_target(name).as_ref() == Some(&key))
-                            .then_some(key)
+                        (expressible(key) && self.key_at_target(key).as_ref() == Some(key))
+                            .then(|| key.clone())
                     })
             };
             let restated = Capabilities::known(bound.clone())
-                .restate_keys(&inverse)
+                .restate_key_terms(&inverse)
                 .set();
             let mut admitted = |item: Capability| {
                 let image = item
-                    .map_keys(&|name| self.key_at_target(name))
+                    .map_key_terms(&|key| self.key_at_target(key))
                     .within_key_scope(&|name| target.binds_key(name));
                 bound.states(vars, &image)
             };
@@ -3234,7 +3250,7 @@ impl CapabilityVar {
         &self.fixed
     }
 
-    fn binds_key(&self, name: &Name) -> bool {
+    pub(crate) fn binds_key(&self, name: &Name) -> bool {
         self.key_params().contains(name) || self.telescope.contains_lexical(name)
     }
 

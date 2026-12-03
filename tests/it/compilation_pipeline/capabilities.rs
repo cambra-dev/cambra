@@ -1855,6 +1855,64 @@ fn footprint_written_parameter_type_bound() {
         .expect("the exact callback clause corresponds by parameter position");
 }
 
+#[rstest]
+#[case::captured_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"})]
+#[case::literal_key(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(1, perform)
+    sum(await_final(stock))
+"})]
+fn footprint_written_callback_captures_earlier_parameter(#[case] code: &str) {
+    check_scalar(code, Value::Int(7));
+}
+
+#[rstest]
+#[case::different_literal(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[1]):
+        stock[1] := 7
+        7
+    with begin():
+        invoke(2, perform)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[1])`, which the function type it must have does not state")]
+#[case::different_value(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def invoke(k: Int, f: ((u: Int) => Int requires Transaction causes WriteCell(stock[k]))):
+        f(0)
+    def capture(k: Int):
+        def perform(u: Int) => Int requires Transaction causes only WriteCell(stock[k]):
+            stock[k] := 7
+            7
+        invoke(k + 1, perform)
+    with begin():
+        capture(1)
+    sum(await_final(stock))
+"}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] needle: &str) {
+    super::helpers::check_compile_error(code, needle);
+}
+
 #[test]
 fn footprint_written_callback_hole() {
     use cambra::ccl::context::{Phase, compile_to};
