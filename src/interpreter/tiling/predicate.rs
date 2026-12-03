@@ -245,7 +245,7 @@ fn record_key_operation<'a>(
             });
             let kept = arms.into_iter().cloned().collect();
             Some(if mergeable {
-                Predicate::union_all(kept)
+                Predicate::union_disjoint_arms(kept)
             } else {
                 Predicate::from_normalized_arms(kept)
             })
@@ -406,6 +406,32 @@ impl Predicate {
         }
     }
 
+    /// Union of nonempty, pairwise disjoint arms. An exact merge leaves its result
+    /// disjoint from the remaining arms, so there is no containment to check.
+    fn union_disjoint_arms(arms: Vec<Predicate>) -> Predicate {
+        Self::from_normalized_arms(Self::join_arms(arms))
+    }
+
+    fn join_arms(arms: Vec<Predicate>) -> Vec<Predicate> {
+        // Componentwise predicates that agree on every component but one are one componentwise
+        // predicate ([`Componentwise`]). A column of records arrives as one point per row, and a
+        // drive states each enclosing row's progress as a componentwise predicate of its own, so
+        // without this a region is one arm per row however regular it is, and every later union
+        // compares all of them. A joined arm goes round again, since one join can enable the next,
+        // and takes the earliest place it came from.
+        let mut joined: Vec<Predicate> = Vec::with_capacity(arms.len());
+        for mut arm in arms {
+            let mut slot = joined.len();
+            while let Some((at, merged)) = join_with_any(&arm, &joined) {
+                joined.remove(at);
+                slot = slot.min(at);
+                arm = merged;
+            }
+            joined.insert(slot.min(joined.len()), arm);
+        }
+        joined
+    }
+
     /// The scalar value of a point. A half-bounded interval can also be the
     /// canonical spelling of a point at the boundary of its type.
     fn single_key_value(&self) -> Option<&Value> {
@@ -443,23 +469,7 @@ impl Predicate {
         if flat.is_empty() {
             unreachable!("flatten_or called with no arms");
         }
-        // Componentwise predicates that agree on every component but one are one componentwise
-        // predicate ([`Componentwise`]). A column of records arrives as one point per row, and a
-        // drive states each enclosing row's progress as a componentwise predicate of its own, so
-        // without this a region is one arm per row however regular it is, and every later union
-        // compares all of them. A joined arm goes round again, since one join can enable the next,
-        // and takes the earliest place it came from.
-        let mut joined: Vec<Predicate> = Vec::with_capacity(flat.len());
-        for mut arm in flat {
-            let mut slot = joined.len();
-            while let Some((at, merged)) = join_with_any(&arm, &joined) {
-                joined.remove(at);
-                slot = slot.min(at);
-                arm = merged;
-            }
-            joined.insert(slot.min(joined.len()), arm);
-        }
-        let flat = joined;
+        let flat = Self::join_arms(flat);
         // Drop any arm that is subsumed by another arm in the list.
         // When two arms mutually subsume each other (i.e., are semantically
         // equivalent) the one with the lower index is kept, avoiding both
@@ -1633,7 +1643,8 @@ impl Predicate {
                             Predicate::Record(arm)
                         })
                         .collect();
-                    return Predicate::flatten_or(arms);
+                    // Each nonempty group fixes a distinct prefix.
+                    return Predicate::union_disjoint_arms(arms);
                 }
                 // Records have no interval spelling, so the set is one point per row,
                 // which `flatten_or` joins where the rows fill one componentwise predicate.
@@ -3044,6 +3055,42 @@ mod tests {
             predicate,
             Predicate::from_column_value(&pairs(&outer, &inner))
         );
+    }
+
+    #[test]
+    fn disjoint_record_prefixes_join_when_their_last_fields_match() {
+        let grouped = Predicate::from_column_value(&pairs(
+            &[7, 9, 7, 13, 9, 13],
+            &[101, 103, 103, 101, 101, 103],
+        ));
+        let expected = Predicate::record(HashMap::from([
+            (
+                "_0".into(),
+                Predicate::from_column_value(&Tile::from_uints(vec![7, 9, 13])),
+            ),
+            (
+                "_1".into(),
+                Predicate::from_column_value(&Tile::from_uints(vec![101, 103])),
+            ),
+        ]));
+        assert_eq!(grouped, expected);
+    }
+
+    #[test]
+    fn union_of_record_points_merges_disjoint_prefixes_and_keeps_holes() {
+        let keys = |xs, ys| Predicate::from_column_value(&pairs(xs, ys));
+        let left = keys(&[7, 11], &[101, 103]);
+        let right = keys(&[9, 11], &[101, 103]);
+        let joined = left.union(&right);
+        assert_eq!(arm_count(&joined), 2);
+        for customer in [7, 9, 11] {
+            for order in [101, 103] {
+                assert_eq!(
+                    joined.contains(&pair(customer, order)),
+                    matches!((customer, order), (7 | 9, 101) | (11, 103))
+                );
+            }
+        }
     }
 
     #[test]
