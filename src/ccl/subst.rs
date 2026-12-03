@@ -2534,7 +2534,7 @@ impl Subst {
     ///
     /// The environment's definitions replace their names throughout a term, as the expression
     /// walk over the binding's definition replaces them, so the slots are substituted as a
-    /// term's are: nothing leaves a scope, and nothing is packed.
+    /// term's are: nothing leaves a scope, and projected candidates are preserved.
     pub fn discharge_env_in_binder_in(
         vars: &mut dyn Vars,
         b: &mut TypedBinding,
@@ -3095,8 +3095,8 @@ impl Subst {
         out
     }
 
-    /// Substitute a result type leaving a binder. Pack projections through definitions whose
-    /// form may change once the result is rebuilt. Use
+    /// Substitute a result type leaving a binder. Replace projections of settled single candidates
+    /// through definitions whose form may change. Use
     /// [`transport_type_in`](Self::transport_type_in) for a type slot inside a term.
     ///
     /// Rewrites the term binders that appear inside refinement predicates. Descends into
@@ -3111,7 +3111,7 @@ impl Subst {
         let mut out =
             with_transport_memo(vars, |vars| self.apply_type_inner(vars, ty, &mut escaping));
         if !escaping.is_empty() {
-            pack_projections_among(&mut out, &|p| escaping.contains(p));
+            replace_settled_projections_among(&mut out, &|p| escaping.contains(p));
         }
         out
     }
@@ -3123,7 +3123,7 @@ impl Subst {
     }
 
     /// Substitute a term's type slot, preserving its projected witnesses. This transport
-    /// leaves no binder scope and performs no existential packing.
+    /// does not replace projected candidates.
     pub fn transport_type_in(&self, vars: &mut dyn Vars, ty: &Type) -> Type {
         if self.is_id() {
             return ty.clone();
@@ -5543,7 +5543,7 @@ mod capture_assert_probe {
 /// Whether `ty` holds no inference variable and no hole: a candidate inference has settled,
 /// which a determined witness can stand as.
 fn is_settled(ty: &Type) -> bool {
-    if matches!(ty, Type::Infer(_) | Type::Hole | Type::BarrierVar(_)) {
+    if matches!(ty, Type::Infer(_) | Type::Hole) {
         return false;
     }
     let mut settled = true;
@@ -5575,7 +5575,7 @@ fn projection_term_shape_is_stable(e: &TypedExpr) -> bool {
         BinOp { left, right, .. } => {
             projection_term_shape_is_stable(left) && projection_term_shape_is_stable(right)
         }
-        UnaryOp(_, operand) => projection_term_shape_is_stable(operand),
+        UnaryOp(_, operand, _) => projection_term_shape_is_stable(operand),
         Case {
             scrutinee: None,
             branches,
@@ -5597,20 +5597,18 @@ fn projection_term_shape_is_stable(e: &TypedExpr) -> bool {
     }
 }
 
-/// Pack domain projections through terms that cannot [stay held](can_keep_projection_term).
-/// A fresh sum binder replaces each packed projection throughout its data function. A single
-/// settled candidate replaces its projection directly. Projections over several candidates
-/// keep the original sum's binder.
-pub(crate) fn pack_projections(ty: &mut Type) {
-    pack_projections_among(ty, &|_| true);
+/// Replace domain projections whose witness has one settled candidate and whose projected
+/// term cannot retain its form across later rewrites. Other projections retain their witness.
+pub(crate) fn replace_settled_projections(ty: &mut Type) {
+    replace_settled_projections_among(ty, &|_| true);
 }
 
-/// [`pack_projections`], packing only the projections `among` admits.
-fn pack_projections_among(
+/// [`replace_settled_projections`], restricted to the projections `among` admits.
+fn replace_settled_projections_among(
     ty: &mut Type,
     among: &dyn Fn(&crate::ccl::ty::WitnessProjection) -> bool,
 ) {
-    ty.walk_children_mut(|c| pack_projections_among(c, among));
+    ty.walk_children_mut(|c| replace_settled_projections_among(c, among));
     let Type::Fun {
         fun_kind: crate::ccl::FunKind::Data(_),
         domain,
@@ -5619,53 +5617,44 @@ fn pack_projections_among(
     else {
         return;
     };
-    let mut packable = Vec::new();
-    collect_packable(domain, among, &mut packable);
-    for (p, witness) in packable {
-        match witness.sole_candidate().filter(is_settled) {
-            Some(candidate) => replace_projection(ty, &p, &candidate),
-            None => {
-                let fresh = crate::ccl::ty::Witness::mint(witness.type_kind().clone());
-                replace_projection(ty, &p, &Type::WitnessRef(*fresh.id()));
-                *ty = Type::sum_binding(fresh, std::mem::replace(ty, Type::Hole));
-            }
-        }
+    let mut projections = Vec::new();
+    collect_settled_projections(domain, among, &mut projections);
+    for (projection, candidate) in projections {
+        replace_projection(ty, &projection, &candidate);
     }
 }
 
-/// The projections in `ty` that [`pack_projections`] packs, each once, with the witness each
-/// projects. These read terms that cannot [stay held](can_keep_projection_term) and binders
-/// whose type kinds name at most one candidate.
-fn collect_packable(
+fn collect_settled_projections(
     ty: &Type,
     among: &dyn Fn(&crate::ccl::ty::WitnessProjection) -> bool,
-    out: &mut Vec<(crate::ccl::ty::WitnessProjection, crate::ccl::ty::Witness)>,
+    out: &mut Vec<(crate::ccl::ty::WitnessProjection, Type)>,
 ) {
     if let Type::WitnessProjection(p) = ty {
-        if let Some(w) = p.witness()
+        if let Some(candidate) = p
+            .witness()
+            .and_then(|w| w.sole_candidate())
+            .filter(is_settled)
             && among(p)
             && !out.iter().any(|(q, _)| q == p)
-            && (w.sole_candidate().is_some()
-                || !matches!(w.type_kind(), crate::ccl::ty::TypeKind::Enumerated(_)))
             && !can_keep_projection_term(&p.term)
         {
-            out.push((p.clone(), w.clone()));
+            out.push((p.clone(), candidate));
         }
         return;
     }
-    ty.walk_children(|c| collect_packable(c, among, out));
+    ty.walk_children(|c| collect_settled_projections(c, among, out));
 }
 
 /// `ty` with each occurrence of the projection `p` outside refinement predicates replaced by
-/// `packed`.
-fn replace_projection(ty: &mut Type, p: &crate::ccl::ty::WitnessProjection, packed: &Type) {
+/// `candidate`.
+fn replace_projection(ty: &mut Type, p: &crate::ccl::ty::WitnessProjection, candidate: &Type) {
     if let Type::WitnessProjection(q) = ty
         && q == p
     {
-        *ty = packed.clone();
+        *ty = candidate.clone();
         return;
     }
-    ty.walk_children_mut(|c| replace_projection(c, p, packed));
+    ty.walk_children_mut(|c| replace_projection(c, p, candidate));
 }
 
 #[cfg(test)]
@@ -7772,7 +7761,32 @@ mod type_transport_tests {
     use crate::ccl::{BaseType, Expr, Lit, TypeKind};
 
     #[test]
-    fn slot_transport_and_scope_exit_have_explicit_packing_rules() {
+    fn a_settled_projection_through_a_computed_definition_is_replaced() {
+        let int = Type::Base(BaseType::Int);
+        let domain = Type::UIntRange(3);
+        let sum = Type::sum_over(
+            TypeKind::Enumerated(vec![domain.clone()]),
+            None,
+            int.clone(),
+        );
+        let computed = Expr::lambda(
+            "i",
+            crate::ccl::Occurrence::mint(),
+            domain.clone(),
+            Expr::lit(Lit::Int(1)).with_ty(int.clone()),
+        )
+        .with_ty(sum);
+        assert!(!can_keep_projection_term(&computed));
+        let mut row = Type::data_fun(
+            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(Rc::new(computed), 0)),
+            int.clone(),
+        );
+        replace_settled_projections(&mut row);
+        assert_eq!(row, Type::data_fun(domain, int));
+    }
+
+    #[test]
+    fn scope_exit_preserves_an_unsettled_projection() {
         let int = Type::Base(BaseType::Int);
         let sum = Type::sum_over(TypeKind::UIntRanges, None, int.clone());
         let source = Rc::new(Expr::var("source").with_ty(sum.clone()));
@@ -7798,16 +7812,11 @@ mod type_transport_tests {
         let exit = Subst::discharge("source", computed);
         let transported = exit.transport_type(&row);
         assert!(transported.sum().is_none());
-        let packed = exit.apply_type(&row);
-        assert!(packed.sum().is_some());
+        let exited = exit.apply_type(&row);
+        assert_eq!(exited, transported);
         let slot = exit.apply_expr(&Expr::lit(Lit::Unit).with_ty(row.clone()));
         assert_eq!(slot.ty, transported);
-        let packed_again = exit.apply_type(&row);
-        assert!(packed_again.sum().is_some());
-        assert_ne!(
-            packed.sum().unwrap()[0].id(),
-            packed_again.sum().unwrap()[0].id()
-        );
+        assert_eq!(exit.apply_type(&row), exited);
         assert_eq!(exit.transport_type(&row), transported);
     }
 }

@@ -1490,20 +1490,15 @@ fn a_collection_value_read_out_of_an_annotated_sum_takes_its_definitions_domain(
     let Tile::DataFunction { codomain, .. } = run_pipeline(code) else {
         panic!("the program's value is a collection");
     };
-    let Tile::Scalar(values) = *codomain else {
-        panic!("the collection's values are a column");
+    let Tile::Scalar(ColumnValue::Ints(values)) = *codomain else {
+        panic!("the collection's values are an Int column");
     };
-    let sum: i64 = (0..values.len())
-        .map(|i| match values.index_at(i) {
-            Value::Int(n) => n,
-            other => panic!("an Int value, got {other:?}"),
-        })
-        .sum();
+    let sum: i64 = values.into_iter().sum();
     assert_eq!(sum, total);
 }
 
 /// A collection over the witness of a sum read out of a name whose definition is no path leaves
-/// the name's scope packed wherever the witness stands in the collection's domain: alone, or
+/// the name's scope retaining the witness in the collection's domain: alone, or
 /// beside another generator's position (`src/ccl/design/type-inference.md`, "`let` binders and
 /// scope exit"). The comprehension makes `b`'s definition no path, and `Bag`'s representation
 /// is a sum whose kind lists no candidates.
@@ -1536,7 +1531,7 @@ fn a_collection_value_read_out_of_an_annotated_sum_takes_its_definitions_domain(
     "},
     6
 )]
-fn a_collection_over_a_witness_read_through_no_path_leaves_its_scope_packed(
+fn a_collection_over_a_witness_read_through_no_path_retains_its_domain(
     #[case] code: &str,
     #[case] expected: i64,
 ) {

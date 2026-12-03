@@ -1534,8 +1534,8 @@ struct ChanDomains {
 /// `let` binders the walk has passed that it names. The discharge applies to the whole
 /// slot, as [`closed_let_type`](crate::ccl::ccl_utils::closed_let_type) applies it to a
 /// body type, so a collection over a sum's witness leaves its scope as the strict check
-/// rebuilds it: packed ([`pack_projections`](crate::ccl::subst::pack_projections)), where
-/// discharging the domain alone would hold the definition.
+/// rebuilds it. A settled single-candidate projection is replaced over the whole slot
+/// rather than only over the domain.
 fn erase_and_close_slot(
     ty: &mut Type,
     domains: &ChanDomains,

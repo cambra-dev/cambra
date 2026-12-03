@@ -1555,7 +1555,7 @@ pub(super) fn coalesce_pass(
     unreached.sort_by_key(|e| e.node_id);
     ctx.errors.extend(unreached);
     decide_suspended_memberships(solver, expr.node_id(), &mut ctx);
-    pack_node_types(expr);
+    replace_settled_node_projections(expr);
     debug_assert!(
         ctx.scope.is_empty(),
         "coalesce scope must be balanced: every frame/shadow pushed during the \
@@ -1897,13 +1897,13 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Closer<'_> {
     }
 }
 
-/// Each type slot in `expr` with its projections through terms that are no paths packed
-/// ([`crate::ccl::subst::pack_projections`]): the variable graph discharges a `let`'s
+/// Replace settled single-candidate projections in each type slot of `expr`.
+/// The variable graph discharges a `let`'s
 /// definition into each type read past it one leaf at a time, so the function a projection
 /// stands in is whole only once the type is read.
-fn pack_node_types(expr: &mut Expr) {
-    expr.walk_type_slots_mut(crate::ccl::subst::pack_projections);
-    expr.walk_children_mut(pack_node_types);
+fn replace_settled_node_projections(expr: &mut Expr) {
+    expr.walk_type_slots_mut(crate::ccl::subst::replace_settled_projections);
+    expr.walk_children_mut(replace_settled_node_projections);
 }
 
 /// Check term and witness references in each node's type against its enclosing scope.

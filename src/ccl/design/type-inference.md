@@ -3108,11 +3108,9 @@ chain reads each position as its input carried there.
 
 #### `let` binders and scope exit
 
-`Subst::transport_type` rewrites a type slot inside a term without packing witnesses.
-`Subst::apply_type` rewrites a result leaving a binder and collects the projections that
-hold definitions whose form may change. Recursive reconstruction shares that record;
-packing runs once over the rebuilt result. Expression substitution and substitution composition
-use transport explicitly.
+`Subst::transport_type` rewrites a type slot inside a term and retains projected witnesses.
+`Subst::apply_type` additionally replaces projections of settled single candidates through
+definitions leaving scope. Expression substitution and substitution composition use transport.
 
 When a result type leaves a transparent let binder's scope, references to the binder are replaced
 with its definition, subject to the mutable-definition exceptions below. A Pi binder has no
@@ -3143,13 +3141,10 @@ can rewrite a computed definition while a projection still holds its old form. A
 can retain a term whose normal form identifies those rewrites (`subst::can_keep_projection_term`).
 
 For a projection through any other definition, scope exit replaces a settled single candidate
-with that candidate. A witness whose type kind names no candidates is bound by a fresh sum.
-For example, a domain `(0..2, σ₁(𝑡))` becomes `Σ (σ : 𝐾). (0..2, σ) ⤇ 𝑉` when `σ₁(𝑡)`
-ranges over `𝐾`. Projections over multiple candidates retain the source witness.
-
-Only a projection created by the discharge is packed during substitution. A type slot inside
-a term preserves its projected witnesses so that related slots keep the same binders. Coalescing
-packs completed types after the solver has resolved their domains.
+with that candidate. All other projections retain the definition and its witness. Coalescing
+replaces settled single candidates after the solver resolves their domains. Substitution of
+definitions into projected terms can grow stored types exponentially; a definition binding in
+types is needed to retain sharing without introducing unrelated witness binders.
 
 Coalescing closes the result using the resolved body and definition. Nested lets close from inside
 outward. Coalescing does not resolve a `let`'s own result variable, nor an effect statement's or a
