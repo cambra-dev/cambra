@@ -116,10 +116,10 @@ struct TxnFrame {
     wrote: bool,
     /// The mutable variables the block writes anywhere in its body. A read of a `Txn`
     /// variable the block does not write reads at whatever place the commit order gives the
-    /// block, which this interpreter does not judge.
+    /// transaction, which this interpreter does not judge.
     writes: BTreeSet<String>,
     /// Replies fed inside the block, each with its channel, its site and the key of the
-    /// iteration that fed it, held until the block commits.
+    /// iteration that fed it, held until the transaction commits.
     replies: Vec<(String, String, Value, Value)>,
     /// Each cell the block writes with the value it held before the block, which an
     /// exception escaping the block restores.
@@ -1469,9 +1469,9 @@ impl Interp {
 
             // `x := e` writes the mutable variable `x` resolves to, or declares one in the
             // current scope when `x` resolves to none; `m[k] := e` writes one entry of one.
-            // Inside a block the write is immediately visible to later reads in the same
-            // block, which is what read-your-writes means, and it is what decides the
-            // block commits.
+            // Inside a transaction the write is immediately visible to later reads in the same
+            // transaction, which is what read-your-writes means, and it is what decides the
+            // transaction commits.
             Stmt::MutAssign {
                 target,
                 annotation,
@@ -1817,8 +1817,8 @@ impl Interp {
                 self.eval(e).map(|_| None)
             }
 
-            // `with begin():` — one commit record per block, at the next commit time, or none if
-            // the block denied.
+            // `with begin():` — one commit record per transaction, at the next commit time, or
+            // none if the transaction denied.
             Stmt::With { .. } => self.transaction(stmt, false).map(|_| None),
 
             // A declaration binds no value; its members were collected before the run.
@@ -1828,7 +1828,7 @@ impl Interp {
     }
 
     /// Run the `with begin():` block `stmt`: one commit record, at the next commit time, or
-    /// none where the block denied. A block in value position (`valued`) answers its value,
+    /// none where the transaction denied. A block in value position (`valued`) answers its value,
     /// and `Unit` otherwise.
     fn transaction(&mut self, stmt: &Spanned<Stmt>, valued: bool) -> Result<Value, Error> {
         let Stmt::With {
@@ -1868,9 +1868,9 @@ impl Interp {
             }
         });
         let frame = self.txn.take().expect("installed above");
-        // An exception escaping the block aborts it: no write commits and no reply is sent
-        // (`docs/chl-spec.md`, "Exceptions"). A block that writes takes its place in the
-        // commit order all the same, as a path of a block in value position that writes
+        // An exception escaping the block aborts the transaction: no write commits and no reply
+        // is sent (`docs/chl-spec.md`, "Exceptions"). A transaction that writes takes its place
+        // in the commit order all the same, as a path of a block in value position that writes
         // nothing does.
         if let Err(Error::Raised(_)) = &outcome {
             for (cell, value) in &frame.before {
@@ -1886,7 +1886,7 @@ impl Interp {
         let value = outcome?;
         let valued_commit = valued && !frame.writes.is_empty();
 
-        // A block that may or may not commit may or may not send its replies.
+        // A transaction that may or may not commit may or may not send its replies.
         if frame.uncertain {
             for (channel, site, _, _) in frame.replies {
                 self.contribute(&channel)
@@ -2339,7 +2339,7 @@ impl Interp {
                 .push((Rc::clone(cell), cell.borrow().value.clone()));
         }
         // A write that may not happen leaves the variable's value undecided for every later
-        // read, and the block around it undecided about whether it commits.
+        // read, and the transaction around it undecided about whether it commits.
         if self.speculating > 0 {
             cell.borrow_mut().value = Value::Pending;
             if let Some(frame) = self.txn.as_mut() {
@@ -2383,7 +2383,7 @@ impl Interp {
                 None => return err(format!("`{name}` is a `Txn` variable read outside a block")),
                 Some(frame) if !frame.writes.contains(name) => {
                     return err(format!(
-                        "`{name}` is read at the place the commit order gives its block, \
+                        "`{name}` is read at the place the commit order gives its transaction, \
                          which is not judgeable"
                     ));
                 }
@@ -2449,8 +2449,8 @@ impl Interp {
         let site = self.feed_site(&channel, target.span.start);
         let key = self.site_key();
         if let Some(frame) = self.txn.as_mut() {
-            // A reply rides its block's commit and is keyed by the iteration that fed it. It
-            // is sent only if the block commits, so it waits here.
+            // A reply rides its transaction's commit and is keyed by the iteration that fed it.
+            // It is sent only if the transaction commits, so it waits here.
             frame.replies.push((channel, site, key, contributed));
             frame.uncertain |= speculating;
             return Ok(());
@@ -4370,9 +4370,9 @@ mod tests {
         assert_eq!(v.to_string(), "[2, 5]");
     }
 
-    /// An exception escaping a `with begin():` block aborts it: none of its writes commits,
-    /// including one made before the raise, and none of its outputs is sent. Here the exception
-    /// also escapes the loop, so no later iteration runs.
+    /// An exception escaping a `with begin():` block aborts its transaction: none of its writes
+    /// commits, including one made before the raise, and none of its outputs is sent. Here the
+    /// exception also escapes the loop, so no later iteration runs.
     #[test]
     fn an_exception_escaping_a_block_aborts_it() {
         let got = out(indoc! {"

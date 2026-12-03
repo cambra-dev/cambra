@@ -73,7 +73,7 @@ fn http_computed_live_read() {
 }
 
 /// A *multi-variable* live cross-endpoint read: `GET /get` replies `a + b`,
-/// reading **two** live mutable variables in one block. Snapshot consistency requires both
+/// reading **two** live mutable variables in one transaction. Snapshot consistency requires both
 /// reads to come from one commit snapshot, which the GET block's transaction reads them at. A
 /// `POST /set` writes both mutable variables, so `a + b` reflects the latest committed
 /// values.

@@ -627,10 +627,10 @@ fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> St
     drive_until(&mut program, &rx, Duration::from_secs(5))
 }
 
-/// A reply fed in the loop body, after a block that writes a mutable variable, answers each
+/// A reply fed in the loop body, after a transaction that writes a mutable variable, answers each
 /// request.
 #[test_log::test]
-fn a_reply_after_a_writing_block_answers_the_request() {
+fn a_reply_after_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api
@@ -650,11 +650,11 @@ fn a_reply_after_a_writing_block_answers_the_request() {
     );
 }
 
-/// A reply fed inside the block that writes a mutable variable answers the request: it rides
+/// A reply fed inside the transaction that writes a mutable variable answers the request: it rides
 /// the transaction's commit and is keyed by the request it answers (`docs/chl-spec.md`, "8.4
 /// Deferred collections").
 #[test_log::test]
-fn a_reply_inside_a_writing_block_answers_the_request() {
+fn a_reply_inside_a_writing_transaction_answers_the_request() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api
@@ -677,7 +677,7 @@ fn a_reply_inside_a_writing_block_answers_the_request() {
 /// Each request is answered with the reply its own transaction fed: the reply is keyed by the
 /// request, and the commit order (here the arrival order) decides what each transaction read.
 #[test_log::test]
-fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
+fn a_reply_inside_a_writing_transaction_answers_each_request_with_its_own_value() {
     let port = reserve_test_port();
     let code = formatdoc! {r#"
         import std::http as http_api

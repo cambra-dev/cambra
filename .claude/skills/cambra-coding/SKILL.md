@@ -44,13 +44,13 @@ implemented, or syntax copied from a program that does not compile.
   writes it. After the loop, a bare reference is its final value
   ([8.1](../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)).
 - **State shared between loops is `x: Mut(V, Txn) := init`.** It is read and written only inside
-  `with begin():`, or in a function such a block calls. The blocks of a loop commit in an order the
-  runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
-  read of a final value ([8. Mutability, transactions, and
+  `with begin():`, or in a function such a block calls. The transactions of a loop commit in an
+  order the runtime picks, and each transaction reads one snapshot plus its own writes.
+  `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
-  so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if the
-  block commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
+  so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if its
+  transaction commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
@@ -82,7 +82,7 @@ each one, so they compile on main. Read the one closest to the task first:
 | Example | Shows |
 | --- | --- |
 | [sales_report.cambra](examples/sales_report.cambra) | records, tags, `map` and `Option` lookup, a nominal type with a method, a refinement, a join, `groupby`, a generator |
-| [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's block and the contract inferred for it, `raise`/`try`, a block's value as the reply |
+| [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's transaction and the contract inferred for it, `raise`/`try`, a block's value as the reply |
 | [command_stream.cambra](examples/command_stream.cambra) | `stdin()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
 | [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, private state behind `pub` functions and the contract of one, `await_final` |
 

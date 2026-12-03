@@ -3568,9 +3568,9 @@ pub(super) fn emit_for<C: Typing>(
 /// body chain and give the block its body's type — `Unit` for a block in statement
 /// position, the value of its last statement for one in value position. A mutable variable
 /// there is read, as a passed value is: the block's value is the value the variable holds in
-/// the block's snapshot, not the variable. The block introduces no binder or scope —
-/// in-block mutable variable reads/writes/feeds are typed by their own `Var`/`MutWrite`/`Feed`
-/// rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
+/// the transaction's snapshot, not the variable. The block introduces no binder or scope —
+/// the mutable variable reads/writes/feeds inside it are typed by their own
+/// `Var`/`MutWrite`/`Feed` rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
 pub(super) fn emit_begin<C: Typing>(
     body: &mut Expr,
     ctx: &mut C,

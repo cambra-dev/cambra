@@ -1474,7 +1474,7 @@ fn a_retired_variable_seeds_its_replacement() {
 /// Declaring a variable and carrying it are independent: a version may do both,
 /// keeping the old variable live while seeding a new one from it.
 ///
-/// The two share a commit store — one `with begin():` block reads both, so they
+/// The two share a commit store — one transaction reads both, so they
 /// fall in one causal group — which is the shape where a `@LoadFrom` reads a key
 /// of the very store its own key is seeded into.
 #[test]

@@ -382,8 +382,8 @@ Each module is lowered with fresh block state. Every spelling-keyed map in `Lowe
 (`transactional_vars`, `type_aliases`, `shadow_depth`, `nominal_types`,
 `associated_functions`, `used_nominal`, `traits`) covers one module. The
 transactional members a module seeds from interfaces and its parameters' Module types are keyed
-by qualified spelling in `transactional_vars`. The out-of-block read gate and the `MutWrite` shape
-then apply to `eu::stock` and
+by qualified spelling in `transactional_vars`. The gate on reads outside a transaction and the
+`MutWrite` shape then apply to `eu::stock` and
 `audit::stock` exactly as they apply to `stock` inside its own module.
 
 A module with no syntax tree or an uncontained lowering error has no usable interface. A
@@ -693,7 +693,7 @@ inlined or the run tree assembled:
 
 | Pass | What it can refuse |
 | --- | --- |
-| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a block that writes only induction variables, an induction variable written under a branch in a block, a reference after `await_final` |
+| inlining (`Phase::Inline`), then `check_transact_rejections` | the mutable-variable checks: a nested transaction, a transaction that writes only induction variables, an induction variable written under a branch inside a transaction, a reference after `await_final` |
 | the transaction phase (`Phase::Transact`) and `mut_elim` (`Phase::Letrec`) | recurrence shapes they do not support |
 | channelization (`Phase::Channelize`) | a feed whose contributions do not route |
 | lambda elimination, planning | shapes the planner cannot emit dataflow for |

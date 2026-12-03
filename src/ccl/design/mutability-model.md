@@ -496,21 +496,21 @@ outside a block never runs as its own transaction, and a loop iteration is a tra
 its body opens a block.
 
 Inside a block, a cell is read and written through `to_mut`, and a `Mut` declared outside the block
-is read and written as a `Mut`. The block reads its own writes. Nothing outside the block sees them
-before the commit: another transaction sees a cell's new content at the commit's version, and the
-enclosing loop sees a write to an outer `Mut` at that loop step. A denied or aborted transaction
+is read and written as a `Mut`. The transaction reads its own writes. Nothing outside the block sees
+them before the commit: another transaction sees a cell's new content at the commit's version, and
+the enclosing loop sees a write to an outer `Mut` at that loop step. A denied or aborted transaction
 leaves no write. An append to a feed inside a block is therefore a contribution only on commit,
-which is the gating [spec 8.4](../../../docs/chl-spec.md#84-deferred-collections)
-states for a reply fed inside `with begin():`. A `OnceMap` definition inside a block is partial
-([Totality and transactions](#totality-and-transactions)).
+which is the gating [spec 8.4](../../../docs/chl-spec.md#84-deferred-collections) states for a reply
+fed inside `with begin():`. A `OnceMap` definition inside a block is partial ([Totality and
+transactions](#totality-and-transactions)).
 
 ### Transaction outcomes
 
 [Spec 8.2](../../../docs/chl-spec.md#82-transactions-with-begin) decides what a block yields. A
 block in value position is the value of its last statement. A path that writes nothing, such as the
 deny idiom, commits with no writes, and the code after the block runs with that path's value. An
-exception that escapes the block aborts it: none of its writes commits, it takes a commit position
-at which it commits nothing, and the exception propagates to a `try`
+exception that escapes the block aborts the transaction: none of its writes commits, it takes a
+commit position at which it commits nothing, and the exception propagates to a `try`
 ([Exceptions](../../../docs/chl-spec.md#exceptions)). This design adds a deadline:
 
 ```python
@@ -528,13 +528,13 @@ for k, req in srv::reqs:
   attempt count, because the number of attempts depends on the engine's strategy.
 - **A block with a deadline causes `Raise(GaveUp)` and requires `ObserveWorld`.** Whether it gives
   up depends on load and time, as a reading of the clock does.
-- **A block that gives up takes a commit position with no writes, as an aborted block does.** Its
-  outcome depends on load and time, so the commit order records it, and reload and recovery replay
-  it. The commit position is where the sequencer decides between the last attempt committing and
-  the deadline firing.
+- **A transaction that gives up takes a commit position with no writes, as an aborted transaction
+  does.** Its outcome depends on load and time, so the commit order records it, and reload and
+  recovery replay it. The commit position is where the sequencer decides between the last attempt
+  committing and the deadline firing.
 - **A program catches `GaveUp` inside the loop body.** An exception that escapes an iteration
   orders the iterations ([Exceptions](../../../docs/chl-spec.md#exceptions)).
-- **Conflict retries are internal to the engine.** A program observes one result per block and
+- **Conflict retries are internal to the engine.** A program observes one result per transaction and
   never the attempts behind it.
 - **The engine guarantees progress under contention.** A transaction that conflicts repeatedly
   still commits, so no program needs a retry limit to terminate. Many established techniques
@@ -543,8 +543,8 @@ for k, req in srv::reqs:
   policy is ordinary code outside the block: it catches the exception, counts attempts in its own
   `Mut`, and passes the attempt number into the body as an argument. A policy that needs data from
   a failed attempt gets it from the exception's payload.
-- **Isolation is unchanged.** An aborted block and a block that gave up write nothing, so no other
-  transaction can tell them apart from a transaction that wrote nothing.
+- **Isolation is unchanged.** An aborted transaction and a transaction that gave up write nothing,
+  so no other transaction can tell them apart from a transaction that wrote nothing.
 - **A failed attempt has no output.** No log or sink receives output from an attempt that did not
   commit, so whether the engine retries or takes locks stays unobservable. The engine's
   per-transaction metrics show contention. A logging channel for failed attempts is left out until
@@ -887,7 +887,7 @@ total = sum(out)                          # 60
 
 ### Totality and transactions
 
-A contribution inside a `with begin():` block happens only if the block commits
+A contribution inside a `with begin():` block happens only if its transaction commits
 ([Transaction outcomes](#transaction-outcomes)). A `OnceMap` definition inside a block is therefore
 partial, and it does not count toward totality. The program defines the entry outside the block,
 from the block's value:
@@ -903,8 +903,8 @@ Every path through a block in value position commits, a deny path included, so t
 after the block runs on every path. A block that may raise needs a `try` around it, as in
 [Transaction outcomes](#transaction-outcomes), for the definition to be total.
 
-A feed has no totality obligation. An append inside a block is a contribution only if the block
-commits ([Transaction boundaries](#transaction-boundaries)).
+A feed has no totality obligation. An append inside a block is a contribution only if its
+transaction commits ([Transaction boundaries](#transaction-boundaries)).
 
 ### Which contributions participate
 
@@ -1627,9 +1627,9 @@ Proposals for the owners of each part.
   `audit::receive(eu::events ++ us::events)` below the runs. Today's `audit` handler reads the whole
   of a live feed, so it never responds.
 - **[Spec 8.2](../../../docs/chl-spec.md#a-block-is-also-the-value-it-computes), "A block is also
-  the value it computes".** `with begin(deadline=𝑑):` raises `std::txn::GaveUp` when the
-  transaction has not committed within `𝑑`, and a block that gives up takes a commit position with
-  no writes ([Transaction outcomes](#transaction-outcomes)). A block whose result type is
+  the value it computes".** `with begin(deadline=𝑑):` raises `std::txn::GaveUp` when the transaction
+  has not committed within `𝑑`, and a transaction that gives up takes a commit position with no
+  writes ([Transaction outcomes](#transaction-outcomes)). A block whose result type is
   version-indexed needs an explicit cast ([Leaving a transaction](#leaving-a-transaction)); the
   check may land after the rest, with an `[Open]` marker that 1.0 removes.
 - **[Spec 8.5](../../../docs/chl-spec.md#85-ordering-and-concurrency).** "Nothing is ordered by its

@@ -4160,7 +4160,7 @@ impl InductionStoreProducer {
 ///
 /// Two readers, fixed per key by its registration:
 ///
-/// - the **in-block reply tap** (`out << e` inside a block — `carry_forward:
+/// - the **reply tap inside a transaction** (`out << e` inside a block — `carry_forward:
 ///   false`), holding only the ticks that wrote it and closing as soon as its own
 ///   writers do ([`Tile::Store`]'s `closed_keys`);
 /// - the **read-your-writes mutable variable carry** (`carry_forward: true`, the
