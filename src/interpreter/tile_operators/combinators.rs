@@ -346,6 +346,9 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                         Tile::Scalar(ColumnValue::Ints(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
+                        Tile::Scalar(ColumnValue::BigInts(v)) => {
+                            converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
+                        }
                         Tile::Scalar(ColumnValue::UInts(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
                         }
@@ -2537,8 +2540,8 @@ mod tests {
             panic!("a collection: {answer:?}")
         };
         assert_eq!(deleted.iter().collect::<Vec<_>>(), [1], "{answer:?}");
-        assert!(domain_predicate.contains(&Value::Int(2)), "{answer:?}");
-        assert!(!domain_predicate.contains(&Value::Int(1)), "{answer:?}");
+        assert!(domain_predicate.contains(&Value::int(2)), "{answer:?}");
+        assert!(!domain_predicate.contains(&Value::int(1)), "{answer:?}");
     }
 
     /// A filter states the keys it rejects complete, so a terminal answer stays terminal once
@@ -3222,7 +3225,7 @@ mod tests {
         );
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(10)),
+            Predicate::point(Value::int(10)),
         )));
         // Row 0 was released upstream; row 1 joins group 10 and row 2 starts group 20.
         *next.write().unwrap_or_else(PoisonError::into_inner) = input_at(vec![1, 2], vec![10, 20]);
@@ -3238,11 +3241,11 @@ mod tests {
         );
         // A repeated release reclaims row 1 discovered by the later read, leaving group 20 live.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(10)),
+            Predicate::point(Value::int(10)),
         )));
         let upstream = producer.input.obsolete_guard();
         assert!(
-            upstream.covers_path(&[Value::Int(1)]) && !upstream.covers_path(&[Value::Int(2)]),
+            upstream.covers_path(&[Value::int(1)]) && !upstream.covers_path(&[Value::int(2)]),
             "{upstream:?}"
         );
     }
@@ -3370,7 +3373,7 @@ mod tests {
             input: Box::new(input),
             level: CurryLevel::new(1),
         };
-        let path = [Value::Int(1), Value::Int(0)];
+        let path = [Value::int(1), Value::int(0)];
         let guard =
             Projection::keys_at(CurryLevel::new(1), Predicate::exactly(&path)).guard(map.tiling());
         let out = map.read_in_pipeline(guard);
@@ -3389,19 +3392,19 @@ mod tests {
     fn a_nested_map_domain_releases_its_own_keys_to_its_input() {
         let map = nested_map_domain();
         map.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::Int(0)))),
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(0)))),
         ))));
         let upstream = map.input.obsolete_guard();
         assert!(
-            upstream.covers_path(&[Value::Int(1), Value::Int(0)]),
+            upstream.covers_path(&[Value::int(1), Value::int(0)]),
             "{upstream:?}"
         );
         assert!(
-            upstream.covers_path(&[Value::Int(2), Value::Int(0)]),
+            upstream.covers_path(&[Value::int(2), Value::int(0)]),
             "{upstream:?}"
         );
         assert!(
-            !upstream.covers_path(&[Value::Int(1), Value::Int(1)]),
+            !upstream.covers_path(&[Value::int(1), Value::int(1)]),
             "{upstream:?}"
         );
     }
@@ -3413,11 +3416,11 @@ mod tests {
     fn a_nested_converse_releases_a_whole_enclosing_row_to_its_input() {
         let converse = nested_converse();
         converse.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(1)),
+            Predicate::point(Value::int(1)),
         )));
         let upstream = converse.input.obsolete_guard();
-        assert!(upstream.covers_path(&[Value::Int(1)]), "{upstream:?}");
-        assert!(!upstream.covers_path(&[Value::Int(2)]), "{upstream:?}");
+        assert!(upstream.covers_path(&[Value::int(1)]), "{upstream:?}");
+        assert!(!upstream.covers_path(&[Value::int(2)]), "{upstream:?}");
     }
 
     /// `guard` beneath the standing level of [`nested_converse`].
@@ -3433,10 +3436,10 @@ mod tests {
         let mut converse = nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
         converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+            Predicate::exactly(&[Value::int(1), Value::int(10)]),
         ))));
         let upstream = converse.input.obsolete_guard();
-        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 0]) && released([1, 1]), "{upstream:?}");
         assert!(!released([1, 2]) && !released([2, 0]), "{upstream:?}");
     }
@@ -3448,13 +3451,13 @@ mod tests {
         converse.read_in_pipeline(converse.tiling().universal_guard());
         converse.release(under_a_row(under_a_row(TileGuard::Function(
             FunctionGuard::Domain(Predicate::exactly(&[
-                Value::Int(1),
-                Value::Int(10),
-                Value::Int(1),
+                Value::int(1),
+                Value::int(10),
+                Value::int(1),
             ])),
         ))));
         let upstream = converse.input.obsolete_guard();
-        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 1]), "{upstream:?}");
         assert!(!released([1, 0]) && !released([2, 0]), "{upstream:?}");
     }
@@ -3465,10 +3468,10 @@ mod tests {
         let mut converse = nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
         converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(10)),
+            Predicate::point(Value::int(10)),
         ))));
         let upstream = converse.input.obsolete_guard();
-        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(
             released([1, 0]) && released([1, 1]) && released([2, 0]),
             "{upstream:?}"
@@ -3483,7 +3486,7 @@ mod tests {
         let (mut converse, next) = growing_nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
         converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+            Predicate::exactly(&[Value::int(1), Value::int(10)]),
         ))));
         *next.write().unwrap_or_else(PoisonError::into_inner) =
             growing_rows(&[10, 10, 20, 10], &[10]);
@@ -3491,14 +3494,14 @@ mod tests {
         out.compact();
         assert!(
             !out.paths_at(CurryLevel::new(2))
-                .contains(&[1, 10, 3].map(Value::Int).to_vec()),
+                .contains(&[1, 10, 3].map(Value::int).to_vec()),
             "{out:?}"
         );
         converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+            Predicate::exactly(&[Value::int(1), Value::int(10)]),
         ))));
         let upstream = converse.input.obsolete_guard();
-        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 3]), "{upstream:?}");
         assert!(!released([1, 2]) && !released([2, 0]), "{upstream:?}");
     }
@@ -3510,10 +3513,10 @@ mod tests {
     fn a_nested_converse_releases_keys_beneath_every_group_before_reading_them() {
         let converse = nested_converse();
         converse.release(under_a_row(under_a_row(TileGuard::Function(
-            FunctionGuard::Domain(Predicate::point(Value::Int(1))),
+            FunctionGuard::Domain(Predicate::point(Value::int(1))),
         ))));
         let upstream = converse.input.obsolete_guard();
-        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 1]) && released([2, 1]), "{upstream:?}");
         assert!(!released([1, 0]) && !released([2, 0]), "{upstream:?}");
     }
@@ -3565,10 +3568,10 @@ mod tests {
         assert_eq!(
             groups,
             vec![
-                (Value::Int(1), Value::Int(10), Value::Int(0)),
-                (Value::Int(1), Value::Int(10), Value::Int(1)),
-                (Value::Int(1), Value::Int(20), Value::Int(2)),
-                (Value::Int(2), Value::Int(10), Value::Int(0)),
+                (Value::int(1), Value::int(10), Value::int(0)),
+                (Value::int(1), Value::int(10), Value::int(1)),
+                (Value::int(1), Value::int(20), Value::int(2)),
+                (Value::int(2), Value::int(10), Value::int(0)),
             ],
             "{out:?}"
         );
@@ -4332,11 +4335,11 @@ mod filter_projection_tests {
                         .map(|v| matches!(v, Value::Bool(true)))
                         .collect(),
                 )),
-                _ => Tile::Scalar(ColumnValue::Ints(
+                _ => Tile::Scalar(ColumnValue::from_int_values(
                     values
                         .iter()
                         .map(|v| match v {
-                            Value::Int(i) => *i,
+                            Value::Int(i) => i.clone(),
                             other => panic!("an int or a bool, got {other:?}"),
                         })
                         .collect(),
@@ -4349,7 +4352,7 @@ mod filter_projection_tests {
                 BitSet::new(),
             )
         };
-        let value = |key: u64| Value::Int(10 * key as i64);
+        let value = |key: u64| Value::int(10 * key as i64);
         // Positions 1, 4 and 7 fail.
         let answer = |key: u64| Value::Bool(key % 3 != 1);
         let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
@@ -4756,7 +4759,7 @@ mod map_domain_projection_tests {
 
     fn groups_one_and_three() -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(1)).union(&Predicate::point(Value::Int(3))),
+            Predicate::point(Value::int(1)).union(&Predicate::point(Value::int(3))),
         ))
     }
 
@@ -4834,7 +4837,7 @@ mod uncurry_projection_tests {
     }
 
     fn groups_one_and_three() -> Predicate {
-        Predicate::point(Value::Int(1)).union(&Predicate::point(Value::Int(3)))
+        Predicate::point(Value::int(1)).union(&Predicate::point(Value::int(3)))
     }
 
     fn pair_count(tile: &Tile) -> usize {
@@ -5080,7 +5083,7 @@ mod uncurry_projection_tests {
     #[test]
     fn a_grouping_that_restates_outermost_keys_is_pulled_at_the_groups_of_the_pairs() {
         let (uncurry, pulled) = paired_outermost_groups();
-        let group_one = Predicate::point(Value::Int(1));
+        let group_one = Predicate::point(Value::int(1));
         let morsel = uncurry.get(pairs(group_one.clone(), Predicate::point(Value::UInt(2))));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -5096,7 +5099,7 @@ mod uncurry_projection_tests {
     #[test]
     fn the_declared_input_level_is_the_pairs_path_and_the_grouping_widens_its_own_pull() {
         let pair = pairs(
-            Predicate::point(Value::Int(1)),
+            Predicate::point(Value::int(1)),
             Predicate::point(Value::UInt(2)),
         );
         for ((uncurry, pulled), level) in [
@@ -5130,7 +5133,7 @@ mod uncurry_projection_tests {
     #[test]
     fn a_pair_released_from_a_group_pulled_whole_is_gone_from_the_group_s_next_pull() {
         let (uncurry, pulled) = paired_outermost_groups();
-        let group_one = Predicate::point(Value::Int(1));
+        let group_one = Predicate::point(Value::int(1));
         let pair = |member: u64| pairs(group_one.clone(), Predicate::point(Value::UInt(member)));
         assert_eq!(pair_count(&uncurry.get(pair(2))), 1);
         uncurry.release(pair(2));
@@ -5258,7 +5261,7 @@ mod uncurry_projection_tests {
             pairs(groups_one_and_three(), Predicate::True),
             pairs(Predicate::True, Predicate::point(Value::UInt(1))),
             pairs(
-                Predicate::point(Value::Int(1)),
+                Predicate::point(Value::int(1)),
                 Predicate::point(Value::UInt(2)),
             ),
         ] {
@@ -5619,7 +5622,7 @@ mod converse_projection_tests {
     fn groups(keys: &[i64]) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(
             keys.iter()
-                .map(|k| Predicate::point(Value::Int(*k)))
+                .map(|k| Predicate::point(Value::int(*k)))
                 .fold(Predicate::False, |all, one| all.union(&one)),
         ))
     }
@@ -5815,7 +5818,7 @@ mod converse_pull_tests {
     }
 
     fn group(value: i64) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::Int(value))))
+        TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(value))))
     }
 
     /// The keys of the universe the input has been released at.
@@ -5855,7 +5858,7 @@ mod converse_pull_tests {
         let mut converse = converse_over(&source);
         let mut answer = converse.read_in_pipeline(keys_one_level_in(0, 4));
         assert!(
-            !answer.level_statement().contains(&Value::Int(5)),
+            !answer.level_statement().contains(&Value::int(5)),
             "a part states no group set: {answer:?}"
         );
         let rest = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -5863,8 +5866,8 @@ mod converse_pull_tests {
         ))));
         answer.merge(converse.read_in_pipeline(rest));
         let stated = answer.level_statement();
-        assert!(stated.contains(&Value::Int(5)), "{answer:?}");
-        assert!(stated.contains(&Value::Int(0)), "{answer:?}");
+        assert!(stated.contains(&Value::int(5)), "{answer:?}");
+        assert!(stated.contains(&Value::int(0)), "{answer:?}");
     }
 
     /// Pulls of one converse from several threads keep each input row once: no pull adds a row

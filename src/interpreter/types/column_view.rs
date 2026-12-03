@@ -1,5 +1,6 @@
 //! A borrowed column: the values of one column of a base type as a [`View`] of its element type.
 
+use crate::int::Int;
 use crate::interpreter::Tile;
 use smol_str::SmolStr;
 
@@ -16,16 +17,27 @@ use super::RowIndex;
 #[derive(Debug, Clone, Copy)]
 pub enum ColumnView<'a> {
     Ints(View<'a, i64>),
+    BigInts(View<'a, Int>),
     UInts(View<'a, u64>),
     Strings(View<'a, SmolStr>),
     Bools(View<'a, bool>),
 }
 
 impl<'a> ColumnView<'a> {
+    /// `value` repeated `len` times: a view of machine integers where it fits in `i64`, so a
+    /// constant operand keeps an operation on its fast path.
+    pub fn repeated_int(value: &'a Int, len: usize) -> Self {
+        match value.as_i64() {
+            Some(n) => ColumnView::Ints(View::repeated(n, len)),
+            None => ColumnView::BigInts(View::repeated(value, len)),
+        }
+    }
+
     /// The number of values.
     pub fn len(&self) -> usize {
         match self {
             ColumnView::Ints(v) => v.len(),
+            ColumnView::BigInts(v) => v.len(),
             ColumnView::UInts(v) => v.len(),
             ColumnView::Strings(v) => v.len(),
             ColumnView::Bools(v) => v.len(),
@@ -39,7 +51,9 @@ impl<'a> ColumnView<'a> {
     /// The empty column of this view's element type.
     pub fn empty_like(&self) -> Tile {
         match self {
-            ColumnView::Ints(_) => Tile::Scalar(ColumnValue::Ints(Vec::new())),
+            ColumnView::Ints(_) | ColumnView::BigInts(_) => {
+                Tile::Scalar(ColumnValue::Ints(Vec::new()))
+            }
             ColumnView::UInts(_) => Tile::Scalar(ColumnValue::UInts(Vec::new())),
             ColumnView::Strings(_) => Tile::Scalar(ColumnValue::Strings(Vec::new())),
             ColumnView::Bools(_) => Tile::Scalar(ColumnValue::Bools(Vec::new())),
@@ -63,6 +77,17 @@ impl<'a> ColumnView<'a> {
         }
         match (self, out) {
             (ColumnView::Ints(v), Tile::Scalar(ColumnValue::Ints(out))) => pick(*v, positions, out),
+            (ColumnView::BigInts(v), Tile::Scalar(ColumnValue::BigInts(out))) => {
+                pick(*v, positions, out)
+            }
+            (ColumnView::Ints(v), Tile::Scalar(ColumnValue::BigInts(out))) => {
+                let mut picked = Vec::with_capacity(positions.len());
+                pick(*v, positions, &mut picked);
+                out.extend(picked.into_iter().map(Int::small))
+            }
+            (ColumnView::BigInts(v), out @ Tile::Scalar(ColumnValue::Ints(_))) => {
+                pick(*v, positions, out.big_ints_mut())
+            }
             (ColumnView::UInts(v), Tile::Scalar(ColumnValue::UInts(out))) => {
                 pick(*v, positions, out)
             }
@@ -153,8 +178,26 @@ impl<'a> ColumnView<'a> {
                 )
             };
         }
+        let all_ints = parts
+            .iter()
+            .all(|(view, _)| matches!(view, ColumnView::Ints(_)));
         match out {
-            Tile::Scalar(ColumnValue::Ints(out)) => scatter!(Ints, out),
+            Tile::Scalar(ColumnValue::Ints(out)) if all_ints => scatter!(Ints, out),
+            // A part holding values outside `i64`: every part is read as `Int`s.
+            out @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)) => {
+                let out = out.big_ints_mut();
+                let owned: Vec<(Vec<Int>, &[RowIndex])> = parts
+                    .iter()
+                    .map(|(view, positions)| (view.int_values(), *positions))
+                    .collect();
+                place(
+                    owned
+                        .iter()
+                        .map(|(values, positions)| (View::Slice(values.as_slice()), *positions)),
+                    len,
+                    out,
+                )
+            }
             Tile::Scalar(ColumnValue::UInts(out)) => scatter!(UInts, out),
             Tile::Scalar(ColumnValue::Strings(out)) => scatter!(Strings, out),
             Tile::Scalar(ColumnValue::Bools(out)) => scatter!(Bools, out),
@@ -171,6 +214,7 @@ impl<'a> ColumnView<'a> {
     pub fn range(self, range: std::ops::Range<usize>) -> Self {
         match self {
             ColumnView::Ints(v) => ColumnView::Ints(v.range(range)),
+            ColumnView::BigInts(v) => ColumnView::BigInts(v.range(range)),
             ColumnView::UInts(v) => ColumnView::UInts(v.range(range)),
             ColumnView::Strings(v) => ColumnView::Strings(v.range(range)),
             ColumnView::Bools(v) => ColumnView::Bools(v.range(range)),
@@ -182,10 +226,30 @@ impl<'a> ColumnView<'a> {
     pub(crate) fn select(self, positions: &'a [RowIndex]) -> Option<Self> {
         Some(match self {
             ColumnView::Ints(v) => ColumnView::Ints(v.select(positions)?),
+            ColumnView::BigInts(v) => ColumnView::BigInts(v.select(positions)?),
             ColumnView::UInts(v) => ColumnView::UInts(v.select(positions)?),
             ColumnView::Strings(v) => ColumnView::Strings(v.select(positions)?),
             ColumnView::Bools(v) => ColumnView::Bools(v.select(positions)?),
         })
+    }
+
+    /// The values of a view of `Int`s, in order, each as an [`Int`]: the slow path, for a view
+    /// some of whose values may lie outside `i64`.
+    ///
+    /// # Panics
+    ///
+    /// If this is not a view of `Int`s.
+    pub(crate) fn int_values(&self) -> Vec<Int> {
+        fn all<T: Clone>(view: View<'_, T>) -> Vec<T> {
+            let mut out = Vec::with_capacity(view.len());
+            extend(&mut out, view);
+            out
+        }
+        match self {
+            ColumnView::Ints(v) => all(*v).into_iter().map(Int::small).collect(),
+            ColumnView::BigInts(v) => all(*v),
+            other => panic!("a view of `Int`s, got {other:?}"),
+        }
     }
 }
 
@@ -195,6 +259,7 @@ impl Tile {
     pub fn view(&self) -> Option<ColumnView<'_>> {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => Some(ColumnView::Ints(View::Slice(v))),
+            Tile::Scalar(ColumnValue::BigInts(v)) => Some(ColumnView::BigInts(View::Slice(v))),
             Tile::Scalar(ColumnValue::UInts(v)) => Some(ColumnView::UInts(View::Slice(v))),
             Tile::Scalar(ColumnValue::Strings(v)) => Some(ColumnView::Strings(View::Slice(v))),
             Tile::Scalar(ColumnValue::Bools(v)) => Some(ColumnView::Bools(View::Slice(v))),
@@ -206,6 +271,13 @@ impl Tile {
     pub fn extend_from_view(&mut self, view: ColumnView<'_>) {
         match (self, view) {
             (Tile::Scalar(ColumnValue::Ints(out)), ColumnView::Ints(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::BigInts(out)), ColumnView::BigInts(v)) => extend(out, v),
+            (Tile::Scalar(ColumnValue::BigInts(out)), v @ ColumnView::Ints(_)) => {
+                out.extend(v.int_values())
+            }
+            (out @ Tile::Scalar(ColumnValue::Ints(_)), ColumnView::BigInts(v)) => {
+                extend(out.big_ints_mut(), v)
+            }
             (Tile::Scalar(ColumnValue::UInts(out)), ColumnView::UInts(v)) => extend(out, v),
             (Tile::Scalar(ColumnValue::Strings(out)), ColumnView::Strings(v)) => extend(out, v),
             (Tile::Scalar(ColumnValue::Bools(out)), ColumnView::Bools(v)) => extend(out, v),
@@ -299,5 +371,55 @@ mod tests {
     fn a_view_of_another_type_is_refused() {
         let one = ColumnView::Bools(View::repeated(&true, 1));
         Tile::Scalar(ColumnValue::Ints(Vec::new())).extend_from_view(one);
+    }
+
+    /// A `BigInts` view gathers, scatters and appends into a column of machine integers by
+    /// making it `BigInts`, and a view of machine integers into a `BigInts` column as `Int`s.
+    #[test]
+    fn views_of_both_int_forms_combine() {
+        let past_max = Int::from(1_u64 << 63);
+        let big = [past_max.clone(), Int::small(-1)];
+        let small = [7_i64, 8];
+        let big_view = ColumnView::BigInts(View::Slice(&big));
+        let small_view = ColumnView::Ints(View::Slice(&small));
+        let mut gathered = Tile::Scalar(ColumnValue::Ints(vec![3]));
+        big_view.gather_into(&[1, 0], &mut gathered);
+        assert_eq!(
+            gathered,
+            Tile::Scalar(ColumnValue::BigInts(vec![
+                Int::small(3),
+                Int::small(-1),
+                past_max.clone()
+            ]))
+        );
+        small_view.gather_into(&[1], &mut gathered);
+        assert_eq!(gathered.int_values().last(), Some(&Int::small(8)));
+        let mut appended = Tile::Scalar(ColumnValue::Ints(Vec::new()));
+        appended.extend_from_view(small_view);
+        appended.extend_from_view(big_view);
+        assert_eq!(
+            appended,
+            Tile::Scalar(ColumnValue::BigInts(vec![
+                Int::small(7),
+                Int::small(8),
+                past_max.clone(),
+                Int::small(-1)
+            ]))
+        );
+        let mut scattered = Tile::Scalar(ColumnValue::Ints(Vec::new()));
+        ColumnView::scatter_into(
+            &[(small_view, &[0, 3]), (big_view, &[1, 2])],
+            4,
+            &mut scattered,
+        );
+        assert_eq!(
+            scattered,
+            Tile::Scalar(ColumnValue::BigInts(vec![
+                Int::small(7),
+                past_max,
+                Int::small(-1),
+                Int::small(8)
+            ]))
+        );
     }
 }

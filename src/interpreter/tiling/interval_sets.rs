@@ -15,6 +15,7 @@ use intervalsets::{
     Bound, BoundType, Bounding, Interval, IntervalSet, MaybeEmpty, Side, numeric::Domain,
 };
 
+use crate::int::Int;
 use crate::interpreter::Value;
 
 /// Whether `self ∖ rhs` is not empty.
@@ -158,14 +159,14 @@ fn touches<T: Domain>(y: &Interval<T>, z: &Interval<T>) -> bool {
 
 /// A primitive integer type whose ranges are sorted and merged as plain numbers, where a
 /// [`Value`] comparison would go through [`Value`]'s ordering for every pair.
-pub(crate) trait IntegerKey: Copy + Ord {
+pub(crate) trait IntegerKey: Clone + Ord {
     /// The next value, or `None` at the type's greatest.
-    fn next(self) -> Option<Self>;
+    fn next(&self) -> Option<Self>;
     fn value(self) -> Value;
 }
 
 impl IntegerKey for u64 {
-    fn next(self) -> Option<Self> {
+    fn next(&self) -> Option<Self> {
         self.checked_add(1)
     }
     fn value(self) -> Value {
@@ -174,8 +175,18 @@ impl IntegerKey for u64 {
 }
 
 impl IntegerKey for i64 {
-    fn next(self) -> Option<Self> {
+    /// `None` at `i64::MAX`, whose successor no column of machine integers holds.
+    fn next(&self) -> Option<Self> {
         self.checked_add(1)
+    }
+    fn value(self) -> Value {
+        Value::Int(Int::small(self))
+    }
+}
+
+impl IntegerKey for Int {
+    fn next(&self) -> Option<Self> {
+        Some(self + &Int::ONE)
     }
     fn value(self) -> Value {
         Value::Int(self)
@@ -193,13 +204,13 @@ pub(crate) fn single_interval_set<T: IntegerKey>(data: &[T]) -> IntervalSet<Valu
     let mut runs: Vec<Interval<Value>> = Vec::new();
     let mut values = sorted.into_iter();
     if let Some(first) = values.next() {
-        let (mut start, mut end) = (first, first);
+        let (mut start, mut end) = (first.clone(), first);
         for v in values {
-            if end.next() == Some(v) {
+            if end.next().as_ref() == Some(&v) {
                 end = v;
             } else {
                 runs.push(Interval::closed(start.value(), end.value()));
-                (start, end) = (v, v);
+                (start, end) = (v.clone(), v);
             }
         }
         runs.push(Interval::closed(start.value(), end.value()));
@@ -240,7 +251,7 @@ pub(crate) mod test_support {
         pub fn value(self, i: u64) -> Value {
             match self {
                 Key::UInt => Value::UInt(i),
-                Key::Int => Value::Int(i as i64 - 6),
+                Key::Int => Value::int(i as i64 - 6),
             }
         }
 
@@ -255,7 +266,7 @@ pub(crate) mod test_support {
         pub fn domain(self, span: u64) -> Vec<Value> {
             let mut domain: Vec<Value> = (0..span + 3).map(|i| self.value(i)).collect();
             if matches!(self, Key::Int) {
-                domain.extend([Value::Int(-9), Value::Int(-8)]);
+                domain.extend([Value::int(-9), Value::int(-8)]);
             }
             domain
         }
@@ -264,7 +275,7 @@ pub(crate) mod test_support {
         fn position(self, v: &Value) -> Option<u64> {
             match (self, v) {
                 (Key::UInt, Value::UInt(i)) => Some(*i),
-                (Key::Int, Value::Int(i)) => u64::try_from(i + 6).ok(),
+                (Key::Int, Value::Int(i)) => (i + &Int::small(6)).to_u64(),
                 _ => None,
             }
         }
@@ -339,7 +350,7 @@ mod tests {
     }
 
     fn i(v: i64) -> Value {
-        Value::Int(v)
+        Value::int(v)
     }
 
     /// The set holding just `interval`.
@@ -666,7 +677,7 @@ mod tests {
     fn holds_agrees_with_the_crates_contains() {
         for (key, seed, span) in [(Key::UInt, 7, 6), (Key::UInt, 8, 30), (Key::Int, 9, 12)] {
             let mut domain = key.domain(span);
-            domain.extend([Value::Int(3), Value::UInt(3), Value::String("a".into())]);
+            domain.extend([Value::int(3), Value::UInt(3), Value::String("a".into())]);
             let mut rng = Lcg(seed);
             for _ in 0..20_000 {
                 let set = random_set(&mut rng, span, key);

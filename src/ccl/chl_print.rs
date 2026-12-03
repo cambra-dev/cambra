@@ -1622,7 +1622,7 @@ mod tests {
     }
 
     fn int_lit(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n)).with_ty(int())
+        TypedExpr::lit(Lit::int(n)).with_ty(int())
     }
 
     /// A predicate `λ` elimination wrote point-free reads as the expression it came from.

@@ -528,7 +528,7 @@ mod tests {
         let extent = Extent::Record(HashMap::from([("a".into(), Extent::Base(BaseType::Int))]));
         let tile = column_value_to_tile(
             Tile::Scalar(ColumnValue::Variants(vec![Value::Record(
-                [("a".into(), Value::Int(7))].into(),
+                [("a".into(), Value::int(7))].into(),
             )])),
             &Tiling::cells(extent),
         );
@@ -545,9 +545,9 @@ mod tests {
         let tagged = Extent::Union([(tag.clone(), payload)].into_iter().collect());
         let extent = Extent::Record([("v".into(), Extent::restricted(tagged))].into());
         let row = |wide: bool| {
-            let mut fields = HashMap::from([("a".into(), Value::Int(7))]);
+            let mut fields = HashMap::from([("a".into(), Value::int(7))]);
             if wide {
-                fields.insert("w".into(), Value::Int(99));
+                fields.insert("w".into(), Value::int(99));
             }
             let v = Value::Union {
                 tag: tag.clone(),
@@ -565,7 +565,7 @@ mod tests {
     fn a_function_reads_a_field_from_a_row_oriented_scalar_tile() {
         let int = Extent::Base(BaseType::Int);
         let domain = Extent::Record([("a".into(), int.clone())].into());
-        let rows = [3, 1].map(|n| Value::Record([("a".into(), Value::Int(n))].into()));
+        let rows = [3, 1].map(|n| Value::Record([("a".into(), Value::int(n))].into()));
         let input = column_value_to_tile(
             Tile::Scalar(ColumnValue::Variants(rows.into())),
             &Tiling::cells(domain.clone()),
@@ -598,7 +598,7 @@ mod tests {
             elements
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (Value::uint_from_row(i), Value::Int(*e)))
+                .map(|(i, e)| (Value::uint_from_row(i), Value::int(*e)))
                 .collect(),
         )
     }
@@ -673,10 +673,10 @@ mod tests {
             (
                 "b".into(),
                 Tile::Scalar(ColumnValue::Variants(vec![
-                    map_value(vec![(Value::String("x".into()), Value::Int(1))]),
+                    map_value(vec![(Value::String("x".into()), Value::int(1))]),
                     map_value(vec![
-                        (Value::String("x".into()), Value::Int(2)),
-                        (Value::String("y".into()), Value::Int(3)),
+                        (Value::String("x".into()), Value::int(2)),
+                        (Value::String("y".into()), Value::int(3)),
                     ]),
                 ])),
             ),

@@ -42,7 +42,7 @@ fn a_family_parameter_carries_a_dependent_payload() {
         r"gs: Groups(_, \k -> _ |=> Int) = Groups::new(groupby([1, 2, 3], \x -> x > 1))",
         r"gs: Groups(_, \k: _ -> _ |=> Int) = Groups::new(groupby([1, 2, 3], \x -> x > 1))",
     ] {
-        check_scalar(&format!("{GROUPS}{value}\n{SUM_GROUPS}"), Value::Int(6));
+        check_scalar(&format!("{GROUPS}{value}\n{SUM_GROUPS}"), Value::int(6));
     }
 }
 
@@ -57,7 +57,7 @@ fn a_parameter_after_a_family_parameter() {
                 case P::new(pair):
                     sum([sum(grp) for grp in pair.0]) + pair.1
         "#},
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -77,7 +77,7 @@ fn a_family_parameter_is_passed_on() {
                                 sum([sum(grp) for grp in g])
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -92,7 +92,7 @@ fn a_family_parameter_is_a_full_map_s_value_type() {
                 case G::new(m):
                     sum([sum(grp) for grp in m])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -111,7 +111,7 @@ fn a_family_parameter_of_a_type_with_several_constructors() {
                 case Grouped::empty:
                     0
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -126,7 +126,7 @@ fn two_applications_relate_their_families() {
                 gs: Groups(_, _) = a
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -147,7 +147,7 @@ fn a_family_over_two_values() {
                             sum([sum(row) for row in n])
                 "}
             ),
-            Value::Int(10),
+            Value::int(10),
         );
     }
 }
@@ -169,7 +169,7 @@ fn a_parameter_of_a_type_with_a_family_parameter() {
                     t(Groups::new(groupby([1, 2, 3], \x -> x > 1)))
                 "#}
             ),
-            Value::Int(6),
+            Value::int(6),
         );
     }
 }
@@ -182,7 +182,7 @@ fn a_full_map_takes_a_written_family() {
             g: FullMap(_, \k -> _ |=> Int) = groupby([1, 2, 3], \x -> x > 1)
             sum([sum(grp) for grp in g])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -201,7 +201,7 @@ fn a_function_type_names_its_domain_s_value_in_an_annotation() {
             f(groupby([1, 2, 3], \x -> x > 1))
         "#},
     ] {
-        check_scalar(program, Value::Int(6));
+        check_scalar(program, Value::int(6));
     }
 }
 
@@ -281,7 +281,7 @@ fn a_constant_family_s_holes_read_no_binder(#[case] groups: &str) {
     6
 )]
 fn a_family_applied_at_two_sites(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// Two applications of one family over different domains have none in common. Two group-bys
@@ -502,7 +502,7 @@ fn a_kind_naming_its_value_is_the_kind_without_the_name() {
                                 sum([sum(grp) for grp in g])
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -522,7 +522,7 @@ fn a_nested_group_by_is_a_family() {
                         sum([sum([sum(inner) for inner in outer]) for outer in n])
             "#}
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -596,7 +596,7 @@ fn a_function_takes_a_family_parameter() {
                 g
             sum([sum(grp) for grp in same(groupby([1, 2, 3], \x -> x > 1))])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
     check_scalar(
         &format!(
@@ -608,7 +608,7 @@ fn a_function_takes_a_family_parameter() {
                 gs = first(g, g)
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -623,7 +623,7 @@ fn a_polymorphic_type_takes_a_family_parameter() {
                 gs = wrap(groupby([1, 2, 3], \x -> x > 1))
             "#}
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -672,7 +672,7 @@ fn values_at_two_keys_join_at_the_family_s_bound(
                 {body}
             pick({map}, 1 > 0)
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -766,7 +766,7 @@ fn a_family_parameter_is_opaque_in_its_function() {
     10
 )]
 fn a_family_parameter_s_bound_is_its_values_type(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A call whose family has a value outside the bound is refused at the call.
@@ -794,7 +794,7 @@ fn a_family_parameter_ends_with_its_function() {
                 x
             keep(1) + sum([sum(grp) for grp in same(groupby([1, 2, 3], \x -> x > 1))])
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -1122,7 +1122,7 @@ fn a_trait_requirement_under_forall_holds_at_every_value(
     #[case] call: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(&format!("{BAG}\n{def}{call}"), Value::Int(expected));
+    check_scalar(&format!("{BAG}\n{def}{call}"), Value::int(expected));
 }
 
 /// A use is refused where a value of its family has no instance, and a body uses only what the
@@ -1192,7 +1192,7 @@ const TWO_GROUPS: &str = indoc! {"
 )]
 fn two_groups_meeting_at_a_nominal_bound_iterate_through_its_instance(#[case] requires: &str) {
     let bounded = TWO_GROUPS.replace("(i: Iterable(V(k)), i::Elements <: _ |=> Int)", requires);
-    check_scalar(&format!("{BAG}\n{bounded}"), Value::Int(12));
+    check_scalar(&format!("{BAG}\n{bounded}"), Value::int(12));
 }
 
 /// A diagnostic writes a trait requirement under `forall` with its binders, and the bounds on
@@ -1220,7 +1220,7 @@ fn a_loop_over_a_family_s_value_reads_its_bound(#[case] call: &str, #[case] expe
         def total(K, V: K => Type, g: FullMap(K, V)) => Int requires forall (k: K) V(k) <: _ |=> Int:
             sum([sum([x for x in grp]) for grp in g])
     "};
-    check_scalar(&format!("{def}{call}\n"), Value::Int(expected));
+    check_scalar(&format!("{def}{call}\n"), Value::int(expected));
 }
 
 /// An element of a family's value is typed through the bound on the family's values, a hole in
@@ -1235,7 +1235,7 @@ fn an_element_of_a_family_s_value_is_typed_through_its_bound(#[case] bound: &str
                 sum([sum([b + 1 for b in grp]) for grp in g])
             total([box([1, 2]), box([3])])
         "},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -1304,7 +1304,7 @@ fn a_type_declaration_s_requirements_hold_at_every_application(
     #[case] program: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(&format!("{BAG}\n{decl}{program}"), Value::Int(expected));
+    check_scalar(&format!("{BAG}\n{decl}{program}"), Value::int(expected));
 }
 
 /// An application whose arguments do not satisfy the declaration's clause is refused: at a
@@ -1414,7 +1414,7 @@ fn a_quantified_requirement_passes_through_three_generic_definitions() {
             four([Bag::new(box([1, 2])), Bag::new(box([3]))])
         "}
         ),
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1431,7 +1431,7 @@ fn an_inherited_quantified_requirement_passes_through_two_generic_definitions() 
             twice(Groups::new([Bag::new(box([1, 2])), Bag::new(box([3]))]))
         "}
         ),
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1450,7 +1450,7 @@ fn an_inherited_family_bound_passes_through_two_generic_definitions(#[case] clau
                 total(gs) + total(gs)
             twice(Groups::new([box([1, 2]), box([3])]))
         "},
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1472,7 +1472,7 @@ fn an_inherited_family_bound_passes_through_two_generic_definitions_through_an_a
                 total(gs) + total(gs)
             twice(Groups::new([box([1, 2]), box([3])]))
         "},
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1504,7 +1504,7 @@ fn a_type_declarations_clause_names_a_user_trait(
                     x.extract()
         "}
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1532,7 +1532,7 @@ fn a_family_bound_passes_through_three_generic_definitions() {
                 twice(g) + twice(g)
             four([box([1, 2]), box([3])])
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1552,7 +1552,7 @@ fn a_family_bound_passes_through_three_generic_definitions_through_an_annotated_
                 twice(g) + twice(g)
             four([box([1, 2]), box([3])])
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 

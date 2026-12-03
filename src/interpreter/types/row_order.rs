@@ -6,7 +6,7 @@ use bit_set::BitSet;
 use smol_str::SmolStr;
 
 use super::{ColumnValue, Value, ValueOrder, field_slot, fields_in_order, union_row};
-use crate::{ccl::FieldKey, interpreter::Tile};
+use crate::{ccl::FieldKey, int::Int, interpreter::Tile};
 
 #[derive(Clone, Copy)]
 enum Row<'a> {
@@ -18,6 +18,8 @@ enum Cell<'a> {
     Unit,
     Bool(bool),
     Int(i64),
+    /// An `Int` read from a `BigInts` column or a boxed value, which may lie outside `i64`.
+    BigInt(&'a Int),
     UInt(u64),
     String(&'a SmolStr),
     Record(Record<'a>),
@@ -68,6 +70,7 @@ impl<'a> Row<'a> {
                 ColumnValue::Units(_) => return None,
                 ColumnValue::Bools(v) => Cell::Bool(*v.get(i)?),
                 ColumnValue::Ints(v) => Cell::Int(*v.get(i)?),
+                ColumnValue::BigInts(v) => Cell::BigInt(v.get(i)?),
                 ColumnValue::UInts(v) => Cell::UInt(*v.get(i)?),
                 ColumnValue::Strings(v) => Cell::String(v.get(i)?),
                 ColumnValue::Variants(v) => return Self::Boxed(v.get(i)?).cell(),
@@ -83,7 +86,7 @@ impl<'a> Row<'a> {
             Self::Boxed(v) => match v {
                 Value::Unit => Cell::Unit,
                 Value::Bool(v) => Cell::Bool(*v),
-                Value::Int(v) => Cell::Int(*v),
+                Value::Int(v) => Cell::BigInt(v),
                 Value::UInt(v) => Cell::UInt(*v),
                 Value::String(v) => Cell::String(v),
                 Value::Record(fields) => Cell::Record(Record::Boxed(fields)),
@@ -167,6 +170,9 @@ impl<'a> Row<'a> {
             (Cell::Unit, Cell::Unit) => Some(Ordering::Equal),
             (Cell::Bool(a), Cell::Bool(b)) => a.partial_cmp(&b),
             (Cell::Int(a), Cell::Int(b)) => a.partial_cmp(&b),
+            (Cell::BigInt(a), Cell::BigInt(b)) => a.partial_cmp(b),
+            (Cell::BigInt(a), Cell::Int(b)) => a.partial_cmp(&b),
+            (Cell::Int(a), Cell::BigInt(b)) => b.partial_cmp(&a).map(Ordering::reverse),
             (Cell::UInt(a), Cell::UInt(b)) => a.partial_cmp(&b),
             (Cell::String(a), Cell::String(b)) => a.partial_cmp(b),
             _ => None,
@@ -333,7 +339,7 @@ mod tests {
         );
         let b = Tile::Scalar(ColumnValue::Variants(vec![Value::Record(
             [
-                ("a".into(), Value::Int(1)),
+                ("a".into(), Value::int(1)),
                 ("z".into(), Value::String("apple".into())),
             ]
             .into(),

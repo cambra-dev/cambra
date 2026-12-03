@@ -2300,11 +2300,11 @@ mod tests {
     /// Build a scalar `Let` binding: `let x: Int = 2 in BinOp(Var(x), Add, Lit(1))`.
     fn scalar_let() -> Expr {
         let int = Type::Base(BaseType::Int);
-        let bound = TypedExpr::lit(Lit::Int(2)).with_ty(int.clone());
+        let bound = TypedExpr::lit(Lit::int(2)).with_ty(int.clone());
         let body = TypedExpr::new(TypedExprNode::BinOp {
             left: Box::new(TypedExpr::var("x").with_ty(int.clone())),
             op: BinOpKind::Arithmetic(ArithmeticKind::Add),
-            right: Box::new(TypedExpr::lit(Lit::Int(1)).with_ty(int.clone())),
+            right: Box::new(TypedExpr::lit(Lit::int(1)).with_ty(int.clone())),
             obligation: Default::default(),
         })
         .with_ty(int.clone());
@@ -2356,7 +2356,7 @@ mod tests {
         let fun_ty = Type::fun(int.clone(), int.clone());
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
         let apply = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2368,7 +2368,7 @@ mod tests {
         // Note: id_expr is Var("id"), not a Lambda, so Apply(Lit(3), id_expr)
         // is not beta-reduced (no Lambda to reduce into).
         let expected = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_expr),
         })
         .with_ty(int.clone());
@@ -2384,12 +2384,12 @@ mod tests {
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
 
         let call3 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
         let call4 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(4)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(4)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2400,12 +2400,12 @@ mod tests {
         let result = inline_compute_lambdas(expr);
 
         let expected_call3 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_expr.duplicate()),
         })
         .with_ty(int.clone());
         let expected_call4 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(4)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(4)).with_ty(int.clone())),
             function: Box::new(id_expr),
         })
         .with_ty(int.clone());
@@ -2439,7 +2439,7 @@ mod tests {
             })
             .with_ty(int.clone())
         };
-        let computed = add(read("a"), TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()));
+        let computed = add(read("a"), TypedExpr::lit(Lit::int(1)).with_ty(int.clone()));
         let body = TypedExpr::tuple(vec![call(computed.duplicate()), call(read("a"))])
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
 
@@ -2482,11 +2482,11 @@ mod tests {
         let int = Type::Base(BaseType::Int);
         let fun_ty = Type::fun(int.clone(), int.clone());
         let id_expr = TypedExpr::var("id").with_ty(fun_ty);
-        let body = TypedExpr::lit(Lit::Int(42)).with_ty(int.clone());
+        let body = TypedExpr::lit(Lit::int(42)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr, body);
 
         let result = inline_compute_lambdas(expr);
-        let expected = TypedExpr::lit(Lit::Int(42)).with_ty(int);
+        let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
 
@@ -2500,7 +2500,7 @@ mod tests {
         let id_g = TypedExpr::var("id").with_ty(fun_ty.clone());
 
         let inner_apply = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("g").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2517,7 +2517,7 @@ mod tests {
 
         // Both f and g should be substituted with id.
         let expected_inner = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_g),
         })
         .with_ty(int.clone());
@@ -2559,10 +2559,10 @@ mod tests {
         // `Apply(arg2, Apply(arg1, Var("f")))` — curried call of `f`.
         let int = Type::Base(BaseType::Int);
         let inner = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
             TypedExpr::var("f"),
         );
-        let outer = TypedExpr::apply(TypedExpr::lit(Lit::Int(2)).with_ty(int), inner);
+        let outer = TypedExpr::apply(TypedExpr::lit(Lit::int(2)).with_ty(int), inner);
         assert!(is_name_in_function_position(&outer, &Name::raw("f")));
         assert!(!is_name_in_function_position(&outer, &Name::raw("g")));
     }
@@ -2580,7 +2580,7 @@ mod tests {
     fn name_in_function_position_non_apply_non_var() {
         // Lambda/Lit/etc. never put Var(name) in function position by themselves.
         assert!(!is_name_in_function_position(
-            &TypedExpr::lit(Lit::Int(1)),
+            &TypedExpr::lit(Lit::int(1)),
             &Name::raw("f")
         ));
     }
@@ -2622,7 +2622,7 @@ mod tests {
             TypedExpr::var("x").with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int.clone()));
-        let arg = TypedExpr::lit(Lit::Int(3)).with_ty(int.clone());
+        let arg = TypedExpr::lit(Lit::int(3)).with_ty(int.clone());
         let call = TypedExpr::apply(
             arg.duplicate(),
             TypedExpr::var("f").with_ty(lambda.ty.clone()),
@@ -2654,9 +2654,9 @@ mod tests {
         let lambda = TypedExpr::lambda("a", Occurrence::mint(), int.clone(), inner)
             .with_ty(fn_ty(int.clone(), fn_ty(int.clone(), int.clone())));
         let call = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
             TypedExpr::apply(
-                TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
+                TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
                 TypedExpr::var("f").with_ty(lambda.ty.clone()),
             )
             .with_ty(fn_ty(int.clone(), int.clone())),
@@ -2669,7 +2669,7 @@ mod tests {
             &mut BinderScope::default(),
             &PredMemo::new(),
         );
-        assert_eq!(result, TypedExpr::lit(Lit::Int(1)).with_ty(int));
+        assert_eq!(result, TypedExpr::lit(Lit::int(1)).with_ty(int));
     }
 
     #[test]
@@ -2690,7 +2690,7 @@ mod tests {
             "x",
             Occurrence::mint(),
             int.clone(),
-            TypedExpr::lit(Lit::Int(42)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(42)).with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int));
         let result = inline_and_beta_reduce(
@@ -2720,7 +2720,7 @@ mod tests {
     #[test]
     fn refined_outer_param_discharged_by_literal_argument() {
         let int = Type::Base(BaseType::Int);
-        let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
+        let singleton = crate::ccl::infer::lit_singleton(&Lit::int(5));
         let range = Type::UIntRange(3);
         let list = fn_ty(range.clone(), int.clone());
         let udf_ty = fn_ty(singleton.clone(), list.clone());
@@ -2737,7 +2737,7 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         // 5 ▷ rep, with the argument carrying its singleton.
-        let arg = TypedExpr::lit(Lit::Int(5)).with_ty(singleton);
+        let arg = TypedExpr::lit(Lit::int(5)).with_ty(singleton);
         let call = TypedExpr::apply(arg.duplicate(), TypedExpr::var("rep").with_ty(udf_ty))
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("rep", Occurrence::mint(), outer, call);
@@ -2761,7 +2761,7 @@ mod tests {
     #[test]
     fn refined_outer_param_discharged_by_mut_var_argument() {
         let int = Type::Base(BaseType::Int);
-        let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
+        let singleton = crate::ccl::infer::lit_singleton(&Lit::int(5));
         let place_ty = Type::mutable(Type::Txn, singleton.clone());
         let udf_ty = fn_ty(singleton.clone(), int.clone());
 
@@ -2786,8 +2786,8 @@ mod tests {
     #[should_panic(expected = "does not entail")]
     fn mut_var_argument_with_other_refinement_still_asserts() {
         let int = Type::Base(BaseType::Int);
-        let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, crate::ccl::infer::lit_singleton(&Lit::Int(7)));
+        let demanded = crate::ccl::infer::lit_singleton(&Lit::int(5));
+        let place_ty = Type::mutable(Type::Txn, crate::ccl::infer::lit_singleton(&Lit::int(7)));
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2818,8 +2818,8 @@ mod tests {
     #[should_panic(expected = "does not entail")]
     fn refined_outer_param_not_entailed_by_argument_asserts() {
         let int = Type::Base(BaseType::Int);
-        let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let supplied = crate::ccl::infer::lit_singleton(&Lit::Int(7));
+        let demanded = crate::ccl::infer::lit_singleton(&Lit::int(5));
+        let supplied = crate::ccl::infer::lit_singleton(&Lit::int(7));
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2829,7 +2829,7 @@ mod tests {
             TypedExpr::var("k").with_ty(int.clone()),
         )
         .with_ty(udf_ty.clone());
-        let arg = TypedExpr::lit(Lit::Int(7)).with_ty(supplied);
+        let arg = TypedExpr::lit(Lit::int(7)).with_ty(supplied);
         let call = TypedExpr::apply(arg, TypedExpr::var("f").with_ty(udf_ty)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
@@ -2905,9 +2905,9 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         let list_literal = TypedExpr::new(TypedExprNode::List(vec![
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
         ]))
         .with_ty(list.clone());
         let call = TypedExpr::apply(
@@ -2996,14 +2996,14 @@ mod tests {
         .with_ty(udf_ty.clone());
 
         let list_literal = TypedExpr::new(TypedExprNode::List(vec![
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
         ]))
         .with_ty(list.clone());
         let arg = TypedExpr::tuple(vec![
             list_literal.duplicate(),
-            TypedExpr::lit(Lit::Int(10)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(10)).with_ty(int.clone()),
         ])
         .with_ty(arg_pair_ty.clone());
         let call = TypedExpr::apply(arg.duplicate(), TypedExpr::var("f").with_ty(udf_ty))
@@ -3045,18 +3045,18 @@ mod tests {
             "x",
             Occurrence::mint(),
             int.clone(),
-            TypedExpr::lit(Lit::Int(42)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(42)).with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int.clone()));
         let call = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
             TypedExpr::var("f").with_ty(fn_ty(int.clone(), int.clone())),
         )
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
         let result = inline_compute_lambdas(expr);
-        let expected = TypedExpr::lit(Lit::Int(42)).with_ty(int);
+        let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
 
@@ -3106,8 +3106,8 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         // arg: Tuple(Lit(1), Lit(2))
-        let lit1 = TypedExpr::lit(Lit::Int(1)).with_ty(int.clone());
-        let lit2 = TypedExpr::lit(Lit::Int(2)).with_ty(int.clone());
+        let lit1 = TypedExpr::lit(Lit::int(1)).with_ty(int.clone());
+        let lit2 = TypedExpr::lit(Lit::int(2)).with_ty(int.clone());
         let arg =
             TypedExpr::tuple(vec![lit1.duplicate(), lit2.duplicate()]).with_ty(pair_ty.clone());
 
@@ -3143,7 +3143,7 @@ mod tests {
         let int = Type::Base(BaseType::Int);
         let pair_ty = Type::Tuple(vec![int.clone(), int.clone()]);
         let udf_ty = fn_ty(pair_ty.clone(), int.clone());
-        let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int.clone());
+        let lit = |n: i64| TypedExpr::lit(Lit::int(n)).with_ty(int.clone());
         let first = |pair: TypedExpr| {
             TypedExpr::new(TypedExprNode::Apply {
                 argument: Box::new(pair),

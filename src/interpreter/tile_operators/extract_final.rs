@@ -848,7 +848,7 @@ mod tests {
             } else {
                 int_source(vec![0], vec![42])
             };
-            let default = Constant::new(Value::Int(42), Extent::Base(BaseType::Int));
+            let default = Constant::new(Value::int(42), Extent::Base(BaseType::Int));
             let op = std::sync::Arc::new(ExtractFinal::new(
                 std::sync::Arc::new(source),
                 std::sync::Arc::new(default),
@@ -944,7 +944,7 @@ mod tests {
         let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar final value");
         };
-        assert_eq!(result.as_single(), Some(Value::Int(20)));
+        assert_eq!(result.as_single(), Some(Value::int(20)));
     }
 
     fn union_value(tag: &str, inner: Value) -> Value {
@@ -981,11 +981,11 @@ mod tests {
                 Tiling::cells(merged.clone()),
             ),
             domain: Tile::from_uints(vec![0]),
-            codomain_tile: Tile::from_values(vec![union_value("pos", Value::Int(5))], &merged),
+            codomain_tile: Tile::from_values(vec![union_value("pos", Value::int(5))], &merged),
         };
         // The default is the *other* arm, so its own extent is width-narrower.
         let default = Constant::new(
-            union_value("neg", Value::Int(0)),
+            union_value("neg", Value::int(0)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -1003,7 +1003,7 @@ mod tests {
             vec![("neg".to_string(), 0), ("pos".to_string(), 1)],
             "both tags present, only the one that occurred inhabited"
         );
-        assert_eq!(cv.as_single(), Some(union_value("pos", Value::Int(5))));
+        assert_eq!(cv.as_single(), Some(union_value("pos", Value::int(5))));
     }
 
     /// The same widening on the **default** path: a terminal-but-empty source
@@ -1023,7 +1023,7 @@ mod tests {
             codomain_tile: Tile::from_values(vec![], &merged),
         };
         let default = Constant::new(
-            union_value("neg", Value::Int(7)),
+            union_value("neg", Value::int(7)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -1040,7 +1040,7 @@ mod tests {
             arm_occupancy(&cv),
             vec![("neg".to_string(), 1), ("pos".to_string(), 0)],
         );
-        assert_eq!(cv.as_single(), Some(union_value("neg", Value::Int(7))));
+        assert_eq!(cv.as_single(), Some(union_value("neg", Value::int(7))));
     }
 
     /// On a consume of a non-terminal source, `ExtractFinal` needs only the highest-domain value,
@@ -1055,7 +1055,7 @@ mod tests {
             tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
             releases: releases.clone(),
         };
-        let default = Constant::new(Value::Int(0), Extent::Base(BaseType::Int));
+        let default = Constant::new(Value::int(0), Extent::Base(BaseType::Int));
         let op = std::sync::Arc::new(ExtractFinal::new(
             std::sync::Arc::new(source),
             std::sync::Arc::new(default),
@@ -1101,7 +1101,7 @@ mod projection_tests {
         let (stream, pulled, _) = ProjectionSpyOp::new(finished, tiling);
         let op = Arc::new(ExtractFinal::new(
             Arc::new(stream),
-            Arc::new(Constant::new(Value::Int(0), int())),
+            Arc::new(Constant::new(Value::int(0), int())),
         ));
         (op.unplaced_producer(), pulled)
     }

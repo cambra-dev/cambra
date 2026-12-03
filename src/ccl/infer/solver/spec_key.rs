@@ -1048,11 +1048,11 @@ mod tests {
     /// `{Int | __elem == n}` — a literal's singleton, the refinement every literal
     /// carries and therefore the one this key exists to see.
     fn singleton(n: i64) -> Type {
-        crate::ccl::infer::lit_singleton(&Lit::Int(n))
+        crate::ccl::infer::lit_singleton(&Lit::int(n))
     }
 
     fn refined(marker: i64) -> Refinement {
-        Refinement::born(Rc::new(TypedExpr::lit(Lit::Int(marker))))
+        Refinement::born(Rc::new(TypedExpr::lit(Lit::int(marker))))
     }
 
     #[test]
@@ -1307,7 +1307,7 @@ mod tests {
             for side in 0..2 {
                 let inert = Subst::discharge(
                     format!("unread_{level}_{side}"),
-                    TypedExpr::lit(Lit::Int(0)).with_ty(int()),
+                    TypedExpr::lit(Lit::int(0)).with_ty(int()),
                 );
                 let bound = Bound::with_subst(solver, var.clone(), inert);
                 v.bounds_mut(solver).lower_mut().push(bound);
@@ -1576,7 +1576,7 @@ mod tests {
                 unreachable!()
             };
             for &x in xs {
-                let at = Subst::discharge("x", TypedExpr::lit(Lit::Int(x)).with_ty(int()));
+                let at = Subst::discharge("x", TypedExpr::lit(Lit::int(x)).with_ty(int()));
                 let bound = Bound::with_subst(solver, v.clone(), at);
                 state.bounds_mut(solver).lower_mut().push(bound);
             }

@@ -1656,10 +1656,11 @@ values of a slice at a list of positions (`Selected`). `View::select` makes a se
 and of a repeated value a shorter repeat, without copying. It builds no selection of a selection,
 which would need a new list of positions, so such a view is copied instead. Each kernel reads a
 selection through its positions.
-`ColumnView` (`types/column_view.rs`) wraps views of `Int`, `UInt`, `String`, or `Bool`. Record,
-union, and `Units` columns have no view. Taking a view or subrange does not copy the operand into
-another column. `ColumnValue::extend_from_view` copies a view into a column of the same element
-type and panics on a type mismatch.
+`ColumnView` (`types/column_view.rs`) wraps views of `Int` (in either of its column forms, [`Int`
+columns](#int-columns)), `UInt`, `String`, or `Bool`. Record, union, and `Units` columns have no
+view. Taking a view or subrange does not copy the operand into another column.
+`Tile::extend_from_view` copies a view into a column of the same element type and panics on a type
+mismatch.
 
 The binary kernels in `src/scalar_ops.rs` append results to caller-owned buffers and require equal
 operand lengths. `apply_binop_views` truncates operands to their common prefix before dispatch;
@@ -1667,6 +1668,28 @@ operand lengths. `apply_binop_views` truncates operands to their common prefix b
 accept `ColumnValue`s; `apply_binop_column` also handles record comparisons. With two constant
 operands, a binary kernel computes the result once and repeats it. At zero length it does not
 evaluate the operation, so an empty division by a constant zero does not fault.
+
+#### `Int` columns
+
+CHL's `Int` is unbounded. Its run-time value is an `Int` (`src/int.rs`): an `i64` held inline, or a
+shared heap integer for a value outside `i64` and only for one. A column of `Int`s takes one of two
+forms. `ColumnValue::Ints` holds `i64`s, which machine arithmetic computes. `ColumnValue::BigInts`
+holds `Int`s, and a column takes that form only when a value it must hold lies outside `i64`. The
+two forms of the same values are equal, so which one holds a column is not observable.
+
+The arithmetic kernels compute two `Ints` operands by machine arithmetic, with one overflow flag for
+the whole column (`scalar_ops::flagged`), so the loop has no early exit. Where the flag is set, the
+kernel leaves its output as it was, the result column becomes `BigInts`, and the rows are computed
+again exactly (`zip_big_arithmetic`), straight into it. An exact kernel reads a view of either form
+in place (`IntOperand`), so an operation on a `BigInts` column copies neither operand. Results
+appended through `Tile::extend_ints` keep the column `Ints` while every value fits, so an operation
+whose results all fit writes machine integers again, and a cleared or new result column starts as
+`Ints`. `sum` adds a batch of `i64`s in `i128`, which overflows only past 2⁶⁴ rows, and its
+accumulator becomes `BigInts` only when the total leaves `i64`.
+
+A primitive's `Int` parameter reads either the `Int` itself or, for a `SaturatingInt` parameter, the
+argument clamped to `i64`, which is exact where the answer stops changing at some bound inside
+`i64`: a position clamped to a length, or a code checked against a range (`src/primitive.rs`).
 
 ### Sum compilation
 

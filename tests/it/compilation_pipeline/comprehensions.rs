@@ -17,7 +17,7 @@ use super::helpers::*;
 fn nested_conditional_does_not_capture_a_sibling_arms_division() {
     check_scalar(
         "sum([10 // x if x > 1 else (10 // x if x != 0 else 0) for x in [2, 1, 0]])",
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -188,7 +188,7 @@ fn test_comprehensions_filtered(#[case] code: &str, #[case] expected: Tile) {
     5
 )]
 fn a_filter_aggregates_a_collection(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A filter whose predicate aggregates a comprehension filtered by the outer element: the
@@ -356,7 +356,7 @@ fn a_filtered_comprehension_drives_a_mutation_loop() {
             for y in [z for z in x if z > 1]:
                 total += y
             total"},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -367,10 +367,10 @@ fn a_filtered_comprehension_drives_a_mutation_loop() {
 #[timeout(Duration::from_secs(10))]
 #[case(indoc! {r"
     c: Bool = True
-    sum([y for y in ([1, 5] if c else [3, 4]) if y > 2])"}, Value::Int(5))]
+    sum([y for y in ([1, 5] if c else [3, 4]) if y > 2])"}, Value::int(5))]
 #[case(indoc! {r"
     c: Bool = False
-    sum([y for y in ([1, 5] if c else [3, 4]) if y > 2])"}, Value::Int(7))]
+    sum([y for y in ([1, 5] if c else [3, 4]) if y > 2])"}, Value::int(7))]
 fn a_filter_over_a_same_domain_conditional_is_applied(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -384,7 +384,7 @@ fn a_filter_over_a_same_domain_conditional_is_applied(#[case] code: &str, #[case
     xs = [1, 5] ++ [3, 4]
     sum([y for y in xs if y > 2])"})]
 fn a_filter_over_a_union_source_is_applied(#[case] code: &str) {
-    check_scalar(code, Value::Int(12));
+    check_scalar(code, Value::int(12));
 }
 
 /// A **filtered inner comprehension over the outer row**, which the filter narrows.
@@ -417,7 +417,7 @@ fn a_filtered_inner_comprehension_over_the_outer_row_keeps_its_filter(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A filtered inner comprehension over a **projection of the outer row** keeps its filter. The
@@ -452,7 +452,7 @@ fn a_filtered_inner_comprehension_over_a_projected_row_keeps_its_filter(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A filter reading the outer row other than through the projection it narrows, `r.lim`
@@ -472,7 +472,7 @@ fn a_filter_reading_the_row_beside_its_projection_keeps_its_filter(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// The same per row, with no outer aggregate.
@@ -507,7 +507,7 @@ fn test_refiltered_let_bound_comprehension() {
         indoc! {r"
             x = [z for z in [1, 2, 3] if z > 1]
             sum([y for y in x if y < 3])"},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -519,7 +519,7 @@ fn test_refiltered_let_bound_comprehension() {
 fn test_filtered_comprehension_over_a_filtered_literal() {
     check_scalar(
         "sum([y for y in [z for z in [1, 2, 3] if z > 1] if y < 3])",
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -541,7 +541,7 @@ fn a_value_binder_reads_a_transactional_map(#[case] rows: &str, #[case] total: i
             "#},
             rows
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -567,7 +567,7 @@ fn a_transactional_map_reads_back_after_a_keyed_write(#[case] element: &str, #[c
             "#},
             element
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -634,7 +634,7 @@ fn a_comprehension_over_a_transactional_map_reads_its_enclosing_scope(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A collection-valued field of a transactional record, iterated inside a transaction.
@@ -650,7 +650,7 @@ fn a_value_binder_reads_a_collection_field_of_a_transactional_record() {
                     n := n + sum([v for v in s.b])
             await_final(n)
         "#},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -672,7 +672,7 @@ fn a_value_binder_reads_a_collection_field_of_a_transactional_record() {
     10
 )]
 fn a_nested_collection_literal_is_a_level_per_nesting(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A row whose elements a filter all drops maps to `[]` under an aggregate per element: `[1, 2]`
@@ -706,7 +706,7 @@ fn a_whole_collection_fold_keeps_its_element_materialized(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A filtered comprehension's source rides the cast-target refinement as well
@@ -722,7 +722,7 @@ fn a_let_outside_a_filtered_comprehension_moves_into_both_copies_of_its_source()
             a = 3
             sum([x for x in [1, a, 5] if x > 2])
         "#},
-        Value::Int(8),
+        Value::int(8),
     )
 }
 /// A **correlated** inner comprehension — its body reads the outer binder, so each outer row
@@ -798,7 +798,7 @@ fn a_let_outside_a_filtered_comprehension_moves_into_both_copies_of_its_source()
     4
 )]
 fn a_correlated_inner_comprehension_runs_per_outer_row(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A correlated inner comprehension with **no aggregate over it**: the pairing is the whole
@@ -988,7 +988,7 @@ fn a_dependent_comprehension_reads_a_row_of_collections(
     #[case] program: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(program, Value::Int(expected));
+    check_scalar(program, Value::int(expected));
 }
 
 /// A comprehension keyed by a dependent tuple and one keyed by a plain tuple are collections
@@ -1147,10 +1147,10 @@ fn a_correlated_comprehension_without_an_aggregate_over_a_collection() {
     assert_eq!(
         got,
         vec![
-            (Value::UInt(0), Value::String("a".into()), Value::Int(1)),
-            (Value::UInt(0), Value::String("b".into()), Value::Int(2)),
-            (Value::UInt(1), Value::String("a".into()), Value::Int(2)),
-            (Value::UInt(1), Value::String("b".into()), Value::Int(4)),
+            (Value::UInt(0), Value::String("a".into()), Value::int(1)),
+            (Value::UInt(0), Value::String("b".into()), Value::int(2)),
+            (Value::UInt(1), Value::String("a".into()), Value::int(2)),
+            (Value::UInt(1), Value::String("b".into()), Value::int(4)),
         ]
     );
 }
@@ -1215,7 +1215,7 @@ fn a_comprehension_ignoring_the_element_counts_the_present_keys(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A product whose component ranges over a collection's keys enumerates that component's
@@ -1249,7 +1249,7 @@ fn a_product_enumerates_a_keyed_component_s_present_keys(
             "#},
             comprehension
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -1278,7 +1278,7 @@ fn a_product_keeps_a_filtered_component_s_filter(#[case] comprehension: &str, #[
             "#},
             comprehension
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -1311,7 +1311,7 @@ fn a_product_keeps_a_filtered_projection_s_filter(
             "#},
             bound, element
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -1362,7 +1362,7 @@ fn a_correlated_comprehension_runs_inside_a_transaction(
             "#},
             comprehension
         ),
-        Value::Int(total),
+        Value::int(total),
     );
 }
 
@@ -1435,7 +1435,7 @@ fn a_correlated_comprehension_runs_inside_a_transaction(
     9
 )]
 fn a_correlated_comprehension_nests_to_any_depth(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A correlated comprehension whose **outer row is itself a collection**, a `groupby` group.
@@ -1450,7 +1450,7 @@ fn a_correlated_comprehension_over_collection_valued_rows() {
             g = groupby([1, 2, 3, 4], \v -> v // 2)
             sum([sum([x * sum(v) for x in [1, 2]]) for v in g])
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -1511,7 +1511,7 @@ fn a_correlated_filter_inside_a_transaction() {
             await_final(n)
         "},
         // 1*(2+3) + 2*3.
-        Value::Int(11),
+        Value::int(11),
     );
 }
 
@@ -1526,7 +1526,7 @@ fn a_correlated_comprehension_over_an_unnamed_map_source_ranges_over_its_keys() 
             c = map([("a", 1), ("b", 2)])
             sum([sum([r for v in c]) for r in [1, 2]])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1558,7 +1558,7 @@ fn a_correlated_comprehension_over_an_unnamed_map_source_ranges_over_its_keys() 
 // `max` rather than `sum`, under arithmetic: (3 + 1) + (3 + 1).
 #[case::max_under_arithmetic("sum([max([v for v in [1, 2, 3] if v > r]) + 1 for r in [1, 2]])", 8)]
 fn a_correlated_filter_over_an_uncorrelated_body(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// The uncorrelated-body filter empties a row, which keeps its place holding the identity.
@@ -1584,7 +1584,7 @@ fn an_uncorrelated_body_filter_runs_inside_a_transaction() {
                     n := n + sum([v for v in [1, 2, 3] if v > r])
             await_final(n)
         "#},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -1603,7 +1603,7 @@ fn a_correlated_filter_over_a_collection() {
             sum([sum([v * r for v in c if v > r]) for r in [1, 2]])
         "},
         // 1*(10+20) + 2*(10+20).
-        Value::Int(90),
+        Value::int(90),
     );
 }
 
@@ -1676,7 +1676,7 @@ fn a_comparison_of_records_holding_unit_compiles_to_one_map() {
     );
     check_scalar(
         "sum([x for x in [1, 2, 3] if (a=(), b=x) != (a=(), b=2)])",
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -1709,7 +1709,7 @@ fn a_comparison_of_variants_of_one_tag_compiles_to_one_map() {
 fn a_comparison_of_variants_selects_its_rows(#[case] condition: &str, #[case] expected: i64) {
     check_scalar(
         &format!("sum([x for x in [1, 2, 3] if {condition}])"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1720,7 +1720,7 @@ fn a_comparison_of_none_fields_reads_the_other_field() {
         indoc! {"
             absent: Option(Int) = Option::none
             sum([x for x in [1, 2, 3] if (a=absent, b=x + 1) == (a=absent, b=3)])"},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -1802,7 +1802,7 @@ fn a_match_over_a_union_of_the_input_compiles_to_one_map() {
     107
 )]
 fn a_fused_conditional_answers_each_row_from_its_arm(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// Twenty arms, each a comparison of `x` with one constant, ending in an `else`, summed over a few
@@ -1909,7 +1909,7 @@ fn a_chain_over_records_holding_a_variant_compiles_to_one_map() {
     3024
 )]
 fn a_variant_field_reads_back_through_match(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A union with an arm that holds a collection is not a column, so its constructor keeps the
@@ -1935,7 +1935,7 @@ fn wrapped_records_compare_at_the_declared_payload_type() {
         def eq(l: {a: Int}, r: {a: Int}):
             Option::some(l) == Option::some(r)
         sum([x for x in [1, 2, 3] if eq((a=x, w=x), (a=2, w=x+1))])"};
-    check_scalar(program, Value::Int(2));
+    check_scalar(program, Value::int(2));
 }
 
 #[rstest]
@@ -1977,7 +1977,7 @@ fn a_fused_variant_column_merges_with_another_arm() {
                     case `none:
                         100
             sum([payload(o) for o in somes ++ nones])"},
-        Value::Int(105),
+        Value::int(105),
     );
 }
 
@@ -1996,7 +1996,7 @@ fn a_fused_variant_field_reads_back_through_match() {
                     case `none:
                         100
             sum([r.a + payload(r.b) + payload(r.c) for r in copied])"},
-        Value::Int(321),
+        Value::int(321),
     );
 }
 

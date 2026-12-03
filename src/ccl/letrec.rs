@@ -376,7 +376,7 @@ mod tests {
     use crate::ccl::{ArithmeticKind, BinOpKind, Expr, Lit, Type};
 
     fn int(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `get_prev_seq((history, position, default))` in the tupled-argument

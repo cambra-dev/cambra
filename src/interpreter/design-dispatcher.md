@@ -612,16 +612,15 @@ function value has none. A memo merges its packages' answers, nested rows includ
 each level's statement and states a path once, at the outermost level that settles it
 (`Tile::merge`). An aggregate and a map-aggregate fold each package under their accumulator's lock,
 an accumulator that holds a collection included. A final-value extraction keeps the row at the
-greatest key whatever order its packages merge in. A sum folds its packages in
-any order by wrapping addition, which a release build's `+` already does, so a sum is the same in
-every build and every order. A breaker that requires ordered input (`requires_ordered_input`), as a
-store does, and its producing dependencies preserve input order: the planner orders every pipeline
-such a breaker reads (`order_inputs_of_ordered_breakers`). So do a loop's store pipeline and every
-pipeline it reads, transitively: a loop runs its positions in order and takes a request none of
-whose positions is next as one that only closes absent positions, so its input is published in
-position order, one package in flight per pipeline. The store's step reads the body and seeds no
-ordering. Scope handlers, serial chains and sinks with scalar or unordered input execute one package at a time
-on any worker.
+greatest key whatever order its packages merge in. A sum folds its packages in any order: `Int`
+addition is exact (`src/int.rs`), so a sum is the same in every order. A breaker that requires
+ordered input (`requires_ordered_input`), as a store does, and its producing dependencies preserve
+input order: the planner orders every pipeline such a breaker reads
+(`order_inputs_of_ordered_breakers`). So do a loop's store pipeline and every pipeline it reads,
+transitively: a loop runs its positions in order and takes a request none of whose positions is next
+as one that only closes absent positions, so its input is published in position order, one package
+in flight per pipeline. The store's step reads the body and seeds no ordering. Scope handlers,
+serial chains and sinks with scalar or unordered input execute one package at a time on any worker.
 
 A sink that admits concurrent packages can receive their answers out of key order.
 `TestSink` merges them in arrival order and reads the merged value in key order

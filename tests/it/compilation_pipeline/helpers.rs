@@ -110,7 +110,7 @@ pub(crate) fn peak_held_values(code: &str, rows: usize) -> HashMap<String, usize
         source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .add_data(&[(Value::uint_from_row(i), Value::Int(i as i64 + 1))]);
+            .add_data(&[(Value::uint_from_row(i), Value::int(i as i64 + 1))]);
         source
             .write()
             .unwrap_or_else(PoisonError::into_inner)

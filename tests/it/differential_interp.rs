@@ -1365,7 +1365,7 @@ fn signed_floor_division_agrees(
     );
     let expected = Value::Collection(Collection::from_entries(vec![(
         Value::Unit,
-        Value::Int(expected),
+        Value::Int(expected.into()),
     )]));
     assert_eq!(compiled(&source), expected);
     assert_eq!(interpreted(&source), expected);

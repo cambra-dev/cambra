@@ -80,7 +80,7 @@ fn a_qualified_reference_reaches_a_public_member() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -97,7 +97,7 @@ fn a_qualified_generic_member_keeps_its_polymorphism() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -124,7 +124,7 @@ fn an_import_binds_its_alias_and_a_module_imports_another() {
                 ),
             ],
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -141,7 +141,7 @@ fn a_use_item_binds_a_member_unqualified() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -158,7 +158,7 @@ fn a_use_name_is_in_scope_above_its_import() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -180,7 +180,7 @@ fn a_local_shadows_a_use_name() {
             "},
             &[("catalog", CATALOG)],
         ),
-        Value::Int(2 + 101 + 20),
+        Value::int(2 + 101 + 20),
     );
 }
 
@@ -206,7 +206,7 @@ fn an_imported_module_uses_a_member_of_another() {
                 ),
             ],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -366,7 +366,7 @@ const SHAPES: &str = indoc! {"
 "})]
 #[timeout(Duration::from_secs(10))]
 fn an_imported_alias_names_its_modules_type(#[case] root: &str) {
-    check_program_scalar(&program(root, &[("shapes", SHAPES)]), Value::Int(5));
+    check_program_scalar(&program(root, &[("shapes", SHAPES)]), Value::int(5));
 }
 
 /// An imported alias's predicate reads the bindings its declaration sees, so
@@ -385,7 +385,7 @@ fn an_imported_alias_is_closed_over_its_module() {
     };
     check_program_scalar(
         &program(&importer(5), &[("shapes", SHAPES)]),
-        Value::Int(105),
+        Value::int(105),
     );
     let errors = compile_errors(&program(&importer(50), &[("shapes", SHAPES)]));
     assert!(
@@ -415,7 +415,7 @@ fn an_imported_alias_used_by_its_module_is_a_term_of_its_own() {
                 "},
             )],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -433,7 +433,7 @@ fn an_imported_record_alias_carries_its_modules_labels() {
             "},
             &[("shapes", SHAPES)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -459,7 +459,7 @@ fn an_alias_is_built_from_another_modules_alias() {
                 ),
             ],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -522,14 +522,14 @@ fn a_label_belongs_to_the_module_that_writes_it() {
             &root("catalog::item(5).catalog::price"),
             &[("catalog", CATALOG)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
     check_program_scalar(
         &program(
             &root("catalog::cost_of((catalog::cost=3))"),
             &[("catalog", CATALOG)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
     assert_refused(
         &program(&root("catalog::item(5).price"), &[("catalog", CATALOG)]),
@@ -545,7 +545,7 @@ fn a_label_belongs_to_the_module_that_writes_it() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn this_qualifies_the_current_modules_label() {
-    check_program_scalar(&program("(this::a=1).a\n", &[]), Value::Int(1));
+    check_program_scalar(&program("(this::a=1).a\n", &[]), Value::int(1));
 }
 
 /// `Option` is one type in every module, so a library's lookup result matches the
@@ -572,7 +572,7 @@ fn option_is_one_type_in_every_module() {
                 "},
             )],
         ),
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -635,7 +635,7 @@ fn an_imports_arguments_reach_its_modules_parameters(#[case] root: &str, #[case]
                 ),
             ],
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -884,7 +884,7 @@ fn a_module_with_only_induction_state_is_imported() {
     // `tally(n=2)` sums to 27, and `tally(n=3)` to 1037.
     check_program_scalar(
         &program(root, &[("tally", tally), ("mid", mid)]),
-        Value::Int(27 + 1037 * 10000 + 27 * 100),
+        Value::int(27 + 1037 * 10000 + 27 * 100),
     );
 }
 
@@ -917,7 +917,7 @@ fn an_imported_function_writes_the_callers_state(
         {transfer}(&a, &b, 30)
         await_final(a) * 1000 + await_final(b)
     "};
-    check_program_scalar(&program(&root, &[("bank", bank)]), Value::Int(60_030));
+    check_program_scalar(&program(&root, &[("bank", bank)]), Value::int(60_030));
 }
 
 /// A module's function with a `Feed` parameter takes the curried shape too, and one that feeds
@@ -945,7 +945,7 @@ fn an_imported_function_feeds_the_callers_feed(
         {note_twice}(&out, 2)
         sum(out)
     "};
-    check_program_scalar(&program(&root, &[("logs", logs)]), Value::Int(23));
+    check_program_scalar(&program(&root, &[("logs", logs)]), Value::int(23));
 }
 
 /// A loop passes its induction variable to another module's functions with a `Mut`
@@ -973,7 +973,7 @@ fn an_imported_function_writes_the_callers_induction_variable(
             {add}(&cnt, x)
         cnt
     "};
-    check_program_scalar(&program(&root, &[("counter", counter)]), Value::Int(9));
+    check_program_scalar(&program(&root, &[("counter", counter)]), Value::int(9));
 }
 
 #[rstest]
@@ -1474,7 +1474,7 @@ fn an_imported_module_is_linked_once() {
     })
     .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "link order: {tree}");
-    check_program_scalar(&program, Value::Int(17));
+    check_program_scalar(&program, Value::int(17));
 }
 
 /// A type alias among a module's top-level statements leaves the members below

@@ -6442,7 +6442,7 @@ mod tests {
         );
         assert!(used_names.is_empty());
         assert!(
-            matches!(e.node, TypedExprNode::Lit(Lit::Int(1))),
+            matches!(e.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1),
             "both dead bindings are gone, leaving the body: {}",
             symbolic(&e)
         );
@@ -7233,7 +7233,7 @@ mod predicate_resolution_tests {
         let int = Type::Base(BaseType::Int);
         let mut ty = int.clone();
         for _ in 0..16 {
-            let literal = Expr::lit(Lit::Int(5)).with_ty(ty);
+            let literal = Expr::lit(Lit::int(5)).with_ty(ty);
             let element = Expr::var(Name::elem()).with_ty(int.clone());
             let predicate = Expr::binop(
                 element,
@@ -7246,7 +7246,7 @@ mod predicate_resolution_tests {
                 crate::ccl::Refinement::born(Rc::new(predicate)),
             );
         }
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(ty);
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(ty);
         assert!(
             coalesce_pass(
                 solver,
@@ -7267,7 +7267,7 @@ mod predicate_resolution_tests {
         let predicate = Expr::binop(
             Expr::var(Name::elem()).with_ty(Type::Base(BaseType::Int)),
             BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-            Expr::lit(Lit::Int(5)).with_ty(variable.clone()),
+            Expr::lit(Lit::int(5)).with_ty(variable.clone()),
         )
         .with_ty(Type::Base(BaseType::Bool));
         let refined = Type::refined_one(
@@ -7275,7 +7275,7 @@ mod predicate_resolution_tests {
             crate::ccl::Refinement::born(Rc::new(predicate)),
         );
         constrain_subtype(solver, &refined, &variable, &mut ConstrainCache::new()).unwrap();
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(variable);
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(variable);
         coalesce_pass(
             solver,
             &mut expr,

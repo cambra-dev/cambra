@@ -2281,7 +2281,7 @@ mod tests {
     fn reopening_a_fan_out_drops_dead_slots_and_renumbers_the_rest() {
         let extent = Extent::Base(BaseType::Int);
         let fan = FanOut::new(std::sync::Arc::new(Constant::new(
-            Value::Int(1),
+            Value::int(1),
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();
@@ -3262,7 +3262,7 @@ mod tests {
     fn a_late_subscriber_starts_at_what_the_fan_out_has_released() {
         let extent = Extent::Base(BaseType::Int);
         let fan = FanOut::new(std::sync::Arc::new(Constant::new(
-            Value::Int(1),
+            Value::int(1),
             extent.clone(),
         )));
         let mut cx = SubscribeContext::new();

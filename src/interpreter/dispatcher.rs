@@ -3232,7 +3232,7 @@ mod tests {
         Some((0, 3))
     )]
     #[case::unbounded_without_a_default(Interval::closed_unbound(Value::UInt(4)), None, None)]
-    #[case::not_a_position(Interval::closed(Value::Int(1), Value::Int(2)), None, None)]
+    #[case::not_a_position(Interval::closed(Value::int(1), Value::int(2)), None, None)]
     fn closed_runs_reads_each_end(
         #[case] run: Interval<Value>,
         #[case] unbounded: Option<(u128, u128)>,

@@ -7,10 +7,10 @@
 //! `src/ccl/ops.rs` converts CCL's binary operator enum into [`BinOpKind`].
 
 use std::iter::repeat_n;
-use std::ops::{AddAssign, MulAssign, SubAssign};
 
 use smol_str::{SmolStr, SmolStrBuilder};
 
+use crate::int::{Int, checked_floor_div};
 use crate::view::View;
 
 /// Kinds of binary operations.
@@ -29,98 +29,6 @@ pub enum ArithmeticKind {
     Mul,
     FloorDiv,
     Pow,
-}
-
-/// Integer division rounding toward negative infinity.
-pub(crate) trait IntFloorDiv: Copy {
-    fn floor_div(self, divisor: Self) -> Self;
-}
-
-impl IntFloorDiv for i64 {
-    fn floor_div(self, divisor: Self) -> Self {
-        let quotient = self / divisor;
-        if self % divisor != 0 && (self < 0) != (divisor < 0) {
-            // A nonzero remainder excludes an exact MIN quotient, so subtraction cannot overflow.
-            quotient - 1
-        } else {
-            quotient
-        }
-    }
-}
-
-impl IntFloorDiv for u64 {
-    fn floor_div(self, divisor: Self) -> Self {
-        self / divisor
-    }
-}
-
-/// Integer exponentiation, the scalar behind [`ArithmeticKind::Pow`].
-///
-/// A separate trait because `**` has no `*Assign` operator to bound
-/// [`zip_arithmetic`]'s element type by. The exponent is non-negative by typing, so the
-/// two element types differ only in whether that has to be stated: `u64` has no negative
-/// value to exclude.
-pub(crate) trait IntPow: Copy {
-    /// The multiplicative identity, which seeds [`Self::raised`] and is what
-    /// `a ** 0` yields for every `a`.
-    const ONE: Self;
-
-    fn mul_wrapping(self, rhs: Self) -> Self;
-
-    /// `self` raised to a non-negative `exponent`, by squaring, so the cost is
-    /// logarithmic in `exponent`.
-    ///
-    /// Wrapping, so both profiles answer the same. The release profile sets no
-    /// `overflow-checks`, and a plain `*` therefore panics on `2 ** 64` in debug and
-    /// answers `0` in release. `zip_arithmetic`'s `+`, `-`, and `*` still use plain
-    /// operators and retain that profile-dependent overflow behavior, tracked in the vault
-    /// issue `interpreter-integer-arithmetic-divergences`. Integer division
-    /// panics on zero divisors and on `i64::MIN // -1` in both profiles.
-    fn raised(mut self, mut exponent: u64) -> Self {
-        let mut acc = Self::ONE;
-        while exponent > 0 {
-            if exponent & 1 == 1 {
-                acc = acc.mul_wrapping(self);
-            }
-            exponent >>= 1;
-            if exponent > 0 {
-                self = self.mul_wrapping(self);
-            }
-        }
-        acc
-    }
-
-    fn int_pow(self, exponent: Self) -> Self;
-}
-
-impl IntPow for i64 {
-    const ONE: Self = 1;
-
-    fn mul_wrapping(self, rhs: Self) -> Self {
-        i64::wrapping_mul(self, rhs)
-    }
-
-    fn int_pow(self, exponent: Self) -> Self {
-        // The exponent is non-negative: `**` states `{Int | __elem >= 0}` of it
-        // (`src/ccl/lower/exprs.rs`'s `pow_with_checked_exponent`), so a negative one is a
-        // type error and never arrives. Asserted in every profile rather than in debug
-        // alone: `unsigned_abs` would turn a negative exponent into a large positive one
-        // and answer, so proceeding past this is a wrong number rather than a crash.
-        assert!(exponent >= 0, "`**` states a non-negative exponent");
-        self.raised(exponent.unsigned_abs())
-    }
-}
-
-impl IntPow for u64 {
-    const ONE: Self = 1;
-
-    fn mul_wrapping(self, rhs: Self) -> Self {
-        u64::wrapping_mul(self, rhs)
-    }
-
-    fn int_pow(self, exponent: Self) -> Self {
-        self.raised(exponent)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,11 +54,11 @@ pub enum LogicKind {
 /// Append `f(l[i], r[i])` for equal-length operands. The caller clears unwanted rows in `out`
 /// and may reserve capacity. Two constants require one call to `f`, or none at zero length.
 #[inline]
-fn zip_views<T, R: Clone>(
-    l: View<'_, T>,
-    r: View<'_, T>,
+fn zip_views<A, B, R: Clone>(
+    l: View<'_, A>,
+    r: View<'_, B>,
     out: &mut Vec<R>,
-    f: impl Fn(&T, &T) -> R,
+    mut f: impl FnMut(&A, &B) -> R,
 ) {
     debug_assert_eq!(l.len(), r.len(), "the operands have one length");
     match (l, r) {
@@ -195,33 +103,171 @@ fn zip_views<T, R: Clone>(
     }
 }
 
-pub(crate) fn zip_arithmetic<
-    T: IntPow + IntFloorDiv + AddAssign<T> + SubAssign<T> + MulAssign<T>,
->(
+/// Run `fill`, which appends machine integers to `out` and sets the flag it is handed where one
+/// overflowed. Answers `false`, leaving `out` as it was, where any did, and the caller then
+/// computes the rows again as [`Int`]s. One flag covers the whole column, so `fill`'s loop has no
+/// early exit and each row costs a machine operation and an `or`.
+pub(crate) fn flagged(out: &mut Vec<i64>, fill: impl FnOnce(&mut Vec<i64>, &mut bool)) -> bool {
+    let start = out.len();
+    let mut overflow = false;
+    fill(out, &mut overflow);
+    if overflow {
+        out.truncate(start);
+    }
+    !overflow
+}
+
+/// [`flagged`] over two views: `f` answers each row's machine integer and whether it overflowed.
+fn zip_flagged<A, B>(
+    l: View<'_, A>,
+    r: View<'_, B>,
+    out: &mut Vec<i64>,
+    f: impl Fn(&A, &B) -> (i64, bool),
+) -> bool {
+    flagged(out, |out, overflow| {
+        zip_views(l, r, out, |a, b| {
+            let (v, o) = f(a, b);
+            *overflow |= o;
+            v
+        })
+    })
+}
+
+/// A checked machine result as [`zip_flagged`] reads one.
+fn overflowing(result: Option<i64>) -> (i64, bool) {
+    result.map_or((0, true), |v| (v, false))
+}
+
+/// `Int` arithmetic on two views of `i64`s by machine arithmetic: the fast path, which every
+/// column of `Int`s inside `i64` takes. Answers `false`, leaving `out` as it was, where some
+/// result lies outside `i64` ([`flagged`]); the caller then computes the column with
+/// [`zip_big_arithmetic`].
+///
+/// # Panics
+///
+/// On a zero divisor.
+pub(crate) fn zip_int_arithmetic(
     op: ArithmeticKind,
-    l: View<'_, T>,
-    r: View<'_, T>,
-    out: &mut Vec<T>,
+    l: View<'_, i64>,
+    r: View<'_, i64>,
+    out: &mut Vec<i64>,
+) -> bool {
+    match op {
+        ArithmeticKind::Add => zip_flagged(l, r, out, |a, b| a.overflowing_add(*b)),
+        ArithmeticKind::Sub => zip_flagged(l, r, out, |a, b| a.overflowing_sub(*b)),
+        ArithmeticKind::Mul => zip_flagged(l, r, out, |a, b| a.overflowing_mul(*b)),
+        ArithmeticKind::FloorDiv => {
+            zip_flagged(l, r, out, |a, b| overflowing(checked_floor_div(*a, *b)))
+        }
+        // An exponent past `u32` is a power outside `i64` for every base but `0`, `1` and `-1`,
+        // which the slow path answers too.
+        ArithmeticKind::Pow => zip_flagged(l, r, out, |a, b| {
+            overflowing(u32::try_from(*b).ok().and_then(|e| a.checked_pow(e)))
+        }),
+    }
+}
+
+/// An operand of an exact `Int` kernel: a machine integer, read as an [`Int`] without allocating,
+/// or an [`Int`]. The kernels read a view of either column form in place, so a `BigInts` column
+/// is not copied before it is computed on.
+pub(crate) trait IntOperand {
+    fn with_int<R>(&self, f: impl FnOnce(&Int) -> R) -> R;
+}
+
+impl IntOperand for i64 {
+    fn with_int<R>(&self, f: impl FnOnce(&Int) -> R) -> R {
+        f(&Int::small(*self))
+    }
+}
+
+impl IntOperand for Int {
+    fn with_int<R>(&self, f: impl FnOnce(&Int) -> R) -> R {
+        f(self)
+    }
+}
+
+/// `f` over two operands of either form.
+fn exact<A: IntOperand, B: IntOperand, R>(f: impl Fn(&Int, &Int) -> R) -> impl Fn(&A, &B) -> R {
+    move |a, b| a.with_int(|a| b.with_int(|b| f(a, b)))
+}
+
+/// `Int` arithmetic at every size ([`crate::int`]): the slow path, for a column some operand or
+/// result of which lies outside `i64`. Either operand may be a view of machine integers.
+///
+/// # Panics
+///
+/// On a zero divisor, and on a `**` whose result could not be held ([`Int::pow`]).
+pub(crate) fn zip_big_arithmetic<A: IntOperand, B: IntOperand>(
+    op: ArithmeticKind,
+    l: View<'_, A>,
+    r: View<'_, B>,
+    out: &mut Vec<Int>,
 ) {
     match op {
-        ArithmeticKind::Add => zip_views(l, r, out, |&a, &b| {
-            let mut x = a;
-            x += b;
-            x
-        }),
-        ArithmeticKind::Sub => zip_views(l, r, out, |&a, &b| {
-            let mut x = a;
-            x -= b;
-            x
-        }),
-        ArithmeticKind::Mul => zip_views(l, r, out, |&a, &b| {
-            let mut x = a;
-            x *= b;
-            x
-        }),
-        ArithmeticKind::FloorDiv => zip_views(l, r, out, |&a, &b| a.floor_div(b)),
-        ArithmeticKind::Pow => zip_views(l, r, out, |&a, &b| a.int_pow(b)),
+        ArithmeticKind::Add => zip_views(l, r, out, exact(|a, b| a + b)),
+        ArithmeticKind::Sub => zip_views(l, r, out, exact(|a, b| a - b)),
+        ArithmeticKind::Mul => zip_views(l, r, out, exact(|a, b| a * b)),
+        ArithmeticKind::FloorDiv => zip_views(l, r, out, exact(Int::floor_div)),
+        ArithmeticKind::Pow => zip_views(l, r, out, exact(Int::pow)),
     }
+}
+
+/// `UInt` arithmetic other than `-`, whose difference is an `Int` ([`zip_uint_difference`]).
+///
+/// # Panics
+///
+/// On a zero divisor, and on a result above `u64::MAX`. `UInt` is 64-bit, and its overflow is
+/// not defined (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"), so a result past
+/// it fails rather than wrapping to a wrong value.
+pub(crate) fn zip_uint_arithmetic(
+    op: ArithmeticKind,
+    l: View<'_, u64>,
+    r: View<'_, u64>,
+    out: &mut Vec<u64>,
+) {
+    let overflow = |what: &str| -> u64 { panic!("`UInt` overflow: {what} above u64::MAX") };
+    match op {
+        ArithmeticKind::Add => zip_views(l, r, out, |a, b| {
+            a.checked_add(*b).unwrap_or_else(|| overflow("a sum"))
+        }),
+        ArithmeticKind::Mul => zip_views(l, r, out, |a, b| {
+            a.checked_mul(*b).unwrap_or_else(|| overflow("a product"))
+        }),
+        ArithmeticKind::FloorDiv => zip_views(l, r, out, |a, b| a / b),
+        ArithmeticKind::Pow => zip_views(l, r, out, |a, b| {
+            u32::try_from(*b)
+                .ok()
+                .and_then(|e| a.checked_pow(e))
+                .unwrap_or_else(|| match a {
+                    0 | 1 if *b > 0 => *a,
+                    _ => overflow("a power"),
+                })
+        }),
+        ArithmeticKind::Sub => unreachable!(
+            "`UInt - UInt` is an `Int` (`std.cambra`'s `Subtractable(UInt, UInt)`), computed by \
+             `zip_uint_difference`"
+        ),
+    }
+}
+
+/// `l - r` over `UInt` operands, as an `Int`: the difference of two naturals is any integer.
+///
+/// The fast path, as [`zip_int_arithmetic`]'s: answers `false`, leaving `out` as it was, where
+/// some difference lies outside `i64` ([`flagged`]), and the caller then computes the column with
+/// [`zip_big_uint_difference`].
+pub(crate) fn zip_uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut Vec<i64>) -> bool {
+    zip_flagged(l, r, out, |a, b| {
+        let (v, borrowed) = a.overflowing_sub(*b);
+        // The wrapped difference read as signed is the true one exactly when the true one lies
+        // inside `i64`: below `2^63` when `a >= b`, at or above `-2^63` when `a < b`.
+        let v = v.cast_signed();
+        (v, borrowed != (v < 0))
+    })
+}
+
+/// [`zip_uint_difference`] at every size: the slow path.
+pub(crate) fn zip_big_uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut Vec<Int>) {
+    zip_views(l, r, out, |a, b| Int::from(*a) - Int::from(*b))
 }
 
 pub(crate) fn zip_concat(l: View<'_, SmolStr>, r: View<'_, SmolStr>, out: &mut Vec<SmolStr>) {
@@ -233,10 +279,12 @@ pub(crate) fn zip_concat(l: View<'_, SmolStr>, r: View<'_, SmolStr>, out: &mut V
     });
 }
 
-pub(crate) fn zip_compare<T: PartialEq + PartialOrd>(
+/// A comparison of two views, whose element types may differ where they compare by value: a view
+/// of machine integers against one of [`Int`]s.
+pub(crate) fn zip_compare<A: PartialOrd<B>, B>(
     op: CompareKind,
-    l: View<'_, T>,
-    r: View<'_, T>,
+    l: View<'_, A>,
+    r: View<'_, B>,
     out: &mut Vec<bool>,
 ) {
     match op {
@@ -286,6 +334,23 @@ pub(crate) fn zip_bool_logic(
 mod tests {
     use super::*;
 
+    /// The fast kernel's answer, or `None` where it reports a result outside `i64`.
+    fn fast(op: ArithmeticKind, l: &[i64], r: &[i64]) -> Option<Vec<i64>> {
+        let mut out = Vec::new();
+        zip_int_arithmetic(op, View::Slice(l), View::Slice(r), &mut out).then_some(out)
+    }
+
+    /// The exact kernel's answer over the same operands as [`Int`]s.
+    fn big(op: ArithmeticKind, l: &[i64], r: &[i64]) -> Vec<Int> {
+        let (l, r): (Vec<Int>, Vec<Int>) = (
+            l.iter().map(|&v| Int::small(v)).collect(),
+            r.iter().map(|&v| Int::small(v)).collect(),
+        );
+        let mut out = Vec::new();
+        zip_big_arithmetic(op, View::Slice(&l), View::Slice(&r), &mut out);
+        out
+    }
+
     /// Every pairing of a selection with a slice, a repeated value or another selection gives the
     /// result the same values give as slices.
     #[test]
@@ -302,18 +367,129 @@ mod tests {
             positions: &rp,
         };
         let (lflat, rflat) = ([40_i64, 20, 10], [1_i64, 3, 4]);
-        let two = 2;
-        let sum = |l: View<'_, i64>, r: View<'_, i64>| {
+        let sub = |l: View<'_, i64>, r: View<'_, i64>| {
             let mut out = Vec::new();
-            zip_arithmetic(ArithmeticKind::Sub, l, r, &mut out);
+            assert!(zip_int_arithmetic(ArithmeticKind::Sub, l, r, &mut out));
             out
         };
         let want = |l: &[i64], r: &[i64]| l.iter().zip(r).map(|(a, b)| a - b).collect::<Vec<_>>();
-        assert_eq!(sum(lsel, rsel), want(&lflat, &rflat));
-        assert_eq!(sum(lsel, View::Slice(&rflat)), want(&lflat, &rflat));
-        assert_eq!(sum(View::Slice(&lflat), rsel), want(&lflat, &rflat));
-        assert_eq!(sum(lsel, View::repeated(&two, 3)), want(&lflat, &[2; 3]));
-        assert_eq!(sum(View::repeated(&two, 3), rsel), want(&[2; 3], &rflat));
+        assert_eq!(sub(lsel, rsel), want(&lflat, &rflat));
+        assert_eq!(sub(lsel, View::Slice(&rflat)), want(&lflat, &rflat));
+        assert_eq!(sub(View::Slice(&lflat), rsel), want(&lflat, &rflat));
+        assert_eq!(sub(lsel, View::repeated(&2, 3)), want(&lflat, &[2; 3]));
+        assert_eq!(sub(View::repeated(&2, 3), rsel), want(&[2; 3], &rflat));
+    }
+
+    /// One result outside `i64` makes the fast kernel report the column, and it leaves `out` as
+    /// it found it, so the caller recomputes every row.
+    #[test]
+    fn the_fast_kernel_reports_a_result_outside_i64() {
+        use ArithmeticKind::*;
+        for (op, l, r) in [
+            (Add, i64::MAX, 1),
+            (Sub, i64::MIN, 1),
+            (Mul, i64::MAX, 2),
+            (FloorDiv, i64::MIN, -1),
+            (Pow, 2, 63),
+            (Pow, 3, i64::from(u32::MAX) + 1),
+        ] {
+            let mut out = vec![7];
+            let fits = zip_int_arithmetic(op, View::Slice(&[1, l]), View::Slice(&[1, r]), &mut out);
+            assert!(!fits, "{op:?} {l} {r}");
+            assert_eq!(out, [7], "{op:?} {l} {r}");
+        }
+    }
+
+    /// A sum, difference, product, quotient or power past `i64` is the exact integer, and one
+    /// back inside `i64` is held inline again.
+    #[test]
+    fn int_arithmetic_is_exact_past_i64() {
+        let wide = Int::from;
+        assert_eq!(
+            big(ArithmeticKind::Add, &[i64::MAX, i64::MIN], &[1, -1]),
+            [
+                wide(i128::from(i64::MAX) + 1),
+                wide(i128::from(i64::MIN) - 1)
+            ]
+        );
+        let square = wide(i128::from(i64::MAX) * i128::from(i64::MAX));
+        assert_eq!(
+            big(ArithmeticKind::Mul, &[i64::MAX], &[i64::MAX]),
+            std::slice::from_ref(&square)
+        );
+        let mut out = Vec::new();
+        zip_big_arithmetic(
+            ArithmeticKind::Sub,
+            View::repeated(&square, 1),
+            View::repeated(&square, 1),
+            &mut out,
+        );
+        assert_eq!(out[0].to_i64(), Some(0));
+        assert_eq!(
+            big(ArithmeticKind::Pow, &[2, -3], &[100, 41]),
+            [wide(1 << 100), wide(-(3_i128.pow(41)))]
+        );
+        assert_eq!(
+            big(ArithmeticKind::FloorDiv, &[i64::MIN], &[-1]),
+            [wide(1_i128 << 63)]
+        );
+    }
+
+    /// Wherever the fast kernel answers, the exact one gives the same integers.
+    #[test]
+    fn the_fast_kernel_agrees_with_the_exact_one() {
+        use ArithmeticKind::*;
+        let samples = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1 << 32),
+            -7,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            7,
+            1 << 31,
+            1 << 32,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for &a in &samples {
+            for &b in &samples {
+                l.push(a);
+                r.push(b);
+            }
+        }
+        for op in [Add, Sub, Mul] {
+            for (a, b) in l.iter().zip(&r) {
+                if let Some(fast) = fast(op, &[*a], &[*b]) {
+                    assert_eq!(
+                        big(op, &[*a], &[*b]),
+                        [Int::small(fast[0])],
+                        "{op:?} {a} {b}"
+                    );
+                }
+            }
+        }
+        for (a, b) in l.iter().zip(&r).filter(|(_, b)| **b != 0) {
+            if let Some(fast) = fast(FloorDiv, &[*a], &[*b]) {
+                assert_eq!(
+                    big(FloorDiv, &[*a], &[*b]),
+                    [Int::small(fast[0])],
+                    "{a} // {b}"
+                );
+            }
+        }
+        for a in [-3, -2, -1, 0, 1, 2, 3, 7] {
+            for e in 0..70 {
+                if let Some(fast) = fast(Pow, &[a], &[e]) {
+                    assert_eq!(big(Pow, &[a], &[e]), [Int::small(fast[0])], "{a} ** {e}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -338,16 +514,12 @@ mod tests {
             (-1, i64::MIN, 0),
         ];
         let left: Vec<i64> = cases.iter().map(|&(a, _, _)| a).collect();
-        let right: Vec<_> = cases.iter().map(|&(_, b, _)| b).collect();
-        let expected: Vec<_> = cases.iter().map(|&(_, _, q)| q).collect();
-        let mut out = Vec::new();
-        zip_arithmetic(
-            ArithmeticKind::FloorDiv,
-            View::Slice(&left),
-            View::Slice(&right),
-            &mut out,
+        let right: Vec<i64> = cases.iter().map(|&(_, b, _)| b).collect();
+        let expected: Vec<i64> = cases.iter().map(|&(_, _, q)| q).collect();
+        assert_eq!(
+            fast(ArithmeticKind::FloorDiv, &left, &right),
+            Some(expected)
         );
-        assert_eq!(out, expected);
     }
 
     #[test]
@@ -357,8 +529,8 @@ mod tests {
                 if b == 0 {
                     continue;
                 }
-                let q = i128::from(a.floor_div(b));
-                let (a, b) = (i128::from(a), i128::from(b));
+                let q = fast(ArithmeticKind::FloorDiv, &[a], &[b]).expect("a small quotient")[0];
+                let (a, b, q) = (i128::from(a), i128::from(b), i128::from(q));
                 if b > 0 {
                     assert!(q * b <= a && a < (q + 1) * b, "{a} // {b} = {q}");
                 } else {
@@ -371,7 +543,7 @@ mod tests {
     #[test]
     fn floor_division_unsigned() {
         let mut out = Vec::new();
-        zip_arithmetic(
+        zip_uint_arithmetic(
             ArithmeticKind::FloorDiv,
             View::Slice(&[0_u64, 7, u64::MAX]),
             View::Slice(&[2, 2, 1]),
@@ -380,35 +552,63 @@ mod tests {
         assert_eq!(out, [0, 3, u64::MAX]);
     }
 
+    /// The difference of two `UInt`s is an `Int`, negative where the right is larger: machine
+    /// integers while every difference fits, and exact otherwise.
+    #[test]
+    fn a_uint_difference_is_an_int() {
+        let mut small = Vec::new();
+        assert!(zip_uint_difference(
+            View::Slice(&[3_u64, 10, 1 << 63]),
+            View::Slice(&[5, 4, 1]),
+            &mut small,
+        ));
+        assert_eq!(small, [-2, 6, i64::MAX]);
+        let (l, r) = ([3_u64, 0, u64::MAX], [5, u64::MAX, 0]);
+        let mut out = vec![9];
+        assert!(!zip_uint_difference(
+            View::Slice(&l),
+            View::Slice(&r),
+            &mut out
+        ));
+        assert_eq!(out, [9]);
+        let mut exact = Vec::new();
+        zip_big_uint_difference(View::Slice(&l), View::Slice(&r), &mut exact);
+        assert_eq!(
+            exact,
+            [Int::small(-2), -Int::from(u64::MAX), Int::from(u64::MAX)]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`UInt` overflow: a sum above u64::MAX")]
+    fn a_uint_sum_past_u64_panics() {
+        zip_uint_arithmetic(
+            ArithmeticKind::Add,
+            View::Slice(&[u64::MAX]),
+            View::Slice(&[1]),
+            &mut Vec::new(),
+        );
+    }
+
     #[test]
     #[should_panic(expected = "divide by zero")]
     fn floor_division_zero_divisor_panics() {
-        zip_arithmetic(
-            ArithmeticKind::FloorDiv,
-            View::Slice(&[1_i64]),
-            View::Slice(&[0]),
-            &mut Vec::new(),
-        );
+        fast(ArithmeticKind::FloorDiv, &[1], &[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "divide by zero")]
+    fn exact_floor_division_zero_divisor_panics() {
+        big(ArithmeticKind::FloorDiv, &[1], &[0]);
     }
 
     #[test]
     #[should_panic(expected = "divide by zero")]
     fn floor_division_unsigned_zero_divisor_panics() {
-        zip_arithmetic(
+        zip_uint_arithmetic(
             ArithmeticKind::FloorDiv,
             View::Slice(&[1_u64]),
             View::Slice(&[0]),
-            &mut Vec::new(),
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "divide with overflow")]
-    fn floor_division_unrepresentable_quotient_panics() {
-        zip_arithmetic(
-            ArithmeticKind::FloorDiv,
-            View::Slice(&[i64::MIN]),
-            View::Slice(&[-1]),
             &mut Vec::new(),
         );
     }

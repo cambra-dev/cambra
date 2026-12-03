@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn feed_target_resolves_to_defer_binder() {
         let inner = Expr::expr_stmt(
-            Expr::feed("d", Occurrence::mint(), Expr::lit(Lit::Int(1))),
+            Expr::feed("d", Occurrence::mint(), Expr::lit(Lit::int(1))),
             Expr::var("d"),
         );
         let expr = run(Expr::let_bind(
@@ -1121,7 +1121,7 @@ mod tests {
                 Expr::let_bind(
                     "b",
                     Occurrence::mint(),
-                    Expr::lit(Lit::Int(1)),
+                    Expr::lit(Lit::int(1)),
                     Expr::var("b"),
                 ),
                 Expr::let_bind(
@@ -1193,7 +1193,7 @@ mod tests {
         let expr = run(Expr::let_bind(
             "f",
             Occurrence::mint(),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
             Expr::letrec(
                 vec![
                     (
@@ -1277,6 +1277,6 @@ mod tests {
             Occurrence::mint(),
             crate::ccl::Annotation::new(ty, Occurrence::mint()),
         );
-        run(Expr::let_in(above, Expr::lit(Lit::Int(1)), expr));
+        run(Expr::let_in(above, Expr::lit(Lit::int(1)), expr));
     }
 }

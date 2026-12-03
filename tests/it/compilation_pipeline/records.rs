@@ -28,15 +28,15 @@ use super::helpers::*;
 #[timeout(Duration::from_secs(10))]
 #[case(
     "(x=1, y=2)",
-    make_record(&[("x", Value::Int(1)), ("y", Value::Int(2))])
+    make_record(&[("x", Value::int(1)), ("y", Value::int(2))])
 )]
 #[case(
     r#"(name="alice", age=30)"#,
-    make_record(&[("name", Value::String("alice".into())), ("age", Value::Int(30))])
+    make_record(&[("name", Value::String("alice".into())), ("age", Value::int(30))])
 )]
-#[case("(x=1, y=2).x", Value::Int(1))]
-#[case("(x=1, y=2).y", Value::Int(2))]
-#[case(r#"r = (name="bob", score=99); r.score"#, Value::Int(99))]
+#[case("(x=1, y=2).x", Value::int(1))]
+#[case("(x=1, y=2).y", Value::int(2))]
+#[case(r#"r = (name="bob", score=99); r.score"#, Value::int(99))]
 #[case(r#"r = (name="bob", score=99); r.name"#, Value::String("bob".into()))]
 fn test_records(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -58,7 +58,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc, k=10)
         (r.f)(r.k)
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
 #[case::field_bound_before_the_call(
     indoc! {"
@@ -68,9 +68,9 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         g = r.f
         g(r.k)
     "},
-    Value::Int(11),
+    Value::int(11),
 )]
-#[case::lambda_field(r"r = (f=\x -> x * 2,); (r.f)(21)", Value::Int(42))]
+#[case::lambda_field(r"r = (f=\x -> x * 2,); (r.f)(21)", Value::int(42))]
 #[case::multi_argument_field(
     indoc! {"
         def add(x, y):
@@ -78,7 +78,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=add,)
         (r.f)(3, 4)
     "},
-    Value::Int(7),
+    Value::int(7),
 )]
 #[case::field_capturing_a_binding(
     indoc! {"
@@ -88,7 +88,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=addk,)
         (r.f)(1)
     "},
-    Value::Int(101),
+    Value::int(101),
 )]
 #[case::record_passed_as_an_argument(
     indoc! {"
@@ -98,7 +98,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v) + m.k
         apply_to((f=inc, k=10), 1)
     "},
-    Value::Int(12),
+    Value::int(12),
 )]
 #[case::two_records_one_consumer(
     indoc! {"
@@ -110,7 +110,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v)
         apply_to((f=a,), 5) + apply_to((f=b,), 5)
     "},
-    Value::Int(56),
+    Value::int(56),
 )]
 #[case::generic_member(
     indoc! {"
@@ -120,7 +120,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.id)(1)
         apply_to((id=ident,))
     "},
-    Value::Int(1),
+    Value::int(1),
 )]
 #[case::lambda_in_a_record_argument(
     indoc! {r"
@@ -128,7 +128,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
             (m.f)(v)
         apply_to((f=\x -> x * 3,), 7)
     "},
-    Value::Int(21),
+    Value::int(21),
 )]
 #[case::nested_record(
     indoc! {"
@@ -137,7 +137,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (inner=(f=inc,), k=2)
         (r.inner.f)(r.k)
     "},
-    Value::Int(3),
+    Value::int(3),
 )]
 #[case::record_returned_by_a_call(
     indoc! {r"
@@ -146,7 +146,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         m = mk(5)
         (m.f)(m.n)
     "},
-    Value::Int(10),
+    Value::int(10),
 )]
 #[case::field_called_in_a_comprehension(
     indoc! {"
@@ -155,7 +155,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc,)
         sum([(r.f)(x) for x in [1, 2, 3]])
     "},
-    Value::Int(9),
+    Value::int(9),
 )]
 #[case::record_holding_a_function_and_a_collection(
     indoc! {"
@@ -164,7 +164,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         r = (f=inc, xs=[x * 2 for x in [1, 2, 3]])
         sum([(r.f)(x) for x in r.xs]) + sum(r.xs)
     "},
-    Value::Int(27),
+    Value::int(27),
 )]
 #[case::tuple_component(
     indoc! {"
@@ -173,7 +173,7 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
         t = (inc, 41)
         (t.0)(t.1)
     "},
-    Value::Int(42),
+    Value::int(42),
 )]
 fn test_record_field_call(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -204,9 +204,9 @@ fn a_mut_parameter_function_called_through_a_field_is_refused() {
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("(x=1 + 2, y=3 * 4)", make_record(&[("x", Value::Int(3)), ("y", Value::Int(12))]))]
-#[case(r#"r = (x=10, y=3); r.x - r.y"#, Value::Int(7))]
-#[case(r#"r = (x=10, y=3); r.x * r.y"#, Value::Int(30))]
+#[case("(x=1 + 2, y=3 * 4)", make_record(&[("x", Value::int(3)), ("y", Value::int(12))]))]
+#[case(r#"r = (x=10, y=3); r.x - r.y"#, Value::int(7))]
+#[case(r#"r = (x=10, y=3); r.x * r.y"#, Value::int(30))]
 fn test_records_computed(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -280,7 +280,7 @@ fn test_comp_filter_on_record_field() {
 fn test_aggregate_over_record_field() {
     check_scalar(
         r#"sum([r.score for r in [(score=10), (score=20), (score=30)]])"#,
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -350,14 +350,14 @@ fn test_datasource_named_record_join() {
             (
                 Value::UInt(0),
                 Value::Record(HashMap::from([
-                    ("id".into(), Value::Int(1)),
+                    ("id".into(), Value::int(1)),
                     ("label".into(), Value::String("a".into())),
                 ])),
             ),
             (
                 Value::UInt(1),
                 Value::Record(HashMap::from([
-                    ("id".into(), Value::Int(2)),
+                    ("id".into(), Value::int(2)),
                     ("label".into(), Value::String("b".into())),
                 ])),
             ),
@@ -372,14 +372,14 @@ fn test_datasource_named_record_join() {
             (
                 Value::UInt(0),
                 Value::Record(HashMap::from([
-                    ("id".into(), Value::Int(1)),
+                    ("id".into(), Value::int(1)),
                     ("label".into(), Value::String("x".into())),
                 ])),
             ),
             (
                 Value::UInt(1),
                 Value::Record(HashMap::from([
-                    ("id".into(), Value::Int(3)),
+                    ("id".into(), Value::int(3)),
                     ("label".into(), Value::String("y".into())),
                 ])),
             ),
@@ -463,7 +463,7 @@ fn test_datasource_named_record_join() {
 )]
 #[ignore = "UnionProducer cannot merge Tile::Record arms; needs record-width narrowing"]
 fn test_conditional_arms_at_different_record_widths(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 // ---------------------------------------------------------------------------
@@ -492,13 +492,13 @@ fn test_collection_component_of_a_product(#[case] code: &str, #[case] expected: 
 /// a projected collection component reads it as any other collection.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("r = (cash=10, lines=[1, 2, 3]); r.cash", Value::Int(10))]
-#[case("t = (10, [4, 5, 6]); t.0", Value::Int(10))]
-#[case("r = (cash=10, lines=[1, 2, 3]); sum(r.lines)", Value::Int(6))]
-#[case("t = (10, [4, 5, 6]); sum(t.1)", Value::Int(15))]
+#[case("r = (cash=10, lines=[1, 2, 3]); r.cash", Value::int(10))]
+#[case("t = (10, [4, 5, 6]); t.0", Value::int(10))]
+#[case("r = (cash=10, lines=[1, 2, 3]); sum(r.lines)", Value::int(6))]
+#[case("t = (10, [4, 5, 6]); sum(t.1)", Value::int(15))]
 #[case(
     "r = (n=1, inner=(k=2, deep=[7, 8])); sum(r.inner.deep)",
-    Value::Int(15)
+    Value::int(15)
 )]
 fn test_scalar_component_beside_a_collection(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -564,14 +564,14 @@ fn test_list_of_records_holding_collections() {
 /// table is built directly, with no iteration in between.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::record_comprehension("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); sum(r.xs)", Value::Int(12))]
+#[case::record_comprehension("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); sum(r.xs)", Value::int(12))]
 #[case::record_filtered(
     "r = (n=1, xs=[y for y in [1, 2, 3] if y > 2]); sum(r.xs)",
-    Value::Int(3)
+    Value::int(3)
 )]
-#[case::record_scalar_beside("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); r.n", Value::Int(1))]
-#[case::tuple_comprehension("t = ([y * 2 for y in [1, 2, 3]], 1); sum(t.0)", Value::Int(12))]
-#[case::tuple_filtered("t = ([y for y in [1, 2, 3] if y > 2], 1); sum(t.0)", Value::Int(3))]
+#[case::record_scalar_beside("r = (n=1, xs=[y * 2 for y in [1, 2, 3]]); r.n", Value::int(1))]
+#[case::tuple_comprehension("t = ([y * 2 for y in [1, 2, 3]], 1); sum(t.0)", Value::int(12))]
+#[case::tuple_filtered("t = ([y for y in [1, 2, 3] if y > 2], 1); sum(t.0)", Value::int(3))]
 fn test_computed_collection_component(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -584,8 +584,8 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 /// holding one compiles and leaves its siblings readable, bound by a `let` or not.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::record_field(r"r = (n=1, g=groupby([1, 1, 2], \x -> x)); r.n", Value::Int(1))]
-#[case::tuple_component(r"t = (groupby([1, 1, 2], \x -> x), 7); t.1", Value::Int(7))]
+#[case::record_field(r"r = (n=1, g=groupby([1, 1, 2], \x -> x)); r.n", Value::int(1))]
+#[case::tuple_component(r"t = (groupby([1, 1, 2], \x -> x), 7); t.1", Value::int(7))]
 // `g`'s discharge is the partition's lambda over `__gb_k`, typed `(__gb_k: K) |=> …`, and
 // composing a later substitution into a term that binds `__gb_k` applied it eagerly
 // (`Subst::then`), which the capture check refused. Nothing captures: `__gb_k` is not free
@@ -593,7 +593,7 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 // deferred composition is built only where an occurrence is filled, and none is here. An
 // `apply_expr` of that discharge under a `__gb_k` binder would still be refused, until the
 // walk scopes a type's binders.
-#[case::let_bound(r"g = groupby([1, 1, 2], \x -> x); t = (g, 7); t.1", Value::Int(7))]
+#[case::let_bound(r"g = groupby([1, 1, 2], \x -> x); t = (g, 7); t.1", Value::int(7))]
 fn a_partition_is_a_product_component_like_any_other(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -640,33 +640,33 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
 #[timeout(Duration::from_secs(10))]
 #[case::record(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z for z in r.xs if z < 4])",
-    Value::Int(6)
+    Value::int(6)
 )]
-#[case::tuple("t = ([1, 2, 3, 4], 1); sum([z for z in t.0 if z < 4])", Value::Int(6))]
+#[case::tuple("t = ([1, 2, 3, 4], 1); sum([z for z in t.0 if z < 4])", Value::int(6))]
 #[case::filtered_component(
     "r = (n=1, xs=[y for y in [1, 2, 3, 4] if y > 1]); sum([z for z in r.xs if z < 4])",
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case::filter_and_map(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z * 2 for z in r.xs if z < 4])",
-    Value::Int(12)
+    Value::int(12)
 )]
 #[case::nothing_survives(
     "r = (n=1, xs=[1, 2, 3]); sum([z for z in r.xs if z > 99])",
-    Value::Int(0)
+    Value::int(0)
 )]
 #[case::everything_survives(
     "r = (n=1, xs=[1, 2, 3]); sum([z for z in r.xs if z > 0])",
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case::nested_projection(
     "r = (a=(b=[1, 2, 3, 4])); sum([z for z in r.a.b if z < 3])",
-    Value::Int(3)
+    Value::int(3)
 )]
 // Two filters over one component: the projection is read at two different domains.
 #[case::two_filters(
     "r = (n=1, xs=[1, 2, 3, 4]); sum([z for z in r.xs if z < 4]) + sum([w for w in r.xs if w > 2])",
-    Value::Int(13)
+    Value::int(13)
 )]
 fn test_filter_over_a_projected_component(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -678,7 +678,7 @@ fn test_filter_over_a_projected_component(#[case] code: &str, #[case] expected: 
 fn a_per_element_record_holding_a_list_literal() {
     check_scalar(
         "xs = [1, 2]; ys = [(a=l, b=[1, 2]) for l in xs]; sum([y.a * sum(y.b) for y in ys])",
-        Value::Int(9),
+        Value::int(9),
     );
 }
 

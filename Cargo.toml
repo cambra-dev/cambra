@@ -89,6 +89,9 @@ percent-encoding = "2.3"
 # `tungstenite`'s `sha1` already brings in.
 sha2 = "0.11"
 hmac = "0.13"
+num-bigint = "0.5"
+num-integer = "0.1"
+num-traits = "0.2"
 
 # Line tables only: backtraces, profilers and line breakpoints keep `file.rs:line`,
 # and a debugger loses variables, arguments and types. Full debug info is ~80% of

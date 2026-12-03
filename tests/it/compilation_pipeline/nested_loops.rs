@@ -64,7 +64,7 @@ use super::helpers::*;
     18
 )]
 fn a_nested_loop_accumulates(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +112,7 @@ fn a_nested_loop_accumulates(#[case] program: &str, #[case] total: i64) {
     36
 )]
 fn nesting_is_unbounded(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -135,7 +135,7 @@ fn accumulators_at_two_depths_keep_their_own_domains() {
                     b += y
             a * 1000 + b
         "},
-        Value::Int(3090),
+        Value::int(3090),
     );
 }
 
@@ -154,7 +154,7 @@ fn jagged_inner_sources_range_over_each_rows_keys() {
                     total += x
             total
         "},
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -175,7 +175,7 @@ fn a_mutable_variable_may_be_introduced_between_the_loops() {
                 total += inner
             total
         "},
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -244,7 +244,7 @@ fn a_mutable_variable_may_be_introduced_between_the_loops() {
     60
 )]
 fn a_conditional_after_an_inner_loop(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A conditional on a loop's result in a comprehension's element, whose arms read the
@@ -296,7 +296,7 @@ fn a_conditional_after_an_inner_loop(#[case] program: &str, #[case] total: i64) 
     301
 )]
 fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A `match` in an inner loop's body. The scrutinee stands under both loops' positions, so
@@ -354,7 +354,7 @@ fn a_conditional_on_a_loop_in_a_comprehension_element(#[case] program: &str, #[c
     40
 )]
 fn a_match_in_an_inner_loop(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +433,7 @@ fn a_match_in_an_inner_loop(#[case] program: &str, #[case] total: i64) {
     20
 )]
 fn a_nested_loop_carries_any_write_law(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +501,7 @@ fn a_nested_loop_carries_any_write_law(#[case] program: &str, #[case] total: i64
     10202040
 )]
 fn a_nested_loop_composes_with_collections(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A concatenation as the inner source. Answers 90 once it compiles.
@@ -613,7 +613,7 @@ fn a_flat_loop_around_a_transaction_still_commits() {
                     t := t + y
             await_final(t)
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -636,7 +636,7 @@ fn a_nested_loop_inside_a_generator_yields_per_outer_row() {
                     yield total
             sum([v for v in g(0)])
         "},
-        Value::Int(90),
+        Value::int(90),
     );
 }
 
@@ -668,7 +668,7 @@ fn a_feed_inside_a_nest_taps_every_innermost_position() {
                     out << total
             sum([v for v in out])
         "},
-        Value::Int(140),
+        Value::int(140),
     );
 }
 
@@ -686,7 +686,7 @@ fn a_statement_may_follow_the_inner_loop() {
                 total += 1
             total
         "},
-        Value::Int(62),
+        Value::int(62),
     );
 }
 
@@ -739,7 +739,7 @@ fn a_write_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(26),
+        Value::int(26),
     );
 }
 
@@ -760,7 +760,7 @@ fn a_write_between_the_loops_survives_a_conditional_inner() {
                         total += y
             total
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -781,7 +781,7 @@ fn a_row_whose_inner_writes_nothing_keeps_its_seed() {
                         total += y
             total
         "},
-        Value::Int(22),
+        Value::int(22),
     );
 }
 
@@ -822,7 +822,7 @@ fn an_inner_source_with_no_positions_answers_from_the_seed(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// The same at **depth three**, where the innermost source runs nothing. The rule is the
@@ -860,7 +860,7 @@ fn an_empty_innermost_source_answers_from_the_seed_at_depth_three(
     #[case] program: &str,
     #[case] total: i64,
 ) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// Two nests in sequence, the first of which runs no inner position. The second is an
@@ -879,7 +879,7 @@ fn a_nest_that_runs_nothing_is_followed_by_one_that_runs() {
                     total += b
             total
         "},
-        Value::Int(60),
+        Value::int(60),
     );
 }
 
@@ -897,7 +897,7 @@ fn a_skipped_inner_loop_keeps_the_write_between_the_loops() {
                         total += y
             total
         "},
-        Value::Int(36),
+        Value::int(36),
     );
 }
 
@@ -915,7 +915,7 @@ fn a_filtered_inner_source_beside_a_write_between_the_loops() {
                     total += y
             total
         "},
-        Value::Int(210),
+        Value::int(210),
     );
 }
 
@@ -933,7 +933,7 @@ fn a_filtered_outer_source_with_a_conditional_inner_write() {
                         total += x * y
             total
         "},
-        Value::Int(25),
+        Value::int(25),
     );
 }
 
@@ -962,7 +962,7 @@ fn inner_loops_in_both_legs_of_a_conditional() {
                         total += y
             total
         "},
-        Value::Int(160),
+        Value::int(160),
     );
 }
 
@@ -983,7 +983,7 @@ fn a_branch_introduced_variable_is_accumulated_by_an_inner_loop() {
                     t += y
             t
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -999,7 +999,7 @@ fn a_filtered_outer_source() {
                     total += x * y
             total
         "},
-        Value::Int(150),
+        Value::int(150),
     );
 }
 
@@ -1026,7 +1026,7 @@ fn a_per_iteration_binding_read_by_the_inner_loop() {
                     total += a + y
             total
         "},
-        Value::Int(72),
+        Value::int(72),
     );
 }
 
@@ -1045,7 +1045,7 @@ fn a_loop_over_rows_whose_domains_read_their_position() {
                     total += x
             total
         "},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -1064,7 +1064,7 @@ fn a_correlated_filter_on_the_inner_source() {
                     total += y
             total
         "},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -1079,7 +1079,7 @@ fn a_tuple_element_in_the_inner_source() {
                     total += p.0 * x
             total
         "},
-        Value::Int(90),
+        Value::int(90),
     );
 }
 
@@ -1096,7 +1096,7 @@ fn a_tuple_accumulator_across_a_nest() {
                     acc := (acc.0 + y, acc.1 + 1)
             acc.0 * 100 + acc.1
         "},
-        Value::Int(6004),
+        Value::int(6004),
     );
 }
 
@@ -1175,7 +1175,7 @@ fn a_tuple_accumulator_across_a_nest() {
     272
 )]
 fn an_empty_source_at_any_level_answers_from_the_seed(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A per-iteration binding read **further in than it was made**, at every arrangement of
@@ -1239,7 +1239,7 @@ fn an_empty_source_at_any_level_answers_from_the_seed(#[case] program: &str, #[c
     72
 )]
 fn a_binding_is_lifted_into_the_iteration_that_reads_it(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A binding made in a loop body and read inside a comprehension nested in it. The binding
@@ -1278,7 +1278,7 @@ fn a_write_between_the_loops_runs_once_per_enclosing_row() {
                     total += y
             total
         "},
-        Value::Int(39),
+        Value::int(39),
     );
 }
 
@@ -1296,7 +1296,7 @@ fn a_guard_every_row_passes_leaves_the_nest_unchanged() {
                         total += y
             total
         "},
-        Value::Int(39),
+        Value::int(39),
     );
 }
 
@@ -1347,7 +1347,7 @@ fn an_inner_loop_may_write_a_variable_it_never_reads() {
                 t += y
             t
         "},
-        Value::Int(40),
+        Value::int(40),
     );
 }
 
@@ -1383,7 +1383,7 @@ fn an_inner_loop_may_write_a_variable_it_never_reads() {
     60
 )]
 fn an_inner_loop_inside_a_branch_sees_the_branch(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A seed of the inner loop reads a binding of the enclosing body: the seed runs over the
@@ -1418,7 +1418,7 @@ fn an_inner_loop_inside_a_branch_sees_the_branch(#[case] program: &str, #[case] 
     36
 )]
 fn an_inner_seed_reads_a_binding_of_the_enclosing_body(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A collection bound in the enclosing body and read inside the inner loop: the binding is
@@ -1435,7 +1435,7 @@ fn a_collection_bound_in_the_enclosing_body_is_read_inside_the_nest() {
                     total += sum(a) + y
             total
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1451,7 +1451,7 @@ fn a_write_between_the_loops_may_read_the_enclosing_binder() {
                     total += y
             total
         "},
-        Value::Int(63),
+        Value::int(63),
     );
 }
 
@@ -1468,7 +1468,7 @@ fn a_conditional_write_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(29),
+        Value::int(29),
     );
 }
 
@@ -1485,7 +1485,7 @@ fn a_conditional_value_written_between_the_loops_seeds_each_inner_run() {
                     total += y
             total
         "},
-        Value::Int(29),
+        Value::int(29),
     );
 }
 
@@ -1504,7 +1504,7 @@ fn a_seed_reading_a_chain_of_the_enclosing_body() {
                     x += j
             x
         "},
-        Value::Int(19),
+        Value::int(19),
     );
 }
 
@@ -1580,7 +1580,7 @@ fn a_conditional_write_between_the_loops_may_read_the_enclosing_binder() {
                     total += y
             total
         "},
-        Value::Int(95),
+        Value::int(95),
     );
 }
 
@@ -1598,7 +1598,7 @@ fn an_inner_seed_combines_the_carried_value_with_an_enclosing_binding() {
                     total += y * x
             total
         "},
-        Value::Int(52),
+        Value::int(52),
     );
 }
 
@@ -1661,7 +1661,7 @@ fn an_inner_seed_combines_the_carried_value_with_an_enclosing_binding() {
     s
 "}, 2063)]
 fn the_shapes_lowering_admits_run(#[case] program: &str, #[case] total: i64) {
-    check_scalar(program, Value::Int(total));
+    check_scalar(program, Value::int(total));
 }
 
 /// A feed-only loop nested in a mutation loop may filter by a match arm's binder around it, as
@@ -1838,6 +1838,6 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                     total += n
             total
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }

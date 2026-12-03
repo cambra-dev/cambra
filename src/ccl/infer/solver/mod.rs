@@ -292,7 +292,7 @@ pub(crate) mod test_helpers {
         let predicate = TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(marker)),
+            TypedExpr::lit(Lit::int(marker)),
         );
         Type::refined_one(base, Refinement::born(Rc::new(predicate)))
     }

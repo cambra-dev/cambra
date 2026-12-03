@@ -4276,8 +4276,8 @@ mod tests {
             TypeParam::declared_family("V", 1),
             vec![Rc::new(TypedExpr::var("n"))],
         ));
-        let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
-        let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
+        let sl = Subst::discharge("n", TypedExpr::lit(Lit::int(1)));
+        let sr = Subst::discharge("n", TypedExpr::lit(Lit::int(2)));
         for demand in [&family, &Type::Base(BaseType::Int)] {
             let error = constrain_go(
                 solver,
@@ -4306,8 +4306,8 @@ mod tests {
             TypeParam::declared_family("V", 1),
             vec![Rc::new(TypedExpr::var("n"))],
         ));
-        let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
-        let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
+        let sl = Subst::discharge("n", TypedExpr::lit(Lit::int(1)));
+        let sr = Subst::discharge("n", TypedExpr::lit(Lit::int(2)));
         let error =
             smt_undecided_is_mismatch(solver, SmtError::SolverReportedUnknown, &ty, &ty, &sl, &sr)
                 .expect_err("an unanswered query reports a solver failure");
@@ -4528,7 +4528,7 @@ mod tests {
         let pred = TypedExpr::binop(
             TypedExpr::var(Name::elem()).with_ty(prim(BaseType::UInt)),
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(n)).with_ty(prim(BaseType::Int)),
+            TypedExpr::lit(Lit::int(n)).with_ty(prim(BaseType::Int)),
         )
         .with_ty(prim(BaseType::Bool));
         Type::Refinement(
@@ -5010,7 +5010,7 @@ mod tests {
         let int = prim(BaseType::Int);
         let mut cache = ConstrainCache::new();
         let paths = [
-            Subst::discharge("n", TypedExpr::lit(Lit::Int(1))),
+            Subst::discharge("n", TypedExpr::lit(Lit::int(1))),
             Subst::rename("x", "y"),
         ];
         for path in &paths {
@@ -5947,7 +5947,7 @@ mod tests {
         let bound = Bound::with_subst(
             solver,
             Type::Infer(Rc::clone(result_var)),
-            Subst::discharge("x", TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge("x", TypedExpr::lit(Lit::int(0))),
         );
         gamma_var.bounds_mut(solver).lower_mut().push(bound);
 
@@ -6004,7 +6004,7 @@ mod tests {
         let bound = Bound::with_subst(
             solver,
             Type::Infer(Rc::clone(result_var)),
-            Subst::discharge("x", TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge("x", TypedExpr::lit(Lit::int(0))),
         );
         gamma_var.bounds_mut(solver).lower_mut().push(bound);
 
@@ -6061,7 +6061,7 @@ mod tests {
             let bound = Bound::with_subst(
                 solver,
                 r.clone(),
-                Subst::discharge("k", TypedExpr::lit(Lit::Int(lit))),
+                Subst::discharge("k", TypedExpr::lit(Lit::int(lit))),
             );
             av.bounds_mut(solver).lower_mut().push(bound);
             constrain_subtype(solver, &app, &v, &mut cache).expect("app <: V");
@@ -6097,7 +6097,7 @@ mod tests {
             TypedExpr::binop(
                 y,
                 BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::Add),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             )
         };
         let lo = Subst::discharge("k", capture());
@@ -6127,7 +6127,7 @@ mod tests {
                 TypedExpr::binop(
                     v,
                     BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::Add),
-                    TypedExpr::lit(Lit::Int(lit)),
+                    TypedExpr::lit(Lit::int(lit)),
                 ),
             )
         };

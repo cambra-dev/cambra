@@ -3,6 +3,8 @@
 //! enum, and projection keys.
 
 use smol_str::SmolStr;
+
+use crate::int::Int;
 use std::fmt;
 
 use crate::ccl::{AggregateKind, FieldKey, Label};
@@ -74,14 +76,21 @@ impl BaseType {
 /// an unrelated operator struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lit {
-    /// An integer constant.
-    Int(i64),
+    /// An integer constant, of any size.
+    Int(Int),
     /// A string constant.
     String(SmolStr),
     /// A boolean constant.
     Bool(bool),
     /// The unit (null/None) constant.
     Unit,
+}
+
+impl Lit {
+    /// The integer constant `n`.
+    pub fn int(n: impl Into<Int>) -> Lit {
+        Lit::Int(n.into())
+    }
 }
 
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].

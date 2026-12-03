@@ -2660,8 +2660,8 @@ mod tests {
         let (mut a, mut b) = (NodeId::PLACEHOLDER, NodeId::PLACEHOLDER);
         let table = recorded(|| {
             let _g = enter(named, "rw.build", Nature::Expansion);
-            a = Expr::lit(Lit::Int(1)).node_id();
-            b = Expr::lit(Lit::Int(2)).node_id();
+            a = Expr::lit(Lit::int(1)).node_id();
+            b = Expr::lit(Lit::int(2)).node_id();
         });
         assert_eq!(
             table.parents(a),
@@ -2701,12 +2701,12 @@ mod tests {
         );
         let table = recorded(|| {
             let _outer = enter(outer_named, "rw.outer", Nature::Expansion);
-            outer_pre = Expr::lit(Lit::Int(0)).node_id();
+            outer_pre = Expr::lit(Lit::int(0)).node_id();
             {
                 let _inner = enter(inner_named, "rw.inner", Nature::Expansion);
-                inner_id = Expr::lit(Lit::Int(1)).node_id();
+                inner_id = Expr::lit(Lit::int(1)).node_id();
             }
-            outer_post = Expr::lit(Lit::Int(2)).node_id();
+            outer_post = Expr::lit(Lit::int(2)).node_id();
         });
         assert_eq!(table.parents(inner_id), &[inner_named]);
         assert_eq!(table.parents(outer_pre), &[outer_named]);
@@ -2725,13 +2725,13 @@ mod tests {
         // clone it inside a copy-only recording — one that consumes nothing and
         // mints nothing of its own, so its whole output is the freshen pairs
         // `duplicate` reports through the `on_copy` hook.
-        let source = Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]);
+        let source = Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]);
         // The source's node ids are the origins each per-node row should name.
         let old_ids: HashSet<NodeId> = std::iter::once(source.node_id())
             .chain(source.child_exprs().iter().map(|c| c.node_id()))
             .collect();
 
-        let mut clone = Expr::lit(Lit::Int(0));
+        let mut clone = Expr::lit(Lit::int(0));
         let table = recorded(|| {
             let _g = copy_frame("dup");
             clone = source.duplicate();
@@ -2763,11 +2763,11 @@ mod tests {
         // A recording whose rewrite turns out to be a pure duplication (nothing
         // minted by hand, nothing fused) writes only the rows the clone reported,
         // none of them naming its named.
-        let source = Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]);
+        let source = Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]);
         // The named named is the node being rewritten, not the tree being
         // duplicated — the two are distinct at every real site.
         let named = NodeId::fresh();
-        let mut clone = Expr::lit(Lit::Int(0));
+        let mut clone = Expr::lit(Lit::int(0));
         let table = recorded(|| {
             let _g = enter(named, "wrap.freshen", Nature::Machinery);
             clone = source.duplicate();
@@ -2790,7 +2790,7 @@ mod tests {
         // an `Expr::new`. Those fire `on_copy`, whose origin is the *copied* node,
         // not the named node — so the copy channel stays independent of the
         // recording's own parentage rather than being folded into it.
-        let tree = Expr::tuple(vec![Expr::lit(Lit::Int(1))]);
+        let tree = Expr::tuple(vec![Expr::lit(Lit::int(1))]);
         let named = NodeId::fresh();
         let mut copy_root = NodeId::PLACEHOLDER;
         let table = recorded(|| {
@@ -2813,8 +2813,8 @@ mod tests {
         let table_session = TableSession::install();
         {
             // Construction and cloning with an empty stack capture nowhere.
-            let _e = Expr::lit(Lit::Int(1));
-            let x = Expr::lit(Lit::Int(2));
+            let _e = Expr::lit(Lit::int(1));
+            let x = Expr::lit(Lit::int(2));
             let _copy = x.duplicate();
         }
         assert_eq!(
@@ -2836,7 +2836,7 @@ mod tests {
         let table_session = TableSession::install();
         {
             let _g = enter(NodeId::fresh(), "rw", Nature::Expansion);
-            let _a = Expr::lit(Lit::Int(1));
+            let _a = Expr::lit(Lit::int(1));
         }
         assert_eq!(
             open_recording_depth(),
@@ -2856,7 +2856,7 @@ mod tests {
         let named = NodeId::fresh();
         {
             let _g = enter(named, "rw.build", Nature::Machinery);
-            let _ = Expr::lit(Lit::Int(1));
+            let _ = Expr::lit(Lit::int(1));
         }
         assert_eq!(open_recording_depth(), 0, "guard still pops cleanly");
     }
@@ -2866,7 +2866,7 @@ mod tests {
         assert_eq!(open_recording_depth(), 0, "clean precondition");
         let result = std::panic::catch_unwind(|| {
             let _g = enter(NodeId::fresh(), "boom", Nature::Expansion);
-            let _a = Expr::lit(Lit::Int(1));
+            let _a = Expr::lit(Lit::int(1));
             panic!("deliberate panic inside an open recording");
         });
         assert!(result.is_err(), "the panic propagated");
@@ -2881,7 +2881,7 @@ mod tests {
         let mut a = NodeId::PLACEHOLDER;
         let table = recorded(|| {
             let _g = enter(named, "rw", Nature::Expansion);
-            a = Expr::lit(Lit::Int(7)).node_id();
+            a = Expr::lit(Lit::int(7)).node_id();
         });
         assert_eq!(table.parents(a), &[named]);
     }
@@ -2901,7 +2901,7 @@ mod tests {
             // A real mint alongside it, so something is recorded at all: a
             // recording that captures nothing is a preserve and stays silent,
             // which would make "the Default was not captured" vacuously true.
-            kept = Expr::lit(Lit::Int(3)).node_id();
+            kept = Expr::lit(Lit::int(3)).node_id();
         });
 
         assert_eq!(d1, NodeId::PLACEHOLDER, "Default mints the sentinel");
@@ -2924,7 +2924,7 @@ mod tests {
         let table = recorded(|| {
             let g = enter(named, "rw.fuse", Nature::Machinery);
             g.also_consumes(fused);
-            product = Expr::lit(Lit::Int(1)).node_id();
+            product = Expr::lit(Lit::int(1)).node_id();
         });
         assert_eq!(
             table.parents(product),
@@ -2940,7 +2940,7 @@ mod tests {
         let table = recorded(|| {
             let g = enter(named, "rw.blamed", Nature::Machinery);
             g.blame(&[blamed]);
-            product = Expr::lit(Lit::Int(1)).node_id();
+            product = Expr::lit(Lit::int(1)).node_id();
         });
         assert_eq!(table.parents(product), &[named], "blame is not a parent");
         assert_eq!(table.blame(product), &[blamed], "and a parent is not blame");
@@ -2951,7 +2951,7 @@ mod tests {
         // A rule that inspects and declines. No mint, no copy, id unchanged:
         // the *preserve*, and it must not cost a row — this is what lets a phase
         // open a recording on every rewrite *attempt* rather than every firing.
-        let e = Expr::lit(Lit::Int(1));
+        let e = Expr::lit(Lit::int(1));
         let table = recorded(|| {
             let _g = enter(e.node_id(), "rw.noop", Nature::Machinery);
         });
@@ -2963,11 +2963,11 @@ mod tests {
         // `simplify`'s `*op = BinOpKind::Concat` shape: the node's *value*
         // changes, its identity does not. A preserve, and correctly silent —
         // the node's provenance is the self-edge it already had.
-        let mut e = Expr::lit(Lit::Int(1));
+        let mut e = Expr::lit(Lit::int(1));
         let id = e.node_id();
         let table = recorded(|| {
             let _g = enter(id, "rw.in_place", Nature::Machinery);
-            e.node = TypedExprNode::Lit(Lit::Int(2));
+            e.node = TypedExprNode::Lit(Lit::int(2));
         });
         assert_eq!(e.node_id(), id);
         assert_eq!(table.len(), 0);
@@ -2983,12 +2983,12 @@ mod tests {
     fn an_end_to_end_recording_feeds_the_fold() {
         // Record a real rewrite, then fold the rows and check
         // the resulting relation and attribution.
-        let a = Expr::lit(Lit::Int(1));
+        let a = Expr::lit(Lit::int(1));
         let a_id = a.node_id();
         let mut out_id = NodeId::PLACEHOLDER;
         let table = recorded(|| {
             let _g = enter(a_id, "rw.replace", Nature::Expansion);
-            out_id = Expr::lit(Lit::Int(2)).node_id();
+            out_id = Expr::lit(Lit::int(2)).node_id();
         });
 
         let (map, proj, _deaths, leaks) = fold(
@@ -3026,7 +3026,7 @@ mod tests {
             let _g = enter(origin, "test.template", Nature::Machinery);
             // Birth the template inside the recording (a mint captured as a
             // birth).
-            let template = Expr::lit(Lit::Int(0));
+            let template = Expr::lit(Lit::int(0));
             t = template.node_id();
             // Copy it twice — one freshened clone per read site.
             let r1 = template.duplicate();
@@ -3076,7 +3076,7 @@ mod tests {
         let mut wrapper = NodeId::PLACEHOLDER;
         let table = recorded(|| {
             let _g = enter(named, "rw.wrap", Nature::Machinery);
-            wrapper = Expr::lit(Lit::Int(0)).node_id();
+            wrapper = Expr::lit(Lit::int(0)).node_id();
         });
         let (map, _proj, _deaths, leaks) = fold(
             &table,
@@ -3105,7 +3105,7 @@ mod tests {
             let mut born = NodeId::PLACEHOLDER;
             let table = recorded(|| {
                 let _g = enter(named, "rw.maybe_drop", Nature::Expansion);
-                born = Expr::lit(Lit::Int(1)).node_id();
+                born = Expr::lit(Lit::int(1)).node_id();
             });
             (named, born, table)
         };

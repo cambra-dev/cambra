@@ -743,7 +743,7 @@ pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<TypedExpr>> {
 /// on a literal carrying what it is.
 #[cfg(test)]
 pub(crate) fn int_lit_ty(n: i64) -> Type {
-    lit_singleton(&Lit::Int(n))
+    lit_singleton(&Lit::int(n))
 }
 
 /// Test shorthand for a string literal's type — see [`int_lit_ty`].
@@ -2037,7 +2037,7 @@ pub(crate) mod test_helpers {
     use crate::ccl::{Name, TypedExprNode};
 
     pub(crate) fn lit_int(n: i64) -> TypedExpr {
-        TypedExpr::new(TypedExprNode::Lit(Lit::Int(n)))
+        TypedExpr::new(TypedExprNode::Lit(Lit::int(n)))
     }
 
     pub(crate) fn lit_string(s: &str) -> TypedExpr {

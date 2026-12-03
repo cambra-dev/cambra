@@ -1274,7 +1274,7 @@ impl MapResultToConstProducer {
         //
         // This is one half of a single invariant — "never fabricate a position from a
         // not-yet-converged sibling read." The other half is the co-presence truncate in
-        // `binop::zip_arithmetic`/`zip_concat`: a binop over a lagging operand combines only
+        // `binop::apply_binop_views`: a binop over a lagging operand combines only
         // the common prefix instead of returning the longer side's tail. Keep the two in step.
         //
         // A **collection** constant fabricates nothing by streaming: it states which of its
@@ -1839,7 +1839,7 @@ mod nested_projection_tests {
         assert_conforms_beneath(|| {
             Arc::new(MapResultToConst::new_at(
                 spy(),
-                Arc::new(Constant::new(Value::Int(7), int())),
+                Arc::new(Constant::new(Value::int(7), int())),
                 MapResultToConstMode::Replace,
                 CurryLevel::new(2),
             ))
@@ -1851,7 +1851,7 @@ mod nested_projection_tests {
         use crate::interpreter::tile_operators::test_helpers::ints_by_position;
         let tiling = Tiling::data_function(Extent::uint_range(2), Tiling::cells(int()));
         let map = Arc::new(MapResultToConst::new_at(
-            Arc::new(Constant::new(Value::Int(1), int())),
+            Arc::new(Constant::new(Value::int(1), int())),
             Arc::new(Constant::collection(
                 ints_by_position(&[7, 8], true),
                 tiling.clone(),
@@ -2006,8 +2006,8 @@ mod tests {
                 (
                     Value::UInt(9),
                     Value::Function(vec![FuncBinding {
-                        input: Value::Int(17),
-                        output: Value::Int(55),
+                        input: Value::int(17),
+                        output: Value::int(55),
                     }]),
                 )
             });
@@ -2979,7 +2979,7 @@ mod tests {
         );
         let operator = Arc::new(MapResultToConst::new_at(
             Arc::new(Constant::collection(groups.clone(), in_tiling.clone())),
-            Arc::new(Constant::new(Value::Int(7), int())),
+            Arc::new(Constant::new(Value::int(7), int())),
             MapResultToConstMode::Replace,
             CurryLevel::new(1),
         ));
@@ -3829,7 +3829,7 @@ mod projection_tests {
 
     fn groups_one_and_three() -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::Int(1)).union(&Predicate::point(Value::Int(3))),
+            Predicate::point(Value::int(1)).union(&Predicate::point(Value::int(3))),
         ))
     }
 
@@ -4023,7 +4023,7 @@ mod source_projection_tests {
             .unwrap_or_else(PoisonError::into_inner)
             .add_data(
                 &(0..ROWS)
-                    .map(|i| (Value::UInt(i), Value::Int(10 * (i as i64 + 1))))
+                    .map(|i| (Value::UInt(i), Value::int(10 * (i as i64 + 1))))
                     .collect::<Vec<_>>(),
             );
         let positions = Tile::data_function(

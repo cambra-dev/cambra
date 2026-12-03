@@ -360,7 +360,7 @@ mod tests {
         else {
             panic!("a collection's release names its keys")
         };
-        assert!(released.contains(&Value::Int(2)), "{released:?}");
+        assert!(released.contains(&Value::int(2)), "{released:?}");
     }
 
     /// A sink that keeps each tile it is handed.
@@ -406,7 +406,7 @@ mod tests {
     }
 
     fn through(key: i64) -> Predicate {
-        Predicate::at_or_below(Value::Int(key))
+        Predicate::at_or_below(Value::int(key))
     }
 
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and

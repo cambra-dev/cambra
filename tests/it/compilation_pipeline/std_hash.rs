@@ -26,10 +26,10 @@ fn check(expr: &str, expected: Value) {
         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     ))
 )]
-#[case::sha256_int(r#"hash::sha256_int("héllo")"#, Value::Int(4343819824053979717))]
+#[case::sha256_int(r#"hash::sha256_int("héllo")"#, Value::int(4343819824053979717))]
 #[case::per_element(
     r#"sum([hash::sha256_int(s) // 4611686018427387904 for s in ["", "abc", "héllo"]])"#,
-    Value::Int(1)
+    Value::int(1)
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_hash_function_answers(#[case] expr: &str, #[case] expected: Value) {

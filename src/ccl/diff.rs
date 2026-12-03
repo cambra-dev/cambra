@@ -1268,7 +1268,7 @@ mod tests {
         TypedExpr::var(name)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn str_lit(s: &str) -> TypedExpr {
         TypedExpr::lit(Lit::String(s.into()))
@@ -1401,11 +1401,11 @@ mod tests {
         assert_eq!(lit_updates.len(), 1, "exactly one literal changed");
         assert!(matches!(
             lit_updates[0].0.node,
-            TypedExprNode::Lit(Lit::Int(1))
+            TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1
         ));
         assert!(matches!(
             lit_updates[0].1.node,
-            TypedExprNode::Lit(Lit::Int(2))
+            TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2
         ));
         // An unchanged `x + 1` (and its operands) survive as shared.
         assert!(
@@ -1527,17 +1527,16 @@ mod tests {
         assert_eq!(r.moved().count(), 0, "nothing actually moved");
         assert!(
             r.updated().any(|m| {
-                matches!(m.src.node, TypedExprNode::Lit(Lit::Int(0)))
-                    && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(1)))
+                matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 0)
+                    && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)
             }),
             "the guard threshold reads as one in-place update",
         );
         // The tuple's own `1` kept its slot rather than being reused elsewhere.
-        assert!(
-            r.shared()
-                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))
-                    && m.placement == Placement::InPlace),
-        );
+        assert!(r.shared().any(
+            |m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)
+                && m.placement == Placement::InPlace
+        ),);
     }
 
     #[test]
@@ -1554,8 +1553,8 @@ mod tests {
         let r = diff(&some1, &some2);
         assert!(r.deleted.is_empty() && r.new.is_empty(), "{r:?}");
         assert!(r.updated().any(|m| {
-            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))
-                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(2)))
+            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)
+                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2)
         }));
 
         // Same one level down, where the ctor is not itself a root: the tuple
@@ -1570,8 +1569,8 @@ mod tests {
         let r = diff(&n1, &n2);
         assert!(r.deleted.is_empty() && r.new.is_empty(), "{r:?}");
         assert!(r.updated().any(|m| {
-            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))
-                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(2)))
+            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)
+                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2)
         }));
 
         // Tag change `Some -> None`: the payload `1` stays shared and seeds
@@ -1581,7 +1580,7 @@ mod tests {
         let r = diff(&some1, &none1);
         assert!(
             r.shared()
-                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))),
+                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)),
             "the unchanged payload stays shared",
         );
         assert!(
@@ -1709,16 +1708,16 @@ mod tests {
         assert_eq!(lit_updates.len(), 1, "exactly one literal changed");
         assert!(matches!(
             lit_updates[0].src.node,
-            TypedExprNode::Lit(Lit::Int(2))
+            TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2
         ));
         assert!(matches!(
             lit_updates[0].dst.node,
-            TypedExprNode::Lit(Lit::Int(3))
+            TypedExprNode::Lit(Lit::Int(ref n)) if *n == 3
         ));
         // The unchanged `x = 1` binding value survives as shared.
         assert!(
             r.shared()
-                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))),
+                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)),
             "the unchanged literal 1 should be shared",
         );
     }
@@ -1754,7 +1753,7 @@ mod tests {
         // The pre-existing `a = 1` value is still recognized.
         assert!(
             r.shared()
-                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1)))),
+                .any(|m| matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)),
         );
     }
 
@@ -1955,8 +1954,8 @@ mod tests {
         let Divergence::Changed(m) = dv[0] else {
             panic!("expected a content change, got {:?}", dv[0])
         };
-        assert!(matches!(m.src.node, TypedExprNode::Lit(Lit::Int(1))));
-        assert!(matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(99))));
+        assert!(matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1));
+        assert!(matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 99));
     }
 
     #[test]
@@ -2120,8 +2119,8 @@ mod tests {
         let r = diff(&v1, &v2);
         assert!(
             r.updated().any(|m| {
-                matches!(m.src.node, TypedExprNode::Lit(Lit::Int(18)))
-                    && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(21)))
+                matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 18)
+                    && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 21)
             }),
             "the threshold change should read as one in-place update: {r:?}",
         );
@@ -2158,8 +2157,8 @@ mod tests {
         );
         let r = diff(&e1, &e2);
         assert!(r.updated().any(|m| {
-            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(2)))
-                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(3)))
+            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2)
+                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 3)
         }));
 
         // Editing the guard threshold localizes to that literal.
@@ -2172,8 +2171,8 @@ mod tests {
         );
         let r = diff(&g1, &g2);
         assert!(r.updated().any(|m| {
-            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(0)))
-                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(1)))
+            matches!(m.src.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 0)
+                && matches!(m.dst.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1)
         }));
     }
 
@@ -2690,8 +2689,14 @@ mod tests {
         let Divergence::Changed(m) = dv[0] else {
             panic!("expected a content change, got {:?}", dv[0])
         };
-        assert!(matches!(m.src.node, N::Lit(Lit::Int(7))), "{dv:?}");
-        assert!(matches!(m.dst.node, N::Lit(Lit::Int(8))), "{dv:?}");
+        assert!(
+            matches!(m.src.node, N::Lit(Lit::Int(ref n)) if *n == 7),
+            "{dv:?}"
+        );
+        assert!(
+            matches!(m.dst.node, N::Lit(Lit::Int(ref n)) if *n == 8),
+            "{dv:?}"
+        );
     }
 
     #[test]
@@ -2716,8 +2721,14 @@ mod tests {
         let Divergence::Changed(m) = dv[0] else {
             panic!("expected a content change, got {:?}", dv[0])
         };
-        assert!(matches!(m.src.node, N::Lit(Lit::Int(1))), "{dv:?}");
-        assert!(matches!(m.dst.node, N::Lit(Lit::Int(2))), "{dv:?}");
+        assert!(
+            matches!(m.src.node, N::Lit(Lit::Int(ref n)) if *n == 1),
+            "{dv:?}"
+        );
+        assert!(
+            matches!(m.dst.node, N::Lit(Lit::Int(ref n)) if *n == 2),
+            "{dv:?}"
+        );
     }
 
     #[test]

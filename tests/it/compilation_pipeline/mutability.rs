@@ -610,7 +610,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
             n
         case `err(e):
             e
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::loop_written(indoc! {"
     st := `ok(0)
     for i in [1, 2, 3]:
@@ -621,7 +621,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
             n
         case `err(e):
             e
-"}, Value::Int(2))]
+"}, Value::int(2))]
 #[case::loop_written_unread(indoc! {"
     o: Feed(_)
     st := `ok(0)
@@ -630,7 +630,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
         if i == 2:
             st := `err(i)
     sum(o)
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::body_introduced(indoc! {"
     t := 0
     for i in [1, 2]:
@@ -644,13 +644,13 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
             case `err(e):
                 t := t + e
     t
-"}, Value::Int(40))]
+"}, Value::int(40))]
 #[case::ints(indoc! {"
     x := 1
     for i in [1, 2, 3]:
         x := i * 10
     x
-"}, Value::Int(30))]
+"}, Value::int(30))]
 #[case::transactional(indoc! {"
     st: Mut(_, Txn) := `ok(0)
     for r in [10, 20]:
@@ -662,7 +662,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
             n
         case `err(e):
             e
-"}, Value::Int(20))]
+"}, Value::int(20))]
 #[case::transactional_unread(indoc! {"
     o: Feed(_)
     st: Mut(_, Txn) := `ok(0)
@@ -672,7 +672,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
             if r == 20:
                 st := `err(r)
     sum(o)
-"}, Value::Int(30))]
+"}, Value::int(30))]
 fn a_mutable_variable_holds_the_join_of_its_writes(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -834,7 +834,7 @@ fn mut_annotation_with_non_txn_domain_rejected() {
     t
 "#})]
 fn a_mutable_variable_introduced_inside_a_loop_accumulates_over_the_iteration(#[case] code: &str) {
-    check_scalar(code, Value::Int(6));
+    check_scalar(code, Value::int(6));
 }
 
 /// The introduction is scoped to the block that writes it, so an `if` branch introduces
@@ -906,7 +906,7 @@ fn a_mutable_variable_introduced_inside_a_branch_is_scoped_to_it(
     #[case] code: &str,
     #[case] total: i64,
 ) {
-    check_scalar(code, Value::Int(total));
+    check_scalar(code, Value::int(total));
 }
 
 /// `x: Mut(V) = init` is rejected for its **operator**, in a loop body as anywhere else:
@@ -1026,7 +1026,7 @@ fn the_exact_mut_spelling_the_diagnostic_names_compiles() {
             y += 5
             y
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1100,7 +1100,7 @@ fn per_iteration_value_binding_inside_a_loop_is_allowed() {
                 t += y
             t
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1159,7 +1159,7 @@ fn plain_assignment_off_a_mutable_is_a_value_read() {
             b = a
             b
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1235,7 +1235,7 @@ fn an_equal_width_mut_parameter_still_accepts_a_mut_var() {
                 bump(&x)
             x
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1367,7 +1367,7 @@ fn a_function_reads_a_captured_mut_as_a_value() {
         f = \z -> x
         f(0)
     "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -1423,7 +1423,7 @@ fn a_function_reads_a_captured_mut_as_a_value() {
     total([1, 2, 3])
 "#}, 6)]
 fn a_function_tail_reads_a_place_value(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// The complement, and why the rule cannot simply refuse to deref a tail: a program
@@ -1440,7 +1440,7 @@ fn a_programs_tail_read_of_its_accumulator_is_a_value() {
             y = 1
             x
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1522,7 +1522,7 @@ fn mut_registry_does_not_leak_into_a_shadowing_param() {
                 n = n + 1
                 n
             h(10)"#},
-        Value::Int(11),
+        Value::int(11),
     );
 }
 #[test]
@@ -1534,7 +1534,7 @@ fn mut_collection_as_for_source_derefs() {
             for i in xs:
                 total := total + i
             total"#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 // Multi-parameter borrowing call: a `Mut` parameter alongside a plain one is
@@ -1550,7 +1550,7 @@ fn multi_param_borrow_assign_works() {
             cnt: Mut(Int) := 0
             add_to(&cnt, 5)
             cnt"#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 #[test]
@@ -1562,7 +1562,7 @@ fn multi_param_borrow_augassign_works() {
             cnt: Mut(Int) := 0
             f(&cnt, 7)
             cnt"#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 #[test]
@@ -1589,7 +1589,7 @@ fn nonmut_param_reads_mut_arg_current_value() {
             def g(a: Int):
                 a + 1
             g(cnt)"#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 // The enforced annotation has force even when the argument is a mutable
@@ -1633,7 +1633,7 @@ fn single_param_borrow_still_works() {
                 c := c + 1
             bump(&cnt)
             cnt"#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 // Regression: a writer that borrows its parameter and computes an *intermediate* binding
@@ -1652,7 +1652,7 @@ fn borrowing_writer_with_intermediate_value_position() {
             cnt: Mut(Int) := 0
             y = f(&cnt)
             cnt"#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 #[test]
@@ -1666,7 +1666,7 @@ fn borrowing_writer_with_intermediate_in_loop() {
             for i in [1, 2, 3]:
                 y = f(&cnt)
             cnt"#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 // The writer applied as a *bare statement* (not `y = …`) with several
@@ -1684,7 +1684,7 @@ fn borrowing_writer_with_intermediates_bare_statement_loop() {
             for i in [1, 2, 3]:
                 f(&cnt)
             cnt"#},
-        Value::Int(33),
+        Value::int(33),
     );
 }
 /// A bare `_` declares nothing, so `b: _ = a` is exactly `b = a`: a value read,
@@ -1700,7 +1700,7 @@ fn wildcard_annotated_copy_of_a_mutable_is_a_value_read() {
             b: _ = a
             b
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
     expect_place_error(
         indoc! {r#"
@@ -1719,7 +1719,7 @@ fn typed_deref_copy_of_mut_still_works() {
             a: Mut(Int) := 5
             b: Int = a
             b"#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1739,7 +1739,7 @@ fn deref_copy_snapshots_the_value_at_its_position() {
             y: Int = x
             x += 4
             y"#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1754,7 +1754,7 @@ fn mutable_reads_are_positional() {
             x += 4
             y: Int = x
             y"#},
-        Value::Int(5),
+        Value::int(5),
     );
     check_scalar(
         indoc::indoc! {r#"
@@ -1762,7 +1762,7 @@ fn mutable_reads_are_positional() {
             y: Int = x
             x += 4
             x"#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1779,7 +1779,7 @@ fn deref_copy_is_a_value_not_a_mutable_alias() {
             y: Int = x
             z = y
             z"#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1828,7 +1828,7 @@ fn deref_copy_is_a_value_not_a_mutable_alias() {
     inc(x)
 "#})]
 fn a_mut_var_passed_to_a_value_parameter_reads_its_value(#[case] code: &str) {
-    check_scalar(code, Value::Int(5));
+    check_scalar(code, Value::int(5));
 }
 
 /// The same read from *inside* the loop that writes the mutable variable — the combination the
@@ -1846,7 +1846,7 @@ fn a_mut_var_read_through_a_udf_inside_its_own_loop() {
                 x += id(x)
             x
         "#},
-        Value::Int(40),
+        Value::int(40),
     );
 }
 
@@ -1874,7 +1874,7 @@ fn genuine_mutable_still_accumulates() {
             for i in [1, 2, 3]:
                 x += i
             x"#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1895,7 +1895,7 @@ fn non_mut_redef_shadows_mut_param_fn_lowers_tupled() {
             def f(a, b):
                 a + b
             f(10, 20)"#},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -1920,7 +1920,7 @@ fn nested_mut_param_fn_does_not_leak_to_outer_same_named_call() {
                 bump(&y)
                 y + z
             r + outer(100)"#},
-        Value::Int(108),
+        Value::int(108),
     );
 }
 
@@ -1970,14 +1970,14 @@ fn trailing_hidden_writer_loop_compiles() {
     acc := (0, 0)
     for i in [1, 2, 3]:
         acc := (i, i)
-    acc"#}, make_tuple(&[Value::Int(3), Value::Int(3)]))]
+    acc"#}, make_tuple(&[Value::int(3), Value::int(3)]))]
 // Read-your-writes across both fields: acc.0 = 0+1+2+3 = 6, acc.1 = 10+1+2+3 = 16.
 #[case(indoc::indoc! {r#"
 
     acc := (0, 10)
     for i in [1, 2, 3]:
         acc := (acc.0 + i, acc.1 + i)
-    acc"#}, make_tuple(&[Value::Int(6), Value::Int(16)]))]
+    acc"#}, make_tuple(&[Value::int(6), Value::int(16)]))]
 // Single-arm conditional write to a tuple: fires at i>1 → final (3, 3).
 #[case(indoc::indoc! {r#"
 
@@ -1985,7 +1985,7 @@ fn trailing_hidden_writer_loop_compiles() {
     for i in [1, 2, 3]:
         if i > 1:
             acc := (i, i)
-    acc"#}, make_tuple(&[Value::Int(3), Value::Int(3)]))]
+    acc"#}, make_tuple(&[Value::int(3), Value::int(3)]))]
 // if/else both arms write different tuples: i=3 → i>2 arm → (3, 30).
 #[case(indoc::indoc! {r#"
 
@@ -1995,7 +1995,7 @@ fn trailing_hidden_writer_loop_compiles() {
             acc := (i, i * 10)
         else:
             acc := (i, i)
-    acc"#}, make_tuple(&[Value::Int(3), Value::Int(30)]))]
+    acc"#}, make_tuple(&[Value::int(3), Value::int(30)]))]
 // Trailing carries: writes at i<3 (1,2), carries at 3,4,5 → final (2, 2).
 #[case(indoc::indoc! {r#"
 
@@ -2003,28 +2003,28 @@ fn trailing_hidden_writer_loop_compiles() {
     for i in [1, 2, 3, 4, 5]:
         if i < 3:
             acc := (i, i)
-    acc"#}, make_tuple(&[Value::Int(2), Value::Int(2)]))]
+    acc"#}, make_tuple(&[Value::int(2), Value::int(2)]))]
 // Heterogeneous tuple (Int, String).
 #[case(indoc::indoc! {r#"
 
     acc := (0, "a")
     for i in [1, 2]:
         acc := (i, "b")
-    acc"#}, make_tuple(&[Value::Int(2), Value::String("b".into())]))]
+    acc"#}, make_tuple(&[Value::int(2), Value::String("b".into())]))]
 // Three-tuple.
 #[case(indoc::indoc! {r#"
 
     acc := (0, 0, 0)
     for i in [1, 2, 3]:
         acc := (i, i * 2, i * 3)
-    acc"#}, make_tuple(&[Value::Int(3), Value::Int(6), Value::Int(9)]))]
+    acc"#}, make_tuple(&[Value::int(3), Value::int(6), Value::int(9)]))]
 // Named record mutable variable.
 #[case(indoc::indoc! {r#"
 
     acc := (x=0, y=0)
     for i in [1, 2, 3]:
         acc := (x=i, y=i + i)
-    acc"#}, make_record(&[("x", Value::Int(3)), ("y", Value::Int(6))]))]
+    acc"#}, make_record(&[("x", Value::int(3)), ("y", Value::int(6))]))]
 fn test_compound_mut_var(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2039,7 +2039,7 @@ fn test_compound_mut_var_field_read() {
             for i in [1, 2, 3]:
                 acc := (acc.0 + i, acc.1)
             acc.0"#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -2054,7 +2054,7 @@ fn test_compound_mut_var_nested() {
             for i in [1, 2]:
                 acc := ((i, i), i)
             acc"#},
-        make_tuple(&[make_tuple(&[Value::Int(2), Value::Int(2)]), Value::Int(2)]),
+        make_tuple(&[make_tuple(&[Value::int(2), Value::int(2)]), Value::int(2)]),
     );
 }
 
@@ -2116,7 +2116,7 @@ fn test_compound_mut_var_nested() {
     13142324
 )]
 fn a_mut_loop_over_a_product_domain_runs_in_pair_order(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A `Lambda` param may still bind a mutable variable — that is a borrowed parameter, where
@@ -2134,7 +2134,7 @@ fn a_mut_param_still_binds_a_mut_var() {
             bump(&x)
             x
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -2164,7 +2164,7 @@ fn a_declared_curried_parameter_still_accepts_its_own_type() {
             f(3, &total)
             total
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -2185,7 +2185,7 @@ fn a_curried_parameter_annotation_may_name_a_parameter_to_its_left() {
             f(1, 5, &total)
             total
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
     // The same call with the refinement violated. `Int@1` entails neither
     // `__elem >= 5` structurally nor semantically, and the diagnostic states the
@@ -2278,7 +2278,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
             else:
                 0
         yield t
-    acc"}, Value::Int(5))]
+    acc"}, Value::int(5))]
 // The branch's value reads the write, so the two must be ordered: the write is
 // lifted onto the branch's spine ahead of the value it binds.
 #[case(indoc! {"
@@ -2290,7 +2290,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
             else:
                 0
         yield t
-    acc"}, Value::Int(5))]
+    acc"}, Value::int(5))]
 // Both arms write, so neither is the carry: the writer decision commits at
 // every position and the values differ per path.
 #[case(indoc! {"
@@ -2303,7 +2303,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
                 acc += 100
                 0
         yield t
-    acc"}, Value::Int(105))]
+    acc"}, Value::int(105))]
 #[case(indoc! {"
     acc := 0
     for i in [1, 2, 3]:
@@ -2313,7 +2313,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
             else:
                 0
         yield t
-    acc"}, Value::Int(3))]
+    acc"}, Value::int(3))]
 #[case(indoc! {"
     acc := 0
     t = if True:
@@ -2321,7 +2321,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
             0
         else:
             0
-    acc"}, Value::Int(1))]
+    acc"}, Value::int(1))]
 #[case(indoc! {"
     acc := 0
     t = match `some(3):
@@ -2330,7 +2330,7 @@ fn a_feed_parameter_annotation_is_exact_and_takes_one_argument() {
                 0
             case `none:
                 0
-    acc"}, Value::Int(3))]
+    acc"}, Value::int(3))]
 fn test_block_right_hand_side_write_accumulates(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2357,7 +2357,7 @@ fn test_transactional_write_inside_a_block_right_hand_side() {
                             0
                     pool := pool - step
             await_final(pool)"},
-        Value::Int(48),
+        Value::int(48),
     );
 }
 
@@ -2374,7 +2374,7 @@ fn test_statement_if_accumulates() {
                     acc += i
                 yield 0
             acc"},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -2405,7 +2405,7 @@ fn test_statement_if_accumulates() {
         yield t
     3"})]
 fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
-    check_scalar(code, Value::Int(3));
+    check_scalar(code, Value::int(3));
 }
 
 // A write inside a statement `if` outside a for-loop body carries past the
@@ -2421,14 +2421,14 @@ fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
         acc += 1
     else:
         acc += 0
-    acc"}, Value::Int(1))]
+    acc"}, Value::int(1))]
 #[case(indoc! {"
     acc := 0
     if False:
         acc += 1
     else:
         acc += 7
-    acc"}, Value::Int(7))]
+    acc"}, Value::int(7))]
 #[case(indoc! {"
     def f(c: Bool) => Int:
         acc := 0
@@ -2437,14 +2437,14 @@ fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
         else:
             acc += 9
         acc
-    f(True)"}, Value::Int(4))]
+    f(True)"}, Value::int(4))]
 #[case(indoc! {"
     acc := 0
     for i in [1, 2, 3]:
         if i > 1:
             acc += i
         yield 0
-    acc"}, Value::Int(5))]
+    acc"}, Value::int(5))]
 fn test_statement_if_write_carries_past_the_conditional(
     #[case] code: &str,
     #[case] expected: Value,
@@ -2470,7 +2470,7 @@ fn test_statement_if_write_carries_past_the_conditional(
             1
         else:
             0
-    acc + x"}, Value::Int(3))]
+    acc + x"}, Value::int(3))]
 // A block right-hand side inside the branch.
 #[case(indoc! {"
     acc := 0
@@ -2483,7 +2483,7 @@ fn test_statement_if_write_carries_past_the_conditional(
             y
         else:
             0
-    acc + x"}, Value::Int(3))]
+    acc + x"}, Value::int(3))]
 // The nested block right-hand side's value is computed with, so its terminal is
 // not the branch's.
 #[case(indoc! {"
@@ -2497,7 +2497,7 @@ fn test_statement_if_write_carries_past_the_conditional(
             y + 10
         else:
             0
-    acc + x"}, Value::Int(13))]
+    acc + x"}, Value::int(13))]
 // The branch the scrutinee does not take is the nesting one.
 #[case(indoc! {"
     acc := 1
@@ -2510,7 +2510,7 @@ fn test_statement_if_write_carries_past_the_conditional(
                 else:
                     0
             y
-    acc + x"}, Value::Int(8))]
+    acc + x"}, Value::int(8))]
 fn test_nested_conditional_write_carries_out_of_a_block_right_hand_side(
     #[case] code: &str,
     #[case] expected: Value,
@@ -2533,7 +2533,7 @@ fn test_nested_conditional_write_carries_out_of_a_block_right_hand_side(
             else:
                 0
         yield t
-    acc"}, Value::Int(5))]
+    acc"}, Value::int(5))]
 #[case(indoc! {"
     acc := 10
     t = if True:
@@ -2541,7 +2541,7 @@ fn test_nested_conditional_write_carries_out_of_a_block_right_hand_side(
             acc
         else:
             0
-    t"}, Value::Int(15))]
+    t"}, Value::int(15))]
 fn test_a_branch_value_reads_what_the_branch_wrote(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2644,7 +2644,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
     else:
         x := x - 1
     x * 1000 + y
-"}, Value::Int(13011))]
+"}, Value::int(13011))]
 #[case::value_if(indoc! {"
     acc := 0
     i = 2
@@ -2654,7 +2654,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
         else:
             0
     t + acc
-"}, Value::Int(20))]
+"}, Value::int(20))]
 #[case::value_match(indoc! {"
     acc := 0
     o = Option::some(4)
@@ -2665,7 +2665,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
             case Option::none:
                 0
     t + acc
-"}, Value::Int(44))]
+"}, Value::int(44))]
 #[case::nested(indoc! {"
     acc := 0
     i = 3
@@ -2680,7 +2680,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
         else:
             0
     t
-"}, Value::Int(101))]
+"}, Value::int(101))]
 #[case::declaration_in_a_branch(indoc! {"
     x := 1
     i = 3
@@ -2691,7 +2691,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
     else:
         x := 0
     x
-"}, Value::Int(7))]
+"}, Value::int(7))]
 #[case::function_writing_in_an_if(indoc! {"
     def bump(c: Mut(Int), i):
         if i > 1:
@@ -2702,7 +2702,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
     bump(&acc, 3)
     bump(&acc, 0)
     acc
-"}, Value::Int(108))]
+"}, Value::int(108))]
 // A written map is a sum, so this `if` keeps taking the statements after it into each branch.
 #[case::writing_a_map(indoc! {"
     m: Mut(Map(Int, Int)) := box(map([(1, 10)]))
@@ -2712,7 +2712,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
     else:
         m := box(map([(4, 40)]))
     sum(m)
-"}, Value::Int(50))]
+"}, Value::int(50))]
 #[case::writing_a_map_beside_an_int(indoc! {"
     m: Mut(Map(Int, Int)) := box(map([(1, 10)]))
     n := 0
@@ -2724,7 +2724,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
         m := box(map([(4, 40)]))
         n := 2
     sum(m) + n
-"}, Value::Int(51))]
+"}, Value::int(51))]
 #[case::a_map_as_its_value(indoc! {"
     m: Mut(Map(Int, Int)) := box(map([(1, 10)]))
     i = 3
@@ -2734,7 +2734,7 @@ fn a_writing_branch_value_merges_as_a_variable(#[case] code: &str, #[case] expec
         else:
             m
     sum(t)
-"}, Value::Int(50))]
+"}, Value::int(50))]
 fn a_top_level_writing_if_merges_into_one_value(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2753,7 +2753,7 @@ fn a_top_level_writing_if_merges_into_one_value(#[case] code: &str, #[case] expe
             acc += n
         case `none:
             acc += 0
-    acc"}, Value::Int(3))]
+    acc"}, Value::int(3))]
 #[case(indoc! {"
     acc := 0
     t = match `some(3):
@@ -2763,7 +2763,7 @@ fn a_top_level_writing_if_merges_into_one_value(#[case] code: &str, #[case] expe
             case `none:
                 acc += 0
                 0
-    acc"}, Value::Int(3))]
+    acc"}, Value::int(3))]
 // The arm the scrutinee does not take is the one that writes.
 #[case(indoc! {"
     acc := 1
@@ -2772,7 +2772,7 @@ fn a_top_level_writing_if_merges_into_one_value(#[case] code: &str, #[case] expe
             acc += n
         case `none:
             acc += 6
-    acc"}, Value::Int(7))]
+    acc"}, Value::int(7))]
 fn test_match_arm_write_carries(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -2871,7 +2871,7 @@ fn passing_a_snapshot_instead_of_the_mut_var_avoids_the_refinement_leak() {
                 a ^+ x0
             test(x0)
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -2890,7 +2890,7 @@ fn write_typechecks_against_the_solver_scope_built_from_the_program() {
                 x := x1
             x
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -2908,7 +2908,7 @@ fn transactional_write_answers_to_the_declared_restriction() {
                     x := x1
             await_final(x)
         "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -2926,7 +2926,7 @@ fn opaque_binder_copy_does_not_carry_the_mut_var_into_a_refinement() {
             x1 = x0 ^+ x0
             x1
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -2938,7 +2938,7 @@ fn bare_snapshot_of_a_refined_mut_var_reads_its_value() {
             x1 = x
             x1
         "#},
-        Value::Int(0),
+        Value::int(0),
     )
 }
 
@@ -2952,7 +2952,7 @@ for p in [a,2,3]:
     x += p
 x
 "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -2968,7 +2968,7 @@ for p in [2 - 1,2,3]:
     x += p
 x
 "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -2984,7 +2984,7 @@ for p in [a,2,3]:
     x += p
 x
 "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -2998,7 +2998,7 @@ for p in [1,2,3]:
     x := x ^+ 2
 x
 "#},
-        Value::Int(9),
+        Value::int(9),
     )
 }
 
@@ -3015,7 +3015,7 @@ x := 0
 x := x ^+ 1
 x
 "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -3031,7 +3031,7 @@ x0 ^= 5
 x := x0 ^+ 1
 x
 "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -3046,7 +3046,7 @@ y := 3
 x := y ^+ 1
 x
 "#},
-        Value::Int(4),
+        Value::int(4),
     )
 }
 
@@ -3059,7 +3059,7 @@ y ^= x
 z = y ^+ 1
 z
 "#},
-        Value::Int(1),
+        Value::int(1),
     )
 }
 
@@ -3091,7 +3091,7 @@ for p in ps:
     x := x ^+ p
 x
 "#},
-        Value::Int(12),
+        Value::int(12),
     )
 }
 
@@ -3108,7 +3108,7 @@ for p in [1,2,3]:
     x := x ^+ p
 x
 "#},
-        Value::Int(6),
+        Value::int(6),
     )
 }
 
@@ -3162,7 +3162,7 @@ for r in [1, 2]:
     m := box([v for v in [1, 2, 3] if v > r])
 sum(m)
 "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -3177,7 +3177,7 @@ m: Mut({`ping{Int} | `close}) := `ping(3)
 n = (match m: case `ping(s): s case `close: 0)
 n
 "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -3194,7 +3194,7 @@ x := 1
 t = (x, g(&x))
 t.0 * 1000 + t.1
 "#},
-        Value::Int(1101),
+        Value::int(1101),
     )
 }
 
@@ -3211,7 +3211,7 @@ x := 1
 t = (g(&x), x)
 t.0 * 1000 + t.1
 "#},
-        Value::Int(101101),
+        Value::int(101101),
     )
 }
 
@@ -3226,7 +3226,7 @@ x := 1
 t = g(&x)
 t
 "#},
-        Value::Int(101),
+        Value::int(101),
     )
 }
 
@@ -3253,7 +3253,7 @@ m = 0 - 1
 x := x ^+ m
 x
 "#},
-        Value::Int(-1),
+        Value::int(-1),
     )
 }
 
@@ -3267,7 +3267,7 @@ for i in [1,2,3]:
   cnt := c0 + 1
 cnt
 "#},
-        Value::Int(3),
+        Value::int(3),
     )
 }
 
@@ -3293,7 +3293,7 @@ fn a_mut_loop_over_a_map_carries_its_accumulator() {
                 total += v
             total
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -3330,7 +3330,7 @@ fn a_mut_loop_over_a_map_carries_its_accumulator() {
     4
 )]
 fn a_mut_loop_over_nested_collections_runs_once_per_row(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A `mut` loop over a **`groupby`**, whose positions are the group keys. Each group's
@@ -3347,7 +3347,7 @@ fn a_mut_loop_over_a_groupby_carries_its_accumulator() {
                 total += sum([s.amount for s in g])
             total
         "#},
-        Value::Int(150),
+        Value::int(150),
     );
 }
 
@@ -3362,7 +3362,7 @@ fn a_mut_loop_inside_a_groupby_loop() {
                     n += i
             n
         "#},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -3378,7 +3378,7 @@ fn a_groupby_loop_inside_a_mut_loop() {
                     n += sum(g)
             n
         "#},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -3411,7 +3411,7 @@ fn a_later_accumulator_seeds_from_a_long_loops_result(#[case] n: i64, #[case] ex
             "#},
             items = items,
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -3435,7 +3435,7 @@ fn a_loop_that_runs_no_position_answers_with_a_late_seed(#[case] source: &str) {
             "#},
             source = source,
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -3459,7 +3459,7 @@ fn a_store_waits_for_every_accumulators_seed() {
                 c += y
             b + c
         "#},
-        Value::Int(58 + 103),
+        Value::int(58 + 103),
     );
 }
 
@@ -3480,7 +3480,7 @@ fn an_inner_loop_calling_a_pure_function_is_dropped() {
                 t
             each(\k -> k + 1)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -3597,7 +3597,7 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
     #[case] code: &str,
     #[case] value: i64,
 ) {
-    check_scalar(code, Value::Int(value));
+    check_scalar(code, Value::int(value));
 }
 
 /// A `Mut(V)` parameter's writes reach the caller wherever the call stands and whatever the
@@ -3848,5 +3848,5 @@ fn a_variable_leaving_an_if_types_as_the_join_of_its_values(
     12
 )]
 fn a_mut_parameter_writes_whatever_the_result(#[case] code: &str, #[case] value: i64) {
-    check_scalar(code, Value::Int(value));
+    check_scalar(code, Value::int(value));
 }

@@ -322,7 +322,7 @@ fn fold(expr: &mut Expr) -> bool {
     }
     let negated = match &expr.node {
         TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand, _) => match operand.node {
-            TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),
+            TypedExprNode::Lit(Lit::Int(ref n)) => Some(Lit::Int(-n)),
             _ => None,
         },
         TypedExprNode::UnaryOp(

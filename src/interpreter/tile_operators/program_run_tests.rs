@@ -516,7 +516,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
     "};
     for rows in [1, usize::MAX] {
         let (values, planned) = dispatched_into(source, rows, &["out", "other"]);
-        assert_eq!(values, vec![Value::Int(6), Value::Int(3)], "{planned:?}");
+        assert_eq!(values, vec![Value::int(6), Value::int(3)], "{planned:?}");
         let sinks = planned
             .iter()
             .filter(|plan| plan.name.starts_with("SinkBreaker"))
@@ -1457,10 +1457,10 @@ fn several_writers_serialize_ready_proposals(
             .as_function()
             .iter()
             .map(|binding| {
-                let Value::Int(amount) = binding.output else {
+                let Value::Int(amount) = &binding.output else {
                     panic!("integer withdrawal")
                 };
-                amount
+                amount.to_i64().unwrap()
             })
             .collect::<Vec<_>>()
     };
@@ -1472,6 +1472,7 @@ fn several_writers_serialize_ready_proposals(
     let Value::Int(balance) = actual else {
         panic!("integer balance: {actual}")
     };
+    let balance = balance.to_i64().unwrap();
     assert!(
         possible.contains(&balance),
         "{source} at morsels of {rows}: {balance}, admitted {possible:?}"
@@ -1577,7 +1578,7 @@ fn a_loop_over_a_live_source(
 ) {
     for ((delivery, batches), expected) in deliveries().into_iter().zip(expected) {
         let (value, planned) = dispatched_live(source, rows, batches);
-        assert_eq!(value, Value::Int(expected), "over {delivery}");
+        assert_eq!(value, Value::int(expected), "over {delivery}");
         assert!(
             planned
                 .iter()
@@ -1696,7 +1697,7 @@ fn a_drive_over_a_live_source_reads_past_empty_positions(
     #[values(1, usize::MAX)] rows: usize,
 ) {
     let (value, _) = dispatched_live(source, rows, batches);
-    assert_eq!(value, Value::Int(expected));
+    assert_eq!(value, Value::int(expected));
 }
 
 /// A loop over a let-bound map of a live source reads the map's `Memo`, the pipeline the run
@@ -1719,7 +1720,7 @@ fn a_loop_over_a_let_bound_map_of_a_live_source(
         out << total
     "};
     let (value, planned) = dispatched_live(source, rows, batches);
-    assert_eq!(value, Value::Int(expected));
+    assert_eq!(value, Value::int(expected));
     assert!(
         planned
             .iter()
@@ -1762,7 +1763,7 @@ fn a_transaction_over_a_live_source(
 ) {
     for ((delivery, batches), expected) in deliveries().into_iter().zip(expected) {
         let (value, planned) = dispatched_live(source, rows, batches);
-        assert_eq!(value, Value::Int(expected), "over {delivery}");
+        assert_eq!(value, Value::int(expected), "over {delivery}");
         assert!(
             planned
                 .iter()
@@ -1796,7 +1797,7 @@ fn two_writers_over_a_live_source(
         out << await_final(pool)
     "};
     let (value, planned) = dispatched_live(source, rows, batches);
-    assert_eq!(value, Value::Int(expected));
+    assert_eq!(value, Value::int(expected));
     assert_eq!(
         planned
             .iter()
@@ -1818,7 +1819,7 @@ fn assert_serial_withdrawals(written: &Value, initial: i64, expected: &[Vec<i64>
             else {
                 panic!("tagged commit feed: {binding:?}")
             };
-            (tag.to_string(), (**inner).clone(), *pool)
+            (tag.to_string(), (**inner).clone(), pool.to_i64().unwrap())
         })
         .collect();
     let mut tags: Vec<_> = fed.iter().map(|(tag, _, _)| tag.clone()).collect();
@@ -1941,7 +1942,7 @@ fn a_live_product_writer_beside_an_independent_ready_writer(
     let _operators = ctx.take_operator_map();
     let deliver = |side: usize, key: u64, value: i64| {
         let mut source = feeds[side].write().unwrap_or_else(PoisonError::into_inner);
-        source.add_data(&[(Value::UInt(key), Value::Int(value))]);
+        source.add_data(&[(Value::UInt(key), Value::int(value))]);
         source.set_yield_predicate(Predicate::at_or_below(Value::UInt(key)));
     };
     deliver(0, 0, 2);
@@ -2007,7 +2008,7 @@ fn live_int_sources(
 /// Hand `source` the value `value` at `key`, with every key through `key` called complete.
 fn deliver_one(source: &crate::ccl::SourceDefinition<TestDataSource>, key: u64, value: i64) {
     let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
-    source.add_data(&[(Value::UInt(key), Value::Int(value))]);
+    source.add_data(&[(Value::UInt(key), Value::int(value))]);
     source.set_yield_predicate(crate::interpreter::Predicate::at_or_below(Value::UInt(key)));
 }
 
@@ -2049,7 +2050,7 @@ fn a_ready_writer_commits_beside_an_idle_sibling_and_the_last_to_finish_settles_
                 let mut pools: Vec<_> = written
                     .as_function()
                     .iter()
-                    .map(|binding| binding.output.as_int())
+                    .map(|binding| binding.output.as_int().to_i64().unwrap())
                     .collect();
                 pools.sort();
                 assert_eq!(pools, [70, 90], "{written:?}");
@@ -2075,7 +2076,7 @@ fn a_ready_writer_commits_beside_an_idle_sibling_and_the_last_to_finish_settles_
     let Value::Function(bindings) = settled.value().expect("the store settles") else {
         panic!("a keyed sink")
     };
-    assert_eq!(bindings[0].output, Value::Int(65));
+    assert_eq!(bindings[0].output, Value::int(65));
 }
 
 /// Three live writers draw from one pool through one key, their items delivered one at a time
@@ -2153,7 +2154,7 @@ fn interleaved_live_writers_keep_every_withdrawal(#[values(1, usize::MAX)] rows:
     let Value::Function(bindings) = settled.value().expect("the store settles") else {
         panic!("a keyed sink")
     };
-    assert_eq!(bindings[0].output, Value::Int(-18));
+    assert_eq!(bindings[0].output, Value::int(-18));
 }
 
 /// A concatenation writer progresses beside a live writer without comparing their keys.
@@ -2531,8 +2532,8 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
     {
         let mut other = other.write().unwrap_or_else(PoisonError::into_inner);
         other.add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
         ]);
         other.set_yield_predicate(crate::interpreter::Predicate::True);
     }
@@ -2584,7 +2585,7 @@ fn keyed_ints(value: &Value) -> Vec<(u64, i64)> {
         .as_function()
         .iter()
         .map(|binding| match (&binding.input, &binding.output) {
-            (Value::UInt(key), Value::Int(value)) => (*key, *value),
+            (Value::UInt(key), Value::Int(value)) => (*key, value.to_i64().unwrap()),
             other => panic!("an `Int` keyed by a `UInt`: {other:?}"),
         })
         .collect();
@@ -2596,7 +2597,7 @@ fn keyed_ints(value: &Value) -> Vec<(u64, i64)> {
 /// and 4 never arrive, then keys 5 and 6 and the rest; each valued one more than the key.
 fn with_absent_keys() -> Vec<Batch> {
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     vec![
@@ -2616,7 +2617,7 @@ fn with_absent_keys() -> Vec<Batch> {
 fn with_two_items_ahead_of_their_completion() -> Vec<Batch> {
     let entries = |keys: &[u64]| {
         keys.iter()
-            .map(|&key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+            .map(|&key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     vec![
@@ -2633,7 +2634,7 @@ fn with_two_items_ahead_of_their_completion() -> Vec<Batch> {
 }
 
 fn with_an_item_ahead_of_its_completion() -> Vec<Batch> {
-    let one = |key: u64| vec![(Value::UInt(key), Value::Int(key as i64 + 1))];
+    let one = |key: u64| vec![(Value::UInt(key), Value::int(key as i64 + 1))];
     vec![
         (
             one(0),
@@ -2658,7 +2659,7 @@ fn with_an_empty_last_delivery() -> Vec<Batch> {
 /// Two deliveries of `source1`: keys 0 to 2, then 3 and 4, valued one more than the key.
 fn two_batches() -> Vec<Batch> {
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     vec![
@@ -2674,7 +2675,7 @@ fn two_batches() -> Vec<Batch> {
 /// complete, each value one more than its key.
 fn three_batches() -> Vec<Batch> {
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     vec![
@@ -2711,7 +2712,7 @@ fn single_value(written: &Value) -> Value {
 fn out_of_order_batches() -> Vec<Batch> {
     let entries = |keys: &[u64]| {
         keys.iter()
-            .map(|&key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+            .map(|&key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     let point = |key: u64| crate::interpreter::Predicate::point(Value::UInt(key));
@@ -2755,7 +2756,7 @@ fn a_transaction_over_a_source_yielding_out_of_order(#[values(1, usize::MAX)] ro
         out << await_final(pool)
     "};
     let (value, _) = dispatched_live(source, rows, out_of_order_batches());
-    assert_eq!(value, Value::Int(85));
+    assert_eq!(value, Value::int(85));
 }
 
 /// A live source's replies are re-keyed by item in any order (`KeyOrder::of_items` answers `Any`
@@ -2785,7 +2786,7 @@ fn a_transaction_with_replies_over_a_source_yielding_out_of_order(
 #[rstest_log::rstest]
 fn a_loop_over_a_source_completed_in_one_delivery(#[values(1, usize::MAX)] rows: usize) {
     let entries = (0..5u64)
-        .map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        .map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
         .collect();
     let (value, planned) = dispatched_live(
         indoc! {"
@@ -2798,7 +2799,7 @@ fn a_loop_over_a_source_completed_in_one_delivery(#[values(1, usize::MAX)] rows:
         rows,
         vec![(entries, crate::interpreter::Predicate::True)],
     );
-    assert_eq!(value, Value::Int(15));
+    assert_eq!(value, Value::int(15));
     assert!(
         planned
             .iter()
@@ -2819,7 +2820,7 @@ fn a_group_by_over_a_live_source(#[values(1, usize::MAX)] rows: usize) {
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(15));
+    assert_eq!(value, Value::int(15));
 }
 
 /// A sum over a live source runs in a source pipeline the run notifies of each delivery, and
@@ -2834,7 +2835,7 @@ fn a_sum_over_a_live_source(#[values(1, 2, usize::MAX)] rows: usize) {
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(15));
+    assert_eq!(value, Value::int(15));
     assert!(
         planned.iter().any(|plan| plan.live),
         "a source pipeline over the live source: {planned:?}"
@@ -2954,7 +2955,7 @@ fn a_let_bound_map_over_a_live_source(#[values(1, usize::MAX)] rows: usize) {
     assert_eq!(
         pairs,
         (0..5)
-            .map(|key| (Value::UInt(key), Value::Int(2 * (key as i64 + 1))))
+            .map(|key| (Value::UInt(key), Value::int(2 * (key as i64 + 1))))
             .collect::<Vec<_>>()
     );
     assert!(
@@ -3001,7 +3002,7 @@ fn a_live_record_with_a_late_scalar_field_reaches_the_sink_whole() {
     assert_eq!(
         actual,
         (0..5)
-            .map(|key| (key, Value::Int(key as i64 + 101), Value::Int(15)))
+            .map(|key| (key, Value::int(key as i64 + 101), Value::int(15)))
             .collect::<Vec<_>>()
     );
 }
@@ -3162,7 +3163,7 @@ fn one_key_batches(batches: u64) -> Vec<Batch> {
                 false => crate::interpreter::Predicate::at_or_below(Value::UInt(key)),
             };
             (
-                vec![(Value::UInt(key), Value::Int(key as i64 + 1))],
+                vec![(Value::UInt(key), Value::int(key as i64 + 1))],
                 complete,
             )
         })
@@ -3180,7 +3181,7 @@ fn a_sum_over_ten_deliveries() {
         1,
         one_key_batches(10),
     );
-    assert_eq!(value, Value::Int(55));
+    assert_eq!(value, Value::int(55));
 }
 
 /// Two pipelines over one source are each notified of every delivery.
@@ -3194,7 +3195,7 @@ fn two_sums_over_one_live_source() {
         1,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(45));
+    assert_eq!(value, Value::int(45));
     assert_eq!(
         planned.iter().filter(|plan| plan.live).count(),
         2,
@@ -3232,7 +3233,7 @@ fn a_live_cartesian_product(
             .all(|pipeline| !pipeline.name.starts_with("IterateExtent#")),
         "iteration runs in its reader's pipeline: {planned:?}"
     );
-    assert_eq!(value, Value::Int(expected));
+    assert_eq!(value, Value::int(expected));
 }
 
 #[rstest_log::rstest]
@@ -3289,7 +3290,7 @@ fn a_cartesian_product_of_two_live_sources(
                 .map(|value| {
                     let key = next[side];
                     next[side] += 1;
-                    (Value::UInt(key), Value::Int(value))
+                    (Value::UInt(key), Value::int(value))
                 })
                 .collect();
             let mut feed = feeds[side].write().unwrap_or_else(PoisonError::into_inner);
@@ -3347,7 +3348,7 @@ fn a_cartesian_product_of_two_live_sources(
     let written = sink.value().expect("the result is final");
     assert_eq!(
         written.as_function()[0].output,
-        Value::Int(180),
+        Value::int(180),
         "{planned:?}"
     );
     assert!(program.done.try_recv().is_ok());
@@ -3376,7 +3377,7 @@ fn a_live_product_as_a_loop_source(#[case] pairs: &str, #[values(1, usize::MAX)]
     );
     assert_eq!(
         dispatched_live(&source, rows, two_batches()).0,
-        Value::Int(450)
+        Value::int(450)
     );
 }
 
@@ -3409,15 +3410,15 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
         ]);
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(1)));
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(10))]);
+        .add_data(&[(Value::UInt(0), Value::int(10))]);
     b.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
@@ -3427,7 +3428,7 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
         delivered = true;
         b.write()
             .unwrap_or_else(PoisonError::into_inner)
-            .add_data(&[(Value::UInt(1), Value::Int(20))]);
+            .add_data(&[(Value::UInt(1), Value::int(20))]);
         a.write()
             .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::True);
@@ -3438,7 +3439,7 @@ fn a_loop_over_two_open_product_dimensions(#[values(1, usize::MAX)] rows: usize)
     crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut next).unwrap();
     assert_eq!(
         sink.value().unwrap().as_function()[0].output,
-        Value::Int(90)
+        Value::int(90)
     );
 }
 
@@ -3469,7 +3470,7 @@ fn a_reader_of_a_live_pipeline_through_a_build_edge(
     #[values(1, usize::MAX)] rows: usize,
 ) {
     let (value, _) = dispatched_live(source, rows, two_batches());
-    assert_eq!(value, Value::Int(expected));
+    assert_eq!(value, Value::int(expected));
 }
 
 /// A breaker whose chain reads a live source and a pipeline takes the source's arrivals and holds
@@ -3486,7 +3487,7 @@ fn a_reader_of_a_live_source_and_a_pipeline(#[values(1, usize::MAX)] rows: usize
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(30));
+    assert_eq!(value, Value::int(30));
     assert!(
         planned.iter().any(|plan| plan.live && plan.held),
         "the pipeline over the source holds its rows until their inputs complete: {planned:?}"
@@ -4041,7 +4042,7 @@ fn a_sum_over_a_live_source_reading_a_sum_over_it(#[values(1, usize::MAX)] rows:
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(15));
+    assert_eq!(value, Value::int(15));
 }
 
 /// A pipeline notified of a live source's arrivals takes the rows no arrival names: a range no live
@@ -4118,7 +4119,7 @@ fn rendered_in_key_order(value: &Value) -> String {
     for x in source1():
         total += x + sum(ys)
     out << total
-"}, Value::Int(30), &["held"])]
+"}, Value::int(30), &["held"])]
 #[case::a_transaction_reading_a_sum(indoc! {"
     out = test_sink()
     ys = [1, 2]
@@ -4127,14 +4128,14 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - x - sum(ys)
     out << await_final(pool)
-"}, Value::Int(70), &["held"])]
+"}, Value::int(70), &["held"])]
 #[case::a_loop_seeded_from_a_sum(indoc! {"
     out = test_sink()
     last := sum([1, 2])
     for x in source1():
         last := x
     out << last
-"}, Value::Int(5), &["held"])]
+"}, Value::int(5), &["held"])]
 #[case::a_transaction_seeded_from_a_sum(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := sum([60, 40])
@@ -4142,7 +4143,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - x
     out << await_final(pool)
-"}, Value::Int(85), &["held"])]
+"}, Value::int(85), &["held"])]
 #[case::two_loops_seeded_from_a_sum(indoc! {"
     out = test_sink()
     total := sum([1, 2])
@@ -4151,14 +4152,14 @@ fn rendered_in_key_order(value: &Value) -> String {
     for y in source1():
         total += y * 10
     out << total
-"}, Value::Int(168), &["held", "held"])]
+"}, Value::int(168), &["held", "held"])]
 #[case::a_loop_reading_a_sum_of_the_source(indoc! {"
     out = test_sink()
     total := 0
     for x in source1():
         total += x + sum(source1())
     out << total
-"}, Value::Int(90), &["held"])]
+"}, Value::int(90), &["held"])]
 #[case::a_loop_reading_a_sum_of_a_map_of_the_source(indoc! {"
     out = test_sink()
     ys = [y * 10 for y in source1()]
@@ -4166,7 +4167,7 @@ fn rendered_in_key_order(value: &Value) -> String {
     for x in source1():
         total += x + sum(ys)
     out << total
-"}, Value::Int(765), &["held"])]
+"}, Value::int(765), &["held"])]
 #[case::a_transaction_reading_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := 100
@@ -4174,7 +4175,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - sum(source1())
     out << await_final(pool)
-"}, Value::Int(25), &["held"])]
+"}, Value::int(25), &["held"])]
 #[case::a_transaction_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := sum(source1())
@@ -4182,7 +4183,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - x
     out << await_final(pool)
-"}, Value::Int(0), &["held"])]
+"}, Value::int(0), &["held"])]
 #[case::a_loop_seeded_from_a_transaction(indoc! {"
     out = test_sink()
     rs = [10, 20]
@@ -4194,7 +4195,7 @@ fn rendered_in_key_order(value: &Value) -> String {
     for x in source1():
         last := last + x
     out << last
-"}, Value::Int(85), &["held"])]
+"}, Value::int(85), &["held"])]
 #[case::two_writers_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := sum(source1())
@@ -4205,7 +4206,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - y
     out << await_final(pool)
-"}, Value::Int(-15), &["held", "held"])]
+"}, Value::int(-15), &["held", "held"])]
 #[case::a_transaction_over_a_concatenation_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := sum(source1())
@@ -4213,7 +4214,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - r
     out << await_final(pool)
-"}, Value::Int(-5), &["held"])]
+"}, Value::int(-5), &["held"])]
 #[case::two_writers_one_reading_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := 100
@@ -4224,7 +4225,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - y
     out << await_final(pool)
-"}, Value::Int(10), &["held", "held"])]
+"}, Value::int(10), &["held", "held"])]
 #[case::a_writer_over_a_list_seeded_from_a_sum_of_the_source(indoc! {"
     out = test_sink()
     pool: Mut(Int, Txn) := sum(source1())
@@ -4232,7 +4233,7 @@ fn rendered_in_key_order(value: &Value) -> String {
         with begin():
             pool := pool - r
     out << await_final(pool)
-"}, Value::Int(12), &[])]
+"}, Value::int(12), &[])]
 fn a_store_over_a_live_source_reading_a_pipeline(
     #[case] source: &str,
     #[case] expected: Value,
@@ -4295,7 +4296,7 @@ fn a_loop_over_a_pulled_live_source_runs_what_arrives_after_its_first_request(
         batches.insert(0, (Vec::new(), crate::interpreter::Predicate::False));
     }
     let (value, _) = dispatched_live(source, rows, batches);
-    assert_eq!(value, Value::Int(15), "{source}");
+    assert_eq!(value, Value::int(15), "{source}");
 }
 
 /// A writer whose decision reads a sum over the live source it iterates decides no item before the
@@ -4320,7 +4321,7 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(100 - 5 * 15));
+    assert_eq!(value, Value::int(100 - 5 * 15));
     assert!(
         STALLS.with(std::cell::Cell::get) >= 1,
         "no request ended with its items waiting for the source"
@@ -4367,7 +4368,7 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
                         .value()
                         .expect("writer finished before source2 closed")
                 ),
-                Value::Int(93)
+                Value::int(93)
             ),
             _ => panic!("both sources have closed"),
         }
@@ -4430,8 +4431,8 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
                 close(0);
             }
             1 | 2 => {
-                assert_eq!(single_value(&a.value().unwrap()), Value::Int(3));
-                assert_eq!(single_value(&replies.value().unwrap()), Value::Int(3));
+                assert_eq!(single_value(&a.value().unwrap()), Value::int(3));
+                assert_eq!(single_value(&replies.value().unwrap()), Value::int(3));
                 if boundary == 1 {
                     deliver_one(&feeds[1], 1, 5);
                 } else {
@@ -4444,7 +4445,7 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
     })
     .unwrap();
     assert_eq!(boundary, 3);
-    assert_eq!(single_value(&b.value().unwrap()), Value::Int(108));
+    assert_eq!(single_value(&b.value().unwrap()), Value::int(108));
 }
 
 /// A writer's attempt that waits for its input keeps the snapshot it read while another writer
@@ -4475,7 +4476,7 @@ fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] ro
         rows,
         an_empty_delivery_then_three(),
     );
-    assert_eq!(value, Value::Int(100 - 5 * 15 - 15));
+    assert_eq!(value, Value::int(100 - 5 * 15 - 15));
     assert!(
         STALLS.with(std::cell::Cell::get) >= 1,
         "no attempt waited for its input"
@@ -4551,7 +4552,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
             }
             1 => {
                 let mut feed = feeds[0].write().unwrap_or_else(PoisonError::into_inner);
-                feed.add_data(&[(Value::UInt(1), Value::Int(5))]);
+                feed.add_data(&[(Value::UInt(1), Value::int(5))]);
                 feed.set_yield_predicate(Predicate::True);
             }
             _ => panic!("the sum's source has closed"),
@@ -4582,7 +4583,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     assert_eq!(boundaries, 2);
     assert_eq!(
         single_value(&settled.value().unwrap()),
-        Value::Int(99 - 7 - 5)
+        Value::int(99 - 7 - 5)
     );
 }
 
@@ -4608,7 +4609,7 @@ fn a_writer_over_a_concatenation_with_a_live_source(
         rows,
         batches,
     );
-    assert_eq!(value, Value::Int(100 - 15 - 5));
+    assert_eq!(value, Value::int(100 - 15 - 5));
     assert!(
         planned
             .iter()
@@ -4647,7 +4648,7 @@ fn a_writer_over_another_concatenation_with_a_live_source(
         rows,
         two_batches(),
     );
-    assert_eq!(value, Value::Int(expected), "{concatenation}");
+    assert_eq!(value, Value::int(expected), "{concatenation}");
 }
 
 /// A transaction writer over a concatenation of a live source and a list commits each item as it
@@ -4786,7 +4787,7 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     first
@@ -4828,7 +4829,7 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
     let [binding] = written.as_function().as_slice() else {
         panic!("{source} writes one value: {written:?}")
     };
-    assert_eq!(binding.output, Value::Int(expected), "{planned:?}");
+    assert_eq!(binding.output, Value::int(expected), "{planned:?}");
 }
 
 /// A sum or a loop over a live source at the `main` output: the run notifies the aggregate's or
@@ -4851,7 +4852,7 @@ fn a_sum_over_a_live_source_at_main(
     #[values(1, usize::MAX)] rows: usize,
 ) {
     let LiveMain { value, planned, .. } = dispatched_live_main(source, rows, two_batches());
-    assert_eq!(value, Value::Int(15));
+    assert_eq!(value, Value::int(15));
     assert!(
         planned
             .iter()
@@ -4891,7 +4892,7 @@ fn a_transaction_takes_each_delivery_once_its_seed_is_final(#[values(1, usize::M
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     let up_to = |key: u64| crate::interpreter::Predicate::at_or_below(Value::UInt(key));
@@ -4952,7 +4953,7 @@ fn a_transaction_takes_each_delivery_once_its_seed_is_final(#[values(1, usize::M
     let [binding] = written.as_function().as_slice() else {
         panic!("{source} writes one value: {written:?}")
     };
-    assert_eq!(binding.output, Value::Int(10 + 10));
+    assert_eq!(binding.output, Value::int(10 + 10));
     assert_eq!(
         released,
         [crate::interpreter::Predicate::False, up_to(1), up_to(3)],
@@ -4992,7 +4993,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     let up_to = |key: u64| crate::interpreter::Predicate::at_or_below(Value::UInt(key));
@@ -5039,7 +5040,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
     let [binding] = written.as_function().as_slice() else {
         panic!("{source} writes one value: {written:?}")
     };
-    assert_eq!(binding.output, Value::Int(70 + 1 + 2 + 3 + 4));
+    assert_eq!(binding.output, Value::int(70 + 1 + 2 + 3 + 4));
     assert_eq!(
         released,
         [up_to(1), up_to(3)],
@@ -5117,7 +5118,7 @@ fn a_reader_of_two_pipelines_decided_apart(
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
-        keys.map(|key| (Value::UInt(key), Value::Int(key as i64 + 1)))
+        keys.map(|key| (Value::UInt(key), Value::int(key as i64 + 1)))
             .collect::<Vec<_>>()
     };
     let up_to = |key: u64| crate::interpreter::Predicate::at_or_below(Value::UInt(key));
@@ -5158,7 +5159,7 @@ fn a_reader_of_two_pipelines_decided_apart(
     let [binding] = written.as_function().as_slice() else {
         panic!("{source} writes one value: {written:?}")
     };
-    assert_eq!(binding.output, Value::Int(150), "{source}");
+    assert_eq!(binding.output, Value::int(150), "{source}");
 }
 
 /// A feed out of a loop over a let-bound filter of a live source: a delivery decides a position at
@@ -5209,7 +5210,7 @@ fn small_morsels_preserve_nested_collection_values(
     #[case] expected: i64,
     #[values(1, 2, usize::MAX)] rows: usize,
 ) {
-    assert_eq!(dispatched(source, rows).0, Value::Int(expected));
+    assert_eq!(dispatched(source, rows).0, Value::int(expected));
 }
 
 #[rstest::rstest]
@@ -5222,7 +5223,7 @@ fn small_morsels_preserve_nested_collection_values(
         with begin():
             store := store + cnt
     out << await_final(store)
-"#}, Value::Int(6))]
+"#}, Value::int(6))]
 #[case::carried_read(indoc! {r#"
     out = test_sink()
     cnt := 0
@@ -5233,7 +5234,7 @@ fn small_morsels_preserve_nested_collection_values(
         with begin():
             a := a + cnt
     out << await_final(a)
-"#}, Value::Int(3))]
+"#}, Value::int(3))]
 #[case::second_store(indoc! {r#"
     out = test_sink()
     cnt := 0
@@ -5248,7 +5249,7 @@ fn small_morsels_preserve_nested_collection_values(
             b := b + y
     out << (await_final(a), await_final(b))
 "#}, Value::Record(std::collections::HashMap::from([
-    ("_0".into(), Value::Int(3)), ("_1".into(), Value::Int(30))
+    ("_0".into(), Value::int(3)), ("_1".into(), Value::int(30))
 ])))]
 #[case::ordered_replies(indoc! {r#"
     out = test_sink()
@@ -5262,9 +5263,9 @@ fn small_morsels_preserve_nested_collection_values(
             resps << cnt
     out << resps
 "#}, Value::Function(vec![
-    crate::interpreter::FuncBinding { input: Value::UInt(0), output: Value::Int(1) },
-    crate::interpreter::FuncBinding { input: Value::UInt(1), output: Value::Int(2) },
-    crate::interpreter::FuncBinding { input: Value::UInt(2), output: Value::Int(3) },
+    crate::interpreter::FuncBinding { input: Value::UInt(0), output: Value::int(1) },
+    crate::interpreter::FuncBinding { input: Value::UInt(1), output: Value::int(2) },
+    crate::interpreter::FuncBinding { input: Value::UInt(2), output: Value::int(3) },
 ]))]
 #[case::gated_replies(indoc! {r#"
     out = test_sink()
@@ -5279,8 +5280,8 @@ fn small_morsels_preserve_nested_collection_values(
                 resps << cnt
     out << resps
 "#}, Value::Function(vec![
-    crate::interpreter::FuncBinding { input: Value::UInt(0), output: Value::Int(1) },
-    crate::interpreter::FuncBinding { input: Value::UInt(2), output: Value::Int(3) },
+    crate::interpreter::FuncBinding { input: Value::UInt(0), output: Value::int(1) },
+    crate::interpreter::FuncBinding { input: Value::UInt(2), output: Value::int(3) },
 ]))]
 fn small_morsels_refresh_transaction_sources(
     #[case] source: &str,

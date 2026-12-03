@@ -312,7 +312,7 @@ fn int() -> Type {
 /// merely by its base ([`lit_singleton`]), so a test that expects a program to
 /// evaluate to a known constant should say which one.
 fn int_lit(n: i64) -> Type {
-    lit_singleton(&Lit::Int(n))
+    lit_singleton(&Lit::int(n))
 }
 
 /// The type of the string literal `s` — see [`int_lit`].
@@ -4198,9 +4198,9 @@ mod letrec_typing {
             Occurrence::mint(),
             Type::UIntRange(3),
             Expr::binop(
-                get_prev_seq(Expr::var("cnt"), Expr::var("r"), Expr::lit(Lit::Int(0))),
+                get_prev_seq(Expr::var("cnt"), Expr::var("r"), Expr::lit(Lit::int(0))),
                 BinOpKind::Arithmetic(ArithmeticKind::Add),
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
             ),
         );
         let mut expr = Expr::letrec(

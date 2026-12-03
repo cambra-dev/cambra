@@ -110,7 +110,7 @@ fn observe(program: &LoadedProgram, sinks: &[&str]) -> Vec<String> {
 fn a_run_reaches_its_modules_public_members(#[case] root: &str, #[case] expected: i64) {
     check_program_scalar(
         &program(root, &[("counter", COUNTER)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -132,7 +132,7 @@ fn two_runs_of_a_module_have_their_own_state(
         run {module} as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[(module, text)]), Value::Int(expected));
+    check_program_scalar(&program(&root, &[(module, text)]), Value::int(expected));
 }
 
 /// Two runs of a module whose code holds refinements each hold their own copy of them: a
@@ -161,7 +161,7 @@ fn two_runs_of_a_module_hold_their_own_refinements(#[case] text: &str, #[case] r
         run refined as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[("refined", text)]), Value::Int(3));
+    check_program_scalar(&program(&root, &[("refined", text)]), Value::int(3));
 }
 
 /// Each run's sinks are its own, named by its run path.
@@ -199,9 +199,9 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(3)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
         ]);
     source
         .write()
@@ -219,7 +219,7 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
     let (_, result) = run_program_with_ctx(&mut ctx, &program);
     assert_eq!(
         scalar_tile_to_column_value(result).as_single().unwrap(),
-        Value::Int(66)
+        Value::int(66)
     );
 }
 
@@ -244,7 +244,7 @@ fn a_run_runs_its_own_runs() {
                 ),
             ],
         ),
-        Value::Int(7),
+        Value::int(7),
     );
     let program = program(
         "run twice as t\n",
@@ -634,7 +634,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     "};
     check_program_scalar(
         &program(root, &[("stepper", STEPPER), ("relay", relay)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -675,7 +675,7 @@ fn a_parameter_without_an_argument_takes_its_default(
     #[case] modules: &[(&str, &str)],
     #[case] expected: i64,
 ) {
-    check_program_scalar(&program(root, modules), Value::Int(expected));
+    check_program_scalar(&program(root, modules), Value::int(expected));
 }
 
 #[rstest]
@@ -830,7 +830,7 @@ fn a_parameter_takes_a_polymorphic_function() {
             "},
             &[("poly", POLY)],
         ),
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -857,7 +857,7 @@ fn a_module_feeds_a_runs_feed(#[case] root: &str, #[case] expected: i64) {
             _events << value
         pub total = sum([e for e in events])
     "};
-    check_program_scalar(&program(root, &[("audit", audit)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("audit", audit)]), Value::int(expected));
 }
 
 /// A module whose top level requires and causes nothing is imported, so running it with
@@ -928,7 +928,7 @@ fn a_run_given_a_run_is_run() {
                 ),
             ],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -953,7 +953,7 @@ fn module_parameters_borrow_feeds_explicitly() {
     "#},
             )],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -976,7 +976,7 @@ fn a_module_borrow_keeps_mutable_reads_at_their_source_positions() {
     "#},
             )],
         ),
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1059,7 +1059,7 @@ fn a_module_borrows_transactional_state_for_its_run() {
     "#},
             )],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 

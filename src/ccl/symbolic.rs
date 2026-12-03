@@ -1042,7 +1042,7 @@ mod tests {
 
     #[rstest]
     // Literals
-    #[case(Expr::lit(Lit::Int(42)), "42")]
+    #[case(Expr::lit(Lit::int(42)), "42")]
     #[case(Expr::lit(Lit::String("hi".into())), r#""hi""#)]
     #[case(Expr::lit(Lit::Bool(true)), "true")]
     #[case(Expr::lit(Lit::Unit), "unit")]
@@ -1269,12 +1269,12 @@ mod tests {
     // `▷` does not re-associate across the `≫`.
     #[case(
         Expr::apply(
-            Expr::tuple(vec![Expr::lit(Lit::Int(3)), Expr::lit(Lit::Int(4))]),
+            Expr::tuple(vec![Expr::lit(Lit::int(3)), Expr::lit(Lit::int(4))]),
             Expr::compose(vec![
                 Expr::apply(
                     Expr::tuple(vec![
                         Expr::var("mul"),
-                        Expr::apply(Expr::lit(Lit::Int(1)), Expr::var("const")),
+                        Expr::apply(Expr::lit(Lit::int(1)), Expr::var("const")),
                     ]),
                     Expr::var("zip"),
                 ),
@@ -1329,7 +1329,7 @@ mod tests {
     )]
     // Let (unannotated — bound_expr.ty is Unknown so no annotation printed)
     #[case(
-        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(1)), Expr::var("x")),
+        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(1)), Expr::var("x")),
         indoc::indoc! {r#"
             let x = 1
             in x"#}
@@ -1344,19 +1344,19 @@ mod tests {
     // List (empty and non-empty)
     #[case(Expr::list(vec![]), "[]")]
     #[case(
-        Expr::list(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::list(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "[1, 2]"
     )]
     // Tuple
     #[case(
-        Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "(1, 2)"
     )]
     // Record
     #[case(
         TypedExpr::new(TypedExprNode::Record(vec![
-            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::Int(1))),
-            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::Int(2))),
+            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::int(1))),
+            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::int(2))),
         ])),
         "(a: 1, b: 2)"
     )]
@@ -1364,7 +1364,7 @@ mod tests {
     #[case(
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
-            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) }],
+            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) }],
          refuted: Vec::new(), }),
         "{ true → 0 }"
     )]
@@ -1373,8 +1373,8 @@ mod tests {
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![
-                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::Int(1)) },
-                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) },
+                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::int(1)) },
+                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) },
             ],
          refuted: Vec::new(), }),
         "{ x → 1; true → 0 }"
@@ -1400,7 +1400,7 @@ mod tests {
         TypedExpr::new(TypedExprNode::Transact {
             keys: vec![TransactKey {
                 name: "i".into(),
-                init: Expr::lit(Lit::Int(0)), site: None, }],
+                init: Expr::lit(Lit::int(0)), site: None, }],
             writers: vec![WriterSite {
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
@@ -1419,10 +1419,10 @@ mod tests {
             keys: vec![
                 TransactKey {
                     name: "x".into(),
-                    init: Expr::lit(Lit::Int(0)), site: None, },
+                    init: Expr::lit(Lit::int(0)), site: None, },
                 TransactKey {
                     name: "y".into(),
-                    init: Expr::lit(Lit::Int(1)), site: None, },
+                    init: Expr::lit(Lit::int(1)), site: None, },
             ],
             writers: vec![WriterSite {
                 read_keys: vec!["x".into(), "y".into()],
@@ -1462,7 +1462,7 @@ mod tests {
     #[case(
         Expr::letrec(
             vec![
-                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::Int(0))),
+                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::int(0))),
                 (TypedBinding::new_unannotated("y", Occurrence::mint()), Expr::var("x")),
             ],
             Expr::var("y"),
@@ -1482,7 +1482,7 @@ mod tests {
                     user_annotation: None,
                     transparency: BindingTransparency::Transparent, site: None,
                 },
-                Expr::lit(Lit::Int(0)),
+                Expr::lit(Lit::int(0)),
             )],
             Expr::var("x"),
         ),
@@ -1553,9 +1553,9 @@ mod tests {
                         Expr::var("y"),
                         BinOpKind::Arithmetic(ArithmeticKind::Add),
                         Expr::binop(
-                            Expr::lit(Lit::Int(1)),
+                            Expr::lit(Lit::int(1)),
                             BinOpKind::Arithmetic(ArithmeticKind::Mul),
-                            Expr::lit(Lit::Int(2)),
+                            Expr::lit(Lit::int(2)),
                         ),
                     ),
                 ),

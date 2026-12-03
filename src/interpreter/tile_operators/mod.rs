@@ -3247,7 +3247,7 @@ pub(crate) mod test_helpers {
         let step = |engine: &mut CommitEngine, p: u64| {
             let writes = HashMap::from([(
                 store_key(&crate::ccl::Label::new("acc")),
-                Value::Int(p as i64),
+                Value::int(p as i64),
             )]);
             engine.step(Position::new(Value::UInt(p)), Some(writes));
             engine.render_full_store_tile(&tiling)

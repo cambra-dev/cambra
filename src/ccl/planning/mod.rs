@@ -597,9 +597,9 @@ pub(crate) mod test_helpers {
     pub(crate) fn list_123() -> Expr {
         let int = int_ty();
         Expr::list(vec![
-            Expr::lit(Lit::Int(1)).with_ty(int.clone()),
-            Expr::lit(Lit::Int(2)).with_ty(int.clone()),
-            Expr::lit(Lit::Int(3)).with_ty(int.clone()),
+            Expr::lit(Lit::int(1)).with_ty(int.clone()),
+            Expr::lit(Lit::int(2)).with_ty(int.clone()),
+            Expr::lit(Lit::int(3)).with_ty(int.clone()),
         ])
         .with_ty(data_fun_ty(Type::UIntRange(3), int))
     }
@@ -1015,7 +1015,7 @@ mod tests {
             RecordEntry::new(
                 "n",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(0)).with_ty(int.clone()),
+                Expr::lit(Lit::int(0)).with_ty(int.clone()),
             ),
         ]))
         .with_ty(Type::Record(vec![

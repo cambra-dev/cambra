@@ -856,7 +856,7 @@ mod tests {
             .map(|x| match x > 1 {
                 true => Value::Union {
                     tag: tag("some"),
-                    inner: Box::new(Value::Int(x)),
+                    inner: Box::new(Value::int(x)),
                 },
                 false => Value::Union {
                     tag: tag("none"),
@@ -917,7 +917,7 @@ mod tests {
                     inner: Box::new(if i % 3 == 0 {
                         Value::Unit
                     } else {
-                        Value::Int(i)
+                        Value::int(i)
                     }),
                 })
                 .collect();
@@ -967,7 +967,7 @@ mod tests {
             .map(|i| match some(i) {
                 Some(p) => Value::Union {
                     tag: tag("some"),
-                    inner: Box::new(Value::Int(p)),
+                    inner: Box::new(Value::int(p)),
                 },
                 None => Value::Union {
                     tag: tag("none"),
@@ -1017,7 +1017,7 @@ mod tests {
                 inner: Box::new(if none_at(i) {
                     Value::Unit
                 } else {
-                    Value::Int(i)
+                    Value::int(i)
                 }),
             })
             .collect();
@@ -1090,7 +1090,7 @@ mod tests {
                 },
                 _ => Value::Union {
                     tag: tag("some"),
-                    inner: Box::new(Value::Int(i)),
+                    inner: Box::new(Value::int(i)),
                 },
             })
             .collect();
@@ -1161,7 +1161,7 @@ mod tests {
                 } else {
                     Value::Union {
                         tag: tag("some"),
-                        inner: Box::new(Value::Int(payload(i))),
+                        inner: Box::new(Value::int(payload(i))),
                     }
                 }
             })
@@ -1412,7 +1412,7 @@ mod tests {
                 inner: Box::new(if i % 3 == 0 {
                     Value::Unit
                 } else {
-                    Value::Int(i)
+                    Value::int(i)
                 }),
             })
             .collect();
@@ -1504,7 +1504,7 @@ mod tests {
         let literal = Expr::new(TypedExprNode::Record(vec![RecordEntry::new(
             "a",
             Occurrence::mint(),
-            Expr::lit(Lit::Int(0)),
+            Expr::lit(Lit::int(0)),
         )]));
         let zero = Expr::apply(literal, Expr::builtin(Builtin::Const))
             .with_ty(Type::fun(a_ty.clone(), a_ty.clone()));
@@ -1586,7 +1586,7 @@ mod tests {
             .map(|i| Value::Union {
                 tag: tag(if i % 2 == 0 { "some" } else { "none" }),
                 inner: Box::new(if i % 2 == 0 {
-                    Value::Int(i * 10)
+                    Value::int(i * 10)
                 } else {
                     Value::Unit
                 }),
@@ -1849,7 +1849,7 @@ mod tests {
                 tag: tag("a"),
                 inner: Box::new(Value::Union {
                     tag: tag("x"),
-                    inner: Box::new(Value::Int(i)),
+                    inner: Box::new(Value::int(i)),
                 }),
             },
             1 => Value::Union {
@@ -1934,7 +1934,7 @@ mod tests {
             .eval(&Tile::Scalar(ColumnValue::Ints(vec![0, 5, 1, 9])));
         let some = |n| Value::Union {
             tag: tag("some"),
-            inner: Box::new(Value::Int(n)),
+            inner: Box::new(Value::int(n)),
         };
         let got: Vec<Value> = (0..4).map(|i| out.index_at(i)).collect();
         assert_eq!(
@@ -2002,11 +2002,11 @@ mod tests {
         let want = |x: i64| match x {
             x if x > 2000 => Value::Union {
                 tag: tag("some"),
-                inner: Box::new(Value::Int(x)),
+                inner: Box::new(Value::int(x)),
             },
             x if x > 1000 => Value::Union {
                 tag: tag("some"),
-                inner: Box::new(Value::Int(x * 2)),
+                inner: Box::new(Value::int(x * 2)),
             },
             _ => Value::Union {
                 tag: tag("none"),

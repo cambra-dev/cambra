@@ -56,6 +56,7 @@
 //! entailment.
 
 use crate::ccl::infer::solver::Solver;
+use crate::int::Int;
 use std::collections::{HashMap, HashSet};
 use std::io;
 
@@ -1234,7 +1235,7 @@ impl<'a> Encode<'a> {
                 return equal;
             }
             match &e.node {
-                TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(*n)),
+                TypedExprNode::Lit(Lit::Int(n)) => Ok(self.numeral(n)),
                 TypedExprNode::Lit(Lit::Bool(b)) => Ok(if *b {
                     self.ctx.true_()
                 } else {
@@ -1522,9 +1523,11 @@ impl<'a> Encode<'a> {
 
     /// SMT-LIB numerals are non-negative, so a negative literal encodes as a
     /// negation applied to its magnitude.
-    fn numeral(&self, n: i64) -> SExpr {
-        let magnitude = self.ctx.numeral(n.unsigned_abs());
-        if n < 0 {
+    /// `n` as an SMT-LIB numeral, of any size: a negative one is the negation of its magnitude,
+    /// as SMT-LIB writes no negative numeral.
+    fn numeral(&self, n: &Int) -> SExpr {
+        let magnitude = self.ctx.atom(n.abs().to_string());
+        if n.is_negative() {
             self.ctx.negate(magnitude)
         } else {
             magnitude
@@ -1746,7 +1749,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n)).with_ty(int())
+        TypedExpr::lit(Lit::int(n)).with_ty(int())
     }
 
     fn add(l: TypedExpr, r: TypedExpr) -> TypedExpr {

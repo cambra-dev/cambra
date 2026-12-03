@@ -556,7 +556,7 @@ fn copies_of(marker: i64, code: &str) -> usize {
     fn count(marker: i64, e: &Expr) -> usize {
         let mut n = usize::from(matches!(
             e.node,
-            TypedExprNode::Lit(cambra::ccl::Lit::Int(v)) if v == marker
+            TypedExprNode::Lit(cambra::ccl::Lit::Int(ref v)) if *v == marker
         ));
         e.walk_children(|c| n += count(marker, c));
         n

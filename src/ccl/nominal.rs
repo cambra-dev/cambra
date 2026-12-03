@@ -1676,7 +1676,7 @@ mod tests {
             let record = Expr::new(TypedExprNode::Record(vec![RecordEntry::new(
                 label,
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
             )]));
             let predicate = Expr::binop(
                 Expr::var(Name::elem()),
@@ -1718,7 +1718,7 @@ mod tests {
             let predicate = Expr::binop(
                 Expr::var(Name::elem()),
                 BinOpKind::Compare(CompareKind::Greater),
-                Expr::lit(Lit::Int(0)),
+                Expr::lit(Lit::int(0)),
             );
             Type::refined_one(int(), Refinement::born(Rc::new(predicate)))
         };

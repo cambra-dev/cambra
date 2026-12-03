@@ -1652,8 +1652,8 @@ mod tests {
                 tag,
                 inner: Box::new(Value::Record(
                     [
-                        ("sku".into(), Value::Int(16)),
-                        ("qty".into(), Value::Int(3))
+                        ("sku".into(), Value::int(16)),
+                        ("qty".into(), Value::int(3))
                     ]
                     .into()
                 ))
@@ -1867,7 +1867,7 @@ mod projection_tests {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let mut seven = ConstantProducer {
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            operator: Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int))),
+            operator: Arc::new(Constant::new(Value::int(7), Extent::Base(BaseType::Int))),
         };
         assert_eq!(
             seven.read_in_pipeline(tiling.universal_guard()),

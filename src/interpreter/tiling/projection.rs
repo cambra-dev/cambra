@@ -3341,7 +3341,7 @@ mod tests {
             Predicate::True,
             Predicate::True,
         );
-        let kept = Predicate::point(Value::Int(1)).union(&Predicate::point(Value::Int(3)));
+        let kept = Predicate::point(Value::int(1)).union(&Predicate::point(Value::int(3)));
         tile.restrict_to_keys(&kept);
         assert_eq!(
             tile,

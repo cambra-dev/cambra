@@ -807,11 +807,11 @@ mod projection_tests {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .add_data(&[
-                (Value::UInt(0), Value::Int(10)),
-                (Value::UInt(1), Value::Int(20)),
-                (Value::UInt(2), Value::Int(30)),
-                (Value::UInt(3), Value::Int(40)),
-                (Value::UInt(4), Value::Int(50)),
+                (Value::UInt(0), Value::int(10)),
+                (Value::UInt(1), Value::int(20)),
+                (Value::UInt(2), Value::int(30)),
+                (Value::UInt(3), Value::int(40)),
+                (Value::UInt(4), Value::int(50)),
             ]);
         source
             .write()

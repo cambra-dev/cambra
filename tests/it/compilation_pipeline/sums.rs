@@ -19,31 +19,31 @@ use super::helpers::*;
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // Consumed whole, without an iteration site of its own.
-#[case("sum(box([1, 2, 3]))", Value::Int(6))]
+#[case("sum(box([1, 2, 3]))", Value::int(6))]
 // Iterated: inline, let-bound, and through a UDF parameter.
-#[case("sum([y for y in box([1, 2, 3])])", Value::Int(6))]
+#[case("sum([y for y in box([1, 2, 3])])", Value::int(6))]
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    sum([y for y in x])"#}, Value::Int(6))]
+    sum([y for y in x])"#}, Value::int(6))]
 #[case(
     indoc::indoc! {r#"
 
         def f(xs):
             sum([y for y in xs])
         f(box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 // A mapping body, which composes onto the source rather than collapsing to it.
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    sum([y * 10 for y in x])"#}, Value::Int(60))]
+    sum([y * 10 for y in x])"#}, Value::int(60))]
 // The same mapping body over an **inline** box. Both halves are needed and neither
 // implies the other: the body is what puts the `box` inside a point-free chain, and
 // being inline is what leaves it there as an interior morphism — where `lambda_elim`
 // re-types it as the sum's body, so the erasure has to read the type the introduction
 // states rather than the one the node ended up with.
-#[case("sum([y * 10 for y in box([1, 2, 3])])", Value::Int(60))]
-#[case("sum([y * 10 for y in box([z for z in [1, 2, 3]])])", Value::Int(60))]
+#[case("sum([y * 10 for y in box([1, 2, 3])])", Value::int(60))]
+#[case("sum([y * 10 for y in box([z for z in [1, 2, 3]])])", Value::int(60))]
 fn a_boxed_collection_is_consumed_like_the_collection_it_wraps(
     #[case] code: &str,
     #[case] expected: Value,
@@ -62,16 +62,16 @@ fn a_boxed_collection_is_consumed_like_the_collection_it_wraps(
 /// on a candidate would double-apply these.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum(box([z for z in [1, 2, 3] if z > 1]))", Value::Int(5))]
+#[case("sum(box([z for z in [1, 2, 3] if z > 1]))", Value::int(5))]
 #[case(
     "sum([y for y in box([z for z in [1, 2, 3] if z > 1])])",
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case(
     indoc::indoc! {r#"
         x = box([z for z in [1, 2, 3] if z > 1])
         sum([y for y in x])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 fn a_filter_inside_the_box_is_already_compiled(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -91,17 +91,17 @@ fn a_filter_inside_the_box_is_already_compiled(#[case] code: &str, #[case] expec
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // How the box reaches the generator: inline, let-bound, UDF parameter.
-#[case("sum([y for y in box([1, 2, 3]) if y > 1])", Value::Int(5))]
+#[case("sum([y for y in box([1, 2, 3]) if y > 1])", Value::int(5))]
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    sum([y for y in x if y > 1])"#}, Value::Int(5))]
+    sum([y for y in x if y > 1])"#}, Value::int(5))]
 #[case(
     indoc::indoc! {r#"
 
         def f(xs):
             sum([y for y in xs if y > 1])
         f(box([1, 2, 3]))"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 // A mapping body as well as the identity one: the identity comprehension
 // simplifies to a bare `cast`, so it alone would not exercise the composed form.
@@ -109,57 +109,57 @@ fn a_filter_inside_the_box_is_already_compiled(#[case] code: &str, #[case] expec
     indoc::indoc! {r#"
         x = box([1, 2, 3])
         sum([y * 10 for y in x if y > 1])"#},
-    Value::Int(50)
+    Value::int(50)
 )]
 // Predicate shapes: an empty result, an outer binding, a conjunction. (An
 // always-true predicate cannot discriminate a dropped filter from a working
 // one, so it sits with the controls above.)
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    sum([y for y in x if y > 100])"#}, Value::Int(0))]
+    sum([y for y in x if y > 100])"#}, Value::int(0))]
 // A filter that admits *every* element. It cannot tell a working restrict from a
 // dropped one by its answer — but it belongs here rather than with the controls,
 // because planning refuses a site that still owes a restrict rather than dropping
 // it, and this owes one like any other.
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    sum([y for y in x if y > 0])"#}, Value::Int(6))]
+    sum([y for y in x if y > 0])"#}, Value::int(6))]
 #[case(
     indoc::indoc! {r#"
         k: Int = 1
         x = box([1, 2, 3])
         sum([y for y in x if y > k])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case(
     indoc::indoc! {r#"
         x = box([1, 2, 3])
         sum([y for y in x if y > 1 and y < 3])"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // A consumer other than `sum`. The predicate discriminates: unfiltered `max` is
 // 3, so a dropped filter is visible.
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    max([y for y in x if y < 3])"#}, Value::Int(2))]
+    max([y for y in x if y < 3])"#}, Value::int(2))]
 // `min` under the same filter: unfiltered `min` is 1, so only a filter that drops 1 is visible.
 #[case(indoc::indoc! {r#"
     x = box([1, 2, 3])
-    min([y for y in x if y > 1])"#}, Value::Int(2))]
+    min([y for y in x if y > 1])"#}, Value::int(2))]
 // Two consumers of one box, each with its own filter — the restrictions belong
 // to the sites, not to the boxed value they share.
 #[case(
     indoc::indoc! {r#"
         x = box([1, 2, 3])
         sum([y for y in x if y > 1]) + sum([z for z in x if z > 2])"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // ...and one filtered consumer beside an unfiltered one.
 #[case(
     indoc::indoc! {r#"
         x = box([1, 2, 3])
         sum([y for y in x]) + sum([z for z in x if z > 1])"#},
-    Value::Int(11)
+    Value::int(11)
 )]
 fn a_filter_over_a_boxed_source_is_applied(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -176,7 +176,7 @@ fn a_filter_over_a_box_that_already_carries_one() {
         indoc::indoc! {r#"
             x = box([z for z in [1, 2, 3] if z > 1])
             sum([y for y in x if y < 3])"#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -195,13 +195,13 @@ fn a_filter_over_a_box_that_already_carries_one() {
 /// as the plain reading.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[case("sum([max(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::Int(7))]
-#[case("sum([sum(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::Int(15))]
+#[case("sum([max(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::int(7))]
+#[case("sum([sum(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::int(15))]
 // The other order, so neither aggregate is the one that could be folding both levels.
-#[case("max([sum(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::Int(12))]
+#[case("max([sum(r) for r in [box([1, 2]), box([3, 4, 5])]])", Value::int(12))]
 #[case(
     "sum([max(r) for r in box([box([1, 2]), box([3, 4, 5])])])",
-    Value::Int(7)
+    Value::int(7)
 )]
 // The outer box is determined — one candidate — so its own introduction still erases while
 // the inner ones stand.
@@ -210,52 +210,52 @@ fn a_filter_over_a_box_that_already_carries_one() {
         x = box([box([1, 2]), box([3, 4, 5])])
         sum([max(r) for r in x])
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 // Three elements, so the join names three candidates and no two rows share a length.
 #[case(
     "sum([max(r) for r in [box([1]), box([2, 3]), box([4, 5, 6])]])",
-    Value::Int(10)
+    Value::int(10)
 )]
 // A rectangular literal forms no sum at all: the element domains agree, so the join needs no
 // `box` and the elements are plain collections.
-#[case("sum([max(r) for r in [[1, 2], [3, 4]]])", Value::Int(6))]
+#[case("sum([max(r) for r in [[1, 2], [3, 4]]])", Value::int(6))]
 // **Through a copair.** `++` decomposes each operand's own sum into a variant tag, but merges
 // the operands' *codomains* into one variable — so where the elements are collections that
 // merge is a sum, and an arm's elements stand at it exactly as a literal's do.
 #[case(
     "sum([max(r) for r in ([box([1, 2])] ++ [box([3, 4, 5])])])",
-    Value::Int(7)
+    Value::int(7)
 )]
 // Jagged within one arm as well as across the two, so both merges carry candidates.
 #[case(
     "sum([max(r) for r in ([box([1, 2]), box([3, 4, 5])] ++ [box([6])])])",
-    Value::Int(13)
+    Value::int(13)
 )]
 // An empty row is a candidate like any other. `max` over the row sums answers 3, where
 // flattening answers 2.
-#[case("max([sum(r) for r in [box([]), box([1, 2])]])", Value::Int(3))]
+#[case("max([sum(r) for r in [box([]), box([1, 2])]])", Value::int(3))]
 // A single row is a join over one candidate, so the witness is determined and erases.
-#[case("sum([max(r) for r in [box([1, 2])]])", Value::Int(2))]
+#[case("sum([max(r) for r in [box([1, 2])]])", Value::int(2))]
 // **A filter over the outer collection** reads the collection at the index inside its
 // predicate, so the predicate holds its own copy of each `box`. That copy stands at the same
 // element position as the term's and is kept with it.
 #[case(
     "sum([max(r) for r in [box([1, 2]), box([3, 4, 5])] if max(r) > 2])",
-    Value::Int(5)
+    Value::int(5)
 )]
 // **Inside a tuple**, whose fields are each handed their own element type, and so as the
 // values of a `map`, which takes its entries as a list of pairs.
 #[case(
     r#"sum([max(p.1) for p in [("a", box([1])), ("b", box([2, 3]))]])"#,
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case(
     indoc! {r#"
         m = map([("a", box([1])), ("b", box([2, 3]))])
         sum([max(r) for r in m])
     "#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // **Through a mutable variable and a feed**, which merge their writes into one variable. Each
 // write here is a whole list literal, so its elements stand at the literal's element position.
@@ -265,7 +265,7 @@ fn a_filter_over_a_box_that_already_carries_one() {
         xs = [box([1]), box([2, 3])]
         sum([max(r) for r in xs])
     "},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case(
     indoc! {r"
@@ -273,18 +273,18 @@ fn a_filter_over_a_box_that_already_carries_one() {
         x <<= [box([1]), box([2, 3])]
         sum([max(r) for r in x])
     "},
-    Value::Int(4)
+    Value::int(4)
 )]
 // **A filter over each row**, whose refinement reads the row and so narrows each row's own
 // domain, which is a candidate of the element position's witness. Unfiltered, these answer 15
 // and 7.
 #[case(
     "sum([sum([v for v in r if v > 1]) for r in [box([1, 2]), box([3, 4, 5])]])",
-    Value::Int(14)
+    Value::int(14)
 )]
 #[case(
     "sum([max([v for v in r if v < 4]) for r in [box([1, 2]), box([3, 4, 5])]])",
-    Value::Int(5)
+    Value::int(5)
 )]
 // **Inside a `def`**, generalized over its parameter.
 #[case(
@@ -293,7 +293,7 @@ fn a_filter_over_a_box_that_already_carries_one() {
             sum([sum(r2) for r2 in [box([1, 2]), box([3])]])
         f(3)
     "},
-    Value::Int(6)
+    Value::int(6)
 )]
 fn a_jagged_nested_collection_is_consumed_at_each_rows_own_domain(
     #[case] code: &str,
@@ -356,7 +356,7 @@ fn a_comprehension_over_a_witness_domained_collection_composes_with_it() {
                 sum([sum(r) for r in xs])
             f(box([box([1,2]), box([3,4,5])]))
         "},
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -399,7 +399,7 @@ fn a_correlated_comprehension_over_a_witness_domained_collection(
     #[case] code: &str,
     #[case] total: i64,
 ) {
-    check_scalar(code, Value::Int(total));
+    check_scalar(code, Value::int(total));
 }
 
 /// **A `let`-bound row reaches a jagged position written in place.** Inlining moves a
@@ -416,7 +416,7 @@ fn a_correlated_comprehension_over_a_witness_domained_collection(
     sum([max(r) for r in [x] ++ [box([3, 4, 5])]])
 "})]
 fn a_let_bound_row_at_a_jagged_position_is_read_in_place(#[case] code: &str) {
-    check_scalar(code, Value::Int(7));
+    check_scalar(code, Value::int(7));
 }
 
 /// **A row read from a mutable variable does not compile at a jagged position.** The literal
@@ -445,7 +445,7 @@ fn jagged_rows_merged_by_two_appends() {
             x << box([2, 3])
             sum([sum(r) for r in x])
         "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -460,7 +460,7 @@ fn jagged_rows_merged_by_a_keyed_write() {
                 m["b"] := box([2, 3])
             sum([max(r) for r in await_final(m)])
         "#},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -540,20 +540,20 @@ fn a_filtered_candidate_reaching_a_list_position_is_refused(
     for r in xs:
         total += 1
     total
-"}, Value::Int(2))]
+"}, Value::int(2))]
 #[case(indoc! {r"
     total := 0
     for x in box([1, 2]):
         total += x
     total
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case(indoc! {r"
     xs: Mut(List(Int)) := box([1, 2, 3])
     total := 0
     for x in xs:
         total += x
     total
-"}, Value::Int(6))]
+"}, Value::int(6))]
 fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -573,7 +573,7 @@ fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: 
     for x in (box([1, 2]) if c else box([1, 2, 3])):
         total += x
     total
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::let_bound(indoc! {r"
     c: Bool = False
     xs = box([1, 2]) if c else box([1, 2, 3])
@@ -581,7 +581,7 @@ fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: 
     for x in xs:
         total += x
     total
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::returned_by_a_def(indoc! {r"
     def pick(c: Bool):
         box([1, 2]) if c else box([1, 2, 3])
@@ -590,7 +590,7 @@ fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: 
     for x in pick(c):
         total += x
     total
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::two_loops_over_one(indoc! {r"
     c: Bool = False
     xs = box([1, 2]) if c else box([1, 2, 3])
@@ -601,14 +601,14 @@ fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: 
     for y in xs:
         n += 1
     total * 10 + n
-"}, Value::Int(63))]
+"}, Value::int(63))]
 #[case::of_comprehensions(indoc! {r"
     c = 1 > 0
     total := 0
     for x in (box([v + 1 for v in [1, 2]]) if c else box([v * 2 for v in [1, 2, 3]])):
         total += x
     total
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::nested(indoc! {r"
     c: Bool = True
     total := 0
@@ -616,21 +616,21 @@ fn a_loop_over_a_sum_ranges_over_its_keys(#[case] code: &str, #[case] expected: 
         for y in (box([10]) if c else box([10, 20])):
             total += x * y
     total
-"}, Value::Int(10))]
+"}, Value::int(10))]
 #[case::chosen_per_row(indoc! {r"
     total := 0
     for i in [1, 2]:
         for q in (box([1, 2]) if i > 1 else box([3, 4, 5])):
             total += q
     total
-"}, Value::Int(15))]
+"}, Value::int(15))]
 #[case::chosen_per_row_among_three(indoc! {r"
     total := 0
     for i in [1, 2, 3]:
         for q in (box([1]) if i == 1 else box([1, 2]) if i == 2 else box([1, 2, 3])):
             total += q * i
     total
-"}, Value::Int(25))]
+"}, Value::int(25))]
 fn a_loop_writing_over_a_conditional_ranges_over_the_chosen_keys(
     #[case] code: &str,
     #[case] expected: Value,
@@ -648,12 +648,12 @@ fn a_loop_writing_over_a_conditional_ranges_over_the_chosen_keys(
     a: List(Int) = box([1, 2])
     b: List(Int) = box([3])
     sum(a if c else b)
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::a_function_s_parameters(indoc! {r"
     def pick(c: Bool, a: List(Int), b: List(Int)) => List(Int):
         a if c else b
     sum(pick(False, box([1, 2]), box([3])))
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::chosen_per_row(indoc! {r"
     a: List(Int) = box([1, 2])
     b: List(Int) = box([3])
@@ -662,7 +662,7 @@ fn a_loop_writing_over_a_conditional_ranges_over_the_chosen_keys(
         for x in (a if i > 1 else b):
             total += x * i
     total
-"}, Value::Int(9))]
+"}, Value::int(9))]
 fn a_conditional_between_collections_whose_domains_their_values_hold(
     #[case] code: &str,
     #[case] expected: Value,
@@ -685,7 +685,7 @@ fn a_conditional_between_collections_whose_domains_their_values_hold(
             case Coll::b(v):
                 v
     sum(items(Coll::b(box([1, 2]))))
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::under_nested_loops(indoc! {r"
     type Coll:
         a(List(Int))
@@ -703,7 +703,7 @@ fn a_conditional_between_collections_whose_domains_their_values_hold(
             for x in items(c):
                 total += x * i
     total
-"}, Value::Int(36))]
+"}, Value::int(36))]
 #[case::the_first_arm_under_nested_loops(indoc! {r"
     type Coll:
         a(List(Int))
@@ -721,7 +721,7 @@ fn a_conditional_between_collections_whose_domains_their_values_hold(
             for x in items(c):
                 total += x * i
     total
-"}, Value::Int(36))]
+"}, Value::int(36))]
 fn a_match_selecting_a_collection(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -794,14 +794,14 @@ fn a_feed_over_a_conditional_chosen_per_row_is_keyed_by_its_arm(
     for x in [v + 1 for v in box([1, 2, 3])]:
         total += x
     total
-"}, Value::Int(9))]
+"}, Value::int(9))]
 #[case::filtered(indoc! {r"
     xs: List(Int) = box([1, 2, 3])
     total := 0
     for x in [v for v in xs if v > 1]:
         total += x
     total
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::filtered_let_bound(indoc! {r"
     xs: List(Int) = box([1, 2, 3])
     ys = [v for v in xs if v > 1]
@@ -809,7 +809,7 @@ fn a_feed_over_a_conditional_chosen_per_row_is_keyed_by_its_arm(
     for x in ys:
         total += x
     total
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::in_a_loop(indoc! {r"
     xs: List(Int) = box([1, 2])
     total := 0
@@ -817,7 +817,7 @@ fn a_feed_over_a_conditional_chosen_per_row_is_keyed_by_its_arm(
         for x in [v + r for v in xs]:
             total += x
     total
-"}, Value::Int(12))]
+"}, Value::int(12))]
 fn a_loop_over_a_comprehension_over_a_sum(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -833,33 +833,33 @@ fn a_loop_over_a_comprehension_over_a_sum(#[case] code: &str, #[case] expected: 
     b = box([1, 2]) if c else box([1, 2, 3])
     ys = [x * 2 for x in b] if d else [x * 3 for x in b]
     sum(ys)
-"}, Value::Int(9))]
+"}, Value::int(9))]
 #[case::a_boxed_comprehension_returns_as_its_sources_type(indoc! {r"
     def doubled(xs: List(Int)) => List(Int):
         box([x * 2 for x in xs])
     sum(doubled(box([1, 2, 3])))
-"}, Value::Int(12))]
+"}, Value::int(12))]
 #[case::a_boxed_comprehension_binds_as_its_sources_type(indoc! {r"
     xs: List(Int) = box([1, 2, 3])
     ys: List(Int) = box([x * 2 for x in xs])
     sum(ys)
-"}, Value::Int(12))]
+"}, Value::int(12))]
 #[case::boxed_branches_join(indoc! {r"
     c: Bool = False
     b1 = box([1, 2])
     b2 = box([1, 2, 3])
     sum(box([y for y in b1]) if c else box([z for z in b2]))
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::a_filtered_box_is_a_collection(indoc! {r"
     xs = box([1, 2, 3])
     ys: Collection(Int) = box([x for x in xs if x > 1])
     sum(ys)
-"}, Value::Int(5))]
+"}, Value::int(5))]
 #[case::a_boxed_comprehension_over_a_map_is_a_map(indoc! {r#"
     held = box(map([("btc", 2), ("eth", 1)]))
     qty: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
     sum(await_final(qty))
-"#}, Value::Int(30000))]
+"#}, Value::int(30000))]
 fn a_comprehension_over_a_box_is_keyed_like_it(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -874,17 +874,17 @@ fn a_comprehension_over_a_box_is_keyed_like_it(#[case] code: &str, #[case] expec
 #[case::grouped(indoc! {r"
     b = box([1, 2, 3])
     sum([sum(g) for g in groupby([x for x in b], \x -> x > 1)])
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::mapped(indoc! {r"
     b = box([1, 2, 3])
     sum(map([(x, x * 10) for x in b]))
-"}, Value::Int(60))]
+"}, Value::int(60))]
 #[case::returned_from_a_function(indoc! {r"
     def f(b):
         c = [(x, 1) for x in b]
         map(c)
     sum(f(box([1, 2])))
-"}, Value::Int(2))]
+"}, Value::int(2))]
 fn a_re_keying_constructor_takes_a_comprehension_over_a_box(
     #[case] code: &str,
     #[case] expected: Value,

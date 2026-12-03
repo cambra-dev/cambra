@@ -271,7 +271,7 @@ fn refined_int() -> Type {
 /// conversion) reads the predicate from `target`.
 #[test]
 fn metric_counts_predicate_on_cast_target() {
-    let expr = Expr::cast(Expr::lit(Lit::Int(1)), refined_int());
+    let expr = Expr::cast(Expr::lit(Lit::int(1)), refined_int());
     assert_eq!(distinct_predicate_rcs(&expr), 1);
 }
 
@@ -293,7 +293,7 @@ fn metric_counts_predicate_on_let_binding_slot() {
     let mut expr = Expr::let_bind(
         "x",
         Occurrence::mint(),
-        Expr::lit(Lit::Int(1)).with_ty(refined_int()),
+        Expr::lit(Lit::int(1)).with_ty(refined_int()),
         Expr::var("x"),
     );
     if let TypedExprNode::Let { bound_expr, .. } = &mut expr.node {

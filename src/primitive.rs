@@ -11,8 +11,24 @@
 //! [`crate::scalar_ops`] does, because the layering forbids `ccl` from depending on the
 //! interpreter.
 
+use crate::int::Int;
+
 /// Each row names the compiler primitive, its CHL declaration, and its typed row function.
 /// Both the column kernel and constant evaluator derive their dispatch from this inventory.
+///
+/// A parameter of CHL type `Int` reaches its row function in one of two ways, which the row
+/// names by the parameter's kind:
+///
+/// - `Int`: the row function reads the [`Int`] itself, at any size. Arithmetic on the integer
+///   reads it this way.
+/// - `SaturatingInt`: the row function reads an `i64`, the argument clamped to `i64`
+///   ([`Int::saturating_i64`]). The clamp is exact only where the row function answers the same
+///   at every value beyond some bound inside `i64`: a position clamped to a length, a code checked
+///   against a range, or a count sizing a result too large to hold either way.
+///   `saturating_parameters_answer_alike_beyond_i64` checks that claim for every such row.
+///
+/// Both kinds are `Int` in the CHL declaration, so lowering checks them alike.
+/// An `Int` result may be any value that converts into an [`Int`].
 macro_rules! primitives {
     ($consumer:ident) => {
         $consumer! {
@@ -25,10 +41,10 @@ macro_rules! primitives {
             StringContains, "std::string", "contains", contains(s: String, part: String) -> Base(Bool);
             StringStartsWith, "std::string", "starts_with", starts_with(s: String, prefix: String) -> Base(Bool);
             StringEndsWith, "std::string", "ends_with", ends_with(s: String, suffix: String) -> Base(Bool);
-            StringSlice, "std::string", "slice", slice(s: String, start: Int, end: Int) -> Base(String);
+            StringSlice, "std::string", "slice", slice(s: String, start: SaturatingInt, end: SaturatingInt) -> Base(String);
             StringReplace, "std::string", "replace", replace(s: String, part: String, by: String) -> Base(String);
             StringCodePoint, "std::string", "code_point", code_point(s: String) -> Option(Int);
-            StringFromCodePoint, "std::string", "from_code_point", from_code_point(n: Int) -> Option(String);
+            StringFromCodePoint, "std::string", "from_code_point", from_code_point(n: SaturatingInt) -> Option(String);
             StringTrimStart, "std::string", "trim_start", trim_start(s: String) -> Base(String);
             StringTrimEnd, "std::string", "trim_end", trim_end(s: String) -> Base(String);
             StringIsDigit, "std::string", "is_digit", is_digit(s: String) -> Base(Bool);
@@ -36,7 +52,7 @@ macro_rules! primitives {
             StringIsSpace, "std::string", "is_space", is_space(s: String) -> Base(Bool);
             StringFind, "std::string", "find", find(s: String, part: String) -> Option(Int);
             StringCount, "std::string", "count", count(s: String, part: String) -> Base(Int);
-            StringRepeat, "std::string", "repeat", repeat(s: String, n: Int) -> Base(String);
+            StringRepeat, "std::string", "repeat", repeat(s: String, n: SaturatingInt) -> Base(String);
             StringRfind, "std::string", "rfind", rfind(s: String, part: String) -> Option(Int);
             StringIsUpper, "std::string", "is_upper", is_upper(s: String) -> Base(Bool);
             StringIsLower, "std::string", "is_lower", is_lower(s: String) -> Base(Bool);
@@ -88,12 +104,13 @@ pub struct Signature {
 /// A base value passed to a primitive during constant evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScalarValue {
-    Int(i64),
+    Int(Int),
     Bool(bool),
     String(smol_str::SmolStr),
 }
 
 /// The value a primitive answers during constant evaluation.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ScalarResult {
     Base(ScalarValue),
     Option(Option<ScalarValue>),
@@ -110,7 +127,13 @@ macro_rules! read_value {
         let ScalarValue::Int(n) = $arg else {
             return None;
         };
-        *n
+        n
+    }};
+    (SaturatingInt, $arg:ident) => {{
+        let ScalarValue::Int(n) = $arg else {
+            return None;
+        };
+        n.saturating_i64()
     }};
     (Bool, $arg:ident) => {{
         let ScalarValue::Bool(b) = $arg else {
@@ -122,10 +145,31 @@ macro_rules! read_value {
 
 macro_rules! result_value {
     (Base, $ty:ident, $result:expr) => {
-        ScalarResult::Base(ScalarValue::$ty($result))
+        ScalarResult::Base(ScalarValue::$ty($result.into()))
     };
     (Option, $ty:ident, $result:expr) => {
-        ScalarResult::Option($result.map(|v| ScalarValue::$ty(v)))
+        ScalarResult::Option($result.map(|v| ScalarValue::$ty(v.into())))
+    };
+}
+
+/// Whether a parameter of kind `$kind` is clamped to `i64` before its row function reads it.
+#[cfg(test)]
+macro_rules! is_saturating {
+    (SaturatingInt) => {
+        true
+    };
+    ($kind:ident) => {
+        false
+    };
+}
+
+/// The base type of a parameter of kind `$kind`, as the CHL declaration states it.
+macro_rules! param_type {
+    (SaturatingInt) => {
+        ScalarType::Int
+    };
+    ($kind:ident) => {
+        ScalarType::$kind
     };
 }
 
@@ -151,10 +195,16 @@ macro_rules! define_primitives {
             pub fn signature(self) -> Signature {
                 match self {
                     $(Self::$variant => Signature {
-                        params: &[$(ScalarType::$ty,)*],
+                        params: &[$(param_type!($ty),)*],
                         result: ResultType::$kind(ScalarType::$result),
                     },)*
                 }
+            }
+
+            /// Whether each parameter, in order, is a `SaturatingInt`.
+            #[cfg(test)]
+            pub(crate) fn saturating_params(self) -> &'static [bool] {
+                match self { $(Self::$variant => &[$(is_saturating!($ty),)*],)* }
             }
 
             /// Evaluate at link time, before the argument types are checked. A wrong argument
@@ -198,10 +248,9 @@ impl Primitive {
     fn defined_at(self, args: &[ScalarValue]) -> bool {
         match (self, args) {
             (Self::StringRepeat, [ScalarValue::String(s), ScalarValue::Int(n)]) => {
-                row::repeat_fits(s, *n)
+                row::repeat_fits(s, n.saturating_i64())
             }
-            (Self::MathAbs, [ScalarValue::Int(n)]) => *n != i64::MIN,
-            (Self::MathMod, [ScalarValue::Int(_), ScalarValue::Int(b)]) => *b != 0,
+            (Self::MathMod, [ScalarValue::Int(_), ScalarValue::Int(b)]) => !b.is_zero(),
             _ => true,
         }
     }
@@ -211,6 +260,8 @@ impl Primitive {
 pub mod row {
     use smol_str::{SmolStr, format_smolstr};
 
+    use crate::int::Int;
+
     /// The number of characters in `s`, each a Unicode scalar value. A string's length never
     /// exceeds `isize::MAX` bytes, and each character takes at least one, so the count fits an
     /// `i64`.
@@ -219,7 +270,7 @@ pub mod row {
     }
 
     /// `n` in decimal, with a leading `-` when it is negative.
-    pub fn from_int(n: i64) -> SmolStr {
+    pub fn from_int(n: &Int) -> SmolStr {
         format_smolstr!("{n}")
     }
 
@@ -429,13 +480,12 @@ pub mod row {
 
     /// The `Int` that `s` spells in base 10, read as Python's `int(s)` reads one from ASCII
     /// digits. Inside whitespace at either end, `s` is an optional sign followed by runs of ASCII
-    /// digits, each two runs separated by a single `_`. `None` where `s` spells no `Int` or its
-    /// value is outside `i64`.
+    /// digits, each two runs separated by a single `_`. `None` where `s` spells no `Int`.
     ///
     /// One difference from Python: `int` rejects U+001C through U+001F around the digits,
     /// although `str.isspace` accepts them. This skips every character [`is_whitespace`] accepts,
     /// as [`trim`] removes them.
-    pub fn parse_int(s: &str) -> Option<i64> {
+    pub fn parse_int(s: &str) -> Option<Int> {
         let s = s.trim_matches(is_whitespace);
         let (sign, digits) = match s.strip_prefix('-') {
             Some(digits) => ("-", digits),
@@ -624,24 +674,14 @@ pub mod row {
         SmolStr::from(hex)
     }
 
-    /// Absolute value, undefined for the least Int.
-    pub fn abs(n: i64) -> i64 {
-        n.checked_abs()
-            .expect("abs requires a representable magnitude")
+    /// The absolute value, defined for every `Int`.
+    pub fn abs(n: &Int) -> Int {
+        n.abs()
     }
 
-    /// Remainder of floor division. Opposite signs require adjusting the truncating remainder.
-    pub fn modulo(a: i64, b: i64) -> i64 {
-        assert_ne!(b, 0, "mod requires a nonzero divisor");
-        if b == -1 {
-            return 0;
-        }
-        let remainder = a % b;
-        if remainder != 0 && (remainder < 0) != (b < 0) {
-            remainder + b
-        } else {
-            remainder
-        }
+    /// The remainder of floor division, which takes the divisor's sign ([`Int::floor_mod`]).
+    pub fn modulo(a: &Int, b: &Int) -> Int {
+        a.floor_mod(b)
     }
 }
 
@@ -670,7 +710,7 @@ mod tests {
     }
 
     /// An `Int` is an optional sign and ASCII digits, a single `_` allowed between two digits,
-    /// inside whitespace at either end and within `Int`'s range.
+    /// inside whitespace at either end. `Int` is unbounded, so no run of digits is too long.
     #[test]
     fn an_int_is_an_optional_sign_and_digits() {
         for (s, value) in [
@@ -690,6 +730,15 @@ mod tests {
             ("9223372036854775807", i64::MAX),
             ("-9223372036854775808", i64::MIN),
         ] {
+            assert_eq!(parse_int(s), Some(Int::from(value)), "{s:?}");
+        }
+        let ten = Int::from(10);
+        for (s, value) in [
+            ("9223372036854775808", Int::from(i64::MAX) + Int::ONE),
+            ("-9223372036854775809", Int::from(i64::MIN) - Int::ONE),
+            ("1_000000000000000000000000000000", ten.pow(&Int::from(30))),
+            ("-1000000000000000000000000000000", -ten.pow(&Int::from(30))),
+        ] {
             assert_eq!(parse_int(s), Some(value), "{s:?}");
         }
         for s in [
@@ -707,7 +756,7 @@ mod tests {
             "1.0",
             "0x10",
             "١٢",
-            "9223372036854775808",
+            "9_223_372_036_854_775_808_",
         ] {
             assert_eq!(parse_int(s), None, "{s:?}");
         }
@@ -716,10 +765,14 @@ mod tests {
     /// `from_int` writes what `parse_int` reads back.
     #[test]
     fn a_decimal_reads_back() {
-        for n in [0, 1, -1, 1234, i64::MIN, i64::MAX] {
-            assert_eq!(parse_int(&from_int(n)), Some(n));
+        let beyond = Int::from(i64::MAX) * Int::from(i64::MAX);
+        for n in [0, 1, -1, 1234, i64::MIN, i64::MAX].map(Int::from) {
+            assert_eq!(parse_int(&from_int(&n)), Some(n));
         }
-        assert_eq!(from_int(-30), "-30");
+        for n in [beyond.clone(), -beyond] {
+            assert_eq!(parse_int(&from_int(&n)), Some(n));
+        }
+        assert_eq!(from_int(&Int::from(-30)), "-30");
     }
 
     /// Case maps each character, so a mapping may change the length; `trim` removes whitespace at
@@ -989,6 +1042,96 @@ mod tests {
         assert_eq!(sha256_int("héllo"), 4343819824053979717);
     }
 
+    /// A `SaturatingInt` parameter answers alike at every value beyond some bound inside `i64`,
+    /// which is what makes clamping its argument to `i64` exact (the table's doc). Each such
+    /// parameter is evaluated at values from `2^40` out past `i64` on either side, with every
+    /// combination of samples for the other parameters, and answers one value per side.
+    ///
+    /// A positive count repeating a non-empty string is not evaluated: from `2^40` on, the
+    /// result is larger than any memory holds, at every such count alike, and building it is
+    /// what the evaluation would try.
+    #[test]
+    fn saturating_parameters_answer_alike_beyond_i64() {
+        let two = Int::from(2);
+        let far_positive: Vec<Int> = [40, 62, 64, 100]
+            .map(|e| two.pow(&Int::from(e)))
+            .into_iter()
+            .chain([Int::from(i64::MAX)])
+            .collect();
+        let far_negative: Vec<Int> = far_positive
+            .iter()
+            .map(|v| -v)
+            .chain([Int::from(i64::MIN)])
+            .collect();
+        let samples = |t: &ScalarType| -> Vec<ScalarValue> {
+            match t {
+                ScalarType::Int => [-5, -1, 0, 1, 3, 50]
+                    .map(|n| ScalarValue::Int(Int::from(n)))
+                    .into(),
+                ScalarType::String => ["", "a", "héllo", "0123456789abcdef"]
+                    .map(|s| ScalarValue::String(s.into()))
+                    .into(),
+                ScalarType::Bool => vec![ScalarValue::Bool(false), ScalarValue::Bool(true)],
+            }
+        };
+        let mut checked = Vec::new();
+        for &p in Primitive::ALL {
+            let params = p.signature().params;
+            for (i, _) in p
+                .saturating_params()
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s)
+            {
+                let mut combos: Vec<Vec<ScalarValue>> = vec![Vec::new()];
+                for t in params {
+                    combos = combos
+                        .into_iter()
+                        .flat_map(|c| {
+                            samples(t).into_iter().map(move |v| {
+                                let mut c = c.clone();
+                                c.push(v);
+                                c
+                            })
+                        })
+                        .collect();
+                }
+                for combo in combos {
+                    for side in [&far_positive, &far_negative] {
+                        let unbuildable = p == Primitive::StringRepeat
+                            && side == &far_positive
+                            && combo[0] != ScalarValue::String("".into());
+                        if unbuildable {
+                            continue;
+                        }
+                        let answers: Vec<_> = side
+                            .iter()
+                            .map(|v| {
+                                let mut args = combo.clone();
+                                args[i] = ScalarValue::Int(v.clone());
+                                p.evaluate(&args)
+                            })
+                            .collect();
+                        assert!(
+                            answers.windows(2).all(|w| w[0] == w[1]),
+                            "{p:?} parameter {i} with {combo:?}: {answers:?}"
+                        );
+                    }
+                }
+                checked.push((p, i));
+            }
+        }
+        assert_eq!(
+            checked,
+            [
+                (Primitive::StringSlice, 1),
+                (Primitive::StringSlice, 2),
+                (Primitive::StringFromCodePoint, 0),
+                (Primitive::StringRepeat, 1),
+            ]
+        );
+    }
+
     #[test]
     fn floor_remainder_matches_wide_arithmetic() {
         let inputs = [
@@ -1012,7 +1155,10 @@ mod tests {
                 } else {
                     q
                 };
-                assert_eq!(i128::from(modulo(a, b)), wide_a - floor * wide_b);
+                assert_eq!(
+                    modulo(&Int::from(a), &Int::from(b)),
+                    Int::from(wide_a - floor * wide_b)
+                );
             }
         }
     }

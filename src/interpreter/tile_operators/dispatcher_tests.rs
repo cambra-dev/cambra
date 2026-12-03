@@ -860,7 +860,7 @@ fn an_aggregate_over_a_memo_becomes_terminal_at_every_morsel_size() {
         else {
             panic!("an aggregation")
         };
-        let total = SPARSE.iter().copied().map(value).sum();
+        let total: i64 = SPARSE.iter().copied().map(value).sum();
         assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
         assert_eq!(terminal, vec![true], "at morsels of {rows}");
     }

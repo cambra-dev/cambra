@@ -1360,7 +1360,7 @@ mod tests {
     fn a_join_appends_row_oriented_and_columnar_records_at_its_declared_width() {
         let extent = Extent::Record([("a".into(), Extent::Base(BaseType::Int))].into());
         let tiling = Tiling::cells(extent);
-        let wide = Value::Record([("a".into(), Value::Int(7)), ("w".into(), Value::Int(8))].into());
+        let wide = Value::Record([("a".into(), Value::int(7)), ("w".into(), Value::int(8))].into());
         let mut result = restated_in(Tile::Scalar(ColumnValue::Variants(vec![wide])), &tiling);
         let narrow = Tile::record([("a".into(), Tile::Scalar(ColumnValue::Ints(vec![9])))].into());
         result.merge_rows(restated_in(narrow, &tiling));
@@ -2005,7 +2005,7 @@ mod tests {
     fn tagged_int(arm: usize, key: i64) -> Value {
         Value::Union {
             tag: FieldKey::Index(arm),
-            inner: Box::new(Value::Int(key)),
+            inner: Box::new(Value::int(key)),
         }
     }
 

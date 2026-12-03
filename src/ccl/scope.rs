@@ -749,7 +749,7 @@ mod tests {
         TypedExpr::var(n)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn bind(n: &str) -> TypedBinding {
         TypedBinding::new_unannotated(n, Occurrence::mint())

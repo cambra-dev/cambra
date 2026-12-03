@@ -1240,7 +1240,7 @@ mod tests {
     #[test]
     fn flatten_release_beneath_a_standing_level_unflattens_under_the_row() {
         let producer = flatten_beneath_a_standing_level();
-        let p = |n: i64| Predicate::point(Value::Int(n));
+        let p = |n: i64| Predicate::point(Value::int(n));
         let flat = Predicate::Record(HashMap::from([
             (tuple_field(0), p(10)),
             (tuple_field(1), p(30)),
@@ -1526,7 +1526,7 @@ mod tests {
         let obsolete =
             TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
                 (tuple_field(0), Predicate::True),
-                (tuple_field(1), Predicate::at_or_below(Value::Int(1))),
+                (tuple_field(1), Predicate::at_or_below(Value::int(1))),
                 (tuple_field(2), Predicate::True),
             ]))));
         producer.release(obsolete);
@@ -1540,7 +1540,7 @@ mod tests {
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            Predicate::at_or_below(Value::Int(1))
+            Predicate::at_or_below(Value::int(1))
         );
         assert_eq!(fields[&tuple_field(1)], Predicate::True);
         assert_eq!(fields[&tuple_field(2)], Predicate::True);
@@ -1676,14 +1676,14 @@ mod tests {
     fn permuting_a_record_domain_permutes_a_staircase_statement() {
         let (mut input_tile, input_tiling) = make_three_field_records_tile_and_tiling();
         let whole = Predicate::Record(HashMap::from([
-            (tuple_field(0), Predicate::at_or_below(Value::Int(3))),
+            (tuple_field(0), Predicate::at_or_below(Value::int(3))),
             (tuple_field(1), Predicate::True),
             (tuple_field(2), Predicate::True),
         ]));
         let one_key = Predicate::point(Value::Record(HashMap::from([
-            (tuple_field(0), Value::Int(1)),
-            (tuple_field(1), Value::Int(3)),
-            (tuple_field(2), Value::Int(5)),
+            (tuple_field(0), Value::int(1)),
+            (tuple_field(1), Value::int(3)),
+            (tuple_field(2), Value::int(5)),
         ])));
         let stated = whole.minus(&one_key);
         if let Tile::DataFunction {
@@ -1711,9 +1711,9 @@ mod tests {
         // (1, 3, 5) permuted by [2, 0, 1] is (5, 1, 3): still excluded; (2, 4, 6) → (6, 2, 4) kept.
         let key = |a: i64, b: i64, c: i64| {
             Value::Record(HashMap::from([
-                (tuple_field(0), Value::Int(a)),
-                (tuple_field(1), Value::Int(b)),
-                (tuple_field(2), Value::Int(c)),
+                (tuple_field(0), Value::int(a)),
+                (tuple_field(1), Value::int(b)),
+                (tuple_field(2), Value::int(c)),
             ]))
         };
         assert!(

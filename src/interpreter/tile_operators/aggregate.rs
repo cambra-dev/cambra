@@ -1894,8 +1894,8 @@ mod tests {
         // Release key 1 only.
         let key_one = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
             intervalsets::IntervalSet::from(intervalsets::Interval::closed(
-                Value::Int(1),
-                Value::Int(1),
+                Value::int(1),
+                Value::int(1),
             )),
         )));
         producer.release(key_one.clone());
@@ -1917,7 +1917,7 @@ mod tests {
         };
         assert_eq!(
             domain.index_at(0),
-            Value::Int(2),
+            Value::int(2),
             "only the unreleased key may be emitted, got {second:?}"
         );
         assert_eq!(domain.len(), 1, "the released key must be gone: {second:?}");
@@ -1949,7 +1949,7 @@ mod tests {
                 Predicate::False,
                 BitSet::new(),
             )),
-            Predicate::at_or_below(Value::Int(1)),
+            Predicate::at_or_below(Value::int(1)),
             BitSet::new(),
         );
         let (spy, released) = QuietSpy::new(tile, in_tiling.clone());
@@ -1979,8 +1979,8 @@ mod tests {
 
         let key_two = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
             intervalsets::IntervalSet::from(intervalsets::Interval::closed(
-                Value::Int(2),
-                Value::Int(2),
+                Value::int(2),
+                Value::int(2),
             )),
         )));
         producer.release(key_two.clone());
