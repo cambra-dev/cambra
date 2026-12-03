@@ -795,12 +795,14 @@ impl MapResultProducer {
         // function that takes one is applied to the tile instead ([`FunctionDef::apply_tile`]
         // — `insert`, whose collection operand reaches it opened).
         let level = self.level;
-        if level.enclosing().is_some()
-            && matches!(input_tile.values_at(level), Tile::Record { .. })
-            && let Tile::Scalar(ColumnValue::Variants(functions)) = &function_tile
-            && let [Value::ComputableFunction(f)] = functions.as_slice()
-            && let Some(keep) = f.input_selection(input_tile.values_at(level))
-        {
+        let kernel = match &function_tile {
+            Tile::Scalar(ColumnValue::Variants(functions)) => match functions.as_slice() {
+                [Value::ComputableFunction(f)] => Some(f),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(keep) = kernel.and_then(|f| f.input_selection(input_tile.values_at(level))) {
             retain_readable_arguments(&mut input_tile, level, &keep);
         }
         // The rows above `level` the input calls complete, which bound what a computed value
@@ -814,7 +816,9 @@ impl MapResultProducer {
             input_tile.values_at_mut(level),
             Tile::Scalar(ColumnValue::Units(0)),
         );
-        *input_tile.values_at_mut(level) = if arguments.rows() == 0 {
+        let selected = arguments.rows();
+        let computable = kernel.is_some();
+        let result = if selected == 0 {
             // **No rows, no application.** The result has a row per argument, so it is the
             // empty one whatever the function is, built from the tiling. Applying instead
             // reads the arguments as a column, and an argument holding a level that no
@@ -822,8 +826,7 @@ impl MapResultProducer {
             // a transaction body's row once a universal release has emptied it.
             self.tiling().values_at(level).empty_at_no_rows()
         } else if arguments.holds_a_level()
-            && let f @ Tile::Scalar(_) = &function_tile
-            && let Some(Value::ComputableFunction(f)) = f.as_single()
+            && let Some(f) = kernel
         {
             let mut applied = f.apply_tile(arguments, f_domain_extent);
             // Each row's value is computed whole, so its levels are complete beneath that row,
@@ -839,9 +842,22 @@ impl MapResultProducer {
         } else {
             // Standard logic for non-Function outputs
             process_tile_result(self.tiling().values_at(level), arguments, move |values| {
-                apply_function_tile(function_tile, values, f_domain_extent, f_codomain_extent)
+                apply_selected_function_tile(
+                    function_tile,
+                    values,
+                    f_domain_extent,
+                    f_codomain_extent,
+                )
             })
         };
+        if computable {
+            assert_eq!(
+                result.rows(),
+                selected,
+                "one kernel result per selected row"
+            );
+        }
+        *input_tile.values_at_mut(level) = result;
         input_tile
     }
 }
@@ -1936,6 +1952,92 @@ mod tests {
             level: CurryLevel::new(level),
         };
         map.read_in_pipeline(output.universal_guard())
+    }
+
+    #[test]
+    fn insert_uses_operands_from_one_logical_row_and_keeps_its_key() {
+        use crate::interpreter::{FuncBinding, FunctionDef, tuple_field};
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let map = Extent::Function {
+            domain: Box::new(int.clone()),
+            codomain: Box::new(int.clone()),
+        };
+        let operands = Extent::Record(
+            [
+                (tuple_field(0), map.clone()),
+                (tuple_field(1), int.clone()),
+                (tuple_field(2), int),
+            ]
+            .into(),
+        );
+        for middle in [false, true] {
+            let record = Tile::record(
+                [
+                    (
+                        tuple_field(0),
+                        Tile::Scalar(ColumnValue::Variants(vec![Value::Function(vec![]); 3])),
+                    ),
+                    (tuple_field(1), Tile::from_ints(vec![7, 17, 27])),
+                    (tuple_field(2), Tile::from_ints(vec![44, 55, 66])),
+                ]
+                .into(),
+            );
+            let mut rows = Tile::data_function(
+                Tile::from_uints(vec![8, 9, 10]),
+                Box::new(record),
+                Predicate::True,
+                BitSet::new(),
+            );
+            // Key 8 keeps only its insert key. Key 10 keeps its map and value.
+            let mut release = |key, operand| {
+                let named =
+                    Predicate::qualified(Predicate::point(Value::UInt(key)), Predicate::True);
+                rows.remove_guarded(TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                    TileGuard::Record([(tuple_field(operand), TileGuard::Scalar(named))].into()),
+                ))));
+            };
+            release(8, 0);
+            release(8, 2);
+            release(10, 1);
+            if !middle {
+                release(9, 1);
+            }
+            let output = read_test_map(
+                rows,
+                Tiling::data_function(uint.clone(), Tiling::cells(operands.clone())),
+                Tile::single(Value::ComputableFunction(FunctionDef::Insert)),
+                Tiling::cells(Extent::Function {
+                    domain: Box::new(operands.clone()),
+                    codomain: Box::new(map.clone()),
+                }),
+                &Tiling::data_function(uint.clone(), Tiling::cells(map.clone())),
+                1,
+            );
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = output
+            else {
+                panic!("expected keyed insert results")
+            };
+            let pairs: Vec<_> = (0..domain.rows())
+                .map(|i| (domain.index_at(i), codomain.index_at(i)))
+                .collect();
+            let expected = middle.then(|| {
+                (
+                    Value::UInt(9),
+                    Value::Function(vec![FuncBinding {
+                        input: Value::Int(17),
+                        output: Value::Int(55),
+                    }]),
+                )
+            });
+            assert_eq!(pairs, expected.into_iter().collect::<Vec<_>>());
+            assert_eq!(domain_predicate, Predicate::True);
+        }
     }
 
     #[test]

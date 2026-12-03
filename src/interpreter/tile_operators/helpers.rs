@@ -190,7 +190,7 @@ pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<Tile> {
     tile.is_complete_column().then_some(tile)
 }
 
-/// Apply a function tile over a column of input values, producing a column of outputs.
+/// Apply a function to the input rows selected by the caller, in the same order.
 ///
 /// Handles three function tile representations:
 /// - [`Tile::Scalar`] wrapping a [`Value::ComputableFunction`]: calls `f.apply` directly.
@@ -201,7 +201,7 @@ pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<Tile> {
 /// `output_extent` types the output column for the bindings-table case and for an empty
 /// scalar; it is unused for `ComputableFunction`, which determines its own output type, and
 /// for a collection, whose values carry their own.
-pub(crate) fn apply_function_tile(
+pub(crate) fn apply_selected_function_tile(
     function_tile: Tile,
     mut input: Tile,
     input_extent: &Extent,
@@ -209,7 +209,7 @@ pub(crate) fn apply_function_tile(
 ) -> Tile {
     match function_tile {
         func @ Tile::Scalar(_) => match func.as_single() {
-            Some(Value::ComputableFunction(f)) => f.apply_at(input, input_extent),
+            Some(Value::ComputableFunction(f)) => f.apply_selected_at(input, input_extent),
             Some(Value::Function(bindings)) => {
                 if bindings_are_list(&bindings) {
                     // Inputs are sequential u0, u1, … so input holds raw indices.
@@ -226,7 +226,7 @@ pub(crate) fn apply_function_tile(
                 }
             }
             None => Tile::from_values(Vec::new(), output_extent),
-            _ => panic!("apply_function_tile: Scalar tile is not a function value"),
+            _ => panic!("apply_selected_function_tile: Scalar tile is not a function value"),
         },
         Tile::DataFunction {
             row_starts,
@@ -237,11 +237,11 @@ pub(crate) fn apply_function_tile(
             assert_eq!(
                 row_starts.len(),
                 1,
-                "apply_function_tile pairs one collection's keys with its values"
+                "apply_selected_function_tile pairs one collection's keys with its values"
             );
             input.transform_by_map(*domain, scalar_tile_to_column_value(*codomain))
         }
-        tile => panic!("apply_function_tile: not a function tile: {tile:?}"),
+        tile => panic!("apply_selected_function_tile: not a function tile: {tile:?}"),
     }
 }
 /// A tile as a column, turning each collection it holds into one map value per row, for the
@@ -519,7 +519,12 @@ mod tests {
             crate::interpreter::FunctionDef::RecordField("a".into()),
         ));
         assert_eq!(
-            apply_function_tile(function, scalar_tile_to_column_value(input), &domain, &int),
+            apply_selected_function_tile(
+                function,
+                scalar_tile_to_column_value(input),
+                &domain,
+                &int
+            ),
             Tile::Scalar(ColumnValue::Ints(vec![3, 1]))
         );
     }

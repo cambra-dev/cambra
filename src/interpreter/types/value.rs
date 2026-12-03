@@ -89,6 +89,11 @@ impl FunctionDef {
     /// Project at the function's declared domain before a kernel reads columnar operands.
     /// A field projection on row-oriented records needs only the selected field.
     pub(crate) fn apply_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
+        self.apply_selected_at(self.select_input(input), argument_extent)
+    }
+
+    /// The caller has already aligned every operand with its output key.
+    pub(crate) fn apply_selected_at(&self, input: Tile, argument_extent: &Extent) -> Tile {
         match (self, input) {
             (Self::RecordField(name), Tile::Scalar(ColumnValue::Variants(rows))) => {
                 let field = &argument_extent.record_fields().expect("a record argument")[name];
@@ -105,7 +110,7 @@ impl FunctionDef {
             }
             (_, mut input) => {
                 input.retain_declared_fields(argument_extent);
-                self.apply(input)
+                self.apply_selected(input)
             }
         }
     }
@@ -113,7 +118,7 @@ impl FunctionDef {
     /// Rows on which this kernel can read all of its operands. Dense
     /// columns take the borrowed fast path without building a selection.
     pub(crate) fn input_selection(&self, input: &Tile) -> Option<Vec<bool>> {
-        if !matches!(input, Tile::Record { .. }) || input.is_complete_column() {
+        if input.is_complete_column() {
             return None;
         }
         let mut keep = vec![false; input.rows()];
@@ -144,21 +149,39 @@ impl FunctionDef {
                     *present = reads.iter().all(|v| v.has_value_at(row));
                 }
             }
-            _ => return None,
+            Self::UnaryOp(_) => {
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = input.has_value_at(row);
+                }
+            }
+            Self::Insert => {
+                let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
+                for (row, present) in keep.iter_mut().enumerate() {
+                    *present = operands.iter().enumerate().all(|(i, field)| {
+                        input.field_row(row, field).is_some_and(|(column, slot)| {
+                            // An opened collection contributes its group, even when empty.
+                            (i == 0 && column.is_data_function())
+                                || column.has_materializable_row(slot)
+                        })
+                    });
+                }
+            }
         }
         keep.contains(&false).then_some(keep)
     }
 
-    pub fn apply(&self, mut input: Tile) -> Tile {
+    fn select_input(&self, mut input: Tile) -> Tile {
         if let Some(keep) = self.input_selection(&input) {
-            input = input.select_rows(
-                &keep
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, yes)| yes.then_some(i))
-                    .collect::<Vec<_>>(),
-            );
+            input.retain_rows(&keep);
         }
+        input
+    }
+
+    pub fn apply(&self, input: Tile) -> Tile {
+        self.apply_selected(self.select_input(input))
+    }
+
+    fn apply_selected(&self, input: Tile) -> Tile {
         match (self, input) {
             (FunctionDef::BinOp(op), Tile::Record { fields, .. }) => apply_binop_column(
                 *op,

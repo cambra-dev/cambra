@@ -97,6 +97,43 @@ impl<'a> TileRows<'a> {
 }
 
 impl Tile {
+    /// Can this row be materialized as one value? A level contributes its group
+    /// and a terminal aggregate contributes its result. The enclosing operator
+    /// separately checks what the producer has stated complete.
+    pub(crate) fn has_materializable_row(&self, row: usize) -> bool {
+        match self {
+            Tile::Record { fields, .. } => {
+                !fields.is_empty()
+                    && fields.keys().all(|name| {
+                        self.field_row(row, name)
+                            .is_some_and(|(child, slot)| child.has_materializable_row(slot))
+                    })
+            }
+            Tile::Union(_) => self
+                .union_arm_at(row)
+                .is_some_and(|(_, arm, slot)| arm.tile.has_materializable_row(slot)),
+            Tile::DataFunction {
+                row_starts,
+                domain,
+                codomain,
+                deleted,
+                ..
+            } => {
+                if row >= row_starts.len() {
+                    return false;
+                }
+                let (from, to) = self.row_run(row);
+                (from..to).all(|i| {
+                    deleted.contains(i)
+                        || (domain.has_value_at(i) && codomain.has_materializable_row(i))
+                })
+            }
+            Tile::Aggregation { terminal, .. } => terminal.get(row) == Some(&true),
+            Tile::Store { .. } => false,
+            Tile::Scalar(_) => self.has_value_at(row),
+        }
+    }
+
     fn record_field(&self, name: &SmolStr) -> Option<(&Tile, Option<&bit_set::BitSet>)> {
         let Tile::Record { fields, absent } = self else {
             return None;
