@@ -1489,7 +1489,7 @@ impl Tile {
     ///
     /// For a tile with no collection at `level`.
     pub fn restrict_to_paths(&mut self, level: CurryLevel, keys: &Predicate) {
-        let tile = take_tile(self);
+        let tile = self.take();
         *self = Self::gather_keys(Cow::Owned(tile), level, keys);
         self.restrict_statements(level, keys);
     }
@@ -1547,17 +1547,18 @@ impl Tile {
         let mut starts = Vec::with_capacity(parents.len());
         let mut picked = Vec::new();
         let mut children = Vec::new();
+        let keys = &levels[0];
+        let qualified = keys.qualifies();
         for (row, path) in parents {
             starts.push(picked.len());
             let (start, end) = self.row_run(*row);
             let first = picked.len();
             let local;
-            let predicate = match &levels[0] {
-                qualified @ (Predicate::Qualified { .. } | Predicate::Or(_)) => {
-                    local = qualified.within(path, 0);
-                    &local
-                }
-                plain => plain,
+            let predicate = if qualified {
+                local = keys.within(path, 0);
+                &local
+            } else {
+                keys
             };
             select_run(domain, start..end, predicate, &mut picked);
             if levels.len() > 1 {
@@ -2031,16 +2032,8 @@ impl Tile {
 
     /// Cut this tile to the requested values and the completeness it can restate there.
     pub fn restrict_to(&mut self, projection: &Projection, tiling: &Tiling) {
-        *self = projection.apply(take_tile(self), tiling);
+        *self = projection.apply(self.take(), tiling);
     }
-}
-
-// A moved-out slot gets an allocation-free placeholder until its answer is installed.
-fn take_tile(tile: &mut Tile) -> Tile {
-    std::mem::replace(
-        tile,
-        Tile::Scalar(crate::interpreter::ColumnValue::Units(0)),
-    )
 }
 
 impl<'a> From<&'a Tile> for Cow<'a, Tile> {
@@ -2083,7 +2076,7 @@ impl Projection {
                 match tile {
                     Cow::Owned(Tile::Record { mut fields, absent }) => {
                         for (name, field) in &mut fields {
-                            *field = gather(name, Cow::Owned(take_tile(field)));
+                            *field = gather(name, Cow::Owned(field.take()));
                         }
                         Tile::Record { fields, absent }
                     }
@@ -2132,7 +2125,7 @@ impl Projection {
                             *arm = gather(
                                 tag,
                                 Cow::Owned(std::mem::take(&mut arm.rows)),
-                                Cow::Owned(take_tile(&mut arm.tile)),
+                                Cow::Owned(arm.tile.take()),
                             );
                         }
                         Tile::Union(arms)

@@ -422,7 +422,7 @@ impl TileProducer for VariantWrapProducer {
         if !fields_arrived(slot) {
             return self.tiling().empty_tile();
         }
-        let payload = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        let payload = slot.take();
         *slot = wrap_variant_tile(payload, &self.tag, arms);
         if matches!(projection, Projection::Arms(_)) {
             tile.restrict_to(&projection, self.tiling());
