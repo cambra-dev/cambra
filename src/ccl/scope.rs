@@ -1210,7 +1210,9 @@ fn rename_capability_names(
     }
     let renamed = |n: &Name| slots.get(n).cloned().unwrap_or_else(|| n.clone());
     *capabilities = capabilities.mapped(&|n: &Name| Some(renamed(n).into()), &|n: &Name| {
-        Some(crate::ccl::place::EvaluatedKey::Value(renamed(n)))
+        Some(crate::ccl::place::FootprintKey::Evaluated(
+            crate::ccl::place::EvaluatedKey::Value(renamed(n)),
+        ))
     });
     true
 }

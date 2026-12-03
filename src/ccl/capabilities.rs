@@ -10,7 +10,7 @@ use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
-use crate::ccl::place::{EvaluatedKey, Footprint, FootprintStep};
+use crate::ccl::place::{Footprint, FootprintKey};
 use crate::ccl::ty::RenderCtx;
 use smol_str::SmolStr;
 use std::{
@@ -305,7 +305,7 @@ impl Requirement {
         let (Some(required), Some(stated)) = (self.ordering(), other.ordering()) else {
             return self == other
                 || Capability::Requires(other.clone())
-                    .covers_access(&Capability::Requires(self.clone()));
+                    .covers_access(vars, &Capability::Requires(self.clone()));
         };
         let resolve = |vars: &mut dyn Vars, ty: &crate::ccl::Type| {
             vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
@@ -1131,7 +1131,7 @@ impl Capabilities {
     pub fn mapped(
         &self,
         map: &impl Fn(&Name) -> Option<Footprint>,
-        map_key: &impl Fn(&Name) -> Option<EvaluatedKey>,
+        map_key: &impl Fn(&Name) -> Option<FootprintKey>,
     ) -> Capabilities {
         self.mapped_key_terms(map, &|key| key.mapped_names(map_key))
     }
@@ -1139,7 +1139,7 @@ impl Capabilities {
     fn mapped_key_terms(
         &self,
         map: &impl Fn(&Name) -> Option<Footprint>,
-        map_key: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
+        map_key: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
     ) -> Capabilities {
         self.map_items(&|item| item.mapped_place(map, map_key, true))
     }
@@ -1203,7 +1203,7 @@ impl Capabilities {
         }
     }
 
-    pub(crate) fn restate_keys(&self, map: &impl Fn(&Name) -> Option<EvaluatedKey>) -> Self {
+    pub(crate) fn restate_keys(&self, map: &impl Fn(&Name) -> Option<FootprintKey>) -> Self {
         if !self
             .stated_set()
             .is_some_and(|set| !set.key_names().is_empty())
@@ -1213,7 +1213,7 @@ impl Capabilities {
         self.mapped(&|name| Some(name.clone().into()), map)
     }
 
-    fn restate_key_terms(&self, map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>) -> Self {
+    fn restate_key_terms(&self, map: &impl Fn(&FootprintKey) -> Option<FootprintKey>) -> Self {
         self.mapped_key_terms(&|name| Some(name.clone().into()), map)
     }
 
@@ -1221,7 +1221,7 @@ impl Capabilities {
     /// parameters as the clauses spell them, so a key closes only to the parameter it names.
     pub(crate) fn close_written_keys(&self, binder: &crate::ccl::FunBinder) -> Self {
         self.restate_keys(&|name| {
-            Some(EvaluatedKey::Value(
+            Some(FootprintKey::value(
                 binder.reference(name, 0).unwrap_or_else(|| name.clone()),
             ))
         })
@@ -1238,9 +1238,9 @@ impl Capabilities {
         self.restate_keys(&|name| {
             if name.pi_bound_index() == Some(0) {
                 let i = name.pi_bound_component().unwrap_or(0) as usize;
-                arguments.get(i).and_then(|e| EvaluatedKey::of(e))
+                arguments.get(i).and_then(|e| FootprintKey::of(e))
             } else {
-                Some(EvaluatedKey::Value(name.clone()))
+                Some(FootprintKey::value(name.clone()))
             }
         })
     }
@@ -1401,24 +1401,23 @@ impl CapabilitySet {
 
     /// Whether this set lists `item`, or holds it through one of its tops.
     pub fn states(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
-        let listed = match item {
-            Capability::Requires(r) => {
-                self.requires.contains(r) || self.requires.iter().any(|s| r.implied_by(vars, s))
-            }
-            Capability::Causes(e) => {
-                self.causes.contains(e)
-                    || self
-                        .causes
-                        .iter()
-                        .any(|stated| Capability::Causes(stated.clone()).covers_access(item))
-            }
+        let listed =
+            match item {
+                Capability::Requires(r) => {
+                    self.requires.contains(r) || self.requires.iter().any(|s| r.implied_by(vars, s))
+                }
+                Capability::Causes(e) => {
+                    self.causes.contains(e)
+                        || self.causes.iter().any(|stated| {
+                            Capability::Causes(stated.clone()).covers_access(vars, item)
+                        })
+                }
 
-            Capability::Param(_) => self
-                .params
-                .iter()
-                .any(|p| taken_away(vars, item, &BTreeSet::from([Capability::Param(p.clone())]))),
-            Capability::Every(_) => false,
-        };
+                Capability::Param(_) => self.params.iter().any(|p| {
+                    taken_away(vars, item, &BTreeSet::from([Capability::Param(p.clone())]))
+                }),
+                Capability::Every(_) => false,
+            };
         listed || self.tops.iter().any(|top| top.holds(vars, item))
     }
 
@@ -2375,7 +2374,7 @@ impl Capability {
     /// Whether this capability holds every access or effect `item` denotes.
     fn holds(&self, vars: &mut dyn Vars, item: &Capability) -> bool {
         match (self, item) {
-            (e, item) if e == item || e.covers_access(item) => true,
+            (e, item) if e == item || e.covers_access(vars, item) => true,
             (Capability::Every(top), item) => top.holds(vars, item),
             // A clause variable holds itself less more than it takes away.
             (Capability::Param(p), Capability::Param(q)) => {
@@ -2408,7 +2407,7 @@ impl Capability {
     fn mapped_place(
         &self,
         map: &impl Fn(&Name) -> Option<Footprint>,
-        map_key: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
+        map_key: &impl Fn(&FootprintKey) -> Option<FootprintKey>,
         widen: bool,
     ) -> Option<Self> {
         let restate = |region: &Footprint| {
@@ -2525,14 +2524,14 @@ impl Capability {
     }
 
     /// Restate entry keys without changing the storage root.
-    pub(crate) fn map_keys(self, map: &impl Fn(&Name) -> Option<EvaluatedKey>) -> Self {
+    pub(crate) fn map_keys(self, map: &impl Fn(&Name) -> Option<FootprintKey>) -> Self {
         if !self.any_key(&|_| true) {
             return self;
         }
         self.map_key_terms(&|key| key.mapped_names(map))
     }
 
-    fn map_key_terms(self, map: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>) -> Self {
+    fn map_key_terms(self, map: &impl Fn(&FootprintKey) -> Option<FootprintKey>) -> Self {
         self.mapped_place(&|name| Some(name.clone().into()), map, true)
             .expect("key mapping does not remove a positive capability")
     }
@@ -2543,7 +2542,7 @@ impl Capability {
         if !self.any_key(&|name| !bound(name)) {
             return self;
         }
-        self.map_keys(&|name| bound(name).then(|| EvaluatedKey::Value(name.clone())))
+        self.map_keys(&|name| bound(name).then(|| FootprintKey::value(name.clone())))
     }
 
     pub(crate) fn footprint(&self) -> Option<&Footprint> {
@@ -2566,12 +2565,30 @@ impl Capability {
         }
     }
 
-    fn covers_access(&self, other: &Self) -> bool {
-        self.same_access_family(other)
-            && match (self.footprint(), other.footprint()) {
-                (Some(a), Some(b)) => a.covers(b),
-                _ => false,
-            }
+    fn covers_access(&self, vars: &mut dyn Vars, other: &Self) -> bool {
+        if !self.same_access_family(other) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (self.footprint(), other.footprint()) else {
+            return false;
+        };
+        a.covers(b)
+            || vars.run().is_some_and(|solver| {
+                a.covers_with(b, &|a, b| {
+                    crate::ccl::place::address_covers(a, b)
+                        || crate::ccl::infer::solver::constrain::has_subtype_edge(solver, b, a)
+                })
+            })
+            || (a.binding().is_none()
+                && b.binding().is_none()
+                && vars
+                    .run()
+                    .is_some_and(|solver| solver.capability_run().settled)
+                && {
+                    let a = a.map_types(|ty| resolve_operand_type(vars, ty));
+                    let b = b.map_types(|ty| resolve_operand_type(vars, ty));
+                    a.covers(&b)
+                })
     }
 
     fn overlaps_access(&self, other: &Self) -> bool {
@@ -2796,7 +2813,7 @@ impl Hash for LocatedCapability {
     }
 }
 
-/// How an edge restates the entry keys of what crosses it.
+/// How an edge restates the entry keys and reference selectors of what crosses it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyTransport {
     /// A constraint between two types: the substitutions the edge reads its two ends under, as
@@ -2811,8 +2828,9 @@ pub enum KeyTransport {
     /// A function binder: the key each parameter reference takes at a call, or the reference
     /// a body's parameter name becomes. The binder walk opens and closes parameter references,
     /// which a [`Subst`](crate::ccl::subst::Subst) never binds, so this is the binder's own
-    /// correspondence. An absent key is kept; one mapped to `None` widens.
-    Parameters(BTreeMap<EvaluatedKey, Option<EvaluatedKey>>),
+    /// correspondence. A key or a part of a key absent here is kept; one mapped to `None`
+    /// widens.
+    Parameters(BTreeMap<FootprintKey, Option<FootprintKey>>),
 }
 
 impl Eq for KeyTransport {}
@@ -2841,10 +2859,10 @@ impl KeyTransport {
     /// substituted or actual name, or a parameter correspondence's entry.
     fn preimages(
         &self,
-        key: &EvaluatedKey,
-        expressible: impl Fn(&EvaluatedKey) -> bool,
-    ) -> Vec<EvaluatedKey> {
-        let moved: BTreeSet<EvaluatedKey> = match self {
+        key: &FootprintKey,
+        expressible: &impl Fn(&FootprintKey) -> bool,
+    ) -> Vec<FootprintKey> {
+        let moved: BTreeSet<FootprintKey> = match self {
             KeyTransport::Edge { source, holder } => holder
                 .binders()
                 .filter_map(|formal| holder.footprint_key(formal))
@@ -2852,7 +2870,7 @@ impl KeyTransport {
                     source
                         .binders()
                         .chain(holder.binders())
-                        .map(|name| EvaluatedKey::Value(name.clone())),
+                        .map(|name| FootprintKey::value(name.clone())),
                 )
                 .collect(),
             KeyTransport::Parameters(keys) => keys.keys().cloned().collect(),
@@ -2866,14 +2884,12 @@ impl KeyTransport {
     }
 
     /// `key` at the edge's receiving end, or `None` where it widens.
-    fn restate(&self, key: &EvaluatedKey) -> Option<EvaluatedKey> {
+    fn restate(&self, key: &FootprintKey) -> Option<FootprintKey> {
         match self {
             KeyTransport::Edge { source, holder } => key
                 .mapped_names(&|name| source.footprint_key(name))
                 .and_then(|key| holder.read_key_back(&key)),
-            KeyTransport::Parameters(keys) => {
-                keys.get(key).cloned().unwrap_or_else(|| Some(key.clone()))
-            }
+            KeyTransport::Parameters(keys) => key.mapped_terms(&mut |part| keys.get(part).cloned()),
         }
     }
 }
@@ -2882,8 +2898,11 @@ impl KeyTransport {
 /// (`src/ccl/design/type-inference.md`, "Capability variables").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
-    /// How the edge restates entry keys; `None` keeps them.
+    /// How the edge restates entry keys and reference selectors; `None` keeps them.
     pub keys: Option<Rc<KeyTransport>>,
+    /// The types of actual reference arguments, in the source's parameter coordinates.
+    /// Their address types are read only after inference settles, unless already named.
+    pub reference_arguments: BTreeMap<Name, crate::ccl::Type>,
     /// A clause parameter receives capabilities of its own direction.
     pub of_causes: Option<bool>,
     /// The edge holds only once this kind resolves to data: a lambda that turns out to be a
@@ -3073,13 +3092,55 @@ impl Filter {
         capability: &LocatedCapability,
     ) -> Option<LocatedCapability> {
         let mut passed = self.pass_unmapped(vars, capability)?;
-        if self.keys.is_some() {
-            passed.item = passed.item.map_key_terms(&|key| self.key_at_target(key));
-        }
+        passed.item = self.restate_keys(vars, passed.item);
         Some(passed)
     }
 
-    fn key_at_target(&self, key: &EvaluatedKey) -> Option<EvaluatedKey> {
+    fn restate_keys(&self, vars: &mut dyn Vars, item: Capability) -> Capability {
+        let settled = vars
+            .run()
+            .is_some_and(|solver| solver.capability_run().settled);
+        let addresses: BTreeMap<_, _> = self
+            .reference_arguments
+            .iter()
+            .filter_map(|(name, ty)| {
+                if !item.any_key(&|n| n == name) {
+                    return None;
+                }
+                let known = if matches!(ty.peel_refinements(), crate::ccl::Type::Nominal(..)) {
+                    ty.clone()
+                } else if settled {
+                    vars.solving(|solver| {
+                        crate::ccl::infer::gathered_reference(solver, ty)
+                            .unwrap_or_else(|| resolve_operand_type(solver, ty))
+                    })
+                } else {
+                    return None;
+                };
+                let (_, _, address) = known.reference_parts()?;
+                Some((name.clone(), address.clone()))
+            })
+            .collect();
+        let item = if addresses.is_empty() {
+            item
+        } else {
+            item.map_regions(
+                &|region, _| {
+                    vec![region.with_reference_addresses(&|name| addresses.get(name).cloned())]
+                },
+                true,
+            )
+            .pop()
+            .expect("a key restatement retains one capability")
+        };
+        if self.keys.is_some() {
+            item.map_key_terms(&|key| self.key_at_target(key))
+        } else {
+            item
+        }
+    }
+
+    fn key_at_target(&self, key: &FootprintKey) -> Option<FootprintKey> {
         match &self.keys {
             Some(keys) => keys.restate(key),
             None => Some(key.clone()),
@@ -3100,25 +3161,30 @@ impl Filter {
         let mut set = if bound.key_names().is_empty() && self.keys.is_none() {
             bound.clone()
         } else {
-            let expressible = |key: &EvaluatedKey| match key {
-                EvaluatedKey::Value(name) => source.binds_key(name),
-                EvaluatedKey::Literal(_) => true,
+            let expressible = |key: &FootprintKey| {
+                key.mapped_names(&|name| {
+                    source
+                        .binds_key(name)
+                        .then(|| FootprintKey::value(name.clone()))
+                })
+                .is_some()
             };
-            // Every source key the edge restates to a bound's key states that bound: a callback
-            // keyed by any of them lands in it. The key itself too, where it is expressible and
-            // the edge keeps it. An item with several keys takes each key's alternatives side
-            // by side, one after another, so each alternative is stated at least once.
-            let alternatives = |key: &EvaluatedKey| {
+            // Every source key the edge restates to a term of a bound's key states that bound: a
+            // callback keyed by any of them lands in it. The term itself too, where it is
+            // expressible and the edge keeps it. An item with several keys takes each key's
+            // alternatives side by side, one after another, so each alternative is stated at
+            // least once.
+            let alternatives = |term: &FootprintKey| {
                 let mut from = self
                     .keys
                     .as_ref()
-                    .map(|keys| keys.preimages(key, expressible))
+                    .map(|keys| keys.preimages(term, &expressible))
                     .unwrap_or_default();
-                if expressible(key)
-                    && self.key_at_target(key).as_ref() == Some(key)
-                    && !from.contains(key)
+                if expressible(term)
+                    && self.key_at_target(term).as_ref() == Some(term)
+                    && !from.contains(term)
                 {
-                    from.push(key.clone());
+                    from.push(term.clone());
                 }
                 from
             };
@@ -3127,7 +3193,9 @@ impl Filter {
                 .filter_map(|item| item.footprint().cloned())
                 .flat_map(|region| region.path)
                 .filter_map(|step| match step {
-                    FootprintStep::Index(Some(key)) => Some(alternatives(&key).len()),
+                    crate::ccl::place::FootprintStep::Index(Some(key)) => {
+                        Some(alternatives(&FootprintKey::Evaluated(key)).len())
+                    }
                     _ => None,
                 })
                 .max()
@@ -3135,9 +3203,17 @@ impl Filter {
                 .max(1);
             let mut restated: Option<CapabilitySet> = None;
             for round in 0..rounds {
-                let inverse = |key: &EvaluatedKey| {
-                    let from = alternatives(key);
-                    (!from.is_empty()).then(|| from[round % from.len()].clone())
+                let inverse = |key: &FootprintKey| {
+                    key.mapped_terms(&mut |term| {
+                        let from = alternatives(term);
+                        if !from.is_empty() {
+                            return Some(Some(from[round % from.len()].clone()));
+                        }
+                        match term {
+                            FootprintKey::Project(..) | FootprintKey::Deref(_) => None,
+                            FootprintKey::Evaluated(_) => Some(None),
+                        }
+                    })
                 };
                 let one = Capabilities::known(bound.clone())
                     .restate_key_terms(&inverse)
@@ -3154,8 +3230,8 @@ impl Filter {
             }
             let restated = restated.expect("a bound is restated at least once");
             let mut admitted = |item: Capability| {
-                let image = item
-                    .map_key_terms(&|key| self.key_at_target(key))
+                let image = self
+                    .restate_keys(vars, item)
                     .within_key_scope(&|name| target.binds_key(name));
                 bound.states(vars, &image)
             };
@@ -4401,6 +4477,19 @@ impl CapabilitySet {
         self.region_names(true)
     }
 
+    pub(crate) fn has_reference_regions(&self) -> bool {
+        fn reference(item: Capability) -> bool {
+            item.footprint()
+                .is_some_and(|region| region.binding().is_none())
+                || match item {
+                    Capability::Every(top) => top.except.iter().cloned().any(reference),
+                    Capability::Param(param) => param.except.iter().cloned().any(reference),
+                    _ => false,
+                }
+        }
+        self.items().any(reference)
+    }
+
     pub(crate) fn key_names(&self) -> Vec<&Name> {
         self.region_names(false)
     }
@@ -5035,6 +5124,7 @@ impl Requirement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ccl::place::EvaluatedKey;
     use crate::ccl::place::FootprintStep;
 
     /// Context requirements order by supplier, so a `requires` clause lists the transaction,
@@ -5108,7 +5198,7 @@ mod tests {
                     n.clone().into()
                 })
             },
-            &|name| Some(EvaluatedKey::Value(name.clone())),
+            &|name| Some(FootprintKey::value(name.clone())),
         );
         assert!(
             renamed
@@ -5522,7 +5612,7 @@ mod tests {
         let outer = Telescope::empty();
         let inner = outer.extended(key.clone());
         let address = addresses(&["a", "b"]);
-        let region = Footprint::reference(address.clone(), Some(EvaluatedKey::Value(key.clone())));
+        let region = Footprint::reference(address.clone(), Some(FootprintKey::value(key.clone())));
         let access = Capability::Causes(Effect::WriteCell(region.clone()));
         let read = Capability::Requires(Requirement::read_cell_region(region.clone()));
         let excluded = Capability::Every(Family::WriteCell.top().less(solver, [access.clone()]));
@@ -5553,7 +5643,7 @@ mod tests {
     #[test]
     fn reference_footprints_use_the_same_region_algebra() {
         use crate::ccl::ProjKey;
-        let k = EvaluatedKey::Value(Name::fresh("r"));
+        let k = FootprintKey::value(Name::fresh("r"));
         let a = Footprint::reference(addresses(&["a", "b"]), None);
         let b = Footprint::reference(addresses(&["b", "c"]), Some(k.clone()));
         let common = Footprint::reference(addresses(&["b"]), Some(k.clone()));
@@ -5730,6 +5820,21 @@ mod tests {
             set.iter()
                 .any(|c| c.item == Capability::Every(Family::WriteCell.top()))
         );
+    }
+
+    #[test]
+    fn a_symbolic_selector_cannot_replace_an_evaluated_entry_key() {
+        let root = Name::fresh("cell");
+        let key = Name::fresh("k");
+        let region = Footprint {
+            root: root.into(),
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key)))],
+        };
+        let symbolic = FootprintKey::Deref(Box::new(FootprintKey::value(Name::fresh("r"))));
+        let map = |_: &FootprintKey| Some(symbolic.clone());
+        let widened = region.mapped_key_terms(&map, true).unwrap();
+        assert_eq!(widened.path, vec![FootprintStep::Index(None)]);
+        assert!(region.mapped_key_terms(&map, false).is_none());
     }
 
     #[test]
@@ -5967,7 +6072,7 @@ mod tests {
         set.causes.insert(Effect::Write(region));
         let c = Capabilities::known(set)
             .mapped(&|_| Some(prefix.clone()), &|n| {
-                Some(EvaluatedKey::Value(n.clone()))
+                Some(FootprintKey::value(n.clone()))
             })
             .set();
         let expected = Footprint {

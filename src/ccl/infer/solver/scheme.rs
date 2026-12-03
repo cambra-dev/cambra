@@ -771,20 +771,25 @@ impl FreshenCache {
         item.renamed(&|n| renames.get(n).cloned().unwrap_or_else(|| n.clone()))
     }
 
-    /// `key` with the copied definition's own binder it names under this copy's name for it
-    /// ([`Self::instance_renames`]).
+    /// `key` with each of the copied definition's own binders it names under this copy's name
+    /// for it ([`Self::instance_renames`]).
     fn renamed_key(
         &mut self,
-        key: &crate::ccl::place::EvaluatedKey,
-    ) -> crate::ccl::place::EvaluatedKey {
-        use crate::ccl::place::EvaluatedKey;
-        match key {
-            EvaluatedKey::Value(name) => {
-                let renames = self.instance_renames([name.clone()]);
-                EvaluatedKey::Value(renames.get(name).cloned().unwrap_or_else(|| name.clone()))
-            }
-            other => other.clone(),
-        }
+        key: &crate::ccl::place::FootprintKey,
+    ) -> crate::ccl::place::FootprintKey {
+        use crate::ccl::place::FootprintKey;
+        let named = std::cell::RefCell::new(Vec::new());
+        key.mapped_names(&|name| {
+            named.borrow_mut().push(name.clone());
+            Some(FootprintKey::value(name.clone()))
+        });
+        let renames = self.instance_renames(named.into_inner());
+        key.mapped_names(&|name| {
+            Some(FootprintKey::value(
+                renames.get(name).cloned().unwrap_or_else(|| name.clone()),
+            ))
+        })
+        .unwrap_or_else(|| key.clone())
     }
 
     /// Name afresh each of `names` that is the copied definition's own binder
@@ -1095,6 +1100,11 @@ fn freshen_filter(
             .collect();
         filter.catches = Some(Rc::new(catch.instantiated(clauses)));
     }
+    filter.reference_arguments = filter
+        .reference_arguments
+        .into_iter()
+        .map(|(name, ty)| (name, freshen_above(solver, lim, &ty, target, cache)))
+        .collect();
     filter.stated = filter
         .stated
         .into_iter()
