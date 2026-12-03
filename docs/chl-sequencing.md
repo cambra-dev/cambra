@@ -104,14 +104,12 @@ Ordering and `Temporal` are independent:
 | `with txn::begin():` | `seq` | `Transaction` | `RunTransaction` |
 | `with external::begin():` | `seq` | a new `Seq`, and the locks its body requires | nothing |
 
-- **Any other block takes the `IsSeq` of the block around it.** The branches of an `if` or a
-  `match` take it. A loop body is the tentative exception below.
+- **Any other block takes the `IsSeq` of the block around it.** A loop body and the branches of an
+  `if` or a `match` take it. In a parallel context, nested loops all run their iterations
+  concurrently.
 
 **[Tentative]**
 
-- **A loop body starts with `seq`.** A loop applies its body to each element as a function applies
-  to its argument, so the body starts as a function body does. The loop's iterations are juxtaposed
-  under the context in which the loop is written.
 - **A function that requires `IsSeq` takes its caller's.** The requirement is always written and
   never inferred, as a trait requirement on a type parameter is
   ([Writing requirements and effects](chl-spec.md#writing-requirements-and-effects)). A std function
@@ -145,18 +143,22 @@ Ordering and `Temporal` are independent:
 | A call to a function | every effect it causes is done |
 | A loop | every iteration is done; a loop over an unbounded source may never finish |
 
-Under the tentative rule that a loop body starts with `seq`, the opening example needs no block:
+The opening example orders its calls with a block in the loop body:
 
 ```python
 for order in shop::orders:
-    financial_client::authorize(order)
-    fulfill(order)
-    financial_client::charge(order)
+    with seq::begin():
+        financial_client::authorize(order)
+        fulfill(order)
+        financial_client::charge(order)
 ```
 
-The loop is at the top level, so orders run concurrently. Each order's three calls run in written
-order. If `authorize` and `charge` require `Seq`, the body is a `with seq::begin():` block, which
-makes each order a sequence of its own ([Steps and operations](#steps-and-operations)).
+The loop is at the top level, so orders run concurrently. The block makes each order's three calls
+run in written order, and makes each order a sequence of its own
+([Steps and operations](#steps-and-operations)). Without the block, the loop body takes `par` from
+the top level. If `authorize` and `charge` require `Seq`, that is an error, since a parallel context
+holds no `Seq`. If they do not, the three calls run concurrently. A loop body that calls one
+function, such as `handle(order)`, needs no block, because a function body starts with `seq`.
 
 ### A parallel context
 
@@ -184,10 +186,11 @@ makes each order a sequence of its own ([Steps and operations](#steps-and-operat
 
 ```python
 for req in server::requests:
-    urls = parse_urls(http::get(req.index_url))
-    with par::begin(limit=8):
-        pages = [http::get(u) for u in urls]   # at most 8 gets at once
-    archive::store(pages)                      # after every get is done
+    with seq::begin():
+        urls = parse_urls(http::get(req.index_url))
+        with par::begin(limit=8):
+            pages = [http::get(u) for u in urls]   # at most 8 gets at once
+        archive::store(pages)                      # after every get is done
 ```
 
 **[Open]** — whether a parallel context nested in another draws from the enclosing limit. A limit on
@@ -288,12 +291,10 @@ sequential context juxtaposes them.
 
 ```python
 for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
-    for r in reqs:                                     # in order within one SKU
-        reserve(r)
+    with seq::begin():
+        for r in reqs:                                 # in order within one SKU
+            reserve(r)
 ```
-
-The outer loop is at the top level, so its iterations run concurrently. Its body starts with `seq`,
-so the inner loop runs in order.
 
 ### Transactions
 
