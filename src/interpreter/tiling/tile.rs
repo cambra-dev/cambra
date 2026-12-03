@@ -3040,14 +3040,33 @@ impl Tile {
     /// appears, so a column whose rows hold alike costs one arm however many rows it has
     /// and the region is spelled the same way each time.
     fn unstated_held_keys(&self, row_paths: &[Vec<Value>]) -> Predicate {
+        self.unstated_held_keys_by(
+            row_paths.len(),
+            |stated, row| stated.within(&row_paths[row], 0),
+            |rows| {
+                Predicate::union_all(
+                    rows.iter()
+                        .map(|&i| Predicate::exactly(&row_paths[i]))
+                        .collect(),
+                )
+            },
+        )
+    }
+
+    fn unstated_held_keys_by(
+        &self,
+        row_count: usize,
+        complete_at: impl Fn(&Predicate, usize) -> Predicate,
+        selected_rows: impl Fn(&[usize]) -> Predicate,
+    ) -> Predicate {
         let Tile::DataFunction { domain, .. } = self else {
             panic!("unstated_held_keys is a collection's: {self:?}")
         };
         let stated = self.level_statement();
         let mut group_of: HashMap<Vec<Value>, usize> = HashMap::new();
         let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-        for (row, path) in row_paths.iter().enumerate() {
-            let complete = stated.within(path, 0);
+        for row in 0..row_count {
+            let complete = complete_at(&stated, row);
             if complete.is_true() {
                 continue;
             }
@@ -3073,11 +3092,7 @@ impl Tile {
                     let keys = Predicate::from_column_value(
                         &domain.select_indices(indices.iter().copied(), indices.len()),
                     );
-                    let rows = Predicate::union_all(
-                        rows.iter()
-                            .map(|&row| Predicate::exactly(&row_paths[row]))
-                            .collect(),
-                    );
+                    let rows = selected_rows(&rows);
                     Predicate::qualified(rows, keys)
                 })
                 .collect(),
