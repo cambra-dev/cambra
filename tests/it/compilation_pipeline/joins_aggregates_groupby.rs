@@ -189,6 +189,7 @@ fn test_groupby(#[case] code: &str, #[case] expected: Tile) {
 
 /// A key function whose filtered comprehension reads a binding outside the group-by. The
 /// comprehension's type names that binding, so the partition planning builds reads it too.
+/// The fragment can read the name only in a type slot, not in its term.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
 // Keys 5, 3, 0, 0: groups {1}, {2}, {3, 4}.
