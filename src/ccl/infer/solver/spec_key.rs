@@ -17,11 +17,11 @@ use std::rc::Rc;
 
 use crate::ccl::nominal::Variance;
 use crate::ccl::subst::{RefinementScope, Subst};
-use crate::ccl::{FieldKey, HistoryKind, InferVarId, Refinement, Type};
+use crate::ccl::{FieldKey, HistoryKind, InferVarId, Type};
 
 use super::compact::{AtomKey, COMPONENT_ROUNDS, ConsultedNames, stands_for_a_variable};
 use super::component_walk::{ComponentWalk, Exit};
-use crate::ccl::ty::KindPin;
+use crate::ccl::ty::{KindPin, RefinementSet};
 
 type FunctionHead = (KindPin, Option<usize>);
 
@@ -64,10 +64,10 @@ struct KeyView {
     /// that recorded nothing would merge a position that is a binder with one that is an
     /// ordinary domain.
     witness: bool,
-    /// Refinements at this position, deduplicated by [`Refinement`]'s
+    /// Refinements at this position, deduplicated by [`crate::ccl::Refinement`]'s
     /// type-blind structural equality. Order is insertion order, so equality
     /// compares these as a set.
-    refinements: Vec<Refinement>,
+    refinements: RefinementSet,
     /// What a function at this position requires and causes, resolved: a clone has one set of
     /// capabilities at each node, so uses whose functions do different things share none
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Compared as a set.
@@ -133,9 +133,6 @@ struct KeyView {
 /// insertion, so equal lengths plus containment is set equality.
 impl PartialEq for KeyView {
     fn eq(&self, other: &Self) -> bool {
-        fn same_refinements(a: &[Refinement], b: &[Refinement]) -> bool {
-            a.len() == b.len() && a.iter().all(|w| b.contains(w))
-        }
         fn same_kinds(a: &[crate::ccl::ty::TypeKind], b: &[crate::ccl::ty::TypeKind]) -> bool {
             a.len() == b.len() && a.iter().all(|k| b.contains(k))
         }
@@ -148,7 +145,7 @@ impl PartialEq for KeyView {
         self.atoms == other.atoms
             && self.witness == other.witness
             && same_kinds(&self.type_kinds, &other.type_kinds)
-            && same_refinements(&self.refinements, &other.refinements)
+            && self.refinements == other.refinements
             && same_capabilities(&self.capabilities, &other.capabilities)
             && self.fun == other.fun
             && self.rec == other.rec
@@ -175,11 +172,7 @@ impl KeyView {
                 self.type_kinds.push(k);
             }
         }
-        for w in other.refinements {
-            if !self.refinements.contains(&w) {
-                self.refinements.push(w);
-            }
-        }
+        self.refinements.extend(other.refinements);
         for e in other.capabilities {
             if !self.capabilities.contains(&e) {
                 self.capabilities.push(e);
@@ -251,37 +244,42 @@ impl KeyView {
         }
     }
 
-    /// Drop the refinements at the covariant positions of this view, read at a position of
+    /// Hide the opaque-dependent refinements at the covariant positions of this view, at a
     /// variance `position`: what a barrier variable's resolution drops
     /// (`CompactType::resolve_barrier_refinements` in `src/ccl/infer/solver/compact.rs`). A
     /// refinement at a contravariant or an invariant position is kept. The children's
     /// variances follow `key_go`'s polarities, with a history's children and an invariant
     /// nominal argument invariant.
-    fn drop_covariant_refinements(&mut self, position: Variance) {
+    fn hide_opaque(&mut self, opaque: &[crate::ccl::Name], position: Variance) {
         debug_assert!(
             position != Variance::Bipolar,
             "a barrier resolution reads each side of a bipolar argument at its own variance"
         );
         if position == Variance::Covariant {
-            self.refinements.clear();
+            self.refinements.hide_opaque(opaque);
         }
         let at = |inner: Variance| position.compose(inner);
-        for v in self.rec.values_mut().chain(self.var.values_mut()) {
-            v.drop_covariant_refinements(at(Variance::Covariant));
+        for v in self
+            .rec
+            .values_mut()
+            .chain(self.var.values_mut())
+            .chain(&mut self.dep_tuple)
+        {
+            v.hide_opaque(opaque, at(Variance::Covariant));
         }
         for (domain, codomain) in self.fun.values_mut() {
-            domain.drop_covariant_refinements(at(Variance::Contravariant));
-            codomain.drop_covariant_refinements(at(Variance::Covariant));
+            domain.hide_opaque(opaque, at(Variance::Contravariant));
+            codomain.hide_opaque(opaque, at(Variance::Covariant));
         }
         for (value, domain) in self.history.values_mut() {
-            value.drop_covariant_refinements(at(Variance::Invariant));
-            domain.drop_covariant_refinements(at(Variance::Invariant));
+            value.hide_opaque(opaque, at(Variance::Invariant));
+            domain.hide_opaque(opaque, at(Variance::Invariant));
         }
         if let Some((domains, body)) = &mut self.family {
             for d in domains {
-                d.drop_covariant_refinements(at(Variance::Invariant));
+                d.hide_opaque(opaque, at(Variance::Invariant));
             }
-            body.drop_covariant_refinements(at(Variance::Covariant));
+            body.hide_opaque(opaque, at(Variance::Covariant));
         }
         for (decl, args) in self.nominal.iter_mut() {
             let mut args = args.iter_mut();
@@ -289,14 +287,14 @@ impl KeyView {
                 if *v == Variance::Bipolar {
                     args.next()
                         .into_iter()
-                        .for_each(|a| a.drop_covariant_refinements(at(Variance::Contravariant)));
+                        .for_each(|a| a.hide_opaque(opaque, at(Variance::Contravariant)));
                     args.next()
                         .into_iter()
-                        .for_each(|a| a.drop_covariant_refinements(at(Variance::Covariant)));
+                        .for_each(|a| a.hide_opaque(opaque, at(Variance::Covariant)));
                 } else {
                     args.next()
                         .into_iter()
-                        .for_each(|a| a.drop_covariant_refinements(at(*v)));
+                        .for_each(|a| a.hide_opaque(opaque, at(*v)));
                 }
             }
             debug_assert!(
@@ -645,7 +643,7 @@ fn key_go(
         Type::Hole | Type::SharedHole(_) => KeyView::default(),
         // A barrier variable keys as its resolution, as `compact_go` reads one:
         // its lower bounds, each read at positive polarity whatever the reference's, with
-        // the refinements at their covariant positions dropped. It stands in a use's
+        // opaque-dependent covariant refinements removed. It stands in a use's
         // instantiation wherever an opaque-binding function's type does, so two uses whose
         // barrier variables resolve differently clone differently.
         Type::Infer(barrier) if barrier.is_barrier() => {
@@ -659,18 +657,22 @@ fn key_go(
                 .insert(barrier.uid, ctx.walk.innermost());
             // The lowers are read as new positions, as `compact_go` reads them.
             let chain_from = std::mem::replace(&mut ctx.chain_from, ctx.walk.next_index());
+            let opaque = barrier
+                .opaque()
+                .expect("a barrier names the binders it hides");
+            let subst_acc = subst_acc.shadow_all(opaque.iter());
             let lowers = barrier.bounds(solver).lower().to_vec();
             let mut acc = KeyView::default();
             for b in &lowers {
                 let inner_acc = {
                     let rendered = b.render_subst(solver);
-                    Subst::then(solver, &rendered, subst_acc)
+                    Subst::then(solver, &rendered, &subst_acc)
                 };
                 acc.union(key_go(solver, &b.ty, true, &inner_acc, ctx));
             }
             ctx.chain_from = chain_from;
             ctx.visiting_barriers.remove(&barrier.uid);
-            acc.drop_covariant_refinements(Variance::Covariant);
+            acc.hide_opaque(opaque, Variance::Covariant);
             acc
         }
         // A witness reference contributes an **anonymous** marker: enough to tell a position
@@ -705,9 +707,7 @@ fn key_go(
                 // the key stores the index-spelled refinement, so α-variant
                 // instantiations key together.
                 let r = ctx.scope.close(solver, &r);
-                if !k.refinements.contains(&r) {
-                    k.refinements.push(r);
-                }
+                k.refinements.insert(r);
             }
             k
         }
@@ -1038,7 +1038,7 @@ mod tests {
     use super::*;
     use crate::ccl::infer::solver::{ConstrainCache, constrain_subtype, fresh_var};
     use crate::ccl::infer_var::Bound;
-    use crate::ccl::{BaseType, Lit, TypedExpr};
+    use crate::ccl::{BaseType, Lit, Refinement, TypedExpr};
 
     fn int() -> Type {
         Type::Base(BaseType::Int)
@@ -1052,6 +1052,34 @@ mod tests {
 
     fn refined(marker: i64) -> Refinement {
         Refinement::born(Rc::new(TypedExpr::lit(Lit::Int(marker))))
+    }
+
+    #[test]
+    fn a_barrier_keys_and_resolves_to_its_visible_refinements() {
+        use crate::ccl::Name;
+        use crate::ccl::infer::solver::{coalesce_compact, compact_type, test_helpers::dep_pred};
+
+        let solver = &mut Solver::new();
+        let visible = singleton(3);
+        let hidden = Name::raw("snapshot");
+        let lower = Type::refined_one(visible.clone(), Refinement::born(dep_pred("snapshot")));
+        let barrier = Type::Infer(crate::ccl::infer_var::test_barrier(
+            solver,
+            Rc::from([hidden.clone()]),
+            vec![Bound::conc(lower)],
+            vec![],
+        ));
+        let graph = compact_type(solver, &barrier);
+        assert_eq!(coalesce_compact(solver, &graph).unwrap(), visible);
+        assert_eq!(spec_key(solver, &barrier), spec_key(solver, &visible));
+        assert_ne!(spec_key(solver, &barrier), spec_key(solver, &singleton(4)));
+
+        // An outside renaming cannot make the barrier's private name visible.
+        let under = Subst::rename(hidden, Name::raw("outside"));
+        assert_eq!(
+            key_go(solver, &barrier, true, &under, &mut fresh_ctx()),
+            key_go(solver, &visible, true, &Subst::id(), &mut fresh_ctx())
+        );
     }
 
     #[test]
@@ -1618,10 +1646,10 @@ mod tests {
 #[cfg(test)]
 mod refinement_closing_tests {
     use super::*;
-    use crate::ccl::Name;
     use crate::ccl::infer::solver::test_helpers::dep_pred;
     use crate::ccl::infer::solver::{ConstrainCache, constrain_subtype};
     use crate::ccl::ty::FunKind;
+    use crate::ccl::{Name, Refinement};
 
     fn dep_fun(binder: &str) -> Type {
         Type::Fun {

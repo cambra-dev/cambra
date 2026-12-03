@@ -729,6 +729,8 @@ pub(super) fn constrain_opaque_upper(
 ) -> Result<(), ConstrainError> {
     let bound = &upper.bound;
     cache.at(value, bound.origin);
+    // The deferred check has no lexical assumptions. The result's own refinements
+    // can still entail the demand, as a returned singleton entails a positive range.
     let result = constrain_go(
         solver,
         resolved,
@@ -736,7 +738,7 @@ pub(super) fn constrain_opaque_upper(
         &bound.self_subst,
         &bound.ty_subst,
         cache,
-        &SkipSmtScope,
+        &super::smt::NoScope,
     );
     if let Some(report) = &upper.report {
         cache.stamp_recorded(solver, report);

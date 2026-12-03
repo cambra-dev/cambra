@@ -1609,18 +1609,10 @@ impl CompactType {
         }
     }
 
-    /// Resolve the refinements of a barrier variable's join, read at a position of variance
-    /// `position`: drop every refinement set at a covariant position, keeping each slot's
-    /// `None` (no contribution) as `None`, and keep every one at a contravariant or an
-    /// invariant position. Push onto `escaped` each name of `opaque` a kept refinement names.
-    ///
-    /// Dropping a refinement at a covariant position widens what the type promises, so the
-    /// result is a supertype of the join. At a contravariant position it widens what the
-    /// type accepts, and at an invariant one (an invariant nominal argument, a history's
-    /// children, and everything below either) it changes a type that must stay equal, so
-    /// neither gives a supertype and the refinement is kept. One naming an opaque binder can
-    /// be neither kept nor dropped. Each child's variance composes `position` with the
-    /// variance [`compact_go`] compacts it at.
+    /// A covariant refinement that reads a body-local opaque value cannot be promised to
+    /// the caller. At a contravariant or invariant position, dropping the refinement would
+    /// change what a returned value accepts or where it can be used. Record its escaping
+    /// names for the barrier check. Each child's variance composes with `position`.
     fn resolve_barrier_refinements(
         &mut self,
         position: Variance,
@@ -1632,7 +1624,7 @@ impl CompactType {
             "a barrier resolution reads each side of a bipolar argument at its own variance"
         );
         match &mut self.refinements {
-            Some(r) if position == Variance::Covariant => *r = RefinementSet::default(),
+            Some(r) if position == Variance::Covariant => r.hide_opaque(opaque),
             Some(r) => {
                 for refinement in r.iter() {
                     let named = crate::ccl::ccl_utils::free_names(&refinement.predicate);
@@ -1653,6 +1645,11 @@ impl CompactType {
         }
         for t in self.var.iter_mut().flat_map(|v| v.tags.values_mut()) {
             visit(t, Variance::Covariant);
+        }
+        if let Some(tuple) = &mut self.dep_tuple {
+            for component in &mut tuple.components {
+                visit(component, Variance::Covariant);
+            }
         }
         if let Some(f) = &mut self.fun {
             visit(&mut f.domain, Variance::Contravariant);
@@ -3425,8 +3422,8 @@ fn capabilities_at(
 }
 
 /// The resolution of a barrier variable, under `subst_acc`, as a [`CompactType`]: the join
-/// of its lower bounds with the refinements at its positive positions dropped, and the
-/// opaque binders the refinements kept at its negative positions name.
+/// of its lower bounds with opaque-dependent positive refinements removed, and the opaque
+/// binders still named by negative or invariant refinements.
 ///
 /// A lower bound that reaches `barrier` again is a recursive type. No occurs check keeps
 /// that graph from forming: the constrain arm recording a barrier's lower bound runs none.
@@ -3451,7 +3448,11 @@ fn join_barrier_lowers(
     }
     st.barriers_in_process.insert(barrier.uid);
     // As [`expand_variable`] reads a variable, in its scope.
-    let subst_acc = &*subst_acc.binders_in(&barrier.telescope);
+    let opaque = barrier
+        .opaque()
+        .expect("a barrier names the binders it hides");
+    let subst_acc = subst_acc.binders_in(&barrier.telescope);
+    let subst_acc = &*subst_acc.shadow_all(opaque.iter());
     let lowers = barrier.bounds(solver).lower().to_vec();
     let mut joined = CompactType::empty();
     for b in &lowers {
@@ -3460,9 +3461,6 @@ fn join_barrier_lowers(
         joined = CompactType::merge(solver, true, joined, bc);
     }
     let mut escaped = Vec::new();
-    let opaque = barrier
-        .opaque()
-        .expect("only a barrier variable's lowers are joined as a barrier's");
     joined.resolve_barrier_refinements(Variance::Covariant, opaque, &mut escaped);
     st.barriers_in_process.remove(&barrier.uid);
     if let Some(rec_uid) = st.barrier_recursive.remove(&barrier.uid) {
@@ -4382,8 +4380,8 @@ fn compact_go_inner(
                 ..CompactType::value()
             }
         }
-        // The join of the barrier variable's lower bounds with the refinements at its
-        // positive positions dropped: the narrowest type above each of them that promises
+        // The join of the barrier variable's lower bounds with opaque-dependent positive
+        // refinements removed: the narrowest type above each of them that promises
         // nothing about an opaque binder the barrier variable sits outside of. The bounds
         // are joined at positive polarity at either polarity of the reference, because the
         // barrier variable denotes the value its lowers produce. A refinement at a negative

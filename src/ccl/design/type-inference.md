@@ -1474,8 +1474,8 @@ compaction keeps it ([Tuple width](#tuple-width)), so a closed tuple and an open
 same positions do not share a clone.
 
 A barrier variable keys as its resolution in both reads: its lower bounds, each read at positive
-polarity, with the refinements at their covariant positions dropped (`KeyView`'s
-`drop_covariant_refinements` in `solver/spec_key.rs`). It is not an undetermined position. It stands
+polarity. `KeyView::hide_opaque` in `solver/spec_key.rs` removes covariant refinements that read
+the barrier's opaque binders. The barrier stands
 in every instantiation of an opaque-binding function's type, so two uses of one generic definition
 applied to functions whose barrier variables resolve to `Int` and `Bool` key apart
 (`uses_differing_only_in_a_barrier_variable_resolution_specialize_apart` in
@@ -3339,12 +3339,11 @@ likewise reconstructs from the tree it receives, not from a pre-transformation h
 
 #### A lambda's codomain drops the body's opaque binders
 
-A lambda whose body binds an opaque variable reports as its codomain the body's type with every
-refinement at a positive position dropped. An opaque binder the body introduced stands for one value
-per call, so a refinement naming it would relate the results of `f(1)` and `f(2)` through one `r`.
-The dropped type is a supertype of the body's, so every result the function produces inhabits the
-codomain. The drop covers every refinement at a positive position, including one that names no
-opaque binder.
+Each call gives a body's opaque binders fresh values. A function's inferred result type drops a
+positive refinement when its predicate reads one of those binders. Other refinements survive. For
+example, a function that reads and writes a borrowed place and then returns an immutable argument
+preserves that argument's refinements. A predicate equating the result to the private read would
+give callers a name for a value local to one call.
 
 A refinement at a negative position, such as the domain of a returned function, is kept: dropping
 it widens what the codomain accepts, so the codomain would not be a supertype of the body's type. A
@@ -3358,8 +3357,13 @@ that names no such binder (`return_opaque_annotated_function_from_unannotated_fu
 
 `opaque_output::run` runs before inference and rewrites such a lambda to
 `λ 𝑥 → let __output : 𝐻 = body in __output`, where `𝐻` is a `Type::BarrierHole` naming the
-opaque binders the body binds. Normalization replaces it with a barrier variable: an inference
-variable at the annotation's level that stands in the annotation's telescope with those binders
+opaque binders the body binds. A copy of the body renames the barrier's list with its binding sites.
+When the body returns an ordinary inference variable whose telescope contains none of those names,
+annotation completion keeps that variable. Every bound on it must close in its telescope. A `let`
+whose binder lies outside the variable's scope can return the variable directly when it already
+denotes a value. An argument returned unchanged therefore keeps its type before the first call.
+Otherwise normalization replaces the hole with a barrier variable. This variable has the
+annotation's level and stands in the annotation's telescope with those binders
 entered (`InferVar::barrier`, `InferVar::opaque`). Its bounds are closed against that telescope
 when recorded, as any variable's are, so its lower bounds name the opaque binders and nothing out
 of scope. A substitution acting on a binder in its telescope suspends on it, as on any variable.
@@ -3368,13 +3372,15 @@ Inference records each edge into a barrier variable from a type other than an or
 variable as a lower bound and each such edge out of it as an upper bound, and closes neither
 against the other. An edge between a barrier variable and an ordinary inference variable is
 recorded on the ordinary one, which closes it against its own bounds. A barrier variable resolves to
-the join of its lower bounds with the refinements at positive positions dropped
+the join of its lower bounds with opaque-dependent positive refinements removed
 (`CompactType::resolve_barrier_refinements` in `solver/compact.rs`). Its proxy in an extrusion is a
 barrier variable over the same opaque binders, and its copy in a freshening is one over the copies
 of its opaque binders.
 
 `solver::barrier::solve_barrier_vars` checks each barrier variable against its resolution. It
-reports the escape above, or checks each upper bound against the resolution. A failed check is
+reports the escape above, or checks each upper bound against the resolution. The deferred check
+can use facts in the resolution itself. For example, a result equal to 3 meets the demand for a
+positive integer. It assumes nothing about free names at the checking site. A failed check is
 blamed on the node that recorded the bound and raises the error that bound's edge raises when it
 fails as it is drawn: an annotation's edge raises `InferError::AnnotationMismatch`, and an edge drawn
 with a label raises the constraint error under that label. The edge's caller gives each upper bound
