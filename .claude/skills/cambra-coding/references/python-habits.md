@@ -21,7 +21,7 @@ rule.
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
 | `s[0]` on a string | no string indexing; strings support `==` and `+` only | `Expected a function, found {String where …}` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
-| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
+| `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error`, labelled `unrecognized token` |
 | `f"{x}"`, `str(x)` | no formatting or conversion, `Int` to `String` included; concatenate `String`s with `+` | parse error / `Unbound variable: 'str'` |
 | `if x:` on an `Int` | an explicit comparison; there is no truthiness | `Type mismatch for Case guard: expected Bool, found Int` |
 | `y = a if c else b` | the same: the ternary is an expression (spec [3.6 Ternary](../../../../docs/chl-spec.md#36-ternary)) | — |
@@ -30,10 +30,9 @@ rule.
 | `class Bill:` and `Bill(bill_id="42")` | `type Bill = {bill_id: String}`, built with `Bill::new(bill_id="42")` and read with `b.extract().bill_id`; `type Shape:` with one constructor per line for several, each written `circle(Int)` or `rect(Int, Int)` and built `Shape::circle(2)` ([6.8 Nominal types and methods](../../../../docs/chl-spec.md#68-nominal-types-and-methods)) | parse error |
 | `LIMIT = 3` | a capitalized name declares a type alias; name a constant in `snake_case` | `` `LIMIT` is capitalized, so `LIMIT = …` declares a type alias `` |
 | `xs: List[int] = [1, 2]` | `xs: List(Int) = box([1, 2])`; a literal is an `Array` until boxed (spec [7.4 `box`](../../../../docs/chl-spec.md#74-box)) | `Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)` |
-| `m: dict = {…}` as a `Map` | `box(map([k -> v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
+| `m: dict = {…}` as a `Map` | `box(map([k -> v, …]))`; `map(…)` re-keys a list of pairs, `box` makes it a `Map` | `Annotation mismatch: annotated as Map(String, Int), but inferred as …`; as a `Mut` initializer or an argument, ``(a plain collection reached a sum — a collection becomes a sum only through `box`)`` |
 | `m = {}` as an empty map | `m: Map(String, Int) = empty_map()`, or `counts: Mut(Map(String, Int), Txn) := empty_map()`. The annotation gives the key and value types, which `map([])` has none of | `Nothing determines the type of this expression` |
 | `m.get(k)`, `m.get(k, d)` | `m[k]` is an `Option(V)`: `m[k].unwrap_or(d)` is the value, or `d` where the key is absent, and `match` arms `case Option::some(v):` and `case Option::none:` tell the two apart; on a list, `xs[i]!` unwraps where `i` is a `UInt` proven below the list's length, as in `xs[int_to_uint(1)]!` (spec [3.9 Subscript and attribute access](../../../../docs/chl-spec.md#39-subscript-and-attribute-access)) | ``no type this module declares or reaches has a method `get` `` |
-| `` `some(v) `` as an `Option` | `Option` is a nominal type: build `Option::some(1)`, `Option::none`; the variant `` `some(1) `` is a different type (spec [3.15 Variant constructors](../../../../docs/chl-spec.md#315-variant-constructors)) | `Type mismatch for the matched value: expected Option(…)` with a hint |
 | `m[k]` where `m` is a parameter | bind the collection with `=` in the scope that looks it up, or iterate it | ``Unsupported: checked lookup `c[k]` needs the collection's type at this point…`` |
 
 ## Functions
@@ -87,8 +86,10 @@ rule.
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import, and `std::http` is the one std module a
-program runs ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+and the operator traits come from `std` and need no import. `std::http::serve` is the one std
+module a program runs, and `std::http` is the one it imports: `std::http` holds the request and
+response types and the helpers that build a response, such as `http::ok_text`
+([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
@@ -98,6 +99,6 @@ program runs ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)
 | `import time`, `import random` | there is no clock and no randomness: `std::time` and `std::random` are not modules of the std root | ``no module `std::time`: the std root has no module `time` `` |
 | `del m[k]` | no deletion | parse error |
 | `import x` | loads `x.cambra` beside the root file; a module with state is `run`, not imported ([9. Modules](../../../../docs/chl-spec.md#9-modules)) | ``no module `x`: there is no file `x.cambra` `` |
-| a module parameter used as a route's port, method or path | declare it `const param path: String`; `std::http` takes constants only | `` `path` is a parameter without `const`, so it is not a constant `` |
+| a module parameter used as a route's port, method or path | declare it `const param path: String`; `std::http::serve` takes constants only | `` `path` is a parameter without `const`, so it is not a constant `` |
 | `assert`, `class` | absent (spec [13. Reserved for future work](../../../../docs/chl-spec.md#13-reserved-for-future-work)); use `type`, `raise`, `Option` or variant results | parse error |
-| a capitalized entry file | a root file's name starts with a lowercase letter | ``the root file `Main.cambra` does not name a module`` |
+| a capitalized entry file | a root file's name starts with a lowercase letter | ``the root file `Main.cambra` does not name a module: module name `Main` must begin with a lowercase letter`` |
