@@ -811,6 +811,12 @@ into the graph; they carry no assumptions about which ancestors a query is alrea
 Unknown reads propagate as unknown, and a propagation that does not settle within 64 rounds
 also returns unknown. Either case limits reuse to the same whole substitution.
 
+Closing rewrites references to enclosing binders in refinements and held terms
+(`RefinementScope::close` and `close_held`). When `consulted_below` finds that a substitution
+leaves every read unchanged, the key represents each unread enclosing binder as an unnamed
+crossing. This preserves the distances to the binders the walk reads. Display compaction also
+follows bounds held by partner variables, so it keeps the whole substitution and all binder names.
+
 The stamp pass shares one walk state (`FixedGraph`, entered through `reading_fixed_graph` in
 `infer/solver/compact.rs`) across ordinary compactions of the fixed graph.
 [Coalescing in two passes](#coalescing-in-two-passes) leaves existing solver variables unchanged

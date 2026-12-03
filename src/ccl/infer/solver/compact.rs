@@ -3122,8 +3122,8 @@ impl ConsultedNames {
 /// Maximum propagation rounds before dependency summaries become unknown.
 const CYCLE_CLOSURE_ROUNDS: usize = 64;
 
-/// [`CompactState::memo`]'s key: the variable, the polarity, the enclosing binders, whether
-/// the walk is at the position, and whether the position is invariant.
+/// [`CompactState::memo`]'s key retains the enclosing crossing depths and the binder names
+/// the walk may read, together with the variable, polarity and position flags.
 type MemoKey = (InferVarId, bool, Vec<FunBinder>, bool, bool);
 
 /// A [`CompactState::components`] key: the variable, the polarity, and whether the walk is at
@@ -3167,8 +3167,9 @@ struct CompactState {
     /// `?a <: ?b` copies `?a`'s lower bounds onto `?b`, so `?b` reaches `?a`'s bounds twice,
     /// and each level of a nested type doubles the walk.
     ///
-    /// The result depends on the variable, the polarity, the binders the refinement
-    /// closing runs against, and two facts about the position: whether the walk is at it
+    /// The key retains the names that closing can read. Each other enclosing binder is an
+    /// unnamed crossing. Unknown reads retain all names. The two position flags record
+    /// whether the walk is at the position
     /// ([`fallback_allowed`]) and whether it is invariant. Round a cycle it depends on the
     /// values of the cycle's other variables, which a back edge reads from the component's
     /// last round, so it does not depend on the path either.
@@ -4363,27 +4364,50 @@ fn compact_go_inner(
         Type::BarrierVar(barrier) => join_barrier_lowers(solver, barrier, subst_acc, st).0,
         Type::Infer(state) => {
             let uid = state.uid;
-            let memo_key: MemoKey = (
-                uid,
-                pol,
-                st.scope.enclosing().to_vec(),
-                fallback_allowed(pos, st),
-                pos.invariant,
-            );
+            let at = (fallback_allowed(pos, st), pos.invariant);
+            let names_enclosing = st
+                .scope
+                .enclosing()
+                .iter()
+                .any(|b| b.names().next().is_some());
             // A substitution that maps no name the walk below can reach leaves the walk as it
             // is under the identity: a refinement it does not act on keeps its predicate
             // (`Subst::force_refinement`). Witness operations are inert only where the
             // dependency summary rules out every shape they can affect.
-            let below = if subst_acc.is_id() {
+            // Display compaction also follows edges held by partner variables. The ordinary
+            // dependency summary covers only the edges this variable holds.
+            let below = if st.held_elsewhere.is_some() || (subst_acc.is_id() && !names_enclosing) {
                 None
             } else {
-                consulted_below(solver, state, pol, (memo_key.3, memo_key.4), st)
+                consulted_below(solver, state, pol, at, st)
                     .filter(|reads| !subst_acc.has_witnesses() || !reads.witnesses)
             };
             let memoizable = subst_acc.is_id()
                 || below
                     .as_ref()
                     .is_some_and(|reads| !subst_acc.maps_any(&reads.names));
+            // The enclosing binders enter the walk only where it closes a refinement or a
+            // held term, which rewrites the references to them (`RefinementScope::close`).
+            // Under a substitution inert below, a binder the walk below cannot read is a
+            // crossing and nothing more, so the key holds it as an unnamed one: the walks
+            // under two functions whose binders nothing below reads are one walk.
+            let reads = below.as_deref().filter(|_| memoizable);
+            let consulted = |name: &Name| reads.is_none_or(|r| r.names.contains(name));
+            let enclosing = st
+                .scope
+                .enclosing()
+                .iter()
+                .map(|binder| match binder {
+                    FunBinder::Whole(name) if consulted(name) => binder.clone(),
+                    FunBinder::Parameters(params) if params.iter().flatten().any(consulted) => {
+                        FunBinder::Parameters(
+                            params.iter().map(|p| p.clone().filter(consulted)).collect(),
+                        )
+                    }
+                    _ => FunBinder::None,
+                })
+                .collect();
+            let memo_key: MemoKey = (uid, pol, enclosing, at.0, at.1);
             // Below this variable the walk reads only the entries for the names it can reach,
             // so it carries only those: the substitution accumulates an entry per binder on
             // the path, and the walk composes it at every bound.
@@ -4924,6 +4948,97 @@ mod expansions_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_bound_naming_an_enclosing_binder_keeps_it_in_the_key() {
+        fn rendered(order: &[&str], through_partner: bool) -> String {
+            use crate::ccl::infer_var::{Bound, InferVar, Telescope};
+            use crate::ccl::{BaseType, BinOpKind, CompareKind, Name, Refinement, TypedExpr};
+            let solver = &mut Solver::new();
+            let int = Type::Base(BaseType::Int);
+            let a = Name::raw("a");
+            let tel = Telescope::empty()
+                .extended(a.clone())
+                .extended(Name::raw("b"));
+            let v = InferVar::fresh_in(solver, 0, &tel);
+            let u = InferVar::fresh_in(solver, 0, &tel);
+            let pred = TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::Equals),
+                TypedExpr::var(a.clone()).with_ty(int.clone()),
+            );
+            u.bounds_mut(solver)
+                .lower_mut()
+                .push(Bound::conc(Type::refined_one(
+                    int.clone(),
+                    Refinement::born(Rc::new(pred)),
+                )));
+            let result = if through_partner {
+                // Display compaction follows this edge from v even though u holds it.
+                u.bounds_mut(solver)
+                    .upper_mut()
+                    .push(Bound::conc(Type::Infer(Rc::clone(&v))));
+                v
+            } else {
+                u
+            };
+            let f = |n: &str| {
+                let mut t = Type::fun(int.clone(), Type::Infer(Rc::clone(&result)));
+                if let Type::Fun { binder, .. } = &mut t {
+                    *binder = FunBinder::Whole(Name::raw(n));
+                }
+                t
+            };
+            // ((f0, f1), (f2,)): f1 and f2 both stand under two crossings.
+            let ty = Type::Tuple(vec![
+                Type::Tuple(vec![f(order[0]), f(order[1])]),
+                Type::Tuple(vec![f(order[2])]),
+            ]);
+            let g = if through_partner {
+                compact_type_for_display(solver, &ty)
+            } else {
+                compact_type(solver, &ty)
+            };
+            coalesce_compact(solver, &g).unwrap().to_string()
+        }
+
+        for through_partner in [false, true] {
+            assert_eq!(
+                rendered(&["x", "a", "b"], through_partner),
+                "(((Int ⇒ {Int | __elem == a}), ((a: Int) ⇒ {Int | __elem == a})), \
+             ((Int ⇒ {Int | __elem == a})))",
+            );
+            assert_eq!(
+                rendered(&["x", "b", "a"], through_partner),
+                "(((Int ⇒ {Int | __elem == a}), (Int ⇒ {Int | __elem == a})), (((a: Int) ⇒ {Int | __elem == a})))",
+            );
+        }
+    }
+
+    #[test]
+    fn unread_enclosing_names_share_a_compaction() {
+        use crate::ccl::infer_var::{Bound, InferVar};
+
+        let solver = &mut Solver::new();
+        let var = InferVar::fresh(solver, 0);
+        var.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::Base(BaseType::Int)));
+        let ty = Type::Infer(var);
+        let mut state = CompactState::new(true);
+        for binder in [
+            FunBinder::Whole(Name::raw("a")),
+            FunBinder::Whole(Name::raw("b")),
+            FunBinder::Parameters(vec![Some(Name::raw("a")), None]),
+            FunBinder::Parameters(vec![None, None]),
+            FunBinder::None,
+        ] {
+            state.scope.enter(binder);
+            compact_walk(solver, &ty, &mut state);
+            state.scope.exit();
+        }
+        assert_eq!(state.expanded, 1);
+    }
+
     #[test]
     fn unwinding_ends_a_fixed_graph_read() {
         let solver = &mut Solver::new();
