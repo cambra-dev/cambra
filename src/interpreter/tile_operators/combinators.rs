@@ -375,11 +375,6 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                                 &deleted,
                             )
                         }
-                        ColumnValue::FunctionBindings { .. } => {
-                            panic!(
-                                "Cannot converse a function whose codomain is a function binding"
-                            )
-                        }
                         ColumnValue::Union { .. } => {
                             // Materialise one tagged Value per row for sorting.
                             let n = codomain.len();

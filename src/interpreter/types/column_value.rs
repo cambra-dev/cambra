@@ -66,10 +66,6 @@ pub enum ColumnValue {
     Strings(Vec<SmolStr>),
     Bools(Vec<bool>),
     Variants(Vec<Value>),
-    FunctionBindings {
-        inputs: Box<ColumnValue>,
-        outputs: Box<ColumnValue>,
-    },
     Records(HashMap<SmolStr, ColumnValue>),
     /// A tagged union column: a partition of the row space into tag-keyed arms.
     ///
@@ -320,14 +316,6 @@ impl ColumnValue {
         }
     }
 
-    /// Construct a `FunctionBindings` variant from inputs and outputs.
-    pub fn function_bindings(inputs: ColumnValue, outputs: ColumnValue) -> ColumnValue {
-        Self::FunctionBindings {
-            inputs: Box::new(inputs),
-            outputs: Box::new(outputs),
-        }
-    }
-
     /// Get a value at a specific index.
     pub fn index_at(&self, i: usize) -> Value {
         match self {
@@ -337,12 +325,6 @@ impl ColumnValue {
             ColumnValue::UInts(v) => Value::UInt(v[i]),
             ColumnValue::Strings(v) => Value::String(v[i].clone()),
             ColumnValue::Variants(v) => v[i].clone(),
-            ColumnValue::FunctionBindings { inputs, outputs } => {
-                Value::Function(vec![FuncBinding {
-                    input: inputs.index_at(i),
-                    output: outputs.index_at(i),
-                }])
-            }
             ColumnValue::Records(r) => {
                 Value::Record(r.iter().map(|(k, v)| (k.clone(), v.index_at(i))).collect())
             }
@@ -391,7 +373,6 @@ impl ColumnValue {
                     }
                 }))
             }
-            _ => panic!("Cannot repeat composite ColumnValue"),
         }
     }
 
@@ -443,8 +424,7 @@ impl ColumnValue {
 
     /// Make room for `additional` more rows, so that appending them does not reallocate.
     ///
-    /// A hint: the columns that hold their rows outside one buffer (`FunctionBindings`,
-    /// `Union`) keep their own growth.
+    /// A hint: a union grows its arms independently.
     pub fn reserve(&mut self, additional: usize) {
         match self {
             ColumnValue::Ints(v) => v.reserve_exact(additional),
@@ -453,9 +433,7 @@ impl ColumnValue {
             ColumnValue::Variants(v) => v.reserve_exact(additional),
             ColumnValue::Bools(v) => v.reserve_exact(additional),
             ColumnValue::Records(r) => r.values_mut().for_each(|v| v.reserve(additional)),
-            ColumnValue::Units(_)
-            | ColumnValue::FunctionBindings { .. }
-            | ColumnValue::Union(_) => {}
+            ColumnValue::Units(_) | ColumnValue::Union(_) => {}
         }
     }
 
@@ -560,13 +538,6 @@ impl ColumnValue {
             ColumnValue::Variants(v) => {
                 ColumnValue::Variants(indices.map(|i| v[i].clone()).collect())
             }
-            ColumnValue::FunctionBindings { inputs, outputs } => {
-                let i: Vec<_> = indices.collect();
-                ColumnValue::function_bindings(
-                    inputs.select_indices(i.iter().cloned(), i.len()),
-                    outputs.select_indices(i.iter().cloned(), i.len()),
-                )
-            }
             ColumnValue::Records(r) => {
                 let i: Vec<_> = indices.collect();
                 ColumnValue::Records(
@@ -615,7 +586,6 @@ impl ColumnValue {
                 );
                 result
             }
-            ColumnValue::FunctionBindings { inputs, .. } => inputs.len(),
             // The arms partition the rows, so the row count is their total.
             ColumnValue::Union(arms) => arms.values().map(UnionArm::len).sum(),
         }
@@ -656,7 +626,6 @@ impl ColumnValue {
                             .is_some_and(|e| cv.is_compatible_with_extent(e))
                     })
             }
-            (ColumnValue::FunctionBindings { .. }, Extent::Function { .. }) => true,
             // Width subtyping: the column's tags must be a *subset* of the
             // extent's, not equal to them. A producer of fewer tags is a subtype,
             // so a column legitimately carries fewer arms than its extent declares.
@@ -696,12 +665,6 @@ impl ColumnValue {
                 ColumnValue::UInts(v) => Some(Value::UInt(v[0])),
                 ColumnValue::Strings(v) => Some(Value::String(v[0].clone())),
                 ColumnValue::Variants(v) => Some(v[0].clone()),
-                ColumnValue::FunctionBindings { inputs, outputs } => {
-                    Some(Value::Function(vec![FuncBinding {
-                        input: inputs.as_single().expect("Not single").clone(),
-                        output: outputs.as_single().expect("Not single").clone(),
-                    }]))
-                }
                 ColumnValue::Records(r) => Some(Value::Record(
                     r.iter()
                         .map(|e| (e.0.clone(), e.1.as_single().expect("Not single").clone()))
@@ -765,12 +728,6 @@ impl ColumnValue {
             ColumnValue::UInts(v) => Box::new(take(v).into_iter().map(Value::UInt)),
             ColumnValue::Strings(v) => Box::new(take(v).into_iter().map(Value::String)),
             ColumnValue::Variants(v) => Box::new(take(v).into_iter()),
-            ColumnValue::FunctionBindings { inputs, outputs } => Box::new(
-                inputs
-                    .drain_to_value_iter()
-                    .zip(outputs.drain_to_value_iter())
-                    .map(|(input, output)| Value::Function(vec![FuncBinding { input, output }])),
-            ),
             ColumnValue::Records(m) => {
                 let m = take(m);
                 let n = m.values().next().map(|v| v.len()).unwrap_or(0);
@@ -906,9 +863,6 @@ impl ColumnValue {
             ColumnValue::Strings(_) => ColumnValue::Strings(Vec::new()),
             ColumnValue::Bools(_) => ColumnValue::Bools(Vec::new()),
             ColumnValue::Variants(_) => ColumnValue::Variants(Vec::new()),
-            ColumnValue::FunctionBindings { inputs, outputs } => {
-                ColumnValue::function_bindings(inputs.empty_like(), outputs.empty_like())
-            }
             ColumnValue::Records(r) => {
                 ColumnValue::Records(r.iter().map(|(k, v)| (k.clone(), v.empty_like())).collect())
             }
@@ -926,7 +880,7 @@ impl ColumnValue {
             ColumnValue::Bools(v) => v.clear(),
             ColumnValue::Variants(v) => v.clear(),
             ColumnValue::Records(r) => r.values_mut().for_each(ColumnValue::clear),
-            ColumnValue::FunctionBindings { .. } | ColumnValue::Union(_) => {
+            ColumnValue::Union(_) => {
                 *self = self.empty_like();
             }
         }
@@ -1009,19 +963,6 @@ impl ColumnValue {
             (ColumnValue::Bools(s), ColumnValue::Bools(mut o)) => s.append(&mut o),
             (ColumnValue::Strings(s), ColumnValue::Strings(mut o)) => s.append(&mut o),
             (ColumnValue::Variants(s), ColumnValue::Variants(mut o)) => s.append(&mut o),
-            (
-                ColumnValue::FunctionBindings {
-                    inputs: si,
-                    outputs: so,
-                },
-                ColumnValue::FunctionBindings {
-                    inputs: oi,
-                    outputs: oo,
-                },
-            ) => {
-                si.append(*oi);
-                so.append(*oo);
-            }
             (ColumnValue::Records(s), ColumnValue::Records(o)) => {
                 for (k, v) in o {
                     s.get_mut(&k)
@@ -1076,10 +1017,6 @@ impl ColumnValue {
             ColumnValue::Strings(v) => retain_vec(v, mask),
             ColumnValue::Variants(v) => retain_vec(v, mask),
             ColumnValue::Bools(v) => retain_vec(v, mask),
-            ColumnValue::FunctionBindings { inputs, outputs } => {
-                inputs.retain(mask);
-                outputs.retain(mask);
-            }
             ColumnValue::Records(r) => {
                 for v in r.values_mut() {
                     v.retain(mask);
