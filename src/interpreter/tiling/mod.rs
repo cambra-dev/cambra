@@ -18,6 +18,8 @@ pub use guard::*;
 pub use interval_sets::*;
 pub use predicate::*;
 pub use projection::*;
+#[cfg(test)]
+pub(crate) use tile::KEYS_TESTED;
 pub use tile::*;
 pub use tiling_kind::*;
 

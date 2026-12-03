@@ -1204,12 +1204,15 @@ impl Checkpointed for InductionStoreProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let whole = self.copy(&state, Engines::Store(None));
+        let whole_changed = state.copied_whole.as_ref() != Some(&whole);
         let nodes = state.engines.nodes();
         let changes = state.copied.as_ref().map_or(Changes::Whole, |copied| {
-            copied.changes(&nodes, self.tiling())
+            copied.changes(&nodes, self.tiling(), whole_changed)
         });
         let copied = EnginesAtCopy::of(&nodes);
         state.copied = Some(copied);
+        state.copied_whole = Some(whole);
         changes
     }
 
@@ -1752,11 +1755,14 @@ impl Checkpointed for CommitProducer {
             .iter()
             .map(|engine| (Vec::new(), EnginesNode::Store(engine)))
             .collect();
+        let whole = Self::copy(&state, None);
+        let whole_changed = state.copied_whole.as_ref() != Some(&whole);
         let changes = state.copied.as_ref().map_or(Changes::Whole, |copied| {
-            copied.changes(&nodes, self.tiling())
+            copied.changes(&nodes, self.tiling(), whole_changed)
         });
         let copied = EnginesAtCopy::of(&nodes);
         state.copied = Some(copied);
+        state.copied_whole = Some(whole);
         changes
     }
 
@@ -2136,7 +2142,9 @@ impl Engines {
             }
         }
         let mut out = Vec::new();
-        walk(self, &mut Vec::new(), changed, &mut out);
+        if !changed.is_empty() {
+            walk(self, &mut Vec::new(), changed, &mut out);
+        }
         out
     }
 
@@ -2241,7 +2249,8 @@ impl EnginesAtCopy {
     }
 
     /// The regions of a store's state of `tiling` that changed and were removed between this
-    /// copy and `nodes`, its rows and stores now.
+    /// copy and `nodes`, its rows and stores now, with `whole_changed` as the caller found the
+    /// whole parts.
     ///
     /// A row or a store not in this copy is changed whole, and one of this copy that `nodes`
     /// lacks is removed whole. A store present in both changed only where its watermark or its
@@ -2255,7 +2264,12 @@ impl EnginesAtCopy {
     /// The removed region names no store whole. A guard naming every position of a store names
     /// the row above it whole, which a delta drops with the row. Where the reclaimed prefix is
     /// every position of the domain, the store is changed whole instead.
-    fn changes(&self, nodes: &[(Vec<Value>, EnginesNode<'_>)], tiling: &Tiling) -> Changes {
+    fn changes(
+        &self,
+        nodes: &[(Vec<Value>, EnginesNode<'_>)],
+        tiling: &Tiling,
+        whole_changed: bool,
+    ) -> Changes {
         let domain = path_levels(tiling)
             .pop()
             .expect("a store's tiling has a level of positions");
@@ -2323,7 +2337,11 @@ impl EnginesAtCopy {
                 .all(|(path, _)| !names_store_whole(&removed, path)),
             "a delta's removed region names no row or store it keeps whole: {removed:?}"
         );
-        Changes::Keyed { changed, removed }
+        Changes::Keyed {
+            changed,
+            removed,
+            whole_changed,
+        }
     }
 }
 
@@ -2395,19 +2413,86 @@ impl CommitEngine {
             *at.last_mut().expect("a path to a position") = position.value().clone();
             changed.covers_path(&at)
         };
-        let changes: Vec<(Value, Position, Value)> = self
-            .changes
-            .iter()
-            .flat_map(|(key, log)| log.iter().map(move |(at, value)| (key, at, value)))
-            .filter(|(_, position, _)| covers(position))
-            .map(|(key, position, value)| (key.clone(), position.clone(), value.clone()))
-            .collect();
-        let decided_positions: Vec<Position> = self
+        // The changed positions at or above the first live one are the ones decided since the
+        // latest copy, a suffix of the domain, and below it are carry sources alone
+        // ([`EnginesAtCopy::changes`]). So each key's changed entries are its entries below the
+        // first live position, at most one after a reclaim, and the covered suffix of the rest.
+        // A key's entry at a covered position below a decided position that `changed` leaves out
+        // breaks that suffix. A release build checks each key's lowest covered entry against the
+        // highest decided position left out, which reads nothing beyond the cut. That check finds
+        // a gap that some key's covered entries pass over, and not a gap at which every key's
+        // entries stop. A debug build tests every entry.
+        let live = self.decided_positions.first();
+        let taken = self
             .decided_positions
             .iter()
-            .filter(|position| covers(position))
-            .cloned()
-            .collect();
+            .rev()
+            .take_while(|position| covers(position))
+            .count();
+        let decided_positions =
+            self.decided_positions[self.decided_positions.len() - taken..].to_vec();
+        // The highest decided position at or above the first live one that `changed` leaves out.
+        let decided_stop = self
+            .decided_positions
+            .len()
+            .checked_sub(taken + 1)
+            .map(|at| &self.decided_positions[at]);
+        let mut changes: Vec<(Value, Position, Value)> = Vec::new();
+        for (key, log) in &self.changes {
+            let below = match live {
+                Some(live) => log.range(..live),
+                None => log.range(..),
+            };
+            let carried: Vec<_> = below.filter(|(position, _)| covers(position)).collect();
+            let mut suffix: Vec<_> = match live {
+                Some(live) => log
+                    .range(live..)
+                    .rev()
+                    .take_while(|(position, _)| covers(position))
+                    .collect(),
+                None => Vec::new(),
+            };
+            suffix.reverse();
+            assert!(
+                suffix
+                    .first()
+                    .is_none_or(|(lowest, _)| decided_stop.is_none_or(|stop| *lowest > stop)),
+                "a store's changed positions at or above its first live one are a suffix of its \
+                 domain: {changed:?}"
+            );
+            changes.extend(
+                carried
+                    .into_iter()
+                    .chain(suffix)
+                    .map(|(position, value)| (key.clone(), position.clone(), value.clone())),
+            );
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut scanned: Vec<_> = self
+                .changes
+                .iter()
+                .flat_map(|(key, log)| log.iter().map(move |(at, value)| (key, at, value)))
+                .filter(|(_, position, _)| covers(position))
+                .map(|(key, position, value)| (key.clone(), position.clone(), value.clone()))
+                .collect();
+            let mut cut = changes.clone();
+            let order = |a: &(Value, Position, Value), b: &(Value, Position, Value)| {
+                (&a.1, Position::new(a.0.clone())).cmp(&(&b.1, Position::new(b.0.clone())))
+            };
+            scanned.sort_by(order);
+            cut.sort_by(order);
+            debug_assert!(
+                scanned == cut
+                    && self
+                        .decided_positions
+                        .iter()
+                        .filter(|position| covers(position))
+                        .eq(decided_positions.iter()),
+                "a store's changed positions at or above its first live one are a suffix of its \
+                 domain: {changed:?}"
+            );
+        }
         let frontier_moved = self.decided.as_ref().is_some_and(&mut covers);
         if changes.is_empty() && decided_positions.is_empty() && !frontier_moved {
             return;
@@ -3269,6 +3354,7 @@ impl TileOperator for CommitOperator {
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
                 copied: None,
+                copied_whole: None,
             }),
             run: None,
         })
@@ -3377,6 +3463,9 @@ struct CommitState {
     /// Where the engine stood at a durable run's latest copy
     /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
     copied: Option<EnginesAtCopy>,
+    /// The whole parts of a delta as of a durable run's latest copy, `None` until the first copy
+    /// asks.
+    copied_whole: Option<CommitCheckpoint>,
 }
 
 /// A proposal-stream record field, as its scalar column. The proposal codomain
@@ -4397,6 +4486,7 @@ impl TileOperator for InductionStore {
                 #[cfg(debug_assertions)]
                 stepped_through: None,
                 copied: None,
+                copied_whole: None,
             }),
             run: None,
         })
@@ -4455,6 +4545,9 @@ struct InductionState {
     /// Where the engines stood at a durable run's latest copy
     /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
     copied: Option<EnginesAtCopy>,
+    /// The whole parts of a delta as of a durable run's latest copy, `None` until the first copy
+    /// asks.
+    copied_whole: Option<InductionStoreCheckpoint>,
 }
 
 impl InductionStoreProducer {
@@ -10120,7 +10213,10 @@ mod tests {
                 let cell = self.fan.store().expect("the store is subscribed");
                 let mut held = cell.write();
                 let store = held.as_breaking_mut().expect("a store is a breaker");
-                let Changes::Keyed { changed, removed } = store.take_changes() else {
+                let Changes::Keyed {
+                    changed, removed, ..
+                } = store.take_changes()
+                else {
                     panic!("a store gathering its changes names them")
                 };
                 let parts = store.checkpoint_delta(&changed);
@@ -10183,6 +10279,70 @@ mod tests {
             out << await_final(n)
         "#});
         assert!(named >= 2, "the store changes at several steps: {named}");
+    }
+
+    /// A copy with no step since the copy before names no change of a transaction store's whole
+    /// parts, and a copy after a writer's stale item or an unacknowledged commit moved names one,
+    /// though no position changed.
+    #[test]
+    fn a_store_copy_finds_its_whole_parts_moved_without_a_step() {
+        let mut store = DispatchedStore::new(indoc::indoc! {r#"
+            out = test_sink()
+            n: Mut(Int, Txn) := 0
+            for i in [1, 2, 3]:
+                with begin():
+                    n := n + i
+            out << await_final(n)
+        "#});
+        let cell = store.fan.store().expect("the store is subscribed");
+        let take = || {
+            let mut held = cell.write();
+            let breaker = held.as_breaking_mut().expect("a store is a breaker");
+            match breaker.take_changes() {
+                Changes::Keyed {
+                    changed,
+                    removed,
+                    whole_changed,
+                } => Some((changed.is_empty() && removed.is_empty(), whole_changed)),
+                Changes::Whole => None,
+            }
+        };
+        assert_eq!(take(), None, "the first call starts gathering");
+        store.run();
+        take();
+        assert_eq!(
+            take(),
+            Some((true, false)),
+            "no step ran since the copy before"
+        );
+        let edit = |change: &dyn Fn(&mut CommitState)| {
+            let mut held = cell.write();
+            let producer = held
+                .as_transaction_store_mut()
+                .expect("a transaction store");
+            change(
+                &mut producer
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        };
+        edit(&|state| state.stale[0] = Some(Position::new(Value::Int(1))));
+        assert_eq!(take(), Some((true, true)), "a stale item is a whole part");
+        assert_eq!(take(), Some((true, false)));
+        edit(&|state| {
+            state.unacknowledged.push(Unacknowledged {
+                tick: Value::UInt(1),
+                writer: 0,
+                step: 0,
+                item: Value::Int(1),
+            });
+        });
+        assert_eq!(
+            take(),
+            Some((true, true)),
+            "an unacknowledged commit is a whole part"
+        );
     }
 
     /// A flat induction store's chain, from before it opens through its reclaims, recovers it.
@@ -10564,7 +10724,10 @@ mod tests {
         tiling: &Tiling,
     ) -> (TileGuard, TileGuard, EnginesAtCopy) {
         let nodes = engines.nodes();
-        let Changes::Keyed { changed, removed } = copied.changes(&nodes, tiling) else {
+        let Changes::Keyed {
+            changed, removed, ..
+        } = copied.changes(&nodes, tiling, true)
+        else {
             unreachable!("a copy names the changes after it")
         };
         let mut applied = base.clone();

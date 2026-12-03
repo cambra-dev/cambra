@@ -49,10 +49,15 @@ pub enum Changes {
     /// The state outside `changed` and `removed`, two regions of the breaker's tiling, is as the
     /// previous copy had it. `changed` covers every part of the state the breaker added or
     /// replaced since that copy. `removed` covers every part it dropped, and no part it holds
-    /// outside `changed`. The whole parts are compared by their [`DeltaParts::whole`] bytes.
+    /// outside `changed`. `whole_changed` is `false` only where no operation since that copy
+    /// changed the whole parts. Where both regions are empty and `whole_changed` is `false`, a
+    /// copy encodes none of the state and writes nothing while the breaker's issued releases are
+    /// as the latest record has them. Where those releases moved, the copy writes a delta that
+    /// carries the whole parts unchanged.
     Keyed {
         changed: TileGuard,
         removed: TileGuard,
+        whole_changed: bool,
     },
 }
 

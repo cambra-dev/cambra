@@ -259,8 +259,14 @@ impl TileProducer for RekeySortedProducer {
         state.output.remove_guarded(self.reclaimed_guard().clone());
         // The reclaimed guard names every key released so far, and the output holds none of them:
         // a consume drops a released key from what it merges (`read_input`).
-        if let Some(Changes::Keyed { removed, .. }) = &mut state.changes {
+        if let Some(Changes::Keyed {
+            removed,
+            whole_changed,
+            ..
+        }) = &mut state.changes
+        {
             *removed = removed.union(&self.reclaimed_guard());
+            *whole_changed = true;
         }
         if self
             .base
@@ -505,11 +511,19 @@ impl Breaker for RekeySortedProducer {
         let state = &mut *state_guard;
 
         let tile = self.read_input(state, guard.clone());
-        if let Some(Changes::Keyed { changed, .. }) = &mut state.changes
-            && let Some(keys) = tile.live_keys()
+        if let Some(Changes::Keyed {
+            changed,
+            whole_changed,
+            ..
+        }) = &mut state.changes
         {
-            let keys = Predicate::union_all(keys.map(|(_, key)| Predicate::point(key)).collect());
-            *changed = changed.union(&TileGuard::Function(FunctionGuard::Domain(keys)));
+            // A consume moves the input consumed and the rows held, which the whole parts hold.
+            *whole_changed = true;
+            if let Some(keys) = tile.live_keys() {
+                let keys =
+                    Predicate::union_all(keys.map(|(_, key)| Predicate::point(key)).collect());
+                *changed = changed.union(&TileGuard::Function(FunctionGuard::Domain(keys)));
+            }
         }
         state.output.merge(tile);
         // What is consumed goes upstream exactly, above a gap as well, so the input's slot holds
@@ -582,18 +596,23 @@ impl Checkpointed for RekeySortedProducer {
         let empty = Changes::Keyed {
             changed: self.tiling().empty_guard(),
             removed: self.tiling().empty_guard(),
+            whole_changed: false,
         };
         state.changes.replace(empty).unwrap_or(Changes::Whole)
     }
 
     /// The output's entries at the keys `changed` covers, and the rest of the state whole: the
     /// rows held above a gap, the keys called complete, the input consumed, and the keys the
-    /// output states complete.
+    /// output states complete. The cut tests each of the output's keys ([`Tile::select_part`]):
+    /// a consume merges its rows into the output in the order they arrive.
     fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut region = state.output.clone();
+        let mut region = state
+            .output
+            .select_part(&TileGuard::Function(FunctionGuard::Domain(
+                changed.whole_keys(),
+            )));
         region.compact();
-        region.restrict_to_keys(&changed.whole_keys());
         DeltaParts {
             region: checkpoint::encode(&self.name(), &region),
             whole: checkpoint::encode(&self.name(), &state.whole()),
@@ -1234,7 +1253,10 @@ mod tests {
         let mut state = producer.checkpoint();
         // Take the changes, check the delta against the checkpoint, and answer the delta.
         let mut step = |producer: &RekeySortedProducer| {
-            let Changes::Keyed { changed, removed } = producer.take_changes() else {
+            let Changes::Keyed {
+                changed, removed, ..
+            } = producer.take_changes()
+            else {
                 panic!("a rekey gathering its changes names them")
             };
             let parts = producer.checkpoint_delta(&changed);
@@ -1277,5 +1299,43 @@ mod tests {
         );
         consume(&mut producer, 3);
         step(&producer);
+    }
+
+    /// A release of a key the output does not hold drops no key of the output and still moves
+    /// the whole parts, and the copy after it names that change.
+    #[test]
+    fn a_release_with_no_key_to_drop_changes_the_whole_parts() {
+        let mut producer = consumed_one_at_a_time_in(&[1, 3, 5, 7], &[], KeyOrder::Rising);
+        assert!(
+            matches!(producer.take_changes(), Changes::Whole),
+            "the first call starts gathering"
+        );
+        producer.consume_in_pipeline(InputId::ONLY, keys(Predicate::point(uint(0))));
+        let Changes::Keyed { .. } = producer.take_changes() else {
+            panic!("a rekey gathering its changes names them")
+        };
+        let state = producer.checkpoint();
+        producer.release(keys(Predicate::point(uint(7))));
+        let Changes::Keyed {
+            changed,
+            removed,
+            whole_changed,
+        } = producer.take_changes()
+        else {
+            panic!("a rekey gathering its changes names them")
+        };
+        assert!(changed.is_empty(), "{changed:?}");
+        assert!(whole_changed, "a release moves the whole parts");
+        let parts = producer.checkpoint_delta(&changed);
+        let delta = Delta {
+            changed,
+            removed,
+            region: parts.region,
+            whole: parts.whole,
+        };
+        assert!(producer.same_checkpoint(
+            &producer.apply_deltas(&state, std::slice::from_ref(&delta)),
+            &producer.checkpoint()
+        ));
     }
 }

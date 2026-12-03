@@ -1924,6 +1924,15 @@ pub(crate) struct MemoProducer {
     /// The parts changed since a durable run's latest copy took them
     /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
     changes: Mutex<Option<CacheChanges>>,
+    // shared-state-ok: this producer's own record of its cache's key order; no other operator
+    // holds it. A consume writes it under the cache's write lock, and a copy, which holds the
+    // breaker exclusively, under the cache's read lock.
+    /// Whether the keys of a collection cache ascend. `Some(ascend)` is the current order of the
+    /// cache's keys, and `None` says the order is unknown. Each append keeps it while a durable
+    /// run gathers the changes ([`append_in_order`](Self::append_in_order)), and a copy that
+    /// finds it `None` reads every key to set it. A copy whose cache's keys ascend cuts the cache
+    /// by binary search ([`Tile::select_part_of_ascending`]).
+    keys_ascend: Mutex<Option<bool>>,
 }
 
 /// The parts of a memo's cache that changed since a durable run's latest copy, as
@@ -1934,6 +1943,9 @@ struct CacheChanges {
     changed: TileGuard,
     /// The parts a release dropped all or part of.
     removed: TileGuard,
+    /// Whether a consume or a release ran: either can change the cache's statements, the whole
+    /// part of a delta.
+    whole_changed: bool,
 }
 
 impl MemoProducer {
@@ -1946,6 +1958,7 @@ impl MemoProducer {
             cached_tile: RwLock::new(cached_tile),
             reading_input: RwLock::new(()),
             changes: Mutex::new(None),
+            keys_ascend: Mutex::new(None),
         }
     }
 
@@ -1958,8 +1971,63 @@ impl MemoProducer {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
+            changes.whole_changed = true;
             record(changes);
         }
+    }
+
+    /// Whether the keys of `cache`, this memo's cache, ascend, from the order a consume kept
+    /// ([`keys_ascend`](Self::keys_ascend)) or else read from every key. `false` for a cache that
+    /// is no collection.
+    fn cache_keys_ascend(&self, cache: &Tile) -> bool {
+        if !matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            return false;
+        }
+        *self
+            .keys_ascend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| cache.root_keys_ascend())
+    }
+
+    /// Keep the key order of `cache`, a collection cache before an append, across that append:
+    /// `place` runs the append and answers whether it placed its keys after the cache's own. Only
+    /// a durable run gathering the changes keeps the order.
+    fn append_in_order(
+        &self,
+        cache: &mut Tile,
+        place: impl FnOnce(&mut Tile) -> (TileGuard, bool),
+    ) -> TileGuard {
+        let gathering = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        let held = match cache {
+            Tile::DataFunction { domain, .. } if gathering => domain.len(),
+            _ => return place(cache).0,
+        };
+        let (delta, after) = place(cache);
+        let mut ascend = self
+            .keys_ascend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *ascend = match (*ascend, after) {
+            (_, false) => None,
+            // Keys appended after the cache's own ascend with them where each is at or above
+            // the key before it, from the cache's last key on.
+            (Some(true), true) => {
+                let Tile::DataFunction { domain, .. } = &*cache else {
+                    unreachable!("an append keeps a collection a collection")
+                };
+                Some(
+                    (held.max(1)..domain.len())
+                        .all(|at| domain.index_at(at - 1) <= domain.index_at(at)),
+                )
+            }
+            (order, true) => order,
+        };
+        delta
     }
 
     /// A memo over `input` that nothing subscribed, for a test that builds a chain by hand.
@@ -2057,7 +2125,10 @@ impl MemoProducer {
         self.record_change(|changes| {
             changes.changed = changes.changed.union(&held_part(&input, self.tiling()));
         });
-        let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
+        let obsolete = self.obsolete_guard();
+        let delta = self.append_in_order(&mut cache, |cache| {
+            cache.append(input, &projection, self.tiling(), &obsolete)
+        });
 
         if let Projection::Keys { level, keys } = &projection {
             let complete = cache.completion_at(*level).intersect(keys);
@@ -2325,6 +2396,8 @@ impl Breaker for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner)
         {
             *domain_predicate = Predicate::True;
+            // The statement is a whole part of a delta.
+            self.record_change(|_| {});
         }
         pushes.push_final(self);
     }
@@ -2402,6 +2475,10 @@ impl Checkpointed for MemoProducer {
             .cached_tile
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner) = cached;
+        *self
+            .keys_ascend
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The parts of the cache each consume added to and each release altered, and the parts each
@@ -2418,6 +2495,7 @@ impl Checkpointed for MemoProducer {
         let empty = CacheChanges {
             changed: self.tiling().empty_guard(),
             removed: self.tiling().empty_guard(),
+            whole_changed: false,
         };
         match self
             .changes
@@ -2426,19 +2504,33 @@ impl Checkpointed for MemoProducer {
             .replace(empty)
         {
             None => Changes::Whole,
-            Some(CacheChanges { changed, removed }) => Changes::Keyed { changed, removed },
+            Some(CacheChanges {
+                changed,
+                removed,
+                whole_changed,
+            }) => Changes::Keyed {
+                changed,
+                removed,
+                whole_changed,
+            },
         }
     }
 
     /// The part of the cache `changed` names ([`Tile::select_part`]), and as the whole parts the
-    /// cache's [`statements`](Tile::statements), which no part holds.
+    /// cache's [`statements`](Tile::statements), which no part holds. A collection cache whose
+    /// keys ascend is cut by binary search ([`Tile::select_part_of_ascending`]). An empty
+    /// `changed` reads no key.
     fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
         let cache = self
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+        let part = match !changed.is_empty() && self.cache_keys_ascend(&cache) {
+            true => cache.select_part_of_ascending(changed),
+            false => cache.select_part(changed),
+        };
         DeltaParts {
-            region: checkpoint::encode(&self.name(), &cache.select_part(changed)),
+            region: checkpoint::encode(&self.name(), &part),
             whole: checkpoint::encode(&self.name(), &cache.statements()),
         }
     }
@@ -6008,7 +6100,10 @@ pub(crate) mod memo_delta_tests {
     /// Take `memo`'s changes, check that the delta applied to `state` is a fresh checkpoint, and
     /// move `state` to that checkpoint. Answers the delta.
     pub(crate) fn checked_delta(memo: &MemoProducer, state: &mut Vec<u8>) -> Delta {
-        let Changes::Keyed { changed, removed } = memo.take_changes() else {
+        let Changes::Keyed {
+            changed, removed, ..
+        } = memo.take_changes()
+        else {
             panic!("a memo gathering its changes names them")
         };
         let parts = memo.checkpoint_delta(&changed);
@@ -6089,6 +6184,135 @@ pub(crate) mod memo_delta_tests {
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         checked_delta(&memo, &mut state);
         (memo, state)
+    }
+
+    /// The rows of a collection of `Int`s at the `UInt` keys `from..to`, each key's value the key.
+    fn rows_between(from: u64, to: u64) -> Tile {
+        Tile::data_function(
+            Tile::from_uints((from..to).collect()),
+            Box::new(Tile::Scalar(ColumnValue::Ints(
+                (from..to).map(|key| key as i64).collect(),
+            ))),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    /// The guard naming the outermost key `key`.
+    fn key_guard(key: u64) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(key))))
+    }
+
+    /// A memo over a collection of `Int`s at `UInt` keys, reading `rows` and gathering its
+    /// changes from a first copy on, the cell holding what its input answers, and that copy.
+    fn gathering_memo(rows: Tile) -> (MemoProducer, Arc<RwLock<Tile>>, Vec<u8>) {
+        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), ints());
+        let (input, cell) = ScriptedProducer::new(rows, tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.begin_run();
+        assert!(matches!(memo.take_changes(), Changes::Whole));
+        let state = memo.checkpoint();
+        (memo, cell, state)
+    }
+
+    /// The keys of `memo`'s part in `delta`.
+    fn part_keys(memo: &MemoProducer, delta: &Delta) -> Tile {
+        let region = checkpoint::decode::<Tile>(&memo.name(), &delta.region);
+        let Tile::DataFunction { domain, .. } = region else {
+            panic!("a collection memo's part is a collection: {region:?}")
+        };
+        *domain
+    }
+
+    fn keys_ascend(memo: &MemoProducer) -> Option<bool> {
+        *memo
+            .keys_ascend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A copy of a collection memo whose keys ascend reads the key a consume added and a
+    /// logarithmic number of others, not every key of the cache.
+    #[test]
+    fn a_copy_of_one_appended_key_reads_few_keys() {
+        use crate::interpreter::tiling::KEYS_TESTED;
+        let (mut memo, cell, mut state) = gathering_memo(rows_between(0, 10_000));
+        memo.consume_in_pipeline(InputId::ONLY, memo.tiling().universal_guard());
+        checked_delta(&memo, &mut state);
+        for key in 10_000..10_003 {
+            *cell.write().unwrap_or_else(PoisonError::into_inner) = rows_between(key, key + 1);
+            memo.consume_in_pipeline(InputId::ONLY, key_guard(key));
+            let Changes::Keyed { changed, .. } = memo.take_changes() else {
+                panic!("a memo gathering its changes names them")
+            };
+            KEYS_TESTED.set(0);
+            let parts = memo.checkpoint_delta(&changed);
+            assert!(
+                KEYS_TESTED.get() <= 64,
+                "the cut read {} keys",
+                KEYS_TESTED.get()
+            );
+            let region = checkpoint::decode::<Tile>(&memo.name(), &parts.region);
+            let Tile::DataFunction { domain, .. } = &region else {
+                panic!("a collection memo's part is a collection: {region:?}")
+            };
+            assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![key])));
+        }
+    }
+
+    /// A scalar append of key 3 after key 5 leaves the cache's keys out of order, and the copy
+    /// cuts the cache by testing every key, exactly. A restore from the state a delta applies to,
+    /// whose keys ascend, makes the order unknown, and the next copy reads it as ascending.
+    #[test]
+    fn an_append_below_the_last_key_cuts_by_testing_every_key() {
+        let (mut memo, cell, mut state) = gathering_memo(rows_between(5, 6));
+        memo.consume_in_pipeline(InputId::ONLY, key_guard(5));
+        checked_delta(&memo, &mut state);
+        assert_eq!(keys_ascend(&memo), Some(true));
+        let before = state.clone();
+        *cell.write().unwrap_or_else(PoisonError::into_inner) = rows_between(3, 4);
+        memo.consume_in_pipeline(InputId::ONLY, key_guard(3));
+        assert_eq!(keys_ascend(&memo), Some(false), "key 3 follows key 5");
+        let delta = checked_delta(&memo, &mut state);
+        assert_eq!(part_keys(&memo, &delta), Tile::from_uints(vec![3]));
+        state = memo.apply_deltas(&before, std::slice::from_ref(&delta));
+        assert!(checkpoint::decode::<Tile>(&memo.name(), &state).root_keys_ascend());
+        memo.restore(&state);
+        assert_eq!(
+            keys_ascend(&memo),
+            None,
+            "a restore makes the order unknown"
+        );
+        *cell.write().unwrap_or_else(PoisonError::into_inner) = rows_between(7, 8);
+        memo.consume_in_pipeline(InputId::ONLY, key_guard(7));
+        let delta = checked_delta(&memo, &mut state);
+        assert_eq!(part_keys(&memo, &delta), Tile::from_uints(vec![7]));
+        assert_eq!(keys_ascend(&memo), Some(true), "the copy read the order");
+    }
+
+    /// A finish states every key of a collection memo, which changes the whole parts alone, and
+    /// the next copy names that change.
+    #[test]
+    fn a_memo_finish_after_a_copy_changes_the_whole_parts() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+        let (mut memo, _, mut state) = gathering_memo(rows_between(0, 3));
+        memo.consume_in_pipeline(InputId::ONLY, key_guard(1));
+        checked_delta(&memo, &mut state);
+        let before = memo.checkpoint_delta(&memo.tiling().empty_guard()).whole;
+        test_helpers::push_to(&mut memo, &[1]);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+        let Changes::Keyed {
+            changed,
+            removed,
+            whole_changed,
+        } = memo.take_changes()
+        else {
+            panic!("a memo gathering its changes names them")
+        };
+        assert!(changed.is_empty() && removed.is_empty());
+        assert!(whole_changed, "a finish changes the cache's statements");
+        assert!(memo.checkpoint_delta(&changed).whole != before);
     }
 
     /// A release of one field's cell under a key of a collection memo changes and removes that

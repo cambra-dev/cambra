@@ -18,6 +18,7 @@
 //! and both operations panic on one: a guard naming paths beneath a key, a qualified key, a part of
 //! a scalar's or an aggregation's cell, or some of a store's positions.
 use super::*;
+use intervalsets::Bounding;
 
 impl Tile {
     /// The part of this root value that `region` names. A collection's part holds the keys
@@ -28,7 +29,31 @@ impl Tile {
     ///
     /// Where `region` has no exact cut (the module documentation).
     pub(crate) fn select_part(&self, region: &TileGuard) -> Tile {
-        select(self, Some(region))
+        select(self, Some(region), false)
+    }
+
+    /// [`select_part`](Self::select_part) of a root collection whose keys ascend: each key at
+    /// or above the key before it. The cut finds the keys of each interval of `region` by binary
+    /// search, so it reads the keys `region` admits and a logarithmic number of others.
+    ///
+    /// # Panics
+    ///
+    /// As [`select_part`](Self::select_part) does. In a debug build, where the keys do not ascend.
+    pub(crate) fn select_part_of_ascending(&self, region: &TileGuard) -> Tile {
+        debug_assert!(
+            self.root_keys_ascend(),
+            "a cut by binary search reads a collection whose keys ascend"
+        );
+        select(self, Some(region), true)
+    }
+
+    /// Whether this value is a root collection whose keys ascend, each at or above the key before
+    /// it. Reads every key.
+    pub(crate) fn root_keys_ascend(&self) -> bool {
+        let Tile::DataFunction { domain, .. } = self else {
+            return false;
+        };
+        (1..domain.len()).all(|at| domain.index_at(at - 1) <= domain.index_at(at))
     }
 
     /// Drop the part `dropped` names, put `part` in its place, and take every statement from
@@ -134,8 +159,9 @@ impl Tile {
     }
 }
 
-/// [`Tile::select_part`], where `None` names nothing.
-fn select(tile: &Tile, region: Option<&TileGuard>) -> Tile {
+/// [`Tile::select_part`], where `None` names nothing. `keys_ascend` says that `tile` is a root
+/// collection whose keys ascend ([`Tile::select_part_of_ascending`]).
+fn select(tile: &Tile, region: Option<&TileGuard>, keys_ascend: bool) -> Tile {
     let Some(region) = region.filter(|region| !region.is_empty()) else {
         return tile.statements();
     };
@@ -146,18 +172,18 @@ fn select(tile: &Tile, region: Option<&TileGuard>) -> Tile {
         (Tile::Record { fields, absent }, TileGuard::Record(parts)) => Tile::Record {
             fields: fields
                 .iter()
-                .map(|(name, field)| (name.clone(), select(field, parts.get(name))))
+                .map(|(name, field)| (name.clone(), select(field, parts.get(name), false)))
                 .collect(),
             absent: absent.clone(),
         },
         (Tile::Union(arms), TileGuard::Union(parts)) => {
             Tile::Union(arms.map(|tag, arm| UnionArm {
                 rows: arm.rows.clone(),
-                tile: select(&arm.tile, parts.get(tag)),
+                tile: select(&arm.tile, parts.get(tag), false),
             }))
         }
         (Tile::DataFunction { .. }, TileGuard::Function(FunctionGuard::Domain(keys))) => {
-            select_keys(tile, &keys_in(tile, keys))
+            select_keys(tile, &keys_in(tile, keys, keys_ascend))
         }
         (tile, region) => panic!("no exact cut of {tile:?} to the part {region:?}"),
     }
@@ -228,7 +254,7 @@ fn replace(tile: &mut Tile, dropped: Option<&TileGuard>, part: Tile, statements:
                 let TileGuard::Function(FunctionGuard::Domain(keys)) = dropped else {
                     panic!("no exact cut of {tile:?} to drop the part {dropped:?}")
                 };
-                let gone = keys_in(tile, keys);
+                let gone = keys_in(tile, keys, false);
                 if !gone.is_empty() {
                     let mut keep = vec![true; root_domain(tile).len()];
                     gone.into_iter().for_each(|at| keep[at] = false);
@@ -236,7 +262,12 @@ fn replace(tile: &mut Tile, dropped: Option<&TileGuard>, part: Tile, statements:
                 }
             }
             debug_assert!(
-                keys_in(tile, &Predicate::from_column_value(root_domain(&part))).is_empty(),
+                keys_in(
+                    tile,
+                    &Predicate::from_column_value(root_domain(&part)),
+                    false
+                )
+                .is_empty(),
                 "the keys of a part are the ones the dropped region took out"
             );
             if !root_domain(&part).is_empty() {
@@ -252,24 +283,62 @@ fn replace(tile: &mut Tile, dropped: Option<&TileGuard>, part: Tile, statements:
 }
 
 /// The keys of `collection`, a root collection, that `keys` admits, by index, deleted keys
-/// included.
+/// included. Where `ascend` says the keys ascend and `keys` is a set of intervals, each interval's
+/// keys are found by binary search; otherwise every key is tested.
 ///
 /// # Panics
 ///
 /// Where `collection` is no root collection, or `keys` names an enclosing path.
-fn keys_in(collection: &Tile, keys: &Predicate) -> Vec<usize> {
+fn keys_in(collection: &Tile, keys: &Predicate, ascend: bool) -> Vec<usize> {
     let domain = root_domain(collection);
     assert!(
         !keys.qualifies(),
         "a part of a root collection names outermost keys, not {keys:?}"
     );
-    match keys.as_bool() {
-        Some(true) => (0..domain.len()).collect(),
-        Some(false) => Vec::new(),
-        None => (0..domain.len())
-            .filter(|&at| keys.contains(&domain.index_at(at)))
-            .collect(),
+    let admitted = |at: usize| {
+        #[cfg(test)]
+        KEYS_TESTED.set(KEYS_TESTED.get() + 1);
+        keys.contains(&domain.index_at(at))
+    };
+    match (keys.as_bool(), keys) {
+        (Some(true), _) => (0..domain.len()).collect(),
+        (Some(false), _) => Vec::new(),
+        (None, Predicate::Intervals(intervals)) if ascend => {
+            // The first key at or above `low`, and the first key above `high`: a bound an
+            // interval leaves open is tested with the rest of its keys.
+            let first_at_or_above = |low: &Value| partition(domain, |key| key < low);
+            let first_above = |high: &Value| partition(domain, |key| key <= high);
+            let mut found = Vec::new();
+            for interval in intervals.intervals() {
+                let from = interval.lval().map_or(0, first_at_or_above);
+                let to = interval.rval().map_or(domain.len(), first_above);
+                found.extend((from..to).filter(|&at| admitted(at)));
+            }
+            found
+        }
+        (None, _) => (0..domain.len()).filter(|&at| admitted(at)).collect(),
     }
+}
+
+/// The index of the first key of `domain`, whose keys ascend, for which `below` is false.
+fn partition(domain: &Tile, below: impl Fn(&Value) -> bool) -> usize {
+    let (mut low, mut high) = (0, domain.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        #[cfg(test)]
+        KEYS_TESTED.set(KEYS_TESTED.get() + 1);
+        match below(&domain.index_at(middle)) {
+            true => low = middle + 1,
+            false => high = middle,
+        }
+    }
+    low
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many keys a cut on this thread has read, for the tests that bound a cut's cost.
+    pub(crate) static KEYS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `collection`, a root collection, with only the keys at the indices `keys`, in that order, each

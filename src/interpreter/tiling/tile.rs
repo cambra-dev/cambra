@@ -3,6 +3,8 @@
 
 mod memo;
 mod part;
+#[cfg(test)]
+pub(crate) use part::KEYS_TESTED;
 
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};

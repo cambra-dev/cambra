@@ -1082,19 +1082,22 @@ record. A keyed breaker answers two regions of its tiling, the one it changed an
 removed. It gathers both under the lock that guards each change, and the call clears them. The copy
 then writes a delta record under `CheckpointKey::Delta`: the state restricted to the changed region,
 the removed region, the breaker's whole parts (the state no region holds), and the guards it issued.
-A copy whose regions are empty, and whose whole parts and issued guards are unchanged, writes
-nothing. The deltas after a base form a chain, each numbered by its position and carrying the base's
-generation. A keyed copy writes a base instead once `DELTAS_PER_BASE` (64) deltas follow the base,
-once their bytes exceed the base's, until the run has written a base of its own, and after a group's
-copy that took the changes was discarded. Recovery restores the base, then applies the chain in
-order (`Checkpointed::apply_deltas`). The batch that writes a breaker's base removes the
-breaker's earlier delta records in the same commit (`CheckpointKey::superseded_chain`), so the store
-holds at most one base and one chain per breaker, at most `DELTAS_PER_BASE` deltas. `RedbLog`
-deletes the breaker's range of delta keys in the write transaction that inserts the base. The store
-folds no chain: the base a keyed copy writes on the run's thread is the fold. Recovery asserts that
-the chain holds positions `0..𝑛` and that each delta carries the base's generation. A debug build
-checks each delta against a fresh copy: the delta applied to the latest record's state decodes to
-the breaker's checkpoint (`Checkpointed::same_checkpoint`).
+The answer also says whether an operation since the copy before changed the whole parts
+(`Changes::Keyed`, `whole_changed`). Where both regions are empty, `whole_changed` is false, and the
+issued guards are unchanged, the copy encodes none of the state and writes nothing. Where only the
+issued guards moved, the copy writes a delta that carries the whole parts unchanged. The deltas
+after a base form a chain, each numbered by its position and carrying the base's generation. A keyed
+copy writes a base instead once `DELTAS_PER_BASE` (64) deltas follow the base, once their bytes
+exceed the base's, until the run has written a base of its own, and after a group's copy that took
+the changes was discarded. Recovery restores the base, then applies the chain in order
+(`Checkpointed::apply_deltas`). The batch that writes a breaker's base removes the breaker's
+earlier delta records in the same commit (`CheckpointKey::superseded_chain`), so the store holds at
+most one base and one chain per breaker, at most `DELTAS_PER_BASE` deltas. `RedbLog` deletes the
+breaker's range of delta keys in the write transaction that inserts the base. The store folds no
+chain: the base a keyed copy writes on the run's thread is the fold. Recovery asserts that the chain
+holds positions `0..𝑛` and that each delta carries the base's generation. A debug build checks each
+delta against a fresh copy: the delta applied to the latest record's state decodes to the breaker's
+checkpoint (`Checkpointed::same_checkpoint`).
 
 Equal breaker states encode to equal bytes, so a base record equal to the latest record's state
 writes nothing. A hash map or set in a checkpoint encodes in ascending order of its keys, or of the
@@ -1150,6 +1153,31 @@ A memo's delta cuts the cache through `Tile::select_part`. `Tile::restrict_to` w
 it cuts the cache's completion statement to the projection as a reader reads it, so a
 restricted cache states more than the cache does. `select_part` has an exact cut only for regions
 of the shapes above, and panics on a region naming paths beneath a key.
+
+The cost of cutting a keyed breaker's state to its changed region depends on how the state is
+kept:
+
+- `MapAggregate` keeps its groups in a hash map by path. Over groups one level deep, the cut
+  enumerates the outermost keys of the changed region and looks each group up. It enumerates an
+  interval of one key and a closed interval over a discrete type, and stops once it has more keys
+  than the state has groups. Any other region is cut by testing every group against it.
+- A `Memo` over a collection keeps whether its cache's keys ascend. An append that places its keys
+  after the cache's keeps that order where the appended keys ascend from the cache's last key, and
+  a release keeps it. Any other append leaves the order unknown, and the next copy reads every key
+  to learn it. Where the keys ascend and the changed region is a set of intervals, the cut finds
+  each interval's keys by binary search (`Tile::select_part_of_ascending`). Otherwise it tests
+  every outermost key, as it does in each field of a record and each arm of a variant.
+- `RekeySorted` merges each consume's rows into its output in the order they arrive, so its cut
+  tests every key of its output.
+- A store's changelog is a map per key from position to value. Its cut visits each key once: the
+  key's entries below the first live position, at most one after a reclaim, and the entries from
+  its last back while the changed region covers them. That is exact because the changed positions
+  at or above the first live one are a suffix of the domain (`EnginesAtCopy::changes`), which a
+  debug build checks against a test of every entry. The changed region itself holds each key's
+  carry source whenever the first live position moves, and a reclaim visits every key, so no cut
+  by position alone is smaller. A nested induction store's cut and its `take_changes` visit every
+  row of the engine tree. A store finds whether its whole parts changed by comparing them with a
+  copy of them taken at the copy before.
 
 A durable run gates each transaction store's publication (`PublicationGate`). The store publishes a
 commit only once the store's record of the commit is durable: the frontier, the values, and every

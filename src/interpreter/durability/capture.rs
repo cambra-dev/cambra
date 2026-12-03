@@ -650,7 +650,12 @@ enum Drain {
 /// checkpoint, or where the breaker names no change and its checkpoint differs from that state.
 fn copy(capture: &Capture, breaker: &dyn BreakingProducer) -> Copied {
     let released = inputs_of(breaker);
-    let Changes::Keyed { changed, removed } = breaker.take_changes() else {
+    let Changes::Keyed {
+        changed,
+        removed,
+        whole_changed,
+    } = breaker.take_changes()
+    else {
         return Copied::Base {
             released,
             state: breaker.checkpoint(),
@@ -672,12 +677,17 @@ fn copy(capture: &Capture, breaker: &dyn BreakingProducer) -> Copied {
             whole: Some(whole),
         };
     }
-    let parts = breaker.checkpoint_delta(&changed);
-    if changed.is_empty()
+    // A breaker that names no change and no change of its whole parts has the latest record's
+    // state, so the copy encodes nothing.
+    let parts = (whole_changed || !changed.is_empty() || !removed.is_empty())
+        .then(|| breaker.checkpoint_delta(&changed));
+    let unchanged = changed.is_empty()
         && removed.is_empty()
         && recorded.released == released
-        && recorded.chain.whole.as_ref() == Some(&parts.whole)
-    {
+        && parts
+            .as_ref()
+            .is_none_or(|parts| recorded.chain.whole.as_ref() == Some(&parts.whole));
+    if unchanged {
         #[cfg(debug_assertions)]
         assert!(
             recorded
@@ -689,6 +699,8 @@ fn copy(capture: &Capture, breaker: &dyn BreakingProducer) -> Copied {
         );
         return Copied::Unchanged;
     }
+    // Only the issued releases moved: the delta carries the whole parts unchanged.
+    let parts = parts.unwrap_or_else(|| breaker.checkpoint_delta(&changed));
     let delta = Delta {
         changed,
         removed,
@@ -1558,6 +1570,8 @@ mod tests {
         // shared-state-ok: the test breaker's own state.
         state: std::sync::Mutex<(std::collections::BTreeMap<u64, u64>, Option<Changes>)>,
         forget: Option<u64>,
+        /// How many times a copy cut the state to a region ([`Checkpointed::checkpoint_delta`]).
+        cuts: AtomicU64,
     }
 
     fn one_level() -> Tiling {
@@ -1579,6 +1593,7 @@ mod tests {
                 base: ProducerBase::unowned(Keyed::alloc_id(), &one_level()),
                 state: std::sync::Mutex::default(),
                 forget,
+                cuts: AtomicU64::new(0),
             }
         }
 
@@ -1590,7 +1605,9 @@ mod tests {
                 Some(value) => map.insert(at, value),
                 None => map.remove(&at),
             };
-            if let Some(Changes::Keyed { changed, removed }) = changes
+            if let Some(Changes::Keyed {
+                changed, removed, ..
+            }) = changes
                 && self.forget != Some(at)
             {
                 match value {
@@ -1650,6 +1667,7 @@ mod tests {
             let empty = Changes::Keyed {
                 changed: self.tiling().empty_guard(),
                 removed: self.tiling().empty_guard(),
+                whole_changed: false,
             };
             self.state
                 .lock()
@@ -1661,6 +1679,7 @@ mod tests {
 
         fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
             use crate::interpreter::Value;
+            self.cuts.fetch_add(1, Ordering::SeqCst);
             let state = self.state.lock().unwrap();
             let region: std::collections::BTreeMap<u64, u64> = state
                 .0
@@ -1777,6 +1796,23 @@ mod tests {
         record(&capture, &breaker);
         assert_eq!(store.pending(), 0, "an empty change set writes no delta");
         assert_eq!(chain(&capture), (1, 1));
+    }
+
+    /// A copy of a touched breaker that names no change cuts nothing: it neither encodes the
+    /// region nor the whole parts.
+    #[test]
+    fn a_touch_with_no_change_cuts_nothing() {
+        let (store, capture, breaker) = keyed(100, None);
+        store.flush();
+        let cuts = breaker.cuts.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            record(&capture, &breaker);
+        }
+        assert_eq!(breaker.cuts.load(Ordering::SeqCst), cuts);
+        assert_eq!(store.pending(), 0);
+        breaker.set(1, Some(7));
+        record(&capture, &breaker);
+        assert_eq!(breaker.cuts.load(Ordering::SeqCst), cuts + 1);
     }
 
     #[test]

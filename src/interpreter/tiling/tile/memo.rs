@@ -41,21 +41,23 @@ pub(super) fn check_cache_snapshot(tile: &Tile) {
 }
 
 impl Tile {
-    /// Materialize a delivery and return the newly completed region. Reclaimed
-    /// regions are excluded even when a later statement covers them. Below two or more
-    /// collection levels, a record delivery carries all its unreleased scalar siblings or none.
+    /// Materialize a delivery and return the newly completed region, and whether the delivery's
+    /// keys followed this collection's keys, which kept their places: `false` where the append
+    /// merged keys or placed them otherwise. Reclaimed regions are excluded even when a later
+    /// statement covers them. Below two or more collection levels, a record delivery carries all
+    /// its unreleased scalar siblings or none.
     pub(crate) fn append(
         &mut self,
         incoming: Tile,
         projection: &Projection,
         tiling: &Tiling,
         released: &TileGuard,
-    ) -> TileGuard {
+    ) -> (TileGuard, bool) {
         #[cfg(test)]
         let before = self.to_guard().union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
-        let delta = self.append_direct(incoming, projection, tiling, released);
+        let (delta, after) = self.append_direct(incoming, projection, tiling, released);
         #[cfg(test)]
         {
             drop(snapshots);
@@ -67,7 +69,7 @@ impl Tile {
                 "memo append must return its exact delta for {projection:?}: returned {delta:?}, expected {expected:?}"
             );
         }
-        delta
+        (delta, after)
     }
 
     fn append_direct(
@@ -76,7 +78,7 @@ impl Tile {
         projection: &Projection,
         tiling: &Tiling,
         released: &TileGuard,
-    ) -> TileGuard {
+    ) -> (TileGuard, bool) {
         #[cfg(any(test, debug_assertions))]
         self.check_memo_row(
             &incoming,
@@ -118,29 +120,33 @@ impl Tile {
             self.append_keys(incoming, true);
             self.close_memo_positions(tiling);
             let after = self.level_statement();
-            return unreleased(TileGuard::Function(FunctionGuard::Domain(
-                after.minus(&before),
-            )));
+            return (
+                unreleased(TileGuard::Function(FunctionGuard::Domain(
+                    after.minus(&before),
+                ))),
+                true,
+            );
         }
 
         if let Some(delta) = self.insert_memo_items(&mut incoming, projection, tiling) {
-            return unreleased(delta);
+            return (unreleased(delta), false);
         }
 
         if projection.names_part_of_values() && incoming.to_guard().is_empty() {
             // A field release can leave only its enclosing key in an input answer.
-            return tiling.empty_guard();
+            return (tiling.empty_guard(), true);
         }
 
         if let Some(nested) = NestedAppend::prepare(self, &incoming, projection, tiling) {
-            if self.can_concatenate_finished_rows(&incoming, projection) {
+            let after = self.can_concatenate_finished_rows(&incoming, projection);
+            if after {
                 self.append_keys(incoming, true);
             } else if self.append_nested_items(&mut incoming).is_none() {
                 self.merge_part(incoming, true);
             }
             self.drop_covered_completion();
             // A read below a newly closed ancestor still needs the child statement from settle.
-            return unreleased(nested.settle(self, tiling));
+            return (unreleased(nested.settle(self, tiling)), after);
         }
 
         incoming.state_nested_memo_items();
@@ -153,7 +159,10 @@ impl Tile {
         }
         self.close_memo_positions(tiling);
         // A closure can add a statement without adding a physical item.
-        guard_minus(&arrived.union(&self.statements_guard(0)), &known)
+        (
+            guard_minus(&arrived.union(&self.statements_guard(0)), &known),
+            false,
+        )
     }
 
     /// Insert new leaf items under their physical parent rows. A repeated parent can
@@ -1203,7 +1212,7 @@ mod tests {
             projection: &Projection,
             ty: &Tiling,
         ) -> TileGuard {
-            self.append(input, projection, ty, &ty.empty_guard())
+            self.append(input, projection, ty, &ty.empty_guard()).0
         }
     }
 
@@ -1471,7 +1480,7 @@ mod tests {
         };
         *domain_predicate = keys(&[4, 5, 6, 7]);
         let released = guard(keys(&[5, 6]));
-        let delta = cache.append(close, &Projection::Everything, &ty, &released);
+        let (delta, _) = cache.append(close, &Projection::Everything, &ty, &released);
         assert_eq!(delta, guard(keys(&[4, 7])));
     }
 

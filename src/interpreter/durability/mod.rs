@@ -174,13 +174,21 @@
 //! - A store's drop copies its group without waiting for a member's lock. Where a member's lock
 //!   is held at that moment, the tokens waiting on the group stay unresolved, and a gate holding a
 //!   release that rests on one holds it for good.
-//! - A copy encodes each breaker that something touched since its last copy, and each group member
-//!   that another producer owns, to compare it with its latest record ([`Capture::touch`]). A touch
-//!   does not mean a change: taking a breaker handle's lock touches the breaker, and any use of the
-//!   store's borrow touches the store. A keyed breaker encodes only the changed region of its
-//!   state, but cutting the state to that region scans all of it: every group of a map aggregate,
-//!   every key of a rekey's output, every outermost key of a memo's collections, and every entry
-//!   of a store's changelog.
+//! - A copy encodes the whole state of each breaker that answers `Changes::Whole` and that
+//!   something touched since its last copy, to compare it with its latest record
+//!   ([`Capture::touch`]). A group member that another producer owns and that answers
+//!   `Changes::Whole` is encoded whole at every copy of its group. A touch does not mean a change:
+//!   taking a breaker handle's lock touches the breaker, and any use of the store's borrow touches
+//!   the store.
+//! - A store finds whether its whole parts changed by copying them at each copy and comparing
+//!   the copy with the one taken at its latest copy.
+//! - Some cuts of a keyed breaker's state to its changed region read more than the region
+//!   (`docs/durability.md`, "Checkpoints"). A map aggregate's cut tests every group where the
+//!   groups lie more than one level deep, or where the region names more keys than the state holds
+//!   groups or names keys it cannot enumerate. A memo's cut tests every outermost key where its
+//!   collection's keys do not ascend, and every key in each field of a record and each arm of a
+//!   variant. A rekey's cut tests every key of its output. A store's cut visits each key of its
+//!   changelog and each row of its engine tree.
 //! - A memo over a scalar, an aggregation or a store copies its whole cache at each copy. A memo
 //!   over a collection changes and removes each key whole where a release names some fields' cells
 //!   beneath it, and a memo over a record changes a store field whole at each consume.

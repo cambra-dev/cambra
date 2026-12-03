@@ -1052,6 +1052,14 @@ impl MapAggregateState {
         }
         *changed = changed.union(&paths_guard(paths, tiling));
     }
+
+    /// Mark what the answers stated as changed where a durable run takes the changes: the whole
+    /// part of a delta ([`Checkpointed::checkpoint_delta`]).
+    fn stated_changed(&mut self) {
+        if let Some(Changes::Keyed { whole_changed, .. }) = &mut self.changes {
+            *whole_changed = true;
+        }
+    }
     fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
         let Tile::DataFunction { .. } = input_tile else {
             panic!("MapAggregate requires a collection tile, got {input_tile:?}")
@@ -1302,6 +1310,52 @@ fn sorted_parts(
     }
 }
 
+/// The paths of the groups `changed` names, where `changed` names at most `limit` outermost keys
+/// over `depth` levels of groups with `depth` one, and each of its intervals is one key or a
+/// closed interval over a discrete type. Each interval's keys are enumerated from its low bound
+/// (`Domain::try_adjacent`). `None` for any other region, which the caller cuts by testing each
+/// group.
+///
+/// Exact: a group one level deep has nothing beneath it in the state, and no key with nothing
+/// beneath lies above it, so the region a single key names holds that key's group and nothing
+/// else.
+fn named_groups(changed: &TileGuard, depth: usize, limit: usize) -> Option<Vec<Vec<Value>>> {
+    use intervalsets::numeric::Domain;
+    use intervalsets::{Bounding, Side};
+    let TileGuard::Function(FunctionGuard::Domain(keys)) = changed else {
+        return None;
+    };
+    let set = match keys {
+        Predicate::False => return Some(Vec::new()),
+        Predicate::Intervals(set) if depth == 1 => set,
+        _ => return None,
+    };
+    let mut paths = Vec::new();
+    for interval in set.intervals() {
+        let (Some(low), Some(high)) = (interval.left(), interval.right()) else {
+            return None;
+        };
+        if low.is_open() || high.is_open() {
+            return None;
+        }
+        let (mut key, high) = (low.value().clone(), high.value());
+        loop {
+            if paths.len() == limit {
+                return None;
+            }
+            if key == *high {
+                paths.push(vec![key]);
+                break;
+            }
+            // A type with no next key, such as a string, has no enumerable interval.
+            let next = key.try_adjacent(Side::Right)?;
+            paths.push(vec![key]);
+            key = next;
+        }
+    }
+    Some(paths)
+}
+
 /// The guard of `tiling` naming the key at each of `paths`, a path of `n` keys naming a key of
 /// level `n - 1` with everything beneath it.
 fn paths_guard(paths: &[Vec<Value>], tiling: &Tiling) -> TileGuard {
@@ -1537,6 +1591,7 @@ impl MapAggregateProducer {
             (pushes, delta)
         });
         state.stated = Some(after);
+        state.stated_changed();
         drop(state);
         self.input.release(released);
         if let Some((pushes, delta)) = publication {
@@ -1575,17 +1630,14 @@ impl Breaker for MapAggregateProducer {
             "{} states every group complete only after its input was released whole",
             self.name()
         );
-        if let Some(stated) = &mut self
-            .state
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stated
-        {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stated) = &mut state.stated {
             for level in &mut stated.levels {
                 level.predicate = Predicate::True;
             }
             stated.elements = Predicate::True;
             stated.complete = Predicate::True;
+            state.stated_changed();
         }
         pushes.push_final(self);
     }
@@ -1693,19 +1745,60 @@ impl Checkpointed for MapAggregateProducer {
         let empty = Changes::Keyed {
             changed: self.tiling().empty_guard(),
             removed: self.tiling().empty_guard(),
+            whole_changed: false,
         };
         state.changes.replace(empty).unwrap_or(Changes::Whole)
     }
 
     /// The accumulators and the keys with nothing beneath that `changed` covers, and what the
-    /// answers stated as the whole part.
+    /// answers stated as the whole part. Where `changed` names groups one level deep one by one,
+    /// and no more of them than the state holds, the cut looks each one up ([`named_groups`]);
+    /// otherwise it tests every group against `changed`.
     fn checkpoint_delta(&self, changed: &TileGuard) -> DeltaParts {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let region = sorted_parts(
-            &state.accumulators,
-            &state.keys_with_nothing_beneath,
-            |path| !changed.is_empty() && changed.covers_path(path),
-        );
+        let depth = folded_shape(self.tiling()).0.len();
+        let groups = state.accumulators.len() + state.keys_with_nothing_beneath.len();
+        let region = match named_groups(changed, depth, groups) {
+            Some(paths) => {
+                let mut accumulators: Vec<_> = paths
+                    .iter()
+                    .filter_map(|path| Some((path.clone(), state.accumulators.get(path)?.clone())))
+                    .collect();
+                accumulators.sort_by(|(a, _), (b, _)| compare_paths(a, b));
+                let mut keys: Vec<_> = paths
+                    .into_iter()
+                    .filter(|path| state.keys_with_nothing_beneath.contains(path))
+                    .collect();
+                keys.sort_by(|a, b| compare_paths(a, b));
+
+                #[cfg(debug_assertions)]
+                {
+                    let scanned = sorted_parts(
+                        &state.accumulators,
+                        &state.keys_with_nothing_beneath,
+                        |path| changed.covers_path(path),
+                    );
+                    debug_assert!(
+                        scanned
+                            .accumulators
+                            .iter()
+                            .map(|(path, _)| path)
+                            .eq(accumulators.iter().map(|(path, _)| path))
+                            && scanned.keys_with_nothing_beneath == keys,
+                        "the groups a region of single groups names are the groups it covers"
+                    );
+                }
+                MapAggregateRegion {
+                    accumulators,
+                    keys_with_nothing_beneath: keys,
+                }
+            }
+            None => sorted_parts(
+                &state.accumulators,
+                &state.keys_with_nothing_beneath,
+                |path| changed.covers_path(path),
+            ),
+        };
         DeltaParts {
             region: checkpoint::encode(&self.name(), &region),
             whole: checkpoint::encode(&self.name(), &state.stated),
@@ -1838,6 +1931,7 @@ mod tests {
         state.changes = Some(Changes::Keyed {
             changed: tiling.empty_guard(),
             removed: tiling.empty_guard(),
+            whole_changed: false,
         });
         state.release(&keys(&[0, 1]), &tiling);
         state.release(&keys(&[0]), &tiling);
@@ -1904,7 +1998,10 @@ mod tests {
         let mut state = sums.checkpoint();
         // Take the changes, check the delta against the checkpoint, and answer the delta.
         let mut step = |sums: &MapAggregateProducer| {
-            let Changes::Keyed { changed, removed } = sums.take_changes() else {
+            let Changes::Keyed {
+                changed, removed, ..
+            } = sums.take_changes()
+            else {
                 panic!("a map aggregate gathering its changes names them")
             };
             let parts = sums.checkpoint_delta(&changed);
@@ -1934,6 +2031,164 @@ mod tests {
         assert!(third.changed.is_empty(), "a release adds no group");
         let empty = step(&sums);
         assert!(empty.changed.is_empty() && empty.removed.is_empty());
+    }
+
+    /// The region a fold of groups one level deep names is the groups it folded, which a copy
+    /// looks up rather than testing every group ([`named_groups`]).
+    #[test]
+    fn a_fold_names_its_groups_for_a_lookup() {
+        let output = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        let input = Tile::data_function(
+            Tile::from_uints(vec![3, 9]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![0, 0]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let mut state = MapAggregateState::new(AggregateKind::Sum);
+        state.changes = Some(Changes::Keyed {
+            changed: output.empty_guard(),
+            removed: output.empty_guard(),
+            whole_changed: false,
+        });
+        state.fold(&input, &output, &output.empty_guard());
+        let Some(Changes::Keyed { changed, .. }) = &state.changes else {
+            panic!("the state gathers its changes")
+        };
+        assert_eq!(
+            named_groups(changed, 1, 2),
+            Some(vec![vec![Value::UInt(3)], vec![Value::UInt(9)]]),
+            "{changed:?}"
+        );
+        assert_eq!(
+            named_groups(changed, 1, 1),
+            None,
+            "two keys exceed a limit of one"
+        );
+    }
+
+    /// A sum per key over the input `keys`, each group holding one element of value 1, gathering
+    /// its changes from a first copy on.
+    fn gathering_sums(keys: std::ops::Range<u64>) -> MapAggregateProducer {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let uints = || Extent::Base(BaseType::UInt);
+        let input_tiling = Tiling::data_function(
+            uints(),
+            Tiling::data_function(uints(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+        );
+        let rows = (keys.end - keys.start) as usize;
+        let input = Tile::data_function(
+            Tile::from_uints(keys.collect()),
+            Box::new(Tile::grouped(
+                (0..rows).collect(),
+                Tile::from_uints(vec![0; rows]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; rows]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _) = ScriptedProducer::new(input, input_tiling);
+        let output = Tiling::data_function(
+            uints(),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        let mut sums = MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output),
+            Box::new(input),
+            AggregateKind::Sum,
+        );
+        sums.begin_run();
+        assert!(matches!(sums.take_changes(), Changes::Whole));
+        sums
+    }
+
+    /// The guard naming the outermost keys from `low` to `high`, both included.
+    fn key_range(low: u64, high: u64) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+            (low..=high)
+                .map(|key| Predicate::point(Value::UInt(key)))
+                .collect(),
+        )))
+    }
+
+    /// Adjacent groups merge into one interval of the changed region, `[3, 4]`, and a copy looks
+    /// up each of its keys: the delta holds groups 3 and 4 alone and applies to the base.
+    #[test]
+    fn a_copy_looks_up_the_keys_of_an_interval() {
+        let mut sums = gathering_sums(0..10);
+        let base = sums.checkpoint();
+        sums.consume_in_pipeline(InputId::ONLY, key_range(3, 4));
+        let Changes::Keyed {
+            changed, removed, ..
+        } = sums.take_changes()
+        else {
+            panic!("a map aggregate gathering its changes names them")
+        };
+        let groups = || Some(vec![vec![Value::UInt(3)], vec![Value::UInt(4)]]);
+        assert_eq!(named_groups(&changed, 1, 10), groups(), "{changed:?}");
+        let parts = sums.checkpoint_delta(&changed);
+        let region = checkpoint::decode::<MapAggregateRegion>(&sums.name(), &parts.region);
+        assert_eq!(
+            Some(
+                region
+                    .accumulators
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect()
+            ),
+            groups()
+        );
+        let delta = Delta {
+            changed,
+            removed,
+            region: parts.region,
+            whole: parts.whole,
+        };
+        assert!(sums.apply_deltas(&base, std::slice::from_ref(&delta)) == sums.checkpoint());
+    }
+
+    /// A finish states every group complete, which changes the whole parts alone, and the next
+    /// copy names that change.
+    #[test]
+    fn a_finish_after_a_copy_changes_the_whole_parts() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+        let mut sums = gathering_sums(0..10);
+        sums.consume_in_pipeline(InputId::ONLY, key_range(3, 4));
+        sums.finish_parallel_input();
+        let Changes::Keyed { changed, .. } = sums.take_changes() else {
+            panic!("a map aggregate gathering its changes names them")
+        };
+        let before = sums.checkpoint_delta(&changed).whole;
+        test_helpers::push_to(&mut sums, &[1]);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        dispatcher.finish_by_hand(PipelineId(0), |pushes| sums.finish(InputId::ONLY, pushes));
+        let Changes::Keyed {
+            changed,
+            removed,
+            whole_changed,
+        } = sums.take_changes()
+        else {
+            panic!("a map aggregate gathering its changes names them")
+        };
+        assert!(changed.is_empty() && removed.is_empty());
+        assert!(whole_changed, "a finish changes what the answers stated");
+        assert!(sums.checkpoint_delta(&changed).whole != before);
     }
 
     /// Beneath an enclosing level, a group still folding is left out of what the aggregate holds
