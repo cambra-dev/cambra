@@ -246,7 +246,7 @@ pub(super) fn lower_call(
                 ));
             };
             // Another module's public mutable variable is named through its qualifier, and its
-            // type, `Mut(V, Txn)`, is checked where the await's scheme is instantiated.
+            // history type is checked where the await's scheme is instantiated.
             if let ChlExpr::Qualified(q) = &arg.node {
                 if ctx.in_tx_body {
                     return Err(LoweringError::unsupported(
@@ -269,7 +269,7 @@ pub(super) fn lower_call(
                 ));
             };
             let name = id.as_str();
-            if ctx.unreadable.contains(name) && !ctx.is_transactional_mut_var(name) {
+            if ctx.unreadable.contains(name) && !ctx.root_cells.contains(name) {
                 return Err(LoweringError::parse_hole(arg.span));
             }
             if !ctx.is_root_cell(name) || ctx.is_shadowed(name) {

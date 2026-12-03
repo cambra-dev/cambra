@@ -24,35 +24,14 @@ use crate::{
 /// a lambda's result is read through.
 pub(crate) const OUTPUT_BINDER: &str = "__output";
 
-/// If `param` is annotated `Mut(…)` (a borrowed mutable-variable parameter),
-/// return its mutable type `Mut(V, D)` and whether it is **transactional**
-/// (`Mut(V, Txn)`). Returns `None` for any non-`Mut` annotation (or an
-/// unannotated parameter). Mirrors the `Mut(…)` stamping of an induction
-/// introduction (`lower/stmts.rs :: mut_annotation_parts`).
-///
-/// `Mut(V, Txn)` fixes the sequencing domain to `Txn`. `Mut(V)` leaves it inferred per
-/// call, so one helper can serve induction and transactional variables. The transactional
-/// flag also classifies the body's writes before inference.
-fn mut_param_history_type(
-    param: &Param,
-    ctx: &mut LoweringContext,
-) -> Option<Result<(Type, bool), LoweringError>> {
-    mut_parameter_type(
-        param.name.as_str(),
-        param.name_span,
-        param.annotation.as_ref()?,
-        ctx,
-    )
-}
-
-/// A function or module parameter's mutable type and whether its domain is transactional.
+/// The history type of a parameter annotated `Mut(V)`. Its domain is inferred.
 pub(super) fn mut_parameter_type(
     name: &str,
     at: Span,
     annotation: &TypeAnnotation,
     ctx: &mut LoweringContext,
-) -> Option<Result<(Type, bool), LoweringError>> {
-    match mut_annotation_parts(&annotation.ty, ctx) {
+) -> Option<Result<Type, LoweringError>> {
+    match mut_annotation_value(&annotation.ty, ctx) {
         // A `Mut(…)` annotation is exact wherever it is written, for the reason it is
         // exact at a `:=` introduction: [`Type::History`] is invariant in both
         // payloads, so `<: Mut(V)` admits exactly `Mut(V, D)` and says nothing `:`
@@ -68,10 +47,7 @@ pub(super) fn mut_parameter_type(
                 ),
             )))
         }
-        Some(Ok((value, is_txn))) => Some(Ok((
-            Type::mutable(if is_txn { Type::Txn } else { Type::Hole }, value),
-            is_txn,
-        ))),
+        Some(Ok(value)) => Some(Ok(Type::mutable(Type::Hole, value))),
         Some(Err(e)) => Some(Err(e)),
         None => None,
     }
@@ -83,17 +59,17 @@ fn history_param_type(
     param: &Param,
     ctx: &mut LoweringContext,
 ) -> Option<Result<Type, LoweringError>> {
-    match mut_param_history_type(param, ctx) {
-        Some(res) => Some(res.map(|(mut_ty, _is_txn)| mut_ty)),
-        None => feed_param_history_type(param, ctx),
-    }
+    param
+        .annotation
+        .as_ref()
+        .and_then(|ann| mut_parameter_type(param.name.as_str(), param.name_span, ann, ctx))
+        .or_else(|| feed_param_history_type(param, ctx))
 }
 
 /// Uses of a free parameter determine whether it receives a value or borrows a place.
 #[derive(Default)]
 struct ParameterUses {
     mutable: bool,
-    transactional: bool,
     deferred: bool,
     borrow: bool,
 }
@@ -101,7 +77,7 @@ struct ParameterUses {
 fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
     use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
 
-    fn visit(expr: &Expr, name: &Name, uses: &mut ParameterUses, in_transaction: bool) {
+    fn visit(expr: &Expr, name: &Name, uses: &mut ParameterUses) {
         match &expr.node {
             TypedExprNode::Feed { name: target, .. }
             | TypedExprNode::Define { name: target, .. }
@@ -114,28 +90,26 @@ fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
                 ..
             } if target == name => {
                 uses.mutable = true;
-                uses.transactional |= in_transaction;
             }
             TypedExprNode::Borrow(place) if &place.root == name => uses.borrow = true,
             _ => {}
         }
-        let in_transaction = in_transaction || matches!(expr.node, TypedExprNode::Begin { .. });
         for_each_scoped_item(expr, &mut |item| {
             if let ScopedItem::Child { expr, binders } = item
                 && !binders.names().any(|bound| bound == name)
             {
-                visit(expr, name, uses, in_transaction);
+                visit(expr, name, uses);
             }
         });
     }
     let mut uses = ParameterUses::default();
-    visit(body, name, &mut uses, false);
+    visit(body, name, &mut uses);
     uses
 }
 /// If `param` is annotated `Feed(T)` (a borrowed deferred output),
 /// return its history type `Feed(T)`.
 ///
-/// The `Append` sibling of [`mut_param_history_type`]: both annotations name a
+/// The `Append` sibling of [`mut_parameter_type`]: both annotations name a
 /// [`Type::History`] carrier rather than an ordinary type, which is why neither
 /// reaches [`lower_type_annotation`] — a `Feed` there is still an unknown type
 /// application, so this recognizes it only at a binder.
@@ -240,8 +214,7 @@ pub(super) fn lower_params(
         );
         // A `Mut(…)` parameter is a borrowed mutable variable: bound at `Mut(V, D)`
         // so body references carry `Mut` (reads deref, writes lower to `MutWrite`), and
-        // inference fills the sequencing domain from each call's argument. An explicit
-        // `Mut(V, Txn)` annotation constrains that domain. A `Feed(…)` parameter is bound at its
+        // inference fills the sequencing domain from each call's argument. A `Feed(…)` parameter is bound at its
         // feed type the same way. A `Mut(…)`/`Feed(…)` annotation names a history carrier
         // rather than an ordinary type, so it lowers here and not through
         // `lower_type_annotation`.
@@ -263,28 +236,14 @@ pub(super) fn lower_params(
                 ));
             }
             if uses.mutable || uses.borrow {
-                stated = Some(Type::mutable(
-                    if uses.transactional {
-                        Type::Txn
-                    } else {
-                        Type::Hole
-                    },
-                    content.clone(),
-                ));
+                stated = Some(Type::mutable(Type::Hole, content.clone()));
             }
         }
         let place = stated.clone().or_else(|| {
             if uses.deferred {
                 Some(Type::feed(Type::Hole, Type::Hole))
             } else if uses.mutable {
-                Some(Type::mutable(
-                    if uses.transactional {
-                        Type::Txn
-                    } else {
-                        Type::Hole
-                    },
-                    Type::Hole,
-                ))
+                Some(Type::mutable(Type::Hole, Type::Hole))
             } else {
                 None
             }
@@ -821,69 +780,24 @@ pub(super) fn lower_function_body(
         .map(|p| p.name.as_str().to_string())
         .collect();
 
-    // Scope every parameter's transactional registration to the body (restored
-    // on exit), keyed on the pre-uniquify name a sibling function or outer
-    // binding could reuse.
-    //
-    //  - A `Mut(_, Txn)`-annotated parameter is a borrowed transactional
-    //    mutable variable: register it so a body `x := …` / `x += …` inside a `with
-    //    begin():` block is classified as a commit (the cross-function writer
-    //    `def transfer(src, dst: Mut(_, Txn), …)`), and a bare read of it is gated.
-    //  - An induction `Mut(V)` parameter needs no registry — its mutability is
-    //    its `Type::History` (stamped by `lower_params`), checked post-inference. It
-    //    is recorded here only so it is *not* shadowed below: a mutable variable keeps its
-    //    gate, a plain local does not. A malformed `Mut(…)` annotation surfaces
-    //    its error eagerly (before the body lowers).
-    let snapshot = ctx.snapshot_transactional();
-    let mut mut_param_names: HashSet<String> = HashSet::new();
-    for param in params.written {
-        if let Some(res) = mut_param_history_type(param, ctx) {
-            let (_, is_txn) = match res {
-                Ok(v) => v,
-                Err(e) => {
-                    ctx.restore_transactional(snapshot);
-                    return Err(e);
-                }
-            };
-            let name = param.name.as_str().to_string();
-            if is_txn {
-                ctx.register_transactional(name.clone());
-            }
-            mut_param_names.insert(name);
-        }
-    }
-
-    // Shadow only the *non*-`Mut` parameters over the body: a plain param
-    // spelled like an outer transactional mutable variable is a genuine local, so the
-    // out-of-block read gate must skip it. A `Mut` param is a mutable variable in its own
-    // right, so it keeps its gate — reading a `Mut(_, Txn)` param outside a `with
-    // begin():` block in the body is still an error.
-    let shadowed_params: Vec<String> = outer_bindings
-        .iter()
-        .filter(|n| !mut_param_names.contains(n.as_str()))
-        .cloned()
-        .collect();
-
     // A sink declaration is not permitted inside function bodies.
     let parameter_scope = ctx.unannotated_parameters.clone();
     let body_result = match body {
-        DefBody::Written(body) => ctx.with_shadowed(shadowed_params, |ctx| {
-            for param in params.written.iter().filter(|p| p.annotation.is_none()) {
-                let name = param.name.to_string();
-                let depth = ctx.shadow_depth[&name];
-                ctx.unannotated_parameters.insert(name, depth);
-            }
-            lower_stmts_inner(body, &outer_bindings, ctx, false)
-        }),
+        DefBody::Written(body) => {
+            ctx.with_shadowed(outer_bindings.iter().cloned().collect::<Vec<_>>(), |ctx| {
+                for param in params.written.iter().filter(|p| p.annotation.is_none()) {
+                    let name = param.name.to_string();
+                    let depth = ctx.shadow_depth[&name];
+                    ctx.unannotated_parameters.insert(name, depth);
+                }
+                lower_stmts_inner(body, &outer_bindings, ctx, false)
+            })
+        }
         // The supplied body stands in the lambda once, under the ids lowering recorded for it.
         DefBody::Supplied(body) => Ok(body.clone_preserving_ids()),
     };
 
-    // Revert the transactional registry — drop every `Mut(_, Txn)` param
-    // registration and any `Mut(_, Txn)` local the body declared, keyed on the
-    // pre-uniquify name a sibling function could reuse.
     ctx.unannotated_parameters = parameter_scope;
-    ctx.restore_transactional(snapshot);
 
     // A `=> T` output annotation checks the body's result against `T`. Wrap the
     // body in an annotated let *inside* the lambda, so the annotation's predicate

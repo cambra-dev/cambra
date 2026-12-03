@@ -556,7 +556,7 @@ fn lower_for_body_stmts_scoped(
                 if mutation_scope.contains(&name) {
                     return Err(outer_binding_write_error(stmt.span, &name));
                 }
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(
@@ -1757,7 +1757,7 @@ fn lower_loop_body_chain_scoped(
                 value,
             } => {
                 let name = extract_name_target(target, "annotated assignment")?;
-                if mut_annotation_parts(&annotation.ty, ctx).is_some() {
+                if mut_annotation_value(&annotation.ty, ctx).is_some() {
                     return Err(mut_decl_with_assign_error(stmt.span, &name));
                 }
                 let ann = Annotation::new(

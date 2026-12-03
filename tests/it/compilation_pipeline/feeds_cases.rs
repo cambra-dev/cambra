@@ -17,12 +17,12 @@ use super::helpers::*;
 fn exclusive_borrow_overlaps_callee_capture() {
     check_compile_error(
         indoc! {r#"
-            counter: Mut(Int, Txn) := 0
-            def bump(other: Mut(Int, Txn)):
-                with begin():
-                    counter += 1
-                    other += 2
-            bump(&counter)
+            counter: Cell(Int) := 0
+            def bump(other: Mut(Int)):
+                counter += 1
+                other += 2
+            with begin():
+                bump(&counter)
             0
         "#},
         "`counter` is reached twice in one call",
@@ -71,14 +71,16 @@ fn a_captured_callback_separates_transactional_reads() {
 fn an_inner_transactional_writer_does_not_change_its_shadowed_value_parameter() {
     check_scalar(
         indoc! {r#"
-            def outer(value, counter: Mut(Int, Txn)):
-                def write(value):
-                    with begin():
-                        value := value + 1
+            def outer(value, counter: Mut(Int)):
+                def write(value: Mut(Int)):
+                    value := value + 1
                 write(&counter)
                 value
-            counter: Mut(Int, Txn) := 7
-            outer(10, &counter) + await_final(counter)
+            counter: Cell(Int) := 7
+            out: Feed(Int)
+            with begin():
+                out << outer(10, &counter)
+            sum(out) + await_final(counter)
         "#},
         Value::Int(18),
     );
@@ -97,16 +99,16 @@ fn a_place_cannot_store_a_function_that_may_act_on_places(#[case] action: &str) 
 }
 
 #[test]
-fn an_unannotated_transactional_writer_borrows_its_parameters() {
+fn an_unannotated_writer_borrows_cell_content() {
     check_scalar(
         indoc! {r#"
         def transfer(src, dst, amount):
-            with begin():
-                src := src - amount
-                dst := dst + amount
-        a: Mut(Int, Txn) := 100
-        b: Mut(Int, Txn) := 0
-        transfer(&a, &b, 30)
+            src := src - amount
+            dst := dst + amount
+        a: Cell(Int) := 100
+        b: Cell(Int) := 0
+        with begin():
+            transfer(&a, &b, 30)
         await_final(a) + await_final(b) * 10
     "#},
         Value::Int(370),
@@ -229,14 +231,14 @@ fn iteration_of_a_feed_argument_reads_its_collection() {
     fill(&out)
     sum(out)
 "#}, 7)]
-#[case::a_scoped_writer_captures_a_transactional_borrow(indoc! {r#"
-    def fill(counter: Mut(Int, Txn)):
+#[case::a_scoped_writer_captures_a_cell(indoc! {r#"
+    counter: Cell(Int) := 0
+    def fill():
         def bump(value: Int):
             with begin():
                 counter += value
         bump(7)
-    counter: Mut(Int, Txn) := 0
-    fill(&counter)
+    fill()
     await_final(counter)
 "#}, 7)]
 #[case::value_argument_precedes_a_sibling_write(indoc! {r#"
@@ -325,44 +327,41 @@ fn places_and_values(#[case] code: &str, #[case] expected: i64) {
     bump(&counter, &counter)
 "#}, "`counter` is reached twice in one call")]
 #[case::transactional_borrows_are_exclusive(indoc! {r#"
-    def bump(left: Mut(Int, Txn), right: Mut(Int, Txn)):
-        with begin():
-            left += 1
-            right += 1
-    counter: Mut(Int, Txn) := 0
-    bump(&counter, &counter)
+    def bump(left: Mut(Int), right: Mut(Int)):
+        left += 1
+        right += 1
+    counter: Cell(Int) := 0
+    with begin():
+        bump(&counter, &counter)
     0
 "#}, "`counter` is reached twice in one call")]
 #[case::a_transactional_borrow_conflicts_with_captured_access(indoc! {r#"
-    counter: Mut(Int, Txn) := 0
+    counter: Cell(Int) := 0
+    def bump(value: Int):
+        counter += value
+    def apply(value: Mut(Int), callback):
+        value += 1
+        callback(2)
+    with begin():
+        apply(&counter, bump)
+    0
+"#}, "`counter` is reached twice in one call")]
+#[case::a_returned_writer_cannot_capture_mutable_content(indoc! {r#"
+    def make(counter: Mut(Int)):
+        def bump(value: Int):
+            counter += value
+        bump
+    counter: Cell(Int) := 0
+    with begin():
+        make(&counter)
+"#}, "whose variable this function binds; the returned function would outlive it")]
+#[case::a_mutable_variable_type_has_no_transactional_writer(indoc! {r#"
+    counter: Cell(Int) := 0
     def bump(value: Int):
         with begin():
             counter += value
-    def apply(value: Mut(Int, Txn), callback):
-        with begin():
-            value += 1
-        callback(2)
-    apply(&counter, bump)
+    saved := bump
     0
-"#}, "`counter` is reached twice in one call")]
-#[case::a_returned_writer_cannot_capture_a_transactional_borrow(indoc! {r#"
-    def make(counter: Mut(Int, Txn)):
-        def bump(value: Int):
-            with begin():
-                counter += value
-        bump
-    counter: Mut(Int, Txn) := 0
-    make(&counter)
-"#}, "whose variable this function binds; the returned function would outlive it")]
-#[case::a_mutable_variable_type_has_no_transactional_writer(indoc! {r#"
-    def store(counter: Mut(Int, Txn)):
-        def bump(value: Int):
-            with begin():
-                counter += value
-        saved := bump
-        0
-    counter: Mut(Int, Txn) := 0
-    store(&counter)
 "#}, "has one causing `WriteTxn(counter)`, so a place would be inside a place")]
 #[case::a_plain_argument_cannot_supply_a_borrow(indoc! {r#"
     def emit(out):

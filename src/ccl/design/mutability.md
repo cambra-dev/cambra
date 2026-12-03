@@ -261,7 +261,7 @@ everything below is how that contract is met.
 Two surface facts are load-bearing for the realization and worth restating here:
 
 - **`:=` introduces and writes; `Txn` is never inferred.** A mutable variable is made by the `:=`
-  operator, not the annotation; a transactional mutable variable must be spelled `x: Mut(𝑉, Txn) := …`
+  operator, not the annotation; a cell is declared as `x: Cell(𝑉) := …`
   (`Txn` never arises by inference). Type application is parenthesised at both the surface and the
   CCL `Display` level, so `Mut(𝑉, 𝐷)` renders the same way throughout this document and in the
   language.
@@ -299,7 +299,7 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
 - `For { position, target, iter, body }` — every statement `for` loop, generator / side-effecting /
   mutation alike (comprehensions keep their expression lowering). Lowering does not distinguish
   the loop kinds — that classification is the phase's, post-inference (see
-  [Mutability is the type](#mutability-is-the-type-no-lowering-registry)). Value `Unit`;
+  [Mutability is the type](#mutable-declarations-and-writes)). Value `Unit`;
   `iter : (𝑟 : 𝐼) ⤇ 𝑇(𝑟)`, with `position : 𝐼` and `target : 𝑇(position)` bound in `body`. The
   recurrence `mut_elim` builds binds the loop's position as its own.
 - `MutDecl { storage, binding, init, body }` — one mutable variable **introduction** (`x := init`),
@@ -312,11 +312,9 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   happened to survive inference. `storage` names the declared storage class, local
   induction or run-owned cell, independently of the history domain. `Cell(V)`
   declares default-realm storage; its content is lent by the ordinary `&place`
-  construct inside a transaction. The loan has type `Mut(V)` with Unit as its internal sequencing
-  domain. `Place::root_ty` retains the root's storage type for substitution. A loan introduces
-  no storage and requires `Transaction`. The transaction phase collects cells by their
-  declaration kind. For migration, `Mut(V, Txn)` still declares
-  a cell and permits its legacy history-parameter calls.
+  construct inside a transaction. The loan has the ordinary `Mut(V)` type with a Unit
+  carrier domain, not the cell's commit domain. `Place::root_ty` retains the root's storage
+  type for substitution. A loan requires `Transaction`. The transaction phase collects cells by their declaration kind.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
   `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
   type. A product field uses the product's field type. A terminal map index checks the declared
@@ -348,17 +346,13 @@ no pass executes, eliminated wholesale by mut_elim + channelize. The purity inva
 ([src/ccl/CLAUDE.md](../CLAUDE.md)) holds the same way it does for `Defer` — the phase asserts no
 residue, and planning/op-conversion never see them.
 
-### Mutability is the type (no lowering registry)
+### Mutable declarations and writes
 
-A mutable place has type `Type::History { history_kind: Overwrite }`, displayed `Mut(𝑉, 𝐷)`.
-Lowering keeps no mutable-variable registry. It records declarations, writes and borrowed parameters;
-inference checks these markers against their place types.
-
-Scope distinguishes a declaration from a write: `x := e` where `x` is out of scope is an
-introduction — a `MutDecl` binding `x` at `Mut(𝑉, 𝐷)` (`𝐷 = Txn` iff annotated `Mut(𝑉, Txn)`, else a
-`Hole` the phase resolves). `x := e` / `x += e` where `x` is in scope is a write — a bare
-`MutWrite(x, e)`. The choice is membership in the ambient scope set (which lowering already threads
-for other reasons); it consults no mutability record.
+A mutable place has an internal `Type::History { history_kind: Overwrite }`.
+A `MutDecl` for local storage has a domain inferred from the writing loop or statement spine.
+A cell declaration fixes its domain to the commit order. Lowering tracks root cell
+names to route writes and recognize `await_final`. Inference checks the place types
+of reads, writes and borrowed parameters.
 
 Lowering decides nothing about the loop: every `for` becomes a `For` marker (above), generator
 and mutating alike, because the classification needs a type that does not exist yet.
@@ -394,16 +388,7 @@ wrapper variant carried on the introduction's binding and on every reference to 
   (`def bump(c: Mut(Int)): c += 1`) and write *the caller's* variable. Because mut_elim
   runs after inlining, this needs no new machinery: beta-reduction substitutes the argument
   variable for the parameter, so the callee's `MutWrite`s land at the call site naming the actual
-  mutable variable — the same route by which `Feed`-parameter UDFs work. The cross-function transactional
-  writer falls out:
-
-  ```python
-  def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt: Int):
-      with begin():
-          src -= amt
-          dst += amt
-  ```
-
+  mutable variable.
 - **Mutability survives α-renaming structurally** — a type rides the binding through every rename.
 
 Typing:
@@ -722,8 +707,8 @@ leaves nothing to lose — a generator body is `For` + `Feed` nodes against an i
 substituted wholesale.
 
 **A call in a `with begin():` block joins the block's transaction.** A function that reads or
-writes a transactional mutable variable outside a block of its own, the variable captured or a
-`Mut(_, Txn)` parameter, requires `Transaction`, which only a block's body supplies, so inference
+writes a cell outside a block of its own requires `Transaction`. A block's
+body supplies that requirement, so inference
 refuses a call of it that no block encloses (`InferError::TransactionOutsideBlock`). Lowering
 does not decide it: a `:=` to a captured transactional variable in a function body is a
 `MutWrite`, and a block holds call statements. Inlined, the call leaves the callee's body where
@@ -1063,7 +1048,7 @@ get_reqs = get::requests
 incr_replies: Feed(http::Response)
 get_replies: Feed(http::Response)
 
-balance: Mut(Int, Txn) := 0
+balance: Cell(Int) := 0
 cnt: Mut(Int) := 0
 
 for req in incr_reqs:
@@ -1173,7 +1158,7 @@ this section states how the letrec model *delivers* them.
   advances per request even though its write sits inside the block (a mix the current lowering
   rejects — see the caveat there); only `Txn`-domain variables participate in the atomic commit. A
   program that needs the counter transactionally consistent with the mutable variable declares it
-  `Mut(Int, Txn)`.
+  `Cell(Int)`.
 - **Liveness.** Induction domains are finite or stream-complete; a `Txn` history completes when the
   writers of its key do. Only [`await_final`](#await_final) waits for that completion; every other
   read is a transaction's snapshot read.
@@ -1649,7 +1634,7 @@ lowering resolves 𝑥 by name, as it does a write target, rather than through t
 which would make it a read requiring `Transaction` outside a block.
 
 **Four rules, in three places.** Two are order-independent and belong at lowering: the operand must
-be a `Mut(_, Txn)` mutable variable named bare, and the await may not sit inside a `with begin():`
+be a root cell named directly, and the await may not sit inside a `with begin():`
 block. The other two need the inlined tree in source order — lowering folds its statement chain
 right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only once inlined:
 

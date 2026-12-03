@@ -1023,43 +1023,20 @@ fn a_module_borrow_cannot_escape_in_an_exported_mutable_writer() {
     assert_refused(
         &program(
             indoc! {r#"
-        counter: Mut(Int, Txn) := 0
+        counter: Mut(Int) := 0
         run holder(state=&counter) as h
         0
     "#},
             &[(
                 "holder",
                 indoc! {r#"
-        param state: Mut(Int, Txn)
+        param state: Mut(Int)
         pub def deposit(value):
             state += value
     "#},
             )],
         ),
-        "`deposit` is public and its type has `WriteTxn(state)`",
-    );
-}
-
-#[test]
-fn a_module_borrows_transactional_state_for_its_run() {
-    check_program_scalar(
-        &program(
-            indoc! {r#"
-        counter: Mut(Int, Txn) := 0
-        run accumulator(counter=&counter)
-        await_final(counter)
-    "#},
-            &[(
-                "accumulator",
-                indoc! {r#"
-        param counter: Mut(Int, Txn)
-        for value in [1, 2, 3]:
-            with begin():
-                counter += value
-    "#},
-            )],
-        ),
-        Value::Int(6),
+        "`deposit` is public and its type has `Write(state)`",
     );
 }
 

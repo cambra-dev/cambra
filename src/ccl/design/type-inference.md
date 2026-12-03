@@ -2375,7 +2375,7 @@ Incompatible annotations are reported as `AnnotationMismatch`; filling does not 
 
 An annotation on `:=` must be an exact history annotation. `check_mut_decl_annotation` rejects a
 plain value annotation `𝑥 : 𝑉 := 𝑒` and a bounded history annotation `𝑥 <: Mut(𝑉) := 𝑒`.
-`mut_param_history_type` also rejects a bounded borrowed parameter.
+`mut_parameter_type` also rejects a bounded borrowed parameter.
 
 The binder denotes the read/write place, whose value and domain are invariant. A bound on that
 place is not a bound only on future stored values. Distributing the marker into
@@ -5066,9 +5066,9 @@ function's type does not name it, a function nested in the body does, and the ca
 capability for the place it lends (`emit::borrowed_arguments`). A `MutDecl` binder is declared, not
 a parameter (`Typing::declare_mutable`). What a read, a write or a written clause records of a
 variable is read off its binding while its binder's code is emitted (`InferCtx::places`).
-`InferCtx::record_capability` records a read or a write of a transactional variable, a declared one
-or a `Mut(V, Txn)` parameter, as `ReadTxn(𝑥)` or `WriteTxn(𝑥)` (`InferCtx::of_family`), which belong
-to the run, so no scope discharges them; a `Mut(V)` parameter's is `Read(𝑥)` or `Write(𝑥)`. Lowering
+`InferCtx::record_capability` records `ReadTxn(𝑥)` or `WriteTxn(𝑥)` for a cell
+(`InferCtx::of_family`). A cell belongs to its run, so the capabilities outlive their lexical
+scope. A `Mut(V)` parameter records `Read(𝑥)` or `Write(𝑥)`. Lowering
 refuses a transactional variable declared in a function body, so every declared transactional binder
 is bound at the module's top level. A written `Read(𝑥)` or `Write(𝑥)` naming a transactional
 variable is refused (`InferError::ClauseNamesNoVariable`).

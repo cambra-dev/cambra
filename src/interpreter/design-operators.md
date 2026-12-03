@@ -2400,7 +2400,7 @@ materializes and `column_value_to_tile` opens a value into a declared tiling. Th
 the seed decode (`seed_value`, reading a tile's row as the one value a store holds), the
 conditional-write decision merge (`flat_merge`), and the trailing read. A compound accumulator
 therefore folds, reads its own writes, carries and writes conditionally as a scalar one does. The
-commit store shares all three, so a `Mut((Int, Int), Txn)` or `Mut({x: Int}, Txn)` threads
+commit store shares all three, so a `Cell({Int, Int})` or `Cell({x: Int})` threads
 through the same seed decode and decision merge.
 
 ### Reclaiming the changelog

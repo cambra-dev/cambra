@@ -213,8 +213,7 @@ pub enum Stmt {
     /// assignment as a store introduction (first `:=` to a name) or a store write
     /// (subsequent), so lowering never has to guess `MutWrite`-vs-`Let` from a
     /// name registry. The annotation is optional: bare `x := 0` is an induction
-    /// accumulator (domain inferred), `x: Mut(V, Txn) := 0` a transactional
-    /// mutable variable (the annotation carries the `Txn` domain, exactly as before).
+    /// accumulator, and `x: Cell(V) := 0` a cell in the default realm.
     MutAssign {
         target: Spanned<AssignTarget>,
         annotation: Option<TypeAnnotation>,

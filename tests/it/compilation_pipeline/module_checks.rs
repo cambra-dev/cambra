@@ -749,12 +749,10 @@ fn a_member_after_a_statement_has_its_contract(#[case] file: &str) {
 fn a_def_with_a_mut_parameter_is_written_uncurried() {
     let program = program(
         indoc! {"
-            pub def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
-            pub def reset(p: Mut(Int, Txn)):
-                with begin():
-                    p := 0
+            pub def draw(p: Mut(Int), amt: Int):
+                p := p - amt
+            pub def reset(p: Mut(Int)):
+                p := 0
         "},
         &[],
     );
@@ -764,8 +762,8 @@ fn a_def_with_a_mut_parameter_is_written_uncurried() {
         interface,
         indoc! {"
             module main
-            pub draw: (Mut(Int, Txn), Int) => {} causes RunTransaction
-            pub reset: Mut(Int, Txn) => {} causes RunTransaction
+            pub draw: forall (A) (Mut(Int), Int) => {}
+            pub reset: forall (A) Mut(Int) => {}
         "}
     );
 }

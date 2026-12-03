@@ -15,7 +15,7 @@ use super::modules::program;
 /// The members the cases below share: a transactional mutable variable, a feed, functions
 /// that commit a transaction, and a higher-order function.
 const PRELUDE: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    stock: Cell(Int) := 10
     out: Feed(_)
 
     pub def take(n: Int):
@@ -213,11 +213,11 @@ fn clauses_of(code: &str, member: &str) -> String {
 // …and a transactional variable there, which is.
 #[case(
     indoc! {"
-        def bump(x: Mut(Int, Txn)):
-            with begin():
-                x += 1
+        def bump(x: Mut(Int)):
+            x += 1
         pub def bump_stock(n: Int):
-            bump(&stock)
+            with begin():
+                bump(&stock)
     "},
     "bump_stock",
     "requires ReadTxn(Module::*) causes RunTransaction, WriteTxn(Module::*)"
@@ -1069,25 +1069,23 @@ fn a_public_function_naming_an_induction_variable_is_refused(
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// A trait whose instances write state through an associated effect type, an instance that
-/// writes the transactional variable its call passes, and a polymorphic definition calling the
-/// trait. An instance reaches no variable of its module: the caller's is its argument.
+/// A trait whose instances cause effects through an associated effect type, and a polymorphic
+/// definition calling the trait.
 const TAKE: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
+    def mark(n: Int) => Int causes AffectWorld:
+        n
     type Box = Int
 
     trait Take(T):
         Writes <: Effect
-        def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction, Writes
+        def take(t: T, n: Int) => Int causes RunTransaction, Writes
 
     instance Take(Box):
-        def take(t, s, n):
-            with begin():
-                s := s - n
-            n
+        def take(t, n):
+            mark(n)
 
-    def generic(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T) causes only RunTransaction, t::Writes:
-        t::take(a, &s, n)
+    def generic(T, a: T, n: Int) requires t: Take(T) causes only RunTransaction, t::Writes:
+        t::take(a, n)
 "};
 
 /// A checked module prints a trait's associated effect types and its functions' clauses, and a
@@ -1099,17 +1097,17 @@ const TAKE: &str = indoc! {"
 #[timeout(Duration::from_secs(10))]
 fn a_checked_module_prints_what_its_traits_cause() {
     let interface = interface_of(indoc! {"
+        def mark(n: Int) => Int causes AffectWorld:
+            n
         pub type Box = Int
         pub trait Take(T):
             Writes <: Effect except RunTransaction
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes RunTransaction, Writes
+            def take(t: T, n: Int) => Int causes RunTransaction, Writes
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
-                n
-        pub def generic(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T):
-            t::take(a, &s, n)
+            def take(t, n):
+                mark(n)
+        pub def generic(T, a: T, n: Int) requires t: Take(T):
+            t::take(a, n)
     "});
     assert_eq!(
         interface,
@@ -1118,8 +1116,8 @@ fn a_checked_module_prints_what_its_traits_cause() {
             pub type Box = Int
             pub trait Take(T):
                 Writes <: Effect except RunTransaction
-                take: (T, Mut(Int, Txn), Int) => Int causes RunTransaction, Writes
-            pub generic: forall (T) (T, Mut(Int, Txn), Int) => Int requires t: Take(T) causes RunTransaction, t::Writes
+                take: (T, Int) => Int causes RunTransaction, Writes
+            pub generic: forall (T) (T, Int) => Int requires t: Take(T) causes RunTransaction, t::Writes
         "}
     );
 }
@@ -1185,32 +1183,32 @@ fn a_checked_module_names_each_unnamed_requirement() {
 #[case::a_call_at_an_instance(
     indoc! {"
         def direct(n: Int) causes only RunTransaction:
-            summon(Take(Box))::take(Box::new(1), &stock, n)
+            summon(Take(Box))::take(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 #[case::a_call_through_a_requirement(
     indoc! {"
         def through(n: Int) causes only RunTransaction:
-            generic(Box::new(1), &stock, n)
+            generic(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 // A requirement inference adds to a definition is answered at each use, by the instance the
 // use selects.
 #[case::a_call_through_an_inferred_requirement(
     indoc! {"
-        def inferred(a, s: Mut(Int, Txn), n: Int):
-            summon(Take(_))::take(a, &s, n)
+        def inferred(a, n: Int):
+            summon(Take(_))::take(a, n)
         def through_inferred(n: Int) causes only RunTransaction:
-            inferred(Box::new(1), &stock, n)
+            inferred(Box::new(1), n)
     "},
-    "this has `WriteTxn(stock)`, which the definition's clause"
+    "this has `AffectWorld`, which the definition's clause"
 )]
 #[case::a_requirement_beyond_its_bound(
     indoc! {"
-        def narrow(T, a: T, s: Mut(Int, Txn), n: Int) requires t: Take(T) causes only RunTransaction:
-            t::take(a, &s, n)
+        def narrow(T, a: T, n: Int) requires t: Take(T) causes only RunTransaction:
+            t::take(a, n)
     "},
     "this has `t::Writes`, which the definition's clause"
 )]
@@ -1225,12 +1223,12 @@ const INFERRED_LIB: &str = indoc! {"
     pub type Pure = Int
     pub trait Take(T):
         Writes <: Effect
-        def take(t: T, s: Mut(Int, Txn), n: Int) => Int causes Writes
+        def take(t: T, n: Int) => Int causes Writes
     instance Take(Pure):
-        def take(t, s, n):
+        def take(t, n):
             n
-    pub def inferred(a, s: Mut(Int, Txn), n: Int):
-        summon(Take(_))::take(a, &s, n)
+    pub def inferred(a, n: Int):
+        summon(Take(_))::take(a, n)
 "};
 
 /// A requirement inference adds to a definition states a member for each associated effect type
@@ -1242,8 +1240,7 @@ fn an_inferred_requirement_states_its_associated_effect_types() {
     let interface = interface_of(INFERRED_LIB);
     assert!(
         interface.contains(
-            "pub inferred: forall (A) (A, Mut(Int, Txn), Int) => Int requires r: Take(A) \
-             causes r::Writes"
+            "pub inferred: forall (A) (A, Int) => Int requires r: Take(A) causes r::Writes"
         ),
         "{interface}"
     );
@@ -1264,17 +1261,16 @@ fn an_inferred_requirement_does_what_each_use_selects(
     #[case] refused: Option<&str>,
 ) {
     let root = format!(
-        "{}    lib::inferred({argument}, &stock, n)\nvia(3)\n",
+        "{}    lib::inferred({argument}, n)\nvia(3)\n",
         indoc! {"
             import lib
-            stock: Mut(Int, Txn) := 10
+            def commit(n: Int) => Int causes RunTransaction:
+                n
             type Box = Int
             instance lib::Take(Box):
-                def take(t, s, n):
-                    with begin():
-                        s := s - n
-                    n
-            def via(n: Int) causes only WriteTxn(stock):
+                def take(t, n):
+                    commit(n)
+            def via(n: Int) causes only WriteTxn(*):
         "}
     );
     let loaded = program(&root, &[("lib", INFERRED_LIB)]);
@@ -1287,13 +1283,13 @@ fn an_inferred_requirement_does_what_each_use_selects(
     }
 }
 
-/// A program calling an instance whose function writes state, directly and through a
+/// A program calling an instance whose function causes an associated effect, directly and through a
 /// requirement, compiles and runs.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::directly("summon(Take(Box))::take(Box::new(1), &stock, 3)")]
-#[case::through_a_requirement("generic(Box::new(1), &stock, 3)")]
-fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
+#[case::directly("summon(Take(Box))::take(Box::new(1), 3)")]
+#[case::through_a_requirement("generic(Box::new(1), 3)")]
+fn a_trait_with_an_associated_effect_runs(#[case] call: &str) {
     super::helpers::check_program_scalar(
         &program(&format!("{TAKE}\n{call}\n"), &[]),
         Value::Int(3),
@@ -1306,14 +1302,14 @@ fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
 #[timeout(Duration::from_secs(10))]
 #[case::an_instance_beyond_its_signature(
     indoc! {"
+        def commit(n: Int) => Int causes RunTransaction:
+            n
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int
+            def take(t: T, n: Int) => Int causes WriteTxn(*)
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
-                n
+            def take(t, n):
+                commit(n)
     "},
     "this has `RunTransaction`, which the trait's signature does not list"
 )]
@@ -1718,17 +1714,14 @@ fn a_read_is_its_mentions_effect() {
 )]
 #[case::a_trait_signature(
     indoc! {"
-        stock: Mut(Int, Txn) := 10
         type Box = Int
         trait Take(T):
-            def take(t: T, s: Mut(Int, Txn), n: Int) => Int requires ReadTxn(*) causes WriteTxn(*), RunTransaction
+            def take(t: T, n: Int) => Int requires ReadTxn(*) causes WriteTxn(*), RunTransaction
         instance Take(Box):
-            def take(t, s, n):
-                with begin():
-                    s := s - n
+            def take(t, n):
                 n
         pub def run_take(n: Int) => Int:
-            summon(Take(Box))::take(Box::new(1), &stock, n)
+            summon(Take(Box))::take(Box::new(1), n)
     "},
     "pub run_take: Int => Int requires ReadTxn(*) causes RunTransaction, WriteTxn(*)"
 )]

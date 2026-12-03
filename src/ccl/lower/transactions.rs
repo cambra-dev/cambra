@@ -4,7 +4,7 @@
 //!
 //! A transaction is lowered exactly like an induction mutation loop
 //! (`ExprStmt(For{target, iter, block}, continuation)`); the *only* structural
-//! difference is that its `MutWrite`s target `Mut(V, Txn)` stores, which
+//! difference is that its `MutWrite`s target cells, which
 //! `transact_phase` recognizes (by the mutable variable's registered base name) and routes
 //! to the commit engine rather than the induction store. A standalone
 //! transaction is one commit over a synthesized singleton source. Writes and
@@ -269,7 +269,7 @@ fn lower_tx_block_scoped(
                 refuse_nested_sink(target, value, stmt.span)?;
                 let assignment = AssignmentBindings::of(target, *transparency, stmt.span, ctx)?;
                 for name in assignment.names() {
-                    if !ctx.is_shadowed(&name) && ctx.is_transactional_mut_var(&name) {
+                    if ctx.is_root_cell(&name) {
                         return Err(LoweringError::unsupported(
                             stmt.span,
                             format!(
