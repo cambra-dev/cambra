@@ -5358,6 +5358,35 @@ def json_member(name: String, value: String) => String:
     encoding::json_quote(name) + ": " + encoding::json_quote(value)
 ```
 
+### 7.9 Hashing
+
+`std::hash` holds hashes of strings. A module imports it, `import std::hash`, and calls each
+function qualified: `hash::sha256_hex(s)`.
+
+- **A hash reads its arguments' UTF-8 bytes.**
+- **A hash is fixed by its algorithm.** It is the same in every run of every program, so a value
+  computed from one can be stored and compared later.
+- **Every function is total.**
+
+| Function | Result |
+|---|---|
+| `hash::sha256_hex(s: String) => String` | The SHA-256 digest of `s` (FIPS 180-4), in lowercase hexadecimal. |
+| `hash::hmac_sha256_hex(key: String, message: String) => String` | The HMAC (RFC 2104) of `message` under `key`, with SHA-256, in lowercase hexadecimal. |
+| `hash::sha256_int(s: String) => {Int where _ >= 0}` | The first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its highest bit cleared. |
+
+Each hexadecimal result holds 64 digits: `hash::sha256_hex("abc")` is
+`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int(s)` is
+from `0` through `9223372036854775807`. The 63-bit result is suitable for
+deterministic bucketing, not unique identifiers or full cryptographic digests. Ordinary string
+equality does not provide constant-time MAC verification.
+
+```python
+import std::hash
+
+def partition(key: String) => Int:
+    hash::sha256_int(key) // 1152921504606846976
+```
+
 ## 8. Mutability, transactions, and feeds
 
 CHL programs reassign variables, accumulate in loops, run transactions,
@@ -6729,7 +6758,8 @@ in every module, a module that declares its own `Option` included.
 `std::http` is embedded and importable; it declares nominal HTTP values and pure helpers.
 `std::string` is embedded and importable; it declares the functions of [7.7 Strings](#77-strings).
 `std::encoding` is embedded and importable; it declares the functions of
-[7.8 Encoding](#78-encoding).
+[7.8 Encoding](#78-encoding). `std::hash` is embedded and importable; it declares the functions of
+[7.9 Hashing](#79-hashing).
 `run std::http::serve(…) as server` exposes `server::requests` and `server::respond(values)`
 ([7.3 Sources](#73-sources)). The module `std::http::serve` declares state and IO, so it is run.
 Its address arguments are constants ([9.19 Constants](#919-constants)), and each run serves its

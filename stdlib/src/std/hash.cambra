@@ -1,0 +1,32 @@
+# Hashes of strings: SHA-256 and HMAC-SHA-256 in hexadecimal, and an `Int` from SHA-256.
+#
+# `std::hash` declares no state and opens no source, so a module imports it
+# (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
+#
+# Each function reads its arguments' UTF-8 bytes and is total. A hash is fixed by its algorithm,
+# so it is the same in every run, and a value stored from it stays valid.
+#
+# Example, a stable partition number for a string key:
+#
+#     import std::hash
+#
+#     def partition(key: String) => Int:
+#         hash::sha256_int(key) // 1152921504606846976
+#
+# Status: implemented (docs/chl-spec.md, "7.9 Hashing").
+
+# Returns the SHA-256 digest of `s` in lowercase hexadecimal, 64 digits:
+# `sha256_hex("abc")` is `"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`.
+@Builtin
+pub def sha256_hex(s: String) => String
+
+# Returns the HMAC-SHA-256 of `message` under `key` in lowercase hexadecimal, 64 digits.
+# Ordinary string equality does not provide constant-time MAC verification.
+@Builtin
+pub def hmac_sha256_hex(key: String, message: String) => String
+
+# Returns the first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its
+# highest bit cleared, so the result is from `0` through `9223372036854775807`. Use it for
+# deterministic bucketing, not unique identifiers or full cryptographic digests.
+@Builtin
+pub def sha256_int(s: String) => {Int where _ >= 0}

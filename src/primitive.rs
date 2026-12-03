@@ -50,6 +50,9 @@ macro_rules! primitives {
             EncodingJsonQuote, "std::encoding", "json_quote", json_quote(s: String) -> Base(String);
             HttpPath, "std::http", "path", path_owned(target: String) -> Base(String);
             HttpFormField, "std::http", "form_field", form_field(form: String, name: String) -> Option(String);
+            HashSha256Hex, "std::hash", "sha256_hex", sha256_hex(s: String) -> Base(String);
+            HashHmacSha256Hex, "std::hash", "hmac_sha256_hex", hmac_sha256_hex(key: String, message: String) -> Base(String);
+            HashSha256Int, "std::hash", "sha256_int", sha256_int(s: String) -> Base(Int);
         }
     };
 }
@@ -573,6 +576,49 @@ pub mod row {
     pub fn path_owned(target: &str) -> SmolStr {
         SmolStr::from(path(target))
     }
+
+    /// The SHA-256 digest of `s`'s UTF-8 bytes (FIPS 180-4) in lowercase hexadecimal, as Python's
+    /// `hashlib.sha256(s.encode()).hexdigest()` answers it.
+    pub fn sha256_hex(s: &str) -> SmolStr {
+        use sha2::Digest as _;
+        lower_hex(&sha2::Sha256::digest(s.as_bytes()))
+    }
+
+    /// The HMAC-SHA-256 (RFC 2104) of `message`'s UTF-8 bytes under the key of `key`'s UTF-8
+    /// bytes, in lowercase hexadecimal, as Python's
+    /// `hmac.new(key.encode(), message.encode(), hashlib.sha256).hexdigest()` answers it.
+    pub fn hmac_sha256_hex(key: &str, message: &str) -> SmolStr {
+        use hmac::{KeyInit as _, Mac as _};
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+            .expect("HMAC takes a key of any length");
+        mac.update(message.as_bytes());
+        lower_hex(&mac.finalize().into_bytes())
+    }
+
+    /// The first eight bytes of the SHA-256 digest of `s`'s UTF-8 bytes, read as a big-endian
+    /// unsigned integer with its highest bit cleared, so the result is from `0` through
+    /// `i64::MAX`. In Python, `int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")`
+    /// `& (2**63 - 1)`. The value is fixed by the algorithm, so it never changes between runs,
+    /// builds or versions.
+    pub fn sha256_int(s: &str) -> i64 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(s.as_bytes());
+        let first: [u8; 8] = digest[..8]
+            .try_into()
+            .expect("a SHA-256 digest holds 32 bytes");
+        i64::try_from(u64::from_be_bytes(first) & (u64::MAX >> 1))
+            .expect("a value below 2^63 fits an i64")
+    }
+
+    /// `bytes` in lowercase hexadecimal, two digits per byte.
+    fn lower_hex(bytes: &[u8]) -> SmolStr {
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(hex, "{byte:02x}").expect("writing to a String succeeds");
+        }
+        SmolStr::from(hex)
+    }
 }
 
 #[cfg(test)]
@@ -887,5 +933,35 @@ mod tests {
         assert_eq!(field("x=%zz", "x").as_deref(), Some("%zz"));
         // A lone 0xe9 byte, which is not UTF-8.
         assert_eq!(field("x=%e9", "x"), None);
+    }
+
+    #[test]
+    fn digests_match_the_published_values() {
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // RFC 4231, test case 2.
+        assert_eq!(
+            hmac_sha256_hex("Jefe", "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // A key longer than SHA-256's 64-byte block is hashed first.
+        assert_eq!(
+            hmac_sha256_hex(&"k".repeat(100), "é"),
+            "3ac1b3a5dd3261f739971f9de6cb1453d13028b88d2a08bb1e7c0cd12a28f365"
+        );
+    }
+
+    /// The values Python computes from the same digests, so they never change.
+    #[test]
+    fn an_int_hash_is_fixed_by_the_digest() {
+        assert_eq!(sha256_int(""), 7183457195969485844);
+        assert_eq!(sha256_int("abc"), 4213142463398924266);
+        assert_eq!(sha256_int("héllo"), 4343819824053979717);
     }
 }
