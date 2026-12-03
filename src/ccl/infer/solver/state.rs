@@ -221,6 +221,14 @@ pub struct Solver {
     /// The predicates the transport application in progress has rewritten
     /// ([`crate::ccl::subst::with_transport_memo`]).
     pub(crate) transport_memo: Option<crate::ccl::subst::TransportMemo>,
+    /// The compactions of the graph the stamp pass reads, shared by every compaction it runs
+    /// ([`crate::ccl::infer::solver::compact::reading_fixed_graph`]). `None` outside that read,
+    /// and while one compaction holds it.
+    pub(crate) fixed_graph: Option<Box<crate::ccl::infer::solver::compact::FixedGraph>>,
+    /// How many inference variables there were when the fixed graph's read began: no write
+    /// reaches one of them until it ends.
+    #[cfg(debug_assertions)]
+    fixed_below: Option<u32>,
     /// Every watch the run has established, the audit trail
     /// [`crate::ccl::infer::solver::traits::verify_narrowing_is_complete`] checks.
     #[cfg(debug_assertions)]
@@ -241,10 +249,6 @@ pub struct Solver {
     /// ([`crate::ccl::infer::solver::traits::Held`]), which
     /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
     pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
-    /// The compactions shared while a batch reads a fixed graph
-    /// ([`crate::ccl::infer::solver::compact::with_fixed_graph_compactions`]).
-    #[cfg(debug_assertions)]
-    pub(crate) fixed_compactions: Option<crate::ccl::infer::solver::compact::FixedCompactions>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -408,6 +412,9 @@ impl Solver {
             reading_sums: Default::default(),
             closed_atoms: HashMap::new(),
             transport_memo: None,
+            fixed_graph: None,
+            #[cfg(debug_assertions)]
+            fixed_below: None,
             #[cfg(debug_assertions)]
             watch_log: Vec::new(),
             #[cfg(debug_assertions)]
@@ -415,8 +422,6 @@ impl Solver {
             #[cfg(debug_assertions)]
             dropped: Default::default(),
             held_answers: Vec::new(),
-            #[cfg(debug_assertions)]
-            fixed_compactions: None,
         }
     }
 
@@ -461,6 +466,28 @@ impl Solver {
         &mut self.capability_run
     }
 
+    /// Restore a scoped change to this solver when `f` returns or unwinds.
+    pub(super) fn with_cleanup<R>(
+        &mut self,
+        restore: impl FnOnce(&mut Solver),
+        f: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        struct Restore<'a, F: FnOnce(&mut Solver)> {
+            solver: &'a mut Solver,
+            action: Option<F>,
+        }
+        impl<F: FnOnce(&mut Solver)> Drop for Restore<'_, F> {
+            fn drop(&mut self) {
+                self.action.take().expect("the guard drops once")(self.solver);
+            }
+        }
+        let guard = Restore {
+            solver: self,
+            action: Some(restore),
+        };
+        f(guard.solver)
+    }
+
     /// Run `f` as a read of the graph: a compaction or a materialization. A read may apply a
     /// substitution to a variable, and so suspend on it ([`crate::ccl::subst::Subst`]'s
     /// `suspended`). A suspension a read mints serves the rest of the outermost read, so a walk
@@ -469,12 +496,46 @@ impl Solver {
     /// a read leaves behind does not depend on which reads came before it.
     pub(crate) fn read<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
         self.reading += 1;
-        let out = f(self);
-        self.reading -= 1;
-        if self.reading == 0 {
-            self.read_suspensions.clear();
+        self.with_cleanup(
+            |solver| {
+                solver.reading -= 1;
+                if solver.reading == 0 {
+                    solver.read_suspensions.clear();
+                }
+            },
+            f,
+        )
+    }
+
+    /// Materialize the type of a use during specialization planning. The instantiations in
+    /// its held terms can receive constraints, so their suspensions remain available to writes
+    /// and to the stamp pass.
+    pub(crate) fn read_for_specialization<E>(
+        &mut self,
+        f: impl FnOnce(&mut Solver) -> Result<Type, E>,
+    ) -> Result<Type, E> {
+        assert!(
+            !self.is_reading(),
+            "specialization planning runs in the write pass"
+        );
+        let (result, suspensions) = self.read(|solver| {
+            let result = f(solver);
+            (result, std::mem::take(&mut solver.read_suspensions))
+        });
+        if let Ok(ty) = &result {
+            let mut has_held_terms = false;
+            ty.walk_held_terms(&mut |_| has_held_terms = true);
+            if !has_held_terms {
+                return result;
+            }
+            for (id, suspensions) in suspensions {
+                let var = self
+                    .lookup(&id)
+                    .expect("the solver owns suspended variables");
+                var.suspensions_mut(self).extend(suspensions);
+            }
         }
-        out
+        result
     }
 
     /// Draw an edge even when called by a read. The read's private suspensions are not
@@ -485,15 +546,39 @@ impl Solver {
         }
         let reading = std::mem::take(&mut self.reading);
         let suspensions = std::mem::take(&mut self.read_suspensions);
-        let result = f(self);
-        assert_eq!(self.reading, 0, "nested reads end before their write");
-        assert!(
-            self.read_suspensions.is_empty(),
-            "nested read suspensions are discarded"
-        );
-        self.reading = reading;
-        self.read_suspensions = suspensions;
-        result
+        self.with_cleanup(
+            |solver| {
+                solver.reading = reading;
+                solver.read_suspensions = suspensions;
+            },
+            |solver| {
+                let result = f(solver);
+                assert_eq!(solver.reading, 0, "nested reads end before their write");
+                assert!(
+                    solver.read_suspensions.is_empty(),
+                    "nested read suspensions are discarded"
+                );
+                result
+            },
+        )
+    }
+
+    /// Mark every inference variable minted so far as fixed: until [`Self::unfix_graph`], none
+    /// is recorded on, which debug builds check.
+    pub(crate) fn fix_graph(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.fixed_below =
+                Some(u32::try_from(self.infer.handles.len()).expect("a slot fits in a `u32`"));
+        }
+    }
+
+    /// End [`Self::fix_graph`].
+    pub(crate) fn unfix_graph(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.fixed_below = None;
+        }
     }
 
     /// Whether a read is in progress ([`Self::read`]).
@@ -675,6 +760,15 @@ impl Recorded for Type {
     }
     fn note_write(solver: &mut Solver, var: &InferVar) {
         solver.record(var.home(), format_args!("{var:?}"));
+        #[cfg(debug_assertions)]
+        if let (Some(below), Some(home)) = (solver.fixed_below, var.home()) {
+            assert!(
+                home.solver != solver.id || home.slot >= below,
+                "internal error: ?{} is recorded on while the stamp pass reads the graph, which \
+                 no write reaches until it ends",
+                var.uid
+            );
+        }
         solver.revisions.infer += 1;
     }
     fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {

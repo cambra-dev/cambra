@@ -1135,6 +1135,12 @@ pub(crate) struct PendingMembership {
     pub position: FailedPosition,
 }
 
+impl PendingMembership {
+    pub(crate) fn same_membership(&self, other: &Self) -> bool {
+        self.found == other.found && self.kind == other.kind && self.witnesses == other.witnesses
+    }
+}
+
 /// Run `f`, a materialization, collecting the memberships its positions require: one list per
 /// materialization in progress, innermost last, in the solver's `pending_memberships`.
 pub(crate) fn collecting_memberships<R>(
