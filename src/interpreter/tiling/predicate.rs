@@ -1420,35 +1420,45 @@ impl Predicate {
                 if len == 0 {
                     return Predicate::False;
                 }
-                // For a pair of scalar columns, collect the second keys under each first
-                // key before joining groups. This preserves the correlation between fields.
+                // Each group fixes every field except the last. Only that last field
+                // can be unioned independently without introducing absent combinations.
                 if len > 1
-                    && fields.len() == 2
                     && fields.values().all(
                         |v| matches!(v, Tile::Scalar(c) if !matches!(c, ColumnValue::Variants(_))),
                     )
                 {
-                    let names = crate::interpreter::fields_in_order(fields.keys());
-                    let (first, second) = (names[0], names[1]);
-                    let mut groups = HashMap::<Value, Vec<usize>>::new();
-                    for row in 0..len {
-                        groups
-                            .entry(fields[first].index_at(row))
-                            .or_default()
-                            .push(row);
+                    let columns: Vec<_> = crate::interpreter::fields_in_order(fields.keys())
+                        .into_iter()
+                        .map(|name| (name, &fields[name]))
+                        .collect();
+                    let (&(last_name, last_column), prefix) = columns.split_last().unwrap();
+                    if prefix.is_empty() {
+                        return Predicate::Record(HashMap::from([(
+                            last_name.clone(),
+                            Predicate::from_column_value(last_column),
+                        )]));
                     }
-                    // Keep the first occurrence of each group as its place in the union.
+                    let mut groups = HashMap::<Vec<Value>, Vec<usize>>::new();
+                    for row in 0..len {
+                        let key = prefix
+                            .iter()
+                            .map(|(_, column)| column.index_at(row))
+                            .collect();
+                        groups.entry(key).or_default().push(row);
+                    }
                     let mut groups: Vec<_> = groups.into_iter().collect();
                     groups.sort_unstable_by_key(|(_, rows)| rows[0]);
                     let arms = groups
                         .into_iter()
                         .map(|(key, rows)| {
-                            let values =
-                                fields[second].select_indices(rows.iter().copied(), rows.len());
-                            Predicate::Record(HashMap::from([
-                                (first.clone(), Predicate::point(key)),
-                                (second.clone(), Predicate::from_column_value(&values)),
-                            ]))
+                            let mut arm: HashMap<_, _> = prefix
+                                .iter()
+                                .zip(key)
+                                .map(|(&(name, _), v)| (name.clone(), Predicate::point(v)))
+                                .collect();
+                            let last = last_column.select_indices(rows.iter().copied(), rows.len());
+                            arm.insert(last_name.clone(), Predicate::from_column_value(&last));
+                            Predicate::Record(arm)
                         })
                         .collect();
                     return Predicate::flatten_or(arms);
@@ -2889,6 +2899,48 @@ mod tests {
             ("seen".into(), Value::Bool(true)),
         ]));
         assert!(!p.contains(&missing));
+    }
+
+    #[test]
+    fn wide_record_keys_preserve_the_observed_combinations() {
+        // Duplicate and interleaved rows. Each field varies independently in the
+        // candidate domain, but the tile holds only a few of those combinations.
+        for width in [1, 3, 4, 6, 12] {
+            let observed = [1u32, 6, 8, 1, 21, 9, 7, 39, 1 | (1 << (width - 1))];
+            let names: Vec<_> = (0..width).map(|i| SmolStr::from(format!("_{i}"))).collect();
+            let tile = Tile::record(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        (
+                            name.clone(),
+                            Tile::from_uints(
+                                observed.iter().map(|&v| u64::from((v >> i) & 1)).collect(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
+            let predicate = Predicate::from_column_value(&tile);
+            let mask = (1 << width) - 1;
+            for candidate in 0..=mask {
+                let key = Value::Record(
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            (name.clone(), Value::UInt(u64::from((candidate >> i) & 1)))
+                        })
+                        .collect(),
+                );
+                assert_eq!(
+                    predicate.contains(&key),
+                    observed.iter().any(|v| v & mask == candidate),
+                    "width={width}, key={candidate}"
+                );
+            }
+        }
     }
 
     fn arm_count(p: &Predicate) -> usize {
