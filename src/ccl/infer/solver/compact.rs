@@ -3353,7 +3353,7 @@ fn capabilities_at(
 ) -> crate::ccl::capabilities::CapabilitySet {
     // Each exception stands at the type its bounds resolve to, whether or not the walk records
     // variables: a monomorphic function's contract states it too.
-    let mut set = capabilities.set_in(solver).with_raises_resolved(solver);
+    let mut set = capabilities.set_in(solver).with_types_resolved(solver);
     if !set.key_names().is_empty() {
         let mut known = crate::ccl::capabilities::Capabilities::known(set)
             .restate_keys(&|n| subst.footprint_key(n));

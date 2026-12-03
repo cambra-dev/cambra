@@ -826,6 +826,26 @@ pub(crate) fn run(
 /// the first capability beyond it entered, with the clause or the written type as the secondary
 /// label.
 /// `beyond_clause` spells a capability a clause does not list ([`InferCtx::item_beyond_clause`]).
+/// Infer the realm of each written `Transaction(_)` from what reaches its variable
+/// ([`crate::ccl::capabilities::infer_written_realms`]): one error per conflicting realm, at the
+/// capability's node or else at `fallback`.
+pub(super) fn written_realm_errors(
+    solver: &mut Solver,
+    fallback: NodeId,
+) -> Vec<LocatedInferError> {
+    crate::ccl::capabilities::infer_written_realms(solver)
+        .into_iter()
+        .map(|(at, inferred, actual)| {
+            LocatedInferError::new(
+                InferError::Unsupported(format!(
+                    "the inferred transaction realm `{inferred}` conflicts with `{actual}`"
+                )),
+                at.unwrap_or(fallback),
+            )
+        })
+        .collect()
+}
+
 fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ctx: &mut InferCtx) {
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
@@ -1634,6 +1654,7 @@ fn attempt_run(
     // checked here (`src/ccl/design/type-inference.md`, "Written clauses"), after each
     // associated effect type is given what the obligation standing for it selected.
     sub_ctx.settle_effect_links();
+    errors.extend(written_realm_errors(&mut sub_ctx.solver, expr.node_id()));
     // Which exceptions each `try` catches depends on their types, which emission has now
     // finished constraining; every check reading labels below sees what is left.
     errors.extend(sub_ctx.uncompiled_exceptions());
@@ -1944,7 +1965,7 @@ fn attempt_run(
                 (crate::ccl::capabilities::Capability::Requires(requirement), _)
                     if requirement.transaction_realm().is_some() =>
                 {
-                    requirement.to_string()
+                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
                 }
                 _ => return None,
             };

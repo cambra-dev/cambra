@@ -1528,6 +1528,11 @@ pub(super) fn coalesce_pass(
          walk is popped when its binder's subtree completes"
     );
     settle_open_memberships(solver, &mut ctx);
+    // A specialization clone copies the definition's capability variables, an upper bound
+    // inferring a written realm among them ([`crate::ccl::capabilities::infer_written_realms`]),
+    // so the clone's realms are inferred once its pin has given its copies what the use brings,
+    // as emission's are once emission completes. The stamp pass then reads them.
+    let realm_errors = super::written_realm_errors(solver, expr.node_id());
     // The write pass's errors are reported where the stamp pass reaches their nodes.
     for error in std::mem::take(&mut ctx.errors) {
         ctx.replay.entry(error.node_id).or_default().push(error);
@@ -1554,6 +1559,7 @@ pub(super) fn coalesce_pass(
         .collect();
     unreached.sort_by_key(|e| e.node_id);
     ctx.errors.extend(unreached);
+    ctx.errors.extend(realm_errors);
     decide_suspended_memberships(solver, expr.node_id(), &mut ctx);
     debug_assert!(
         ctx.scope.is_empty(),
@@ -1738,11 +1744,16 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
         use crate::ccl::capabilities::{Capabilities, Effect, Repr};
         match capabilities.repr() {
             Repr::Written(_) => None,
-            Repr::Known(set) if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_))) => None,
+            Repr::Known(set)
+                if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_)))
+                    && set.requires.iter().all(|r| r.types().is_empty()) =>
+            {
+                None
+            }
             Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
                 capabilities
                     .set_reading(self.solver, &mut self.read.read)
-                    .with_raises_resolved(self.solver),
+                    .with_types_resolved(self.solver),
             )),
         }
     }
@@ -2285,7 +2296,7 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         if slot.is_pending() {
             *slot = crate::ccl::capabilities::Capabilities::known(
-                slot.set_in(solver).with_raises_resolved(solver),
+                slot.set_in(solver).with_types_resolved(solver),
             );
         }
     }

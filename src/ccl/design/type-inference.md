@@ -5312,7 +5312,10 @@ written too, with no item and neither clause open, since a written type's clause
 bound of the items over each clause without a hole (`InferCtx::normalize_capabilities`). A stated
 `Raise(𝑇)` bounds by subtyping, since `Raise` is covariant: an upper bound admits a `Raise(𝑆)` with
 𝑆 a subtype of a 𝑇 it states (`Upper::admits`), checked once inference is done and the types
-resolve. `uniquify` resolves the variables a clause names in the scope the clause is written in, and
+resolve. A written `Transaction(_)` gives its clause an inferred realm operand, which the
+transaction requirements reaching the clause constrain once emission is done
+(`infer_written_realms`; `mutability.md`, "Named realms").
+`uniquify` resolves the variables a clause names in the scope the clause is written in, and
 `Typing::check_written` refuses one that names no variable of the kind its item takes
 (`InferError::ClauseNamesNoVariable`). The Check mode reads no capabilities, and normalizes a
 written clause to none.
@@ -5536,7 +5539,9 @@ extrusion). Instantiation copies a capability variable above the scheme's cutoff
 capabilities, its upper bounds and the edges into it (`copy_var`), so two uses of one
 polymorphic function collect their capabilities apart. `freshen_level` counts a function type's
 capability variable, so a type whose only quantified part is its capabilities is copied rather than
-shared.
+shared. The types on transaction requirements are instantiated through the same freshening
+cache as the function type. Settlement resolves these types and invalidates cached capability
+resolutions, including the result of filtering a requirement against the block that supplies it.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every

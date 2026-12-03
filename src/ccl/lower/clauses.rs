@@ -673,9 +673,19 @@ fn context_requirement(
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction_in(
             &ctx.default_realm(ty.name_span)?,
         ))),
-        ("Transaction", [realm]) => Ok(Lowered::Capability(Requirement::transaction_in(
-            &super::transactions::lower_realm(realm, ctx)?,
-        ))),
+        ("Transaction", [realm]) => {
+            let ty = lower_type_expr(realm, ctx)?;
+            if !matches!(
+                ty,
+                crate::ccl::Type::Nominal(..) | crate::ccl::Type::Param(_) | crate::ccl::Type::Hole
+            ) {
+                return Err(LoweringError::unsupported(
+                    realm.span,
+                    "a transaction requirement takes a realm type or `_`",
+                ));
+            }
+            Ok(Lowered::Capability(Requirement::transaction_in(&ty)))
+        }
         (name, _) => Err(arity(item.span, name)),
     }
 }

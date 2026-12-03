@@ -3658,6 +3658,100 @@ fn named_realm_cells_compile_and_run() {
 }
 
 #[rstest]
+#[case::generic(indoc! {"
+    import std::txn
+    type Billing = Int
+    type Audit = Int
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    a = with begin(Billing):
+        count(Billing::new(0), 2)
+    b = with begin(Audit):
+        count(Audit::new(0), 3)
+    a * 10 + b
+"}, 34)]
+#[case::default_inferred(indoc! {"
+    stock: Cell(Int) := 1
+    def bump(n: Int) requires only Transaction(_), ReadCell(stock) causes only WriteCell(stock):
+        stock += n
+    with begin():
+        bump(3)
+    await_final(stock)
+"}, 4)]
+#[case::named_inferred(indoc! {"
+    import std::txn
+    type Billing = Int
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+    with begin(Billing):
+        bump(3)
+    await_final(stock)
+"}, 4)]
+#[case::callback_inferred(indoc! {"
+    import std::txn
+    type Billing = Int
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def bump(n: Int) => Int:
+        stock += n
+        n
+    def invoke(f: (Int => Int requires Transaction(_), ReadCell(stock) causes WriteCell(stock)), n: Int):
+        f(n)
+    with begin(Billing):
+        invoke(bump, 3)
+    await_final(stock)
+"}, 4)]
+fn written_transaction_realm_inference(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::generic_wrong_realm(indoc! {"
+    import std::txn
+    type Billing = Int
+    type Audit = Int
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    def count(R, realm: R, n: Int) => Int requires txn::Realm(R), Transaction(R):
+        n + 1
+    with begin(Audit):
+        count(Billing::new(0), 2)
+"}, "requires `Transaction(Billing)`")]
+#[case::inferred_wrong_realm(indoc! {"
+    import std::txn
+    type Billing = Int
+    type Audit = Int
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    stock: Cell(Int, Billing) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+    with begin(Audit):
+        bump(3)
+    await_final(stock)
+"}, "requires `Transaction(Billing)`")]
+#[case::inferred_conflicting_realms(indoc! {"
+    import std::txn
+    type Billing = Int
+    type Audit = Int
+    instance txn::Realm(Billing)
+    instance txn::Realm(Audit)
+    stock: Cell(Int, Billing) := 1
+    log: Cell(Int, Audit) := 1
+    def bump(n: Int) requires Transaction(_):
+        stock += n
+        log += n
+    0
+"}, "transaction realm")]
+fn written_transaction_realm_inference_diagnostics(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+#[rstest]
 #[case::write("with begin(Audit):\n    stock := 1\n0")]
 #[case::loan("with begin(Audit):\n    bump(&stock)\n0")]
 #[case::valued("with begin(Audit):\n    stock")]
