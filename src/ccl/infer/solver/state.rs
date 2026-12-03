@@ -20,11 +20,8 @@ use crate::ccl::capabilities::{
     Capabilities, CapabilityRun, CapabilityState, CapabilityVar, OrderableIfRequiredBy,
     OrderingState,
 };
-use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarTable};
-use crate::ccl::infer_var::{
-    Barrier, BarrierState, BarrierVar, InferBounds, InferState, InferVar, InferVarId,
-    SuspendedMemberships,
-};
+use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarState, VarTable};
+use crate::ccl::infer_var::{InferBounds, InferState, InferVar, InferVarId, SuspendedMemberships};
 use crate::ccl::provenance::NodeId;
 use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
 
@@ -49,7 +46,6 @@ static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// apart from the facts ([`Stamped`]), since storing an answer records nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Revisions {
-    barrier: u64,
     infer: u64,
     funkind: u64,
     funkind_names: u64,
@@ -96,7 +92,6 @@ impl<R: PartialEq, T: Clone> Stamped<R, T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CapabilityRevision {
     infer: u64,
-    barrier: u64,
     capability: u64,
     ordering: u64,
     funkind: u64,
@@ -226,9 +221,12 @@ impl BoundsBefore {
         let mut tails = Vec::new();
         for (&slot, saved) in &mut self.0 {
             let state = solver.infer.at_slot_mut(slot);
-            std::mem::swap(&mut state.bounds, &mut saved.bounds);
-            if state.suspensions.len() > saved.suspension_count {
-                tails.push((slot, state.suspensions.split_off(saved.suspension_count)));
+            std::mem::swap(&mut state.own.bounds, &mut saved.bounds);
+            if state.own.suspensions.len() > saved.suspension_count {
+                tails.push((
+                    slot,
+                    state.own.suspensions.split_off(saved.suspension_count),
+                ));
             }
         }
         #[cfg(debug_assertions)]
@@ -246,12 +244,17 @@ impl BoundsBefore {
                 }
                 for (&slot, saved) in &mut self.0 {
                     std::mem::swap(
-                        &mut solver.infer.at_slot_mut(slot).bounds,
+                        &mut solver.infer.at_slot_mut(slot).own.bounds,
                         &mut saved.bounds,
                     );
                 }
                 for (slot, mut tail) in tails {
-                    solver.infer.at_slot_mut(slot).suspensions.append(&mut tail);
+                    solver
+                        .infer
+                        .at_slot_mut(slot)
+                        .own
+                        .suspensions
+                        .append(&mut tail);
                 }
                 solver.revisions.infer += 1;
             },
@@ -272,8 +275,6 @@ pub struct Solver {
     infer_slots: HashMap<InferVarId, usize>,
     /// What is recorded on each funkind variable.
     funkinds: VarTable<FunKind>,
-    /// What is recorded on each barrier variable.
-    barriers: VarTable<Barrier>,
     /// What is recorded on each capability variable.
     capabilities: VarTable<Capabilities>,
     /// What is recorded on each ordering requirement the run made.
@@ -489,7 +490,6 @@ impl Solver {
             infer: Table::default(),
             infer_slots: HashMap::new(),
             funkinds: Table::default(),
-            barriers: Table::default(),
             capabilities: Table::default(),
             orderings: Table::default(),
             reading: 0,
@@ -568,8 +568,8 @@ impl Solver {
             kept.entry(slot).or_insert_with(|| {
                 let state = self.infer.get(self.id, var);
                 SavedBounds {
-                    bounds: state.bounds.clone(),
-                    suspension_count: state.suspensions.len(),
+                    bounds: state.own.bounds.clone(),
+                    suspension_count: state.own.suspensions.len(),
                 }
             });
         }
@@ -597,7 +597,6 @@ impl Solver {
     pub(crate) fn capability_revision(&self) -> CapabilityRevision {
         CapabilityRevision {
             infer: self.revisions.infer,
-            barrier: self.revisions.barrier,
             capability: self.revisions.capability,
             ordering: self.revisions.ordering,
             funkind: self.revisions.funkind,
@@ -762,13 +761,13 @@ impl Solver {
 
     /// What has been recorded on the solver variable `var`: nothing, for a foreign handle this
     /// run has not recorded on.
-    pub(crate) fn var_state<V: Recorded>(&self, var: &SolverVar<V>) -> &V::State {
+    pub(crate) fn var_state<V: Recorded>(&self, var: &SolverVar<V>) -> &VarState<V> {
         V::check_read(self, var);
         V::table(self).get(self.id, var)
     }
 
-    /// What has been recorded on the solver variable `var`, for recording more.
-    pub(crate) fn var_state_mut<V: Recorded>(&mut self, var: &SolverVar<V>) -> &mut V::State {
+    /// What has been recorded on the solver variable `var`, for recording more ([`Revisions`]).
+    pub(crate) fn var_state_mut<V: Recorded>(&mut self, var: &SolverVar<V>) -> &mut VarState<V> {
         V::note_write(self, var);
         let id = self.id;
         V::table_mut(self).get_mut(id, var)
@@ -789,40 +788,35 @@ impl Solver {
     /// What has been recorded on `var`: nothing, for a foreign handle this run has not
     /// recorded on.
     pub(crate) fn infer_state(&self, var: &InferVar) -> &InferState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// What has been recorded on `var`, for recording more ([`Revisions`]).
     /// Write bounds and append suspensions through their handle accessors, which save the
     /// pre-edge state for an annotation diagnostic.
     pub(crate) fn infer_state_mut(&mut self, var: &InferVar) -> &mut InferState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
     }
 
-    /// Every barrier variable this solver minted, in minting order.
-    pub(crate) fn barrier_vars(&self) -> &[Rc<BarrierVar>] {
-        &self.barriers.handles
-    }
-
-    /// What has been recorded on the barrier `var`.
-    pub(crate) fn barrier_state(&self, var: &BarrierVar) -> &BarrierState {
-        self.var_state(var)
-    }
-
-    /// What has been recorded on the barrier `var`, for recording more ([`Revisions`]).
-    pub(crate) fn barrier_state_mut(&mut self, var: &BarrierVar) -> &mut BarrierState {
-        self.var_state_mut(var)
+    /// Every barrier variable this solver minted ([`InferVar::opaque`]), in minting order.
+    pub(crate) fn barrier_vars(&self) -> Vec<Rc<InferVar>> {
+        self.infer
+            .handles
+            .iter()
+            .filter(|v| v.is_barrier())
+            .cloned()
+            .collect()
     }
 
     /// What has been recorded on the capability `var`. Only the solver that minted it reads
     /// it: a capability variable never leaves the run that minted it.
     pub(crate) fn capability_state(&self, var: &CapabilityVar) -> &CapabilityState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// What has been recorded on the capability `var`, for recording more ([`Revisions`]).
     pub(crate) fn capability_state_mut(&mut self, var: &CapabilityVar) -> &mut CapabilityState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
     }
 
     /// The home the ordering requirement this solver makes next gets.
@@ -874,7 +868,7 @@ impl Solver {
     /// What has been recorded on the kind `var`. A kind no solver minted, as lowering mints
     /// one, reads as unrecorded even here: no run's facts are at stake.
     pub(crate) fn funkind_state(&self, var: &FunKindVar) -> &FunKindState {
-        self.var_state(var)
+        &self.var_state(var).own
     }
 
     /// The binder names the kind `var` has settled on, for settling more: a name is no fact
@@ -885,12 +879,12 @@ impl Solver {
     ) -> &mut Vec<crate::ccl::infer_var::WitnessBinderId> {
         assert_records_on_a_run_kind(var);
         self.revisions.funkind_names += 1;
-        self.funkinds.get_mut(self.id, var).names_mut()
+        self.funkinds.get_mut(self.id, var).own.names_mut()
     }
 
     /// What has been recorded on the kind `var`, for recording more ([`Revisions`]).
     pub(crate) fn funkind_state_mut(&mut self, var: &FunKindVar) -> &mut FunKindState {
-        self.var_state_mut(var)
+        &mut self.var_state_mut(var).own
     }
 }
 
@@ -915,7 +909,12 @@ impl Recorded for Type {
         solver.check_infer_write(solver.infer.slot(solver.id, var));
         solver.revisions.infer += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {
+    fn lowered(solver: &mut Solver, var: &InferVar, level: crate::ccl::Level) {
+        if var.fun_kind().home().is_some() {
+            var.fun_kind().lower_level(solver, level);
+        }
+    }
+    fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: VarState<Self>) {
         solver
             .infer_slots
             .insert(var.uid, solver.infer.handles.len());
@@ -937,27 +936,9 @@ impl Recorded for FunKind {
         assert_records_on_a_run_kind(var);
         solver.revisions.funkind += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: FunKindState) {
+    fn adopt(solver: &mut Solver, var: &Rc<FunKindVar>, state: VarState<Self>) {
         let id = solver.id;
         solver.funkinds.adopt(id, var, state);
-    }
-}
-
-impl Recorded for Barrier {
-    type State = BarrierState;
-    fn table(solver: &Solver) -> &VarTable<Self> {
-        &solver.barriers
-    }
-    fn table_mut(solver: &mut Solver) -> &mut VarTable<Self> {
-        &mut solver.barriers
-    }
-    fn note_write(solver: &mut Solver, var: &BarrierVar) {
-        solver.record(var.home(), format_args!("{var:?}"));
-        solver.revisions.barrier += 1;
-    }
-    fn adopt(solver: &mut Solver, var: &Rc<BarrierVar>, state: BarrierState) {
-        let id = solver.id;
-        solver.barriers.adopt(id, var, state);
     }
 }
 
@@ -977,7 +958,7 @@ impl Recorded for Capabilities {
         own_capability(solver, var);
         solver.revisions.capability += 1;
     }
-    fn adopt(solver: &mut Solver, var: &Rc<CapabilityVar>, state: CapabilityState) {
+    fn adopt(solver: &mut Solver, var: &Rc<CapabilityVar>, state: VarState<Self>) {
         let id = solver.id;
         solver.capabilities.adopt(id, var, state);
     }

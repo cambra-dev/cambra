@@ -693,10 +693,8 @@ fn an_error_a_shared_specialization_raises_is_reported_at_each_use() {
     assert_eq!(inference_error_sites(code), ["f", "f"]);
 }
 
-// List-producing body chained through a poly wrapper, single concrete use
-// type. The lone `f` use sits inside `g`'s (generalized) definition, so it is
-// only ever reached through `g`'s clone — one concrete use type suffices to
-// exercise the chain.
+// The generalized wrapper's clone reaches the inner definition's variables through multiple
+// paths. FreshenCache::record_copy asserts one copy per original in debug builds.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn test_poly_calls_poly_list_body() {
@@ -1340,5 +1338,20 @@ fn a_definition_specialized_for_an_argument_reading_a_binder_stands_under_it() {
     assert!(
         msg.starts_with("compilation failed:") && msg.contains(expected),
         "expected a compile error containing {expected:?}; got: {msg}"
+    );
+}
+
+/// A returned comprehension whose element and filter read a parameter beside the source,
+/// called at two lengths.
+#[test]
+fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
+    check_scalar(
+        indoc! {"
+            def keep(xs, k):
+                [x + k for x in xs if x + k > 1]
+            y = sum(keep([0, 1, 2], 0)) + sum(keep([0, 1], 3))
+            y
+        "},
+        Value::Int(9),
     );
 }
