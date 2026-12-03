@@ -3959,12 +3959,39 @@ fn a_run_recovered_from_a_checkpoint_answers_as_one_run(
         }
         assert!(step > 1, "a run takes a step: {source}");
     }
+    // Through the writer thread, whose log commits only when the test lets it, a crash keeps what
+    // the thread had committed by the crash point. The log in a redb file runs only with every row
+    // in one pull, no retention and one worker, since each of its commits waits for the disk.
+    let kinds = if rows == usize::MAX && !retains && workers == 1 {
+        &[LogKind::Memory, LogKind::Redb][..]
+    } else {
+        &[LogKind::Memory]
+    };
+    for &kind in kinds {
+        let mut step = 1;
+        let mut uncommitted = 0;
+        while let Some(pending) = recovers(&run, Durable::Writer(kind), Some(Crash::after(step))) {
+            uncommitted = uncommitted.max(pending);
+            step += 1;
+        }
+        assert!(
+            step > 1,
+            "a run through the writer thread takes a step: {source}"
+        );
+        assert!(
+            uncommitted > 0 || step <= LAG,
+            "a run through the writer thread crashes with a batch uncommitted: {source}"
+        );
+    }
 }
 
 /// A durable run with no live source takes steps: its transaction store publishes each commit once
 /// a durable batch covers it, and the run ends with the answer one run gives.
 #[rstest_log::rstest]
-fn a_durable_run_with_no_live_source_publishes_its_commits(#[values(1, 4)] workers: usize) {
+fn a_durable_run_with_no_live_source_publishes_its_commits(
+    #[values(false, true)] through_writer: bool,
+    #[values(1, 4)] workers: usize,
+) {
     let source = indoc! {"
         pool: Mut(Int, Txn) := 100
         for x in [1, 2, 3]:
@@ -3980,7 +4007,10 @@ fn a_durable_run_with_no_live_source_publishes_its_commits(#[values(1, 4)] worke
         });
     let (_ctx, _feed, slot, targets) =
         compiled_over_source1(source, &[], crate::interpreter::Predicate::True, &recipient);
-    let durable = Durable::Lagging(LAG);
+    let durable = match through_writer {
+        false => Durable::Lagging(LAG),
+        true => Durable::Writer(LogKind::Memory),
+    };
     let mut observer = Persisting::start(
         source,
         vec![slot],
@@ -4166,6 +4196,120 @@ enum Durable {
     /// An in-memory store that makes them durable after every `n`-th crash point
     /// ([`Persisting`]).
     Lagging(usize),
+    /// The writer thread over a log that commits only when the test lets it: after every
+    /// [`LAG`]-th crash point (`crate::interpreter::durability::WriterThread`).
+    Writer(LogKind),
+}
+
+/// Which log a writer thread commits to.
+#[derive(Clone, Copy)]
+enum LogKind {
+    /// A [`MemoryLog`](crate::interpreter::durability::MemoryLog).
+    Memory,
+    /// A [`RedbLog`](crate::interpreter::durability::RedbLog) in a temporary file. A crash leaves
+    /// a copy of the file, taken while no commit is in flight, and the recovered process opens the
+    /// copy.
+    Redb,
+}
+
+/// What a [`HeldLog`] commits to.
+enum Committed {
+    Memory(crate::interpreter::durability::MemoryLog),
+    File {
+        // Declared before `file`, so the database closes before the file's drop removes it.
+        log: crate::interpreter::durability::RedbLog,
+        file: crate::interpreter::durability::TempFile,
+    },
+}
+
+impl Committed {
+    fn new(kind: LogKind) -> Self {
+        match kind {
+            LogKind::Memory => Self::Memory(crate::interpreter::durability::MemoryLog::default()),
+            LogKind::Redb => Self::over_file(crate::interpreter::durability::TempFile::new()),
+        }
+    }
+
+    fn over_file(file: crate::interpreter::durability::TempFile) -> Self {
+        let log = crate::interpreter::durability::RedbLog::create(&file.0)
+            .unwrap_or_else(|refused| panic!("the checkpoint file opens: {refused}"));
+        Self::File { log, file }
+    }
+
+    fn log(&self) -> &dyn crate::interpreter::durability::Log {
+        match self {
+            Self::Memory(log) => log,
+            Self::File { log, .. } => log,
+        }
+    }
+
+    /// What a crash leaves: everything committed so far. The caller holds every commit back, so
+    /// the file's copy holds no commit in part.
+    fn crashed(&self) -> Self {
+        match self {
+            Self::Memory(log) => Self::Memory(log.crashed()),
+            Self::File { file, .. } => {
+                let copy = crate::interpreter::durability::TempFile::new();
+                std::fs::copy(&file.0, &copy.0)
+                    .unwrap_or_else(|refused| panic!("the checkpoint file copies: {refused}"));
+                Self::over_file(copy)
+            }
+        }
+    }
+}
+
+/// A log whose commits wait until the test lets them through ([`TestStore::flush`]), so a crash
+/// point can find batches the writer thread has taken and not committed.
+struct HeldLog {
+    log: Committed,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl HeldLog {
+    fn new(log: Committed) -> Self {
+        Self {
+            log,
+            open: std::sync::Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+        }
+    }
+
+    fn set_open(&self, open: bool) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = open;
+        self.opened.notify_all();
+    }
+}
+
+impl crate::interpreter::durability::Log for HeldLog {
+    fn open(
+        &self,
+        program: u64,
+    ) -> Result<
+        (
+            crate::interpreter::durability::Fence,
+            std::collections::HashMap<crate::interpreter::durability::CheckpointKey, Vec<u8>>,
+        ),
+        crate::interpreter::durability::StoreError,
+    > {
+        self.log.log().open(program)
+    }
+
+    fn commit(
+        &self,
+        fence: crate::interpreter::durability::Fence,
+        batches: Vec<Vec<(crate::interpreter::durability::CheckpointKey, Vec<u8>)>>,
+    ) -> Result<(), crate::interpreter::durability::StoreError> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(open);
+        self.log.log().commit(fence, batches)
+    }
 }
 
 /// A recovery test's store, and what a crash leaves of it.
@@ -4174,6 +4318,19 @@ enum TestStore {
         store: std::sync::Arc<crate::interpreter::durability::MemoryStore>,
         lag: usize,
     },
+    Writer {
+        log: std::sync::Arc<HeldLog>,
+        writer: std::sync::Arc<crate::interpreter::durability::WriterThread>,
+    },
+}
+
+impl Drop for TestStore {
+    /// Let the held log commit, so the writer thread's drop, which commits what is queued, ends.
+    fn drop(&mut self) {
+        if let Self::Writer { log, .. } = self {
+            log.set_open(true);
+        }
+    }
 }
 
 impl TestStore {
@@ -4183,7 +4340,17 @@ impl TestStore {
                 store: std::sync::Arc::new(crate::interpreter::durability::MemoryStore::default()),
                 lag,
             },
+            Durable::Writer(kind) => {
+                Self::over_log(std::sync::Arc::new(HeldLog::new(Committed::new(kind))))
+            }
         }
+    }
+
+    fn over_log(log: std::sync::Arc<HeldLog>) -> Self {
+        let writer = std::sync::Arc::new(crate::interpreter::durability::WriterThread::new(
+            log.clone(),
+        ));
+        Self::Writer { log, writer }
     }
 
     fn checkpoint_store(
@@ -4191,6 +4358,7 @@ impl TestStore {
     ) -> std::sync::Arc<dyn crate::interpreter::durability::CheckpointStore> {
         match self {
             Self::Lagging { store, .. } => store.clone(),
+            Self::Writer { writer, .. } => writer.clone(),
         }
     }
 
@@ -4198,14 +4366,22 @@ impl TestStore {
     fn flush(&self) {
         match self {
             Self::Lagging { store, .. } => store.flush(),
+            Self::Writer { log, writer } => {
+                log.set_open(true);
+                writer
+                    .wait_until_committed()
+                    .unwrap_or_else(|refused| panic!("the log commits: {refused:?}"));
+                log.set_open(false);
+            }
         }
     }
 
     /// At crash point `steps`, make durable what the store makes durable there: a lagging
-    /// store's batches after every `lag`-th point.
+    /// store's batches after every `lag`-th point, and the writer's after every [`LAG`]-th.
     fn at_crash_point(&self, steps: usize) {
         let lag = match self {
             Self::Lagging { lag, .. } => *lag,
+            Self::Writer { .. } => LAG,
         };
         if steps.is_multiple_of(lag) {
             self.flush();
@@ -4217,6 +4393,9 @@ impl TestStore {
     fn flush_first(&self, kept: usize) {
         match self {
             Self::Lagging { store, .. } => store.flush_first(kept),
+            Self::Writer { .. } => {
+                unreachable!("a crash through the writer keeps what it committed")
+            }
         }
     }
 
@@ -4224,17 +4403,21 @@ impl TestStore {
     fn pending(&self) -> usize {
         match self {
             Self::Lagging { store, .. } => store.pending(),
+            Self::Writer { writer, .. } => writer.uncommitted(),
         }
     }
 
     /// The store a crash leaves now, for a process recovered over it: a lagging one with a lag
-    /// of 1.
+    /// of 1, or the writer over what its log had committed.
     fn crashed(&self) -> Self {
         match self {
             Self::Lagging { store, .. } => Self::Lagging {
                 store: std::sync::Arc::new(store.crashed()),
                 lag: 1,
             },
+            Self::Writer { log, .. } => {
+                Self::over_log(std::sync::Arc::new(HeldLog::new(log.log.crashed())))
+            }
         }
     }
 }

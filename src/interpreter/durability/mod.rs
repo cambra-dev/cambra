@@ -1,6 +1,12 @@
 //! Checkpoints written to a [`CheckpointStore`], and the release gate that holds a data holder's
 //! release until a checkpoint covering it is durable (`docs/durability.md`, "Checkpoints").
 //!
+//! A store that writes through a thread of its own is a [`WriterThread`] over a [`writer::Log`]:
+//! a write queues its batch and returns, and the thread commits the batches queued since its last
+//! commit, one commit per fence they were written under. The log on disk is a
+//! [`redb_log::RedbLog`], which keeps the latest record of each key in a redb file and makes each
+//! commit one durable write transaction.
+//!
 //! A run is durable when it starts through [`DurableRun::start`] and its observer calls
 //! [`DurableRun::step`] after each top-level step and at each drained boundary
 //! (`RunObserver::stepped`). The start restores the graph from the store's records and installs a
@@ -138,7 +144,9 @@
 mod capture;
 mod gate;
 mod publication;
+mod redb_log;
 mod store;
+mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,6 +160,20 @@ pub(crate) use publication::PublicationGate;
 #[cfg(test)]
 pub(crate) use store::MemoryStore;
 pub(crate) use store::{CheckpointKey, CheckpointStore, StoreError};
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "only tests start a durable run until the runtime opens a store"
+    )
+)]
+pub(crate) use writer::WriterThread;
+#[cfg(test)]
+pub(crate) use {
+    redb_log::{RedbLog, TempFile},
+    store::Fence,
+    writer::{Log, MemoryLog},
+};
 
 use crate::interpreter::TileGuard;
 use crate::interpreter::sinks::ProducerSlot;

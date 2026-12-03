@@ -1012,14 +1012,22 @@ covers.
 #### The implementation
 
 `src/interpreter/durability/` implements these rules for one process, with the store behind a trait
-(`CheckpointStore`). The store takes records in batches, makes each batch durable whole, hands out
-an LSN per batch and reports the LSN through which batches are durable. A store opens once, and
-every batch it takes carries the fence its open answered. A durable run installs a release gate
-(`ReleaseGate`) on each data holder: each breaker, each producer with no inputs, and each producer
-that releases a data source itself. A release passes every other producer at once. A release to a
-gated holder stops at the gate, and the holder's `obsolete_guard` answers it, so its consumer and
-the dispatcher read the region as released. So only a holder's reclaim waits for a gate, and the one
-producer whose progress waits on a reclaim, a transaction drive, has no gate.
+(`CheckpointStore`). The store takes records in batches, makes each batch durable whole, hands out a
+LSN per batch and reports the LSN through which batches are durable. A `WriterThread` is such
+a store over a `Log`: its `write` queues the batch and returns, so no step of a run waits for the
+log. A store opens once, and every batch it takes carries the fence its open answered. One thread
+takes every batch queued since its last commit and commits them in one commit, then advances
+`durable_through`. Batches written while a commit is in flight share the next one. The log on disk
+is a `RedbLog`: a redb file that keeps the latest record of each key, and that commits each group in
+one write transaction with immediate durability. redb locks the file for the process that opens it,
+so a second process cannot open the log while the first holds it. The fence therefore excludes only
+a `WriterThread` whose log another `WriterThread` in the same process opened later. A durable run
+installs a release gate (`ReleaseGate`) on each data holder: each breaker, each producer with no
+inputs, and each producer that releases a data source itself. A release passes every other producer
+at once. A release to a gated holder stops at the gate, and the holder's `obsolete_guard` answers
+it, so its consumer and the dispatcher read the region as released. So only a holder's reclaim waits
+for a gate, and the one producer whose progress waits on a reclaim, a transaction drive, has no
+gate.
 
 Each breaker and each root writes its own record as its operations end
 (`durability/capture.rs`). An operation is a consume, a finish, a pull, an acknowledgement or a
@@ -1088,7 +1096,11 @@ or a drained boundary, and the run steps at each (`Persisting` in `program_run_t
 program the test runs reads a live source. A loop's store's release of its body stops at the drive's
 gate, so the drive reclaims an emitted row only once a durable checkpoint of the store holds the
 decision the row fed. The test also crashes with each prefix of the batches not yet durable kept
-(`a_run_recovered_from_a_checkpoint_answers_as_one_run`). A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
+(`a_run_recovered_from_a_checkpoint_answers_as_one_run`). The test also runs each program through a
+`WriterThread` over a log that commits only every third crash point, and a crash there keeps what
+the log had committed. With every row in one pull, no retention and one worker, the test also runs
+it over a `RedbLog`, and the recovered process opens a copy of the file taken at the crash point. A
+transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
 readers released (`TileProducer::reader_released`), since a row it emitted again would carry another
 frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
 from the stores and drives. A constructor's tag encodes its declaration as the process's id, so a

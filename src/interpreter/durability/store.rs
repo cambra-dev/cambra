@@ -34,6 +34,12 @@ pub(crate) enum StoreError {
     Fenced,
     /// The store holds the checkpoints of another program text.
     OtherProgram,
+    /// The store's writer has stopped: its log panicked in a commit
+    /// ([`WriterThread`](super::WriterThread)).
+    Stopped,
+    /// The storage beneath the log failed, as the message says. The writer commits nothing after
+    /// it.
+    Storage(std::sync::Arc<str>),
 }
 
 impl std::fmt::Display for StoreError {
@@ -49,6 +55,8 @@ impl std::fmt::Display for StoreError {
                     "the checkpoint store holds the checkpoints of another program"
                 )
             }
+            Self::Stopped => write!(f, "the checkpoint store's writer stopped"),
+            Self::Storage(message) => write!(f, "the checkpoint storage failed: {message}"),
         }
     }
 }
