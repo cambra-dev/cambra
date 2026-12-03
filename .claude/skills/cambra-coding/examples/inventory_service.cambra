@@ -18,8 +18,8 @@ run std::http::serve(port="8080", method="GET", path="/last") as last_route
 # State shared between loops is a transactional mutable variable. `Txn` is never inferred: sharing
 # is spelled out. A map annotation takes `box(map(…))`, since a literal is a positional collection
 # until it is boxed.
-stock: Mut(Map(String, Int), Txn) := box(map(["pen": 1, "ink": 0]))
-last_sold: Mut(String, Txn) := "(none)"
+stock: Cell(Map(String, Int)) := box(map(["pen": 1, "ink": 0]))
+last_sold: Cell(String) := "(none)"
 
 type OutOfStock = {sku: String}
 

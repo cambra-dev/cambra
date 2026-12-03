@@ -244,7 +244,7 @@ fn a_transactional_variable_keeps_its_reading() {
     let (before, after) = across_a_reload(
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next()
+            t: Cell(Int) := random::next()
             ys: Feed(_)
             for x in source1():
                 with begin():
@@ -253,7 +253,7 @@ fn a_transactional_variable_keeps_its_reading() {
         "},
         indoc! {"
             import std::random
-            t: Mut(Int, Txn) := random::next() + 1
+            t: Cell(Int) := random::next() + 1
             ys: Feed(_)
             for x in source1():
                 with begin():

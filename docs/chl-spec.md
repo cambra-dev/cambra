@@ -711,7 +711,7 @@ So a loop whose iterations only run blocks over transactional variables is unord
 source's positions need no order:
 
 ```python
-hits: Mut(Int, Txn) := 0
+hits: Cell(Int) := 0
 for x in a ++ b:
     with begin():
         hits := hits + x
@@ -1412,7 +1412,7 @@ This does not provide a key type to `map([])` or `set([])`; those constructors a
 and value types:
 
 ```python
-cart: Mut(Map(String, Int), Txn) := empty_map()
+cart: Cell(Map(String, Int)) := empty_map()
 prices: Map(String, Int) = empty_map()
 seen: Set(String) = empty_map()
 ```
@@ -5285,7 +5285,7 @@ siblings. A field projection names a record field or a tuple component. An index
 names a collection entry. A projected target never introduces a variable.
 
 ```python
-cart: Mut({items: Map(String, Int), count: Int}, Txn) := (items=box(map([("tea", 1)])), count=0)
+cart: Cell({items: Map(String, Int), count: Int}) := (items=box(map([("tea", 1)])), count=0)
 with begin():
     cart.items["tea"] := 2
     cart.count += 1
@@ -5343,7 +5343,7 @@ for req in incr_reqs:
   snapshot there as any transaction does.
 - **An induction accumulator may not be written under a branch inside a
   block** (rejected with a diagnostic). Write it after the block, or, if
-  it should be shared across the transaction, declare it `Mut(…, Txn)`
+  it should be shared across the transaction, declare it `Cell(…)`
   and write it on the spine.
 
 **Scope transactions minimally.** Only the operations that must be atomic
@@ -5647,11 +5647,11 @@ computations, which is what makes **phase separation** — drain one transaction
 then seed the next from its final value — compile:
 
 ```python
-a: Mut(Int, Txn) := 100
+a: Cell(Int) := 100
 for r in reqs1:
     with begin():
         a := a - r
-b: Mut(Int, Txn) := await_final(a)   # `b`'s seed is `a`'s final value
+b: Cell(Int) := await_final(a)   # `b`'s seed is `a`'s final value
 for r in reqs2:
     with begin():
         b := b - r
@@ -5741,7 +5741,7 @@ replacement takes over:
 
 ```python
 # v1
-qty: Mut(Int, Txn) := 0
+qty: Cell(Int) := 0
 
 # v2
 @LoadFrom(qty)
@@ -5778,7 +5778,7 @@ initialiser of the variable that replaces it:
 ```python
 @LoadFrom(qty)
 held: Int
-qty_units: Mut(Int, Txn) := held * 10000
+qty_units: Cell(Int) := held * 10000
 ```
 
 **It is a snapshot, not a read.** The value is what the predecessor held at the
@@ -5803,7 +5803,7 @@ with `T` as an upper bound.
 ```python
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k: q * 10000 for k, q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 Iterating a map binds each entry, and `map` re-keys the scaled pairs by their keys
@@ -6177,7 +6177,7 @@ with its top level, so no other module reaches them.
 
 ```python
 # inventory.cambra: declares a transactional variable, so it is run and not imported
-stock: Mut(Map(String, Int), Txn) := Map::empty
+stock: Cell(Map(String, Int)) := Map::empty
 pub def reserve(sku, qty) requires Transaction:
     …
 pub InStock = {String where _ in stock.keys()}   # intended; not supported today
@@ -6254,7 +6254,7 @@ which is how `charge` above returns a `Receipt`.
 whose `Receipt` has an instance of `Identified`.
 An entry's clauses write the private transactional state of the module the type describes as
 `Module::*`, and a run's state is the parameter's through it: `counter::*` for a parameter
-`counter`, and `counter::stock` for its entry `stock: Mut(V, Txn)`
+`counter`, and `counter::stock` for its entry `stock: Cell(V)`
 ([Discharging requirements and effects](#discharging-requirements-and-effects)).
 
 `Module{…}` 𝐴 is a subtype of `Module{…}` 𝐵 when 𝐴 has every member 𝐵 names. A value member's type

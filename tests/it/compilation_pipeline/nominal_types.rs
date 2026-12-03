@@ -1136,7 +1136,7 @@ fn a_destructuring_assignment_in_a_transaction() {
         indoc! {r#"
             type Price = Int
 
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 Price::new(x) = Price::new(3)
                 c := c + x
@@ -1545,7 +1545,7 @@ fn a_constructor_arms_binder_shadows_an_outer_name() {
             type Shape:
                 circle(radius: Int)
 
-            r: Mut(Int, Txn) := 0
+            r: Cell(Int) := 0
             def radius(s: Shape) => Int:
                 match s:
                     case Shape::circle(r):

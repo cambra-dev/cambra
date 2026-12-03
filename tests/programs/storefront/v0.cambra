@@ -4,7 +4,7 @@
 # paragraphs here:
 #
 #   - transactions: `inventory` is shared by concurrent /order and /restock
-#     handlers, so it is Mut(..., Txn) and every access runs in a transaction.
+#     handlers, so it is Cell(...) and every access runs in a transaction.
 #   - streaming: `orders` is a feed of committed order lines; each element
 #     carries the commit time of the transaction that fed it.
 #   - analytics + serving: /stats answers with a revenue rollup pinned to the
@@ -44,7 +44,7 @@ SKU = {String where _ in catalog.keys()}
 # A full map has an entry for every element of its domain,
 # so lookups are statically guaranteed to never miss.
 # Negative stock is prevented by the type checker on `Qty`.
-inventory: Mut(FullMap(SKU, Qty), Txn) := [
+inventory: Cell(FullMap(SKU, Qty)) := [
     "tee-black": 500,
     "hoodie": 200,
     "poster": 1000,

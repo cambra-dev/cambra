@@ -67,7 +67,7 @@
 //!   redesigned example; no isolating gallery program yet.
 //! - HTTP-library request validation derived from inferred handler
 //!   constraints — open with the rest of the HTTP library design.
-//! - Transactions, `Mut(..., Txn)`, `match`/`Option`, structured requests,
+//! - Transactions, `Cell(...)`, `match`/`Option`, structured requests,
 //!   `restrict`/`count` — `txn_kv` (the storefront spells restriction
 //!   `filter`); v1's `is_promo_spent` additionally uses
 //!   the transaction's time (`txn::now()`) and a time-pinned aggregate inside a

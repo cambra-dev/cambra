@@ -1253,7 +1253,7 @@ fn list_element_errors(body: &str) -> Option<String> {
         out << [acc]
 "}, None)]
 #[case::transactional_variable_written_in_the_block(indoc! {"
-    q: Mut(Int, Txn) := 0
+    q: Cell(Int) := 0
     with begin():
         q := q + 1
         out << [q, 1]

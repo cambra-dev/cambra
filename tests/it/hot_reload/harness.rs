@@ -545,7 +545,7 @@ pub(crate) mod fixtures {
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
 
         for msg in set_reqs:
             with begin():
@@ -573,7 +573,7 @@ pub(crate) mod fixtures {
         @LoadFrom(latest)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
@@ -598,11 +598,11 @@ pub(crate) mod fixtures {
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
         @LoadFrom(latest)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
@@ -629,7 +629,7 @@ pub(crate) mod fixtures {
         @LoadFrom(nonesuch)
         held: String
 
-        marked: Mut(String, Txn) := held + "!"
+        marked: Cell(String) := held + "!"
 
         for msg in set_reqs:
             with begin():
@@ -657,7 +657,7 @@ pub(crate) mod fixtures {
         @LoadFrom(latest)
         held: Int
 
-        marked: Mut(Int, Txn) := held + 1
+        marked: Cell(Int) := held + 1
 
         for msg in set_reqs:
             with begin():
@@ -680,7 +680,7 @@ pub(crate) mod fixtures {
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
 
-        latest: Mut(String, Txn) := "(none)"
+        latest: Cell(String) := "(none)"
 
         for msg in set_reqs:
             with begin():
@@ -759,7 +759,7 @@ pub(crate) mod fixtures {
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
 
-        log: Mut(String, Txn) := ""
+        log: Cell(String) := ""
 
         for msg in set_reqs:
             with begin():
@@ -782,7 +782,7 @@ pub(crate) mod fixtures {
         http_get_resps_replies: Feed(http_api::Response)
         get_reqs = [request.body() for request in http_get_resps::requests]
 
-        log: Mut(String, Txn) := ""
+        log: Cell(String) := ""
 
         for msg in set_reqs:
             with begin():
@@ -929,7 +929,7 @@ pub(crate) mod fixtures {
         http_out_a_replies: Feed(http_api::Response)
         get_a = [request.body() for request in http_out_a::requests]
 
-        x: Mut(String, Txn) := ""
+        x: Cell(String) := ""
 
         for m in set_a:
             with begin():
@@ -962,8 +962,8 @@ pub(crate) mod fixtures {
         http_out_b_replies: Feed(http_api::Response)
         get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():
@@ -1003,8 +1003,8 @@ pub(crate) mod fixtures {
         http_out_b_replies: Feed(http_api::Response)
         get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():
@@ -1044,8 +1044,8 @@ pub(crate) mod fixtures {
         http_out_b_replies: Feed(http_api::Response)
         get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_b:
             with begin():
@@ -1085,8 +1085,8 @@ pub(crate) mod fixtures {
         http_out_b_replies: Feed(http_api::Response)
         get_b = [request.body() for request in http_out_b::requests]
 
-        x: Mut(String, Txn) := ""
-        y: Mut(String, Txn) := ""
+        x: Cell(String) := ""
+        y: Cell(String) := ""
 
         for m in set_a:
             with begin():

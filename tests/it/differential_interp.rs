@@ -1006,7 +1006,7 @@ fn a_filter_keeps_its_survivors_positions() {
 fn an_in_block_reply_per_commit() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -1019,7 +1019,7 @@ fn an_in_block_reply_per_commit() {
 fn a_denied_block_replies_nothing() {
     let source = indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [70, 50]:
             with begin():
                 if pool >= r:
@@ -1034,7 +1034,7 @@ fn a_denied_block_replies_nothing() {
 fn a_reply_is_keyed_by_its_iteration_across_a_denial() {
     let source = indoc! {r#"
         out = test_sink()
-        q: Mut(Int, Txn) := 0
+        q: Cell(Int) := 0
         for r in [0, 1, 2]:
             with begin():
                 if r != 0:
@@ -1048,7 +1048,7 @@ fn a_reply_is_keyed_by_its_iteration_across_a_denial() {
 #[test]
 fn a_terminal_read_of_a_transactional_store() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -1177,7 +1177,7 @@ fn a_constant_overwrite_over_a_filtered_source_runs_once_per_survivor() {
 #[test]
 fn a_constant_transactional_write_over_an_empty_filtered_source() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [z for z in [1, 2] if z > 9]:
             with begin():
                 pool := 7
@@ -1191,7 +1191,7 @@ fn a_constant_transactional_write_over_an_empty_filtered_source() {
 #[test]
 fn a_constant_transactional_write_runs_once_per_survivor() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out = test_sink()
         for r in [z for z in [1, 2, 3] if z != 2]:
             with begin():
@@ -1207,7 +1207,7 @@ fn a_constant_transactional_write_runs_once_per_survivor() {
 fn a_terminal_read_in_a_conditional_test() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := pool - r
@@ -1222,7 +1222,7 @@ fn a_terminal_read_in_a_conditional_test() {
 fn a_terminal_read_in_a_conditional_test_not_taken() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := pool - r
@@ -1235,7 +1235,7 @@ fn a_terminal_read_in_a_conditional_test_not_taken() {
 fn read_your_writes_within_a_block() {
     agree(indoc! {r#"
         out = test_sink()
-        n: Mut(Int, Txn) := 1
+        n: Cell(Int) := 1
         for i in [1, 2]:
             with begin():
                 n := n * 10
@@ -1247,8 +1247,8 @@ fn read_your_writes_within_a_block() {
 fn two_stores_written_in_one_block() {
     agree(indoc! {r#"
         out = test_sink()
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 100
+        a: Cell(Int) := 0
+        b: Cell(Int) := 100
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -1264,7 +1264,7 @@ fn two_stores_written_in_one_block() {
 fn two_writer_sites_on_one_store_are_not_judged() {
     let source = indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - r
@@ -1291,8 +1291,8 @@ fn two_writer_sites_on_one_store_are_not_judged() {
 fn two_writer_sites_on_two_stores() {
     agree(indoc! {r#"
         out = test_sink()
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 a := a + r
@@ -1597,7 +1597,7 @@ fn a_filter_reads_a_mutable_argument() {
 fn a_filter_reads_a_mutable_variable_its_transaction_writes() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := sum([z2 for z2 in [1, 2, 3] if z2 > pool])

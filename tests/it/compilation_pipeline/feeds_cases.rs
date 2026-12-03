@@ -50,7 +50,7 @@ fn induction_parameter_cannot_be_captured_by_writer() {
 fn a_captured_callback_separates_transactional_reads() {
     check_scalar(
         indoc! {r#"
-        balance: Mut(Int, Txn) := 10
+        balance: Cell(Int) := 10
         def deposit(amount):
             balance += amount
         def apply(callback, value):
@@ -194,7 +194,7 @@ fn iteration_of_a_feed_argument_reads_its_collection() {
     sum(out)
 "#}, 7)]
 #[case::callbacks_can_capture_the_same_transactional_state(indoc! {r#"
-    counter: Mut(Int, Txn) := 0
+    counter: Cell(Int) := 0
     def bump(value: Int):
         with begin():
             counter += value
@@ -3355,7 +3355,7 @@ fn a_feed_under_a_condition_on_a_final_value(#[case] source: &str, #[case] expec
     out
 "})]
 #[case::a_block_value(indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     out: Feed(_)
     for r in [1, 2, 3]:
         x = with begin():
@@ -3434,7 +3434,7 @@ fn a_channel_states_a_condition_it_can(
     sum(ys) + sum(zs)
 "}, 23757)]
 #[case::the_value_written_in_a_block(indoc! {"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     zs: Feed(_)
     for x in [1, 2]:
@@ -3471,7 +3471,7 @@ fn a_channel_states_a_condition_it_can(
     sum(ys) + t
 "}, 80)]
 #[case::under_a_condition_reading_the_binding_in_a_block(indoc! {"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     for x in [1, 2, 3]:
         with begin():

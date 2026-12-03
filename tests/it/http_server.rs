@@ -637,7 +637,7 @@ fn a_reply_after_a_writing_block_answers_the_request() {
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -661,7 +661,7 @@ fn a_reply_inside_a_writing_block_answers_the_request() {
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -684,7 +684,7 @@ fn a_reply_inside_a_writing_block_answers_each_request_with_its_own_value() {
         run std::http::serve(port="{port}", method="POST", path="/hit") as server
         reqs = [request.body() for request in server::requests]
         resps: Feed(http_api::Response)
-        seen: Mut(String, Txn) := ""
+        seen: Cell(String) := ""
         for req in reqs:
             with begin():
                 seen := seen + req

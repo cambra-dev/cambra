@@ -56,7 +56,7 @@ pub(crate) fn pipeline_corpus() -> Vec<(&'static str, String)> {
             "transaction",
             indoc::indoc! {r#"
                 out: Feed(_)
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 for r in [10, 20, 30]:
                     with begin():
                         pool := pool - r
