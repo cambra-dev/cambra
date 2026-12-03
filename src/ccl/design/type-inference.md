@@ -2412,6 +2412,21 @@ The [key timing and precision limits](#key-timing-and-precision-limits) also app
 Freshening copies a bounded parameter's obligations, so every instantiated argument is checked
 against its bound rather than relying on a check performed once at the definition.
 
+#### An annotation mismatch shows the type before the edge
+
+An ascription is the edge `inferred <: annotation`. An `AnnotationMismatch` shows the inferred type
+the annotation was compared with, so its message reads the bounds as they stood before that edge.
+A failing edge can record bounds before it fails: `x: Feed(String)` over a feed of another element
+type pushes `String` onto the element's variable first, and read after the edge the message says
+the feed was inferred as `Feed(String)`.
+
+The first write to a variable's bounds or suspension list sets aside its bounds and the length
+of that list (`Solver::set_aside_bounds`). `BoundsBefore::read` renders the message with those
+bounds and only the suspensions present before the edge. It restores the edge's bounds and
+suspensions afterwards. Rendering runs only for a failed edge or a recorded barrier bound.
+Function kinds and obligation candidates retain their post-edge state. If the edge pins a function
+to data before it fails, the inferred type in the message can therefore show a data arrow.
+
 ### Flowing In: normalizing annotations
 
 `normalize_annotation` consumes `ccl::Type`; it does not translate into a separate solver language.

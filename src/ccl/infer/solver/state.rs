@@ -22,7 +22,8 @@ use crate::ccl::capabilities::{
 };
 use crate::ccl::infer::solver::var::{Recorded, Solved, SolverVar, VarTable};
 use crate::ccl::infer_var::{
-    Barrier, BarrierState, BarrierVar, InferState, InferVar, InferVarId, SuspendedMemberships,
+    Barrier, BarrierState, BarrierVar, InferBounds, InferState, InferVar, InferVarId,
+    SuspendedMemberships,
 };
 use crate::ccl::provenance::NodeId;
 use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
@@ -172,6 +173,91 @@ impl<H: Handle, S: Default> Table<H, S> {
             _ => self.foreign.entry(handle.key()).or_default(),
         }
     }
+
+    /// Where `handle`'s state is held.
+    fn slot(&self, solver: SolverId, handle: &H) -> Slot {
+        match handle.home() {
+            Some(home) if home.solver == solver => Slot::Owned(home.slot),
+            _ => Slot::Foreign(handle.key()),
+        }
+    }
+
+    fn at_slot_mut(&mut self, slot: Slot) -> &mut S {
+        match slot {
+            Slot::Owned(slot) => &mut self.owned[slot as usize],
+            Slot::Foreign(key) => self.foreign.entry(key).or_default(),
+        }
+    }
+}
+
+/// Where a [`Table`] holds a handle's state: an owned slot, or a foreign handle's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Owned(u32),
+    Foreign(u32),
+}
+
+/// The bounds each inference variable an edge wrote held before the edge
+/// ([`Solver::set_aside_bounds`]): what a message about the edge reads, where a failed edge
+/// leaves bounds it recorded before failing (`src/ccl/design/type-inference.md`, "An
+/// annotation mismatch shows the type before the edge").
+pub(crate) struct BoundsBefore(HashMap<Slot, SavedBounds>);
+
+struct SavedBounds {
+    bounds: InferBounds,
+    suspension_count: usize,
+}
+
+impl BoundsBefore {
+    /// `read` run with each variable's bounds as they stood before the edge; the bounds recorded
+    /// since are back in place when it returns.
+    pub(crate) fn read<R>(
+        &mut self,
+        solver: &mut Solver,
+        read: impl FnOnce(&mut Solver) -> R,
+    ) -> R {
+        if self.0.is_empty() {
+            return solver.read(read);
+        }
+        // Validate the whole view before changing the first slot.
+        for slot in self.0.keys() {
+            solver.check_infer_write(*slot);
+        }
+        let mut tails = Vec::new();
+        for (&slot, saved) in &mut self.0 {
+            let state = solver.infer.at_slot_mut(slot);
+            std::mem::swap(&mut state.bounds, &mut saved.bounds);
+            if state.suspensions.len() > saved.suspension_count {
+                tails.push((slot, state.suspensions.split_off(saved.suspension_count)));
+            }
+        }
+        #[cfg(debug_assertions)]
+        let outer = {
+            let outer = solver.reading_saved_slots.clone();
+            solver.reading_saved_slots.extend(self.0.keys().copied());
+            outer
+        };
+        solver.revisions.infer += 1;
+        solver.with_cleanup(
+            |solver| {
+                #[cfg(debug_assertions)]
+                {
+                    solver.reading_saved_slots = outer;
+                }
+                for (&slot, saved) in &mut self.0 {
+                    std::mem::swap(
+                        &mut solver.infer.at_slot_mut(slot).bounds,
+                        &mut saved.bounds,
+                    );
+                }
+                for (slot, mut tail) in tails {
+                    solver.infer.at_slot_mut(slot).suspensions.append(&mut tail);
+                }
+                solver.revisions.infer += 1;
+            },
+            |solver| solver.read(read),
+        )
+    }
 }
 
 /// One typing run's state: every variable's recorded facts, and the facts that belong to the
@@ -249,6 +335,11 @@ pub struct Solver {
     /// ([`crate::ccl::infer::solver::traits::Held`]), which
     /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
     pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
+    /// While an edge sets bounds aside ([`Self::set_aside_bounds`]), each variable's bounds as
+    /// they stood before the edge first wrote them.
+    bounds_before: Option<HashMap<Slot, SavedBounds>>,
+    #[cfg(debug_assertions)]
+    reading_saved_slots: HashSet<Slot>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -422,6 +513,65 @@ impl Solver {
             #[cfg(debug_assertions)]
             dropped: Default::default(),
             held_answers: Vec::new(),
+            bounds_before: None,
+            #[cfg(debug_assertions)]
+            reading_saved_slots: HashSet::new(),
+        }
+    }
+
+    /// Keep each inference variable's bounds as they stand now, for the variables written until
+    /// [`bounds_before`](Self::bounds_before) hands them back.
+    pub(crate) fn set_aside_bounds(&mut self) {
+        assert!(
+            self.bounds_before.replace(HashMap::new()).is_none(),
+            "one edge at a time sets bounds aside"
+        );
+    }
+
+    /// The bounds kept since [`set_aside_bounds`](Self::set_aside_bounds), which stops keeping
+    /// them.
+    pub(crate) fn bounds_before(&mut self) -> BoundsBefore {
+        BoundsBefore(
+            self.bounds_before
+                .take()
+                .expect("bounds are handed back only after they were set aside"),
+        )
+    }
+
+    fn check_infer_write(&self, slot: Slot) {
+        let home = match slot {
+            Slot::Owned(slot) => Some(Home {
+                solver: self.id,
+                slot,
+            }),
+            Slot::Foreign(_) => None,
+        };
+        self.record(home, format_args!("inference slot {slot:?}"));
+        #[cfg(debug_assertions)]
+        if let (Some(below), Slot::Owned(index)) = (self.fixed_below, slot) {
+            assert!(
+                index >= below,
+                "inference slot {index} is recorded on while the stamp pass reads the graph"
+            );
+        }
+    }
+
+    /// Save the first bounds and suspension count the annotation edge writes at this slot.
+    pub(crate) fn note_bounds_write(&mut self, var: &InferVar) {
+        let slot = self.infer.slot(self.id, var);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.reading_saved_slots.contains(&slot),
+            "a reader wrote to a saved annotation slot"
+        );
+        if let Some(kept) = &mut self.bounds_before {
+            kept.entry(slot).or_insert_with(|| {
+                let state = self.infer.get(self.id, var);
+                SavedBounds {
+                    bounds: state.bounds.clone(),
+                    suspension_count: state.suspensions.len(),
+                }
+            });
         }
     }
 
@@ -643,6 +793,8 @@ impl Solver {
     }
 
     /// What has been recorded on `var`, for recording more ([`Revisions`]).
+    /// Write bounds and append suspensions through their handle accessors, which save the
+    /// pre-edge state for an annotation diagnostic.
     pub(crate) fn infer_state_mut(&mut self, var: &InferVar) -> &mut InferState {
         self.var_state_mut(var)
     }
@@ -759,16 +911,7 @@ impl Recorded for Type {
         &mut solver.infer
     }
     fn note_write(solver: &mut Solver, var: &InferVar) {
-        solver.record(var.home(), format_args!("{var:?}"));
-        #[cfg(debug_assertions)]
-        if let (Some(below), Some(home)) = (solver.fixed_below, var.home()) {
-            assert!(
-                home.solver != solver.id || home.slot >= below,
-                "internal error: ?{} is recorded on while the stamp pass reads the graph, which \
-                 no write reaches until it ends",
-                var.uid
-            );
-        }
+        solver.check_infer_write(solver.infer.slot(solver.id, var));
         solver.revisions.infer += 1;
     }
     fn adopt(solver: &mut Solver, var: &Rc<InferVar>, state: InferState) {
@@ -872,6 +1015,48 @@ impl Drop for Solver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_annotation_read_restores_bounds_and_suspensions() {
+        use crate::ccl::infer_var::{Bound, Telescope};
+        use crate::ccl::subst::Subst;
+        use crate::ccl::{BaseType, Name};
+
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let telescope = Telescope::empty().extended(x.clone());
+        let v = InferVar::fresh_in(solver, 0, &telescope);
+        let ty = Type::Infer(Rc::clone(&v));
+        let rename = Subst::rename(x, Name::raw("y"));
+        solver.set_aside_bounds();
+        let held = rename.apply_type_in(solver, &ty);
+        v.bounds_mut(solver)
+            .lower_mut()
+            .push(Bound::conc(Type::Base(BaseType::Int)));
+        let after = solver.capability_revision();
+        let mut before = solver.bounds_before();
+        before.read(solver, |solver| {
+            assert_ne!(solver.capability_revision(), after);
+            assert!(v.bounds(solver).lower().is_empty());
+            assert!(v.suspensions(solver).is_empty());
+            assert_ne!(rename.apply_type_in(solver, &ty), held);
+        });
+        assert_ne!(solver.capability_revision(), after);
+        assert_eq!(v.bounds(solver).lower().len(), 1);
+        assert_eq!(rename.apply_type_in(solver, &ty), held);
+
+        #[cfg(debug_assertions)]
+        {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                before.read(solver, |solver| {
+                    let _ = v.bounds_mut(solver);
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(v.bounds(solver).lower().len(), 1);
+            assert_eq!(rename.apply_type_in(solver, &ty), held);
+        }
+    }
 
     /// A write to the run's record of capabilities is counted by its accessor, so a
     /// capability variable's resolution read before it is not served after.
