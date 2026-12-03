@@ -40,17 +40,17 @@ The proposal adds four mechanisms:
   it depends transitively on an event that comes from outside of the program, such as an element
   from a source. Temporal functions require `Temporal` as a capability. Temporal data implements
   the `Temporal` trait [Open]. Every event **happens before** the computation and data that it
-  anchors. A computation can be anchored by zero or more events. Consuming a temporal value, such
-  as iterating a source's stream, creates a `Temporal` context
-  ([Temporal positions](#temporal-positions)). Computation that observes or affects the world or
-  that runs transactions can only run in a temporal context.
-- **Juxtaposition depends on the context.** The context holds a value of `IsSeq`, which is `seq`
-  or `par`. Two statements written one after another run as `𝑠₁ ; 𝑠₂` where it is `seq`, and as
-  `𝑠₁ | 𝑠₂` where it is `par`
+  anchors, and all anchored computation and data **eventually happens**. A computation can be
+  anchored by zero or more events. Consuming a temporal value, such as iterating a source's stream,
+  creates a `Temporal` context ([Temporal positions](#temporal-positions)). Computation that
+  observes or affects the world or that runs transactions can only run in a temporal context.
+- **Statement juxtaposition depends on the context.** The context holds a value of `IsSeq`, which
+  is `seq` or `par`. Two statements written one after another run as `𝑠₁ ; 𝑠₂` where it is `seq`,
+  and as `𝑠₁ | 𝑠₂` where it is `par`
   ([Sequential and parallel contexts](#sequential-and-parallel-contexts)).
 - **`Seq`** is a capability that a function requires when its callers must order its calls with
-  their other such calls. `with seq::begin():` creates one, and a parallel context passes none to
-  its branches ([Which functions require `Seq`](#which-functions-require-seq)).
+  their other such calls. `with seq::begin():` creates one, and `with par::begin():` removes it, so
+  a parallel context holds none ([Which functions require `Seq`](#which-functions-require-seq)).
 - **External transactions** run a block of external calls to completion across crashes and reloads,
   and acquire the locks that their calls require. They are deferred to the next reload redesign
   ([External transactions](#external-transactions)).
@@ -59,8 +59,8 @@ The proposal adds four mechanisms:
 whose context it sets up. A transaction keeps its meaning. It also sets `seq` for its body and
 requires `Temporal` ([Transactions](#transactions)).
 
-A `with` block changes only the context of its body. It supplies capabilities, forbids effects and
-sets `IsSeq`. The order of the statements in its body follows from that context. `Temporal` comes
+A `with` block changes only the context of its body. It supplies and removes capabilities and sets
+`IsSeq`. The order of the statements in its body follows from that context. `Temporal` comes
 from a different construct: a `for` loop over a temporal value supplies it to its body.
 
 Ordering and `Temporal` are independent:
@@ -83,6 +83,8 @@ Ordering and `Temporal` are independent:
   parallel one.** Statements written one after another in a block are juxtaposed. The iterations of
   a loop and the elements of a comprehension are juxtaposed in the same way, under the context in
   which the loop or comprehension is written.
+- **Juxtaposition reads the context and changes nothing in it.** The constructs that set up a
+  context are listed under [Where `IsSeq` comes from](#where-isseq-comes-from).
 - **`IsSeq` describes meaning.** The compiler need not keep it at run time, and need not run a
   juxtaposition as written ([A sequential context](#a-sequential-context)).
 
@@ -95,10 +97,10 @@ Ordering and `Temporal` are independent:
   meaning does not depend on its caller.
 - **A `with` block sets `IsSeq` for its body:**
 
-| Block | `IsSeq` in its body | Supplies to its body | Forbids in its body |
+| Block | `IsSeq` in its body | Supplies to its body | Removes from its body |
 | --- | --- | --- | --- |
 | `with seq::begin():` | `seq` | a new `Seq` | nothing |
-| `with par::begin():` | `par` | nothing | nothing |
+| `with par::begin():` | `par` | nothing | `Seq`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
 | `with txn::begin():` | `seq` | `Transaction` | `RunTransaction` |
 | `with external::begin():` | `seq` | a new `Seq`, and the locks its body requires | nothing |
 
@@ -163,15 +165,19 @@ makes each order a sequence of its own ([Steps and operations](#steps-and-operat
 - **`𝑠₁ | 𝑠₂` runs its branches in any order, or concurrently,** except that a branch that uses a
   value another branch computes runs after it. Each statement of the juxtaposition is a branch, and
   so is each iteration of a loop.
-- **Each branch receives the context except what cannot be shared.** `Seq` cannot be shared, since
-  its holders run in one total order, and neither can `WriteLock(𝑙)`
-  ([External transactions](#external-transactions)). No branch receives either. Every other
-  capability, such as `Transaction`, `Temporal` or `ReadLock(𝑙)`, reaches every branch.
+- **A parallel context holds no `Seq`.** The run supplies none to a module's top level, and
+  `with par::begin():` removes it from its body, because the holders of a `Seq` run in one total
+  order. For the same reason, `with par::begin():` removes `WriteLock(𝑙)` and keeps `ReadLock(𝑙)`
+  ([External transactions](#external-transactions)). It keeps every other capability, such as
+  `Transaction` and `Temporal`.
 - **`Mut`s cannot be declared or written to in a parallel context.** If a `Mut` is in scope in a
   parallel block, it can be read because the whole block runs at one point in the enclosing
   sequence, so the `Mut` has one value throughout the block. Note that nested sequential blocks in a
   parallel block still count as being in a parallel block, so `Mut`s declared outside of the
   parallel block cannot be written from par-nested sequential blocks either.
+- **A `with seq::begin():` inside a parallel block starts a new sequence.** Its steps are ordered
+  with each other and with no step outside it. It restores nothing that `with par::begin():`
+  removed.
 
 **[Tentative]** `par` carries a limit on the branches that run at once. A function that requires
 `IsSeq` can read it.
@@ -199,10 +205,14 @@ a value computed from it differs between runs. Reading it would observe the worl
 - **`requires Seq` is part of a function's contract, chosen by its author.** A call to such a
   function is ordered with every other call that holds the same `Seq`. Neither `AffectWorld` nor
   `ObserveWorld` implies it.
+- **The order holds because a parallel context holds no `Seq`.** Every context between the
+  `with seq::begin():` that creates a `Seq` and a call that holds it is sequential, so each
+  juxtaposition between them runs as `;`. Nesting inside some `with seq::begin():` is not enough:
+  a `with par::begin():` in between removes the `Seq`.
 - **`Seq` is inferred as every requirement is.** A function that calls a function that requires
   `Seq` requires it too, unless the call is inside a block that creates one. `with seq::begin():`
   and `with external::begin():` create one. A requirement that reaches a parallel context is an
-  error there, since no branch receives `Seq`.
+  error there, since a parallel context holds none.
 - **`Seq` does not set the order of statements.** A function body is sequential whether or not the
   function requires `Seq`. An inferred `Seq` can cause an error at a parallel context, and changes
   nothing else.
@@ -640,8 +650,8 @@ reloads need it.
   conservative two-phase locking, which cannot deadlock.
 - **Readers share and writers exclude.** Blocks that hold `ReadLock(𝑙)` run at the same time. A
   block that holds `WriteLock(𝑙)` excludes every other block that holds either capability for `𝑙`.
-  For the same reason, a parallel context passes `ReadLock(𝑙)` to each of its branches and
-  `WriteLock(𝑙)` to none ([A parallel context](#a-parallel-context)).
+  For the same reason, `with par::begin():` keeps `ReadLock(𝑙)` in its body and removes
+  `WriteLock(𝑙)` ([A parallel context](#a-parallel-context)).
 - **A block whose body requires no lock excludes no other block,** so parallelism is unchanged.
   Each iteration of a loop runs its own block.
 
@@ -730,9 +740,9 @@ lock file that another tool reads, can back one.
   in scope, as `IsSeq` gives it the meaning that the context holds. Haxl (Marlow et al., ICFP 2014)
   runs the independent statements of a `do` block concurrently through `Applicative`.
 - **Concurrent separation logic.** Its rule for parallel composition splits the resources between
-  the two threads. A parallel context gives its branches only what they can share.
-- **Rust's `Sync`.** A scoped thread cannot borrow state whose type is not `Sync`, as a branch does
-  not receive `Seq`.
+  the two threads. `with par::begin():` keeps only what its branches can share.
+- **Rust's `Sync`.** A scoped thread cannot borrow state whose type is not `Sync`, as a parallel
+  context holds no `Seq`.
 - **Kotlin's `CoroutineContext`.** `withContext` merges elements into the context of its block, and
   `limitedParallelism(n)` carries a limit in the context.
 - **Swift's `try`.** Swift requires `try` before each call that can throw, so every point where
