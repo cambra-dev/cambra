@@ -1653,8 +1653,7 @@ impl Tile {
     fn within_part(&self, projection: &Projection, tiling: &Tiling) -> Result<(), String> {
         let mut live = self.clone();
         live.compact();
-        let mut cut = live.clone();
-        cut.restrict_to(projection, tiling);
+        let cut = live.restricted_to(projection, tiling);
         if live == cut {
             Ok(())
         } else {
@@ -1767,9 +1766,7 @@ impl Tile {
             Projection::Fields { .. } => unreachable!("a projection of fields returned above"),
             Projection::Nothing => vec![Predicate::False; stated.len()],
             Projection::Keys { level, keys } => {
-                let mut cut = self.clone();
-                cut.restrict_to_paths(*level, keys);
-                cut.stated_completeness()
+                self.restricted_to_paths(*level, keys).stated_completeness()
             }
         };
         debug_assert_eq!(
@@ -1990,6 +1987,115 @@ impl Tile {
         }
     }
 
+    /// Return an owned answer from a borrowed tile. Gather a key selection directly,
+    /// and recurse into selected record fields and union arms before copying payloads.
+    pub(crate) fn restricted_to(&self, projection: &Projection, tiling: &Tiling) -> Tile {
+        Self::restricted_from(self, projection, tiling)
+    }
+
+    /// Take the cache read guard itself when one is available, so a mixed-field cut can
+    /// finish on the owned rows after releasing the guard.
+    pub(crate) fn restricted_from(
+        snapshot: impl std::ops::Deref<Target = Tile>,
+        projection: &Projection,
+        tiling: &Tiling,
+    ) -> Tile {
+        match projection {
+            Projection::Nothing => tiling.empty_tile(),
+            Projection::Everything => (*snapshot).clone(),
+            Projection::Keys { level, keys } => snapshot.restricted_to_paths(*level, keys),
+            Projection::Fields { .. } => {
+                let (Tile::Record { fields, absent }, Tiling::Record(types)) = (&*snapshot, tiling)
+                else {
+                    panic!("{projection:?} cuts a record of values, got {tiling}");
+                };
+                Tile::Record {
+                    fields: fields
+                        .iter()
+                        .map(|(name, field)| {
+                            (
+                                name.clone(),
+                                field.restricted_to(&projection.field(name), &types[name]),
+                            )
+                        })
+                        .collect(),
+                    absent: absent.clone(),
+                }
+            }
+            Projection::Arms(parts) => {
+                let (Tile::Union(arms), Tiling::Union(types)) = (&*snapshot, tiling) else {
+                    panic!("{projection:?} requires a tagged tile");
+                };
+                let rows = super::tile::kept_row_numbers(&kept_arm_rows(arms, parts));
+                Tile::Union(arms.map(|tag, arm| {
+                    let part = parts.get(tag).expect("a projection covers its union");
+                    let ty = types.get(tag).expect("tile arm belongs to its tiling");
+                    if *part == Projection::Nothing {
+                        return crate::interpreter::UnionArm {
+                            rows: Vec::new(),
+                            tile: ty.empty_at_no_rows(),
+                        };
+                    }
+                    crate::interpreter::UnionArm {
+                        rows: arm
+                            .rows
+                            .iter()
+                            .map(|&row| rows[row].expect("selected arm"))
+                            .collect(),
+                        tile: arm.tile.restricted_to(part, ty),
+                    }
+                }))
+            }
+            Projection::Within { .. } | Projection::Or(_) => {
+                let mut answer = snapshot.rows_for_partial_projection(projection, tiling);
+                drop(snapshot);
+                answer.restrict_to(projection, tiling);
+                answer
+            }
+        }
+    }
+
+    /// Keep original key paths and completion statements for the guard-based value cut.
+    /// A union of requests can touch fewer outer rows even if it has no single key range.
+    fn rows_for_partial_projection(&self, projection: &Projection, tiling: &Tiling) -> Tile {
+        let selection = match projection {
+            Projection::Within { level, keys, .. } => self.select_path_keys(*level, keys),
+            Projection::Or(_) if self.is_data_function() => {
+                let touched = projection.guard(tiling).touched_keys();
+                if touched.is_true() {
+                    None
+                } else {
+                    self.select_path_keys(CurryLevel::OUTERMOST, &touched)
+                }
+            }
+            _ => None,
+        };
+        selection.unwrap_or_else(|| self.clone())
+    }
+
+    /// A snapshot whose released data must be removed before its projection is answered.
+    /// Key selection preserves the paths that release names, including logically deleted
+    /// keys. For a partial value, release on the original shape before cutting its fields.
+    pub(crate) fn restricted_after_release(
+        &self,
+        projection: &Projection,
+        tiling: &Tiling,
+        released: TileGuard,
+    ) -> Tile {
+        if released.is_empty() || *projection == Projection::Nothing {
+            return self.restricted_to(projection, tiling);
+        }
+        if matches!(projection, Projection::Keys { .. } | Projection::Everything) {
+            let mut answer = self.restricted_to(projection, tiling);
+            answer.remove_guarded(released);
+            return answer;
+        }
+        let mut answer = self.rows_for_partial_projection(projection, tiling);
+        answer.remove_guarded(released);
+        answer.restrict_to(projection, tiling);
+        answer
+    }
+
     /// Cut this tile to the requested values and the completeness it can restate there.
     pub fn restrict_to(&mut self, projection: &Projection, tiling: &Tiling) {
         match projection {
@@ -1997,18 +2103,7 @@ impl Tile {
                 let Tile::Union(arms) = self else {
                     panic!("{projection:?} requires a tagged tile")
                 };
-                let mut keep = vec![false; arms.values().map(|arm| arm.rows.len()).sum()];
-                for (tag, arm) in arms.iter() {
-                    if *parts
-                        .get(tag)
-                        .expect("a projection covers its union's tags")
-                        != Projection::Nothing
-                    {
-                        for &row in &arm.rows {
-                            keep[row] = true;
-                        }
-                    }
-                }
+                let keep = kept_arm_rows(arms, parts);
                 if keep.contains(&false) {
                     self.retain_rows(&keep);
                 }
@@ -2060,6 +2155,26 @@ fn names_a_key_of(keys: &Predicate, tiling: &Tiling) -> bool {
             .any(|tag| keys.under_tag(tag).is_none_or(|under| !under.is_false())),
         _ => !keys.is_false(),
     }
+}
+
+/// The rows of the arms included by a union projection, in the union's row order.
+fn kept_arm_rows(
+    arms: &TagMap<crate::interpreter::UnionArm>,
+    parts: &TagMap<Projection>,
+) -> Vec<bool> {
+    let mut keep = vec![false; arms.values().map(|arm| arm.rows.len()).sum()];
+    for (tag, arm) in arms.iter() {
+        if *parts
+            .get(tag)
+            .expect("a projection covers its union's tags")
+            != Projection::Nothing
+        {
+            for &row in &arm.rows {
+                keep[row] = true;
+            }
+        }
+    }
+    keep
 }
 
 /// Keys within a group are unique but may arrive in any order.
@@ -2625,6 +2740,121 @@ mod tests {
         rest.remove_guarded(id.to_guard());
         id.merge(rest);
         assert_eq!(id, row);
+    }
+
+    #[test]
+    fn borrowed_record_selection_renumbers_only_the_requested_union_arms() {
+        use crate::interpreter::UnionArm;
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let arm = |rows, values| UnionArm {
+            rows,
+            tile: Tile::Scalar(ColumnValue::Ints(values)),
+        };
+        let tags = Tile::Union(TagMap::from_positional(vec![
+            arm(vec![1, 3], vec![11, 33]),
+            arm(vec![0, 4], vec![0, 44]),
+            arm(vec![2], vec![22]),
+        ]));
+        let input = Tile::record(
+            [
+                ("tag".into(), tags),
+                ("extra".into(), Tile::from_uints(vec![1, 2, 3, 4, 5])),
+            ]
+            .into(),
+        );
+        let ty = Tiling::Record(
+            [
+                (
+                    "tag".into(),
+                    Tiling::Union(TagMap::from_positional(vec![int.clone(); 3])),
+                ),
+                ("extra".into(), Tiling::cells(Extent::Base(BaseType::UInt))),
+            ]
+            .into(),
+        );
+        let projection = Projection::of_field(
+            "tag",
+            Projection::of_arms(TagMap::from_positional(vec![
+                Projection::Everything,
+                Projection::Nothing,
+                Projection::Everything,
+            ])),
+        );
+        let answer = input.restricted_to(&projection, &ty);
+        let mut reference = input.clone();
+        reference.restrict_to(&projection, &ty);
+        assert_eq!(answer, reference);
+        let Tile::Record { fields, .. } = answer else {
+            unreachable!()
+        };
+        let Tile::Union(arms) = &fields["tag"] else {
+            unreachable!()
+        };
+        assert_eq!(arms.get(&FieldKey::Index(0)).unwrap().rows(), &[0, 2]);
+        assert_eq!(arms.get(&FieldKey::Index(2)).unwrap().rows(), &[1]);
+        assert!(fields["extra"].is_empty());
+    }
+
+    #[test]
+    fn a_borrowed_key_read_withholds_released_rows_and_packed_record_fields() {
+        let int = Tiling::cells(Extent::Base(BaseType::UInt));
+        let ty = Tiling::data_function(
+            Extent::uint_range(16),
+            Tiling::Record([("id".into(), int.clone()), ("qty".into(), int)].into()),
+        );
+        let input = Tile::data_function(
+            Tile::from_uints(vec![6, 8, 7, 9]),
+            Box::new(Tile::record(
+                [
+                    ("id".into(), Tile::from_uints(vec![6, 8, 7, 9])),
+                    ("qty".into(), Tile::from_uints(vec![60, 80, 70, 90])),
+                ]
+                .into(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let field = |key_pred, name| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                key_pred,
+                Projection::of_field(name, Projection::Everything),
+            )
+        };
+        let release = Projection::admitting(key(8))
+            .union(&field(key(7), "qty"))
+            .guard(&ty);
+        for asked in [
+            Projection::admitting(positions(7, 9)),
+            field(positions(7, 9), "qty"),
+            field(key(7), "id").union(&field(key(9), "qty")),
+            field(key(13), "id"),
+        ] {
+            let mut reference = input.clone();
+            reference.restrict_to(&asked, &ty);
+            assert_eq!(input.restricted_to(&asked, &ty), reference);
+            let actual = input.restricted_after_release(&asked, &ty, release.clone());
+            let mut reference = input.clone();
+            reference.remove_guarded(release.clone());
+            reference.restrict_to(&asked, &ty);
+            assert_eq!(actual, reference);
+        }
+        let mut live =
+            input.restricted_after_release(&Projection::admitting(positions(7, 9)), &ty, release);
+        live.compact();
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = live
+        else {
+            unreachable!()
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![7, 9]));
+        let Tile::Record { fields, absent } = *codomain else {
+            unreachable!()
+        };
+        assert_eq!(fields["id"], Tile::from_uints(vec![7, 9]));
+        assert_eq!(fields["qty"], Tile::from_uints(vec![90]));
+        assert!(absent["qty"].contains(0));
     }
 
     #[test]
