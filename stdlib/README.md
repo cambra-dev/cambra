@@ -117,8 +117,6 @@ compiler's std root, which holds only the modules that compile, with the compile
 program, and every std module it reaches, must parse and resolve its module paths. A module that no
 program loads fails the test.
 
-HTTP runtime tests compile and exercise the embedded HTTP modules. The compiler's tests compile
-the other embedded modules: `std` through the prelude in
-`tests/it/compilation_pipeline/nominal_types.rs`, `std::random` in
-`tests/it/compilation_pipeline/readings.rs`, and `std::time` in
-`tests/it/compilation_pipeline/std_time.rs`.
+The programs for implemented libraries also compile against the compiler's embedded std root.
+Runtime tests exercise the implemented functions and HTTP serving. Proposed modules are loaded
+but not checked. Their `[proposed]` lines name the constructs they require.

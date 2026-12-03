@@ -3,7 +3,8 @@
 //!
 //! Programs load against `stdlib/src/` through `LoadedProgram::load_with_std`, and are loaded and
 //! not compiled (`stdlib/README.md`, "Tests"): each program, and every std module it reaches, must
-//! parse and resolve its module paths. HTTP runtime tests separately exercise the embedded modules.
+//! parse and resolve its module paths. Examples for implemented libraries also compile against the
+//! embedded std root.
 
 use std::path::{Path, PathBuf};
 
@@ -134,4 +135,19 @@ fn every_std_module_is_loaded_by_a_program() {
         unloaded.is_empty(),
         "no program under stdlib/tests/ imports or runs {unloaded:?}"
     );
+}
+
+#[rstest_log::rstest]
+#[case("time.cambra")]
+#[case("random.cambra")]
+fn an_implemented_std_example_compiles(#[case] example: &str) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    let root = RootFile {
+        path: "example.cambra".to_owned(),
+        module: None,
+        text: read(&std_tests().join(example)),
+    };
+    let loaded = LoadedProgram::load(root, &mut InMemory::default());
+    let _compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
+        .unwrap_or_render(&loaded);
 }
