@@ -323,8 +323,23 @@ pub(crate) fn assert_copied_apart_from(
         /// The copies the cache holds, which a specialization may have taken from its use's
         /// instantiation before `before` (`UseCapabilities::copies`).
         capability_copies: std::collections::HashSet<CapabilityVarId>,
+        /// The binders the freshening renamed: a copy names their renames, never them.
+        renamed: std::collections::HashSet<crate::ccl::ty::WitnessId>,
     }
     impl Audit<'_> {
+        /// A substitution a copy's bound or funkind edge carries: the kinds its eliminations name
+        /// are audited as the copy's own, and it names no binder the freshening renamed.
+        fn subst(&mut self, subst: &Subst) {
+            for k in subst.elim_kinds() {
+                self.kind(&FunKind::Var(Rc::clone(k)));
+            }
+            for w in subst.witness_ids() {
+                assert!(
+                    !self.renamed.contains(&w),
+                    "an instantiation's bound names the binder {w:?}, which it renamed"
+                );
+            }
+        }
         fn kind(&mut self, kind: &FunKind) {
             if let FunKind::Var(k) = kind {
                 let level = k.level(self.solver);
@@ -338,8 +353,9 @@ pub(crate) fn assert_copied_apart_from(
                 }
                 let edges = k.lower_edges(self.solver);
                 let upper = k.upper_edges(self.solver);
-                for (edge, _) in edges.into_iter().chain(upper) {
+                for (edge, subst) in edges.into_iter().chain(upper) {
                     self.kind(&edge);
+                    self.subst(&subst);
                 }
             }
             for witness in kind.witnesses() {
@@ -371,14 +387,16 @@ pub(crate) fn assert_copied_apart_from(
                 }
                 self.kind(&FunKind::Var(Rc::clone(v.fun_kind())));
                 let bounds = v.bounds(self.solver);
-                let tys: Vec<Type> = bounds
+                let tys: Vec<Bound> = bounds
                     .lower()
                     .iter()
                     .chain(bounds.upper().iter())
-                    .map(|b| b.ty.clone())
+                    .cloned()
                     .collect();
-                for ty in &tys {
-                    self.ty(ty);
+                for bound in &tys {
+                    self.ty(&bound.ty);
+                    self.subst(&bound.ty_subst);
+                    self.subst(&bound.self_subst);
                 }
             }
             if let Type::Fun {
@@ -413,6 +431,7 @@ pub(crate) fn assert_copied_apart_from(
         kinds: Default::default(),
         terms: Default::default(),
         capability_copies: cache.capability_vars.values().map(|c| c.uid).collect(),
+        renamed: cache.witnesses.keys().copied().collect(),
     };
     roots(&mut |root| audit.ty(root));
     for copy in cache.vars.values() {
@@ -2089,6 +2108,14 @@ fn freshen_subst_payloads(
     });
     // The witness half comes across too: its binders and the kinds it eliminates are this
     // instantiation's, and a discharge's type is freshened as any other type the bound carries.
+    // Each kind an elimination names is freshened first, which also puts its binders' renames
+    // in the cache: one the walk has not reached yet would otherwise stay the original's, so a
+    // bound reading the copy's binders through `Onto(κ)` would read them in a scope that never
+    // binds them.
+    let kinds: Vec<_> = subst.elim_kinds().cloned().collect();
+    for kind in &kinds {
+        freshen_kind_var(solver, kind, lim, target, cache);
+    }
     let renames = cache.witnesses.clone();
     let kinds = cache.fun_kind_vars.clone();
     subst.map_witness_half(
