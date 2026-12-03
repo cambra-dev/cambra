@@ -1420,6 +1420,39 @@ impl Predicate {
                 if len == 0 {
                     return Predicate::False;
                 }
+                // For a pair of scalar columns, collect the second keys under each first
+                // key before joining groups. This preserves the correlation between fields.
+                if len > 1
+                    && fields.len() == 2
+                    && fields.values().all(
+                        |v| matches!(v, Tile::Scalar(c) if !matches!(c, ColumnValue::Variants(_))),
+                    )
+                {
+                    let names = crate::interpreter::fields_in_order(fields.keys());
+                    let (first, second) = (names[0], names[1]);
+                    let mut groups = HashMap::<Value, Vec<usize>>::new();
+                    for row in 0..len {
+                        groups
+                            .entry(fields[first].index_at(row))
+                            .or_default()
+                            .push(row);
+                    }
+                    // Keep the first occurrence of each group as its place in the union.
+                    let mut groups: Vec<_> = groups.into_iter().collect();
+                    groups.sort_unstable_by_key(|(_, rows)| rows[0]);
+                    let arms = groups
+                        .into_iter()
+                        .map(|(key, rows)| {
+                            let values =
+                                fields[second].select_indices(rows.iter().copied(), rows.len());
+                            Predicate::Record(HashMap::from([
+                                (first.clone(), Predicate::point(key)),
+                                (second.clone(), Predicate::from_column_value(&values)),
+                            ]))
+                        })
+                        .collect();
+                    return Predicate::flatten_or(arms);
+                }
                 // Records have no interval spelling, so the set is one point per row,
                 // which `flatten_or` joins where the rows fill one componentwise predicate.
                 Predicate::flatten_or(
@@ -2808,6 +2841,54 @@ mod tests {
                 Tile::Scalar(ColumnValue::UInts(inner.to_vec())),
             ),
         ]))
+    }
+
+    #[test]
+    fn interleaved_pair_groups_preserve_holes_and_duplicate_keys() {
+        let keys = [(7, 3), (9, 4), (7, 8), (9, 3), (7, 3), (8, 8)];
+        let (outer, inner): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+        let predicate = Predicate::from_column_value(&pairs(&outer, &inner));
+        for a in 6..=10 {
+            for b in 2..=9 {
+                let key = pairs(&[a], &[b]).index_at(0);
+                assert_eq!(
+                    predicate.contains(&key),
+                    keys.contains(&(a, b)),
+                    "({a}, {b})"
+                );
+            }
+        }
+        assert_eq!(
+            predicate,
+            Predicate::from_column_value(&pairs(&outer, &inner))
+        );
+    }
+
+    #[test]
+    fn grouping_string_keys_keeps_boolean_values_with_their_own_key() {
+        let keys = Tile::record(HashMap::from([
+            (
+                "name".into(),
+                Tile::Scalar(ColumnValue::Strings(vec![
+                    "b".into(),
+                    "a".into(),
+                    "b".into(),
+                ])),
+            ),
+            (
+                "seen".into(),
+                Tile::Scalar(ColumnValue::Bools(vec![true, false, false])),
+            ),
+        ]));
+        let p = Predicate::from_column_value(&keys);
+        for row in 0..keys.len() {
+            assert!(p.contains(&keys.index_at(row)));
+        }
+        let missing = Value::Record(HashMap::from([
+            ("name".into(), Value::String("a".into())),
+            ("seen".into(), Value::Bool(true)),
+        ]));
+        assert!(!p.contains(&missing));
     }
 
     fn arm_count(p: &Predicate) -> usize {
