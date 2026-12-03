@@ -3108,6 +3108,10 @@ chain reads each position as its input carried there.
 
 #### `let` binders and scope exit
 
+`Subst::transport_type` rewrites a type slot inside a term and retains projected witnesses.
+`Subst::apply_type` additionally replaces projections of settled single candidates through
+definitions leaving scope. Expression substitution and substitution composition use transport.
+
 When a result type leaves a transparent let binder's scope, references to the binder are replaced
 with its definition, subject to the mutable-definition exceptions below. A Pi binder has no
 defining value to substitute; leaving that binder instead
@@ -3131,6 +3135,16 @@ The implementation leaves the body type unchanged for `MutDecl` and `MutWrite` d
 They do not denote the immutable value required by this substitution: a mutable history is not
 its seed, and a write is not the written value. They are eliminated before consumers of the
 lifted type use that representation.
+
+A collection type leaving a `let` can project its domain through the definition. Later passes
+can rewrite a computed definition while a projection still holds its old form. A projection
+can retain a term whose normal form identifies those rewrites (`subst::can_keep_projection_term`).
+
+For a projection through any other definition, scope exit replaces a settled single candidate
+with that candidate. All other projections retain the definition and its witness. Coalescing
+replaces settled single candidates after the solver resolves their domains. Substitution of
+definitions into projected terms can grow stored types exponentially; a definition binding in
+types is needed to retain sharing without introducing unrelated witness binders.
 
 Coalescing closes the result using the resolved body and definition. Nested lets close from inside
 outward. Coalescing does not resolve a `let`'s own result variable, nor an effect statement's or a
