@@ -43,8 +43,9 @@ The proposal has four mechanisms:
   `with begin():` supply it, and `with par:` removes it
   ([Sequential and parallel contexts](#sequential-and-parallel-contexts)).
 - **Transactions** give cell operations isolation and atomicity, as `with begin():` does today.
-- **External transactions** run a block of external calls to its end across crashes and reloads.
-  They are deferred ([External transactions](#external-transactions)).
+- **External transactions** run a block of external calls to its end across crashes and reloads,
+  and acquire the locks that their calls require. They are deferred
+  ([External transactions](#external-transactions)).
 
 The blocks are of two kinds: parallelism control (`with seq:`, `with par:`) and transactions
 (`with begin():`, external transactions). `Temporal` has no block.
@@ -519,29 +520,49 @@ if callers need to state it in a public contract.
 
 ## External transactions
 
-**[Open]** — deferred until reloads need it. The sketch:
+**[Decided]** The direction below. Its design in detail and its implementation are deferred until
+reloads need it.
 
 - **An external transaction is a block of external calls that runs to its end.** It is neither
   retried nor rolled back, so it is not a `with begin():` transaction. After a crash, the run
   continues it. During a reload, the old version finishes the blocks it has started, and new
   arrivals run on the new version. It is the unit a reload does not split.
 - **It supplies `Seq`.**
-- **By default each block has its own lock,** so it excludes no other block, and parallelism is
-  unchanged. Each iteration of a loop runs its own block.
-- **[Decided]** A lock for mutual exclusion is a requirement of its own. It is not a parameter of
-  `AffectWorld` or `ObserveWorld`.
-
-Two designs for named locks:
-
-- A lock is a value that user code creates, such as a lock file that another tool can read. An API
-  that needs the lock requires it.
-- A block infers the locks that its calls require and acquires all of them, in a fixed order,
-  before it starts. A transaction infers its footprint the same way. Acquiring every lock first is
+- **Locks are capabilities.** `WriteLock(𝑙)` gives exclusive use of the lock `𝑙`, and the
+  dedicated capability `ReadLock(𝑙)` gives shared use. A function that needs exclusion requires
+  the capability, as a function that reads a transactional variable requires `ReadTxn(x)`. Both
+  names are placeholders.
+- **A lock is named by a path, as a transactional variable is.** The tops apply as they do for
+  cells: `WriteLock(*)` covers every lock, and `WriteLock(inv::*)` every lock of the run `inv`
+  ([6.9 Capabilities](chl-spec.md#69-capabilities)).
+- **A lock is not a parameter of `AffectWorld` or `ObserveWorld`.**
+- **`with external::begin():` acquires its locks automatically.** It infers the locks that its
+  body requires, as a transaction infers its footprint. It acquires all of them, in a fixed order,
+  before the block starts, and holds them until the block ends. Acquiring every lock first is
   conservative two-phase locking, which cannot deadlock.
+- **Readers share and writers exclude.** Blocks that hold `ReadLock(𝑙)` run at the same time. A
+  block that holds `WriteLock(𝑙)` excludes every other block that holds either capability for `𝑙`.
+- **A block whose body requires no lock excludes no other block,** so parallelism is unchanged.
+  Each iteration of a loop runs its own block.
 
-"Lock" names the mechanism and not the guarantee. "Critical section" means a mutex to some readers
-and uninterruptible code to others. The working name is external transaction, and the working
-spelling is `with external::begin():`.
+```python
+def update_config(req) requires WriteLock(config_lock):
+    cfg = fs::read(config_path)
+    fs::write(config_path, apply(cfg, req))
+
+for req in server::requests:
+    with external::begin():      # acquires WriteLock(config_lock) before it starts
+        update_config(req)
+    audit::record(req)           # outside the block, so it holds no lock
+```
+
+Two requests run their read and write of the configuration one at a time, so no update is lost.
+
+The working name is external transaction, and the working spelling is `with external::begin():`.
+"Critical section" means a mutex to some readers and uninterruptible code to others.
+
+**[Open]** — how a program declares a lock, and whether a resource outside the program, such as a
+lock file that another tool reads, can back one.
 
 ## Changes to other documents
 
