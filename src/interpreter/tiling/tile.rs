@@ -21,7 +21,7 @@ use crate::{
 
 /// One arm of a [`Tile::Union`]: the rows carrying its tag, ascending, and their payloads as
 /// one tile standing over those rows in that order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnionArm {
     pub rows: Vec<usize>,
     pub tile: Tile,
@@ -29,7 +29,7 @@ pub struct UnionArm {
 
 /// What a collection level states about its keys through the level beneath it
 /// (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum KeysFollow {
     /// A key arrives at the level only with a key beneath it, so the level states every key
     /// complete where the level beneath states every key under every path complete.
@@ -46,7 +46,7 @@ pub enum KeysFollow {
 /// Neither field derives from the other: `terminal` closes the commit-time domain and
 /// `closed_keys` closes each key's write set. A store whose every key is closed still decides
 /// further ticks, each carrying every key's value forward.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoreClosure {
     /// Whether the store's domain is closed: no further commit will land, so a read waiting on
     /// the store's closure (`StoreFinalRead`, a carry `StoreValueStream`) resolves. It is
@@ -62,7 +62,7 @@ pub struct StoreClosure {
 
 /// Store producers usually close every row together. Projected rows from different deliveries
 /// can have different closure, even when they share the same changelog columns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StoreClosures {
     Uniform(StoreClosure),
     PerRow(Vec<StoreClosure>),
@@ -146,7 +146,7 @@ impl StoreClosures {
 }
 
 /// A materialized data tile produced by a [`TileProducer`](crate::interpreter::tile_operators::TileProducer).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tile {
     /// Scalar cells in enclosing-row order; an empty root column is an unknown scalar.
     Scalar(ColumnValue),
@@ -1492,6 +1492,85 @@ impl Tile {
             // matches `terminal`.
             Tile::Aggregation { accumulator, .. } => accumulator.compact(),
             Tile::Scalar(_) | Tile::Store { .. } => {}
+        }
+    }
+
+    /// [`remove_guarded`](Self::remove_guarded), with the keys `guard` names dropped, deleted or
+    /// not, and every other key kept as it is: a key held deleted outside `guard` stays, deleted,
+    /// so a consumer still reads it in `to_guard`. [`compact`](Self::compact) after
+    /// `remove_guarded` would also drop those.
+    pub(crate) fn drop_guarded(&mut self, guard: TileGuard) {
+        let mut marks = self.clone();
+        marks.clear_deleted();
+        marks.remove_guarded(guard.clone());
+        self.remove_guarded(guard);
+        self.drop_keys_deleted_in(&marks);
+    }
+
+    /// Mark no key deleted, at any level.
+    fn clear_deleted(&mut self) {
+        match self {
+            Tile::DataFunction {
+                codomain, deleted, ..
+            } => {
+                deleted.clear();
+                codomain.clear_deleted();
+            }
+            Tile::Record { fields, .. } => fields.values_mut().for_each(Tile::clear_deleted),
+            Tile::Aggregation { accumulator, .. } => accumulator.clear_deleted(),
+            Tile::Union(arms) => arms
+                .iter_mut()
+                .for_each(|(_, arm)| arm.tile.clear_deleted()),
+            Tile::Scalar(_) | Tile::Store { .. } => {}
+        }
+    }
+
+    /// Drop, at every level, the keys `marks` holds deleted, where `marks` has this tile's keys.
+    ///
+    /// # Panics
+    ///
+    /// Where `marks` does not have this tile's shape.
+    fn drop_keys_deleted_in(&mut self, marks: &Tile) {
+        match (&mut *self, marks) {
+            (
+                Tile::DataFunction { codomain, .. },
+                Tile::DataFunction {
+                    codomain: marked_codomain,
+                    deleted: marked,
+                    ..
+                },
+            ) => {
+                codomain.drop_keys_deleted_in(marked_codomain);
+                if !marked.is_empty() {
+                    let Tile::DataFunction { domain, .. } = &*self else {
+                        unreachable!("matched a collection")
+                    };
+                    let keep: Vec<bool> = (0..domain.len()).map(|k| !marked.contains(k)).collect();
+                    self.retain_keys(&keep);
+                }
+            }
+            (Tile::Record { fields, .. }, Tile::Record { fields: marked, .. }) => {
+                for (name, field) in fields.iter_mut() {
+                    field.drop_keys_deleted_in(&marked[name]);
+                }
+            }
+            (
+                Tile::Aggregation { accumulator, .. },
+                Tile::Aggregation {
+                    accumulator: marked,
+                    ..
+                },
+            ) => accumulator.drop_keys_deleted_in(marked),
+            (Tile::Union(arms), Tile::Union(marked)) => {
+                for (tag, arm) in arms.iter_mut() {
+                    let marked = marked
+                        .get(tag)
+                        .unwrap_or_else(|| panic!("the marks hold the arm {tag:?}"));
+                    arm.tile.drop_keys_deleted_in(&marked.tile);
+                }
+            }
+            (Tile::Scalar(_) | Tile::Store { .. }, _) => {}
+            (tile, marks) => panic!("{tile:?} has the shape of {marks:?}"),
         }
     }
 
@@ -3696,7 +3775,7 @@ fn appended_absence(
 
 /// The evidence a merge needs from a collection level. An unstated level with keys
 /// can invalidate another input's promise that its keys follow the level beneath.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FollowEvidence {
     Follows,
     DoesNot,

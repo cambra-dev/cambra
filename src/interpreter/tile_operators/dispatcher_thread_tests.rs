@@ -8,7 +8,6 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::PoisonError;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -18,7 +17,7 @@ use super::growing::{Rng, predicate, same_region};
 use super::test_helpers::{keys_between, push_to, wire};
 use super::*;
 use crate::interpreter::dispatcher::{
-    BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, run,
+    BreakerCell, BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, run,
 };
 use crate::interpreter::{BaseType, Extent};
 
@@ -445,6 +444,16 @@ impl BreakingProducer for ScriptBreaker {
     }
 }
 
+impl Checkpointed for ScriptBreaker {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&mut self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
+    }
+}
+
 /// What a run did: per pipeline, the guards it consumed, and the guard it held when it
 /// finished.
 struct Outcome {
@@ -460,7 +469,7 @@ fn single_threaded(script: &Script) -> (Outcome, usize) {
                 true => keys_tiling(script.positions[p]),
                 false => keys_tiling(UNIVERSE),
             };
-            let breaker: BreakerHandle = Arc::new(RwLock::new(ScriptBreaker {
+            let breaker: BreakerHandle = Arc::new(BreakerCell::new(ScriptBreaker {
                 base: ProducerBase::unowned(ScriptBreaker::alloc_id(), &keys_tiling(UNIVERSE)),
                 input,
                 keep: script.keep[p],
@@ -1508,6 +1517,16 @@ impl BreakingProducer for SharedHeld {
 
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         cut(guard, rows)
+    }
+}
+
+impl Checkpointed for SharedHeld {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&mut self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
     }
 }
 

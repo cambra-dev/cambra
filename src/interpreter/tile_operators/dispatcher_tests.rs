@@ -20,8 +20,8 @@ use super::*;
 use crate::ccl::AggregateKind;
 use crate::interpreter::dispatcher::consume as hand_over;
 use crate::interpreter::dispatcher::{
-    Admission, BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, finish_pipeline,
-    run,
+    Admission, BreakerCell, BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage,
+    finish_pipeline, run,
 };
 use crate::interpreter::{
     BaseType, ColumnValue, Extent, domain_prefix, forwarding_consumer_tagging, shared_consumer,
@@ -33,7 +33,7 @@ const UNBOUNDED: usize = usize::MAX;
 /// A breaker the test keeps a typed handle on, and passes to the driver as a [`BreakerHandle`].
 // shared-state-ok: the test reads the breaker through this handle after the driver has run it; no
 // tile passes between operators through it.
-type Held<T> = Arc<RwLock<T>>;
+type Held<T> = Arc<BreakerCell<T>>;
 
 fn consume(pipeline: usize, guard: TileGuard) -> Event {
     Event::Consume {
@@ -47,14 +47,14 @@ fn finished(pipeline: usize) -> Event {
 }
 
 fn memo_over_rows(rows: std::ops::Range<u64>) -> Held<MemoProducer> {
-    Arc::new(RwLock::new(MemoProducer::over(
+    Arc::new(BreakerCell::new(MemoProducer::over(
         Box::new(Input::over(&source(rows))),
         &ints(),
     )))
 }
 
 fn memo_reading(read: &BreakerHandle) -> Held<MemoProducer> {
-    Arc::new(RwLock::new(MemoProducer::over(
+    Arc::new(BreakerCell::new(MemoProducer::over(
         Box::new(ReadsBreaker::of(read)),
         &ints(),
     )))
@@ -120,7 +120,7 @@ impl Scripted {
         held: TileGuard,
         releases: Option<TileGuard>,
     ) -> Held<Scripted> {
-        Arc::new(RwLock::new(Scripted {
+        Arc::new(BreakerCell::new(Scripted {
             base: ProducerBase::unowned(Self::alloc_id(), &ints()),
             input,
             held,
@@ -175,6 +175,16 @@ impl BreakingProducer for Scripted {
 
     fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
         self.cut.clone().unwrap_or_else(|| vec![guard.clone()])
+    }
+}
+
+impl Checkpointed for Scripted {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&mut self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
     }
 }
 
@@ -742,11 +752,11 @@ enum Top {
 fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tiling) {
     let source = source(SPARSE);
     let base: BreakerHandle = match top {
-        Top::MapSum | Top::MapSumThenMemo => Arc::new(RwLock::new(MemoProducer::over(
+        Top::MapSum | Top::MapSumThenMemo => Arc::new(BreakerCell::new(MemoProducer::over(
             Box::new(NestedInput::over(&source)),
             &nested_tiling(),
         ))),
-        _ => Arc::new(RwLock::new(MemoProducer::over(
+        _ => Arc::new(BreakerCell::new(MemoProducer::over(
             Box::new(Input::over(&source)),
             &ints(),
         ))),
@@ -773,8 +783,10 @@ fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tilin
         Top::MapSumThenMemo => {
             let (middle, tiling) = (map_sum(), sums_tiling());
             breakers.push(middle.clone());
-            let memo: BreakerHandle =
-                Arc::new(RwLock::new(MemoProducer::over(reading(&middle), &tiling)));
+            let memo: BreakerHandle = Arc::new(BreakerCell::new(MemoProducer::over(
+                reading(&middle),
+                &tiling,
+            )));
             (memo, tiling)
         }
     };
@@ -889,7 +901,7 @@ fn an_extraction_over_a_memo_extracts_at_every_morsel_size() {
 #[test]
 fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
     let source = source(SPARSE);
-    let memo: BreakerHandle = Arc::new(RwLock::new(MemoProducer::over(
+    let memo: BreakerHandle = Arc::new(BreakerCell::new(MemoProducer::over(
         Box::new(Input::over(&source)),
         &ints(),
     )));
@@ -1050,7 +1062,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         }
 
         let total = |rows| {
-            let memo: BreakerHandle = Arc::new(RwLock::new(MemoProducer::over(
+            let memo: BreakerHandle = Arc::new(BreakerCell::new(MemoProducer::over(
                 Box::new(Input::over(&source_rows(&keys))),
                 &ints(),
             )));

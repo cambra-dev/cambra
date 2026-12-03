@@ -349,12 +349,19 @@ impl WorkerPool {
                     );
                 }
                 WorkerBreaker::Chain(handle) => {
-                    let needs_snapshot = {
+                    let (needs_snapshot, operation) = {
                         let breaker = handle.read().unwrap_or_else(PoisonError::into_inner);
-                        package
+                        let operation = crate::interpreter::durability::begin(&*breaker);
+                        let needs_snapshot = package
                             .consume(&*breaker, InputId::ONLY, &mut pushes)
-                            .is_some()
+                            .is_some();
+                        (needs_snapshot, operation)
                     };
+                    // Consumes of this breaker run beside each other, so the copy waits for the
+                    // breaker to be free of them, or for the step's retry.
+                    if let Some(operation) = operation {
+                        operation.end_shared(handle);
+                    }
                     if needs_snapshot {
                         let breaker = handle.write().unwrap_or_else(PoisonError::into_inner);
                         pushes.push_final(&*breaker);
@@ -363,9 +370,11 @@ impl WorkerPool {
             }
         } else {
             target.handle.write(|breaker| {
+                let operation = begin_operation(breaker);
                 if let Some(producer) = package.consume(breaker, InputId::ONLY, &mut pushes) {
                     pushes.push_final(producer);
                 }
+                end_operation(operation, breaker);
             });
         }
         pushes.acknowledge(package);
@@ -398,7 +407,11 @@ impl WorkerPool {
             target.handle.write(|breaker| call(breaker, InputId::ONLY))
         };
         if target.concurrent {
-            reach(pipeline, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(pipeline, &mut |breaker, _| {
+                let operation = begin_operation(breaker);
+                breaker.finish_parallel_input();
+                end_operation(operation, breaker);
+            });
         }
         // No follower hold, unlike a consume: the finish lands everything the breaker completed,
         // and a hold taken once the scope's body is inactive is never released.
@@ -435,7 +448,11 @@ impl WorkerPool {
     pub(super) fn finishing(&self, p: PipelineId, reach: &mut Reach<'_>) {
         if matches!(&self.pipelines[p.0], Some(WorkerPipeline::Breaker(target)) if target.concurrent)
         {
-            reach(p, &mut |breaker, _| breaker.finish_parallel_input());
+            reach(p, &mut |breaker, _| {
+                let operation = begin_operation(breaker);
+                breaker.finish_parallel_input();
+                end_operation(operation, breaker);
+            });
         }
     }
 
@@ -695,7 +712,7 @@ mod tests {
                 let tiling = input.tiling().clone();
                 let mut producer = MemoProducer::over(input, &tiling);
                 producer.base_mut().downstream = Some(Arc::new(Entry::new(reader, tiling)));
-                let chain: BreakerHandle = Arc::new(RwLock::new(producer));
+                let chain: BreakerHandle = Arc::new(BreakerCell::new(producer));
                 memo = Some(chain.clone());
                 WorkerBreaker::Chain(chain)
             }

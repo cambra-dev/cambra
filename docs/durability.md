@@ -964,7 +964,8 @@ The list is what `TileProducer::state_info` counts
 is an inventory of what to persist. The in-process reload already hands a successor its
 predecessor's producer states through `OperatorMap::handover`, but the handover holds live
 producers. Persisting needs each producer state as data that can be written to stable storage and
-read back, which no producer defines today.
+read back. `Checkpointed::checkpoint` encodes a breaker's state as bytes and
+`Checkpointed::restore` installs it into a graph compiled again from the same text.
 
 A producer chooses when to checkpoint. Checkpointing once the input it has taken since its last
 checkpoint passes a bound keeps what recovery recomputes for that producer below the bound, which
@@ -1007,6 +1008,75 @@ latest in-memory state pulls again the regions it had not released, and its inpu
 because the release never went out. A recovered producer pulls only outside the guards its
 checkpoint holds, so recovery never merges into a producer a region its checkpoint already
 covers.
+
+#### The implementation
+
+`src/interpreter/durability/` implements these rules for one process, with the store behind a trait
+(`CheckpointStore`). The store takes records in batches, makes each batch durable whole, hands out
+an LSN per batch and reports the LSN through which batches are durable. A store opens once, and
+every batch it takes carries the fence its open answered. A durable run installs a release gate
+(`ReleaseGate`) on each data holder: each breaker, each producer with no inputs, and each producer
+that releases a data source itself. A release passes every other producer at once. A release to a
+gated holder stops at the gate, and the holder's `obsolete_guard` answers it, so its consumer and
+the dispatcher read the region as released. So only a holder's reclaim waits for a gate, and the one
+producer whose progress waits on a reclaim, a transaction drive, has no gate.
+
+Each breaker and each root writes its own record as its operations end
+(`durability/capture.rs`). An operation is a consume, a finish, a pull, an acknowledgement or a
+release that reaches a breaker or a root, or a borrow of a store. It runs between
+`durability::begin` and an end, and carries a token. The end copies the breaker's issued releases
+and then its state. Where the copy differs from the breaker's latest record, the end writes it as a
+batch. The end then resolves the token to the LSN of the batch that holds the copy. An end that
+cannot take the breaker exclusively defers the copy to the breaker's next copy or to the run's step.
+
+A gate tags each release with the tokens of the operations it rests on: the operation that issued
+it, and for a fan-out's release upstream, the latest release through every slot and the store's
+latest publication that released a slot. At each step the run passes on to each holder the releases
+whose tokens resolve to durable LSNs, which is when the holder reclaims. Recovery releases each
+holder through the replayed releases of breakers and roots alone. A non-breaker's release from state
+it built on a pull, such as a row its input deleted, has no record; in the recovery test a later
+release of a breaker or a root covers it.
+
+A store and the breakers beneath it, down to the next store, form a group whose records share one
+batch. A breaker that several paths reach joins the group of the innermost store that encloses all
+of them. A breaker's state can change with no release: a transaction writer numbers its proposals as
+it decides them, and the commit operator's state counts the proposals of each writer it has
+attempted. A writer record older than the store's would number a recovered proposal below that
+count, and the recovered store would skip the proposal as attempted. So an operation on a group
+member leaves its token with the store, and the end of the store's next borrow copies the store and
+every member as one batch. Where a member is held elsewhere at that end, the copy waits for the next
+borrow or the run's step.
+
+The group's copy skips a member that nothing has touched since its last copy (`Capture::touch`). A
+use of a borrow of the store touches the store. Taking a breaker handle's lock touches the breaker
+(`BreakerCell`), whether or not the caller runs an operation. The run's walk takes handles and the
+store without touching them, and touches what it changes. A member that another producer owns,
+rather than a handle or the store cell, has no lock of its own to touch, so the group copies it at
+every end. A debug build compares a fresh copy of each skipped member with its latest record.
+
+A holder that only the commit operator's and a transaction writer's releases reach has no gate,
+because those releases acknowledge a commit and finish a position, which a gate would delay until
+the run's next step. The drive finishes an item on the writer's acknowledgement
+(`TileProducer::acknowledge`) rather than once the body has also released the attempt's row. The
+commit, the acknowledgement and the drive's finish are operations of the store's group, so the
+group's batch holds the commit operator's record with the writer's and the drive's, and a crash
+keeps a commit exactly when it keeps their records of it. The prototype has no observation log, and
+the group's batch takes the place of the decision's entry. The drive holds no gate: reclaiming a row
+releases nothing upstream, and a recovered drive emits an attempt again for every item it has not
+finished, so a reader whose durable record needs a reclaimed row reads it again.
+
+A test over an in-memory store whose batches become durable at every third crash point recovers
+after a crash at any crash point. A crash point is a package or a finish that the coordinator runs,
+or a drained boundary, and the run steps at each (`Persisting` in `program_run_tests.rs`). Every
+program the test runs reads a live source. A loop's store's release of its body stops at the drive's
+gate, so the drive reclaims an emitted row only once a durable checkpoint of the store holds the
+decision the row fed. The test also crashes with each prefix of the batches not yet durable kept
+(`a_run_recovered_from_a_checkpoint_answers_as_one_run`). A transaction drive recovered from an older checkpoint emits its next attempt past every attempt its
+readers released (`TileProducer::reader_released`), since a row it emitted again would carry another
+frontier. A loop's or a transaction's open request is not written: the recovered run rebuilds it
+from the stores and drives. A constructor's tag encodes its declaration as the process's id, so a
+checkpoint decodes in the process that wrote it, and a breaker's only identity across compilations
+is its position in a walk of the graph.
 
 ### Sinks persist their release
 

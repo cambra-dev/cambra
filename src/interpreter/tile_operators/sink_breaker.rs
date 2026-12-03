@@ -45,8 +45,13 @@ enum Hands {
         /// package's answer, in a debug build only, for the check that they add up to a terminal
         /// one.
         answer: Option<Box<Tile>>,
-        /// Whether an answer handed so far was terminal.
-        handed_terminal: bool,
+        /// Whether an answer handed so far was terminal, in this run or an earlier one over the
+        /// same output (`Targets::add_main`). It outlives the run, as the release of the
+        /// producer does, so a run after a recovery does not hand the terminal answer again.
+        handed_terminal: Arc<std::sync::atomic::AtomicBool>,
+        /// Whether `handed_terminal` was set as the run began: an earlier run handed the terminal
+        /// answer, so this one hands nothing.
+        handed_before: bool,
         /// Whether the output reads a loop's scope, directly or through other pipelines
         /// ([`SinkBreaker::reads_a_loop`]).
         loop_beneath: bool,
@@ -67,7 +72,9 @@ impl SinkBreaker {
                 ..
             } => {
                 if *each_package {
-                    *handed_terminal |= tile.is_terminal();
+                    if tile.is_terminal() {
+                        handed_terminal.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     self.sink.process(&tile);
                     if !cfg!(debug_assertions) {
                         return;
@@ -92,15 +99,22 @@ impl SinkBreaker {
     }
 
     /// The breaker of a `main` output, which hands what it pulls of `producer` to `sink` once, at
-    /// its finish ([`Hands::Main`]).
-    pub(crate) fn main(producer: ProducerSlot, sink: Arc<dyn DataSink>) -> Self {
+    /// its finish ([`Hands::Main`]). `handed_terminal` records whether a run over this output has
+    /// handed the terminal answer.
+    pub(crate) fn main(
+        producer: ProducerSlot,
+        sink: Arc<dyn DataSink>,
+        handed_terminal: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let handed_before = handed_terminal.load(std::sync::atomic::Ordering::SeqCst);
         Self {
             producer,
             sink,
             hands: Mutex::new(Hands::Main {
                 each_package: false,
                 answer: None,
-                handed_terminal: false,
+                handed_terminal,
+                handed_before,
                 loop_beneath: false,
             }),
         }
@@ -153,10 +167,20 @@ impl Breaker for SinkBreaker {
         // once.
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
+        // An operation on the root, so the sink's record covers the release
+        // (`crate::interpreter::durability`).
+        let operation = crate::interpreter::durability::begin(&**producer);
         let tile = producer.get(guard);
         let release = crate::interpreter::sinks::sink_release(self.sink.as_ref(), &tile);
         self.deliver(tile);
         producer.release(release);
+        drop(slot);
+        // After the answer is handed: the sink's record holds whether the output has its
+        // terminal answer.
+        if let Some(operation) = operation {
+            let slot = Self::reading(&self.producer);
+            operation.end_root(&**slot.as_ref().expect("a sink has subscribed its producer"));
+        }
     }
 
     fn finish(&mut self, _input: InputId, _: &mut Pushes<'_>) {
@@ -165,48 +189,61 @@ impl Breaker for SinkBreaker {
             answer,
             handed_terminal,
             loop_beneath,
+            handed_before,
         } = self.hands.get_mut().unwrap_or_else(PoisonError::into_inner)
         else {
             return;
         };
-        let mut slot = Self::input(&self.producer);
-        let producer = slot.as_mut().expect("a sink has subscribed its producer");
-        let rest = crate::interpreter::sinks::pull_at_finish(&mut **producer);
-        producer.release(rest.to_guard());
-        let rest = live_rows(rest);
-        // The packages consumed all the producer holds, so the pull adds no key, except the rows
-        // of a loop's rounds where the output reads a loop's scope (`reads_a_loop`).
-        debug_assert!(
-            rest.is_empty()
-                || *loop_beneath
-                    && matches!(&rest, Tile::DataFunction { domain_predicate, .. }
-                        if rest.within(&Projection::admitting(domain_predicate.clone())).is_ok()),
-            "the pull at the finish of a `main` output adds no key, unless it reads a loop's \
-             scope, and then only keys the producer states complete: {rest:?}"
-        );
-        let merged = answer.take().map(|mut answer| {
-            answer.merge(rest.clone());
-            *answer
-        });
-        if *each_package {
-            debug_assert!(
-                merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
-                "the answers handed to a `main` output add up to a terminal one: {merged:?}"
-            );
-            // Handed even with no row where no answer handed before was terminal: it states the
-            // output complete, as after a delivery of no key or a key a filter drops.
-            if !*handed_terminal {
-                self.sink.process(&rest);
-            }
+        if *handed_before {
             return;
         }
-        // Packages merge in the order they finish, so the answer is put in key order once, here.
-        let answer = merged.unwrap_or(rest).in_key_order();
-        debug_assert!(
-            answer.is_terminal(),
-            "a `main` output is handed a terminal answer at its finish"
-        );
-        self.sink.process(&answer);
+        let mut slot = Self::input(&self.producer);
+        let producer = slot.as_mut().expect("a sink has subscribed its producer");
+        let operation = crate::interpreter::durability::begin(&**producer);
+        'handed: {
+            let rest = crate::interpreter::sinks::pull_at_finish(&mut **producer);
+            producer.release(rest.to_guard());
+            let rest = live_rows(rest);
+            // The packages consumed all the producer holds, so the pull adds no key, except the
+            // rows of a loop's rounds where the output reads a loop's scope (`reads_a_loop`).
+            debug_assert!(
+                rest.is_empty()
+                    || *loop_beneath
+                        && matches!(&rest, Tile::DataFunction { domain_predicate, .. }
+                        if rest.within(&Projection::admitting(domain_predicate.clone())).is_ok()),
+                "the pull at the finish of a `main` output adds no key, unless it reads a loop's \
+                 scope, and then only keys the producer states complete: {rest:?}"
+            );
+            let merged = answer.take().map(|mut answer| {
+                answer.merge(rest.clone());
+                *answer
+            });
+            if *each_package {
+                debug_assert!(
+                    merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
+                    "the answers handed to a `main` output add up to a terminal one: {merged:?}"
+                );
+                // Handed even with no row where no answer handed before was terminal: it states the
+                // output complete, as after a delivery of no key or a key a filter drops.
+                if !handed_terminal.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.sink.process(&rest);
+                    handed_terminal.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                break 'handed;
+            }
+            // Packages merge in the order they finish, so the answer is put in key order once, here.
+            let answer = merged.unwrap_or(rest).in_key_order();
+            debug_assert!(
+                answer.is_terminal(),
+                "a `main` output is handed a terminal answer at its finish"
+            );
+            self.sink.process(&answer);
+            handed_terminal.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // The sink's record holds the release and that the output was handed its terminal answer.
+        if let Some(operation) = operation {
+            operation.end_root(&**producer);
+        }
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -386,7 +423,11 @@ mod tests {
         let (spy, script) = ProjectionSpy::scripted(input(vec![0], through(0)), tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Recording::default());
-        (SinkBreaker::main(producer, sink.clone()), sink, script)
+        (
+            SinkBreaker::main(producer, sink.clone(), Arc::default()),
+            sink,
+            script,
+        )
     }
 
     fn input(keys: Vec<i64>, complete: Predicate) -> Tile {

@@ -2676,7 +2676,84 @@ fn cuts_every(runs: Vec<(u128, u128)>, rows: u128) -> Vec<Value> {
 /// handle, so the driver borrows it for one call at a time.
 // shared-state-ok: the driver's handle on a breaker it calls, and in a test the handle a reader's
 // input reads the breaker through; no tile passes between operators through it.
-pub type BreakerHandle = Arc<RwLock<dyn BreakingProducer>>;
+pub type BreakerHandle = Arc<BreakerCell<dyn BreakingProducer>>;
+
+/// The lock a [`BreakerHandle`] holds its breaker in. Every acquisition touches the breaker's
+/// capture in a durable run ([`Capture::touch`]): any call on the breaker may change its record,
+/// whether or not it runs as an operation, so a store's group copies the breaker again at the end
+/// of the store's next borrow. The group's copy itself takes the breaker without touching it
+/// ([`try_write_untouched`](Self::try_write_untouched)).
+///
+/// [`Capture::touch`]: crate::interpreter::durability::Capture::touch
+// shared-state-ok: the lock of a `BreakerHandle`; no tile passes between operators through it.
+pub struct BreakerCell<T: ?Sized> {
+    lock: RwLock<T>,
+}
+
+impl<T> BreakerCell<T> {
+    pub fn new(breaker: T) -> Self {
+        Self {
+            lock: RwLock::new(breaker),
+        }
+    }
+}
+
+impl<T: BreakingProducer + ?Sized> BreakerCell<T> {
+    pub fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, T>> {
+        touched(self.lock.read(), |guard| &**guard)
+    }
+
+    pub fn write(&self) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, T>> {
+        touched(self.lock.write(), |guard| &**guard)
+    }
+
+    pub fn try_write(&self) -> std::sync::TryLockResult<std::sync::RwLockWriteGuard<'_, T>> {
+        try_touched(self.lock.try_write(), |guard| &**guard)
+    }
+
+    /// [`write`](Self::write) without touching the breaker: a durable run's walk, whose visits
+    /// touch what they change (`crate::interpreter::durability`).
+    pub(crate) fn write_untouched(
+        &self,
+    ) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, T>> {
+        self.lock.write()
+    }
+
+    /// [`try_write`](Self::try_write) without touching the breaker: a durable run's copy of it,
+    /// which changes nothing.
+    pub(crate) fn try_write_untouched(
+        &self,
+    ) -> std::sync::TryLockResult<std::sync::RwLockWriteGuard<'_, T>> {
+        self.lock.try_write()
+    }
+}
+
+/// Touch the breaker `guard` holds, poisoned or not.
+fn touched<G, T: BreakingProducer + ?Sized>(
+    guard: std::sync::LockResult<G>,
+    breaker: impl Fn(&G) -> &T,
+) -> std::sync::LockResult<G> {
+    match &guard {
+        Ok(held) => crate::interpreter::durability::touch(breaker(held).base()),
+        Err(poisoned) => crate::interpreter::durability::touch(breaker(poisoned.get_ref()).base()),
+    }
+    guard
+}
+
+/// [`touched`] for a lock taken without waiting.
+fn try_touched<G, T: BreakingProducer + ?Sized>(
+    guard: std::sync::TryLockResult<G>,
+    breaker: impl Fn(&G) -> &T,
+) -> std::sync::TryLockResult<G> {
+    match &guard {
+        Ok(held) => crate::interpreter::durability::touch(breaker(held).base()),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            crate::interpreter::durability::touch(breaker(poisoned.get_ref()).base());
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    guard
+}
 
 /// What the workers did.
 #[cfg(test)]
@@ -2857,11 +2934,36 @@ pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], packa
 fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPackage) {
     let mut pushes = dispatcher.pushes(package.pipeline);
     reach(package.pipeline, &mut |breaker, input| {
+        let operation = begin_operation(breaker);
         if let Some(producer) = package.consume(breaker, input, &mut pushes) {
             pushes.push_final(producer);
         }
+        end_operation(operation, breaker);
     });
     pushes.acknowledge(package);
+}
+
+/// Begin an operation on `breaker` where a durable run captures it
+/// ([`durability::begin`](crate::interpreter::durability::begin)). A sink's breaker captures its
+/// root itself.
+pub(super) fn begin_operation(
+    breaker: &dyn Breaker,
+) -> Option<crate::interpreter::durability::Operation> {
+    crate::interpreter::durability::begin(breaker.as_producer()?)
+}
+
+/// End `operation` on `breaker`, which the caller holds exclusively.
+pub(super) fn end_operation(
+    operation: Option<crate::interpreter::durability::Operation>,
+    breaker: &dyn Breaker,
+) {
+    if let Some(operation) = operation {
+        operation.end(
+            breaker
+                .as_producer()
+                .expect("a captured breaker is a producer"),
+        );
+    }
 }
 
 /// Finish `pipeline`, after checking what a finish rests on.
@@ -2911,7 +3013,9 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
+        let operation = begin_operation(breaker);
         breaker.finish(input, &mut pushes);
+        end_operation(operation, breaker);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
                 "pipeline {p} finishes having pushed all it completed: a region no projection \

@@ -468,13 +468,15 @@ impl TileProducer for ConverseProducer {
         let (mut out, read) = self.invert(input_tile);
         self.remember(read);
         // `release_impl` frees the rows held, the standing keys named, and the input keys
-        // named under every group, so a group can be released while the input still grows. A
-        // row arriving later with a released value would put the group back into a region the
-        // consumer has let go; it is released upstream on the pull that first holds it, since
-        // the release reached `release_impl` before the row arrived.
-        if !self.obsolete_guard().is_empty() {
-            let released = self.obsolete_guard();
-            out.remove_guarded(released);
+        // named under every group, so a group can be released while the input still grows. The
+        // input answers a row of a released group until a release after this read forwards it
+        // upstream. Such a row leaves the answer, as it would from a producer that had reclaimed
+        // it (`cut_held`): marked deleted instead, it would reach the consumer as a release to
+        // make again, one path per row, of a region the consumer has already released. A
+        // recovered converse holds no rows, so it re-reads every row of every released group.
+        if !self.reclaimed_guard().is_empty() {
+            let released = self.reclaimed_guard();
+            out.drop_guarded(released);
         }
         out.restrict_to(&projection, self.tiling());
         // A group is the input rows whose value is its key, and each input key stands beneath
@@ -496,7 +498,7 @@ impl TileProducer for ConverseProducer {
     /// where the output path it stands at is: the rows held now, and a row arriving later
     /// on a later release delivery, once a read identifies which group it joins.
     fn release_impl(&self, _obsolete_guard: TileGuard) {
-        let obsolete_guard = self.obsolete_guard().clone();
+        let obsolete_guard = self.reclaimed_guard().clone();
         if obsolete_guard.is_universal() {
             self.held
                 .lock()
@@ -939,7 +941,7 @@ impl TileProducer for UncurryProducer {
                     None => self.empty_pair.clone(),
                 }
             });
-        result.remove_guarded(self.obsolete_guard());
+        result.remove_guarded(self.reclaimed_guard());
         result.restrict_to(&projection, self.tiling());
         result
     }
@@ -2037,7 +2039,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.reclaimed_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
         // projection whether or not the sides were pulled at more.
@@ -3500,6 +3502,42 @@ mod tests {
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
         assert!(released([1, 3]), "{upstream:?}");
+        assert!(!released([1, 2]) && !released([2, 0]), "{upstream:?}");
+    }
+
+    /// A read answers no row of a group released before it, deleted or live. A recovered converse
+    /// reads the rows of the groups its replayed release names, and a consumer handed such a row
+    /// deleted would release it again by its path. The next release reaches the rows read.
+    #[test]
+    fn a_read_after_a_group_release_answers_none_of_its_rows() {
+        let mut converse = nested_converse();
+        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+        ))));
+        assert!(
+            converse.input.obsolete_guard().is_empty(),
+            "a converse holding no rows forwards nothing of a group: {:?}",
+            converse.input.obsolete_guard()
+        );
+        let out = converse.read_in_pipeline(converse.tiling().universal_guard());
+        assert!(!out.holds_deleted_rows(), "{out:?}");
+        let paths = out.paths_at(CurryLevel::new(2));
+        assert!(
+            paths
+                .iter()
+                .all(|path| path[..2] != [1, 10].map(Value::Int)),
+            "{out:?}"
+        );
+        assert!(
+            paths.contains(&[1, 20, 2].map(Value::Int).to_vec()),
+            "{out:?}"
+        );
+        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::exactly(&[Value::Int(1), Value::Int(10)]),
+        ))));
+        let upstream = converse.input.obsolete_guard();
+        let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::Int));
+        assert!(released([1, 0]) && released([1, 1]), "{upstream:?}");
         assert!(!released([1, 2]) && !released([2, 0]), "{upstream:?}");
     }
 
@@ -5066,7 +5104,7 @@ mod uncurry_projection_tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(projection_guard.clone());
             let mut tile = self.tile.clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.reclaimed_guard().clone());
             tile.restrict_to(&projection_guard.projection(&self.name()), self.tiling());
             tile
         }

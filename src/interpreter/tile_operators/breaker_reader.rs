@@ -1,12 +1,12 @@
 use super::*;
-use crate::interpreter::dispatcher::BreakerHandle;
+use crate::interpreter::dispatcher::{BreakerCell, BreakerHandle};
 use std::sync::PoisonError;
 
 /// Own one breaker subscription in a cell shared by its reader and the execution plan.
 /// The breaker retains only a weak reference to its cell.
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
     let tiling = producer.tiling().clone();
-    let handle: BreakerHandle = Arc::new(RwLock::new(producer));
+    let handle: BreakerHandle = Arc::new(BreakerCell::new(producer));
     handle
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -25,28 +25,52 @@ struct BreakerReader {
     handle: BreakerHandle,
 }
 
+impl BreakerReader {
+    /// Run `f` on the breaker as an operation a durable run captures
+    /// ([`durability::begin`](crate::interpreter::durability::begin)): a pull can change what the
+    /// breaker holds, as a transaction drive emits a row.
+    fn operate<R>(&self, f: impl FnOnce(&dyn BreakingProducer) -> R) -> R {
+        let breaker = self.handle.read().unwrap_or_else(PoisonError::into_inner);
+        let operation = crate::interpreter::durability::begin(&*breaker);
+        let result = f(&*breaker);
+        drop(breaker);
+        if let Some(operation) = operation {
+            operation.end_shared(&self.handle);
+        }
+        result
+    }
+}
+
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
     fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.operate(|breaker| breaker.get(guard))
     }
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.operate(|breaker| breaker.get(guard))
     }
+    /// A release to a gated breaker is the issuer's, and the gate holds it. A release to a breaker
+    /// with no gate reclaims at once, and what the breaker releases in turn is its own.
     fn release_impl(&self, guard: TileGuard) {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(guard);
+        let breaker = self.handle.read().unwrap_or_else(PoisonError::into_inner);
+        if breaker.base().release_gate.is_some() {
+            breaker.release(guard);
+            return;
+        }
+        drop(breaker);
+        self.operate(|breaker| breaker.release(guard));
+    }
+    fn reader_released(&self, released: &TileGuard) {
+        self.operate(|breaker| breaker.reader_released(released));
+    }
+    fn acknowledge(&self, acknowledged: &TileGuard) {
+        self.operate(|breaker| breaker.acknowledge(acknowledged));
+    }
+    fn shared_breaker(&self) -> Option<BreakerHandle> {
+        Some(self.handle.clone())
     }
     fn restates(&self) -> Restates {
         self.handle

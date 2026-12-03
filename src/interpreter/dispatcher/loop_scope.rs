@@ -549,7 +549,21 @@ impl Body {
         matches!(offered.intake, ScopeInput::Parent(_))
     }
 
+    /// Mark this scope a nested loop's, whose rows come from the loop around it, over `input`.
+    ///
+    /// Each run plans a new body, whose record of what the drive's source delivered
+    /// ([`ParentRows::ready`]) starts with what was offered before. It also starts with what the
+    /// drive has released of its source: the source delivered that region before the drive
+    /// released it, and no push delivers it again. A run restored from checkpoints
+    /// (`docs/durability.md`, "Checkpoints") holds the drive's releases and no record of the pushes
+    /// before them. After a crash inside a round of the loop around, that loop gives the round's
+    /// row again, and only this starting record makes the row ready.
     pub(super) fn take_rows_from_outer(&mut self, input: Tiling) {
+        let mut released = None;
+        self.reach(self.driver, &mut |breaker, at| {
+            released = Some(breaker.input_released(at));
+        });
+        let released = released.expect("a nested loop has a drive");
         let mut offered = self.offers.lock().unwrap_or_else(PoisonError::into_inner);
         let ScopeInput::Ordinary {
             pending: delivered, ..
@@ -557,11 +571,20 @@ impl Body {
         else {
             unreachable!("a nested scope is attached once")
         };
+        let delivered = delivered.take();
         offered.intake = ScopeInput::Parent(Box::new(ParentRows {
-            input,
+            input: input.clone(),
             held: None,
-            delivered: delivered.take(),
+            delivered,
         }));
+        if released.is_empty() {
+            return;
+        }
+        let region = Projection::of(&released)
+            .unwrap_or_else(|why| panic!("a drive's release names rows of its source: {why}"));
+        if let Some(delivered) = pushed_guard(&region, &input) {
+            offered.offer(delivered);
+        }
     }
 
     /// Close the scope's pipeline once every pipeline it reads has finished and everything
@@ -874,16 +897,20 @@ impl InductionStoreProducer {
         self.final_guard().is_universal()
     }
 
-    /// The path of the position the drive emits next, which the next round runs: the next its
-    /// source delivers. `None` once the source delivers no more.
+    /// The path of the position the next round runs: the position the drive has emitted past the
+    /// store's decided path, where there is one, as in a run recovered from copies taken between
+    /// the drive's emit and the store's step; otherwise the next position the source delivers.
+    /// `None` once the source delivers no more.
     fn next_round_position(&mut self) -> Option<Vec<Value>> {
         let drive = self.drive();
+        let decided = self.decided_through();
         let mut next = None;
         self.reach_local(drive, &mut |breaker, _| {
-            next = breaker
-                .as_producer()
-                .and_then(|producer| producer.next_position())
-                .flatten();
+            next = breaker.as_producer().and_then(|producer| {
+                producer
+                    .emitted_undecided(decided.as_ref())
+                    .or_else(|| producer.next_position().flatten())
+            });
         });
         next
     }
@@ -962,8 +989,9 @@ impl InductionStoreProducer {
         let drive = self.drive();
         self.reach_local(drive, &mut |breaker, input| {
             let none = breaker.input_tiling(input).empty_guard();
-
+            let operation = begin_operation(breaker);
             breaker.consume_impl(input, none);
+            end_operation(operation, breaker);
         });
     }
 
@@ -1880,7 +1908,7 @@ mod tests {
         memo.base_mut().downstream = Some(Arc::new(OfferRows(
             induction(&compiled.scope).body_mut().offers.clone(),
         )));
-        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
+        let handle: BreakerHandle = Arc::new(BreakerCell::new(memo));
         let workers = compiled
             .execution
             .worker_pool(&mut compiled.dispatcher, 2, |p| {
