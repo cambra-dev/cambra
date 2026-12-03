@@ -3611,7 +3611,7 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
 /// The keys a block reads and writes: each of `txn_mut_vars` whose read or write `footprint`,
 /// the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"),
 /// each in name order until `run` orders them as declared. A top in it holds every key it holds
-/// of its family, `WriteTxn(*)` every key and `WriteTxn(inv::*)` each of `inv`'s.
+/// of its family, `WriteCell(*)` every key and `WriteCell(inv::*)` each of `inv`'s.
 ///
 /// A key the block writes joins the read set where the block reads it, which its type may not
 /// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared

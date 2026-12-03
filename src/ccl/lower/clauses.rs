@@ -49,7 +49,7 @@ enum Lowered<T> {
     /// `_`.
     Hole,
     /// A top: `Effect` or `Context`, every capability of the clause's direction, or a family's,
-    /// `Write(*)`, or a run's, `WriteTxn(inv::*)`.
+    /// `Write(*)`, or a run's, `WriteCell(inv::*)`.
     Every(Every),
 }
 
@@ -438,10 +438,10 @@ fn is_every(arg: &Spanned<ChlExpr>) -> bool {
 }
 
 /// The capabilities that take a variable, a run's state or a raised type, and so a list of them.
-const LISTED: [&str; 6] = ["Read", "ReadTxn", "Write", "WriteTxn", "Append", "Raise"];
+const LISTED: [&str; 6] = ["Read", "ReadCell", "Write", "WriteCell", "Append", "Raise"];
 
-/// `item`, one item for each capability its list names: `WriteTxn(stock, orders)` is
-/// `WriteTxn(stock)` and `WriteTxn(orders)`, each written at its argument
+/// `item`, one item for each capability its list names: `WriteCell(stock, orders)` is
+/// `WriteCell(stock)` and `WriteCell(orders)`, each written at its argument
 /// (`docs/chl-spec.md`, "Writing requirements and effects"). An argument `_`, which in a clause
 /// is a hole, is an error, since a top is written `*`.
 fn listed(item: &Spanned<TraitType>) -> Result<Vec<Spanned<TraitType>>, LoweringError> {
@@ -554,7 +554,7 @@ fn capabilities(
 }
 
 /// The first item of the clauses `requires` and `causes` that names a variable, with its span:
-/// `WriteTxn(s)` in `causes RunTransaction, WriteTxn(s)`.
+/// `WriteCell(s)` in `causes RunTransaction, WriteCell(s)`.
 pub(super) fn item_naming_a_variable(
     requires: &Clause<ChlRequirement>,
     causes: &Clause<TraitType>,
@@ -658,16 +658,16 @@ fn context_requirement(
         ("_", []) => Ok(Lowered::Hole),
         ("Context", []) => Ok(Lowered::Every(Every::of_direction(false))),
         ("Read", [x]) if is_every(x) => Ok(Lowered::Every(Family::Read.top())),
-        ("ReadTxn", [x]) if is_every(x) => Ok(Lowered::Every(Family::ReadTxn.top())),
-        ("ReadTxn", [x]) if let Some(owner) = owner(x, ctx)? => {
+        ("ReadCell", [x]) if is_every(x) => Ok(Lowered::Every(Family::ReadTxn.top())),
+        ("ReadCell", [x]) if let Some(owner) = owner(x, ctx)? => {
             Ok(Lowered::Every(Family::ReadTxn.owned_top(owner)))
         }
         ("ObserveWorld", []) => Ok(Lowered::Capability(Requirement::observe_world())),
         ("Read", [x]) => Ok(Lowered::Capability(Requirement::read(variable(
             x, "Read", ctx,
         )?))),
-        ("ReadTxn", [x]) => Ok(Lowered::Capability(Requirement::read_txn(variable(
-            x, "ReadTxn", ctx,
+        ("ReadCell", [x]) => Ok(Lowered::Capability(Requirement::read_txn(variable(
+            x, "ReadCell", ctx,
         )?))),
         ("Transaction", []) => Ok(Lowered::Capability(Requirement::transaction())),
         ("Transaction", _) => Err(LoweringError::unsupported(
@@ -695,8 +695,8 @@ fn effect(
         ("_", []) => Ok(Lowered::Hole),
         ("Effect", []) => Ok(Lowered::Every(Every::of_direction(true))),
         ("Write", [x]) if is_every(x) => Ok(Lowered::Every(Family::Write.top())),
-        ("WriteTxn", [x]) if is_every(x) => Ok(Lowered::Every(Family::WriteTxn.top())),
-        ("WriteTxn", [x]) if let Some(owner) = owner(x, ctx)? => {
+        ("WriteCell", [x]) if is_every(x) => Ok(Lowered::Every(Family::WriteTxn.top())),
+        ("WriteCell", [x]) if let Some(owner) = owner(x, ctx)? => {
             Ok(Lowered::Every(Family::WriteTxn.owned_top(owner)))
         }
         ("Append", [f]) if is_every(f) => Ok(Lowered::Every(Family::Append.top())),
@@ -704,8 +704,10 @@ fn effect(
         ("Write", [x]) => Ok(Lowered::Capability(Effect::Write(variable(
             x, "Write", ctx,
         )?))),
-        ("WriteTxn", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(variable(
-            x, "WriteTxn", ctx,
+        ("WriteCell", [x]) => Ok(Lowered::Capability(Effect::WriteTxn(variable(
+            x,
+            "WriteCell",
+            ctx,
         )?))),
         ("Append", [f]) => Ok(Lowered::Capability(Effect::Append(variable(
             f, "Append", ctx,
@@ -719,16 +721,16 @@ fn effect(
             lower_type_expr(t, ctx)?,
         )))),
         (
-            "Write" | "WriteTxn" | "Append" | "RunTransaction" | "AffectWorld" | "Raise" | "Effect"
-            | "_",
+            "Write" | "WriteCell" | "Append" | "RunTransaction" | "AffectWorld" | "Raise"
+            | "Effect" | "_",
             _,
         ) => Err(arity(item.span, &ty.name)),
         (name, _) => Err(LoweringError::unsupported(
             ty.name_span,
             format!(
-                "`{name}` is not an effect; a `causes` clause lists `Write(x)`, `WriteTxn(x)`, \
+                "`{name}` is not an effect; a `causes` clause lists `Write(x)`, `WriteCell(x)`, \
                  `Append(f)`, `RunTransaction`, `AffectWorld`, `Raise(T)`, the tops `Effect`, \
-                 `Write(*)`, `WriteTxn(*)`, `Append(*)` and `Raise(*)`, `_`, and a type \
+                 `Write(*)`, `WriteCell(*)`, `Append(*)` and `Raise(*)`, `_`, and a type \
                  parameter bounded by `Effect`"
             ),
         )),

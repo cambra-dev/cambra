@@ -147,7 +147,7 @@ Place variables share these rules:
 - **A place type nests in nothing.** A place holds a value, which may be nested to any depth. No
   type places a `Mut` in a cell, a feed in a `Mut`, or a cell in a record. A function that writes
   or appends to a place carries that place, so no function type in a place's value type causes
-  `Write`, `WriteTxn` or `Append`.
+  `Write`, `WriteCell` or `Append`.
 - **Using a place variable as a value copies its value at the reader's position.** A `Mut` gives its
   value at that point in the program. A cell gives its content at the reading transaction's version.
   A deferred collection gives its final value wherever the read stands. Assignment, return, storing
@@ -1427,7 +1427,7 @@ those bounds keep other modules' plans ([Reloads that widen
 footprints](#reloads-that-widen-footprints)).
 
 A `Ref` that crosses a module boundary has an abstract site kind. Its effects name the run's cells
-as a whole. The effects stack writes this `WriteTxn(inv::*)`, a glob over the run's variables.
+as a whole. The clause `WriteCell(inv::*)` covers the run's cells.
 That is not a place expression, and in this design `*` is the dereference of a `Ref`.
 
 ## Garbage collection

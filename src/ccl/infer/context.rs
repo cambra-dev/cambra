@@ -496,7 +496,7 @@ struct CapabilityFrame {
 #[derive(Debug, Clone)]
 struct PlaceBinding {
     /// A transactional mutable variable, or a parameter passed one: reading or writing it
-    /// requires `Transaction`, and its capabilities are `ReadTxn` and `WriteTxn`.
+    /// requires `Transaction`, and its capabilities are `ReadCell` and `WriteCell`.
     transactional: bool,
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
     /// variable.
@@ -612,7 +612,7 @@ struct OrderedLoop {
 /// Whether what `var` collects, a loop body's capabilities, makes its iterations interact: a write
 /// to an induction variable not among `declared`, the ones the body declares, outlives the
 /// iteration, and so does an exception, which a `try` in the body would have stopped before it
-/// reached `var` (`docs/chl-spec.md`, "Ordered loops"). `WriteTxn(x)` orders nothing:
+/// reached `var` (`docs/chl-spec.md`, "Ordered loops"). `WriteCell(x)` orders nothing:
 /// the run's transactions commit in commit order, whatever position the iteration has.
 fn iterations_interact(
     solver: &mut Solver,
@@ -1867,8 +1867,8 @@ impl InferCtx {
         }
     }
 
-    /// `item`, a read or a write of a variable, as the capability of its family: `ReadTxn(x)`
-    /// and `WriteTxn(x)` for a transactional `x`, whose history belongs to the run rather than
+    /// `item`, a read or a write of a variable, as the capability of its family: `ReadCell(x)`
+    /// and `WriteCell(x)` for a transactional `x`, whose history belongs to the run rather than
     /// to a scope (`docs/chl-spec.md`, "Discharging requirements and effects").
     fn of_family(&self, item: Capability) -> Capability {
         let transactional = item

@@ -2162,12 +2162,12 @@ fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
 }
 
 /// A block mentions what its type states, a write a function's clause declares and its body
-/// does not perform included, and a top `WriteTxn(*)` holds every variable: either puts the
+/// does not perform included, and a top `WriteCell(*)` holds every variable: either puts the
 /// block in a store with what it names, though no statement of it writes there
 /// (`docs/chl-spec.md`, "Discharging requirements and effects").
 #[rstest]
-#[case::a_declared_write("causes WriteTxn(b)")]
-#[case::a_top("causes only WriteTxn(*)")]
+#[case::a_declared_write("causes WriteCell(b)")]
+#[case::a_top("causes only WriteCell(*)")]
 #[timeout(Duration::from_secs(10))]
 fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     let code = indoc! {r#"
@@ -3323,7 +3323,7 @@ fn transaction_handle_binding_rejected() {
 "#}, 95)]
 #[case::a_top_clause(indoc! {r#"
     stock: Cell(Int) := 100
-    def take(n: Int) => Int causes only WriteTxn(*):
+    def take(n: Int) => Int causes only WriteCell(*):
         stock := stock - n
         n
     with begin():
