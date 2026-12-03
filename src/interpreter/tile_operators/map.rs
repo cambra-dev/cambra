@@ -516,13 +516,9 @@ impl MapResultProducer {
         // before it is read.
         let keys = input_tile.values_at(self.level);
         if f_tiling.is_data_function()
-            && matches!(keys, Tile::Record { .. })
-            && !keys.is_complete_column()
+            && let Some(ready) = crate::interpreter::TileRows::new(keys).whole_value_selection()
         {
-            let ready: Vec<_> = (0..keys.rows()).map(|row| keys.has_value_at(row)).collect();
-            if ready.contains(&false) {
-                retain_readable_arguments(&mut input_tile, self.level, &ready);
-            }
+            retain_readable_arguments(&mut input_tile, self.level, &ready);
         }
         let function_guard = match projection {
             Projection::Keys { .. } if self.projection_reaches_function() => {
@@ -2106,6 +2102,77 @@ mod tests {
             assert!(domain_predicate.contains(&Value::UInt(8)));
             assert!(!domain_predicate.contains(&Value::UInt(9)));
         }
+    }
+
+    #[test]
+    fn lookup_of_a_tagged_record_keeps_the_complete_keys_outer_position() {
+        use crate::ccl::{FieldKey, TagMap};
+        use crate::interpreter::UnionArm;
+        let int = Extent::Base(BaseType::Int);
+        let uint = Extent::Base(BaseType::UInt);
+        let tag = FieldKey::Name("Sale".into());
+        let record =
+            Extent::Record([("sku".into(), int.clone()), ("qty".into(), int.clone())].into());
+        let key_extent = Extent::Union(TagMap::from_arms(vec![(tag.clone(), record)]));
+        let tagged = |rows, tile| {
+            Tile::Union(TagMap::from_arms(vec![(
+                tag.clone(),
+                UnionArm::new(rows, tile),
+            )]))
+        };
+        let keys = tagged(
+            vec![0, 1],
+            Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![3])),
+                ]
+                .into(),
+                absent: [("qty".into(), [0].into_iter().collect())].into(),
+            },
+        );
+        let held = tagged(
+            vec![0],
+            Tile::record(
+                [
+                    ("sku".into(), Tile::from_ints(vec![16])),
+                    ("qty".into(), Tile::from_ints(vec![3])),
+                ]
+                .into(),
+            ),
+        );
+        let answer = read_test_map(
+            Tile::data_function(
+                Tile::from_uints(vec![8, 9]),
+                Box::new(keys),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(uint.clone(), Tiling::cells(key_extent.clone())),
+            Tile::data_function(
+                held,
+                Box::new(Tile::from_ints(vec![42])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(key_extent, Tiling::cells(int.clone())),
+            &Tiling::data_function(uint, Tiling::cells(int)),
+            1,
+        );
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = answer
+        else {
+            panic!("expected a keyed lookup")
+        };
+        assert_eq!(
+            (*domain, *codomain),
+            (Tile::from_uints(vec![9]), Tile::from_ints(vec![42]))
+        );
+        assert!(domain_predicate.contains(&Value::UInt(8)));
     }
 
     #[test]

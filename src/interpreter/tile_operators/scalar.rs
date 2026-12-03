@@ -371,17 +371,30 @@ impl TileProducer for VariantWrapProducer {
             .expect("the wrapped arm exists")
             .is_cell_layout()
         {
+            let payload = tile.values_at(self.level);
+            let payload_rows = payload.rows();
+            let held = crate::interpreter::TileRows::new(payload).whole_value_selection();
             match self.level.enclosing() {
                 None if !tile.is_terminal() || self.obsolete_guard().is_universal() => {
                     return self.tiling().empty_tile();
                 }
-                None => {}
+                None => {
+                    if let Some(held) = held {
+                        tile.retain_rows(&held);
+                    }
+                }
                 Some(rows) => {
                     let complete = tile.completion_at(rows);
                     let paths = tile.paths_at(rows);
-                    let whole = (0..paths.len())
-                        .map(|key| complete.contains_path(&paths[key]))
-                        .collect::<Vec<bool>>();
+                    let whole = paths
+                        .iter()
+                        .enumerate()
+                        .map(|(row, path)| {
+                            row < payload_rows
+                                && held.as_ref().is_none_or(|mask| mask[row])
+                                && complete.contains_path(path)
+                        })
+                        .collect::<Vec<_>>();
                     tile.values_at_mut(rows).retain_keys(&whole);
                 }
             }
@@ -1586,6 +1599,66 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         )
+    }
+
+    #[test]
+    fn materialized_wrap_keeps_only_readable_payloads_and_preserves_settlement() {
+        let tag = FieldKey::Name("Sale".into());
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
+        let input_tiling =
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![8, 9]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![3])),
+                ]
+                .into(),
+                absent: [("qty".into(), [0].into_iter().collect())].into(),
+            }),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let op = Arc::new(VariantWrap::new_at(
+            Arc::new(FixedOp {
+                tile,
+                tiling: input_tiling,
+            }),
+            tag.clone(),
+            TagMap::from_arms(vec![(tag.clone(), record)]),
+            CurryLevel::new(1),
+        ));
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = reader.get(op.tiling().universal_guard())
+        else {
+            panic!("expected keyed variant rows")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![9]));
+        assert_eq!(
+            codomain.value_at(0),
+            Some(Value::Union {
+                tag,
+                inner: Box::new(Value::Record(
+                    [
+                        ("sku".into(), Value::Int(16)),
+                        ("qty".into(), Value::Int(3))
+                    ]
+                    .into()
+                ))
+            })
+        );
+        assert!(domain_predicate.contains(&Value::UInt(8)));
     }
 
     /// **A collection payload is wrapped as it arrives.** The arm holds it as a level, so the
