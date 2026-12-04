@@ -308,8 +308,11 @@ starts with `sequential`.
 - **Where a `Sequential` holds, `Concurrency` is `sequential`.** Only the top level,
   `with concurrency::unlimited():` and `with concurrency::limit(𝑛):` give `concurrent`, and none of
   them leaves a `Sequential` in its body. So `requires Concurrency, Sequential` means the same as
-  `requires Sequential`. A std function that requires `Concurrency` and applies a step to each
-  element of a collection requires both, and orders the steps.
+  `requires Sequential`, and an author has no reason to write both. The pair appears when a call
+  sets a clause variable. A function that requires `Concurrency` and calls a parameter
+  `f: (𝐴 => 𝐵 requires 𝑅)` requires `Concurrency, 𝑅`. A call that passes a step for `f` sets `𝑅`
+  to `Sequential`. That call runs where `Concurrency` is `sequential`, so the function calls the
+  step in order.
 - **`Sequential` does not set the order of statements.** A function body is sequential whether or
   not the function requires `Sequential`. An inferred `Sequential` can cause an error at a
   concurrent context, and changes nothing else.
