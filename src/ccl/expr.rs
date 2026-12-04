@@ -1372,6 +1372,8 @@ pub enum OccurrenceOf<'a> {
     Label(&'a RecordEntry),
     /// A field named by a place projection.
     Projection(&'a ProjKey),
+    /// The dereference at the root of a reference place.
+    Dereference,
     /// A variant constructor's tag.
     Tag {
         tag: &'a Label,
@@ -2849,7 +2851,7 @@ impl TypedExpr {
                 f(right.as_ref());
             }
             TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_ref()),
-            TypedExprNode::Borrow(place) => place.indices().for_each(f),
+            TypedExprNode::Borrow(place) => place.operands().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_ref()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_ref()),
             TypedExprNode::Let {
@@ -2930,7 +2932,7 @@ impl TypedExpr {
             // write evaluates, so every walk has to reach it or its nodes go
             // unvisited by uniquify, substitution, and the provenance fold.
             TypedExprNode::MutWrite { place, value } => {
-                for key in place.indices() {
+                for key in place.operands() {
                     f(key);
                 }
                 f(value.as_ref());
@@ -3072,7 +3074,7 @@ impl TypedExpr {
                 f(right.as_mut());
             }
             TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_mut()),
-            TypedExprNode::Borrow(place) => place.indices_mut().for_each(f),
+            TypedExprNode::Borrow(place) => place.operands_mut().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_mut()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_mut()),
             TypedExprNode::Let {
@@ -3150,7 +3152,7 @@ impl TypedExpr {
                 f(value.as_mut())
             }
             TypedExprNode::MutWrite { place, value } => {
-                for key in place.indices_mut() {
+                for key in place.operands_mut() {
                     f(key);
                 }
                 f(value.as_mut());
@@ -3271,7 +3273,11 @@ impl TypedExpr {
                 ..
             } => f(name_occurrence, OccurrenceOf::Use(name)),
             TypedExprNode::MutWrite { place, .. } | TypedExprNode::Borrow(place) => {
-                f(&place.occurrence, OccurrenceOf::Use(&place.root));
+                if let Some(name) = place.binding() {
+                    f(&place.occurrence, OccurrenceOf::Use(name));
+                } else {
+                    f(&place.occurrence, OccurrenceOf::Dereference);
+                }
                 for step in &place.path {
                     if let crate::ccl::place::Projection::Field { key, occurrence } = step {
                         f(occurrence, OccurrenceOf::Projection(key));

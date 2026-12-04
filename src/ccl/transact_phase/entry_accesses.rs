@@ -450,13 +450,13 @@ impl Captures {
     fn writes(&mut self, block: &mut Expr, name: &Name, base: &BaseType) -> Option<Vec<Expr>> {
         let mut writes = HashSet::new();
         visit_all(block, &mut |term| {
-            if matches!(&term.node, Node::MutWrite { place, .. } if &place.root == name) {
+            if matches!(&term.node, Node::MutWrite { place, .. } if place.binding_name() == name) {
                 writes.insert(term.node_id());
             }
         });
         let mut captures = Vec::new();
         spine_writes(block, &mut |id, place| {
-            if &place.root == name
+            if place.binding() == Some(name)
                 && let Some(key) = entry_key(place)
                 && scalar_key(&key.ty, base)
                 && (keeps(key) || matches!(key.node, Node::Lit(_) | Node::Var(_)))

@@ -2831,7 +2831,7 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 bound.pop();
             }
             TypedExprNode::MutWrite { place, value } => {
-                for key in place.indices() {
+                for key in place.operands() {
                     rec(key, bound, out);
                 }
                 rec(value, bound, out);

@@ -86,6 +86,25 @@ fn an_inner_transactional_writer_does_not_change_its_shadowed_value_parameter() 
     );
 }
 
+/// The nested writer's reference capability is restated at the specialized argument
+/// before indirect writes become named-cell writes.
+#[test]
+fn an_inner_reference_writer_does_not_change_its_shadowed_value_parameter() {
+    check_scalar(
+        indoc! {r#"
+            def outer(value, counter: Ref(Int)):
+                def write(value: Ref(Int)):
+                    with begin():
+                        *value := *value + 1
+                write(counter)
+                value
+            counter: Cell(Int) := 7
+            outer(10, ref(counter)) + await_final(counter)
+        "#},
+        Value::Int(18),
+    );
+}
+
 #[rstest]
 #[case::effect_top("() => Int causes Effect")]
 #[case::write_top("() => Int causes Write(*)")]
@@ -239,6 +258,16 @@ fn iteration_of_a_feed_argument_reads_its_collection() {
                 counter += value
         bump(7)
     fill()
+    await_final(counter)
+"#}, 7)]
+#[case::a_scoped_writer_captures_a_reference(indoc! {r#"
+    def fill(counter: Ref(Int)):
+        def bump(value: Int):
+            with begin():
+                *counter += value
+        bump(7)
+    counter: Cell(Int) := 0
+    fill(ref(counter))
     await_final(counter)
 "#}, 7)]
 #[case::a_forwarding_parameter_infers_borrowing(indoc! {r#"

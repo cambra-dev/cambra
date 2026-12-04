@@ -477,6 +477,24 @@ impl Footprint {
         }
     }
 
+    /// Restate the address type of a reference selector at its actual argument.
+    pub(crate) fn with_reference_addresses(
+        &self,
+        address_at: &impl Fn(&Name) -> Option<Type>,
+    ) -> Self {
+        let mut region = self.clone();
+        if let FootprintRoot::Cell {
+            addresses,
+            key: Some(EvaluatedKey::Value(name)),
+            ..
+        } = &mut region.root
+            && let Some(actual) = address_at(name)
+        {
+            **addresses = actual;
+        }
+        region
+    }
+
     pub(crate) fn has_wildcard(&self) -> bool {
         matches!(
             self.root,
@@ -778,14 +796,47 @@ pub enum Projection {
     Index(Box<Expr>),
 }
 
-/// A place is a declaration and a path from it. An empty path denotes the whole place.
-/// Index terms are ordinary value expressions evaluated in path order.
+/// A place starts at a named storage binding or at the cell addressed by a Ref.
+#[derive(Debug, PartialEq)]
+pub enum PlaceRoot {
+    Binding(Name),
+    Reference {
+        operand: Box<Expr>,
+        decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+    },
+}
+
+impl Duplicate for PlaceRoot {
+    fn copied(&self, ids: Ids) -> Self {
+        match self {
+            Self::Binding(name) => Self::Binding(name.clone()),
+            Self::Reference { operand, decl } => Self::Reference {
+                operand: operand.copied(ids),
+                decl: decl.clone(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for PlaceRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Binding(name) => write!(f, "{name}"),
+            Self::Reference { operand, .. } => {
+                write!(f, "(*{})", crate::ccl::symbolic::symbolic(operand))
+            }
+        }
+    }
+}
+
+/// A place is a root and a path from it. The reference operand, if present, and
+/// index operands are ordinary value expressions evaluated in path order.
 #[derive(Debug, PartialEq)]
 pub struct Place {
-    pub root: Name,
+    pub root: PlaceRoot,
     pub occurrence: Occurrence,
     pub path: Vec<Projection>,
-    /// Type of the root when the loan selects a field or lends a cell's content.
+    /// Storage type of a projected binding loan, or the type of a reference operand.
     pub root_ty: Option<Box<Type>>,
 }
 
@@ -804,7 +855,7 @@ impl Duplicate for Projection {
 impl Duplicate for Place {
     fn copied(&self, ids: Ids) -> Self {
         Self {
-            root: self.root.clone(),
+            root: self.root.copied(ids),
             occurrence: self.occurrence.copied(ids),
             path: self.path.copied(ids),
             root_ty: self.root_ty.clone(),
@@ -815,18 +866,101 @@ impl Duplicate for Place {
 impl Place {
     pub fn whole(root: impl Into<Name>, occurrence: Occurrence) -> Self {
         Self {
-            root: root.into(),
+            root: PlaceRoot::Binding(root.into()),
             occurrence,
             path: Vec::new(),
             root_ty: None,
         }
     }
 
+    pub fn reference(
+        operand: Expr,
+        decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+        occurrence: Occurrence,
+    ) -> Self {
+        Self {
+            root: PlaceRoot::Reference {
+                operand: Box::new(operand),
+                decl,
+            },
+            occurrence,
+            path: Vec::new(),
+            root_ty: None,
+        }
+    }
+
+    pub fn binding(&self) -> Option<&Name> {
+        match &self.root {
+            PlaceRoot::Binding(name) => Some(name),
+            PlaceRoot::Reference { .. } => None,
+        }
+    }
+
+    /// The binding at a phase where reference places have been resolved.
+    pub(crate) fn binding_name(&self) -> &Name {
+        self.binding()
+            .expect("reference place must be resolved to a binding")
+    }
+
+    pub(crate) fn binding_mut(&mut self) -> Option<&mut Name> {
+        match &mut self.root {
+            PlaceRoot::Binding(name) => Some(name),
+            PlaceRoot::Reference { .. } => None,
+        }
+    }
+
+    pub(crate) fn reference_types(&self) -> Option<(&Type, &Type, &Type)> {
+        let PlaceRoot::Reference { decl, .. } = &self.root else {
+            return None;
+        };
+        let Type::Nominal(found, args) = self.root_ty.as_deref()?.peel_refinements() else {
+            return None;
+        };
+        if found != decl {
+            return None;
+        }
+        let [value, realm, addresses] = args.as_slice() else {
+            return None;
+        };
+        Some((value, realm, addresses))
+    }
+
+    pub fn operands(&self) -> impl Iterator<Item = &Expr> {
+        let operand = match &self.root {
+            PlaceRoot::Reference { operand, .. } => Some(operand.as_ref()),
+            PlaceRoot::Binding(_) => None,
+        };
+        operand.into_iter().chain(self.indices())
+    }
+
+    pub fn operands_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let operand = match &mut self.root {
+            PlaceRoot::Reference { operand, .. } => Some(operand.as_mut()),
+            PlaceRoot::Binding(_) => None,
+        };
+        operand
+            .into_iter()
+            .chain(self.path.iter_mut().filter_map(|step| match step {
+                Projection::Index(key) => Some(key.as_mut()),
+                Projection::Field { .. } => None,
+            }))
+    }
+
     /// The region named by the place's evaluated index operands. An operand that is
     /// neither a literal nor a value name ranges over the collection.
     pub fn footprint(&self) -> Footprint {
         Footprint {
-            root: self.root.clone().into(),
+            root: match &self.root {
+                PlaceRoot::Binding(name) => name.clone().into(),
+                PlaceRoot::Reference { operand, .. } => {
+                    let (_, _, addresses) = self.reference_types().expect("typed reference place");
+                    FootprintRoot::Cell {
+                        binding: None,
+                        addresses: Box::new(addresses.clone()),
+                        key: EvaluatedKey::of(operand),
+                    }
+                }
+            },
             path: self
                 .path
                 .iter()
@@ -842,13 +976,15 @@ impl Place {
         self.path.is_empty()
     }
 
-    /// A whole-place loan is a reference to the lent declaration. A projected loan
-    /// is read by applying its projections to the root's current value.
+    /// Read the lent place's content. Substitution restores a named storage type or
+    /// reads through the reference operand, then follows the projected path.
     pub(crate) fn read_term(&self, ty: &Type, ids: Ids) -> Expr {
-        if self.is_whole() {
+        if self.is_whole()
+            && let Some(name) = self.binding()
+        {
             return Expr::preserve(
                 ids.of_copy(self.occurrence.id()),
-                TypedExprNode::Var(self.root.clone()),
+                TypedExprNode::Var(name.clone()),
             )
             .with_ty(self.root_ty.as_deref().unwrap_or(ty).clone());
         }
@@ -861,14 +997,21 @@ impl Place {
             .root_ty
             .as_deref()
             .expect("a typed projected loan carries its root type");
-        self.read_path(Expr::var(&self.root).with_ty(root_ty.clone()), |key| {
-            key.copied(ids)
-        })
+        let root = match &self.root {
+            PlaceRoot::Binding(name) => Expr::var(name).with_ty(root_ty.clone()),
+            PlaceRoot::Reference { operand, decl } => {
+                let (value, _, _) = self.reference_types().expect("typed reference place");
+                let deref = Expr::builtin(crate::ccl::Builtin::CellDeref(decl.clone()))
+                    .with_ty(Type::fun(root_ty.clone(), value.clone()));
+                Expr::apply(operand.as_ref().copied(ids), deref).with_ty(value.clone())
+            }
+        };
+        self.read_path(root, |key| key.copied(ids))
     }
 
     /// Prefix the place lent by the caller to a path from the callee's parameter.
     pub(crate) fn prefix_with(&mut self, prefix: &Place, ids: Ids) {
-        self.root = prefix.root.clone();
+        self.root = prefix.root.copied(ids);
         self.root_ty = prefix.root_ty.clone();
         let mut path = prefix.path.copied(ids);
         path.append(&mut self.path);
@@ -1001,7 +1144,7 @@ pub(crate) fn resolve_borrow_bindings(expr: &mut Expr) {
         && binding.annotation_ty().unwrap_or(&binding.ty).is_place()
     {
         let root = match &bound_expr.node {
-            TypedExprNode::Borrow(place) if place.is_whole() => Some(&place.root),
+            TypedExprNode::Borrow(place) if place.is_whole() => place.binding(),
             TypedExprNode::Var(root) => Some(root),
             _ => None,
         };

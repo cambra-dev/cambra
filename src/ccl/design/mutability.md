@@ -132,11 +132,13 @@ records whether a source parameter receives a value or a temporary borrow. Lower
 borrow from writes, contributions or forwarding with `&`; an explicit place annotation also
 asserts borrowing. A caller cannot change a value parameter's mode by passing `&x`.
 
-`Borrow` and `MutWrite` carry the same `Place` representation: a declaration name and occurrence,
-followed by field and index projections. Its root is a reference to the declaration without
-an expression read. Each index expression is evaluated as a value; it does not infer a borrow
-of a parameter it names. `await_final` also names
-its place directly because it reduces a complete mutable history. Every source function result
+`Borrow` and `MutWrite` carry the same `Place` representation: a root and a path of fields
+and indices. A binding root names its storage without reading the content. A reference root
+evaluates a Ref value and projects that cell's content. A-normalization names the reference
+operand before the indices, and a compound assignment shares these operands with its read.
+The reference and index operands are value reads, not borrows of the parameters they name.
+`await_final` names its cell directly because it reduces a complete mutable history. Every
+source function result
 reads a value, including a bare final place name. No tail walk rejects that read as an escape.
 
 Inlining consumes each `Borrow` when substituting the argument into its named parameter.
@@ -369,19 +371,31 @@ The anonymous parameters carry the site types through the enclosing nominal valu
 site sets join where the values join. Forming a reference requires no snapshot.
 
 The parser expands `r->f` to a dereference followed by a field projection, moving a borrow
-marker to the dereferenced place. Lowering resolves `*ref(x)` directly to the place for `x`.
-Its reads, writes, projections and borrows use the footprints and realm requirements of a path
-written from `x`. A read through any other reference lowers to `CellDeref`. Inference records
+marker to the dereferenced place. Lowering resolves `*ref(x)` of a `Cell` directly to the
+place for `x`. Its reads, writes, projections and borrows use the footprints and realm
+requirements of a path written from `x`. A read through a reference value lowers to
+`CellDeref`. Inference records
 `Transaction(R)` and a read requirement rooted at the reference's address type and evaluated
 key. Its uses select from it as they do from a named cell read
 ([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)).
+A write or borrow uses a reference-rooted `Place` with the same address type and key.
+The ordinary path checker types its projections against the content type; a loan has the
+same `Mut(V)` type as a loan of a named cell. The type of the Ref operand names the realm,
+which the place's transaction requirement records. Read and write capabilities use the
+transactional family for a reference root, including after substitution of a lent path.
+Overlap checks use reference site sets, keys and projected paths. The shared SMT encoder
+compares reference addresses as structural variants: a guard such as `r != s` establishes
+disjointness even when the references' site sets overlap.
 
 Before inlining, each reference becomes an abstract standard-library nominal value whose
 payload is the variant of the linked cell's declaration site with a `Unit` key. The site includes
 its run path and survives recompilation. Nominal equality compares the tag and key. After
-inlining, a reference read with a closed address variant over root cells becomes a match on the
-nominal payload and its site tag. Each arm reads the named cell. Capability regions at those
-sites restate to the corresponding binding and path before transaction planning. A positive
+inlining, each reference access with a closed address variant over root cells becomes a match on
+the nominal payload and its site tag. Each arm reads or writes the corresponding named cell.
+The branch writes retain the original projection path. Inlining substitutes a reference loan
+as a place before this dispatch, so it introduces no storage or separate loan mechanism.
+Capability regions at those sites restate to the corresponding binding and path before
+transaction planning. A positive
 region can widen to the union of the possible roots; an exclusion of a single unknown choice
 of root cannot widen to that union.
 
@@ -418,10 +432,11 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   declares default-realm storage; its content is lent by the ordinary `&place`
   construct inside a transaction. The loan has the ordinary `Mut(V)` type with a Unit
   carrier domain, not the cell's commit domain. `Place::root_ty` retains the root's storage
-  type for substitution. A loan requires `Transaction`. The transaction phase collects cells by their declaration kind.
+  type for substitution, and its footprint and `Transaction(R)` requirement identify the
+  access. The transaction phase collects cells by their declaration kind.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
-  `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
-  type. A product field uses the product's field type. A terminal map index checks the declared
+  `Mut(𝑉, 𝐷)` or be a reference to a cell with content type `𝑉` in the active realm. Inference
+  walks the path in `𝑉` and checks the contribution against the selected type. A product field uses the product's field type. A terminal map index checks the declared
   key type; it may insert a missing entry. An index into an exact-domain collection requires a
   key in that domain. The compiler refuses an intermediate index in a partial map, dependent
   codomains, and projected writes through refined or dependent containers that it cannot
@@ -457,8 +472,8 @@ residue, and planning/op-conversion never see them.
 
 A mutable place has an internal `Type::History { history_kind: Overwrite }`.
 A `MutDecl` for local storage has a domain inferred from the writing loop or statement spine.
-A cell declaration fixes its domain to the commit order. Lowering tracks root cell
-names to route writes and recognize `await_final`. Inference checks the place types
+A cell declaration fixes its domain to the commit order of its realm. Lowering tracks root cell
+names to route writes and recognize `ref` and `await_final`. Inference checks the place types
 of reads, writes and borrowed parameters.
 
 Lowering decides nothing about the loop: every `for` becomes a `For` marker (above), generator
@@ -495,7 +510,15 @@ wrapper variant carried on the introduction's binding and on every reference to 
   (`def bump(c: Mut(Int)): c += 1`) and write *the caller's* variable. Because mut_elim
   runs after inlining, this needs no new machinery: beta-reduction substitutes the argument
   variable for the parameter, so the callee's `MutWrite`s land at the call site naming the actual
-  mutable variable.
+  mutable variable. A function can also take references and open the transaction that writes them.
+
+  ```python
+  def transfer(src: Ref(Int), dst: Ref(Int), amt: Int):
+      with begin():
+          *src -= amt
+          *dst += amt
+  ```
+
 - **Mutability survives α-renaming structurally** — a type rides the binding through every rename.
 
 Typing:
@@ -517,9 +540,9 @@ Typing:
   its seed's singleton, so a parameter left to inference acquires a refinement — one the
   argument does establish, but of the value it denotes rather than of the place.
 - A parameter `Mut(Int)` means `Mut(Int, _)`; the domain instantiates per call site through the
-  let-generalization of UDF bindings. Whether a write site requires `Txn` is the phase's structural
-  check, post-inline — so one `bump` can serve an induction accumulator and a root
-  cell.
+  let-generalization of UDF bindings. A cell loan carries Unit in that domain rather than
+  the cell's commit domain, so one `bump` can serve an induction accumulator and a cell. The
+  transaction requirement follows the cell access and not the borrowed parameter's type.
 
 #### A mutable collection's key set varies with the position
 
@@ -831,7 +854,7 @@ leaves nothing to lose — a generator body is `For` + `Feed` nodes against an i
 substituted wholesale.
 
 **A call in a `with begin():` block joins the block's transaction.** A function that reads or
-writes a cell outside a block of its own requires `Transaction`. A block's
+writes a cell outside a block of its own requires the transaction of that cell's realm. A block's
 body supplies that requirement, so inference
 refuses a call of it that no block encloses (`InferError::TransactionOutsideBlock`). Lowering
 does not decide it: a `:=` to a captured root cell in a function body is a

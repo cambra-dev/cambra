@@ -10,7 +10,7 @@ use crate::ccl::{
     ccl_utils::{free_reads, unit_expr},
     mut_elim::{binding, tvar},
     mut_read::selections::copies,
-    place::{Footprint, FootprintStep, Projection, same_field},
+    place::{Footprint, FootprintStep, PlaceRoot, Projection, same_field},
     provenance::{self, Nature},
 };
 
@@ -242,10 +242,10 @@ fn rewrite(
                 Expr::let_in_preserving(id, seed, *init, next)
                     .with_own_capabilities(expr.own_capabilities)
             }
-            Node::MutWrite { mut place, value } if products.contains_key(&place.root) => {
-                let product = &products[&place.root];
+            Node::MutWrite { mut place, value } if products.contains_key(place.binding_name()) => {
+                let product = &products[place.binding_name()];
                 if let Some(Projection::Field { key, .. }) = place.path.first() {
-                    place.root = product.part(key).key.clone();
+                    place.root = PlaceRoot::Binding(product.part(key).key.clone());
                     place.path.remove(0);
                     place.root_ty = None;
                     return Expr {

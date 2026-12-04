@@ -2230,10 +2230,10 @@ impl Subst {
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
             MutWrite { place, value } => MutWrite {
-                place: self.apply_place_indices(vars, place),
+                place: self.apply_place_operands(vars, place),
                 value: Box::new(self.apply_expr_in(vars, value)),
             },
-            Borrow(place) => Borrow(self.apply_place_indices(vars, place)),
+            Borrow(place) => Borrow(self.apply_place_operands(vars, place)),
 
             Lambda { params, body } => {
                 // Domain refinements ride each param's *type* (a
@@ -2379,14 +2379,24 @@ impl Subst {
         }
     }
 
-    fn apply_place_indices(
+    fn apply_place_operands(
         &self,
         vars: &mut dyn Vars,
         place: &crate::ccl::place::Place,
     ) -> crate::ccl::place::Place {
         use crate::ccl::place::{Place, Projection};
         Place {
-            root: place.root.clone(),
+            root: match &place.root {
+                crate::ccl::place::PlaceRoot::Binding(name) => {
+                    crate::ccl::place::PlaceRoot::Binding(name.clone())
+                }
+                crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
+                    crate::ccl::place::PlaceRoot::Reference {
+                        operand: Box::new(self.apply_expr_in(vars, operand)),
+                        decl: decl.clone(),
+                    }
+                }
+            },
             occurrence: place.occurrence.copied(self.ids),
             root_ty: place.root_ty.clone(),
             path: place
@@ -2408,12 +2418,15 @@ impl Subst {
     /// Apply the root mapping after rewriting the original path's indices. The
     /// substituted prefix is already spelled in the destination scope.
     fn retarget_place(&self, place: &mut crate::ccl::place::Place) {
-        if let Some(Mapping::Discharge(term)) = self.binders.get(&place.root)
+        let Some(name) = place.binding() else {
+            return;
+        };
+        if let Some(Mapping::Discharge(term)) = self.binders.get(name)
             && let TypedExprNode::Borrow(prefix) = &term.node
         {
             place.prefix_with(prefix, self.ids);
-        } else if let Some(to) = self.retarget(&place.root) {
-            place.root = to;
+        } else if let Some(to) = self.retarget(name) {
+            place.root = crate::ccl::place::PlaceRoot::Binding(to);
         }
     }
 
@@ -2497,6 +2510,26 @@ impl Subst {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
+        // A reference selector is dependent on the type of its evaluated value. A
+        // substitution of a specialized argument transports that type with its name.
+        let actual_address = |name: &Name| {
+            let Mapping::Discharge(term) = self.binders.get(name)? else {
+                return None;
+            };
+            let (_, _, address) = term.ty.reference_parts()?;
+            matches!(address, Type::Variant(_, crate::ccl::ty::Openness::Closed))
+                .then(|| address.clone())
+        };
+        let capabilities = if self
+            .binders
+            .keys()
+            .any(|name| actual_address(name).is_some())
+        {
+            capabilities
+                .map_regions(&|region, _| vec![region.with_reference_addresses(&actual_address)])
+        } else {
+            capabilities.clone()
+        };
         capabilities.mapped(
             &|name: &Name| match self.binders.get(name) {
                 None => Some(name.clone().into()),

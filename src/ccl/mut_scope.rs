@@ -142,9 +142,14 @@ pub fn under_params<'a>(muts: &'a Muts, params: &[TypedBinding]) -> Cow<'a, Muts
     }
 }
 
-/// Before inference, an ordinary call may write captured transactional state. Primitive
-/// applications expose their operands and cannot call a captured writer.
-pub fn may_call_writer(expr: &Expr) -> bool {
+/// Before inference, an ordinary call or an indirect reference write or loan
+/// may write captured cells. Primitive applications expose their operands and
+/// do not call a captured writer.
+pub fn may_write_captured(expr: &Expr) -> bool {
+    if matches!(&expr.node, TypedExprNode::MutWrite { place, .. } | TypedExprNode::Borrow(place) if place.binding().is_none())
+    {
+        return true;
+    }
     let TypedExprNode::Apply { function, .. } = &expr.node else {
         return false;
     };
