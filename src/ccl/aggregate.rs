@@ -72,7 +72,7 @@ impl AggregateKind {
             (AggregateKind::Max, Extent::Base(b)) => Some(Extent::Base(b.clone())),
             (AggregateKind::Min, Extent::Base(b)) => Some(Extent::Base(b.clone())),
             // A nominal value's extreme, in the order its declaration writes, which its tag
-            // names (`crate::ccl::nominal::payload_order`).
+            // carries (`crate::ccl::Label::payload_order`).
             (AggregateKind::Max | AggregateKind::Min, e @ Extent::Union(_)) => Some(e.clone()),
             // A tuple's extreme is lexicographic, seeded by each position's.
             (AggregateKind::Max | AggregateKind::Min, e @ Extent::Record(fields))

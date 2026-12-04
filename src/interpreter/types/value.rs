@@ -52,10 +52,10 @@ pub fn fields_in_order<'a>(names: impl IntoIterator<Item = &'a SmolStr>) -> Vec<
 
 /// The order a declared nominal type's payload compares in: a record its declaration writes by
 /// its fields in the order they are listed, a tuple by position, and anything else by
-/// [`Value`]'s own comparison (`docs/chl-spec.md`, "Equality and order"). A value carries no
-/// field order of its own, so the declaration's is recorded under its id
-/// ([`crate::ccl::nominal::payload_order`]).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// [`Value`]'s own comparison (`docs/chl-spec.md`, "Equality and order"). A record value carries
+/// no field order of its own, so the constructor's tag carries the declaration's
+/// ([`crate::ccl::Label::payload_order`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ValueOrder {
     /// By [`Value`]'s own comparison.
     Natural,
@@ -477,9 +477,8 @@ impl PartialOrd for Value {
                             return Some(o);
                         }
                         match tag {
-                            FieldKey::Name(label) if let Some(decl) = label.decl() => {
-                                crate::ccl::nominal::payload_order(decl, label.name())
-                                    .map(|order| order.compare(inner, o_inner))
+                            FieldKey::Name(label) if let Some(order) = label.payload_order() => {
+                                Some(order.compare(inner, o_inner))
                             }
                             _ => inner.partial_cmp(o_inner),
                         }
