@@ -2569,6 +2569,17 @@ impl CapabilityVar {
         self.state(solver).open_input
     }
 
+    /// Whether each use of the definition supplies what this variable causes, and nothing at the
+    /// definition decides it: an open input that nothing flows into, with no capabilities of its
+    /// own and no written clause closing its effects. A parameter's function, called in the
+    /// definition or passed on to another definition's call, leaves one.
+    pub(crate) fn effects_undetermined(&self, solver: &Solver) -> bool {
+        self.open_input(solver)
+            && self.incoming(solver).is_empty()
+            && self.own(solver).is_empty()
+            && !self.closed(solver).1
+    }
+
     pub(crate) fn set_open_input(&self, solver: &mut Solver, open: bool) {
         if self.state(solver).open_input != open {
             self.state_mut(solver).open_input = open;

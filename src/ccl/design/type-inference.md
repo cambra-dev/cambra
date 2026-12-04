@@ -5448,15 +5448,16 @@ statement inside such a block is not reported again.
 capability variable of its own around its expression's, which keeps every capability, the enclosing
 function's own variables' included, as every node's does (`Typing::statement`; lowering labels each
 one `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's capability is
-bound by its function: it reaches the statement's variable and no type of that function. A
-statement
-whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches a call
-variable with nothing flowing into it, the call of a function a polymorphic definition takes as a
-parameter, which only each use determines (`InferCtx::does_nothing`). Inference returns the
+bound by its function: it reaches the statement's variable and no type of that function. A statement
+whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches a
+capability variable whose effects each use supplies and nothing at the definition determines
+(`CapabilityVar::effects_undetermined`, read by `InferCtx::does_nothing`). A call of a function that
+a polymorphic definition takes as a parameter leaves one. A call passing that parameter to another
+definition reaches that definition's copy of one, which keeps the open input. Inference returns the
 inert statements, and the compile reports them only where inference reports no error: an argument
-lent wrongly, which inference refuses, is the more precise diagnosis. The last
-statement of a block ending a function body is the function's value, which lowering builds as a
-statement: where its type is not `unit`, inference refuses it as not compiled rather than inert
+lent wrongly, which inference refuses, is the more precise diagnosis. The last statement of a block
+ending a function body is the function's value, which lowering builds as a statement: where its type
+is not `unit`, inference refuses it as not compiled rather than inert
 (`values_ending_function_blocks`).
 
 **Public members.** Every function nested in a public member's type is checked, including functions
