@@ -1133,7 +1133,8 @@ debug build compares every recorded part with a fresh encoding, decoding where a
 power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
 number of whole-state encodings per breaker rather than one per copy.
 
-The keyed breakers are `MapAggregate`, `RekeySorted` and a `Memo` over a collection:
+The keyed breakers are `MapAggregate`, `RekeySorted`, a `Memo` over a collection, and the two
+stores:
 
 - `MapAggregate`. A part per group's path holds its accumulator and whether the key has nothing
   beneath it. A fold changes the groups it reached and the keys it left with nothing beneath, and a
@@ -1153,6 +1154,19 @@ The keyed breakers are `MapAggregate`, `RekeySorted` and a `Memo` over a collect
   or not, and finding those reads the cache's keys. Every append and release changes the whole part,
   since a statement under one key can change with an append under another. Recovery installs the
   statements and puts each key's rows in place (`Tile::replace_part`).
+- The transaction store and the induction store (`EngineKey`, `commit_operator.rs`). Each store in
+  the engine tree, the transaction store's one store at the empty path and an induction store's
+  store per row, holds a part for its seed and decided frontier under its row path. Under its row
+  path and a position, it holds a part for each position that is in its domain or at which it keeps
+  a change: whether the position is in the domain, and the changes there. A commit or a step changes
+  the store's frontier part and the part at its position. A reclaim changes the part at each
+  reclaimed position that still holds a carry source and drops the rest. A row the release names
+  whole drops every part of its store. The whole part holds the rest of the store's state, which
+  changes at nearly every step, so every copy rewrites it. That rest grows with the writers and the
+  levels, not with the keys or the positions: per writer its stale item, its last commit, how far
+  its stream was consumed and whether it is terminal, the commits not yet acknowledged, the seed not
+  yet taken, and a statement per level. A debug build adds the keys a transaction store has
+  reported closed, which grow with the keys.
 
 Every other breaker holds its state as one part: a `Memo` over a record, a variant, a store, a
 scalar or an aggregation among them. A `Sole` aggregation's value can be a collection, so its part
