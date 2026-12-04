@@ -74,6 +74,9 @@ implemented, or syntax copied from a program that does not compile.
   `encoding::json_quote(s)`, which is how a value enters a JSON body built with `+`.
   `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
   ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
+- **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
+  `hash::hmac_sha256_hex(key, message)`, and `hash::sha256_int(s)`, a non-negative `Int` that is
+  the same in every run ([7.9 Hashing](../../../docs/chl-spec.md#79-hashing)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).

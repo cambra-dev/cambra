@@ -52,6 +52,7 @@ mod scalars_collections;
 mod secondary_labels;
 mod sources_incremental;
 mod std_encoding;
+mod std_hash;
 mod std_http;
 mod std_string;
 mod sums;

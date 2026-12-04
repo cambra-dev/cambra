@@ -88,8 +88,8 @@ rule.
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
 and the operator traits come from `std` and need no import. `std::http` is the one std module a
-program runs, `std::string` holds the string functions, and `std::encoding` the encodings
-([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+program runs, `std::string` holds the string functions, `std::encoding` the encodings, and
+`std::hash` the hashes ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
@@ -97,6 +97,7 @@ program runs, `std::string` holds the string functions, and `std::encoding` the 
 | `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.7 Strings](../../../../docs/chl-spec.md#77-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
 | `s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()` | `string::find(s, p)`, an `Option(Int)` where Python answers `-1`; `string::repeat(s, n)`; `string::code_point(c)` and `string::from_code_point(n)`, each an `Option`; `string::is_digit(s)`, which accepts ASCII digits only | ``no type this module declares or reaches has a method `find` `` / ``No Multipliable instance for `*`: operand 1 is String, …`` / `Unbound variable: 'ord'` |
 | `base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)` | `import std::encoding`, then `encoding::base64_encode(s)`; `encoding::url_encode(s)`, which encodes `/` too; `encoding::html_escape(s)`; and `encoding::json_quote(s)`, which leaves characters outside ASCII as they are; `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)` | ``no module `base64`: there is no file `base64.cambra` `` |
+| `hashlib.sha256(s.encode()).hexdigest()`, `hmac.new(key, msg, sha256).hexdigest()`, `hash(s)` | `import std::hash`, then `hash::sha256_hex(s)`, `hash::hmac_sha256_hex(key, msg)`, and `hash::sha256_int(s)`, which is the same in every run where Python's `hash` is not | ``no type this module declares or reaches has a method `sha256` `` / `Unbound variable: 'hash'` |
 | `urlsplit(target).path`, `parse_qs(urlsplit(target).query)`, `parse_qs(body)` | `import std::http`, then `http::path(r.target())`; `http::query_param(r.target(), "q")` and `http::form_field(r.body(), "q")`, each an `Option(String)` of the first value | `Unbound variable: 'urlsplit'` / `Unbound variable: 'parse_qs'` |
 | `os.environ["API_KEY"]`, a config file | configuration is not supported: there is no environment, file or configuration access. Write the value as a literal | `Unbound variable: 'env'` |
 | `import time`, `import random` | there is no clock and no randomness: `std::time` and `std::random` are not modules of the std root | ``no module `std::time`: the std root has no module `time` `` |
