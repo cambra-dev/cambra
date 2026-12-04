@@ -2609,10 +2609,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     // answered by its assumptions, and each use's clone carries out its copies' answers.
     let mut instance_call = false;
     if rewrites && !ctx.discarding {
-        // `c ▷ Iterable::elements` whose obligation the collection rule answered is `c`: the
-        // collection is its own `Elements`, and `elements` the identity
+        // The structural collection rule answers identity calls with their argument
         // (`src/ccl/design/type-inference.md`, "A collection is answered off the table").
-        if let Some(collection) = elements_of_a_collection(expr) {
+        if let Some(collection) = collection_identity_argument(expr) {
             *expr = collection;
             return coalesce_node_inner(solver, expr, level, ctx);
         }
@@ -3657,9 +3656,8 @@ fn run_instance_primitive(expr: &mut Expr, instances: &InstanceTable) {
     }
 }
 
-/// The collection `expr` walks, when it is `c ▷ Iterable::elements` and the collection rule
-/// answers the call's obligation; the call's argument is moved out of it.
-pub(crate) fn elements_of_a_collection(expr: &mut Expr) -> Option<Expr> {
+/// Move the argument out of a call answered by the structural collection identity rule.
+pub(crate) fn collection_identity_argument(expr: &mut Expr) -> Option<Expr> {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return None;
     };
@@ -3671,7 +3669,7 @@ pub(crate) fn elements_of_a_collection(expr: &mut Expr) -> Option<Expr> {
     }
     debug_assert!(
         !matches!(argument.node, TypedExprNode::Error),
-        "an `elements` call's argument is a lowered source"
+        "a structural collection call's argument is not an error"
     );
     let TypedExprNode::Apply { argument, .. } = std::mem::take(expr).node else {
         unreachable!("matched an application above")

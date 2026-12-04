@@ -146,7 +146,7 @@ impl fmt::Display for Assoc {
 /// A compiler-defined associated type obtained from its operand's structure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructuralReading {
-    CollectionElements,
+    CollectionIdentity,
     PlaceValue,
 }
 
@@ -319,9 +319,6 @@ thread_local! {
 /// `Iterable`'s function, the collection a loop walks.
 pub const ITERABLE_ELEMENTS: &str = "elements";
 
-/// `Iterable`'s associated type, the type of what [`ITERABLE_ELEMENTS`] returns.
-pub const ITERABLE_ELEMENTS_ASSOC: &str = "Elements";
-
 /// An operator trait's associated type, the type its operator's result takes.
 pub const OUTPUT_ASSOC: &str = "Output";
 
@@ -353,10 +350,12 @@ pub enum StdTrait {
     /// `for x in c` and a comprehension's `for` clause: `elements` is the collection the
     /// loop walks, its `Elements`.
     Iterable,
+    /// The key-to-value function of a collection.
+    Indexable,
 }
 
 impl StdTrait {
-    pub const ALL: [StdTrait; 10] = [
+    pub const ALL: [StdTrait; 11] = [
         StdTrait::Addable,
         StdTrait::AddableRefined,
         StdTrait::Subtractable,
@@ -367,6 +366,7 @@ impl StdTrait {
         StdTrait::Orderable,
         StdTrait::Negatable,
         StdTrait::Iterable,
+        StdTrait::Indexable,
     ];
 
     /// The name `std` declares the trait by.
@@ -382,6 +382,7 @@ impl StdTrait {
             StdTrait::Orderable => "Orderable",
             StdTrait::Negatable => "Negatable",
             StdTrait::Iterable => "Iterable",
+            StdTrait::Indexable => "Indexable",
         }
     }
 
@@ -400,8 +401,7 @@ impl StdTrait {
             // for equality, and a tuple, lexicographically, for order.
             StdTrait::Equatable => Some((ProductReading::AnyProduct, false)),
             StdTrait::Orderable => Some((ProductReading::Tuples, false)),
-            // A collection iterates itself, so its `Elements` is the collection.
-            StdTrait::Iterable => Some((ProductReading::None, true)),
+            StdTrait::Iterable | StdTrait::Indexable => Some((ProductReading::None, true)),
             _ => None,
         }
     }
@@ -523,11 +523,23 @@ impl Trait {
 
     /// Whether a structural collection satisfies this trait as itself.
     pub fn reads_collections(&self) -> bool {
-        self.0.structural_reading == Some(StructuralReading::CollectionElements)
+        self.0.structural_reading == Some(StructuralReading::CollectionIdentity)
+    }
+
+    /// The associated type that the structural collection rule equates to its operand.
+    pub fn collection_assoc(&self) -> Assoc {
+        assert!(
+            self.reads_collections(),
+            "`{self}` has no structural collection rule"
+        );
+        let [(assoc, _)] = self.0.assocs.as_slice() else {
+            panic!("`{self}` has a structural collection rule but not one associated type");
+        };
+        assoc.clone()
     }
 
     /// Whether the structural rule admits these operands and associated types.
-    /// A collection supplies its own `Elements`; a place supplies its read type as `Output`.
+    /// A collection supplies itself; a place supplies its read type as `Output`.
     pub fn structural_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
         if self.reads_places() {
             let [operand] = args else {
@@ -548,15 +560,22 @@ impl Trait {
         let [operand] = args else {
             return false;
         };
+        // A hole in a summon can become a collection even when no table row is in scope.
         if !matches!(
             operand.peel_refinements(),
-            Type::Param(_) | Type::Fun { .. }
+            Type::Hole | Type::Param(_) | Type::Fun { .. }
+        ) || matches!(
+            operand.peel_refinements(),
+            Type::Fun {
+                fun_kind: crate::ccl::FunKind::Compute,
+                ..
+            }
         ) {
             return false;
         }
         assoc
             .iter()
-            .filter(|(name, _)| *name == Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()))
+            .filter(|(name, _)| *name == self.collection_assoc())
             .all(|(_, elements)| {
                 unify_all(
                     std::slice::from_ref(operand),
@@ -1580,9 +1599,10 @@ impl InstanceTable {
         {
             return Some(operand.read_value_type().clone());
         }
-        // The collection rule answers a structural collection, which is its own `Elements`.
+        // The collection rule associates the structural collection itself.
         if let [operand] = args
             && trait_.reads_collections()
+            && *name == trait_.collection_assoc()
             && is_structural_collection(solver, operand)
         {
             return Some(operand.clone());
@@ -3351,10 +3371,10 @@ impl TraitObligation {
     }
 
     /// Answer the obligation by the collection rule: `contribution`, arriving at `pos`, is a
-    /// structural collection, so the operand is its own `Elements`.
+    /// structural collection, so the operand is its own associated collection.
     ///
-    /// The first collection relates the operand's variable to `Elements`, and every later
-    /// contribution reaches `Elements` along that edge. Copying each contribution instead
+    /// The first collection relates the operand's variable to the associated type. Every later
+    /// contribution reaches that type along the edge. Copying each contribution instead
     /// would lose the edge substitutions it was recorded under: a group-by's group is
     /// recorded with its key binder discharged by the edge, and the bare bound names the
     /// binder free.
@@ -3381,7 +3401,7 @@ impl TraitObligation {
         let (operand, associated) = if self.trait_.reads_places() {
             (contribution.read_value_type().clone(), Assoc::output())
         } else {
-            (operand, Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into()))
+            (operand, self.trait_.collection_assoc())
         };
         let elements = self
             .assoc
