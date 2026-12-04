@@ -1010,6 +1010,9 @@ pub(crate) struct MapAggregateState {
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
     stated: Option<Stated>,
+    /// The group paths changed and removed since a durable run's latest copy took them
+    /// ([`Checkpointed::take_changes`]), `None` until the first copy asks.
+    changes: Option<KeyChanges<Vec<Value>>>,
 }
 
 /// A map-aggregate over `input` that nothing subscribed, folding each group with `kind` into the
@@ -1047,8 +1050,46 @@ impl MapAggregateState {
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
+            changes: None,
         }
     }
+
+    /// Record the groups at `paths` as changed where a durable run takes the changes. Each path
+    /// is an accumulator's or a key's with nothing beneath.
+    fn changed(&mut self, paths: Vec<Vec<Value>>) {
+        if let Some(changes) = &mut self.changes {
+            for path in paths {
+                changes.change(path);
+            }
+        }
+    }
+
+    /// Mark what the answers stated as changed where a durable run takes the changes: the whole
+    /// part ([`Part::Whole`]).
+    fn stated_changed(&mut self) {
+        if let Some(changes) = &mut self.changes {
+            changes.change_whole();
+        }
+    }
+
+    /// Whether the state holds a part under `path`: an accumulator or a key with nothing beneath.
+    fn holds(&self, path: &[Value]) -> bool {
+        self.accumulators.contains_key(path) || self.keys_with_nothing_beneath.contains(path)
+    }
+
+    /// The part under the group `path`, which the state holds: its accumulator and whether the key
+    /// has nothing beneath, encoded for the breaker `breaker`.
+    fn encode_group(&self, breaker: &str, path: &[Value]) -> Vec<u8> {
+        debug_assert!(self.holds(path), "{breaker} holds the part it encodes");
+        checkpoint::encode(
+            breaker,
+            &MapAggregatePart {
+                accumulator: self.accumulators.get(path).cloned(),
+                nothing_beneath: self.keys_with_nothing_beneath.contains(path),
+            },
+        )
+    }
+
     fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
         let Tile::DataFunction { .. } = input_tile else {
             panic!("MapAggregate requires a collection tile, got {input_tile:?}")
@@ -1064,12 +1105,17 @@ impl MapAggregateState {
             "MapAggregate folds a collection of collections, so the fold sits under a \
              level: {input_tile:?}"
         );
+        let tracking = self.changes.is_some();
+        let mut folded_paths = Vec::new();
         // An empty enclosing group has no accumulator path to preserve its key in `build`.
         for level in 1..depth {
             let children = input_tile.values_at(CurryLevel::new(level));
             for (row, path) in input_tile.row_paths_at(level).into_iter().enumerate() {
                 let (from, to) = children.row_run(row);
                 if from == to && !obsolete.covers_path(&path) {
+                    if tracking {
+                        folded_paths.push(path.clone());
+                    }
                     self.keys_with_nothing_beneath.insert(path);
                 }
             }
@@ -1121,6 +1167,9 @@ impl MapAggregateState {
             if obsolete.covers_path(path) {
                 continue;
             }
+            if tracking {
+                folded_paths.push(path.clone());
+            }
             let (start, end) = folded.row_run(row);
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
@@ -1140,6 +1189,7 @@ impl MapAggregateState {
                 None => acc.fold(*kind, values, start, end),
             }
         }
+        self.changed(folded_paths);
 
         Stated {
             levels,
@@ -1158,15 +1208,27 @@ impl MapAggregateState {
             .collect();
         self.accumulators
             .retain(|path, _| !obsolete.covers_path(path));
+        let mut dropped: Vec<Vec<Value>> = removed.clone();
+        let mut emptied = Vec::new();
         for path in removed {
             for len in 1..path.len() {
-                if !obsolete.covers_path(&path[..len]) {
-                    self.keys_with_nothing_beneath.insert(path[..len].to_vec());
+                if !obsolete.covers_path(&path[..len])
+                    && self.keys_with_nothing_beneath.insert(path[..len].to_vec())
+                {
+                    emptied.push(path[..len].to_vec());
                 }
             }
         }
-        self.keys_with_nothing_beneath
-            .retain(|path| !obsolete.covers_path(path));
+        dropped.extend(
+            self.keys_with_nothing_beneath
+                .extract_if(|path| obsolete.covers_path(path)),
+        );
+        if let Some(changes) = &mut self.changes {
+            for path in dropped {
+                changes.remove(path);
+            }
+        }
+        self.changed(emptied);
     }
 }
 
@@ -1243,12 +1305,12 @@ impl MapAggregateState {
     }
 }
 
-/// A [`MapAggregateProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-struct MapAggregateCheckpoint {
-    accumulators: HashMap<Vec<Value>, GroupAccumulator>,
-    keys_with_nothing_beneath: HashSet<Vec<Value>>,
-    stated: Option<Stated>,
+/// The part of a [`MapAggregateProducer`]'s state under one group's path
+/// ([`Checkpointed::keyed_parts`]).
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct MapAggregatePart {
+    accumulator: Option<GroupAccumulator>,
+    nothing_beneath: bool,
 }
 
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
@@ -1462,6 +1524,7 @@ impl MapAggregateProducer {
             (pushes, delta)
         });
         state.stated = Some(after);
+        state.stated_changed();
         drop(state);
         self.input.release(released);
         if let Some((pushes, delta)) = publication {
@@ -1494,17 +1557,17 @@ impl Breaker for MapAggregateProducer {
             "{} states every group complete only after its input was released whole",
             self.name()
         );
-        if let Some(stated) = &mut self
-            .state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stated
         {
-            for level in &mut stated.levels {
-                level.predicate = Predicate::True;
+            // Released before the push, which reads the state through `complete`.
+            let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(stated) = &mut state.stated {
+                for level in &mut stated.levels {
+                    level.predicate = Predicate::True;
+                }
+                stated.elements = Predicate::True;
+                stated.complete = Predicate::True;
+                state.stated_changed();
             }
-            stated.elements = Predicate::True;
-            stated.complete = Predicate::True;
         }
         pushes.push_final(self);
     }
@@ -1574,36 +1637,68 @@ impl BreakingProducer for MapAggregateProducer {
 }
 
 impl Checkpointed for MapAggregateProducer {
-    /// Every group's accumulator, the keys with nothing beneath, and what the answers stated.
-    /// The kind is the compiled program's.
+    /// The group paths each fold reached and the paths a fold or a release left with nothing
+    /// beneath, each with its part, and the paths a release dropped. A first call answers
+    /// [`Changes::every`].
+    fn take_changes(&self) -> Changes {
+        let name = self.name();
+        let state = &mut *self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let mut changes = state.changes.take();
+        let taken = KeyChanges::take(&mut changes, |path| state.encode_group(&name, path));
+        state.changes = changes;
+        taken
+    }
+
+    /// Every group's path, an accumulator's or a key's with nothing beneath, with its part.
+    fn keyed_parts(&self) -> KeyedParts {
+        let name = self.name();
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        state
+            .accumulators
+            .keys()
+            .chain(
+                state
+                    .keys_with_nothing_beneath
+                    .iter()
+                    .filter(|path| !state.accumulators.contains_key(*path)),
+            )
+            .map(|path| {
+                (
+                    checkpoint::encode_key(path),
+                    state.encode_group(&name, path),
+                )
+            })
+            .collect()
+    }
+
+    /// What the answers stated. The kind is the compiled program's.
     fn encode_whole(&self) -> Vec<u8> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        checkpoint::encode(
-            &self.name(),
-            &MapAggregateCheckpoint {
-                accumulators: state.accumulators.clone(),
-                keys_with_nothing_beneath: state.keys_with_nothing_beneath.clone(),
-                stated: state.stated.clone(),
-            },
-        )
+        checkpoint::encode(&self.name(), &state.stated)
     }
 
-    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
-        assert!(
-            keyed.is_empty(),
-            "{} holds its whole state as one part",
-            self.name()
-        );
-        let saved = checkpoint::decode::<MapAggregateCheckpoint>(&self.name(), state);
+    /// An accumulator holds values, whose records hold their fields in a map.
+    fn same_part(&self, part: &Part, a: &[u8], b: &[u8]) -> bool {
+        match part {
+            Part::Whole => checkpoint::same_decoded::<Option<Stated>>(&self.name(), a, b),
+            Part::Key(_) => checkpoint::same_decoded::<MapAggregatePart>(&self.name(), a, b),
+        }
+    }
+
+    fn apply_parts(&self, whole: &[u8], keyed: KeyedParts) {
+        let name = self.name();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.accumulators = saved.accumulators;
-        state.keys_with_nothing_beneath = saved.keys_with_nothing_beneath;
-        state.stated = saved.stated;
-    }
-
-    /// The state holds maps, which encode in their iteration order.
-    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
-        checkpoint::same_decoded::<MapAggregateCheckpoint>(&self.name(), a, b)
+        state.stated = checkpoint::decode(&name, whole);
+        for (key, bytes) in keyed {
+            let path: Vec<Value> = checkpoint::decode_key(&key);
+            let part: MapAggregatePart = checkpoint::decode(&name, &bytes);
+            if part.nothing_beneath {
+                state.keys_with_nothing_beneath.insert(path.clone());
+            }
+            if let Some(accumulator) = part.accumulator {
+                state.accumulators.insert(path, accumulator);
+            }
+        }
     }
 }
 
@@ -1678,6 +1773,111 @@ mod tests {
             panic!("a collection of sums, got {answer:?}")
         };
         assert!(codomain.is_terminal(), "{answer:?}");
+    }
+
+    /// A sum per key over the input `keys`, each group holding one element of value 1, gathering
+    /// its changes from a first copy on.
+    fn gathering_sums(keys: std::ops::Range<u64>) -> MapAggregateProducer {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        let uints = || Extent::Base(BaseType::UInt);
+        let input_tiling = Tiling::data_function(
+            uints(),
+            Tiling::data_function(uints(), Tiling::Scalar(Extent::Base(BaseType::Int))),
+        );
+        let rows = (keys.end - keys.start) as usize;
+        let input = Tile::data_function(
+            Tile::from_uints(keys.collect()),
+            Box::new(Tile::grouped(
+                (0..rows).collect(),
+                Tile::from_uints(vec![0; rows]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; rows]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (input, _) = ScriptedProducer::new(input, input_tiling);
+        let output = Tiling::data_function(
+            uints(),
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::Scalar(Extent::Base(BaseType::Int))),
+            },
+        );
+        let sums = MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output),
+            Box::new(input),
+            AggregateKind::Sum,
+        );
+        sums.begin_run();
+        assert!(
+            sums.take_changes().every,
+            "a first copy finds nothing gathered"
+        );
+        sums
+    }
+
+    /// The guard naming the outermost keys from `low` to `high`, both included.
+    fn key_range(low: u64, high: u64) -> TileGuard {
+        TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
+            (low..=high)
+                .map(|key| Predicate::point(Value::UInt(key)))
+                .collect(),
+        )))
+    }
+
+    fn paths(keys: &[u64]) -> HashSet<Vec<Value>> {
+        keys.iter().map(|key| vec![Value::UInt(*key)]).collect()
+    }
+
+    /// A copy after a consume names the groups the consume folded, and a copy after a release
+    /// names the groups it dropped.
+    #[test]
+    fn a_map_aggregate_names_the_groups_it_folds_and_drops() {
+        use crate::interpreter::tile_operators::test_helpers::changed_keys;
+        let sums = gathering_sums(0..10);
+        sums.consume_in_pipeline(InputId::ONLY, key_range(3, 4));
+        let (changed, removed) = changed_keys::<Vec<Value>>(&sums.take_changes());
+        assert_eq!(changed, paths(&[3, 4]));
+        assert!(removed.is_empty());
+        sums.release(key_range(3, 3));
+        let (changed, removed) = changed_keys::<Vec<Value>>(&sums.take_changes());
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(removed, paths(&[3]));
+    }
+
+    /// A map aggregate whose parts are installed into a fresh one holds those parts.
+    #[test]
+    fn a_map_aggregate_restored_from_its_parts_holds_them() {
+        use crate::interpreter::tile_operators::test_helpers::parts_of;
+        let sums = gathering_sums(0..10);
+        sums.consume_in_pipeline(InputId::ONLY, key_range(0, 9));
+        sums.release(key_range(2, 3));
+        let (whole, keyed) = parts_of(&sums);
+        assert_eq!(keyed.len(), 8, "a part per group the release left");
+        let restored = gathering_sums(0..10);
+        restored.apply_parts(&whole, keyed.clone());
+        assert!(parts_of(&restored) == (whole, keyed));
+    }
+
+    /// A finish states every group complete, which changes the whole part alone, and the next copy
+    /// names that change.
+    #[test]
+    fn a_finish_after_a_copy_changes_the_whole_part() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+        let mut sums = gathering_sums(0..10);
+        sums.consume_in_pipeline(InputId::ONLY, key_range(3, 4));
+        sums.finish_parallel_input();
+        let _ = sums.take_changes();
+        let before = sums.encode_whole();
+        test_helpers::push_to(&mut sums, &[1]);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        dispatcher.finish_by_hand(PipelineId(0), |pushes| sums.finish(InputId::ONLY, pushes));
+        let changes = sums.take_changes();
+        assert!(changes.changed.is_empty() && changes.removed.is_empty());
+        assert!(changes.whole, "a finish changes what the answers stated");
+        assert!(sums.encode_whole() != before);
     }
 
     /// Beneath an enclosing level, a group still folding is left out of what the aggregate holds

@@ -1139,7 +1139,16 @@ debug build compares every recorded part with a fresh encoding, decoding where a
 power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
 number of whole-state encodings per breaker rather than one per copy.
 
-Every breaker holds its state as one part, `Part::Whole`.
+The keyed breaker is `MapAggregate`:
+
+- `MapAggregate`. A part per group's path holds its accumulator and whether the key has nothing
+  beneath it. A fold changes the groups it reached and the keys it left with nothing beneath, and a
+  release drops the groups and keys it covers. The whole part is what its input's answers stated.
+  A `Sole` group's accumulator holds its element. Where the element is a collection, the group's
+  part grows with it, and a fold that reaches the group writes the whole element again.
+
+Every other breaker holds its state as one part. A `Sole` aggregation's value can be a collection,
+so its part grows with that collection.
 
 ##### Publishing a commit
 
