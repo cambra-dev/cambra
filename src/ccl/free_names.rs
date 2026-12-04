@@ -319,7 +319,7 @@ impl<'m> Walk<'m> {
                 }
                 self.ty(domain);
                 self.under(binder.names(), |w| {
-                    if let Some(set) = capabilities.known_set() {
+                    if let Some(set) = capabilities.stated_set() {
                         for name in set.key_names() {
                             w.read(name);
                         }
