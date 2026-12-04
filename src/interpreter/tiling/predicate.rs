@@ -3082,18 +3082,15 @@ mod tests {
 
     #[test]
     fn incremental_record_unions_match_full_normalization_in_both_input_orders() {
-        // Strings exercise the general componentwise normalizer. Integer boxes
-        // use the ordered trie and have independent algebra tests.
-        let strings = |values: &[u64]| {
-            Predicate::union_all(
-                values
-                    .iter()
-                    .map(|n| Predicate::point(Value::String(n.to_string().into())))
-                    .collect(),
+        // A tagged field uses the general componentwise normalizer.
+        let tagged = |values: &[u64]| {
+            Predicate::tagged(
+                TagMap::from_arms(vec![(FieldKey::Index(0), uint_intervals(values))]),
+                false,
             )
         };
         let product =
-            |xs: &[u64], ys: &[u64]| record_pred(&[("_0", strings(xs)), ("_1", strings(ys))]);
+            |xs: &[u64], ys: &[u64]| record_pred(&[("_0", tagged(xs)), ("_1", tagged(ys))]);
         let row = |x, y| product(&[x], &[y]);
         let changes = [
             row(1, 1),
