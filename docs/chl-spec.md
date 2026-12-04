@@ -4039,7 +4039,7 @@ block commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 > **Direction [Decided] — `try` at a call.** A call to a function that can raise is written
 > `try f(x)`, as in Swift ([chl-sequencing.md](chl-sequencing.md#marking-a-call-that-can-raise)).
-> Either that marker or the `try:` block below needs another spelling.
+> The marker coexists with the `try:` block below, since a `:` after `try` opens the block.
 
 ```ebnf
 raise_stmt  ::= "raise" expression

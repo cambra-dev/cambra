@@ -441,8 +441,10 @@ if enabled and try validate(req):
   through a callback.
 - **`try` is required where the compiler could infer it,** as `&` is required at a borrow.
 
-**[Open]** — `try:` already opens a handler block ([Exceptions](chl-spec.md#exceptions)). One of
-the two needs another spelling.
+**[Tentative]** The marker coexists with the `try:` handler block
+([Exceptions](chl-spec.md#exceptions)). The token after `try` tells them apart: a `:` opens the
+block, and no expression starts with `:`. A call that can raise inside the block is still written
+with `try`, as a call in Swift's `do` block is.
 
 #### Exceptions and loop order
 
@@ -937,22 +939,21 @@ Two requests run their read and write of the configuration one at a time, so no 
    and the name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`, starting from the table under
    [Which functions require `InOrder`](#which-functions-require-inorder).
-4. **`try` and `try:`.** One of the two needs another spelling.
-5. **The mechanism for `Temporal`.** A trait on domains or a property that the compiler tracks,
+4. **The mechanism for `Temporal`.** A trait on domains or a property that the compiler tracks,
    and where the checker records the events that values carry
    ([Values carry events](#values-carry-events)).
-6. **The name `Temporal`.** Temporal is also the name of a durable-execution product, so a reader
+5. **The name `Temporal`.** Temporal is also the name of a durable-execution product, so a reader
    may take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
-7. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
+6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
    Boxing a source's collection keeps its anchor only if a witness kind can carry a trait instance.
-8. **Inference of source domains.** Whether inference keeps a source's domain through derived
+7. **Inference of source domains.** Whether inference keeps a source's domain through derived
    collections, and tells an aggregate from a result over the same domain, has not been checked.
-9. **Deadlines.** A reply that never arrives holds a sequential block, and the reply to the request
+8. **Deadlines.** A reply that never arrives holds a sequential block, and the reply to the request
    that started it, open without limit. Whether every external call takes a deadline is open.
-10. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
-    limit, and whether a program can read the available parallelism
-    ([Limits on a concurrent context](#limits-on-a-concurrent-context)).
-11. **Calls that may not return.** How a signature states the property, and whether the keyword
+9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
+   limit, and whether a program can read the available parallelism
+   ([Limits on a concurrent context](#limits-on-a-concurrent-context)).
+10. **Calls that may not return.** How a signature states the property, and whether the keyword
     is `await`. `await_final(x)` is a call that may not return where a writer of `x` stays live, so
     the two spellings overlap ([Calls that may not return](#calls-that-may-not-return)).
 
