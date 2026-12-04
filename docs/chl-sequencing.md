@@ -157,9 +157,9 @@ function, such as `handle(order)`, needs no block, because a function body start
 
 **[Decided]**
 
-- **`𝑠₁ | 𝑠₂` runs its branches in any order, or concurrently,** subject to data dependencies. Each
-  statement written in a parallel context is a branch, and so is each iteration of a loop. A call
-  to a function is one branch, whatever its body holds.
+- **`𝑠₁ | 𝑠₂` runs `𝑠₁` and `𝑠₂` in any order, or concurrently,** subject to data dependencies.
+  The statements in a block in a parallel context run this way, and so do the iterations of a loop.
+  A call to a function is one statement, whatever its body holds.
 - **A parallel context holds no `Seq`.** The run supplies none to a module's top level, and
   `with par::begin():` removes it from its body, because the holders of a `Seq` run in one total
   order. For the same reason, `with par::begin():` removes `WriteLock(𝑙)` and keeps `ReadLock(𝑙)`
@@ -176,8 +176,8 @@ function, such as `handle(order)`, needs no block, because a function body start
 - **Data dependencies order effects even in a parallel context.** An effect whose inputs depend on
   the outputs of another effect is still guaranteed to run after that effect.
 
-**[Tentative]** `par` carries a limit on the branches that run at once. A function that requires
-`IsSeq` can read it.
+**[Tentative]** `par` carries a limit on the statements, loop iterations and comprehension
+elements that run at once. A function that requires `IsSeq` can read it.
 
 ```python
 for req in server::requests:
@@ -190,7 +190,8 @@ for req in server::requests:
 
 **[Open]** — whether a parallel context nested in another draws from the enclosing limit. A limit on
 calls to an external API needs it to. With a fixed number of slots, every slot can be held by a
-branch that waits for a nested branch, unless a waiting branch lends its slot.
+statement that waits for a statement in a nested parallel context, unless a waiting statement lends
+its slot.
 
 **[Open]** — reading the available parallelism. It changes when a deployment scales or reloads, so
 a value computed from it differs between runs. Reading it would observe the world, and require
@@ -272,7 +273,7 @@ sequential context juxtaposes them.
   ([Exceptions and loop order](#exceptions-and-loop-order)), a loop is ordered only in a sequential
   context.
 - **A loop in a parallel context writes no `Mut` declared outside it, and its body does not require
-  `Seq`.** Each iteration is a branch ([A parallel context](#a-parallel-context)).
+  `Seq`.** Its body takes `par` ([A parallel context](#a-parallel-context)).
 - **A sequential context does not change a loop's result.** The compiler may run the iterations of
   `total += x` concurrently where it proves the result the same.
 
@@ -337,9 +338,9 @@ lookup is valid.
   takes its caller's `IsSeq`, so statements moved out of a parallel context stay concurrent. The
   language server's action that extracts a function writes `requires IsSeq` when the selected
   statements are in a parallel context.
-- **A parallel context shows the change.** Each statement written in it is a branch
-  ([A parallel context](#a-parallel-context)), so statements moved into one function become one
-  call and one branch.
+- **A parallel context shows the change.** Statements moved out of a block in a parallel context
+  into one function become one call, which is one statement of the block
+  ([A parallel context](#a-parallel-context)).
 - **Moving statements from a function body into a parallel context removes their order.** A call to
   a step is then an error, since a parallel context holds no `Seq`. Calls to operations run
   concurrently, which their contracts allow ([Steps and operations](#steps-and-operations)).
@@ -798,7 +799,7 @@ lock file that another tool reads, can back one.
   in scope, as `IsSeq` gives it the meaning that the context holds. Haxl (Marlow et al., ICFP 2014)
   runs the independent statements of a `do` block concurrently through `Applicative`.
 - **Concurrent separation logic.** Its rule for parallel composition splits the resources between
-  the two threads. `with par::begin():` keeps only what its branches can share.
+  the two threads. `with par::begin():` keeps only what the statements in its block can share.
 - **Rust's `Sync`.** A scoped thread cannot borrow state whose type is not `Sync`, as a parallel
   context holds no `Seq`.
 - **Kotlin's `CoroutineContext`.** `withContext` merges elements into the context of its block, and
