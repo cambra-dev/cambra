@@ -256,6 +256,14 @@ impl CheckpointCommitter {
         self.state.committed(committed);
     }
 
+    /// Run `copy`, a copy of the storage, while no commit is in flight, so the copy holds no
+    /// commit in part.
+    #[cfg(test)]
+    pub(crate) fn while_quiet<R>(&self, copy: impl FnOnce() -> R) -> R {
+        let _quiet = self.quiet();
+        copy()
+    }
+
     /// The queue, once no commit is in flight. The thread starts none while the caller holds it,
     /// so a copy of the storage taken under it holds no commit in part.
     #[cfg(test)]

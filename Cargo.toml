@@ -80,6 +80,13 @@ serde_json = "1"
 # Encodes breaker checkpoints (`src/interpreter/tile_operators/checkpoint.rs`): a compact binary
 # serde format that, unlike JSON, takes maps keyed by any value.
 postcard = { version = "1", features = ["use-std"] }
+# The disk engine of the checkpoint storage (`src/interpreter/durability/redb_storage.rs`): an
+# embedded key-value store in one file, with transactions that commit durably. Pinned exactly: the
+# file format is redb's, so a version change is a deliberate step. redb 5.0.0 refuses a file of
+# another file format version at `Database::create` (`UpgradeRequired` for an older one, a
+# `Corrupted` storage error for a newer one), and `RedbStorage::create` answers the refusal as
+# `StoreError::Storage`.
+redb = "=5.0.0"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Full Unicode case folding for `std::string::casefold` (`src/primitive.rs`).
 unicase = "2.10"
