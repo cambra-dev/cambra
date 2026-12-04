@@ -1288,22 +1288,18 @@ impl MapResultToConstProducer {
         // A collection constant repeated down a column states each copy's completeness without
         // knowing which row holds it, so it is qualified by the rows that do
         // (`src/interpreter/design-operators.md`, "The completeness contract").
-        let held = self
-            .level
-            .enclosing()
-            .map(|rows| input_tile.paths_predicate(rows));
         // Stated over tiles rather than columns: `Replace` never reads the values, and the
         // two `Zip` modes pair with them whatever they carry — a level included, which a
         // column has nowhere to put.
         let mut output = input_tile;
         output.unfollow_values_at(self.level);
-        let slot = output.values_at_mut(self.level);
-        let values = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        let values = output.values_at_mut(self.level).take();
         let mut const_tile = repeat_tile(constant_tile, values.rows());
-        if let Some(held) = &held {
-            const_tile.map_level_predicates(&mut |depth, pred| pred.qualified_by(held, depth));
+        if let Some(level) = self.level.enclosing() {
+            const_tile
+                .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *slot = match mode {
+        *output.values_at_mut(self.level) = match mode {
             MapResultToConstMode::Replace => const_tile,
             MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
             MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
@@ -1751,16 +1747,9 @@ impl TileProducer for MapResultWithSourceProducer {
             self.tiling().values_at(values_at),
         );
         if let Some(level) = values_at.enclosing() {
-            // A source's nested completion applies only to the rows in this read.
-            // Flat values have no level statements; an empty group may still state completion.
-            let mut rows = None;
-            values.map_level_predicates(&mut |depth, pred| {
-                if pred.is_false() {
-                    return Predicate::False;
-                }
-                let rows = rows.get_or_insert_with(|| input_tile.paths_predicate(level));
-                pred.qualified_by(rows, depth)
-            });
+            values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                input_tile.paths_predicate(level)
+            }));
         }
         *input_tile.values_at_mut(values_at) = values;
         input_tile
