@@ -1042,6 +1042,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::BeginTxn
         | Builtin::AwaitFinal
         | Builtin::CellRef(_)
+        | Builtin::CellDeref(_)
         | Builtin::Copair
         | Builtin::FinalRead
         | Builtin::VariantProject(_)

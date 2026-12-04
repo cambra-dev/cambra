@@ -10,7 +10,7 @@ use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
-use crate::ccl::place::{EvaluatedKey, Footprint, FootprintStep};
+use crate::ccl::place::{EvaluatedKey, Footprint};
 use crate::ccl::ty::RenderCtx;
 use smol_str::SmolStr;
 use std::{
@@ -345,23 +345,29 @@ impl Requirement {
         }
     }
 
-    /// This requirement with `f` applied to each type operand. A region is kept, and an
-    /// ordering requirement's own state is its copy's ([`Self::with_ordering`]).
+    /// This requirement with `f` applied to each type operand and each type a region's
+    /// reference root holds. An ordering requirement's own state is its copy's
+    /// ([`Self::with_ordering`]).
     pub(crate) fn map_types(&self, f: impl FnMut(&crate::ccl::Type) -> crate::ccl::Type) -> Self {
-        match &self.operands {
-            RequirementOperands::Types(args) => Self {
-                trait_: self.trait_.clone(),
-                operands: RequirementOperands::Types(args.iter().map(f).collect()),
-            },
-            RequirementOperands::Region(_) | RequirementOperands::Ordering(_) => self.clone(),
+        let operands = match &self.operands {
+            RequirementOperands::Types(args) => {
+                RequirementOperands::Types(args.iter().map(f).collect())
+            }
+            RequirementOperands::Region(region) => RequirementOperands::Region(region.map_types(f)),
+            RequirementOperands::Ordering(_) => self.operands.clone(),
+        };
+        Self {
+            operands,
+            ..self.clone()
         }
     }
 
-    /// The types [`Self::map_types`] maps: a requirement's type operands.
-    pub(crate) fn types(&self) -> &[crate::ccl::Type] {
+    /// The types [`Self::map_types`] maps.
+    pub(crate) fn types(&self) -> Vec<&crate::ccl::Type> {
         match &self.operands {
-            RequirementOperands::Types(args) => args,
-            RequirementOperands::Region(_) | RequirementOperands::Ordering(_) => &[],
+            RequirementOperands::Types(args) => args.iter().collect(),
+            RequirementOperands::Region(region) => region.types().collect(),
+            RequirementOperands::Ordering(_) => Vec::new(),
         }
     }
 
@@ -443,13 +449,7 @@ impl Requirement {
     }
 
     pub(crate) fn resolved_types(&self, vars: &mut dyn Vars) -> Self {
-        self.map_types(|ty| {
-            if !crate::ccl::subst::type_contains_infer(ty) {
-                return ty.clone();
-            }
-            vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
-                .unwrap_or_else(|_| ty.clone())
-        })
+        self.map_types(|ty| resolve_operand_type(vars, ty))
     }
 
     /// An input from outside the program: opening a source, or a reading.
@@ -504,13 +504,7 @@ impl Requirement {
             return self.with_ordering(order.positions.clone(), capabilities);
         }
         match self.footprint() {
-            Some(region) => Self::read_region_of(
-                self.trait_.clone(),
-                Footprint {
-                    root: f(&region.root),
-                    path: region.path.iter().map(|step| step.map_name(f)).collect(),
-                },
-            ),
+            Some(region) => Self::read_region_of(self.trait_.clone(), region.map_names(f)),
             None => self.clone(),
         }
     }
@@ -518,6 +512,14 @@ impl Requirement {
     pub fn trait_(&self) -> &Trait {
         &self.trait_
     }
+}
+
+fn resolve_operand_type(vars: &mut dyn Vars, ty: &crate::ccl::Type) -> crate::ccl::Type {
+    if !crate::ccl::subst::type_contains_infer(ty) {
+        return ty.clone();
+    }
+    vars.solving(|solver| crate::ccl::infer::solve::resolve_var_type(solver, ty))
+        .unwrap_or_else(|_| ty.clone())
 }
 
 impl PartialOrd for Requirement {
@@ -811,7 +813,7 @@ impl Effect {
     /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
-            Effect::Write(x) | Effect::WriteCell(x) => Some(&x.root),
+            Effect::Write(x) | Effect::WriteCell(x) => x.binding(),
             Effect::Append(x) => Some(x),
             Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => None,
         }
@@ -821,6 +823,30 @@ impl Effect {
         match self {
             Effect::Write(p) | Effect::WriteCell(p) => Some(p),
             _ => None,
+        }
+    }
+
+    /// The types [`Self::map_types`] maps.
+    pub(crate) fn types(&self) -> Vec<&crate::ccl::Type> {
+        match self {
+            Effect::Write(p) | Effect::WriteCell(p) => p.types().collect(),
+            Effect::Raise(r) => vec![&r.ty],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn map_types(
+        &self,
+        f: &mut dyn FnMut(&crate::ccl::Type) -> crate::ccl::Type,
+    ) -> Self {
+        match self {
+            Effect::Write(p) => Effect::Write(p.map_types(f)),
+            Effect::WriteCell(p) => Effect::WriteCell(p.map_types(f)),
+            Effect::Raise(r) => Effect::Raise(Raised {
+                ty: f(&r.ty),
+                ..r.clone()
+            }),
+            _ => self.clone(),
         }
     }
 
@@ -906,7 +932,7 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
         N::MutWrite { place, .. } => own.causes.iter().any(|effect| {
             effect
                 .footprint()
-                .is_some_and(|access| access.root == place.root)
+                .is_some_and(|access| access.binding() == Some(&place.root))
         }),
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
@@ -1071,10 +1097,21 @@ impl Capabilities {
         map: &impl Fn(&Name) -> Option<Footprint>,
         map_key: &impl Fn(&EvaluatedKey) -> Option<EvaluatedKey>,
     ) -> Capabilities {
+        self.map_items(&|item| item.mapped_place(map, map_key, true))
+    }
+
+    pub(crate) fn map_regions(&self, map: &impl Fn(&Footprint, bool) -> Vec<Footprint>) -> Self {
+        self.map_items(&|item| item.map_regions(map, true))
+    }
+
+    fn map_items<I: IntoIterator<Item = Capability>>(
+        &self,
+        map: &impl Fn(&Capability) -> I,
+    ) -> Self {
         let set = match self.repr() {
             Repr::Children(children) => {
                 return Capabilities(Rc::new(Repr::Children(
-                    children.map_parts(&mut |part| part.mapped_key_terms(map, map_key)),
+                    children.map_parts(&mut |part| part.map_items(map)),
                 )));
             }
             Repr::Known(set) => set,
@@ -1088,10 +1125,7 @@ impl Capabilities {
             tops: BTreeSet::new(),
             ..set.clone()
         };
-        for item in set
-            .items()
-            .filter_map(|item| item.mapped_place(map, map_key, true))
-        {
+        for item in set.items().flat_map(|item| map(&item)) {
             match item {
                 Capability::Requires(r) => {
                     mapped.requires.insert(r);
@@ -1173,8 +1207,11 @@ impl Capabilities {
         &self,
         region: &Footprint,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
+        storage: &crate::ccl::place::StorageRoots,
     ) -> bool {
-        self.set().items().any(|item| item.accesses(region, scope))
+        self.set()
+            .items()
+            .any(|item| item.accesses(region, scope, storage))
     }
 }
 
@@ -1366,12 +1403,54 @@ impl CapabilitySet {
             })
     }
 
-    /// This set with its typed requirements and exceptions at the types their bounds resolve to.
-    pub fn with_types_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
-        self.requires = std::mem::take(&mut self.requires)
-            .into_iter()
-            .map(|r| r.resolved_types(solver))
+    /// The types [`Self::map_types`] maps.
+    pub(crate) fn types(&self) -> Vec<&crate::ccl::Type> {
+        self.requires
+            .iter()
+            .flat_map(Requirement::types)
+            .chain(self.causes.iter().flat_map(Effect::types))
+            .chain(
+                self.tops
+                    .iter()
+                    .flat_map(|top| top.except.iter().flat_map(Capability::types)),
+            )
+            .chain(
+                self.params
+                    .iter()
+                    .flat_map(|p| p.except.iter().flat_map(Capability::types)),
+            )
+            .collect()
+    }
+
+    /// Restate typed operands without changing conditional requirement or exception identities.
+    pub(crate) fn map_types(
+        mut self,
+        f: &mut dyn FnMut(&crate::ccl::Type) -> crate::ccl::Type,
+    ) -> Self {
+        self.requires = self.requires.iter().map(|r| r.map_types(&mut *f)).collect();
+        self.causes = self.causes.iter().map(|e| e.map_types(f)).collect();
+        self.tops = self
+            .tops
+            .iter()
+            .map(|top| Every {
+                except: top.except.iter().map(|item| item.map_types(f)).collect(),
+                ..top.clone()
+            })
             .collect();
+        self.params = self
+            .params
+            .iter()
+            .map(|p| ClauseParam {
+                except: p.except.iter().map(|item| item.map_types(f)).collect(),
+                ..p.clone()
+            })
+            .collect();
+        self
+    }
+
+    /// This set with its typed operands at the types their bounds resolve to.
+    pub fn with_types_resolved(mut self, solver: &mut Solver) -> CapabilitySet {
+        self = self.map_types(&mut |ty| resolve_operand_type(solver, ty));
         self.causes = std::mem::take(&mut self.causes)
             .into_iter()
             .map(|e| match e {
@@ -2261,16 +2340,15 @@ impl Capability {
         widen: bool,
     ) -> Option<Self> {
         let restate = |region: &Footprint| {
-            let prefix = map(&region.root)?;
-            if !widen
-                && prefix
-                    .path
-                    .iter()
-                    .any(|step| matches!(step, FootprintStep::Index(None)))
-            {
+            let mapped = region.mapped_key_terms(map_key, widen)?;
+            let Some(name) = region.binding() else {
+                return Some(mapped);
+            };
+            let prefix = map(name)?;
+            if !widen && prefix.has_wildcard() {
                 return None;
             }
-            Some(region.mapped_key_terms(map_key, widen)?.under(&prefix))
+            Some(mapped.under(&prefix))
         };
         Some(match self {
             Capability::Requires(r) => {
@@ -2294,7 +2372,7 @@ impl Capability {
             }
             Capability::Causes(e) => Capability::Causes(match e.variable() {
                 None => e.clone(),
-                Some(x) => e.naming(map(x)?.root),
+                Some(x) => e.naming(map(x)?.binding()?.clone()),
             }),
             Capability::Every(top) => Capability::Every(Every {
                 except: top
@@ -2315,6 +2393,36 @@ impl Capability {
         })
     }
 
+    /// The types [`Self::map_types`] maps.
+    pub(crate) fn types(&self) -> Vec<&crate::ccl::Type> {
+        match self {
+            Capability::Requires(r) => r.types(),
+            Capability::Causes(e) => e.types(),
+            Capability::Every(Every { except, .. })
+            | Capability::Param(ClauseParam { except, .. }) => {
+                except.iter().flat_map(Capability::types).collect()
+            }
+        }
+    }
+
+    pub(crate) fn map_types(
+        &self,
+        f: &mut dyn FnMut(&crate::ccl::Type) -> crate::ccl::Type,
+    ) -> Self {
+        match self {
+            Capability::Requires(r) => Capability::Requires(r.map_types(f)),
+            Capability::Causes(e) => Capability::Causes(e.map_types(f)),
+            Capability::Every(top) => Capability::Every(Every {
+                except: top.except.iter().map(|item| item.map_types(f)).collect(),
+                ..top.clone()
+            }),
+            Capability::Param(p) => Capability::Param(ClauseParam {
+                except: p.except.iter().map(|item| item.map_types(f)).collect(),
+                ..p.clone()
+            }),
+        }
+    }
+
     fn map_names(&self, f: &mut dyn FnMut(&Name) -> Name) -> Self {
         match self {
             Capability::Requires(r) => Capability::Requires(r.map_terms(f)),
@@ -2331,10 +2439,12 @@ impl Capability {
     }
 
     fn key_names(&self) -> impl Iterator<Item = &Name> {
-        self.footprint()
-            .into_iter()
-            .flat_map(|region| &region.path)
-            .filter_map(FootprintStep::key_name)
+        let region = match self {
+            Capability::Requires(r) => r.footprint(),
+            Capability::Causes(e) => e.footprint(),
+            _ => None,
+        };
+        region.into_iter().flat_map(Footprint::key_names)
     }
 
     fn any_key(&self, pred: &impl Fn(&Name) -> bool) -> bool {
@@ -2409,7 +2519,11 @@ impl Capability {
             return None;
         }
         let region = self.footprint()?.intersection(other.footprint()?)?;
-        Some(match self {
+        Some(self.with_region(region))
+    }
+
+    pub(crate) fn with_region(&self, region: Footprint) -> Self {
+        match self {
             Capability::Requires(r) => {
                 Capability::Requires(Requirement::read_region_of(r.trait_.clone(), region))
             }
@@ -2418,7 +2532,39 @@ impl Capability {
                 Capability::Causes(Effect::WriteCell(region))
             }
             _ => unreachable!("only read and write capabilities have regions"),
-        })
+        }
+    }
+
+    fn map_regions(
+        &self,
+        map: &impl Fn(&Footprint, bool) -> Vec<Footprint>,
+        widen: bool,
+    ) -> Vec<Self> {
+        if let Some(region) = self.footprint() {
+            return map(region, widen)
+                .into_iter()
+                .map(|p| self.with_region(p))
+                .collect();
+        }
+        vec![match self {
+            Capability::Every(top) => Capability::Every(Every {
+                except: top
+                    .except
+                    .iter()
+                    .flat_map(|item| item.map_regions(map, !widen))
+                    .collect(),
+                ..top.clone()
+            }),
+            Capability::Param(p) => Capability::Param(ClauseParam {
+                except: p
+                    .except
+                    .iter()
+                    .flat_map(|item| item.map_regions(map, !widen))
+                    .collect(),
+                ..p.clone()
+            }),
+            _ => self.clone(),
+        }]
     }
 
     /// Whether this may read or overwrite the region, irrespective of access family.
@@ -2426,9 +2572,10 @@ impl Capability {
         &self,
         region: &Footprint,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
+        storage: &crate::ccl::place::StorageRoots,
     ) -> bool {
         if let Some(access) = self.footprint() {
-            return access.overlaps_in(region, scope);
+            return access.overlaps_in(region, scope, storage);
         }
         match self {
             Capability::Every(_) | Capability::Param(_) => [
@@ -2443,7 +2590,10 @@ impl Capability {
                     .within_key_scope(&|name| scope.contains_lexical(name))
                     .may_include(&mut Closed::default(), item)
             }),
-            _ => self.variable() == Some(&region.root),
+            _ => self
+                .variable()
+                .zip(region.binding())
+                .is_some_and(|(a, b)| a == b),
         }
     }
 
@@ -4089,7 +4239,11 @@ impl Capability {
     /// (`docs/chl-spec.md`, "Places and values").
     pub fn effect_on_a_place(&self) -> Option<&Effect> {
         match self {
-            Capability::Causes(effect) if effect.variable().is_some() => Some(effect),
+            Capability::Causes(effect)
+                if effect.footprint().is_some() || effect.variable().is_some() =>
+            {
+                Some(effect)
+            }
             _ => None,
         }
     }
@@ -4098,7 +4252,7 @@ impl Capability {
     /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
-            Capability::Requires(r) => r.footprint().map(|region| &region.root),
+            Capability::Requires(r) => r.footprint().and_then(Footprint::binding),
             Capability::Causes(effect) => effect.variable(),
             Capability::Param(_) | Capability::Every(_) => None,
         }
@@ -4137,9 +4291,9 @@ impl CapabilitySet {
         for r in &self.requires {
             if let Some(region) = r.footprint() {
                 if include_roots {
-                    out.push(&region.root);
+                    out.extend(region.binding());
                 }
-                out.extend(region.path.iter().filter_map(FootprintStep::key_name));
+                out.extend(region.key_names());
             }
         }
         for e in &self.causes {
@@ -4147,7 +4301,7 @@ impl CapabilitySet {
                 out.extend(e.variable());
             }
             if let Some(p) = e.footprint() {
-                out.extend(p.path.iter().filter_map(FootprintStep::key_name));
+                out.extend(p.key_names());
             }
         }
         for except in self
@@ -4431,9 +4585,9 @@ pub fn own_state_as_module(
     if let crate::ccl::Type::Fun { capabilities, .. } = ty {
         let set = capabilities.set_in(vars);
         let hidden = |item: &Capability| match item {
-            Capability::Causes(Effect::WriteCell(x)) => own(&x.root),
-            Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
-                r.footprint().is_some_and(|region| own(&region.root))
+            Capability::Causes(Effect::WriteCell(x)) => x.binding().is_some_and(own),
+            Capability::Requires(r) if r.trait_ == Trait::read_cell() => {
+                r.footprint().and_then(Footprint::binding).is_some_and(own)
             }
             Capability::Every(top) => matches!(top.owner, Some(Owner::Home(Home::Run(_)))),
             _ => false,
@@ -4583,20 +4737,33 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Capability {
     fn walk_held(&self, v: &mut dyn crate::ccl::infer::solver::held::HeldVisitor) {
         match self {
             Capability::Requires(r) => r.walk_held(v),
-            Capability::Causes(Effect::Raise(raised)) => raised.ty.walk_held(v),
+            Capability::Causes(effect) => {
+                for ty in effect.types() {
+                    ty.walk_held(v);
+                }
+            }
             Capability::Every(e) => e.except.walk_held(v),
             Capability::Param(p) => p.except.walk_held(v),
-            Capability::Causes(_) => {}
         }
     }
 
     fn rewrite_held(&mut self, m: &mut dyn crate::ccl::infer::solver::held::HeldRewriter) -> bool {
         match self {
             Capability::Requires(r) => r.rewrite_held(m),
-            Capability::Causes(Effect::Raise(raised)) => raised.ty.rewrite_held(m),
+            Capability::Causes(effect) => {
+                let mut changed = false;
+                let rewritten = effect.map_types(&mut |ty| {
+                    let mut ty = ty.clone();
+                    changed |= ty.rewrite_held(m);
+                    ty
+                });
+                if changed {
+                    *effect = rewritten;
+                }
+                changed
+            }
             Capability::Every(e) => e.except.rewrite_held(m),
             Capability::Param(p) => p.except.rewrite_held(m),
-            Capability::Causes(_) => false,
         }
     }
 }
@@ -4691,7 +4858,11 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
                     ty.walk_held(v);
                 }
             }
-            RequirementOperands::Region(_) => {}
+            RequirementOperands::Region(region) => {
+                for ty in region.types() {
+                    ty.walk_held(v);
+                }
+            }
             RequirementOperands::Ordering(order) => {
                 v.held(Held::Ordering(self.clone()));
                 order.positions.walk_held(v);
@@ -4714,7 +4885,18 @@ impl crate::ccl::infer::solver::held::HoldsSolverState for Requirement {
                 }
                 changed
             }
-            RequirementOperands::Region(_) => false,
+            RequirementOperands::Region(region) => {
+                let mut changed = false;
+                let rewritten = region.map_types(|ty| {
+                    let mut ty = ty.clone();
+                    changed |= ty.rewrite_held(m);
+                    ty
+                });
+                if changed {
+                    *region = rewritten;
+                }
+                changed
+            }
             RequirementOperands::Ordering(_) => {
                 if let Some(replaced) = m.ordering(self) {
                     *self = replaced;
@@ -4761,6 +4943,7 @@ impl Requirement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ccl::place::FootprintStep;
 
     /// Context requirements order by supplier, so a `requires` clause lists the transaction,
     /// then the run's input, then the reads; and a term argument is written in parentheses.
@@ -5226,6 +5409,134 @@ mod tests {
         r.ordering().unwrap().decision(&Solver::new());
     }
 
+    fn addresses(sites: &[&str]) -> crate::ccl::Type {
+        use crate::ccl::{BaseType, FieldKey, Label, Type};
+        Type::variant(
+            sites
+                .iter()
+                .map(|site| {
+                    (
+                        FieldKey::Name(Label::new(*site)),
+                        Type::Base(BaseType::Unit),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn reference_footprints_keep_the_site_set_when_the_key_leaves_scope() {
+        let solver = &mut Solver::new();
+        let key = Name::fresh("r");
+        let outer = Telescope::empty();
+        let inner = outer.extended(key.clone());
+        let address = addresses(&["a", "b"]);
+        let region = Footprint::reference(address.clone(), Some(EvaluatedKey::Value(key.clone())));
+        let access = Capability::Causes(Effect::WriteCell(region.clone()));
+        let read = Capability::Requires(Requirement::read_cell_region(region.clone()));
+        let excluded = Capability::Every(Family::WriteCell.top().less(solver, [access.clone()]));
+        let input = CapabilityVar::fresh(solver, 0, &inner);
+        for item in [access, read, excluded] {
+            input.record(solver, LocatedCapability { item, at: None });
+        }
+        let output = CapabilityVar::fresh(solver, 0, &outer);
+        output.flows_from(solver, &input, Filter::default());
+        let wildcard = Footprint::reference(address, None);
+        let items: Vec<_> = output.resolved(solver).into_iter().collect();
+        assert!(
+            items
+                .iter()
+                .any(|c| c.item == Capability::Causes(Effect::WriteCell(wildcard.clone())))
+        );
+        assert!(items.iter().any(
+            |c| c.item == Capability::Requires(Requirement::read_cell_region(wildcard.clone()))
+        ));
+        assert!(
+            items
+                .iter()
+                .any(|c| c.item == Capability::Every(Family::WriteCell.top()))
+        );
+        assert!(!items.iter().any(|c| c.item.any_key(&|n| n == &key)));
+    }
+
+    #[test]
+    fn reference_footprints_use_the_same_region_algebra() {
+        use crate::ccl::ProjKey;
+        let k = EvaluatedKey::Value(Name::fresh("r"));
+        let a = Footprint::reference(addresses(&["a", "b"]), None);
+        let b = Footprint::reference(addresses(&["b", "c"]), Some(k.clone()));
+        let common = Footprint::reference(addresses(&["b"]), Some(k.clone()));
+        let disjoint = Footprint::reference(addresses(&["d"]), Some(k));
+        assert!(a.overlaps(&b));
+        assert!(a.covers(&common));
+        assert_eq!(a.intersection(&b), Some(common.clone()));
+        assert!(!a.overlaps(&disjoint));
+        assert!(!b.overlaps(&disjoint));
+        let mut left = common.clone();
+        left.path.push(FootprintStep::Field(ProjKey::Index(0)));
+        let mut right = common.clone();
+        right.path.push(FootprintStep::Field(ProjKey::Index(1)));
+        assert!(common.covers(&left));
+        assert!(!left.overlaps(&right));
+        assert!(
+            a.overlaps(&Name::fresh("direct").into()),
+            "an unresolved direct site mapping is conservative"
+        );
+        let solver = &mut Solver::new();
+        let unknown = Footprint::reference(crate::ccl::infer::solver::fresh_var(solver, 1), None);
+        assert!(a.overlaps(&unknown));
+        assert!(!a.covers(&unknown));
+    }
+
+    #[test]
+    fn reference_footprint_overlap_respects_storage_identity() {
+        use crate::ccl::{Label, place::StorageRoots};
+        let root_a = Name::fresh("a");
+        let root_b = Name::fresh("b");
+        let local = Name::fresh("local");
+        let loan = Name::fresh("loan");
+        let storage = StorageRoots {
+            cells: [
+                (root_a.clone(), Label::new("a")),
+                (root_b.clone(), Label::new("b")),
+            ]
+            .into(),
+            locals: [local.clone()].into(),
+        };
+        let region = Footprint::reference(addresses(&["a"]), None);
+        let scope = Default::default();
+        assert!(region.overlaps_in(&root_a.into(), &scope, &storage));
+        assert!(!region.overlaps_in(&root_b.into(), &scope, &storage));
+        assert!(!region.overlaps_in(&local.into(), &scope, &storage));
+        assert!(region.overlaps_in(&loan.into(), &scope, &storage));
+    }
+
+    #[test]
+    fn named_cell_and_reference_use_the_same_address_region() {
+        use crate::ccl::Label;
+        let cell = Footprint::from(Name::fresh("a")).at_cell_site(&Label::new("a"));
+        let indirect = Footprint::reference(addresses(&["a"]), None);
+        let other = Footprint::reference(addresses(&["b"]), None);
+        assert!(cell.covers(&indirect));
+        assert!(indirect.covers(&cell));
+        assert!(cell.overlaps(&indirect));
+        assert!(!cell.overlaps(&other));
+        assert!(!cell.has_wildcard());
+    }
+
+    #[test]
+    fn reference_footprint_address_types_are_part_of_content_identity() {
+        use crate::ccl::{Expr, Lit, content_hash::content_hash};
+        let effectful = |site| {
+            let region = Footprint::reference(addresses(&[site]), None);
+            let mut set = CapabilitySet::default();
+            set.causes.insert(Effect::WriteCell(region.clone()));
+            set.requires.insert(Requirement::read_cell_region(region));
+            Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set))
+        };
+        assert_ne!(content_hash(&effectful("a")), content_hash(&effectful("b")));
+    }
+
     #[test]
     fn footprint_coverage_and_overlap_are_distinct() {
         use crate::ccl::{Lit, ProjKey, place::FootprintStep};
@@ -5288,7 +5599,7 @@ mod tests {
         let root = Name::fresh("cell");
         let key = Name::fresh("k");
         let region = Footprint {
-            root: root.clone(),
+            root: root.clone().into(),
             path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
         };
         let outer = Telescope::empty().extended(root);
@@ -5336,7 +5647,7 @@ mod tests {
         let root = Name::fresh("cell");
         let key = Name::fresh("k");
         let region = Footprint {
-            root: root.clone(),
+            root: root.clone().into(),
             path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
         };
         let inner = Capability::Every(Family::WriteCell.top().less(
@@ -5363,7 +5674,7 @@ mod tests {
             panic!("nested exclusion was lost")
         };
         let expected = Capability::Causes(Effect::WriteCell(Footprint {
-            root,
+            root: root.into(),
             path: vec![FootprintStep::Index(None)],
         }));
         assert!(excluded.except.contains(&expected));
@@ -5374,7 +5685,7 @@ mod tests {
         use crate::ccl::{Expr, Lit, subst::Subst};
         let key = Name::fresh("k");
         let region = Footprint {
-            root: Name::fresh("cell"),
+            root: Name::fresh("cell").into(),
             path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
         };
         let mut set = CapabilitySet::default();
@@ -5405,7 +5716,7 @@ mod tests {
         let expression = |key| {
             let mut set = CapabilitySet::default();
             let region = Footprint {
-                root: root.clone(),
+                root: root.clone().into(),
                 path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key)))],
             };
             set.requires
@@ -5431,7 +5742,7 @@ mod tests {
         let inner = Name::fresh("inner");
         let root = Name::fresh("cell");
         let region = |name| Footprint {
-            root: root.clone(),
+            root: root.clone().into(),
             path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(name)))],
         };
         let mut set = CapabilitySet::default();
@@ -5459,7 +5770,7 @@ mod tests {
                 .set()
                 .causes
                 .contains(&Effect::WriteCell(Footprint {
-                    root,
+                    root: root.into(),
                     path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::Int(
                         3
                     ))))],
@@ -5474,7 +5785,7 @@ mod tests {
         let expression = |name: Name| {
             let mut set = CapabilitySet::default();
             let region = Footprint {
-                root: root.clone(),
+                root: root.clone().into(),
                 path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(name)))],
             };
             set.causes.insert(Effect::WriteCell(region));
@@ -5536,7 +5847,7 @@ mod tests {
         let root = Name::from("cell");
         let effectful = |i| {
             let region = Footprint {
-                root: root.clone(),
+                root: root.clone().into(),
                 path: vec![FootprintStep::Field(ProjKey::Index(i))],
             };
             let mut set = CapabilitySet::default();
@@ -5553,11 +5864,11 @@ mod tests {
         let param = Name::from("param");
         let field = FootprintStep::Field(ProjKey::Index(0));
         let region = Footprint {
-            root: param.clone(),
+            root: param.clone().into(),
             path: vec![field.clone()],
         };
         let prefix = Footprint {
-            root: Name::from("cell"),
+            root: Name::from("cell").into(),
             path: vec![FootprintStep::Field(ProjKey::Index(1))],
         };
         let mut set = CapabilitySet::default();

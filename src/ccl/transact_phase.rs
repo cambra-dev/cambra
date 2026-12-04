@@ -62,7 +62,9 @@
 
 pub(crate) mod entry_accesses;
 mod product_cells;
+mod references;
 pub(crate) use product_cells::split as split_product_cells;
+pub(crate) use references::materialize_ref_reads;
 
 use crate::ccl::Label;
 use crate::ccl::Occurrence;

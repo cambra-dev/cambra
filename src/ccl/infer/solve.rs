@@ -1767,15 +1767,10 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
         &mut self,
         capabilities: &crate::ccl::capabilities::Capabilities,
     ) -> Option<crate::ccl::capabilities::Capabilities> {
-        use crate::ccl::capabilities::{Capabilities, Effect, Repr};
+        use crate::ccl::capabilities::{Capabilities, Repr};
         match capabilities.repr() {
             Repr::Written(_) => None,
-            Repr::Known(set)
-                if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_)))
-                    && set.requires.iter().all(|r| r.types().is_empty()) =>
-            {
-                None
-            }
+            Repr::Known(set) if set.types().is_empty() => None,
             Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
                 capabilities
                     .set_reading(self.solver, &mut self.read.read)

@@ -321,12 +321,7 @@ pub(super) fn lower_call(
                     "`ref` takes a root cell by name",
                 ));
             };
-            if !ctx.is_root_cell(name) {
-                return Err(LoweringError::unsupported(
-                    arg.span,
-                    format!("`{name}` must name a root cell to take its reference"),
-                ));
-            }
+            require_root_cell(name, arg.span, ctx)?;
             let Some(decl) = ctx.std_ref.clone() else {
                 return Err(LoweringError::unsupported(
                     func.span,
@@ -821,6 +816,31 @@ pub(super) fn lower_call_arg(
     Ok(ctx.tag_image(Expr::borrow(place), arg.span))
 }
 
+fn require_root_cell(name: &str, span: Span, ctx: &LoweringContext) -> Result<(), LoweringError> {
+    if ctx.is_root_cell(name) {
+        Ok(())
+    } else {
+        Err(LoweringError::unsupported(
+            span,
+            format!("`{name}` must name a root cell to take its reference"),
+        ))
+    }
+}
+
+fn dereference_root<'a>(
+    operand: &'a Spanned<ChlExpr>,
+    ctx: &LoweringContext,
+) -> Result<(&'a str, Span), LoweringError> {
+    let (name, span) = operand.node.direct_cell_reference().ok_or_else(|| {
+        LoweringError::unsupported(
+            operand.span,
+            "dereferencing a reference currently requires `*ref(root_cell)`",
+        )
+    })?;
+    require_root_cell(name, span, ctx)?;
+    Ok((name, span))
+}
+
 /// Lower a name and its syntactic projections as a place, without lowering the
 /// projections as applications of value functions.
 pub(super) fn lower_place(
@@ -833,6 +853,13 @@ pub(super) fn lower_place(
     use crate::ccl::place::{Place, Projection};
     match &expr.node {
         ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
+        ChlExpr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } => {
+            let (name, span) = dereference_root(operand, ctx)?;
+            Ok(Place::whole(name, ctx.occurrence_at(span)))
+        }
         ChlExpr::Borrow(place) if allow_borrow => {
             lower_place(place, ctx, false, invalid_root, lower_key)
         }
@@ -1120,12 +1147,27 @@ pub(super) fn lower_unaryop(
     operand: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let inner = lower_expr(operand, ctx)?;
     let kind = match op {
         UnaryOp::Neg => UnaryOpKind::Neg,
         UnaryOp::Not => UnaryOpKind::Not,
         UnaryOp::NotRefined => UnaryOpKind::NotRefined,
+        UnaryOp::Deref => {
+            if operand.node.direct_cell_reference().is_some() {
+                let (name, span) = dereference_root(operand, ctx)?;
+                return Ok(ctx.reference(Name::raw(name), span));
+            }
+            let Some(decl) = ctx.std_ref.clone() else {
+                return Err(LoweringError::unsupported(
+                    operand.span,
+                    "dereference requires `std::Ref`",
+                ));
+            };
+            let value = lower_expr(operand, ctx)?;
+            let deref = ctx.tag_image(Expr::builtin(Builtin::CellDeref(decl)), operand.span);
+            return Ok(Expr::apply(value, deref));
+        }
     };
+    let inner = lower_expr(operand, ctx)?;
     // Constant-fold `-Int(n)` to `Lit(Int(-n))`. Downstream stages
     // (`operator_conversion`'s list-literal path in particular) only accept
     // concrete literals as list elements; without this fold, programs like

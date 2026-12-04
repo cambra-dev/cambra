@@ -48,6 +48,10 @@ implemented, or syntax copied from a program that does not compile.
   runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
   read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+- **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
+  Inside a transaction in the cell's realm, `*r` reads the whole cell `r` names and `r->field` reads
+  a field. Writing or borrowing through a reference works only as `*ref(x)` or `ref(x)->field`
+  ([References to root cells](../../../docs/chl-spec.md#references-to-root-cells)).
 - **A cell's realm is the commit order its transactions share.** After `import std::txn`, a nominal
   type `R` with `instance txn::Realm(R)` is a realm: `Cell(V, R)` places a cell in it, and
   `with begin(R):` opens a block that supplies `Transaction(R)`. A block touches only cells of its

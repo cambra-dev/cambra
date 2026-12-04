@@ -867,15 +867,22 @@ where
         // `.m(args)` is a method call, one postfix rather than an attribute then a call, so
         // it stays apart from calling the function a field holds, `(r.f)(args)`
         // (`docs/chl-spec.md`, "Associated functions and methods").
-        let method_call = just(Token::Dot)
-            .ignore_then(attr_key.clone())
-            .then(call_arg_list)
-            .map(|((qualifier, name), args)| PostfixOp::MethodCall(name, qualifier, args))
-            .boxed();
-        let attribute = just(Token::Dot)
-            .ignore_then(attr_key)
-            .map(|(qualifier, name)| PostfixOp::Attribute(name, qualifier))
-            .boxed();
+        let field_access = |separator: BoxedParser<'src, I, Option<Span>>| {
+            let field = separator.then(attr_key.clone()).boxed();
+            let method_call = field
+                .clone()
+                .then(call_arg_list.clone())
+                .map(|((deref, (qualifier, name)), args)| {
+                    PostfixOp::MethodCall(deref, name, qualifier, args)
+                })
+                .boxed();
+            let attribute = field
+                .map(|(deref, (qualifier, name))| PostfixOp::Attribute(deref, name, qualifier))
+                .boxed();
+            method_call.or(attribute).boxed()
+        };
+        let dot_field = field_access(just(Token::Dot).to(None).boxed());
+        let ref_field = field_access(just(Token::Arrow).map_with(|_, e| Some(e.span())).boxed());
 
         // `!` after anything but a subscript unwraps an `Option`; after a subscript the
         // subscript parser above has already taken it as the proven lookup.
@@ -891,296 +898,20 @@ where
                     Some(_) => Spanned::new(e.span(), Expr::Borrow(Box::new(atom))),
                     None => atom,
                 });
-        let postfix = place_atom
-            .clone()
-            .foldl_with(
-                choice((call_args, subscript, method_call, attribute, unwrap)).repeated(),
-                |target, op, e| {
-                    let span = e.span();
-                    let node = match op {
-                        PostfixOp::Call(args) => Expr::Call {
-                            func: Box::new(target),
-                            args,
-                        },
-                        PostfixOp::Unwrap => Expr::Unwrap(Box::new(target)),
-                        PostfixOp::Subscript(index, checked) => Expr::Subscript {
-                            target: Box::new(target),
-                            index,
-                            checked,
-                        },
-                        PostfixOp::Attribute(attr, attr_qualifier) => Expr::Attribute {
-                            target: Box::new(target),
-                            attr: attr.node,
-                            attr_span: attr.span,
-                            attr_qualifier,
-                        },
-                        PostfixOp::MethodCall(method, qualifier, args) if qualifier.is_empty() => {
-                            Expr::MethodCall {
-                                receiver: Box::new(target),
-                                method,
-                                args,
-                            }
-                        }
-                        // A qualified method path, `x.mod::Price::discounted(10)`, keeps the
-                        // shape of a call of an attribute, which module syntax refuses.
-                        PostfixOp::MethodCall(attr, attr_qualifier, args) => {
-                            let attr_span = attr.span;
-                            let func = Expr::Attribute {
-                                target: Box::new(target),
-                                attr: attr.node,
-                                attr_span,
-                                attr_qualifier,
-                            };
-                            Expr::Call {
-                                func: Box::new(Spanned::new(span, func)),
-                                args,
-                            }
-                        }
-                    };
-                    Spanned::new(span, node)
-                },
-            )
-            .boxed();
-
-        // ---- Unary minus and `**` -----------------------------------
-        // One layer, because the two interleave: `**` binds tighter than the
-        // minus on its *left* (`-2 ** 2` is `-(2 ** 2)`) and looser than the
-        // minus on its *right* (`2 ** -1` needs no parens), so the exponent is
-        // the whole layer and the base is only a `postfix`.
-        let unary = recursive(|unary| {
-            let neg = just(Token::Minus)
-                .ignore_then(unary.clone())
-                .map_with(|operand, e| {
-                    Spanned::new(
-                        e.span(),
-                        Expr::UnaryOp {
-                            op: UnaryOp::Neg,
-                            operand: Box::new(operand),
-                        },
-                    )
-                });
-            // Right-associative: the exponent recurses through this layer, so
-            // `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
-            let power = postfix
+        let postfix = |field: BoxedParser<'src, I, PostfixOp>| {
+            place_atom
                 .clone()
-                .then(just(Token::StarStar).ignore_then(unary.clone()).or_not())
-                .map_with(|(base, exponent), e| match exponent {
-                    None => base,
-                    Some(exponent) => Spanned::new(
-                        e.span(),
-                        Expr::BinOp {
-                            left: Box::new(base),
-                            op: BinOp::Pow,
-                            right: Box::new(exponent),
-                        },
-                    ),
-                });
-            neg.or(power)
-        })
-        .boxed();
-
-        // ---- Binary precedence chain --------------------------------
-        // Helper: build a left-associative binop layer.
-        let make_binop =
-            |lhs: Spanned<Expr>, op: BinOp, rhs: Spanned<Expr>, span: Span| -> Spanned<Expr> {
-                Spanned::new(
-                    span,
-                    Expr::BinOp {
-                        left: Box::new(lhs),
-                        op,
-                        right: Box::new(rhs),
-                    },
+                .foldl_with(
+                    choice((call_args.clone(), subscript.clone(), field, unwrap.clone()))
+                        .repeated(),
+                    |target, op, e| fold_postfix(target, op, e.span()),
                 )
-            };
-
-        // Keep recursive re-entry from cloning the full concrete combinator chain.
-        // Without these boxes, `f(f(f(f(1))))` overflowed a 2 MiB test thread stack.
-        // See `chl-parser/design-chl-parser.md`, "Gotchas".
-        let product = unary
-            .clone()
-            .foldl_with(
-                choice((
-                    just(Token::Star).to(BinOp::Mul),
-                    just(Token::CaretStar).to(BinOp::MulRefined),
-                    just(Token::DoubleSlash).to(BinOp::FloorDiv),
-                ))
-                .then(unary.clone())
-                .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        let sum = product
-            .clone()
-            .foldl_with(
-                choice((
-                    just(Token::Plus).to(BinOp::Add),
-                    just(Token::CaretPlus).to(BinOp::AddRefined),
-                    just(Token::Minus).to(BinOp::Sub),
-                    just(Token::CaretMinus).to(BinOp::SubRefined),
-                ))
-                .then(product.clone())
-                .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        let collection_union = sum
-            .clone()
-            .foldl_with(
-                just(Token::PlusPlus)
-                    .to(BinOp::CollectionUnion)
-                    .then(sum.clone())
-                    .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        let log_and = collection_union
-            .clone()
-            .foldl_with(
-                just(Token::Amp)
-                    .to(BinOp::LogicalAnd)
-                    .then(collection_union.clone())
-                    .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        let log_xor = log_and
-            .clone()
-            .foldl_with(
-                just(Token::Caret)
-                    .to(BinOp::LogicalXor)
-                    .then(log_and.clone())
-                    .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        let log_or = log_xor
-            .clone()
-            .foldl_with(
-                just(Token::Pipe)
-                    .to(BinOp::LogicalOr)
-                    .then(log_xor.clone())
-                    .repeated(),
-                move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
-            )
-            .boxed();
-
-        // ---- Comparison chain (special: n-ary) ----------------------
-        let cmp_op = choice((
-            just(Token::EqEq).to(CmpOp::Eq),
-            just(Token::NotEq).to(CmpOp::NotEq),
-            just(Token::Lt).to(CmpOp::Lt),
-            just(Token::LtE).to(CmpOp::LtE),
-            just(Token::Gt).to(CmpOp::Gt),
-            just(Token::GtE).to(CmpOp::GtE),
-            just(Token::CaretEqEq).to(CmpOp::EqRefined),
-            just(Token::CaretLt).to(CmpOp::LtRefined),
-            just(Token::CaretLtE).to(CmpOp::LtERefined),
-            just(Token::CaretGt).to(CmpOp::GtRefined),
-            just(Token::CaretGtE).to(CmpOp::GtERefined),
-        ))
-        .boxed();
-        let comparison = log_or
-            .clone()
-            .then(cmp_op.then(log_or.clone()).repeated().collect::<Vec<_>>())
-            .map_with(|(first, rest), e| {
-                if rest.is_empty() {
-                    first
-                } else {
-                    let (ops, comparators): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
-                    Spanned::new(
-                        e.span(),
-                        Expr::Compare {
-                            left: Box::new(first),
-                            ops,
-                            comparators,
-                        },
-                    )
-                }
-            })
-            .boxed();
-
-        // ---- `not` (right-associative prefix) -----------------------
-        let bool_not = recursive(|n| {
-            choice((
-                just(Token::Not).to(UnaryOp::Not),
-                just(Token::CaretNot).to(UnaryOp::NotRefined),
-            ))
-            .then(n.clone())
-            .map_with(|(op, operand), e| {
-                Spanned::new(
-                    e.span(),
-                    Expr::UnaryOp {
-                        op,
-                        operand: Box::new(operand),
-                    },
-                )
-            })
-            .or(comparison.clone())
-        })
-        .boxed();
-
-        // ---- `and` / `or` (n-ary, flattened) ------------------------
-        let bool_and = bool_not
-            .clone()
-            .then(
-                choice((
-                    just(Token::And).to(BoolOp::And),
-                    just(Token::CaretAnd).to(BoolOp::AndRefined),
-                ))
-                .then(bool_not.clone())
-                .repeated()
-                .collect::<Vec<_>>(),
-            )
-            .map_with(|(first, rest), e| make_bool_op(first, rest, e.span()))
-            .boxed();
-
-        let bool_or = bool_and
-            .clone()
-            .then(
-                choice((
-                    just(Token::Or).to(BoolOp::Or),
-                    just(Token::CaretOr).to(BoolOp::OrRefined),
-                ))
-                .then(bool_and.clone())
-                .repeated()
-                .collect::<Vec<_>>(),
-            )
-            .map_with(|(first, rest), e| make_bool_op(first, rest, e.span()))
-            .boxed();
-
-        // ---- Ternary `then if cond else else_` ----------------------
-        // The else-branch is a **ternary**, not the whole expression: that is what chains
-        // (`a if c else b if d else e`, right-associative) while leaving anything looser to
-        // the levels above. For example, `a if c else m << v` feeds to the whole conditional
-        // (`docs/chl-spec.md`, "2.3 Expression precedence").
-        let ternary = recursive(|ternary| {
-            bool_or
-                .clone()
-                .then(
-                    just(Token::If)
-                        .ignore_then(bool_or.clone())
-                        .then_ignore(just(Token::Else))
-                        .then(ternary)
-                        .or_not(),
-                )
-                .map_with(|(then_expr, tail), e| match tail {
-                    None => then_expr,
-                    Some((cond, else_expr)) => Spanned::new(
-                        e.span(),
-                        Expr::IfExp {
-                            cond: Box::new(cond),
-                            then_expr: Box::new(then_expr),
-                            else_expr: Box::new(else_expr),
-                        },
-                    ),
-                })
-        })
-        .boxed();
+                .boxed()
+        };
+        let ternary = ternary_from_postfix(postfix(dot_field.clone().or(ref_field).boxed()));
+        // An unparenthesized arrow at this level separates a lambda's parameters
+        // from its body. Nested expressions use the ordinary recursive grammar.
+        let lambda_annotation = ternary_from_postfix(postfix(dot_field));
 
         // ---- Lambda (a top-level expression form) ----------------------
         //
@@ -1190,7 +921,7 @@ where
         let lambda_param = ident_only
             .then(
                 annotation_mode()
-                    .then(ternary.clone())
+                    .then(lambda_annotation)
                     .map(|(mode, ty)| TypeAnnotation { mode, ty })
                     .or_not(),
             )
@@ -1377,6 +1108,270 @@ enum CallArg {
     Named(RecordField),
 }
 
+/// The expression levels from postfix through ternary, with the caller's postfix grammar.
+fn ternary_from_postfix<'src, I>(
+    postfix: BoxedParser<'src, I, Spanned<Expr>>,
+) -> BoxedParser<'src, I, Spanned<Expr>>
+where
+    I: ValueInput<'src, Token = Token, Span = Span>,
+{
+    // ---- Unary minus and `**` -----------------------------------
+    // One layer, because the two interleave: `**` binds tighter than the
+    // minus on its *left* (`-2 ** 2` is `-(2 ** 2)`) and looser than the
+    // minus on its *right* (`2 ** -1` needs no parens), so the exponent is
+    // the whole layer and the base is a `postfix` or a dereference.
+    let dereference = just(Token::Star)
+        .ignore_then(postfix.clone())
+        .map_with(|operand, e| {
+            Spanned::new(
+                e.span(),
+                Expr::UnaryOp {
+                    op: UnaryOp::Deref,
+                    operand: Box::new(operand),
+                },
+            )
+        })
+        .boxed();
+    let borrowed_dereference = just(Token::Amp)
+        .ignore_then(dereference.clone())
+        .map_with(|place, e| Spanned::new(e.span(), Expr::Borrow(Box::new(place))));
+    let power_base = choice((dereference, borrowed_dereference, postfix.clone())).boxed();
+    let unary = recursive(|unary| {
+        let neg = just(Token::Minus)
+            .ignore_then(unary.clone())
+            .map_with(|operand, e| {
+                Spanned::new(
+                    e.span(),
+                    Expr::UnaryOp {
+                        op: UnaryOp::Neg,
+                        operand: Box::new(operand),
+                    },
+                )
+            });
+        // Right-associative: the exponent recurses through this layer, so
+        // `2 ** 3 ** 2` is `2 ** (3 ** 2)`.
+        let power = power_base
+            .clone()
+            .then(just(Token::StarStar).ignore_then(unary.clone()).or_not())
+            .map_with(|(base, exponent), e| match exponent {
+                None => base,
+                Some(exponent) => Spanned::new(
+                    e.span(),
+                    Expr::BinOp {
+                        left: Box::new(base),
+                        op: BinOp::Pow,
+                        right: Box::new(exponent),
+                    },
+                ),
+            });
+        neg.or(power)
+    })
+    .boxed();
+
+    // ---- Binary precedence chain --------------------------------
+    // Helper: build a left-associative binop layer.
+    let make_binop =
+        |lhs: Spanned<Expr>, op: BinOp, rhs: Spanned<Expr>, span: Span| -> Spanned<Expr> {
+            Spanned::new(
+                span,
+                Expr::BinOp {
+                    left: Box::new(lhs),
+                    op,
+                    right: Box::new(rhs),
+                },
+            )
+        };
+
+    // Keep recursive re-entry from cloning the full concrete combinator chain.
+    // Without these boxes, `f(f(f(f(1))))` overflowed a 2 MiB test thread stack.
+    // See `chl-parser/design-chl-parser.md`, "Gotchas".
+    let product = unary
+        .clone()
+        .foldl_with(
+            choice((
+                just(Token::Star).to(BinOp::Mul),
+                just(Token::CaretStar).to(BinOp::MulRefined),
+                just(Token::DoubleSlash).to(BinOp::FloorDiv),
+            ))
+            .then(unary.clone())
+            .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    let sum = product
+        .clone()
+        .foldl_with(
+            choice((
+                just(Token::Plus).to(BinOp::Add),
+                just(Token::CaretPlus).to(BinOp::AddRefined),
+                just(Token::Minus).to(BinOp::Sub),
+                just(Token::CaretMinus).to(BinOp::SubRefined),
+            ))
+            .then(product.clone())
+            .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    let collection_union = sum
+        .clone()
+        .foldl_with(
+            just(Token::PlusPlus)
+                .to(BinOp::CollectionUnion)
+                .then(sum.clone())
+                .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    let log_and = collection_union
+        .clone()
+        .foldl_with(
+            just(Token::Amp)
+                .to(BinOp::LogicalAnd)
+                .then(collection_union.clone())
+                .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    let log_xor = log_and
+        .clone()
+        .foldl_with(
+            just(Token::Caret)
+                .to(BinOp::LogicalXor)
+                .then(log_and.clone())
+                .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    let log_or = log_xor
+        .clone()
+        .foldl_with(
+            just(Token::Pipe)
+                .to(BinOp::LogicalOr)
+                .then(log_xor.clone())
+                .repeated(),
+            move |lhs, (op, rhs), e| make_binop(lhs, op, rhs, e.span()),
+        )
+        .boxed();
+
+    // ---- Comparison chain (special: n-ary) ----------------------
+    let cmp_op = choice((
+        just(Token::EqEq).to(CmpOp::Eq),
+        just(Token::NotEq).to(CmpOp::NotEq),
+        just(Token::Lt).to(CmpOp::Lt),
+        just(Token::LtE).to(CmpOp::LtE),
+        just(Token::Gt).to(CmpOp::Gt),
+        just(Token::GtE).to(CmpOp::GtE),
+        just(Token::CaretEqEq).to(CmpOp::EqRefined),
+        just(Token::CaretLt).to(CmpOp::LtRefined),
+        just(Token::CaretLtE).to(CmpOp::LtERefined),
+        just(Token::CaretGt).to(CmpOp::GtRefined),
+        just(Token::CaretGtE).to(CmpOp::GtERefined),
+    ))
+    .boxed();
+    let comparison = log_or
+        .clone()
+        .then(cmp_op.then(log_or.clone()).repeated().collect::<Vec<_>>())
+        .map_with(|(first, rest), e| {
+            if rest.is_empty() {
+                first
+            } else {
+                let (ops, comparators): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
+                Spanned::new(
+                    e.span(),
+                    Expr::Compare {
+                        left: Box::new(first),
+                        ops,
+                        comparators,
+                    },
+                )
+            }
+        })
+        .boxed();
+
+    // ---- `not` (right-associative prefix) -----------------------
+    let bool_not = recursive(|n| {
+        choice((
+            just(Token::Not).to(UnaryOp::Not),
+            just(Token::CaretNot).to(UnaryOp::NotRefined),
+        ))
+        .then(n.clone())
+        .map_with(|(op, operand), e| {
+            Spanned::new(
+                e.span(),
+                Expr::UnaryOp {
+                    op,
+                    operand: Box::new(operand),
+                },
+            )
+        })
+        .or(comparison.clone())
+    })
+    .boxed();
+
+    // ---- `and` / `or` (n-ary, flattened) ------------------------
+    let bool_and = bool_not
+        .clone()
+        .then(
+            choice((
+                just(Token::And).to(BoolOp::And),
+                just(Token::CaretAnd).to(BoolOp::AndRefined),
+            ))
+            .then(bool_not.clone())
+            .repeated()
+            .collect::<Vec<_>>(),
+        )
+        .map_with(|(first, rest), e| make_bool_op(first, rest, e.span()))
+        .boxed();
+
+    let bool_or = bool_and
+        .clone()
+        .then(
+            choice((
+                just(Token::Or).to(BoolOp::Or),
+                just(Token::CaretOr).to(BoolOp::OrRefined),
+            ))
+            .then(bool_and.clone())
+            .repeated()
+            .collect::<Vec<_>>(),
+        )
+        .map_with(|(first, rest), e| make_bool_op(first, rest, e.span()))
+        .boxed();
+
+    // ---- Ternary `then if cond else else_` ----------------------
+    // The else-branch is a **ternary**, not the whole expression: that is what chains
+    // (`a if c else b if d else e`, right-associative) while leaving anything looser to
+    // the levels above. For example, `a if c else m << v` feeds to the whole conditional
+    // (`docs/chl-spec.md`, "2.3 Expression precedence").
+    recursive(|ternary| {
+        bool_or
+            .clone()
+            .then(
+                just(Token::If)
+                    .ignore_then(bool_or.clone())
+                    .then_ignore(just(Token::Else))
+                    .then(ternary)
+                    .or_not(),
+            )
+            .map_with(|(then_expr, tail), e| match tail {
+                None => then_expr,
+                Some((cond, else_expr)) => Spanned::new(
+                    e.span(),
+                    Expr::IfExp {
+                        cond: Box::new(cond),
+                        then_expr: Box::new(then_expr),
+                        else_expr: Box::new(else_expr),
+                    },
+                ),
+            })
+    })
+    .boxed()
+}
+
 /// Intermediate type used by the postfix-chain fold.
 #[derive(Clone)]
 enum PostfixOp {
@@ -1385,11 +1380,95 @@ enum PostfixOp {
     /// form `c[k]!`.
     Subscript(Box<Spanned<Expr>>, bool),
     /// A field key and the qualifier of its label.
-    Attribute(Spanned<SmolStr>, Vec<Spanned<SmolStr>>),
-    /// `.m(args)`: the method's name, its path's qualifier, and the arguments.
-    MethodCall(Spanned<SmolStr>, Vec<Spanned<SmolStr>>, Vec<Spanned<Expr>>),
+    Attribute(Option<Span>, Spanned<SmolStr>, Vec<Spanned<SmolStr>>),
+    /// The arrow's span, if any, followed by the method name, qualifier, and arguments.
+    MethodCall(
+        Option<Span>,
+        Spanned<SmolStr>,
+        Vec<Spanned<SmolStr>>,
+        Vec<Spanned<Expr>>,
+    ),
     /// `!` after anything but a subscript.
     Unwrap,
+}
+
+/// A reference field first reads its reference value, then projects its cell.
+/// If the path carries a borrow marker, the borrow starts at the dereferenced cell.
+fn field_receiver(mut target: Spanned<Expr>, deref: Option<Span>) -> Spanned<Expr> {
+    let Some(arrow) = deref else {
+        return target;
+    };
+    let span = Span::new(target.span.file, target.span.start, arrow.end);
+    let borrowed = take_path_borrow(&mut target);
+    let place = Spanned::new(
+        span,
+        Expr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand: Box::new(target),
+        },
+    );
+    if borrowed {
+        Spanned::new(span, Expr::Borrow(Box::new(place)))
+    } else {
+        place
+    }
+}
+
+fn take_path_borrow(expr: &mut Spanned<Expr>) -> bool {
+    match &mut expr.node {
+        Expr::Attribute { target, .. }
+        | Expr::Subscript { target, .. }
+        | Expr::Call { func: target, .. } => take_path_borrow(target),
+        Expr::Borrow(_) => {
+            let Expr::Borrow(operand) = std::mem::replace(&mut expr.node, Expr::Error) else {
+                unreachable!()
+            };
+            *expr = *operand;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn fold_postfix(target: Spanned<Expr>, op: PostfixOp, span: Span) -> Spanned<Expr> {
+    let node = match op {
+        PostfixOp::Call(args) => Expr::Call {
+            func: Box::new(target),
+            args,
+        },
+        PostfixOp::Unwrap => Expr::Unwrap(Box::new(target)),
+        PostfixOp::Subscript(index, checked) => Expr::Subscript {
+            target: Box::new(target),
+            index,
+            checked,
+        },
+        PostfixOp::Attribute(deref, attr, attr_qualifier) => Expr::Attribute {
+            target: Box::new(field_receiver(target, deref)),
+            attr: attr.node,
+            attr_span: attr.span,
+            attr_qualifier,
+        },
+        PostfixOp::MethodCall(deref, method, qualifier, args) if qualifier.is_empty() => {
+            Expr::MethodCall {
+                receiver: Box::new(field_receiver(target, deref)),
+                method,
+                args,
+            }
+        }
+        PostfixOp::MethodCall(deref, attr, attr_qualifier, args) => {
+            let func = Expr::Attribute {
+                target: Box::new(field_receiver(target, deref)),
+                attr: attr.node,
+                attr_span: attr.span,
+                attr_qualifier,
+            };
+            Expr::Call {
+                func: Box::new(Spanned::new(span, func)),
+                args,
+            }
+        }
+    };
+    Spanned::new(span, node)
 }
 
 /// The n-ary boolean operation `first op₁ e₁ op₂ e₂ …`, flattened while the operator repeats.
@@ -3924,9 +4003,11 @@ fn expr_to_assign_target(spanned: Spanned<Expr>) -> Result<Spanned<AssignTarget>
         // lowering: `m[k]! := v` asks for a proof that `k` is present before the
         // write, and a write establishes presence rather than reading it, so there
         // is nothing for the `!` to mean.
-        node @ (Expr::Attribute { .. } | Expr::Subscript { checked: true, .. }) => {
-            AssignTarget::Projected(Box::new(Spanned::new(span, node)))
-        }
+        node @ (Expr::Attribute { .. }
+        | Expr::Subscript { checked: true, .. }
+        | Expr::UnaryOp {
+            op: UnaryOp::Deref, ..
+        }) => AssignTarget::Projected(Box::new(Spanned::new(span, node))),
         Expr::Qualified(q) => AssignTarget::Qualified(q),
         // `Price::new(r)`: a call of a name qualified by a type, whose arguments are the
         // binders a constructor pattern takes.
@@ -4136,36 +4217,66 @@ mod tests {
     }
 
     #[test]
-    fn pair_arrows_are_refused() {
-        let named_once = |src: &str, errors: Vec<ParseError>| {
-            let messages: Vec<String> = errors
-                .iter()
-                .map(|error| match error {
-                    ParseError::Parse(info) => info.message(),
-                    ParseError::Lex(error) => format!("lex error: {error}"),
-                })
-                .collect();
-            assert_eq!(messages, [STRAY_ARROW], "{src}");
+    fn reference_fields_share_the_place_path() {
+        for source in [
+            "r->f",
+            "r->f[0]",
+            "r->f->g",
+            "&r->f",
+            "&ref(x)->f",
+            "&r->f->g",
+        ] {
+            let expr = parse_e(source).node;
+            assert_eq!(expr.is_borrowed_path(), source.starts_with('&'), "{source}");
+            let (Expr::Attribute { target, .. } | Expr::Subscript { target, .. }) = expr else {
+                panic!("expected projection: {source}");
+            };
+            assert!(!matches!(target.node, Expr::Tuple(_)), "{source}");
+        }
+        let Expr::Attribute { target, .. } = parse_e("&r->f->g").node else {
+            panic!("expected the outer field");
         };
-        for expr in [
-            "a -> b",
-            "a -> b -> c",
-            "[a -> b]",
-            "[1: 2, 3 -> 4]",
-            r"\x -> x -> 1",
-            r#"["inc" -> \x -> x + 1]"#,
-        ] {
-            named_once(expr, parse_expr(expr).into_result().expect_err(expr));
-        }
-        for src in [
-            "for a -> b in m:\n    a\n",
-            "[a for a -> b in m]\n",
-            "f: (Int -> Int) = \\x -> x\n",
-            "def f(g: Int -> Int):\n    g(1)\n",
-            "def f(x: Int) -> Int:\n    x\n",
-        ] {
-            named_once(src, parse_mod(src).into_result().expect_err(src));
-        }
+        let Expr::Borrow(place) = target.node else {
+            panic!("expected a borrow of the final cell");
+        };
+        let Expr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } = place.node
+        else {
+            panic!("expected the final cell dereference");
+        };
+        let Expr::Attribute { target, .. } = operand.node else {
+            panic!("expected a reference read from the first cell");
+        };
+        assert!(matches!(
+            target.node,
+            Expr::UnaryOp {
+                op: UnaryOp::Deref,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_e(r"\r: Ref(Int) -> r->f").node,
+            Expr::Lambda { .. }
+        ));
+    }
+
+    /// Where `->` neither ends a lambda's binders nor reads a field through a reference, the
+    /// report names it.
+    #[test]
+    fn an_unexpected_arrow_names_its_replacements() {
+        let src = "def f(x: Int) -> Int:\n    x\n";
+        let messages: Vec<String> = parse_mod(src)
+            .into_result()
+            .expect_err(src)
+            .iter()
+            .map(|error| match error {
+                ParseError::Parse(info) => info.message(),
+                ParseError::Lex(error) => format!("lex error: {error}"),
+            })
+            .collect();
+        assert_eq!(messages, [STRAY_ARROW]);
     }
 
     /// A lambda parameter's annotation ends at the arrow that ends the binders.
@@ -4746,6 +4857,26 @@ mod tests {
             }
             other => panic!("expected Add, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dereference_binds_between_postfix_and_power() {
+        let Expr::BinOp {
+            op: BinOp::Pow,
+            left,
+            ..
+        } = parse_e("*row.ref ** 2").node
+        else {
+            panic!("expected power");
+        };
+        let Expr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } = left.node
+        else {
+            panic!("expected dereference");
+        };
+        assert!(matches!(operand.node, Expr::Attribute { .. }));
     }
 
     /// `**` binds tighter than `*` and groups to the right, and its two

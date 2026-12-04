@@ -468,8 +468,9 @@ noted:
 | 14 | `*` `//` | multiplicative |
 | 15 | unary `-` | prefix |
 | 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
-| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
-| 18 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
+| 17 | unary `*`, `&*` | dereference and borrow of a dereference ([References to root cells](#references-to-root-cells)) |
+| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `r->attr`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
+| 19 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
 its right, which is why one level cannot place it: `-2 ** 2` is `-(2 ** 2)`,
@@ -486,7 +487,9 @@ rejection is about rather than the associativity.
 expression ::= lambda_expr | yield_expr | fun_type | feed_expr
              | ternary | bool_or | bool_and | bool_not
              | comparison | log_or | log_xor | log_and | collection_union
-             | sum_expr | product | unary | power | postfix | atom
+             | sum_expr | product | unary | power | dereference | postfix | atom
+
+dereference ::= ["&"] "*" postfix
 
 -- Every position a bracket encloses: a list or tuple element, a call argument,
 -- a subscript index, a record field, a brace item, a refinement predicate, a
@@ -833,9 +836,9 @@ and value, have no order of their own. Only these rules order them:
 
 Two parts of one statement that these rules leave unordered must not access overlapping places
 ([Places and values](#places-and-values)) where either one writes. A part's accesses are its
-capabilities: a read of a mutable variable, a write, and what a call does through a borrow or a
-captured cell. Two reads never conflict, and
-neither do two appends to a feed. A function's body runs where it is called, so writing a lambda
+capabilities: a read of a mutable variable or through a reference, a write, and what a call does
+through a borrow or a captured cell. Two reads never conflict, and neither do two appends to a
+feed. A function's body runs where it is called, so writing a lambda
 accesses nothing. The iterations of a loop are ordered by [Ordered loops](#ordered-loops), not by
 these rules.
 
@@ -1398,10 +1401,11 @@ n-arg call.
 
 A parameter may state its type, `\x: T -> body` or `\x <: T -> body`, as a `def`'s parameter
 does (§4.1), refinements included: an argument outside it is refused at the call. The annotation
-ends at the `->` that ends the binder list, so a function type in it is parenthesised,
+ends at the first unparenthesized `->`, so a function type in it is parenthesized,
 `\f: (Int => Int) -> f(1)`. In a type, a lambda is a family
 ([Family parameters](#family-parameters)). A lambda returning a pair writes an ordinary tuple,
-`\x -> (x, 1)`.
+`\x -> (x, 1)`. A nested reference field access, such as one in a refinement predicate, uses
+the ordinary expression grammar.
 
 A capitalized lambda binder is an error. A capitalized name is a type, bound only by an alias
 ([6.7 Type-alias statements](#67-type-alias-statements)), a `def`'s type parameter, or a
@@ -4815,6 +4819,10 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
   compiler compares, a product or equatable variant of such types, or a nominal type with its own
   instance, declared above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
   for `type F = Int => Int` is an error at the `instance`, since no function is `Equatable`.
+- **An instance head omits the anonymous arguments of a nominal type.** Each omission binds an
+  anonymous type variable of the instance. A comparison names one type twice, so the two
+  operands share those variables. The comparison's conditions on anonymous variables are inferred
+  from the constructor arguments. Conditions on named variables remain written in `requires`.
 - **A structural variant compares by tag and payload.** Every possible tag must have an equatable
   payload, and a tag shared by both operand types must have a common equatable payload type.
   Values with different tags compare unequal. Tags have no order.
@@ -5375,6 +5383,20 @@ when they name the same cell. Each run has its own root cells.
 A store that holds a reference is subject to the nominal-state reload rule.
 See [Reloading a nominal type](#reloading-a-nominal-type).
 
+`*ref(x)` names the cell place inside a transaction in the cell's realm. It can be
+read, written to, or borrowed. `ref(stock)->quantity` spells `(*ref(stock)).quantity`. It is a
+postfix projection, so `ref(stock)->items[k]` and `&ref(stock)->quantity` denote the projected
+place. A reference held in a variable or returned by another expression dereferences the same
+way: `*saved` and `saved->quantity` read the cell `saved` names. Writing to or borrowing a place
+through such a reference is **[Planned]**.
+
+```python
+balance: Cell(Int) := 0
+with begin():
+    *ref(balance) += 5
+await_final(balance)
+```
+
 #### Projected writes
 
 A write to a path from a mutable variable replaces that part of the value and preserves its
@@ -5633,7 +5655,10 @@ call. All the lent entry keys must be present.
 
 Two explicit mutable loans in a call must be disjoint. Different fields of a product are disjoint;
 one path is also disjoint from another when their corresponding indices cannot all be equal.
-A whole place overlaps every part of it. Reborrowing composes the paths.
+A whole place overlaps every part of it. A place through a reference lies in the cell the reference
+names: it is disjoint from a place in a cell outside the reference's possible allocation sites,
+and from a place through another reference when the two references cannot be equal. Reborrowing
+composes the paths.
 
 ```python
 def swap(a: Mut(Int), b: Mut(Int)):

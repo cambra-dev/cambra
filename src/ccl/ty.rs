@@ -7012,6 +7012,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::CtorIs(_) => 44,
             B::CtorPayload(_) => 45,
             B::CellRef(_) => 46,
+            B::CellDeref(_) => 47,
         }
     }
     match (a, b) {
@@ -7021,7 +7022,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         | (B::VariantWrap(x), B::VariantWrap(y))
         | (B::VariantIs(x), B::VariantIs(y)) => x.cmp(y),
         (B::Reading(x), B::Reading(y)) => x.cmp(y),
-        (B::CellRef(x), B::CellRef(y)) => x.term_order(y),
+        (B::CellRef(x), B::CellRef(y)) | (B::CellDeref(x), B::CellDeref(y)) => x.term_order(y),
         (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => {
             x.decl.term_order(&y.decl).then_with(|| x.ctor.cmp(&y.ctor))
         }

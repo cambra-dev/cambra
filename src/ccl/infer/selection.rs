@@ -27,6 +27,9 @@ pub(crate) struct Selection {
     /// The mention's own capability variable.
     var: Rc<CapabilityVar>,
     region: Footprint,
+    /// Whether the read is through a reference, whose region is a cell's rather than a
+    /// variable's.
+    through_reference: bool,
 }
 
 impl Selection {
@@ -34,11 +37,24 @@ impl Selection {
         Self {
             var,
             region: name.clone().into(),
+            through_reference: false,
+        }
+    }
+
+    pub(super) fn of_reference(var: Rc<CapabilityVar>, region: Footprint) -> Self {
+        Self {
+            var,
+            region,
+            through_reference: true,
         }
     }
 
     fn requirement(&self) -> Requirement {
-        Requirement::read_region(self.region.clone())
+        if self.through_reference {
+            Requirement::read_cell_region(self.region.clone())
+        } else {
+            Requirement::read_region(self.region.clone())
+        }
     }
 }
 
