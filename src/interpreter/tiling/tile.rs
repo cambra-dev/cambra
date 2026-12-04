@@ -1718,6 +1718,22 @@ impl Tile {
         guard
     }
 
+    /// The outermost keys whose rows this collection states complete: the keys its own level
+    /// states, and the keys whose every part states the row whole, which [`Self::to_guard`] names
+    /// by key (`src/interpreter/design-operators.md`, "Guard normalization").
+    pub(crate) fn keys_stated_whole(&self) -> Predicate {
+        fn outermost(guard: &TileGuard) -> Predicate {
+            match guard {
+                TileGuard::Function(FunctionGuard::Domain(keys)) => keys.clone(),
+                TileGuard::Or(arms) => arms
+                    .iter()
+                    .fold(Predicate::False, |all, arm| all.union(&outermost(arm))),
+                _ => Predicate::False,
+            }
+        }
+        outermost(&self.to_guard())
+    }
+
     /// `to_guard`, with the path reaching each of this tile's rows — what a completion
     /// statement naming an enclosing path is read against.
     fn to_guard_impl(&self, row_paths: &[Vec<Value>]) -> TileGuard {

@@ -690,14 +690,35 @@ impl MapResultProducer {
         {
             input_tile = input_tile.select_indices(std::iter::empty(), 0);
         }
-        if let Tile::DataFunction {
-            domain: f_keys,
-            domain_predicate: f_domain_predicate,
-            ..
-        } = &function_tile
+        // The keys the function has answered. A record or variant value holding a collection can
+        // be stated whole by its parts alone, with its key unstated at the function's own level:
+        // a memo that took the row's collection in a later read of that field states each part.
+        // A held key whose row is whole is answered all the same, as the function's guard names
+        // it. A key stated whole but not held stays unanswered rather than read as absent.
+        let answered = match &function_tile {
+            Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } if matches!(**codomain, Tile::Record { .. } | Tile::Union(_))
+                && codomain.holds_a_level() =>
+            {
+                domain_predicate.union(
+                    &function_tile
+                        .keys_stated_whole()
+                        .intersect(&Predicate::from_column_value(domain)),
+                )
+            }
+            Tile::DataFunction {
+                domain_predicate, ..
+            } => domain_predicate.clone(),
+            _ => Predicate::False,
+        };
+        if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && input_tile.is_data_function()
         {
-            withhold_unanswered(&mut input_tile, self.level, f_domain_predicate, f_keys);
+            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys);
         }
 
         // A function whose values hold a level under a record cannot be applied through a
@@ -708,7 +729,6 @@ impl MapResultProducer {
         if let Tile::DataFunction {
             domain: f_keys,
             codomain: f_values,
-            domain_predicate: f_domain_predicate,
             ..
         } = &function_tile
             && f_values.holds_a_level()
@@ -738,7 +758,7 @@ impl MapResultProducer {
                             .enumerate()
                             .map(|(i, path)| (path, arguments.index_at(i))),
                         &complete,
-                        f_domain_predicate,
+                        &answered,
                     );
                     gathered.map_level_predicates(&mut |depth, stated| {
                         restate_gathered(stated, depth, &complete, &incomplete)
@@ -751,14 +771,13 @@ impl MapResultProducer {
                         .map(|i| arguments.index_at(i))
                         .collect();
                     gathered.map_level_predicates(&mut |depth, stated| {
-                        keys.iter().fold(Predicate::True, |all, key| {
-                            match f_domain_predicate.contains(key) {
+                        keys.iter()
+                            .fold(Predicate::True, |all, key| match answered.contains(key) {
                                 true => all,
                                 false => {
                                     all.intersect(&stated.within(std::slice::from_ref(key), depth))
                                 }
-                            }
-                        })
+                            })
                     });
                 }
             }
@@ -2738,6 +2757,72 @@ mod tests {
         // The debug completeness check in `get` compares this pull with the last.
         *next.write().unwrap_or_else(PoisonError::into_inner) = input_at(vec![0, 1], 1);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+    }
+
+    /// A function whose values are a record holding a collection answers a key whose parts state
+    /// its row whole, though its own level states no key: a memo that took the row's collection
+    /// in a later read of that field alone holds it so. The row is gathered, not withheld.
+    #[test]
+    fn a_record_row_stated_whole_by_its_parts_is_answered() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let value_tiling = Tiling::Record(HashMap::from([
+            ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            (
+                "xs".into(),
+                Tiling::data_function(uint(), Tiling::cells(uint())),
+            ),
+        ]));
+        let fn_tiling = Tiling::data_function(uint(), value_tiling.clone());
+        let in_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
+        let out_tiling = Tiling::data_function(uint(), value_tiling);
+        // f = {5 ↦ (n: 1, xs: [7 ↦ 70])}: `xs` complete beneath 5, and no key stated at f's level.
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::record(HashMap::from([
+                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "xs".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::Scalar(ColumnValue::UInts(vec![7])),
+                        Box::new(Tile::Scalar(ColumnValue::UInts(vec![70]))),
+                        Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert_eq!(f.keys_stated_whole(), Predicate::point(Value::UInt(5)));
+        // Input row 0, complete, holds argument 5.
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let mut producer = MapResultProducer {
+            dropped_rows: Default::default(),
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            function: Box::new(TestTileProducer::new(f, fn_tiling)),
+            values_are_keys: false,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let Tile::DataFunction { domain, .. } = &out else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(
+            domain.len(),
+            1,
+            "f answers 5, so row 0 is gathered rather than withheld: {out:?}"
+        );
+        assert!(
+            out.keys_stated_whole().contains(&Value::UInt(0)),
+            "row 0 is complete and its value is whole, so the output states it: {out:?}"
+        );
     }
 
     /// An argument the function has not answered is withheld, and its row arrives later
