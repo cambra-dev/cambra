@@ -78,13 +78,20 @@ struct MutCell {
     writer_site: Option<usize>,
 }
 
+/// A mutable variable or a path lent by its caller. Keys are evaluated when lent.
+#[derive(Clone)]
+struct MutPlace {
+    cell: Rc<RefCell<MutCell>>,
+    path: Vec<ValueProjection>,
+}
+
 /// What a name is bound to. Every binding form lives in [`Interp::scopes`], so a function
 /// or a channel is shadowed and captured by the same rules a value is: names resolve
 /// statically (`docs/chl-spec.md`, "3.2 Names").
 #[derive(Clone)]
 enum Slot {
     Val(Value),
-    Mut(Rc<RefCell<MutCell>>),
+    Mut(MutPlace),
     Fn(Rc<Function>),
     /// A channel a feed declaration or `test_sink()` opened; its state is in [`Interp::channels`]
     /// under this key ([`Interp::channel_key`]).
@@ -745,7 +752,7 @@ impl Interp {
     }
 
     /// The cell `name` resolves to, when its innermost binding is a mutable variable.
-    fn mut_cell(&self, name: &str) -> Option<Rc<RefCell<MutCell>>> {
+    fn mut_place(&self, name: &str) -> Option<MutPlace> {
         match self.slot(name)? {
             Slot::Mut(cell) => Some(cell.clone()),
             _ => None,
@@ -1484,7 +1491,7 @@ impl Interp {
                 match &target.node {
                     AssignTarget::Name(n) => {
                         let v = self.eval(value)?;
-                        match self.mut_cell(n) {
+                        match self.mut_place(n) {
                             Some(cell) => self.write(n, &cell, v)?,
                             None => {
                                 let txn = annotation.as_ref().is_some_and(is_txn_annotation);
@@ -1495,18 +1502,24 @@ impl Interp {
                                     born: self.cells_made,
                                     writer_site: None,
                                 }));
-                                self.bind(n.to_string(), Slot::Mut(cell));
+                                self.bind(
+                                    n.to_string(),
+                                    Slot::Mut(MutPlace {
+                                        cell,
+                                        path: Vec::new(),
+                                    }),
+                                );
                             }
                         }
                     }
                     AssignTarget::Projected(path) => {
                         let (name, path) = self.eval_place_path(path)?;
                         let value = self.eval(value)?;
-                        let Some(cell) = self.mut_cell(&name) else {
+                        let Some(mut place) = self.mut_place(&name) else {
                             return err(format!("`{name}` is not a mutable variable"));
                         };
-                        let current = self.read_mut(&name, &cell)?;
-                        self.write(&name, &cell, replace_path(current, &path, value)?)?;
+                        place.path.extend(path);
+                        self.write(&name, &place, value)?;
                     }
                     other => return err(format!("unsupported write target: {other:?}")),
                 }
@@ -1520,10 +1533,11 @@ impl Interp {
                     AssignTarget::Projected(path) => self.eval_place_path(path)?,
                     _ => (name_of(target)?, Vec::new()),
                 };
-                let Some(cell) = self.mut_cell(&name) else {
+                let Some(mut place) = self.mut_place(&name) else {
                     return err(format!("`{name}` is not a mutable variable"));
                 };
-                let current = read_path(self.read_mut(&name, &cell)?, &path)?;
+                place.path.extend(path);
+                let current = self.read_mut(&name, &place)?;
                 let rhs = self.eval(value)?;
                 // The operator is the one `x := x op e` applies, an instance's included.
                 let updated = self.arithmetic(
@@ -1536,12 +1550,7 @@ impl Interp {
                     current,
                     rhs,
                 )?;
-                let updated = if path.is_empty() {
-                    updated
-                } else {
-                    replace_path(self.read_mut(&name, &cell)?, &path, updated)?
-                };
-                self.write(&name, &cell, updated)?;
+                self.write(&name, &place, updated)?;
                 Ok(None)
             }
 
@@ -2306,9 +2315,10 @@ impl Interp {
                     .iter()
                     .map(|(n, slot)| {
                         let captured = match slot {
-                            Slot::Mut(cell) if !cell.borrow().txn => {
-                                Slot::Val(cell.borrow().value.clone())
-                            }
+                            Slot::Mut(place) if !place.cell.borrow().txn => Slot::Val(
+                                read_path(place.cell.borrow().value.clone(), &place.path)
+                                    .expect("a lent path names a present value"),
+                            ),
                             other => other.clone(),
                         };
                         (n.clone(), captured)
@@ -2324,12 +2334,8 @@ impl Interp {
     /// determine (`docs/chl-spec.md`, "8.5 Ordering and concurrency"), so every read and reply
     /// downstream of them has more than one right answer, and the second block's write is
     /// refused.
-    fn write(
-        &mut self,
-        name: &str,
-        cell: &Rc<RefCell<MutCell>>,
-        value: Value,
-    ) -> Result<(), Error> {
+    fn write(&mut self, name: &str, place: &MutPlace, value: Value) -> Result<(), Error> {
+        let cell = &place.cell;
         if let Some(frame) = self.txn.as_mut()
             && !frame.before.iter().any(|(c, _)| Rc::ptr_eq(c, cell))
         {
@@ -2360,7 +2366,7 @@ impl Interp {
                 _ => c.writer_site = Some(frame.site),
             }
         }
-        c.value = value;
+        c.value = replace_path(c.value.clone(), &place.path, value)?;
         for watch in &mut self.order_watches {
             if c.born <= watch.cells_before {
                 watch.moved = true;
@@ -2381,6 +2387,7 @@ impl Interp {
     ) -> Result<(String, Vec<ValueProjection>), Error> {
         match &expr.node {
             Expr::Name(name) => Ok((name.to_string(), Vec::new())),
+            Expr::Borrow(place) => self.eval_place_path(place),
             Expr::Attribute {
                 target,
                 attr,
@@ -2405,8 +2412,8 @@ impl Interp {
         }
     }
 
-    fn read_mut(&self, name: &str, cell: &Rc<RefCell<MutCell>>) -> Result<Value, Error> {
-        let cell = cell.borrow();
+    fn read_mut(&self, name: &str, place: &MutPlace) -> Result<Value, Error> {
+        let cell = place.cell.borrow();
         if cell.txn {
             match &self.txn {
                 None => return err(format!("`{name}` is a `Txn` variable read outside a block")),
@@ -2419,7 +2426,7 @@ impl Interp {
                 Some(_) => {}
             }
         }
-        Ok(cell.value.clone())
+        read_path(cell.value.clone(), &place.path)
     }
 
     /// The body an `if`/`elif`/`else` chain selects, if any.
@@ -2906,9 +2913,20 @@ fn tuple_binds(
 }
 
 /// Evaluated keys are shared by a compound write's read and its replacement.
+#[derive(Clone)]
 enum ValueProjection {
     Field(String),
     Index(Value),
+}
+
+fn is_borrowed_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::Borrow(_) => true,
+        Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
+            is_borrowed_path(&target.node)
+        }
+        _ => false,
+    }
 }
 
 fn read_path(value: Value, path: &[ValueProjection]) -> Result<Value, Error> {
@@ -3372,10 +3390,10 @@ impl Interp {
                 let Expr::Name(n) = &args[0].node else {
                     return err("`await_final` takes a mutable variable");
                 };
-                let Some(cell) = self.mut_cell(n) else {
+                let Some(cell) = self.mut_place(n) else {
                     return err(format!("`{n}` is not a mutable variable"));
                 };
-                Ok(cell.borrow().value.clone())
+                read_path(cell.cell.borrow().value.clone(), &cell.path)
             }
 
             // A map is written as its entries; `box` marks a value as a whole rather than
@@ -3513,13 +3531,18 @@ impl Interp {
         }
         let mut params = Scope::with_capacity(args.len());
         for ((param, borrows), arg) in function.params.iter().zip(args) {
-            let slot = if let Expr::Borrow(place) = &arg.node {
-                let Expr::Name(n) = &place.node else {
-                    return err(format!("`{param}` borrows a place by name"));
-                };
-                match self.slot(n) {
-                    Some(slot @ (Slot::Mut(_) | Slot::Chan(_))) => slot.clone(),
-                    _ => return err(format!("`{n}` does not name a place")),
+            let slot = if is_borrowed_path(&arg.node) {
+                let (name, path) = self.eval_place_path(arg)?;
+                match self.slot(&name) {
+                    Some(Slot::Mut(place)) => {
+                        let mut place = place.clone();
+                        place.path.extend(path);
+                        // A borrow selects an existing component, never inserts an entry.
+                        read_path(place.cell.borrow().value.clone(), &place.path)?;
+                        Slot::Mut(place)
+                    }
+                    Some(slot @ Slot::Chan(_)) if path.is_empty() => slot.clone(),
+                    _ => return err(format!("`{name}` does not name a place")),
                 }
             } else if *borrows {
                 return err(format!(

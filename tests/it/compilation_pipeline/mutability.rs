@@ -14,6 +14,156 @@ use rstest_log::rstest;
 
 use super::helpers::*;
 
+#[test]
+fn nested_whole_borrowed_writes_reach_the_continuation() {
+    check_scalar(
+        indoc! {r#"
+        def bump(x: Mut(Int)):
+            x += 1
+        def edit(x: Mut(Int)):
+            bump(&x)
+            x += 3
+        x: Mut(Int) := 2
+        edit(&x)
+        x
+    "#},
+        Value::Int(6),
+    );
+}
+
+#[rstest]
+#[case::field(indoc! {r#"
+    def bump(x: Mut(Int)):
+        x += 1
+    r: Mut({a: Int, b: Int}) := (a=2, b=5)
+    bump(&r.a)
+    r.a * 10 + r.b
+"#}, 35)]
+#[case::nested_reborrow(indoc! {r#"
+    def bump(x: Mut(Int)):
+        x += 1
+    def edit(r: Mut({a: Int, b: Int})):
+        bump(&r.a)
+        r.b += 3
+    r: Mut({p: {a: Int, b: Int}, q: Int}) := (p=(a=2,b=5),q=7)
+    edit(&r.p)
+    r.p.a * 100 + r.p.b * 10 + r.q
+"#}, 387)]
+#[case::disjoint_fields(indoc! {r#"
+    def swap(a: Mut(Int), b: Mut(Int)):
+        first = a
+        a := b
+        b := first
+    r: Mut({a: Int, b: Int}) := (a=2, b=5)
+    swap(&r.a, &r.b)
+    r.a * 10 + r.b
+"#}, 52)]
+#[case::index(indoc! {r#"
+    def bump(x: Mut(Int)):
+        x += 1
+    r: Mut(Array(2, Int)) := [4, 5]
+    bump(&r[int_to_uint(0)])
+    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 55)]
+#[case::disjoint_indices(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 3
+    r: Mut(Array(2, Int)) := [4, 5]
+    f(&r[int_to_uint(0)], &r[int_to_uint(1)])
+    r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 58)]
+#[case::guarded_distinct_indices(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 3
+    def edit_indices(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        r: Mut(Array(2, Int)) := [4, 5]
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        if a != b:
+            f(&r[a], &r[b])
+        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    edit_indices(0, 1)
+"#}, 58)]
+#[case::index_evaluated_once(indoc! {r#"
+    def pick(c: Mut(Int)) => {Int where _ == 0}:
+        c += 1
+        0
+    def bump(a: Mut(Int)):
+        a += 1
+        a += 2
+    calls: Mut(Int) := 0
+    r: Mut(Array(2, Int)) := [4, 5]
+    bump(&r[int_to_uint(pick(&calls))])
+    calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+"#}, 175)]
+#[case::transaction(indoc! {r#"
+    def bump(x: Mut(Int, Txn)):
+        x += 1
+    r: Mut({a: Int, b: Int}, Txn) := (a=2, b=5)
+    with begin():
+        bump(&r.a)
+    result = await_final(r)
+    result.a * 10 + result.b
+"#}, 35)]
+fn projected_loans(#[case] program: &str, #[case] expected: i64) {
+    check_scalar(program, Value::Int(expected));
+}
+
+#[rstest]
+#[case::same_field(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    r: Mut({a: Int, b: Int}) := (a=2, b=5)
+    f(&r.a, &r.a)
+    r
+"#}, "reached twice")]
+#[case::prefix(indoc! {r#"
+    def f(a: Mut({x: Int}), b: Mut(Int)):
+        a.x += 1
+        b += 2
+    r: Mut({a: {x: Int}}) := (a=(x=2))
+    f(&r.a, &r.a.x)
+    r
+"#}, "reached twice")]
+#[case::same_index(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    r: Mut(Array(2, Int)) := [4, 5]
+    f(&r[int_to_uint(0)], &r[int_to_uint(0)])
+    r
+"#}, "reached twice")]
+#[case::unproven_indices(indoc! {r#"
+    def f(a: Mut(Int), b: Mut(Int)):
+        a += 1
+        b += 2
+    def edit_indices(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        r: Mut(Array(2, Int)) := [4, 5]
+        f(&r[int_to_uint(i)], &r[int_to_uint(j)])
+        r
+    edit_indices(0, 1)
+"#}, "reached twice")]
+#[case::partial_map(indoc! {r#"
+    def bump(a: Mut(Int)):
+        a += 1
+    r: Mut(Map(Int, Int)) := box(map([(1, 2)]))
+    bump(&r[1])
+    r
+"#}, "proof that the key is present")]
+#[case::outside_array(indoc! {r#"
+    def bump(a: Mut(Int)):
+        a += 1
+    r: Mut(Array(2, Int)) := [4, 5]
+    bump(&r[int_to_uint(3)])
+    r
+"#}, "keyed loan key")]
+fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message: &str) {
+    expect_place_error(program, message);
+}
+
 #[rstest]
 #[case::nested_record(indoc! {r#"
     r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
@@ -81,6 +231,14 @@ use super::helpers::*;
     result = await_final(r)
     result.a + sum(result.b)
 "#}, 13)]
+#[case::write_after_a_projected_loan(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    r: Mut({a: Int, b: Int}) := (a=1, b=2)
+    r.a := bump(&r.a)
+    r.a * 1000 + r.b
+"#}, 1002)]
 fn projected_writes(#[case] program: &str, #[case] expected: i64) {
     check_scalar(program, Value::Int(expected));
 }
@@ -97,6 +255,14 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
         1
     r: Mut({a: Int, b: Int}) := (a=1, b=2)
     r.a += bump(&r)
+    r.a
+"#})]
+#[case::compound_write_through_a_projected_loan(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    r: Mut({a: Int, b: Int}) := (a=1, b=2)
+    r.a += bump(&r.a)
     r.a
 "#})]
 #[case::compound_write_whole(indoc! {r#"
@@ -184,6 +350,24 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
 "#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");
+}
+
+/// Not compiled yet: a loan of one field beside a read of another in one statement. A call's
+/// capabilities name the whole variable it borrows from, so the call's write overlaps the read.
+/// The statement is legal and evaluates to 2012.
+#[test]
+fn a_compound_write_beside_a_disjoint_loan_is_not_compiled_yet() {
+    check_compile_error(
+        indoc! {r#"
+            def bump(c: Mut(Int)) => Int:
+                c += 10
+                1
+            r: Mut({a: Int, b: Int}) := (a=1, b=2)
+            r.a += bump(&r.b)
+            r.a * 1000 + r.b
+        "#},
+        "nothing orders them",
+    );
 }
 
 /// A part of a statement runs after every part whose value it uses, and the right operand of
