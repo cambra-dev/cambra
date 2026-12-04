@@ -328,16 +328,23 @@ impl Bound {
     /// variable and pushes onto its `suspensions` ([`subst::Subst::suspended`]), so a scope
     /// check on that path changes solver state.
     pub(crate) fn rendered_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
+        let names = self.content_names(solver);
+        self.holder_inverse(solver).names_after(names)
+    }
+
+    /// [`rendered_names`](Self::rendered_names) before the holder side is inverted: the names
+    /// the bound's type names in the edge's frame, once its own substitution and the holder
+    /// side's read-backs have acted.
+    pub(crate) fn content_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
         let read_back = self.self_subst.read_backs(solver);
-        let names = if read_back.is_id() && !self.ty_subst.has_witnesses() {
+        if read_back.is_id() && !self.ty_subst.has_witnesses() {
             self.ty_subst.names_after(subst::type_free_vars(&self.ty))
         } else {
             subst::type_free_vars(
                 &subst::Subst::then(solver, &self.ty_subst, &read_back)
                     .apply_type_in(solver, &self.ty),
             )
-        };
-        self.holder_inverse(solver).names_after(names)
+        }
     }
 
     /// The term names this bound can put in its holder: the names it puts there now
@@ -351,6 +358,13 @@ impl Bound {
     /// ([`subst::Mapping::Join`]), and compaction checks a joined binder in a data domain only
     /// on refinements.
     pub(crate) fn reachable_names(&self, solver: &mut Solver) -> BTreeSet<Name> {
+        let names = self.reachable_content_names();
+        self.holder_inverse(solver).names_after(names)
+    }
+
+    /// [`reachable_names`](Self::reachable_names) before the holder side is inverted: in the
+    /// edge's frame, as [`content_names`](Self::content_names) reads them.
+    fn reachable_content_names(&self) -> BTreeSet<Name> {
         fn scopes(ty: &Type, out: &mut BTreeSet<Name>) {
             match ty {
                 Type::Infer(v) => v.telescope.extend_with_accounted(out),
@@ -360,8 +374,47 @@ impl Bound {
         }
         let mut names = subst::type_free_vars(&self.ty);
         scopes(&self.ty, &mut names);
-        let names = self.ty_subst.names_after(names);
-        self.holder_inverse(solver).names_after(names)
+        self.ty_subst.names_after(names)
+    }
+
+    /// The names this bound puts where it is recorded that the context there does not account
+    /// for: the gap set of the record-time closure check (`src/ccl/design/type-inference.md`,
+    /// "The invariant"). A bound on its holder is read in the holder's frame against its
+    /// telescope ([`bound_scope_gaps`]). A bound on an instance of its holder
+    /// ([`subst::Subst::states_an_instance_of`]) is read in the edge's frame
+    /// ([`content_names`](Self::content_names)) against the instance's context
+    /// ([`subst::Subst::instance_context`]).
+    pub(crate) fn scope_gaps(&self, solver: &mut Solver, holder: &InferVar) -> BTreeSet<Name> {
+        if self.self_subst.states_an_instance_of(solver, holder) {
+            self.instance_gaps(self.content_names(solver), holder)
+        } else {
+            bound_scope_gaps(solver, &holder.telescope, self)
+        }
+    }
+
+    /// The names this bound can put where it is recorded
+    /// ([`reachable_names`](Self::reachable_names)) that the context there does not account for,
+    /// read as [`scope_gaps`](Self::scope_gaps) reads the names it puts there now.
+    pub(crate) fn reachable_gaps(&self, solver: &mut Solver, holder: &InferVar) -> BTreeSet<Name> {
+        if self.self_subst.states_an_instance_of(solver, holder) {
+            self.instance_gaps(self.reachable_content_names(), holder)
+        } else {
+            self.reachable_names(solver)
+                .into_iter()
+                .filter(|n| !holder.telescope.contains(n))
+                .collect()
+        }
+    }
+
+    /// `names`, in the edge's frame, that the context of the instance this bound is on does not
+    /// account for. The context is read name by name, and only where there is a name to ask
+    /// about.
+    fn instance_gaps(&self, names: BTreeSet<Name>, holder: &InferVar) -> BTreeSet<Name> {
+        if names.is_empty() {
+            return names;
+        }
+        let context = self.self_subst.instance_context(holder);
+        names.into_iter().filter(|n| !context.contains(n)).collect()
     }
 
     /// The bound type expressed in the holder's context — see
@@ -577,6 +630,11 @@ impl Telescope {
             }
             cur = &node.parent.lexical;
         }
+        self.is_opaque(name)
+    }
+
+    /// Whether `name` is an opaque binder the walk has entered.
+    pub fn is_opaque(&self, name: &Name) -> bool {
         self.opaque.borrow().contains(name)
     }
 
@@ -734,7 +792,7 @@ pub(crate) fn bound_scope_gaps(
         .collect()
 }
 
-/// Reject a recorded bound whose free references escape the holder's telescope.
+/// Reject a recorded bound whose free references escape the holder or its instance.
 ///
 /// Runs at every recorded bound rather than once per pass, so the blame is a
 /// variable and a name rather than a tree walked after the fact. The cost is one
@@ -743,10 +801,12 @@ pub(crate) fn bound_scope_gaps(
 /// since an empty `BTreeSet` does not allocate. Narrowing it to a pass boundary is
 /// what `check_scope_valid` already does, and what this check exists to precede.
 ///
-/// Enforced in every build, at the cost measured above. Holding only under
-/// `debug_assertions` would make two compilers: a release build would accept a tree a
+/// The term-name check is enforced in every build, at the cost measured above. Holding only
+/// under `debug_assertions` would make two compilers: a release build would accept a tree a
 /// debug build rejects, and the trees it accepted would be exactly the ones carrying a
-/// reference some pass failed to rewrite.
+/// reference some pass failed to rewrite. The witness check runs only under
+/// `debug_assertions`; after coalescing, `check_scope_valid` checks witness scope in every
+/// build.
 pub(crate) fn enforce_bound_scope(
     solver: &mut Solver,
     holder: &InferVar,
@@ -758,12 +818,21 @@ pub(crate) fn enforce_bound_scope(
     // error: the names a bound puts in its holder are the telescope's entries, and a
     // program source is not among them because a source reference is a
     // [`crate::ccl::TypedExprNode::Source`] node rather than a variable.
+    let instance = bound.self_subst.states_an_instance_of(solver, holder);
     // The witness half of the same invariant: a reference to a witness is free only on a
-    // variable placed under witness binders, since anywhere else it has left its binder.
+    // variable placed under witness binders, since anywhere else it has left its binder. A
+    // bound on an instance may name the witnesses the instance may name.
     if cfg!(debug_assertions) {
+        let context = instance.then(|| bound.self_subst.instance_context(holder));
         let free: Vec<_> = crate::ccl::ty::free_witness_refs(&bound.ty, &[])
             .into_iter()
-            .filter(|w| !bound.ty_subst.maps_witness(w) && !holder.may_name_witness(solver, w))
+            .filter(|w| {
+                !bound.ty_subst.maps_witness(w)
+                    && !match &context {
+                        Some(context) => context.may_name_witness(solver, w),
+                        None => holder.may_name_witness(solver, w),
+                    }
+            })
             .collect();
         assert!(
             free.is_empty(),
@@ -772,6 +841,19 @@ pub(crate) fn enforce_bound_scope(
             holder.uid,
             bound.ty,
         );
+    }
+    if instance {
+        let gaps = bound.instance_gaps(bound.content_names(solver), holder);
+        if let Some(open) = gaps.iter().next() {
+            panic!(
+                "open bound recorded on an instance of ?{}: `{open:?}` is free in the {side} bound \
+                 `{}` and is not in the instance's context {:?}",
+                holder.uid,
+                bound.ty,
+                bound.self_subst.instance_context(holder).telescope(),
+            );
+        }
+        return;
     }
     let gaps = bound_scope_gaps(solver, &holder.telescope, bound);
     if let Some(open) = gaps.iter().next() {
@@ -1695,6 +1777,53 @@ mod tests {
         );
         let holder = InferVar::fresh(solver, 0);
         enforce_bound_scope(solver, &holder, "lower", &Bound::conc(dep));
+    }
+
+    #[rstest::rstest]
+    #[case("lower")]
+    #[case("upper")]
+    fn an_instance_bound_checks_its_own_context(#[case] side: &'static str) {
+        use crate::ccl::{Name, Refinement, TypedExpr};
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let y = Name::fresh("y");
+        let holder = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let subst = subst::Subst::discharge(x, TypedExpr::var(y.clone()));
+        let dep = |n| {
+            Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(Rc::new(TypedExpr::var(n))),
+            )
+        };
+        let bound = Bound::edge(solver, subst.clone(), dep(y), subst::Subst::id());
+        enforce_bound_scope(solver, &holder, side, &bound);
+        let bound = Bound::edge(
+            solver,
+            subst,
+            dep(Name::fresh("outside")),
+            subst::Subst::id(),
+        );
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enforce_bound_scope(solver, &holder, side, &bound);
+        }));
+        assert!(rejected.is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "bound naming witness")]
+    fn an_instance_bound_cannot_name_an_unscoped_witness() {
+        use crate::ccl::{Name, TypedExpr};
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let bound = Bound::edge(
+            solver,
+            subst::Subst::discharge(x, TypedExpr::var(Name::fresh("y"))),
+            Type::WitnessRef(crate::ccl::ty::WitnessId(fresh_witness_binder_id())),
+            subst::Subst::id(),
+        );
+        enforce_bound_scope(solver, &holder, "lower", &bound);
     }
 
     /// A fresh variable's lists are the shared empty one, so minting costs no

@@ -967,28 +967,27 @@ fn named_domain(solver: &mut Solver, d: &Type) -> bool {
 /// lower and upper **content** sides respectively, yielding the closure edge
 /// `L‹τ_L∘σ_L› <: U‹τ_U∘σ_U›`.
 ///
-/// The bridge moves whichever side is movable — substitution application is
-/// monotone w.r.t. subtyping, so applying one morphism to *both* sides of an
-/// edge preserves it:
+/// The bridge is a common instance of `V‹lo›` and `V‹hi›`: `lo; τ_L` and `hi; τ_U` act alike on
+/// `V`. Substitution application is monotone w.r.t. subtyping, so applying `τ_L` to both sides of
+/// the lower edge and `τ_U` to both sides of the upper one meets them at that instance. Each rule
+/// below reads a common instance off the two directly:
 /// - equal morphisms need no bridge (covers two entries that arrived under
 ///   the *same* discharge);
-/// - a discharge-bearing `lo` meeting an invertible `hi` moves the upper into the lower's
-///   frame, `τ_U = lo ∘ hi⁻¹`, ahead of the correspondence reading below: `V <: U` and
-///   `L <: V‹[x↦k]›` derive `L <: U‹[x↦k]›`, which keeps what `L`'s side knows of `k` (an
-///   argument meeting a parameter that reads an earlier one);
 /// - an invertible `lo` (identity or rename) moves the lower into the upper's
 ///   frame: `τ_L = hi ∘ lo⁻¹` — the common case;
 /// - otherwise an invertible `hi` moves the upper into the lower's frame:
-///   `τ_U = lo ∘ hi⁻¹` (e.g. a discharge-bearing lower meeting an ordinary
-///   upper — a discharge lands on a holder side at every contravariant edge
-///   swap — where `V <: U` and `L <: V‹[x↦0]›` derive `L <: U‹[x↦0]›`);
-/// - two non-invertible morphisms that commute ([`Subst::commutes_with`]) meet in
-///   the frame of their composite: each side takes the other's morphism, so
-///   `τ_L = hi` and `τ_U = lo` (a feed parameter's call-site rename meeting the
-///   join of a binder the feed crosses);
-/// - two *distinct non-invertible* morphisms meeting at one variable are two instances of
-///   it: `L <: V[𝑎]` and `V[𝑏] <: U` say nothing about `L` and `U`, so there is no bridge
-///   (`None`) and the closure draws no edge.
+///   `τ_U = lo ∘ hi⁻¹`. A discharge lands on a holder side at every contravariant edge swap, and
+///   `V <: U` and `L <: V‹[x↦k]›` derive `L <: U‹[x↦k]›`, which keeps what `L`'s side knows of
+///   `k`: an argument meeting a parameter whose type reads an earlier parameter knows the
+///   earlier argument;
+/// - two non-invertible morphisms of disjoint binders meet at the instance where each takes the
+///   other's entries ([`Subst::common_instance`]): a feed parameter's call-site rename meeting
+///   the join of a binder the feed crosses, or a call's discharge of a definition's parameters
+///   meeting a body's discharge of a parameter's own parameter to one of them;
+/// - two morphisms with equal discharge parts meet through whichever rename part inverts;
+/// - morphisms with no common instance read off them relate two instances of `V` between which
+///   nothing follows: `L <: V[x ↦ 𝑎]` and `V[x ↦ 𝑏] <: U` say nothing about `L` and `U`, so
+///   there is no bridge (`None`) and the closure draws no edge.
 fn bridge_holder_gap(
     solver: &mut Solver,
     lo: &Subst,
@@ -1006,33 +1005,22 @@ fn bridge_holder_gap(
     {
         return Some((Subst::id(), Subst::id()));
     }
-    // **A discharge to a value on the lower view moves the upper, not the lower.**
-    // `𝐿 <: 𝑉‹[𝑥 ↦ 𝑘]›` and `𝑉 <: 𝑈` derive `𝐿 <: 𝑈‹[𝑥 ↦ 𝑘]›`. Moving `𝐿` into `𝑉`'s frame
-    // instead, by reading a discharge to a variable as a correspondence, loses what the lower
-    // side knows of `𝑘`: an argument meeting a parameter whose type reads an earlier parameter
-    // knows the earlier argument, and the parameter's frame does not (`Typing::apply`). A
-    // handle discharged to a parameter is the parameter, so it keeps the correspondence below.
-    if lo.discharges_a_value()
-        && let Some(hi_inv) = hi.invert()
-    {
-        return Some((Subst::id(), Subst::then(solver, &hi_inv, lo)));
-    }
-    // Reconcile on the LICENSED CORRESPONDENCE VIEWS: Var-target discharges
-    // read as correspondences into the outer scope, under the monomorphic
-    // license documented at `Subst::licensed_correspondence_view` (the only
-    // species override anywhere). Species elsewhere stay caller-declared, so
-    // when the license expires with polymorphic fibers, deleting the view
-    // re-arms the tripwire below for exactly the sites that depended on it.
-    let lo = &lo.licensed_correspondence_view();
-    let hi = &hi.licensed_correspondence_view();
     if let Some(lo_inv) = lo.invert() {
         return Some((Subst::then(solver, &lo_inv, hi), Subst::id()));
     }
+    // **A discharge on the lower view moves the upper, not the lower.** `𝐿 <: 𝑉‹[𝑥 ↦ 𝑘]›` and
+    // `𝑉 <: 𝑈` derive `𝐿 <: 𝑈‹[𝑥 ↦ 𝑘]›`. A discharge has no inverse, so `𝐿` cannot move into
+    // `𝑉`'s frame, and it need not: `𝐿` keeps what it knows of `𝑘`, as an argument meeting a
+    // parameter whose type reads an earlier parameter knows the earlier argument and the
+    // parameter's frame does not (`Typing::apply`).
     if let Some(hi_inv) = hi.invert() {
         return Some((Subst::id(), Subst::then(solver, &hi_inv, lo)));
     }
-    if lo.commutes_with(hi) {
-        return Some((hi.clone(), lo.clone()));
+    // **Two discharges of different binders meet where each takes the other's entries.**
+    // `𝐿 <: 𝑉‹[lo ↦ 0, y ↦ 0]›` from a call and `𝑉‹[𝑎 ↦ y]› <: 𝑈` from the body's `f(y)` meet
+    // at `𝑉‹[lo ↦ 0, y ↦ 0, 𝑎 ↦ 0]›`: `𝐿‹[𝑎 ↦ 0]› <: 𝑈‹[lo ↦ 0, y ↦ 0]›`, a fact at that call.
+    if let Some(bridge) = lo.common_instance(solver, hi) {
+        return Some(bridge);
     }
     // Both composites are non-invertible. Factor each into its rename part
     // and its term (discharge) part: when the term parts agree — the common
@@ -1138,8 +1126,32 @@ fn debug_assert_unique_keys<'a, K: Eq + std::fmt::Debug + 'a>(
 /// rather than left to the pointwise fallback because that fallback relates each
 /// collection to the consumer separately, which is the silent narrowing a lossless data
 /// join rules out, and which does not terminate.
-fn distinct_data_domains(solver: &mut Solver, lows: &[Bound]) -> Option<(Type, Type)> {
-    let mut seen: Vec<Type> = Vec::new();
+///
+/// **Two bounds conflict only where they bound one type.** A bound on an instance of the holder
+/// ([`Subst::states_an_instance_of`]) bounds that instance (`src/ccl/design/type-inference.md`,
+/// "An edge through a discharge is a fact about an instance"). Two bounds on the holder, or on one
+/// instance of it, compare as they are. A bound on the holder bounds every instance of it too, so
+/// it compares with a bound on an instance once the instance's substitution has acted on its
+/// domain. Bounds on two different instances bound two types and do not compare.
+fn distinct_data_domains(
+    solver: &mut Solver,
+    holder: &InferVar,
+    lows: &[Bound],
+) -> Option<(Type, Type)> {
+    /// A collection bound's domain in the holder's terms, and the substitution taking the holder
+    /// to the instance it bounds, if it bounds one.
+    struct Seen {
+        instance: Option<Subst>,
+        fun_kind: FunKind,
+        domain: Type,
+    }
+    // A dependent tuple whose components read no earlier one is the plain tuple
+    // (`Type::dep_tuple`), so the two compare as one domain.
+    let normal = |solver: &mut Solver, d: Type| match d {
+        Type::DepTuple(components) => Type::dep_tuple_in(solver, components),
+        d => d,
+    };
+    let mut seen: Vec<Seen> = Vec::new();
     for low in lows {
         let Type::Fun {
             fun_kind: fun_kind @ FunKind::Data(..),
@@ -1160,31 +1172,57 @@ fn distinct_data_domains(solver: &mut Solver, lows: &[Bound]) -> Option<(Type, T
         // Each domain is read in the holder's terms ([`Bound::render_subst`]): two bounds that
         // reached it through applications at different binders name one domain. A joined
         // binder's refinement stays on the domain, as on any data domain, so two rows over keys
-        // that differ by the binder conflict here. A dependent tuple whose components read no
-        // earlier one is the plain tuple (`Type::dep_tuple`), so the two compare as one domain.
-        let d = match low
+        // that differ by the binder conflict here.
+        let d = low
             .render_subst(solver)
-            .apply_domain(solver, fun_kind, domain)
-        {
-            Type::DepTuple(components) => Type::dep_tuple_in(solver, components),
-            d => d,
-        };
+            .apply_domain(solver, fun_kind, domain);
+        let d = normal(solver, d);
         if matches!(d.peel_refinements(), Type::WitnessRef(_))
             || crate::ccl::subst::type_contains_infer(&d)
         {
             continue;
         }
-        // Compaction's rule, so the solver and the merge never answer this differently.
-        let mut disagree = |p: &Type| {
-            let p = super::compact::compact_type(solver, p).term;
-            let d = super::compact::compact_type(solver, &d).term;
-            super::compact::data_domains_disagree(&p, &d)
-        };
-        if let Some(prev) = seen.iter().find(|p| disagree(p)) {
-            return Some((prev.clone(), d));
+        let instance = low
+            .self_subst
+            .states_an_instance_of(solver, holder)
+            .then(|| {
+                low.self_subst
+                    .split_renames()
+                    .1
+                    .acting_on(solver, holder)
+                    .into_owned()
+            });
+        for prev in &seen {
+            // The pair at the type both bound, if they bound one.
+            let (p, q) = match (&prev.instance, &instance) {
+                (None, None) => (prev.domain.clone(), d.clone()),
+                (Some(at), None) => {
+                    let q = at.apply_domain(solver, fun_kind, &d);
+                    (prev.domain.clone(), normal(solver, q))
+                }
+                (None, Some(at)) => {
+                    let p = at.apply_domain(solver, &prev.fun_kind, &prev.domain);
+                    (normal(solver, p), d.clone())
+                }
+                (Some(a), Some(b)) if a.eq_modulo_ty_slots(b) => (prev.domain.clone(), d.clone()),
+                (Some(_), Some(_)) => continue,
+            };
+            // Compaction's rule, so the solver and the merge never answer this differently.
+            let compacted_p = super::compact::compact_type(solver, &p).term;
+            let compacted_q = super::compact::compact_type(solver, &q).term;
+            if super::compact::data_domains_disagree(&compacted_p, &compacted_q) {
+                return Some((p, q));
+            }
         }
-        if !seen.contains(&d) {
-            seen.push(d);
+        if !seen
+            .iter()
+            .any(|prev| prev.domain == d && prev.instance == instance)
+        {
+            seen.push(Seen {
+                instance,
+                fun_kind: fun_kind.clone(),
+                domain: d,
+            });
         }
     }
     None
@@ -1269,7 +1307,8 @@ fn codomain_binder_gap(
     if cache.codomain_binders.is_empty() {
         return None;
     }
-    let binder = crate::ccl::infer_var::bound_scope_gaps(solver, &holder.telescope, bound)
+    let binder = bound
+        .scope_gaps(solver, holder)
         .into_iter()
         .find(|n| cache.codomain_binders.contains(n))?;
     Some(ConstrainError::NotCompiledYet(
@@ -1286,9 +1325,9 @@ fn codomain_binder_gap(
 }
 
 /// The binders of the functions whose codomain edges the descent is inside that `bound` carries
-/// out of `holder`'s scope ([`Bound::reachable_names`]): the type reads one, or a variable it
-/// holds outside a function type is in one's scope. The holder is one type for every value of each, so a lower bound
-/// reaches it as the join over their values ([`Subst::join`]).
+/// out of the context it is recorded in ([`Bound::reachable_gaps`]): the type reads one, or a
+/// variable it holds outside a function type is in one's scope. The holder is one type for every
+/// value of each, so a lower bound reaches it as the join over their values ([`Subst::join`]).
 fn crossed_codomain_binders(
     solver: &mut Solver,
     holder: &InferVar,
@@ -1298,10 +1337,10 @@ fn crossed_codomain_binders(
     if cache.codomain_binders.is_empty() {
         return Vec::new();
     }
-    let reachable = bound.reachable_names(solver);
+    let gaps = bound.reachable_gaps(solver, holder);
     let mut crossed: Vec<Name> = Vec::new();
     for b in &cache.codomain_binders {
-        if reachable.contains(b) && !holder.telescope.contains(b) && !crossed.contains(b) {
+        if gaps.contains(b) && !crossed.contains(b) {
             crossed.push(b.clone());
         }
     }
@@ -1705,9 +1744,7 @@ fn param_reads_binder(
         return None;
     }
     let chosen = holder.stands_for(solver)?;
-    let binder = crate::ccl::infer_var::bound_scope_gaps(solver, &holder.telescope, bound)
-        .into_iter()
-        .next()?;
+    let binder = bound.scope_gaps(solver, holder).into_iter().next()?;
     Some(ConstrainError::ParamReadsBinder { chosen, binder })
 }
 
@@ -2501,7 +2538,8 @@ fn constrain_go_impl(
             // Compare IDs after applying the caller's binder correspondence. Equal kinds
             // do not identify independent witnesses. This arm does not inspect either scope,
             // so even a free ID equals itself: post-inference `check_scope_valid` checks
-            // witness scope in every build. `enforce_bound_scope` checks term names only.
+            // witness scope in every build. `enforce_bound_scope` checks a recorded bound's
+            // witnesses only under `debug_assertions`.
             if a == b {
                 Ok(())
             } else {
@@ -2738,7 +2776,7 @@ fn constrain_go_impl(
             // consumer's domain would have to lie below both — and the transitive closure
             // does not terminate on it. Now that only sums join, this is the case `box`
             // is there to resolve: box each arm, and the arms join as sums.
-            if let Some(domains) = distinct_data_domains(solver, &lows) {
+            if let Some(domains) = distinct_data_domains(solver, lv, &lows) {
                 return Err(ConstrainError::DomainJoinConflict {
                     domains: vec![domains.0, domains.1],
                 });
@@ -4175,6 +4213,83 @@ mod tests {
         BaseType, BinOpKind, CompareKind, Lit, Name, Refinement, Type, TypedExpr, TypedExprNode,
     };
 
+    #[test]
+    fn distinct_instance_domains_do_not_join_their_holder() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let left = Type::data_fun(Type::UIntRange(2), Type::Base(BaseType::Int));
+        let right = Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int));
+        assert!(
+            distinct_data_domains(
+                solver,
+                &holder,
+                &[Bound::conc(left.clone()), Bound::conc(right.clone())]
+            )
+            .is_some()
+        );
+        let a = Bound::edge(
+            solver,
+            Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0))),
+            left,
+            Subst::id(),
+        );
+        let b = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(1))),
+            right,
+            Subst::id(),
+        );
+        assert!(distinct_data_domains(solver, &holder, &[a, b]).is_none());
+    }
+
+    /// Two collections on one instance of their holder bound one type, so their distinct
+    /// domains conflict.
+    #[test]
+    fn distinct_domains_on_one_instance_conflict() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let at_zero = || Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
+        let left = Type::data_fun(Type::UIntRange(2), Type::Base(BaseType::Int));
+        let right = Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int));
+        let a = Bound::edge(solver, at_zero(), left, Subst::id());
+        let b = Bound::edge(solver, at_zero(), right, Subst::id());
+        assert!(distinct_data_domains(solver, &holder, &[a, b]).is_some());
+    }
+
+    /// A collection on the holder bounds each instance of it as well, so its domain conflicts with
+    /// a distinct one on an instance.
+    #[test]
+    fn a_holder_s_domain_conflicts_with_a_distinct_one_on_its_instance() {
+        let solver = &mut Solver::new();
+        let x = Name::fresh("x");
+        let holder = InferVar::fresh_in(
+            solver,
+            0,
+            &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
+        );
+        let own = Bound::conc(Type::data_fun(
+            Type::UIntRange(2),
+            Type::Base(BaseType::Int),
+        ));
+        let on_instance = Bound::edge(
+            solver,
+            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int)),
+            Subst::id(),
+        );
+        assert!(distinct_data_domains(solver, &holder, &[own, on_instance]).is_some());
+    }
+
     /// A plain tuple and the dependent tuple of the same components, which reads no component,
     /// are two types and one data domain, so collections over them are not distinct.
     #[test]
@@ -4188,7 +4303,8 @@ mod tests {
             Bound::conc(Type::data_fun(plain, Type::Base(BaseType::Int))),
             Bound::conc(Type::data_fun(dependent, Type::Base(BaseType::Int))),
         ];
-        assert!(distinct_data_domains(solver, &lows).is_none());
+        let holder = InferVar::fresh(solver, 0);
+        assert!(distinct_data_domains(solver, &holder, &lows).is_none());
     }
 
     #[test]
