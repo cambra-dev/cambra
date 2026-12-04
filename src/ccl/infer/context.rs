@@ -1059,13 +1059,13 @@ impl InferCtx {
     pub(super) fn settle_catches(&mut self) -> Vec<LocatedInferError> {
         crate::ccl::capabilities::capability_types_settled(&mut self.solver);
         // A call of a function no value of the definition's own flows into, such as a
-        // parameter's, causes what each use passes (`CapabilityVar::supplied_only_by_uses`). A
+        // parameter's, causes what each use passes (`CapabilityVar::open_to_each_use`). A
         // `try` reaching one may catch at any use, so none of its clauses is dead at the
         // definition.
         let mut errors = Vec::new();
         for t in &self.capability_tries {
             if t.var
-                .reaches(&self.solver, &|solver, v| v.supplied_only_by_uses(solver))
+                .reaches(&self.solver, &|solver, v| v.open_to_each_use(solver))
             {
                 continue;
             }
@@ -1812,11 +1812,11 @@ impl InferCtx {
     /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position produces a value.
     ///
     /// A statement in a polymorphic definition can call a function that only each use of the
-    /// definition determines: a parameter's. What that call causes is an input each use supplies
-    /// ([`CapabilityVar::supplied_only_by_uses`]), so a statement or a block reaching one may do
+    /// definition determines: a parameter's. What that call causes is an input each use adds to
+    /// ([`CapabilityVar::open_to_each_use`]), so a statement or a block reaching one may do
     /// something and is not reported.
     pub(super) fn does_nothing(&mut self) -> Vec<(NodeId, InferError)> {
-        let undetermined = |solver: &Solver, v: &CapabilityVar| v.supplied_only_by_uses(solver);
+        let undetermined = |solver: &Solver, v: &CapabilityVar| v.open_to_each_use(solver);
         let mut idle = |var: &CapabilityVar| {
             var.resolved_set(&mut self.solver).causes_nothing()
                 && !var.reaches(&self.solver, &undetermined)
