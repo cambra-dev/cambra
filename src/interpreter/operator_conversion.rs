@@ -1261,13 +1261,10 @@ records one and the only site a `Transact` reaches"
         if !spent_but_rebuildable {
             self.rebuilt.insert(name.clone());
         }
-        // A definiens is a chain, of one element when it is not a `Compose`, so it fuses as a
-        // chain's prefix does: a conditional the body matches on is computed in one program
-        // even where the arms reading the variable do not fuse with it.
-        let bound_op = match &bound_expr.node {
-            TypedExprNode::Compose(_) => convert_impl(bound_expr, bound_input, self)?,
-            _ => convert_chain(std::slice::from_ref(bound_expr), bound_input, self)?,
-        };
+        // A definiens is a chain, so it fuses as a chain's prefix does: a conditional the body
+        // matches on is computed in one program even where the arms reading the variable do not
+        // fuse with it.
+        let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
         let fan = Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))));
         // An `Aligned` operator is offered to the next version even though it
         // will not be kept: the offer is keyed by the node, and declining is the
@@ -2166,15 +2163,35 @@ fn convert_at(
     converted
 }
 
-/// [`convert_impl`] one level in from the enclosing node: what a node that lifts `expr`
+/// [`convert_as_chain`] one level in from the enclosing node: what a node that lifts `expr`
 /// over the elements of its input's values converts it at.
+///
+/// A lone `zip` of element-wise arms, `(.a, .b ≫ …) ▷ zip ▷ map`, is read as a chain of one, so
+/// where [`fusable_prefix`] accepts it, it is one scalar program over the elements rather than a
+/// fan-out, a map per arm, and a zip.
 fn convert_lifted(
     expr: &Expr,
     input: Option<Arc<dyn TileOperator>>,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let level = CurryLevel::new(ctx.level().index() + 1);
-    convert_at(expr, input, level, ctx)
+    let enclosing = ctx.level.replace(level);
+    let converted = convert_as_chain(expr, input, ctx);
+    ctx.level = enclosing;
+    converted
+}
+
+/// `expr` converted as a chain: a `Compose` through its own arm, any other term as a chain of
+/// one ([`convert_chain`]), so [`fusable_prefix`] reads both.
+fn convert_as_chain(
+    expr: &Expr,
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    match &expr.node {
+        TypedExprNode::Compose(_) => convert_impl(expr, input, ctx),
+        _ => convert_chain(std::slice::from_ref(expr), input, ctx),
+    }
 }
 
 fn convert_impl_inner(

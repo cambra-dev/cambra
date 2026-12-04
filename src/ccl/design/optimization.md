@@ -689,7 +689,9 @@ boundary and is rejected.
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. It takes the longest prefix that is a function of the input column built from `id`,
+operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓`
+in `𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+`fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
 and body are such chains, and reads of the variables they bind. It converts the prefix to
