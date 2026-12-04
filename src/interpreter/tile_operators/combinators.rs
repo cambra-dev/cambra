@@ -1559,7 +1559,9 @@ impl TileProducer for RestrictProducer {
 fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     let (
         Tile::DataFunction {
-            domain: outer_keys, ..
+            domain: outer_keys,
+            codomain: outer_values,
+            ..
         },
         Tile::DataFunction {
             domain: inner_rows,
@@ -1610,11 +1612,12 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     // consumer releases what a statement calls complete, so that row's pairs are released
     // before they exist and never delivered. So the level is appended open: it calls
     // complete what both sides do and nothing more.
+    let outer_complete = outer.complete_keys();
     if let Tile::DataFunction {
         domain_predicate, ..
     } = &mut emitted
     {
-        *domain_predicate = outer.complete_keys().intersect(&inner.complete_keys());
+        *domain_predicate = outer_complete.intersect(&inner.complete_keys());
     }
     // A pair is complete where the inner side calls its key complete under the row, by the
     // group's statement or the row's (`Tile::completion_at`), and the outer row's value is whole.
@@ -1624,10 +1627,8 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     let mut rows = Predicate::from_column_value(
         &outer_keys.select_indices(paired.iter().copied(), paired.len()),
     );
-    if let Tile::DataFunction { codomain, .. } = outer
-        && codomain.holds_a_level()
-    {
-        rows = rows.intersect(&outer.complete_keys());
+    if outer_values.holds_a_level() {
+        rows = rows.intersect(&outer_complete);
     }
     let stated = inner
         .completion_at(CurryLevel::new(1))
@@ -1947,51 +1948,53 @@ impl TileProducer for ProductProducer {
         outer_tile.compact();
         let mut inner_tile = self.inner.get(pulled.guard(self.inner.tiling()));
         inner_tile.compact();
-        // The two sides are pulled from their own branches, so a row is matched by its path.
-        let (outer_paths, inner_row_at) = match self.level.enclosing() {
-            Some(enclosing) => (
-                outer_tile.paths_at(enclosing),
-                inner_tile.rows_by_path(enclosing),
-            ),
-            None => (vec![Vec::new()], HashMap::from([(Vec::new(), 0)])),
-        };
-        let mut tile =
+        // A side can close a path at any ancestor. Carry that statement down once per
+        // level, keeping both sides separate until the matched groups have used them.
+        let mut parents = Vec::with_capacity(self.level.index());
+        let mut outer_complete = outer_tile.level_statement();
+        let mut inner_complete = inner_tile.level_statement();
+        for depth in (1..=self.level.index()).map(CurryLevel::new) {
+            let outer = outer_complete
+                .descend(1)
+                .union(&outer_tile.values_at(depth).level_statement());
+            let inner = inner_complete
+                .descend(1)
+                .union(&inner_tile.values_at(depth).level_statement());
+            parents.push((outer_complete, inner_complete));
+            (outer_complete, inner_complete) = (outer, inner);
+        }
+        let mut tile = if let Some(enclosing) = self.level.enclosing() {
+            let (outer_parent, inner_parent) = &parents[enclosing.index()];
+            let paths = outer_tile.paths_at(enclosing);
+            let inner_rows = inner_tile.rows_by_path(enclosing);
+            let outer_groups = outer_tile.values_at(self.level);
+            let inner_groups = inner_tile.values_at(self.level);
             outer_tile.regroup_beneath(self.level, self.empty_level.clone(), &mut |row| {
-                let inner_row = inner_row_at.get(&outer_paths[row]);
-                let (Some(outer), Some(inner)) = (
-                    outer_tile.group_at(self.level, row),
-                    inner_row.and_then(|&at| inner_tile.group_at(self.level, at)),
-                ) else {
-                    // An enclosing row one side has not reached pairs nothing. The two are
-                    // pulled from their own branches, so either may be ahead.
+                let path = &paths[row];
+                let Some(&at) = inner_rows.get(path) else {
                     return self.empty_level.clone();
                 };
+                let outer = outer_groups.group_under(row, path, outer_parent.contains_path(path));
+                let inner = inner_groups.group_under(at, path, inner_parent.contains_path(path));
                 pair_one_level(&outer, &inner, self.second)
-            });
-        // Beneath a standing level both sides fill the row, so a row there is complete
-        // where both call it complete; the outer side's statement alone is about half of it.
-        // Each side's completeness at a level includes what the levels above it state, since
-        // completeness is downward-closed ([`Tile::completion_at`]), so the two closures are
-        // what intersect: a side that settles a path one level higher than the other states
-        // it nowhere at this level.
-        for depth in (0..self.level.index()).map(CurryLevel::new) {
-            let complete = outer_tile
-                .completion_at(depth)
-                .intersect(&inner_tile.completion_at(depth));
+            })
+        } else {
+            pair_one_level(&outer_tile, &inner_tile, self.second)
+        };
+        // A standing row is complete only where both sides are complete.
+        for (depth, (outer, inner)) in parents.into_iter().enumerate() {
             let Tile::DataFunction {
                 domain_predicate, ..
-            } = tile.values_at_mut(depth)
+            } = tile.values_at_mut(CurryLevel::new(depth))
             else {
                 unreachable!("the levels above the pair are collections")
             };
-            *domain_predicate = complete;
+            *domain_predicate = outer.intersect(&inner);
         }
         // `regroup_beneath` states the paired level's completeness only under the enclosing rows
         // the outer side holds. A row both sides state complete and neither holds is complete
         // and empty.
-        let rows_complete = outer_tile
-            .completion_at(self.level)
-            .intersect(&inner_tile.completion_at(self.level));
+        let rows_complete = outer_complete.intersect(&inner_complete);
         if let Tile::DataFunction {
             domain_predicate, ..
         } = tile.values_at_mut(self.level)
@@ -3963,6 +3966,71 @@ mod tests {
             domain_predicate.contains_path(&[Value::UInt(0), Value::UInt(0)]),
             "both sides are complete at [0, 0]: {out:?}"
         );
+    }
+
+    #[test]
+    fn nested_product_pairs_only_shared_parents_and_preserves_partial_outer_values() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let value = collection(Tiling::cells(uint.clone()));
+        let input_tiling = collection(collection(value.clone()));
+        let level = CurryLevel::new(1);
+        let output = level_beneath(
+            &input_tiling,
+            level.index(),
+            uint.clone(),
+            Tiling::tuple(&[value, Tiling::cells(uint.clone())]),
+        );
+
+        // Each parent has row 7. Its collection contains an item whose key is the parent.
+        let input = |parents: &[u64], complete| {
+            let group = |keys, values| {
+                Tile::grouped(
+                    (0..parents.len()).collect(),
+                    Tile::from_uints(keys),
+                    Box::new(values),
+                    Predicate::False,
+                    BitSet::new(),
+                )
+            };
+            Tile::data_function(
+                Tile::from_uints(parents.to_vec()),
+                Box::new(group(
+                    vec![7; parents.len()],
+                    group(parents.to_vec(), Tile::from_uints(parents.to_vec())),
+                )),
+                complete,
+                BitSet::new(),
+            )
+        };
+        let read = |inner_parents: &[u64]| {
+            let outer = input(&[0, 1, 2], Predicate::point(Value::UInt(1)));
+            let inner = input(inner_parents, Predicate::True);
+            let mut product = ProductProducer {
+                base: ProducerBase::unowned(ProductProducer::alloc_id(), &output),
+                outer: Box::new(TestTileProducer::new(outer, input_tiling.clone())),
+                inner: Box::new(TestTileProducer::new(inner, input_tiling.clone())),
+                level,
+                empty_level: output.values_at(level).empty_at_no_rows(),
+                second: Paired::Key,
+            };
+            product.read_in_pipeline(output.universal_guard())
+        };
+        let pairs = CurryLevel::new(2);
+        let path = |parent, item| vec![Value::UInt(parent), Value::UInt(7), Value::UInt(item)];
+        // Parent 1 occurs at different positions in the two inputs. Its outer value is
+        // closed; parent 2's outer collection may grow, even though its inner side is closed.
+        let overlap = read(&[1, 2, 3]);
+        assert_eq!(overlap.paths_at(pairs), vec![path(1, 1), path(2, 2)]);
+        let complete = overlap.completion_at(pairs);
+        assert!(complete.contains_path(&path(1, 99)));
+        assert!(!complete.contains_path(&path(2, 2)));
+
+        let disjoint = read(&[3, 4, 5]);
+        assert!(disjoint.paths_at(pairs).is_empty());
+        let complete = disjoint.completion_at(pairs);
+        assert!(complete.contains_path(&path(1, 99)));
+        assert!(!complete.contains_path(&path(2, 99)));
     }
 
     /// A row whose inner collection is still arriving is paired with what it holds and not
