@@ -1203,7 +1203,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
             TileGuard::Scalar(_) => Some(shape.unwrap_or_else(placeholder)),
             TileGuard::Aggregation(_) => match shape {
                 None => Some(Tiling::Aggregation {
-                    kind: crate::ccl::AggregateKind::Sum,
+                    aggregates: crate::ccl::AggregateKind::Sum.into(),
                     accumulator: Box::new(placeholder()),
                 }),
                 Some(Tiling::Aggregation { .. }) => shape,
@@ -1618,9 +1618,11 @@ impl Tile {
                             Tiling::data_function(extent(), layout(codomain))
                         }
                         Tile::Aggregation {
-                            kind, accumulator, ..
+                            aggregates,
+                            accumulator,
+                            ..
                         } => Tiling::Aggregation {
-                            kind: *kind,
+                            aggregates: aggregates.clone(),
                             accumulator: Box::new(layout(accumulator)),
                         },
                         Tile::Store { seed, .. } => Tiling::Store {

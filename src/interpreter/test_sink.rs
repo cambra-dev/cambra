@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn a_fold_or_a_store_is_not_a_sink_tiling() {
         let aggregation = || Tile::Aggregation {
-            kind: crate::ccl::AggregateKind::Sum,
+            aggregates: crate::ccl::AggregateKind::Sum.into(),
             accumulator: ints(vec![6]),
             terminal: vec![true; 1],
         };

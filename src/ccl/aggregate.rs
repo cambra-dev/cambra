@@ -1,4 +1,7 @@
-//! Aggregation kinds and their interpreter-facing fold semantics.
+//! Aggregation kinds, the lists of them aggregation operators fold by, and their
+//! interpreter-facing fold semantics.
+
+use std::sync::Arc;
 
 use smol_str::SmolStr;
 
@@ -30,6 +33,30 @@ pub enum AggregateKind {
     /// no in-band identity to seed with as `Sum` seeds with `0` and `Max` with
     /// `MIN`, and column length is what makes a duplicate detectable.
     Sole,
+}
+
+/// The folds an aggregation operator applies to a collection: one or more components, each
+/// folding by its own [`AggregateKind`].
+///
+/// A component with a field folds that field of each element, a record, into the same field of
+/// a record accumulator. A component with no field folds the elements themselves into a plain
+/// accumulator, and is its list's only component: a lone `sum` folds its values as they are.
+/// Planning writes several aggregations of one collection as one `Builtin::Aggregates` of
+/// fielded components (`src/ccl/design/optimization.md`, "Aggregations of one collection fold
+/// as one"). Every other aggregation is one component with no field
+/// ([`From<AggregateKind>`](#impl-From<AggregateKind>-for-Aggregates)).
+///
+/// The fields are distinct and sorted by name. A partial kind (`Sole`) is only ever a list's one
+/// component with no field: a fault in one field would fail the fold of every other field.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Aggregates(Arc<[AggregateComponent]>);
+
+/// One fold of [`Aggregates`]: the field it folds, or `None` for the elements themselves, and
+/// the kind it folds by.
+#[derive(Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AggregateComponent {
+    pub field: Option<SmolStr>,
+    pub kind: AggregateKind,
 }
 
 impl AggregateKind {
@@ -318,12 +345,11 @@ impl AggregateKind {
         };
     }
 
-    /// Whether `accumulator` holds no value yet, which is how an extreme with no identity
-    /// stands before its first element. Interim, until `max` and `min` return `Option(T)`
-    /// (`docs/chl-spec.md`, "7.1 Aggregates"). A partial fold's empty accumulator is a value,
-    /// its identity.
-    pub fn awaits_first_element(&self, accumulator: &Tile) -> bool {
-        !self.is_partial() && accumulator.rows() == 0
+    /// Whether `accumulator` holds this fold's value. A fold with an identity holds one from
+    /// its seed. An extreme with no identity holds none before its first element, and `sole`
+    /// holds none before its one element.
+    fn holds_value(&self, accumulator: &Tile) -> bool {
+        accumulator.rows() > 0
     }
 
     /// Stop at the fold of a complete, empty collection where the fold has no identity, which
@@ -334,7 +360,9 @@ impl AggregateKind {
             AggregateKind::Max => "max",
             AggregateKind::Min => "min",
             AggregateKind::Sole => "sole",
-            other => unreachable!("{other:?} has an identity, so it has a value at no elements"),
+            other => {
+                unreachable!("{other:?} has an identity, so it has a value at no elements")
+            }
         };
         panic!("`{name}` of an empty collection has no value")
     }
@@ -364,6 +392,247 @@ impl AggregateKind {
     }
 }
 
+/// Prints a component with no field as its kind, `Sum`, and fielded components as
+/// `{n: Sum, top: Max}`.
+impl std::fmt::Debug for Aggregates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(kind) = self.whole() {
+            return kind.fmt(f);
+        }
+        f.debug_map().entries(self.fields()).finish()
+    }
+}
+
+/// The single aggregation `kind`: one component with no field.
+impl From<AggregateKind> for Aggregates {
+    fn from(kind: AggregateKind) -> Self {
+        Aggregates(Arc::new([AggregateComponent { field: None, kind }]))
+    }
+}
+
+impl Aggregates {
+    /// The fielded folds `components`, sorted by field name. A single aggregation, with no
+    /// field, is built [`from`](From) its kind.
+    pub fn new(mut components: Vec<AggregateComponent>) -> Self {
+        components.sort_by(|a, b| a.field.cmp(&b.field));
+        assert!(
+            !components.is_empty(),
+            "an aggregation folds at least one field"
+        );
+        assert!(
+            components.iter().all(|c| c.field.is_some()),
+            "a component with no field is built from its kind alone: {components:?}"
+        );
+        // A partial fold of a field has no accumulator path of its own: `MapAggregate` tracks a
+        // `Sole` element only for a list that is `Sole` whole.
+        assert!(
+            components.iter().all(|c| !c.kind.is_partial()),
+            "a fielded component is a total fold: {components:?}"
+        );
+        debug_assert!(
+            components.windows(2).all(|w| w[0].field != w[1].field),
+            "an aggregation's fields are distinct: {components:?}"
+        );
+        Aggregates(components.into())
+    }
+
+    pub fn components(&self) -> &[AggregateComponent] {
+        &self.0
+    }
+
+    /// The kind of the one component with no field, which folds the elements themselves.
+    fn whole(&self) -> Option<AggregateKind> {
+        match &*self.0 {
+            [AggregateComponent { field: None, kind }] => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Each fielded component's field and kind. A list is fielded wherever it is not
+    /// [`whole`](Self::whole).
+    fn fields(&self) -> impl Iterator<Item = (&SmolStr, AggregateKind)> {
+        self.0.iter().map(|c| {
+            let field = c
+                .field
+                .as_ref()
+                .expect("a list that is not whole folds fields");
+            (field, c.kind)
+        })
+    }
+
+    /// Whether folding a group can fault ([`AggregateKind::is_partial`]): whether a component
+    /// is partial.
+    pub fn is_partial(&self) -> bool {
+        self.0.iter().any(|c| c.kind.is_partial())
+    }
+
+    /// The shape the fold leaves where the values it folded stood
+    /// ([`AggregateKind::output_tiling`]): a fielded list leaves a record of each component's.
+    /// `None` where a fielded list's `input` is not a record holding each component's field, or
+    /// a component cannot fold what it folds.
+    pub fn output_tiling(&self, input: &Tiling) -> Option<Tiling> {
+        if let Some(kind) = self.whole() {
+            return kind.output_tiling(input);
+        }
+        let Tiling::Record(fields) = input else {
+            return None;
+        };
+        let mut out = std::collections::HashMap::new();
+        for (field, kind) in self.fields() {
+            out.insert(field.clone(), kind.output_tiling(fields.get(field)?)?);
+        }
+        Some(Tiling::Record(out))
+    }
+
+    /// The accumulator before the first element ([`AggregateKind::initial_accumulator`]), each
+    /// field seeded by its own component in a fielded list.
+    pub fn initial_accumulator(&self, accumulator: &Tiling) -> Tile {
+        if let Some(kind) = self.whole() {
+            return kind.initial_accumulator(accumulator);
+        }
+        let Tiling::Record(fields) = accumulator else {
+            panic!("a fielded aggregation folds into a record, got {accumulator}")
+        };
+        Tile::record(
+            self.fields()
+                .map(|(field, kind)| (field.clone(), kind.initial_accumulator(&fields[field])))
+                .collect(),
+        )
+    }
+
+    /// Fold rows `start..end` of `values` into `accumulator` in place
+    /// ([`AggregateKind::accumulate`]), each field of the elements into the accumulator's field
+    /// of the same name in a fielded list.
+    pub fn accumulate(&self, accumulator: &mut Tile, values: &Tile, start: usize, end: usize) {
+        if let Some(kind) = self.whole() {
+            return kind.accumulate(accumulator, values, start, end);
+        }
+        // A fold over no rows leaves the accumulator as it is.
+        if start == end {
+            return;
+        }
+        let (Tile::Record { fields: acc, .. }, Tile::Record { fields: vs, absent }) =
+            (accumulator, values)
+        else {
+            panic!("a fielded aggregation folds records into a record")
+        };
+        debug_assert!(
+            absent.values().all(|rows| rows.is_empty()),
+            "an aggregation's elements have every field: {absent:?}"
+        );
+        for (field, kind) in self.fields() {
+            kind.accumulate(
+                acc.get_mut(field).expect("the accumulator has every field"),
+                &vs[field],
+                start,
+                end,
+            );
+        }
+    }
+
+    /// Fold `other`, an accumulator of a later contribution to the same whole fold, into
+    /// `accumulator`, field by field in a fielded list. A field of `other` that holds no value
+    /// contributes nothing, and a field of `accumulator` that holds none takes `other`'s.
+    ///
+    /// Merging does not go through [`accumulate`](Self::accumulate). A record's row count is
+    /// its widest field's, so a field holding no value beside a seeded one would read as a row.
+    pub fn merge(&self, accumulator: &mut Tile, other: Tile) {
+        if let Some(kind) = self.whole() {
+            return merge_value(kind, accumulator, other);
+        }
+        let (
+            Tile::Record { fields: acc, .. },
+            Tile::Record {
+                fields: mut incoming,
+                ..
+            },
+        ) = (accumulator, other)
+        else {
+            panic!("a fielded aggregation's accumulators are records")
+        };
+        for (field, kind) in self.fields() {
+            let theirs = incoming
+                .remove(field)
+                .expect("the accumulator has every field");
+            let ours = acc.get_mut(field).expect("the accumulator has every field");
+            merge_value(kind, ours, theirs);
+        }
+    }
+
+    /// Whether `accumulator` holds the fold's value ([`AggregateKind::holds_value`]): whether
+    /// every field holds one in a fielded list. A record's row count is its widest field's, so
+    /// a record accumulator is not read by its rows.
+    pub fn holds_value(&self, accumulator: &Tile) -> bool {
+        if let Some(kind) = self.whole() {
+            return kind.holds_value(accumulator);
+        }
+        let Tile::Record { fields, .. } = accumulator else {
+            unreachable!("a fielded aggregation's accumulator is a record, got {accumulator:?}")
+        };
+        self.fields()
+            .all(|(field, kind)| kind.holds_value(&fields[field]))
+    }
+
+    /// Whether `accumulator` holds no value yet, which is how an extreme with no identity
+    /// stands before its first element, and the whole list while any component does. Interim,
+    /// until `max` and `min` return `Option(T)` (`docs/chl-spec.md`, "7.1 Aggregates"). A
+    /// partial fold's empty accumulator is a value, its identity.
+    pub fn awaits_first_element(&self, accumulator: &Tile) -> bool {
+        !self.is_partial() && !self.holds_value(accumulator)
+    }
+
+    /// Stop at the fold of a complete, empty collection where the fold has no value
+    /// ([`AggregateKind::no_value_of_nothing`]), naming the first component that holds none.
+    pub fn no_value_of_nothing(&self, accumulator: &Tile) -> ! {
+        if let Some(kind) = self.whole() {
+            kind.no_value_of_nothing()
+        }
+        let Tile::Record { fields, .. } = accumulator else {
+            unreachable!("a fielded aggregation's accumulator is a record, got {accumulator:?}")
+        };
+        self.fields()
+            .find(|(field, kind)| !kind.holds_value(&fields[*field]))
+            .expect("an aggregation with no value has a component with none")
+            .1
+            .no_value_of_nothing()
+    }
+
+    /// Convert accumulator state into output state ([`AggregateKind::extract`]), field by
+    /// field in a fielded list.
+    pub fn extract(&self, accumulator: Tile) -> Tile {
+        if let Some(kind) = self.whole() {
+            return kind.extract(accumulator);
+        }
+        let Tile::Record { mut fields, absent } = accumulator else {
+            panic!("a fielded aggregation's accumulator is a record")
+        };
+        for (field, kind) in self.fields() {
+            let value = fields
+                .remove(field)
+                .expect("the accumulator has every field");
+            fields.insert(field.clone(), kind.extract(value));
+        }
+        Tile::Record { fields, absent }
+    }
+}
+
+/// Fold `theirs`, one value of `kind` or none, into `ours`: nothing where `theirs` holds no
+/// value, and `theirs` itself where `ours` holds none.
+fn merge_value(kind: AggregateKind, ours: &mut Tile, theirs: Tile) {
+    if !kind.holds_value(&theirs) {
+        return;
+    }
+    debug_assert!(
+        ours.rows() <= 1 && theirs.rows() <= 1,
+        "a whole aggregation holds one value or none: {ours:?}, {theirs:?}"
+    );
+    if kind.holds_value(ours) {
+        kind.accumulate(ours, &theirs, 0, theirs.rows());
+    } else {
+        *ours = theirs;
+    }
+}
+
 fn accumulate_max<T: Ord + Clone>(acc: &mut [T], values: &[T]) {
     if let Some(max) = values.iter().max()
         && max > &acc[0]
@@ -377,5 +646,184 @@ fn accumulate_min<T: Ord + Clone>(acc: &mut [T], values: &[T]) {
         && min < &acc[0]
     {
         acc[0].clone_from(min);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ints(v: &[i64]) -> Tile {
+        Tile::Scalar(ColumnValue::Ints(v.to_vec()))
+    }
+
+    fn strings(v: &[&str]) -> Tile {
+        Tile::Scalar(ColumnValue::Strings(
+            v.iter().map(|s| (*s).into()).collect(),
+        ))
+    }
+
+    fn component(field: &str, kind: AggregateKind) -> AggregateComponent {
+        AggregateComponent {
+            field: Some(field.into()),
+            kind,
+        }
+    }
+
+    fn record(fields: Vec<(&str, Tile)>) -> Tile {
+        Tile::record(fields.into_iter().map(|(n, t)| (n.into(), t)).collect())
+    }
+
+    /// Each field folds by its own law, across batches, from its own identity.
+    #[test]
+    fn an_aggregation_folds_each_field_by_its_own_kind() {
+        let kind = Aggregates::new(vec![
+            component("top", AggregateKind::Max),
+            component("n", AggregateKind::Sum),
+        ]);
+        let elements = Tiling::Record(
+            [
+                ("top".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+                ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ]
+            .into(),
+        );
+        let accumulator = kind
+            .output_tiling(&elements)
+            .expect("an aggregation of int folds");
+        let mut acc = kind.initial_accumulator(&accumulator);
+        assert!(!kind.awaits_first_element(&acc));
+        kind.accumulate(
+            &mut acc,
+            &record(vec![("top", ints(&[3, 9, 4])), ("n", ints(&[1, 1, 1]))]),
+            0,
+            2,
+        );
+        kind.accumulate(
+            &mut acc,
+            &record(vec![("top", ints(&[7])), ("n", ints(&[1]))]),
+            0,
+            1,
+        );
+        assert_eq!(
+            kind.extract(acc),
+            record(vec![("top", ints(&[9])), ("n", ints(&[3]))])
+        );
+    }
+
+    /// A component with no identity, `min` over `String`, holds the aggregation's value back until
+    /// its first element arrives.
+    #[test]
+    fn an_aggregation_awaits_its_extreme_without_an_identity() {
+        let kind = Aggregates::new(vec![
+            component("least", AggregateKind::Min),
+            component("n", AggregateKind::Sum),
+        ]);
+        let elements = Tiling::Record(
+            [
+                (
+                    "least".into(),
+                    Tiling::cells(Extent::Base(BaseType::String)),
+                ),
+                ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ]
+            .into(),
+        );
+        let accumulator = kind
+            .output_tiling(&elements)
+            .expect("an aggregation of string and int folds");
+        let mut acc = kind.initial_accumulator(&accumulator);
+        assert!(kind.awaits_first_element(&acc));
+        kind.accumulate(
+            &mut acc,
+            &record(vec![("least", strings(&["b", "a"])), ("n", ints(&[1, 1]))]),
+            0,
+            2,
+        );
+        assert!(!kind.awaits_first_element(&acc));
+        assert_eq!(
+            kind.extract(acc),
+            record(vec![("least", strings(&["a"])), ("n", ints(&[2]))])
+        );
+    }
+
+    /// A contribution whose extreme holds no value yet merges without reading that field as a
+    /// row. An accumulator whose extreme holds none takes the contribution's.
+    #[test]
+    fn merging_skips_a_field_holding_no_value() {
+        let aggregates = Aggregates::new(vec![
+            component("least", AggregateKind::Min),
+            component("n", AggregateKind::Sum),
+        ]);
+        let mut acc = record(vec![("least", strings(&["b"])), ("n", ints(&[1]))]);
+        aggregates.merge(
+            &mut acc,
+            record(vec![("least", strings(&[])), ("n", ints(&[2]))]),
+        );
+        assert_eq!(
+            acc,
+            record(vec![("least", strings(&["b"])), ("n", ints(&[3]))])
+        );
+        let mut empty = record(vec![("least", strings(&[])), ("n", ints(&[0]))]);
+        aggregates.merge(&mut empty, acc);
+        assert_eq!(
+            empty,
+            record(vec![("least", strings(&["b"])), ("n", ints(&[3]))])
+        );
+    }
+
+    /// `sole`'s accumulator merges as `Option` does: a value beside none is that value, and two
+    /// values are two elements under one key.
+    #[test]
+    fn merging_sole_keeps_one_value() {
+        let aggregates = Aggregates::from(AggregateKind::Sole);
+        let mut acc = ints(&[]);
+        aggregates.merge(&mut acc, ints(&[4]));
+        assert_eq!(acc, ints(&[4]));
+        aggregates.merge(&mut acc, ints(&[]));
+        assert_eq!(acc, ints(&[4]));
+    }
+
+    /// Two values of `sole` under one key fault.
+    #[test]
+    #[should_panic]
+    fn merging_two_sole_values_faults() {
+        let aggregates = Aggregates::from(AggregateKind::Sole);
+        let mut acc = ints(&[4]);
+        aggregates.merge(&mut acc, ints(&[5]));
+    }
+
+    /// A partial fold is no fielded component.
+    #[test]
+    #[should_panic(expected = "a fielded component is a total fold")]
+    fn a_fielded_sole_is_refused() {
+        Aggregates::new(vec![component("one", AggregateKind::Sole)]);
+    }
+
+    /// A single aggregation folds its values as they are, into a plain accumulator.
+    #[test]
+    fn a_single_aggregation_folds_values_whole() {
+        let aggregates = Aggregates::from(AggregateKind::Max);
+        let accumulator = aggregates
+            .output_tiling(&Tiling::cells(Extent::Base(BaseType::Int)))
+            .expect("max folds ints");
+        assert_eq!(accumulator, Tiling::cells(Extent::Base(BaseType::Int)));
+        let mut acc = aggregates.initial_accumulator(&accumulator);
+        aggregates.accumulate(&mut acc, &ints(&[3, 9, 4]), 0, 3);
+        assert_eq!(aggregates.extract(acc), ints(&[9]));
+    }
+
+    /// A single extreme with no identity takes a contribution's value where it holds none, and
+    /// keeps its own where the contribution holds none.
+    #[test]
+    fn merging_a_single_extreme_skips_no_value() {
+        let aggregates = Aggregates::from(AggregateKind::Min);
+        let mut acc = strings(&[]);
+        aggregates.merge(&mut acc, strings(&["b"]));
+        assert_eq!(acc, strings(&["b"]));
+        aggregates.merge(&mut acc, strings(&[]));
+        assert_eq!(acc, strings(&["b"]));
+        aggregates.merge(&mut acc, strings(&["a"]));
+        assert_eq!(acc, strings(&["a"]));
     }
 }

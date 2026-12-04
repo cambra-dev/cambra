@@ -40,6 +40,7 @@ use crate::ccl::{
 mod conditionals;
 mod const_fold;
 mod correlated;
+mod fuse_aggregates;
 mod groupby;
 mod iterate;
 mod join;
@@ -149,7 +150,10 @@ pub(crate) use predicates::fn_of_bare_predicate;
 /// a union at its element ([`refuse_a_union_applied_at_the_input`]), or a per-group narrowing
 /// no filter materializes ([`per_group_filter::reject_unmaterialized_narrowings`]).
 ///
-/// Every term planning builds is checked in `mode`, the mode of the check `expr` answers to.
+/// Every term planning builds is checked in `mode`, the mode of the check `expr` answers to,
+/// except the `aggregates` builtins [`fuse_aggregates`] builds. Inference has no scheme for
+/// `aggregates`, so only the typecheck of the whole planned tree reads them, trusting the
+/// builtin's stamp.
 pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result<Expr, String> {
     // Planning compiles the predicates it reaches by eliminating their lambdas, so one memo
     // serves every binder conversion of a predicate shared across sites.
@@ -234,10 +238,15 @@ pub(super) enum PlanningPhase {
     /// `Apply(_, Iterate)` or `Apply(_, Restrict)` marker, so only the cleanups and the
     /// reduction of a marker-free subtree fire here.
     Cleanup,
+    /// Fold several aggregations of one collection as one `aggregates`
+    /// ([`fuse_aggregates::fuse_aggregates`]). It runs after the last `simplify`, so it reads
+    /// each arm in the shape `simplify` leaves: a constant arm is the `curry_over` the iteration
+    /// walk writes. Projection pruning follows it.
+    FuseAggregates,
 }
 
 impl PlanningPhase {
-    const ALL: [PlanningPhase; 10] = [
+    const ALL: [PlanningPhase; 11] = [
         PlanningPhase::RealizeConditionals,
         PlanningPhase::RecognizeGroupBy,
         PlanningPhase::EmitCorrelatedFilters,
@@ -248,6 +257,7 @@ impl PlanningPhase {
         PlanningPhase::CompilePredicates,
         PlanningPhase::InsertPerGroupFilters,
         PlanningPhase::Cleanup,
+        PlanningPhase::FuseAggregates,
     ];
 
     /// Whether this phase's walk of the tree reaches a term it lifts into the tree. A
@@ -267,7 +277,8 @@ impl PlanningPhase {
             PlanningPhase::Simplify
             | PlanningPhase::FoldConstants
             | PlanningPhase::CompilePredicates
-            | PlanningPhase::Cleanup => unreachable!("planning's `{self:?}` lifts no term"),
+            | PlanningPhase::Cleanup
+            | PlanningPhase::FuseAggregates => unreachable!("planning's `{self:?}` lifts no term"),
         }
     }
 }
@@ -330,6 +341,7 @@ fn run_phases(
                 correlated::emit_correlated_filters(&mut term, ctx)?
             }
             PlanningPhase::Simplify | PlanningPhase::Cleanup => term = simplify(term),
+            PlanningPhase::FuseAggregates => fuse_aggregates::fuse_aggregates(&mut term),
             PlanningPhase::PairCorrelatedSites => {
                 correlated::pair_correlated_sites(&mut term, ctx)?
             }

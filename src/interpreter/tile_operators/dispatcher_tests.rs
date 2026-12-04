@@ -62,7 +62,7 @@ fn memo_reading(read: &BreakerHandle) -> Held<MemoProducer> {
 
 fn sum_tiling() -> Tiling {
     Tiling::Aggregation {
-        kind: AggregateKind::Sum,
+        aggregates: AggregateKind::Sum.into(),
         accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
     }
 }
@@ -753,7 +753,7 @@ fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tilin
     };
     let reading = |read: &BreakerHandle| Box::new(ReadsBreaker::of(read));
     let map_sum = || {
-        let reader = map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum);
+        let reader = map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum.into());
         test_helpers::first_breaker(&*reader).unwrap()
     };
     let mut breakers = vec![base.clone()];
@@ -1496,7 +1496,7 @@ fn an_aggregate_pushes_its_value_once_it_is_final() {
     let extract = extract_aggregate_over(
         Box::new(ReadsBreaker::of(&sum)),
         &scalar,
-        AggregateKind::Sum,
+        AggregateKind::Sum.into(),
     );
     let breakers = [memo, sum, extract.clone()];
     let events = run_cut(vec![vec![], vec![0], vec![1]], &breakers, 1);

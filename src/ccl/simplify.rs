@@ -1013,7 +1013,7 @@ pub(crate) fn narrows_keys(expr: &Expr) -> bool {
 /// functions of the key that hold at every key the collection has;
 /// [`builtin_preserves_domain`] decides every builtin, with no wildcard, so a new builtin needs
 /// a decision here.
-fn preserves_domain(expr: &Expr) -> bool {
+pub(crate) fn preserves_domain(expr: &Expr) -> bool {
     match &expr.node {
         TypedExprNode::Compose(steps) => steps.iter().all(preserves_domain),
         TypedExprNode::Tuple(items) => items.iter().all(preserves_domain),
@@ -1080,6 +1080,7 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::Min
         | Builtin::Drain
         | Builtin::Sole
+        | Builtin::Aggregates(_)
         | Builtin::FinalOrDefault
         | Builtin::GetPrevSeq
         | Builtin::GetPrevTxn

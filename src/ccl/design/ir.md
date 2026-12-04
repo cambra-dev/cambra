@@ -647,8 +647,9 @@ input-to-output type; `emit_aggregate` applies that scheme to the inferred input
 has data function type `𝐷 ⤇ 𝑉`. `Sum` requires `Int` elements and yields `Int`. `Max` and `Min`
 yield the element type and also require `Orderable` of two elements. `Drain` consumes any element
 type and yields `Unit`; `Sole` yields the element type and requires at most one input element at
-runtime. Operator conversion dispatches by `AggregateKind`, without inspecting a call-site variable
-name.
+runtime. Operator conversion builds an aggregation operator from the builtin's list of kinds
+(`Builtin::as_aggregates`), without inspecting a call-site variable name. A single kind is a list
+of one.
 
 `AggregateKind` also defines the output extent, seed, fold, and partiality. `Sum`, `Max`, `Min`, and
 `Drain` use total folds with an in-band identity. `Sole` has an `Option(𝐴)`-like accumulator:

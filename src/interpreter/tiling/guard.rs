@@ -2326,7 +2326,7 @@ mod tests {
 
     fn agg_tiling() -> Tiling {
         Tiling::Aggregation {
-            kind: AggregateKind::Sum,
+            aggregates: AggregateKind::Sum.into(),
             accumulator: Box::new(Tiling::cells(int())),
         }
     }

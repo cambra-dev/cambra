@@ -441,6 +441,21 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("variant_wrap(`{tag})"))
         }
 
+        TypedExprNode::Builtin(Builtin::Aggregates(aggregates)) => {
+            let parts: Vec<String> = aggregates
+                .components()
+                .iter()
+                .map(|c| match &c.field {
+                    Some(field) => format!("{field}: {}", Builtin::for_aggregate(c.kind)),
+                    None => Builtin::for_aggregate(c.kind).to_string(),
+                })
+                .collect();
+            (
+                Precedence::Atom,
+                format!("aggregates({})", parts.join(", ")),
+            )
+        }
+
         // The binary flattening keeps the bare name; a wider one names its arity.
         TypedExprNode::Builtin(Builtin::Uncurry(n)) if *n != 2 => {
             (Precedence::Atom, format!("uncurry({n})"))
@@ -1490,6 +1505,23 @@ mod tests {
     )]
     fn test_symbolic_expr(#[case] expr: Expr, #[case] expected: &str) {
         assert_eq!(symbolic(&expr), expected);
+    }
+
+    /// An aggregation renders each component as its field and kind.
+    #[test]
+    fn test_symbolic_aggregation_names_its_components() {
+        let aggregates = crate::ccl::Aggregates::new(vec![
+            crate::ccl::AggregateComponent {
+                field: Some("b".into()),
+                kind: AggregateKind::Max,
+            },
+            crate::ccl::AggregateComponent {
+                field: Some("a".into()),
+                kind: AggregateKind::Sum,
+            },
+        ]);
+        let expr = Expr::builtin(crate::ccl::Builtin::Aggregates(aggregates));
+        assert_eq!(symbolic(&expr), "aggregates(a: sum, b: max)");
     }
 
     // -----------------------------------------------------------------------

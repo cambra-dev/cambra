@@ -159,7 +159,7 @@ fn nested() -> Tiling {
 
 fn map_aggregate() -> Built {
     let (input, consumer) = feed(nested());
-    let op = MapAggregate::new(input, crate::ccl::AggregateKind::Sum);
+    let op = MapAggregate::new(input, crate::ccl::AggregateKind::Sum.into());
     (Arc::new(op), vec![consumer])
 }
 
@@ -176,8 +176,8 @@ fn map_aggregate_carries_no_region_between_notifications() {
 /// The extract reads the groups a `MapAggregate` folds, so the region passes both.
 fn map_extract_aggregate() -> Built {
     let (input, consumer) = feed(nested());
-    let fold = MapAggregate::new(input, crate::ccl::AggregateKind::Sum);
-    let op = MapExtractAggregate::new(Arc::new(fold), crate::ccl::AggregateKind::Sum);
+    let fold = MapAggregate::new(input, crate::ccl::AggregateKind::Sum.into());
+    let op = MapExtractAggregate::new(Arc::new(fold), crate::ccl::AggregateKind::Sum.into());
     (Arc::new(op), vec![consumer])
 }
 
@@ -754,7 +754,7 @@ fn uncurry_at_the_outermost_level_restates_outer_keys_as_the_pairs_they_head() {
 
 fn aggregate() -> Built {
     let (input, consumer) = feed(ints());
-    let op = Aggregate::new(input, crate::ccl::AggregateKind::Sum);
+    let op = Aggregate::new(input, crate::ccl::AggregateKind::Sum.into());
     (Arc::new(op), vec![consumer])
 }
 
@@ -774,7 +774,7 @@ fn an_aggregate_sends_everything_for_a_later_region() {
 
 fn extract_aggregate() -> Built {
     let (input, consumer) = feed(ints());
-    let op = ExtractAggregate::new(input, crate::ccl::AggregateKind::Sum, true);
+    let op = ExtractAggregate::new(input, crate::ccl::AggregateKind::Sum.into(), true);
     (Arc::new(op), vec![consumer])
 }
 

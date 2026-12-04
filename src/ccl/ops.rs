@@ -5,7 +5,7 @@
 use smol_str::SmolStr;
 use std::fmt;
 
-use crate::ccl::{AggregateKind, FieldKey, Label};
+use crate::ccl::{AggregateKind, Aggregates, FieldKey, Label};
 
 /// Whether an operator with a `^` sibling refines its result as that sibling does: `+` by
 /// `__elem == 𝑎 + 𝑏`, `<` by `__elem == (𝑎 < 𝑏)`, `not` by `__elem == not 𝑎`
@@ -657,6 +657,11 @@ pub enum Builtin {
     /// holding more (see [`AggregateKind::Sole`]). Produced only by the `map`
     /// constructor's group collapse.
     Sole,
+    /// `aggregates(𝑎₁: 𝑘₁, …) : (𝐷 ⤇ {𝑎₁: 𝑉₁, …}) ⇒ {𝑎₁: 𝑅₁, …}`, and the same over a tuple:
+    /// fold each field of a collection's elements by its own kind ([`Aggregates`]). Planning
+    /// mints it where several aggregations fold one collection
+    /// (`src/ccl/planning/fuse_aggregates.rs`).
+    Aggregates(Aggregates),
     /// `final_or_default : Tuple(Fun(D, T), T) → T` — extract the
     /// codomain value at the final position of an iteration stream, or
     /// fall back to the default scalar when the stream's domain is
@@ -1091,6 +1096,7 @@ impl Builtin {
             Self::Min => "min",
             Self::Drain => "drain",
             Self::Sole => "sole",
+            Self::Aggregates(_) => "aggregates",
             Self::FinalOrDefault => "final_or_default",
             Self::GetPrevSeq => "get_prev_seq",
             Self::GetPrevTxn => "get_prev_txn",
@@ -1134,13 +1140,9 @@ impl Builtin {
         }
     }
 
-    /// The aggregate this builtin folds with, or `None` for a builtin that is not one
-    /// — a total inverse of [`for_aggregate`](Self::for_aggregate).
-    ///
-    /// The single reader of which builtins are aggregates: op-conversion dispatches its
-    /// `Aggregation` arms on it, and [`iterates_arg`](Self::iterates_arg) derives the
-    /// aggregate half of the input-internalising group from it. A hand-maintained second
-    /// list is what let `Sole` fall out of that group.
+    /// The aggregate kind this builtin names, or `None` for a builtin that names none — a total
+    /// inverse of [`for_aggregate`](Self::for_aggregate). `aggregates` names a list of kinds
+    /// rather than one, so it answers `None`.
     pub fn as_aggregate(&self) -> Option<AggregateKind> {
         Some(match self {
             Self::Sum => AggregateKind::Sum,
@@ -1150,6 +1152,21 @@ impl Builtin {
             Self::Sole => AggregateKind::Sole,
             _ => return None,
         })
+    }
+
+    /// The folds this builtin applies, which op-conversion builds its aggregation operators
+    /// from: `aggregates`'s list, or a single kind as a list of one with no field. `None` for a
+    /// builtin that is not an aggregation.
+    pub fn as_aggregates(&self) -> Option<Aggregates> {
+        match self {
+            Self::Aggregates(aggregates) => Some(aggregates.clone()),
+            _ => self.as_aggregate().map(Aggregates::from),
+        }
+    }
+
+    /// Whether this builtin folds a collection: a single kind or `aggregates`.
+    pub fn is_aggregation(&self) -> bool {
+        self.as_aggregates().is_some()
     }
 
     /// Op-conversion's `Apply { argument, function: Builtin(self) }` arm
@@ -1184,11 +1201,11 @@ impl Builtin {
     ///
     /// Keep in sync with the corresponding arms in operator_conversion.rs.
     pub fn iterates_arg(self) -> bool {
-        // Every aggregate folds a function-typed input to a scalar, so every aggregate
+        // Every aggregation folds a function-typed input to a scalar, so every aggregation
         // internalises its input. Deriving that half of the group from
-        // [`as_aggregate`](Self::as_aggregate) keeps a newly added `AggregateKind` in it
-        // by construction, rather than depending on two lists staying in agreement.
-        self.as_aggregate().is_some()
+        // [`is_aggregation`](Self::is_aggregation) keeps a newly added aggregate in it by
+        // construction, rather than depending on two lists staying in agreement.
+        self.is_aggregation()
             || matches!(
                 self,
                 Self::Converse
@@ -1284,24 +1301,30 @@ mod tests {
         assert_eq!(BaseType::from_keyword("List"), None);
     }
 
-    /// `as_aggregate` is a total inverse of `for_aggregate`, and every aggregate
-    /// internalises its input — the two laws that make one mapping serve op-conversion's
-    /// dispatch and the iteration-site walk's policy.
+    /// `as_aggregate` is a total inverse of `for_aggregate`, and every aggregation, `aggregates`
+    /// included, internalises its input: the iteration-site walk's policy.
     #[test]
     fn aggregate_builtins_round_trip_and_internalise_their_input() {
         for kind in [
             AggregateKind::Sum,
             AggregateKind::Max,
+            AggregateKind::Min,
             AggregateKind::Drain,
             AggregateKind::Sole,
         ] {
             let builtin = Builtin::for_aggregate(kind);
             assert_eq!(builtin.as_aggregate(), Some(kind));
-            assert!(
-                builtin.clone().iterates_arg(),
-                "aggregate `{builtin}` folds a function-typed input, so it internalises it"
-            );
+            assert!(builtin.iterates_arg(), "`{kind:?}` internalises its input");
         }
-        assert_eq!(Builtin::Converse.as_aggregate(), None);
+        let aggregate =
+            Builtin::Aggregates(Aggregates::new(vec![crate::ccl::AggregateComponent {
+                field: Some("n".into()),
+                kind: AggregateKind::Sum,
+            }]));
+        assert!(
+            aggregate.iterates_arg(),
+            "`aggregates` internalises its input"
+        );
+        assert!(!Builtin::Converse.is_aggregation());
     }
 }
