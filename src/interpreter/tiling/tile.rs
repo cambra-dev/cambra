@@ -206,8 +206,7 @@ pub enum Tile {
     },
     /// A **transactional store**: a right-continuous step function
     /// `Txn ⇒ {key: value}` over the commit-time domain, materialized as one
-    /// **changelog per key** — the ticks at which that key was written, against
-    /// the values written there.
+    /// **changelog per key**, with a change at each tick that wrote the key.
     ///
     /// This is not a [`Tile::DataFunction`] and must not be treated as one:
     /// in a collection a key absent from a changelog is
@@ -226,18 +225,11 @@ pub enum Tile {
     Store {
         /// One changelog per store key: a [`Tile::Record`] whose fields are the key
         /// space, each field a [`Tile::DataFunction`] with one run per store row — the
-        /// positions at which that key was written in that row, ascending, against the
-        /// values written there. A position a key's changelog omits did not write it, so its
-        /// value holds. Each changelog is a collection of writes, so it is complete where
-        /// its row has decided (`decided`, below): at a decided position, a write it holds
-        /// and a write it omits are both final. The key's value at a position is the fold
-        /// over its changelog.
-        ///
-        /// A key's values are one scalar column, one cell per change
-        /// (`commit_operator::changelog_value`), so a collection-valued key holds each
-        /// collection it was written as one materialized map value. Carrying its elements
-        /// as a level beneath the change is `TODO(store-key-levels)`. A write set spanning
-        /// several keys lands as one change in each of their changelogs.
+        /// positions at which that key was written in that row, ascending. Each change is
+        /// one scalar cell. A collection-valued key can hold replacements and entry edits.
+        /// A write set spanning several keys lands at one position in each changelog.
+        /// The key's value at a position is the fold over its changelog through that
+        /// position.
         state: Box<Tile>,
         /// The store's value before any change — one entry per key, the codomain
         /// record over one row. It is the base of the step function, not a point of

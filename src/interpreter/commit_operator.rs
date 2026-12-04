@@ -52,6 +52,7 @@
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
 use smol_str::SmolStr;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
@@ -70,6 +71,7 @@ use crate::interpreter::{
 
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
+use crate::interpreter::store_change::{StoreChange, map_entry};
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
@@ -153,49 +155,6 @@ impl EntryAccesses {
     }
 }
 
-fn entry<'a>(map: &'a [crate::interpreter::FuncBinding], key: &Value) -> Option<&'a Value> {
-    map.iter()
-        .find(|binding| binding.input == *key)
-        .map(|binding| &binding.output)
-}
-
-fn same_entries(observed: &Value, current: &Value, keys: &[Value]) -> bool {
-    let (Value::Function(observed), Value::Function(current)) = (observed, current) else {
-        return false;
-    };
-    keys.iter()
-        .all(|key| entry(observed, key) == entry(current, key))
-}
-
-fn patch_entries(current: &Value, proposed: &Value, keys: &[Value]) -> Value {
-    let (Value::Function(current), Value::Function(proposed)) = (current, proposed) else {
-        unreachable!("entry accesses belong to a materialized map");
-    };
-    let touched = |value: &Value| keys.contains(value);
-    let retained = Value::Function(
-        current
-            .iter()
-            .filter(|binding| {
-                !touched(&binding.input)
-                    || proposed
-                        .iter()
-                        .any(|replacement| replacement.input == binding.input)
-            })
-            .cloned()
-            .collect(),
-    );
-    proposed
-        .iter()
-        .filter(|binding| touched(&binding.input))
-        .fold(retained, |map, binding| {
-            crate::interpreter::types::insert_binding(
-                map,
-                binding.input.clone(),
-                binding.output.clone(),
-            )
-        })
-}
-
 /// The outcome of a commit attempt under **allocate-on-validate**: a valid
 /// proposal consumes the next tick and writes; a stale one consumes nothing and
 /// the writer retries by re-reading and re-proposing.
@@ -217,7 +176,7 @@ pub struct CommitEngine {
     /// A key absent here has no value until its first change (a collection-valued
     /// key, whose log starts empty).
     seed: HashMap<Value, Value>,
-    /// Per key, its **changelog**: the positions that wrote it, against the values written.
+    /// Per key, the changelog records each replacement or entry edit at its position.
     /// A position a key's changelog omits is decided-absent for that key, its value holding
     /// from the key's latest earlier change or from [`seed`](Self::seed). A key absent here
     /// has never been written, or has had its changelog reclaimed.
@@ -226,7 +185,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, Value>>,
+    changes: HashMap<Value, BTreeMap<Position, StoreChange>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -344,13 +303,21 @@ impl CommitEngine {
                 "an induction write writes at least one key; a position that writes nothing \
                  is a carry, `None`"
             );
-            self.write_at(&position, w);
+            self.write_at(
+                &position,
+                w.into_iter()
+                    .map(|(key, value)| (key, StoreChange::Replace(value))),
+            );
         }
         self.debug_check();
     }
 
     /// Land `writes` at `position`, one entry in each key's changelog.
-    fn write_at(&mut self, position: &Position, writes: HashMap<Value, Value>) {
+    fn write_at(
+        &mut self,
+        position: &Position,
+        writes: impl IntoIterator<Item = (Value, StoreChange)>,
+    ) {
         for (key, value) in writes {
             self.changes
                 .entry(key)
@@ -434,7 +401,7 @@ impl CommitEngine {
 
     fn attempt_with_entry_accesses(
         &mut self,
-        mut p: Proposal,
+        p: Proposal,
         accesses: Option<&EntryAccesses>,
     ) -> CommitOutcome {
         debug_assert!(
@@ -446,7 +413,7 @@ impl CommitEngine {
         debug_assert!(
             p.reads
                 .iter()
-                .all(|(k, v)| self.value_as_of(&p.snapshot, k) == Some(v)),
+                .all(|(k, v)| self.read_as_of(&p.snapshot, k).as_ref() == Some(v)),
             "a proposal read does not match the store at its snapshot"
         );
 
@@ -467,41 +434,60 @@ impl CommitEngine {
             let Some(entries) = read_entries else {
                 return CommitOutcome::Stale;
             };
-            let current = self
-                .value_as_of(self.watermark(), key)
-                .expect("the key was written");
-            if !same_entries(observed, current, entries) {
+            if !self.same_entries(key, observed, entries) {
                 return CommitOutcome::Stale;
             }
         }
-        for (key, proposed) in &mut p.writes {
+        for key in p.writes.keys() {
             let Some(entries) = accesses.and_then(|plan| plan.writes.get(key)) else {
                 continue;
             };
             if !changed(key) {
                 continue;
             }
-            let Some(observed) = p.reads.get(key) else {
-                return CommitOutcome::Stale;
-            };
-            let current = self
-                .value_as_of(self.watermark(), key)
-                .expect("the key was written");
             // A conditional write can carry an unwritten candidate entry from the
-            // snapshot. Validate every candidate before applying the patch.
-            if !same_entries(observed, current, entries) {
+            // snapshot. Validate every candidate before recording its edits.
+            if p.reads
+                .get(key)
+                .is_none_or(|observed| !self.same_entries(key, observed, entries))
+            {
                 return CommitOutcome::Stale;
             }
-            *proposed = patch_entries(current, proposed, entries);
         }
+        let writes = p.writes.into_iter().map(|(key, proposed)| {
+            let change = match (
+                accesses.and_then(|plan| plan.writes.get(&key)),
+                p.reads.get(&key),
+            ) {
+                (Some(entries), Some(observed @ Value::Function(_))) => {
+                    StoreChange::between_entries(observed, proposed, entries)
+                }
+                _ => StoreChange::Replace(proposed),
+            };
+            (key, change)
+        });
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
         self.decided = Some(c.clone());
         self.decided_positions.push(c.clone());
-        self.write_at(&c, p.writes);
+        self.write_at(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
+    }
+
+    fn same_entries(&self, key: &Value, observed: &Value, entries: &[Value]) -> bool {
+        matches!(observed, Value::Function(_))
+            && entries.iter().all(|entry| {
+                let latest = self
+                    .changes
+                    .get(key)
+                    .into_iter()
+                    .flat_map(|log| log.values().rev())
+                    .find_map(|change| change.entry(entry))
+                    .unwrap_or_else(|| self.seed.get(key).and_then(|seed| map_entry(seed, entry)));
+                map_entry(observed, entry) == latest
+            })
     }
 
     /// The value of `key` as of timestamp `t` — the latest write to `key` at a
@@ -509,31 +495,24 @@ impl CommitEngine {
     /// there is none — or `None` if `t` is beyond the watermark or `key` has
     /// neither a write at or below `t` nor a seed.
     pub fn read_as_of(&self, t: &Position, key: &Value) -> Option<Value> {
-        self.value_as_of(t, key).cloned()
-    }
-
-    fn value_as_of(&self, t: &Position, key: &Value) -> Option<&Value> {
         if self.decided.as_ref().is_none_or(|w| t > w) {
             return None;
         }
-        self.changes
-            .get(key)
-            .and_then(|log| log.range(..=t).next_back())
-            .map(|(_, value)| value)
-            .or_else(|| self.seed.get(key))
+        let changes = self.changes.get(key).into_iter().flat_map(|log| {
+            log.range(..=t)
+                .rev()
+                .map(|(_, change)| Cow::Borrowed(change))
+        });
+        StoreChange::fold(changes, || self.seed.get(key).cloned())
     }
 
     /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
     /// keeping each key's **carry source** where a position can still fold back to it.
     ///
-    /// A key's carry source is its latest write at or below `through`. It is kept where the
-    /// key has no write above `through`, since every later position reads it, including
-    /// positions not run yet; and where the earliest live position lies below the key's next
-    /// write above `through`. Otherwise every live position reads a write of its own, and the
-    /// entry goes. Keeping the key's latest write overall instead would be wrong: a key
-    /// written at positions 1 and 5 and released through 3 still answers position 4 from the
-    /// write at 1. At most one entry per key survives from the prefix, whichever reason
-    /// keeps it.
+    /// When a live fold needs data from the prefix, its last change becomes a full
+    /// replacement holding the value at that position. Later entry edits use it as
+    /// their base. A replacement at the earliest live position supersedes the prefix.
+    /// At most one entry per key survives from the released positions.
     ///
     /// The decided domain loses the released positions and the frontier stays: see
     /// `src/interpreter/design-operators.md`, "Reclaiming the changelog". Soundness rests
@@ -567,20 +546,25 @@ impl CommitEngine {
         // release leaves alone: it says a position will not be read at again, not that the
         // store never ran it.
         self.decided_positions.retain(|p| p > through);
-        for log in self.changes.values_mut() {
-            // The latest write in the prefix is the carry source of every position below
-            // the key's next write above the boundary. A write of its own supersedes it from
-            // there on, and every position the store has yet to run is above that too, so
-            // only a live position below it still folds back past it. With nothing above
-            // the boundary, the entry is the key's value for the rest of the run.
+        for (key, log) in &mut self.changes {
             let reachable = match log.range((Excluded(through), Unbounded)).next() {
-                Some((next, _)) => earliest_live.as_ref().is_some_and(|live| live < next),
-                None => true,
+                Some((next, StoreChange::Replace(_))) => {
+                    earliest_live.as_ref().is_some_and(|live| live < next)
+                }
+                Some((_, StoreChange::Entries(_))) | None => true,
             };
             let carry_source = reachable
-                .then(|| log.range(..=through).next_back())
-                .flatten()
-                .map(|(p, v)| (p.clone(), v.clone()));
+                .then(|| {
+                    let mut prefix = log.range(..=through).rev().peekable();
+                    let position = prefix.peek()?.0.clone();
+                    let value =
+                        StoreChange::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
+                            self.seed.get(key).cloned()
+                        })
+                        .expect("a committed change has a value");
+                    Some((position, StoreChange::Replace(value)))
+                })
+                .flatten();
             log.retain(|p, _| p > through);
             if let Some((p, v)) = carry_source {
                 log.insert(p, v);
@@ -605,14 +589,9 @@ impl CommitEngine {
             .collect()
     }
 
-    /// Render the full store as a [`Tile::Store`] over `tiling`: one changelog per key,
-    /// holding the ticks at which the engine committed a write to it against the values
-    /// written, with `frontier` the watermark. A consumer reads state by *folding* a
-    /// changelog ([`store_value_at`] / [`store_snapshot_at`], latest tick `≤ t`); a tick
-    /// a changelog omits is decided-absent for that key, its value holding from the
-    /// latest earlier change. This is the multi-key operator's output — the writers read
-    /// it back through the cycle, and it is the step function, not a `DataFunction`, so the
-    /// fold cannot be mistaken for direct indexing.
+    /// Render one changelog per key and the engine's frontier as a [`Tile::Store`].
+    /// Consumers recover a value at a tick by folding the changelog through that tick.
+    /// See [`store_value_at`] and [`store_snapshot_at`].
     ///
     /// The key space comes from `tiling` rather than from the commits, so a key the
     /// engine has never written is present with an empty changelog. That is what a fold
@@ -781,13 +760,7 @@ fn render_engines_level(
     )
 }
 
-/// The [`Tile::Store`] a run of engines renders to: one changelog per key, holding the
-/// positions at which an engine committed a write to it against the values written, with
-/// `frontier` the watermark. A consumer reads state by *folding* a changelog
-/// ([`store_value_at`] / [`store_snapshot_at`], latest position `≤ t`); a position a
-/// changelog omits is decided-absent for that key, its value holding from the latest
-/// earlier change. This is not a `DataFunction`, so the fold cannot be mistaken for direct
-/// indexing.
+/// Render the engines as a [`Tile::Store`] with one changelog per key and each row's frontier.
 ///
 /// `engines` are the stores this node stands over — one per row of the level above it, or
 /// the single store of an induction store with no rows above it — each with the path of the row it
@@ -799,6 +772,12 @@ fn render_engines_level(
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
 fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+    let Tiling::Store { codomain, .. } = tiling else {
+        unreachable!("a store renders to its store tiling");
+    };
+    let Tiling::Record(value_tilings) = codomain.as_ref() else {
+        unreachable!("a store's codomain names its value tilings");
+    };
     let Tiling::Record(logs) = tiling.store_state() else {
         unreachable!("a store's state tiling is a record of per-key changelogs")
     };
@@ -835,6 +814,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             let Tiling::DataFunction { codomain, .. } = log else {
                 unreachable!("a store key's changelog tiling is a collection")
             };
+            let value_extent = value_tilings[&key].extent();
             let runtime = store_key(&Label::from_runtime_key(&key));
             let mut starts = Vec::with_capacity(engines.len());
             let mut positions: Vec<Value> = Vec::new();
@@ -843,7 +823,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 starts.push(positions.len());
                 for (pos, v) in engine.changes.get(&runtime).into_iter().flatten() {
                     positions.push(pos.value().clone());
-                    written.push(v.clone());
+                    written.push(v.to_tile(&value_extent));
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -862,7 +842,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 seeds.len(),
                 engines.len()
             );
-            seed_fields.insert(key.clone(), Tile::from_values(seeds, &codomain.extent()));
+            seed_fields.insert(key.clone(), Tile::from_values(seeds, &value_extent));
             let tile = Tile::grouped(
                 starts,
                 Tile::from_values(positions, &domain),
@@ -1975,22 +1955,17 @@ pub fn store_frontier(tile: &Tile) -> Option<Position> {
     }
 }
 
-/// `key`'s value as of position `t`: the latest change at a position `≤ t` whose delta
-/// wrote `key`, folding past positions that wrote only other keys, and the store's seed
-/// where there is none. `None` if `tile` is not a store, or `key` has neither a change at
-/// or below `t` nor a seed (a collection-valued key before its first write). The
+/// `key`'s value as of position `t`, folding its changelog through `t` over the seed.
+/// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
 /// `BTreeMap`); this folds the rendered changelog a consumer holds.
 pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
-    // Scan newest-first: the last position `≤ t` in `key`'s changelog is its value as
-    // of `t` (positions ascending, so once one is `≤ t` every earlier index is too).
-    // With no change at or below `t` the key still stands at the store's seed.
-    (0..written.len())
+    let changes = (0..written.len())
         .rev()
-        .find(|i| Position::new(written.index_at(*i)) <= *t)
-        .map(|i| changelog_value(values, i))
-        .or_else(|| store_seed_value(tile, key))
+        .skip_while(|i| Position::new(written.index_at(*i)) > *t)
+        .map(|i| Cow::Owned(changelog_change(values, i)));
+    StoreChange::fold(changes, || store_seed_value(tile, key))
 }
 
 /// `key`'s value before any change — the store's seed. `None` if `tile` is not a
@@ -2007,9 +1982,11 @@ pub fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
 /// (and the dense read omits it).
 pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
-    (0..written.len())
-        .find(|i| &written.index_at(*i) == t.value())
-        .map(|i| changelog_value(values, i))
+    let index = (0..written.len()).find(|i| &written.index_at(*i) == t.value())?;
+    match changelog_change(values, index) {
+        StoreChange::Replace(value) => Some(value),
+        StoreChange::Entries(_) => store_value_at(tile, t, key),
+    }
 }
 
 /// A store's decided positions at `row` of its enclosing level, ascending.
@@ -2046,10 +2023,8 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
 }
 
 /// Fold `key` over an **ascending** sequence of `query_positions` in a single
-/// O(changes + queries) pass, so a full-stream reader folding every position is
-/// linear, not O(changes × queries) as a per-position [`store_value_at`] or
-/// [`store_delta_at`], each re-scanning the whole log, would be. Both changelog
-/// readers ([`StoreValueStream`], [`StoreDenseRead`]) share it.
+/// pass. Changes are visited once and the carried value is copied for each
+/// answer. Both changelog readers ([`StoreValueStream`], [`StoreDenseRead`]) share it.
 ///
 /// Result element `i` is the fold at `query_positions[i]` under the carry policy: the
 /// latest write ≤ the position (`carry_forward: true`, an accumulator carried across
@@ -2080,11 +2055,10 @@ pub fn fold_changelog_key_ascending(
             if position > t {
                 break;
             }
-            let v = changelog_value(values, idx);
-            if position == t {
-                exact = Some(v.clone());
+            carry = Some(changelog_change(values, idx).apply(carry));
+            if !carry_forward && position == t {
+                exact = carry.clone();
             }
-            carry = Some(v);
             idx += 1;
         }
         out.push(if carry_forward { carry.clone() } else { exact });
@@ -2470,13 +2444,8 @@ fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
     tile.store_changelog(&store_key_name(key)?)
 }
 
-/// The value a changelog holds at index `i`.
-///
-/// A store key's value is one whole [`Value`]: the engine folds in values and the writers
-/// propose in them, so a compound accumulator materializes its fields into a single record cell
-/// rather than spreading them over a tile. The changelog's values are therefore a column.
-fn changelog_value(values: &Tile, i: usize) -> Value {
-    values.index_at(i)
+fn changelog_change(values: &Tile, i: usize) -> StoreChange {
+    StoreChange::from_tile(values.index_at(i))
 }
 
 /// Field names of the proposal-stream codomain record. `F_WRITES` is shared with
@@ -9341,6 +9310,104 @@ mod tests {
     }
 
     #[test]
+    fn map_entry_changelog_stores_edits_and_folds_released_changes() {
+        let key = acct("map");
+        let initial = int_map(&[(0, 10), (1, 20)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial)]));
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([(
+                "map".into(),
+                Tiling::Scalar(Extent::Function {
+                    domain: Box::new(Extent::Base(BaseType::Int)),
+                    codomain: Box::new(Extent::Base(BaseType::Int)),
+                }),
+            )]),
+        );
+        let patch = |engine: &mut CommitEngine, at, written, desired| {
+            let observed = engine.read_as_of(&pos(at), &key).unwrap();
+            let accesses = EntryAccesses {
+                reads: HashMap::from([(key.clone(), Vec::new())]),
+                writes: HashMap::from([(key.clone(), vec![int(written)])]),
+            };
+            assert_eq!(
+                engine.attempt_with_entry_accesses(
+                    Proposal {
+                        snapshot: pos(at),
+                        reads: HashMap::from([(key.clone(), observed)]),
+                        writes: HashMap::from([(key.clone(), int_map(desired))]),
+                    },
+                    Some(&accesses),
+                ),
+                CommitOutcome::Committed { ts: pos(at + 1) },
+            );
+        };
+        patch(&mut engine, 0, 2, &[(0, 10), (1, 20), (2, 30)]);
+        patch(&mut engine, 1, 0, &[(0, 11), (1, 20), (2, 30)]);
+        let tile = engine.render_full_store_tile(&tiling);
+        assert!(tile.check_from(&tiling));
+        let (_, changes) = tile.store_changelog("map").unwrap();
+        for (index, edit) in [(0, (int(2), Some(int(30)))), (1, (int(0), Some(int(11))))] {
+            let StoreChange::Entries(entries) = StoreChange::from_tile(changes.index_at(index))
+            else {
+                panic!("the keyed writes store entry changes");
+            };
+            assert_eq!(entries, [edit]);
+        }
+        assert_eq!(
+            fold_changelog_key_ascending(&tile, [pos(1), pos(2)], &key, true),
+            [
+                Some(int_map(&[(0, 10), (1, 20), (2, 30)])),
+                Some(int_map(&[(0, 11), (1, 20), (2, 30)])),
+            ],
+        );
+        engine.gc_released_prefix(&pos(1));
+        assert!(matches!(
+            engine.changes[&key].get(&pos(1)),
+            Some(StoreChange::Replace(_))
+        ));
+        let tile = engine.render_full_store_tile(&tiling);
+        assert_eq!(
+            store_value_at(&tile, &pos(2), &key),
+            Some(int_map(&[(0, 11), (1, 20), (2, 30)])),
+        );
+
+        engine.attempt(Proposal {
+            snapshot: pos(2),
+            reads: HashMap::new(),
+            writes: HashMap::from([(key.clone(), int_map(&[(3, 40)]))]),
+        });
+        patch(&mut engine, 3, 2, &[(3, 40), (2, 50)]);
+        engine.gc_released_prefix(&pos(2));
+        assert_eq!(engine.changes[&key].len(), 2);
+        let tile = engine.render_full_store_tile(&tiling);
+        assert_eq!(
+            store_delta_at(&tile, &pos(4), &key),
+            Some(int_map(&[(3, 40), (2, 50)]))
+        );
+        for (index, outcome) in [
+            (0, CommitOutcome::Committed { ts: pos(5) }),
+            (2, CommitOutcome::Stale),
+        ] {
+            let accesses = EntryAccesses {
+                reads: HashMap::from([(key.clone(), vec![int(index)])]),
+                writes: HashMap::new(),
+            };
+            assert_eq!(
+                engine.attempt_with_entry_accesses(
+                    Proposal {
+                        snapshot: pos(3),
+                        reads: HashMap::from([(key.clone(), int_map(&[(3, 40)]))]),
+                        writes: HashMap::new(),
+                    },
+                    Some(&accesses),
+                ),
+                outcome,
+            );
+        }
+    }
+
+    #[test]
     fn literal_entry_writes_from_the_same_snapshot_compose() {
         let label = Label::fixed("map");
         let key = store_key(&label);
@@ -10813,10 +10880,11 @@ mod tests {
 
     /// A store key's changelog as `(tick, value)` pairs.
     fn changelog_of(tile: &Tile, key: &str) -> Vec<(u64, Value)> {
-        let (ticks, values) = tile.store_changelog(key).expect("a key of this store");
+        let runtime = acct(key);
+        let (ticks, _) = tile.store_changelog(key).expect("a key of this store");
         (0..ticks.len())
             .map(|i| match ticks.index_at(i) {
-                Value::UInt(t) => (t, changelog_value(values, i)),
+                Value::UInt(t) => (t, store_value_at(tile, &pos(t), &runtime).unwrap()),
                 other => panic!("a change tick is a UInt; got {other:?}"),
             })
             .collect()

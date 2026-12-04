@@ -4247,10 +4247,9 @@ fn build_commit_store(
         })
         .collect();
 
-    // The store's state, one field per key, each a scalar of that key's own value extent
-    // (`TODO(store-key-levels)` on `Tile::Store`). The taps are read from the writers'
-    // bodies rather than from `keys_map`, which does not hold them until each writer is
-    // converted below — after the store they read back.
+    // Each field gives the corresponding key's folded value extent. The changelog
+    // tiling is derived from these value extents. The writers' bodies give the tap
+    // extents because conversion adds the taps to `keys_map` after creating the store.
     let mut store_values: HashMap<SmolStr, Tiling> = keys_map
         .iter()
         .map(|(field, info)| {
