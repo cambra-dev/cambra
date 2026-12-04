@@ -52,11 +52,11 @@ The proposal adds four mechanisms:
   `Concurrency` capability, which is `sequential` or `concurrent`. Two statements written one after
   another run sequentially where it is `sequential`, and concurrently where it is `concurrent`
   ([Sequential and concurrent contexts](#sequential-and-concurrent-contexts)).
-- **`Sequential`** is a capability that marks a function as meant to be called from a sequential
+- **`InOrder`** is a capability that marks a function as meant to be called from a sequential
   context. A function requires it when its callers must order its calls with their other such calls.
   `with concurrency::sequential():` creates one, and `with concurrency::unlimited():` removes it, so
   a concurrent context holds none
-  ([Which functions require `Sequential`](#which-functions-require-sequential)).
+  ([Which functions require `InOrder`](#which-functions-require-inorder)).
 - **External transactions** run a block of external calls to completion across crashes and reloads,
   and acquire the locks that their calls require. They are deferred to the next reload redesign
   ([External transactions](#external-transactions)).
@@ -71,7 +71,7 @@ from a different construct: a `for` loop over a temporal value supplies it to it
 
 Ordering and `Temporal` are independent:
 
-| Operation | Context it needs | Requires `Sequential` | Requires `Temporal` |
+| Operation | Context it needs | Requires `InOrder` | Requires `Temporal` |
 | --- | --- | --- | --- |
 | Writing a `Mut` | Sequential | No | No |
 | Observing the world | Either | No | Yes |
@@ -137,32 +137,32 @@ iteration at a time in any order is written inside `with concurrency::limit(1):`
 
 | Block | `Concurrency` in its body | Supplies to its body | Removes from its body |
 | --- | --- | --- | --- |
-| `with concurrency::sequential():` | `sequential` | a new `Sequential` | nothing |
-| `with concurrency::unlimited():` | `concurrent` | nothing | `Sequential`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
+| `with concurrency::sequential():` | `sequential` | a new `InOrder` | nothing |
+| `with concurrency::unlimited():` | `concurrent` | nothing | `InOrder`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
 | `with txn::begin():` | `sequential` | `Transaction` | `RunTransaction` |
-| `with external::begin():` | `sequential` | a new `Sequential`, and the locks its body requires | nothing |
+| `with external::begin():` | `sequential` | a new `InOrder`, and the locks its body requires | nothing |
 
 - **Any other block takes the `Concurrency` of the block around it.** A loop body and the branches
   of an `if` or a `match` take it.
 
 **[Open]** — whether a run can give a module's top level `sequential`, as a script may need.
 
-#### Which functions require `Sequential`
+#### Which functions require `InOrder`
 
 **[Decided]**
 
-- **`Sequential` is a capability.** `with concurrency::sequential():` and `with external::begin():`
+- **`InOrder` is a capability.** `with concurrency::sequential():` and `with external::begin():`
   supply a new one to their bodies. `with concurrency::unlimited():` removes it from its body, and
   the run supplies none to a module's top level.
-- **`requires Sequential` marks a function as meant to be called from a sequential context.** It is
+- **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
   part of the function's contract, chosen by its author. Neither `AffectWorld` nor `ObserveWorld`
   implies it.
-- **`Sequential` is inferred as every requirement is.** A function that calls a function that
-  requires `Sequential` requires it too, unless the call is inside a block that supplies one.
+- **`InOrder` is inferred as every requirement is.** A function that calls a function that
+  requires `InOrder` requires it too, unless the call is inside a block that supplies one.
 
-**[Open]** — which std APIs require `Sequential`. A proposed policy:
+**[Open]** — which std APIs require `InOrder`. A proposed policy:
 
-| API | `Sequential` | `Temporal` | Reason |
+| API | `InOrder` | `Temporal` | Reason |
 | --- | --- | --- | --- |
 | A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
 | A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
@@ -195,7 +195,7 @@ iteration at a time in any order is written inside `with concurrency::limit(1):`
 - **A transaction's body starts with `sequential`.** The cells that a transaction reads and writes
   behave as `Mut`s in its body.
 - **A transaction requires `Temporal`.** A cell never supplies it.
-- **A transaction does not supply `Sequential`.**
+- **A transaction does not supply `InOrder`.**
 
 #### Limits on a concurrent context
 
@@ -214,7 +214,7 @@ for req in server::requests:
 ```
 
 `with concurrency::limit(1):` is not `with concurrency::sequential():`. It runs one statement at a
-time in any order, holds no `Sequential`, and refuses writes to `Mut`s declared outside it.
+time in any order, holds no `InOrder`, and refuses writes to `Mut`s declared outside it.
 
 **[Open]** — whether a concurrent context nested in another draws from the enclosing limit. A limit
 on calls to an external API needs it to. With a fixed number of slots, every slot can be held by a
@@ -252,7 +252,7 @@ lookup is valid.
   to prove which reorderings don't change the result, and apply any such reordering.
 - **Calls to the world run in written order.** In a sequential context, a call that causes
   `AffectWorld` or requires `ObserveWorld` starts after its preceding statement finishes. This holds
-  regardless of whether the function requires `Sequential`. The compiler cannot prove that another
+  regardless of whether the function requires `InOrder`. The compiler cannot prove that another
   order leaves the world in the same state.
 - **A function's meaning does not depend on its caller,** unless the function requires
   `Concurrency`. Its body starts with `sequential` wherever it is called.
@@ -270,8 +270,8 @@ for order in shop::orders:
 The loop is at the top level, so orders run concurrently. The block makes each order's three calls
 run in written order, and makes each order a sequence of its own
 ([Steps and operations](#steps-and-operations)). Without the block, the loop body takes `concurrent`
-from the top level. If `authorize` and `charge` require `Sequential`, that is an error, since a
-concurrent context holds no `Sequential`. If they do not, the three calls run concurrently. A loop
+from the top level. If `authorize` and `charge` require `InOrder`, that is an error, since a
+concurrent context holds no `InOrder`. If they do not, the three calls run concurrently. A loop
 body that calls one function, such as `handle(order)`, needs no block, because a function body
 starts with `sequential`.
 
@@ -280,7 +280,7 @@ starts with `sequential`.
 **[Decided]** These follow from `|`, from the places that give `concurrent`, and from what
 `with concurrency::unlimited():` removes ([The context model](#the-context-model)).
 
-- **A concurrent context holds no `Sequential`.** The run supplies none to a module's top level, and
+- **A concurrent context holds no `InOrder`.** The run supplies none to a module's top level, and
   `with concurrency::unlimited():` removes it from its body.
 - **`with concurrency::unlimited():` keeps every capability that it does not remove,** such as
   `Transaction`, `Temporal` and `ReadLock(𝑙)`.
@@ -294,43 +294,43 @@ starts with `sequential`.
   are ordered with each other and with no step outside it. It restores nothing that
   `with concurrency::unlimited():` removed.
 
-#### What `Sequential` guarantees
+#### What `InOrder` guarantees
 
-**[Decided]** These follow from the places that supply and remove `Sequential`
-([Which functions require `Sequential`](#which-functions-require-sequential)).
+**[Decided]** These follow from the places that supply and remove `InOrder`
+([Which functions require `InOrder`](#which-functions-require-inorder)).
 
-- **A call to a function that requires `Sequential` is ordered with every other call that holds the
-  same `Sequential`.** Every context between the `with concurrency::sequential():` that creates a
-  `Sequential` and a call that holds it is sequential, because a concurrent context holds none. So
+- **A call to a function that requires `InOrder` is ordered with every other call that holds the
+  same `InOrder`.** Every context between the `with concurrency::sequential():` that creates an
+  `InOrder` and a call that holds it is sequential, because a concurrent context holds none. So
   each juxtaposition between them runs as `;`. Nesting inside some `with concurrency::sequential():`
-  is not enough: a `with concurrency::unlimited():` in between removes the `Sequential`.
-- **A requirement for `Sequential` that reaches a concurrent context is an error.**
-- **Where a `Sequential` holds, `Concurrency` is `sequential`.** Only the top level,
+  is not enough: a `with concurrency::unlimited():` in between removes the `InOrder`.
+- **A requirement for `InOrder` that reaches a concurrent context is an error.**
+- **Where an `InOrder` holds, `Concurrency` is `sequential`.** Only the top level,
   `with concurrency::unlimited():` and `with concurrency::limit(𝑛):` give `concurrent`, and none of
-  them leaves a `Sequential` in its body. So `requires Concurrency, Sequential` means the same as
-  `requires Sequential`, and an author has no reason to write both. The pair appears when a call
+  them leaves an `InOrder` in its body. So `requires Concurrency, InOrder` means the same as
+  `requires InOrder`, and an author has no reason to write both. The pair appears when a call
   sets a clause variable. A function that requires `Concurrency` and calls a parameter
   `f: (𝐴 => 𝐵 requires 𝑅)` requires `Concurrency, 𝑅`. A call that passes a step for `f` sets `𝑅`
-  to `Sequential`. That call runs where `Concurrency` is `sequential`, so the function calls the
+  to `InOrder`. That call runs where `Concurrency` is `sequential`, so the function calls the
   step in order.
-- **`Sequential` does not set the order of statements.** A function body is sequential whether or
-  not the function requires `Sequential`. An inferred `Sequential` can cause an error at a
+- **`InOrder` does not set the order of statements.** A function body is sequential whether or
+  not the function requires `InOrder`. An inferred `InOrder` can cause an error at a
   concurrent context, and changes nothing else.
 
 #### Steps and operations
 
 **[Decided]** These follow from
-[Which functions require `Sequential`](#which-functions-require-sequential). A function's signature
+[Which functions require `InOrder`](#which-functions-require-inorder). A function's signature
 records whether its callers have to order it:
 
-- **A step requires `Sequential`.** Its caller calls it where a `Sequential` holds, and the call is
-  ordered with the other calls that hold the same `Sequential`.
-- **An operation does not require `Sequential`.** Where its body calls steps, it calls them inside
-  `with concurrency::sequential():`, which creates a new `Sequential` for them. Its author declares
+- **A step requires `InOrder`.** Its caller calls it where an `InOrder` holds, and the call is
+  ordered with the other calls that hold the same `InOrder`.
+- **An operation does not require `InOrder`.** Where its body calls steps, it calls them inside
+  `with concurrency::sequential():`, which creates a new `InOrder` for them. Its author declares
   that callers need not order it against their other effects.
 
 ```python
-def pay(o: Order):             # a step: requires Sequential, inferred from bank::debit
+def pay(o: Order):             # a step: requires InOrder, inferred from bank::debit
     bank::authorize(o)
     bank::debit(o)
 
@@ -359,7 +359,7 @@ sequential context juxtaposes them.
   ([Exceptions and loop order](#exceptions-and-loop-order)), a loop is ordered only in a sequential
   context.
 - **A loop in a concurrent context writes no `Mut` declared outside it, and its body does not
-  require `Sequential`.** Its body takes `concurrent`.
+  require `InOrder`.** Its body takes `concurrent`.
 - **A sequential context does not change a loop's result.** The compiler may run the iterations of
   `total += x` in parallel where it proves the result the same.
 - **No loop needs a header that sets its order.** `with concurrency::unlimited():` around a loop
@@ -384,7 +384,7 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
 
 - **Two transactions juxtaposed in a sequential context commit in written order, and two
   juxtaposed in a concurrent context stay unordered.**
-- **A step called inside a transaction takes `Sequential` from the context around the transaction.**
+- **A step called inside a transaction takes `InOrder` from the context around the transaction.**
 - **A concurrent context inside a transaction writes no cell,** since the transaction's cells behave
   as `Mut`s. Concurrent writers of shared state each run their own transaction inside a concurrent
   context.
@@ -411,7 +411,7 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
   into one function become one call, which is one statement of the block
   ([A concurrent context](#a-concurrent-context)).
 - **Moving statements from a function body into a concurrent context removes their order.** A call
-  to a step is then an error, since a concurrent context holds no `Sequential`. Calls to operations
+  to a step is then an error, since a concurrent context holds no `InOrder`. Calls to operations
   run concurrently, which their contracts allow ([Steps and operations](#steps-and-operations)).
 
 **[Decided]** The language server's action that extracts a function writes `requires Concurrency`
@@ -479,7 +479,7 @@ Each failure is held at its element's position. Over an unbounded source, the co
 - **Consuming a temporal value discharges `Temporal`.** A temporal value is a collection whose
   keys carry events, such as a source's stream. A `for` loop over one discharges `Temporal` for its
   body, and a comprehension over one does the same for its element.
-- **`Temporal` is separate from `AffectWorld` and from `Sequential`.** No construct discharges
+- **`Temporal` is separate from `AffectWorld` and from `InOrder`.** No construct discharges
   `AffectWorld` ([Output outside the program](chl-spec.md#output-outside-the-program)).
 - **A collection carries events, and a function requires `Temporal`.** These are two properties.
   [The `Temporal` trait and capability](#the-temporal-trait-and-capability) gives the mechanism for
@@ -529,7 +529,7 @@ one states a contract:
 
 ```python
 @Builtin
-def post(url: String, body: String) -> String requires Sequential, Temporal, ObserveWorld
+def post(url: String, body: String) -> String requires InOrder, Temporal, ObserveWorld
     causes AffectWorld
 
 def notify_all(D, events: D |=> Event) requires Temporal(D):
@@ -793,7 +793,7 @@ reloads need it.
   retried nor rolled back. After a crash, the run continues it. During a reload, the old version
   finishes the blocks it has started, and computations that new events anchor run on the new
   version.
-- **It sets `sequential` for its body and supplies a new `Sequential`.**
+- **It sets `sequential` for its body and supplies a new `InOrder`.**
 - **Locks are capabilities.** `WriteLock(𝑙)` gives exclusive use of the lock `𝑙`, and the
   dedicated capability `ReadLock(𝑙)` gives shared use. A function that needs exclusion requires
   the capability, as a function that reads a transactional variable requires `ReadTxn(x)`. Both
@@ -878,8 +878,8 @@ Two requests run their read and write of the configuration one at a time, so no 
    name `begin` is open.
 2. **Running a module.** Which `Concurrency` a run gives a module's top level, such as `sequential`
    for a script, which commands supply `Temporal`, and whether `cambra exec` is one.
-3. **The std audit.** Which std APIs require `Sequential`, starting from the table under
-   [Which functions require `Sequential`](#which-functions-require-sequential).
+3. **The std audit.** Which std APIs require `InOrder`, starting from the table under
+   [Which functions require `InOrder`](#which-functions-require-inorder).
 4. **`try` and `try:`.** One of the two needs another spelling.
 5. **An escaping exception in a concurrent context.** Under
    [Exceptions and loop order](#exceptions-and-loop-order).
@@ -914,7 +914,7 @@ Two requests run their read and write of the configuration one at a time, so no 
   the two threads. `with concurrency::unlimited():` keeps only what the statements in its block can
   share.
 - **Rust's `Sync`.** A scoped thread cannot borrow state whose type is not `Sync`, as a concurrent
-  context holds no `Sequential`.
+  context holds no `InOrder`.
 - **Kotlin's `CoroutineContext`.** `withContext` merges elements into the context of its block.
   Its `limitedParallelism(n)` limits a dispatcher's threads, which is parallelism.
 - **Go's `errgroup`.** `Group.SetLimit(n)` limits the goroutines active in a group, a concurrency
