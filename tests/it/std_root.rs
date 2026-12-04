@@ -148,6 +148,7 @@ fn every_std_module_is_loaded_by_a_program() {
 
 #[rstest_log::rstest]
 #[case("string.cambra")]
+#[case("math.cambra")]
 #[case("hash.cambra")]
 #[case("http_target.cambra")]
 #[case("encoding.cambra")]

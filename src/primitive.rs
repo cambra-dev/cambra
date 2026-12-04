@@ -53,6 +53,8 @@ macro_rules! primitives {
             HashSha256Hex, "std::hash", "sha256_hex", sha256_hex(s: String) -> Base(String);
             HashHmacSha256Hex, "std::hash", "hmac_sha256_hex", hmac_sha256_hex(key: String, message: String) -> Base(String);
             HashSha256Int, "std::hash", "sha256_int", sha256_int(s: String) -> Base(Int);
+            MathAbs, "std::math", "abs", abs(n: Int) -> Base(Int);
+            MathMod, "std::math", "mod", modulo(a: Int, b: Int) -> Base(Int);
         }
     };
 }
@@ -198,6 +200,8 @@ impl Primitive {
             (Self::StringRepeat, [ScalarValue::String(s), ScalarValue::Int(n)]) => {
                 row::repeat_fits(s, *n)
             }
+            (Self::MathAbs, [ScalarValue::Int(n)]) => *n != i64::MIN,
+            (Self::MathMod, [ScalarValue::Int(_), ScalarValue::Int(b)]) => *b != 0,
             _ => true,
         }
     }
@@ -619,6 +623,26 @@ pub mod row {
         }
         SmolStr::from(hex)
     }
+
+    /// Absolute value, undefined for the least Int.
+    pub fn abs(n: i64) -> i64 {
+        n.checked_abs()
+            .expect("abs requires a representable magnitude")
+    }
+
+    /// Remainder of floor division. Opposite signs require adjusting the truncating remainder.
+    pub fn modulo(a: i64, b: i64) -> i64 {
+        assert_ne!(b, 0, "mod requires a nonzero divisor");
+        if b == -1 {
+            return 0;
+        }
+        let remainder = a % b;
+        if remainder != 0 && (remainder < 0) != (b < 0) {
+            remainder + b
+        } else {
+            remainder
+        }
+    }
 }
 
 #[cfg(test)]
@@ -963,5 +987,33 @@ mod tests {
         assert_eq!(sha256_int(""), 7183457195969485844);
         assert_eq!(sha256_int("abc"), 4213142463398924266);
         assert_eq!(sha256_int("héllo"), 4343819824053979717);
+    }
+
+    #[test]
+    fn floor_remainder_matches_wide_arithmetic() {
+        let inputs = [
+            i64::MIN,
+            i64::MIN + 1,
+            -3,
+            -1,
+            0,
+            1,
+            3,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for a in inputs {
+            for b in inputs.into_iter().filter(|b| *b != 0) {
+                let (wide_a, wide_b) = (i128::from(a), i128::from(b));
+                let q = wide_a / wide_b;
+                let r = wide_a % wide_b;
+                let floor = if r != 0 && (wide_a < 0) != (wide_b < 0) {
+                    q - 1
+                } else {
+                    q
+                };
+                assert_eq!(i128::from(modulo(a, b)), wide_a - floor * wide_b);
+            }
+        }
     }
 }
