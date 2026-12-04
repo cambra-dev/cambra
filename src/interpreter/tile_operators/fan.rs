@@ -1047,18 +1047,27 @@ impl TileProducer for ZipProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
+        let level = self.level.index();
+        // Whole keys are already in the accumulated release, including keys never paired.
+        // Only a release inside a flat pair needs the snapshot of emitted keys.
+        let needs_emitted = level == 1
+            && !matches!(
+                &obsolete_guard,
+                TileGuard::Function(FunctionGuard::Domain(_))
+            )
+            && !obsolete_guard.is_universal()
+            && !obsolete_guard.is_empty();
         let (dropped_rows, emitted) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 std::mem::take(&mut state.dropped_rows),
-                state.emitted.clone(),
+                needs_emitted.then(|| state.emitted.clone()),
             )
         };
         for (arm, dropped) in dropped_rows {
             self.inputs[arm].release(dropped);
         }
 
-        let level = self.level.index();
         let pair = self.base.tiling.values_at(self.level).empty_guard();
         // An arm takes the pairs released whole, and a field of a pair it has emitted. A
         // consumer done with one field may be done with it at every row, the rows the pair
@@ -1066,19 +1075,20 @@ impl TileProducer for ZipProducer {
         // the pair would lose a row it still pairs with the arms that have not reached it.
         // The released fields of the rest are taken out of the pair instead. Beneath standing
         // levels only whole pairs are passed on.
-        let delivered = match level {
-            1 => obsolete_guard.intersect(&TileGuard::Function(FunctionGuard::Domain(emitted))),
-            _ => self.base.tiling.empty_guard(),
-        };
         let whole = TileGuard::flatten_or(vec![whole_pair_rows(
-            self.obsolete_guard().clone(),
+            self.obsolete_guard(),
             0,
             level,
             &pair,
         )]);
-        let released = TileGuard::flatten_or(vec![whole.clone(), delivered]);
+        let with_fields = emitted.map(|keys| {
+            let delivered =
+                obsolete_guard.intersect(&TileGuard::Function(FunctionGuard::Domain(keys)));
+            TileGuard::flatten_or(vec![whole.clone(), delivered])
+        });
+        let released = with_fields.as_ref().unwrap_or(&whole);
         for (name, input) in self.names.iter().zip(self.inputs.iter()) {
-            let guard = match &released {
+            let guard = match released {
                 g if g.is_universal() => input.tiling().universal_guard(),
                 g if g.is_empty() => input.tiling().empty_guard(),
                 // A zip pairs its arms at the same positions, so the levels above the pair
@@ -3053,10 +3063,10 @@ mod tests {
         let uint = || Extent::Base(BaseType::UInt);
         let int = || Extent::Base(BaseType::Int);
         let arm_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
-        // Arm 0 holds rows 0 and 1, arm 1 row 0 alone: the pair emits row 0.
+        // Arm 0 holds rows 0, 1 and 2. Arm 1 holds only row 0, so that is the only emitted pair.
         let arm0 = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 8]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -3074,7 +3084,7 @@ mod tests {
             ])),
         );
         let (spy0, released0) = QuietSpy::new(arm0, arm_tiling.clone());
-        let (spy1, _) = QuietSpy::new(arm1, arm_tiling);
+        let (spy1, released1) = QuietSpy::new(arm1, arm_tiling);
         let mut zip = ZipProducer {
             base: ProducerBase::unowned(ZipProducer::alloc_id(), &out_tiling),
             names: vec![tuple_field(0), tuple_field(1)],
@@ -3115,7 +3125,19 @@ mod tests {
         )));
         let first_row =
             TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(&[Value::UInt(0)])));
-        zip.release(other_field.intersect(&first_row));
+        // The same call may release a field at row 0 and all of the unpaired row 2.
+        assert!(!covers(&[Value::UInt(2)]));
+        let whole_row_two = keys_between(2, 2);
+        zip.release(other_field.intersect(&first_row).union(&whole_row_two));
+        assert!(covers(&[Value::UInt(2)]));
+        assert!(
+            released1
+                .read()
+                .unwrap()
+                .iter()
+                .any(|g| g.covers_path(&[Value::UInt(2)]))
+        );
+        assert!(!covers(&[Value::UInt(1)]));
         assert!(
             zip.state
                 .lock()
