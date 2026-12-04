@@ -89,6 +89,9 @@ impl ScopeEnv for ScopeStack<Name, Binding> {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
         value_type(solver, &self.lookup(name)?.scheme.body)
     }
+    fn facts(&self) -> Vec<Expr> {
+        Vec::new()
+    }
 }
 
 /// Whether `def` is a generalizable definition at `level`: a polymorphic form whose
@@ -334,6 +337,8 @@ pub(super) struct InferCtx {
     /// The names whose reads are narrowed at the current emission position, each with the
     /// refinements a read adds ([`Typing::narrowing`]).
     pub(super) narrowed: Vec<(Name, Vec<Refinement>)>,
+    /// The annotation held for the node emitted next, which takes it ([`Typing::expecting`]).
+    pub(super) expected: Option<Type>,
     /// The generalized bindings bound at their exact annotation
     /// ([`LetScheme::Generalized`]), which the coalesce walk pins one way.
     pub(super) bound_at_annotation: HashSet<Name>,
@@ -965,6 +970,7 @@ impl InferCtx {
             read_binders: HashMap::new(),
             facts: Vec::new(),
             narrowed: Vec::new(),
+            expected: None,
             bound_at_annotation: HashSet::new(),
             definition_telescopes: HashMap::new(),
             scope_exits: HashMap::new(),
@@ -4673,6 +4679,13 @@ impl Typing for InferCtx {
         r
     }
 
+    fn expecting<R>(&mut self, annotation: Type, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.expected.replace(annotation);
+        let r = f(self);
+        self.expected = saved;
+        r
+    }
+
     fn narrowing<R>(
         &mut self,
         name: &Name,
@@ -4697,6 +4710,16 @@ impl Typing for InferCtx {
             facts: &facts,
         };
         crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
+    }
+
+    fn facts_about(&mut self, path: &Expr) -> Vec<Expr> {
+        let scope = SolverScope {
+            scopes: &self.scopes,
+            opaque_binders: &self.opaque_binders,
+            scope_exits: &self.scope_exits,
+            facts: &self.facts,
+        };
+        crate::ccl::infer::solver::smt::restated_about(&mut self.solver, &scope, path)
     }
 
     fn function_body<R>(

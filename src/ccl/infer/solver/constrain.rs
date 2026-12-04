@@ -674,6 +674,9 @@ impl ScopeEnv for ComponentScope<'_> {
             _ => self.outer.binder_type(solver, name),
         }
     }
+    fn facts(&self) -> Vec<TypedExpr> {
+        self.outer.facts()
+    }
 }
 
 /// `outer` with a function's binder bound at the domain the right side states, so two codomains

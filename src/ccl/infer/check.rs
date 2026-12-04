@@ -671,6 +671,15 @@ impl Typing for CheckCtx {
         crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
     }
 
+    fn facts_about(&mut self, path: &Expr) -> Vec<Expr> {
+        let scope = CheckScope {
+            scopes: &self.scopes,
+            opaque_binders: &self.opaque_binders,
+            facts: &self.facts,
+        };
+        crate::ccl::infer::solver::smt::restated_about(&mut self.solver, &scope, path)
+    }
+
     fn instantiate_generalized(&mut self, ty: &Type, incoming: &Type) -> Type {
         crate::ccl::generalize::instantiate(ty, incoming)
     }
@@ -1225,7 +1234,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, false, ctx)?,
+        } => emit_let(binding, bound_expr, body, false, None, ctx)?,
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -1256,7 +1265,14 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             scrutinee,
             branches,
             refuted,
-        } => emit_case(scrutinee.as_deref_mut(), branches, refuted, &label, ctx)?,
+        } => emit_case(
+            scrutinee.as_deref_mut(),
+            branches,
+            refuted,
+            &label,
+            None,
+            ctx,
+        )?,
 
         TypedExprNode::VariantCtor {
             tag_occurrence: _,

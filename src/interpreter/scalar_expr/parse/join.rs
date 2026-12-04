@@ -11,7 +11,7 @@ use smol_str::SmolStr;
 use super::super::case::{CaseArm, CaseFn, CaseGate, PAYLOAD, Shape};
 use super::super::split::{Formulas, Node, gates_split_the_rows};
 use super::super::{Instr, ScalarProgram, Slot};
-use super::{Parser, Val, is_plain};
+use super::{Parser, RightArm, Val, is_plain};
 use crate::ccl::{Builtin, Expr, FieldKey, TypedExprNode};
 use crate::interpreter::{
     BaseType, BinOpKind as InterpreterBinOp, Extent, LogicKind, UnaryOpKind, Value,
@@ -212,6 +212,131 @@ impl Parser<'_> {
         } else {
             Val::Slot(case, codomain)
         })
+    }
+
+    /// `cur`, a pair whose second item is `arm`, joined by `logic`, `and` or `or`. The right
+    /// operand is defined only where the left leaves the result open (`docs/chl-spec.md`,
+    /// "3.5 Short-circuit `not`, `and`, `or`"). When it computes anything that may fail
+    /// ([`may_fail`]) beyond what every row computes, it is outlined into a conditional that
+    /// computes it only on those rows: `{𝑎 → 𝑏; else → false}` for `and` and
+    /// `{𝑎 → true; else → 𝑏}` for `or`. Otherwise both operands are computed at every row, which
+    /// answers the same, and joined by one operation.
+    pub(super) fn short_circuit(
+        &mut self,
+        logic: LogicKind,
+        cur: &Val,
+        arm: &RightArm,
+    ) -> Option<Val> {
+        let op = InterpreterBinOp::BoolLogic(logic);
+        let start = arm.instrs.start;
+        debug_assert_eq!(
+            arm.instrs.end,
+            self.instrs.len(),
+            "a short-circuit operator reads the pair the parse just ended at"
+        );
+        let Val::Tuple(items) = cur else {
+            return self.pair_operation(op, cur);
+        };
+        let [a, b] = items.as_slice() else {
+            return None;
+        };
+        debug_assert!(
+            self.lets.iter().all(|(_, value)| {
+                let mut slots = Vec::new();
+                value.available_slots(&mut slots);
+                slots.iter().all(|&slot| (slot as usize) < start)
+            }),
+            "no `let` variable in scope holds an instruction of the right operand, which is \
+             discarded"
+        );
+        let (left, _) = self.column(a)?;
+        let (right, _) = self.column(b)?;
+        // Every row computes the value the pair was built from, the `let` variables in scope and
+        // the left operand. Other slots below `start` may be temporaries of a sibling conditional
+        // arm, which an arm must copy rather than capture.
+        let mut available = arm.input.clone();
+        for (_, value) in &self.lets {
+            value.available_slots(&mut available);
+        }
+        self.push_reads(left, &mut available);
+        available.retain(|&slot| {
+            (slot as usize) < start
+                && !matches!(
+                    self.instrs[slot as usize],
+                    Instr::Record(_) | Instr::Wrap { .. }
+                )
+        });
+        if !self.fails_beyond(right, &available, &mut Vec::new()) {
+            return self.pair_operation(op, cur);
+        }
+        let mut captures: Vec<Capture> = Vec::new();
+        let gate = CaseGate::holds(self.outline(left, &available, None, &mut captures));
+        let right = self.outline(right, &available, None, &mut captures);
+        let decided = ScalarProgram {
+            instrs: vec![Instr::Const(Value::Bool(logic == LogicKind::Or))],
+        };
+        let arms = match logic {
+            LogicKind::And => vec![
+                CaseArm::new(gate, right),
+                CaseArm::new(CaseGate::Rest, decided),
+            ],
+            _ => vec![
+                CaseArm::new(gate, decided),
+                CaseArm::new(CaseGate::Rest, right),
+            ],
+        };
+        // The right operand is computed only by its arm, so what the enclosing program emitted
+        // for it is discarded, and the captures are read anew.
+        self.truncate(start);
+        let captures: Vec<(SmolStr, Slot)> = captures
+            .into_iter()
+            .enumerate()
+            .map(|(i, capture)| {
+                let slot = match capture {
+                    Capture::Input(path) => self.input(&path),
+                    Capture::Slot(slot) => slot,
+                };
+                (capture_name(i), slot)
+            })
+            .collect();
+        let bool_extent = Extent::Base(BaseType::Bool);
+        let case = CaseFn { arms };
+        debug_assert!(
+            case.reads_only(&captures),
+            "every capture a `CaseFn` reads is one its `Case` hands it"
+        );
+        let case = self.emit(Instr::Case {
+            case: Box::new(case),
+            captures,
+            constructs: false,
+            shape: Shape(Tile::from_values(Vec::new(), &bool_extent)),
+        });
+        Some(Val::Slot(case, bool_extent))
+    }
+
+    /// Push `slot` and every slot it reads, transitively, onto `slots`.
+    fn push_reads(&self, slot: Slot, slots: &mut Vec<Slot>) {
+        if slots.contains(&slot) {
+            return;
+        }
+        slots.push(slot);
+        for operand in operands(&self.instrs[slot as usize]) {
+            self.push_reads(operand, slots);
+        }
+    }
+
+    /// Whether computing `slot` computes an instruction that may fail ([`may_fail`]) other than
+    /// those of `computed`, which every row computes. `seen` holds the slots already walked.
+    fn fails_beyond(&self, slot: Slot, computed: &[Slot], seen: &mut Vec<Slot>) -> bool {
+        if computed.contains(&slot) || seen.contains(&slot) {
+            return false;
+        }
+        seen.push(slot);
+        let instr = &self.instrs[slot as usize];
+        may_fail(instr)
+            || operands(instr)
+                .into_iter()
+                .any(|operand| self.fails_beyond(operand, computed, seen))
     }
 
     /// The gate a `DisjointJoin` operand of `elements` opens on `cur`, with the elements after it.
@@ -549,6 +674,34 @@ impl Parser<'_> {
         let new = (instrs.len() - 1) as Slot;
         copied.insert(slot, new);
         new
+    }
+}
+
+/// The slots `instr` reads.
+fn operands(instr: &Instr) -> Vec<Slot> {
+    match instr {
+        Instr::Input { .. } | Instr::Const(_) => Vec::new(),
+        Instr::Bin(_, a, b) => vec![*a, *b],
+        Instr::Un(_, a) => vec![*a],
+        Instr::Prim(_, args) => args.clone(),
+        Instr::Record(fields)
+        | Instr::Case {
+            captures: fields, ..
+        } => fields.iter().map(|(_, field)| *field).collect(),
+        Instr::Wrap { payload, .. } => vec![*payload],
+    }
+}
+
+/// Whether `instr` may fail on a row, so that a short-circuit operator computes it only where its
+/// result is read ([`Parser::short_circuit`]): an operation that is not total
+/// ([`InterpreterBinOp::is_total`], [`UnaryOpKind::is_total`]), a primitive or a conditional. An
+/// input, a constant and a constructor do not fail.
+fn may_fail(instr: &Instr) -> bool {
+    match instr {
+        Instr::Input { .. } | Instr::Const(_) | Instr::Record(_) | Instr::Wrap { .. } => false,
+        Instr::Bin(op, ..) => !op.is_total(),
+        Instr::Un(op, _) => !op.is_total(),
+        Instr::Prim(..) | Instr::Case { .. } => true,
     }
 }
 

@@ -22,6 +22,17 @@ pub enum BinOpKind {
     Compare(CompareKind),
 }
 
+impl BinOpKind {
+    /// Whether the operation is defined at every pair of operands of its types: a comparison or a
+    /// Boolean operation. Every other operation counts as partial, so one added later does too.
+    /// A program computes a partial operation in the right operand of `and` or `or` only where the
+    /// left operand leaves the result open (`src/ccl/design/optimization.md`, "`and` and `or` in a
+    /// program").
+    pub fn is_total(self) -> bool {
+        matches!(self, BinOpKind::Compare(_) | BinOpKind::BoolLogic(_))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArithmeticKind {
     Add,
