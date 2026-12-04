@@ -1064,3 +1064,111 @@ button.live-group-head:hover {
 .edit-status[data-kind="error"] {
   color: var(--err);
 }
+
+/* ---------------------------------------------------------------------------
+   The operator pane's body: the graph scrolls on its own, and the selected
+   operator's details sit under it. A left-to-right graph is wide and short, so
+   the panel takes height the graph leaves unused. */
+.panel-body.graph-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.graph-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+.operator-detail {
+  flex: 0 1 auto;
+  max-height: 55%;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  padding: 0.4rem 0.9rem 0.6rem;
+}
+.operator-detail[hidden] {
+  display: none;
+}
+.detail-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin-bottom: 0.3rem;
+  font-size: 13px;
+}
+.detail-close {
+  margin-left: auto;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 15px;
+  cursor: pointer;
+}
+.detail-close:hover {
+  color: var(--fg);
+}
+.detail-source-text {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.detail-missing {
+  color: var(--fg-muted);
+  font-style: italic;
+}
+/* Field names in a narrow column, values beside them. */
+.detail-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 0.8rem;
+  margin: 0;
+}
+.detail-grid dt {
+  color: var(--fg-muted);
+  font-size: 11px;
+}
+.detail-grid dd {
+  margin: 0;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.detail-line {
+  color: var(--fg-muted);
+  margin-right: 0.5rem;
+}
+.detail-source-text {
+  white-space: pre-wrap;
+}
+.detail-edge {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.detail-role {
+  min-width: 5em;
+  color: var(--edge);
+}
+.detail-kind {
+  min-width: 6em;
+  color: var(--fg-muted);
+}
+.detail-jump {
+  display: inline-flex;
+  gap: 0.3rem;
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.detail-jump:hover .node-label {
+  text-decoration: underline;
+}
+.detail-values .live-producer,
+.detail-values .live-row {
+  padding-left: 0;
+}

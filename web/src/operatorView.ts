@@ -29,6 +29,7 @@ import type {
   Point,
 } from "./graph/layout";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
+import { type LiveFeed, OperatorDetailView } from "./operatorDetail";
 import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
 import { isChildEdge, roleLabel, walkStarts } from "./types";
@@ -108,6 +109,8 @@ export class OperatorView {
   private readonly graph: DrawGraph;
   private readonly layout: GraphLayout;
   private readonly canvas: HTMLElement;
+  /** The selected operator's details, under the graph. */
+  readonly detail: OperatorDetailView;
   private readonly handles = new Map<number, Handle>();
   /** The edges drawn with their role beside them: every edge into a consumer drawing two or more. */
   private readonly labelled: Set<string>;
@@ -121,15 +124,27 @@ export class OperatorView {
    * The engine is injected rather than chosen here, which is what confines it
    * to the one module that names it — see `./graph/NOTICE`.
    */
-  constructor(parent: HTMLElement, store: Store, pane: OperatorPane, layout: GraphLayout) {
+  constructor(
+    parent: HTMLElement,
+    store: Store,
+    pane: OperatorPane,
+    layout: GraphLayout,
+    live?: LiveFeed,
+  ) {
     this.store = store;
     this.paneId = pane.id;
     this.graph = drawGraphOf(pane);
     this.layout = layout;
     this.labelled = labelledEdges(this.graph);
 
+    // The graph scrolls on its own above the detail panel, so the panel stays
+    // in view however far the reader has scrolled the graph.
+    parent.classList.add("graph-body");
+    const scroller = el("div", "graph-scroll");
+    parent.appendChild(scroller);
     this.canvas = el("div", "graph-canvas");
-    parent.appendChild(this.canvas);
+    scroller.appendChild(this.canvas);
+    this.detail = new OperatorDetailView(parent, store, pane, live);
     // On the canvas, which outlives every drawing: a listener bound per draw
     // accumulates one handler per paint.
     this.canvas.addEventListener("click", (event) => this.onClick(event));

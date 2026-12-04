@@ -24,6 +24,14 @@ serves.
   selection, so the pane keeps showing a construct while the reader reads
   elsewhere. A line per producer, because one operator builds one per `FanOut`
   branch.
+- **Operator pane** — the dataflow graph the program runs, drawn left to right.
+  An edge enters its consumer at a port of its own, in the order the consumer
+  holds its inputs, and carries its role (`input`, `fn`, `0`) where the
+  consumer has two or more. Selecting an operator opens a panel under the graph
+  with its full tiling, the source it came from, its inputs and consumers, and,
+  under `--inspect`, the rows it last produced.
+  Probing runs only while a page is connected, so a program that finishes
+  before the page loads shows no rows.
 - **IR panes** — one collapsible tree per pipeline pane, ordered
   upstream → downstream: **pre-inference**, **post-inference**,
   **post-channelize**, **post-lambda-elim** and

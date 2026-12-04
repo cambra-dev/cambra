@@ -192,6 +192,11 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
   are withheld from the layout and bowed out below as back edges. An edge enters
   its consumer at a port of its own, in the order the consumer holds its
   inputs, and carries its role where the consumer draws two or more inputs.
+- `operatorDetail.ts` — the panel under the operator graph, for the operator
+  selected in that pane: its full tiling, its source line, its inputs and
+  consumers by role, and the rows the live frame last carried for it. The frame
+  carries every probed operator, so the panel needs no pin; it draws the rows
+  with the Values pane's line model.
 - `graph/model.ts` — what that pane draws, derived from the wire. A
   `FanOutSlot` and a single-consumer `Constant` are suppressed, the first onto
   the edge that replaced it and the second into the operator that reads it.

@@ -320,7 +320,9 @@ export function describePanes(
           // The one place the layout engine is named. `OperatorView` takes the
           // contract, so the engine reaches the pane from here and from nowhere
           // else — see `graph/NOTICE`.
-          if (pane.nodes.length > 0) new OperatorView(body, store, pane, new ElkLayout());
+          if (pane.nodes.length === 0) return;
+          const view = new OperatorView(body, store, pane, new ElkLayout(), live);
+          disposers.push(() => view.detail.dispose());
         },
       });
       continue;

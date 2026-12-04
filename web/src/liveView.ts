@@ -127,6 +127,14 @@ export function livePanelState(
   return { kind: "groups", status: state.status, tags, groups };
 }
 
+/**
+ * One operator's group as this pane would draw it, whether or not a tag pinned
+ * it: the operator pane's detail panel reads the cache through this.
+ */
+export function liveGroupOf(state: LiveState, nodeId: number, label?: string): LiveGroup {
+  return group(nodeId, state.nodes.get(nodeId), state.sources.get(nodeId), [], label);
+}
+
 function group(
   nodeId: number,
   entry: LiveEntry | undefined,
@@ -205,7 +213,7 @@ export function staleText(producer: TrackedProbe, published: number): string | n
 }
 
 /** The newest frame's count, against which a producer's own reads as staleness. */
-function publishedOf(status: LiveStatus): number {
+export function publishedOf(status: LiveStatus): number {
   return status.kind === "live" || status.kind === "finished" ? status.published : 0;
 }
 
@@ -224,7 +232,7 @@ function el(tag: string, className?: string, text?: string): HTMLElement {
  * ordered the same way — which is also what makes the order the frame's rather
  * than the order the handles happened to be created in.
  */
-interface BodyLine {
+export interface BodyLine {
   /**
    * Identity across frames, so a replacement frame updates the line in place.
    *
@@ -244,7 +252,7 @@ interface BodyLine {
   stale: boolean;
 }
 
-type BodyRole = "producer" | "dropped" | "row";
+export type BodyRole = "producer" | "dropped" | "row";
 
 const LINE_CLASS: Record<BodyRole, string> = {
   producer: "live-producer",
@@ -253,7 +261,7 @@ const LINE_CLASS: Record<BodyRole, string> = {
 };
 
 /** A group's body, in the order it draws. */
-function bodyLines(group: LiveGroup, published: number): BodyLine[] {
+export function bodyLines(group: LiveGroup, published: number): BodyLine[] {
   switch (group.kind) {
     case "silent":
       return [];
@@ -616,7 +624,7 @@ function headText(group: LiveGroup): string {
   return group.label === undefined ? `#${group.nodeId}` : `#${group.nodeId} ${group.label}`;
 }
 
-function metaText(group: LiveGroup): string | null {
+export function metaText(group: LiveGroup): string | null {
   switch (group.kind) {
     case "silent":
       // What the pane knows is that no row has reached this node, not why or
