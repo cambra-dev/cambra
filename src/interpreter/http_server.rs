@@ -763,16 +763,10 @@ fn remove_dot_segments(path: &str) -> String {
 
 /// The normalized path of a request's target ([`route_path`]): the target before its query,
 /// with the scheme and authority of an absolute-form target dropped (RFC 9112, "3.2.2.
-/// absolute-form").
+/// absolute-form"). That unnormalized path is `crate::primitive::row::path`, which
+/// `std::http::path` answers, so a handler reads the path its route matched.
 fn request_path(target: &str) -> Result<String, String> {
-    let before_query = target.split('?').next().unwrap_or_default();
-    let origin = match before_query.split_once("://") {
-        Some((scheme, rest)) if !scheme.contains('/') => {
-            rest.find('/').map_or("/", |slash| &rest[slash..])
-        }
-        _ => before_query,
-    };
-    route_path(origin)
+    route_path(crate::primitive::row::path(target))
 }
 
 /// The one answer a request gets when no version will compute a reply for it.

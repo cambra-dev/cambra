@@ -612,6 +612,30 @@ fn a_retired_route_answers_a_request_it_had_accepted() {
     );
 }
 
+/// A handler reads a query parameter from a request's target and a field from its form body: the
+/// route matches the path before the query (`docs/chl-spec.md`, "7.3 Sources").
+#[test_log::test]
+fn a_handler_reads_a_query_parameter_and_a_form_field() {
+    let port = reserve_test_port();
+    let code = formatdoc! {r#"
+        import std::http
+        run std::http::serve(port="{port}", method="POST", path="/greet") as server
+        def greeting(r: http::Request) => String:
+            name = http::query_param(r.target(), "name").unwrap_or("nobody")
+            end = http::form_field(r.body(), "end").unwrap_or(".")
+            http::path(r.target()) + ": hello " + name + end
+        server::respond([http::ok_text(greeting(r)) for r in server::requests])
+    "#};
+    assert_eq!(
+        reply_to(&code, move || http_post(
+            port,
+            "/greet?name=Ada+L%2E&x=1",
+            "end=%21"
+        )),
+        "/greet: hello Ada L.!"
+    );
+}
+
 /// Compile `code`, send one request with `request`, and return the reply body, failing after five
 /// seconds without one.
 fn reply_to(code: &str, request: impl FnOnce() -> String + Send + 'static) -> String {
