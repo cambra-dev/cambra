@@ -21,6 +21,30 @@ pub(super) fn fuse(chain: &[Expr], input: &Extent) -> Option<Fused> {
     })
 }
 
+/// Count multiply instructions, including those outlined into conditional gates and bodies.
+pub(super) fn count_products(program: &ScalarProgram) -> usize {
+    let mul = BinOpKind::Arithmetic(ArithmeticKind::Mul).into();
+    program
+        .instrs
+        .iter()
+        .map(|instr| match instr {
+            Instr::Bin(op, ..) if *op == mul => 1,
+            Instr::Case { case, .. } => case
+                .arms
+                .iter()
+                .map(|arm| {
+                    let gate = match &arm.gate {
+                        CaseGate::Holds { program, .. } => count_products(program),
+                        CaseGate::Rest | CaseGate::Tag { .. } => 0,
+                    };
+                    gate + count_products(&arm.body)
+                })
+                .sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
 pub(super) fn id() -> Expr {
     Expr::builtin(Builtin::Id)
 }
@@ -648,6 +672,59 @@ fn a_chain_of_unary_operations_fuses_without_a_zip() {
             .eval(&Tile::Scalar(ColumnValue::Bools(input.clone()))),
         Tile::Scalar(ColumnValue::Bools(input))
     );
+}
+
+/// A `let` reads its definiens once, and each of its variable's reads reads that column:
+/// `let y = 𝑥 * 3 in (y, y) ▷ zip ≫ add`, then `+ 1`, holds one product. Lowering's wrap of a
+/// function's result, `let __output = 𝑒 in __output`, reads as `𝑒` the same way.
+#[test]
+fn a_let_variable_reads_its_definiens_once() {
+    let doubled = Expr::let_bind(
+        "y",
+        Occurrence::mint(),
+        arith(ArithmeticKind::Mul, 3),
+        Expr::compose(vec![
+            zip(vec![Expr::var("y"), Expr::var("y")]),
+            binop(BinOpKind::Arithmetic(ArithmeticKind::Add)),
+        ]),
+    );
+    let chain = [doubled, arith(ArithmeticKind::Add, 1)];
+    let fused = fuse(&chain, &int()).expect("a let of an operation, and an operation");
+    assert_eq!(fused.consumed, 2);
+    assert_eq!(count_products(&fused.program), 1, "{}", fused.program);
+    assert_eq!(
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2, -3]))),
+        Tile::Scalar(ColumnValue::Ints(vec![7, 13, -17]))
+    );
+    let wrapped = Expr::let_bind(
+        "__output",
+        Occurrence::mint(),
+        arith(ArithmeticKind::Mul, 3),
+        Expr::var("__output"),
+    );
+    let fused = fuse(&[wrapped, arith(ArithmeticKind::Add, 1)], &int())
+        .expect("a wrapped result, and an operation");
+    assert_eq!(
+        fused
+            .program
+            .eval(&Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+        Tile::Scalar(ColumnValue::Ints(vec![4, 7]))
+    );
+}
+
+/// A variable the chain does not bind is read from an operator outside the program, so the
+/// prefix ends before it.
+#[test]
+fn a_variable_bound_outside_the_chain_ends_the_prefix() {
+    let chain = [
+        arith(ArithmeticKind::Add, 1),
+        arith(ArithmeticKind::Mul, 2),
+        Expr::var("z"),
+        arith(ArithmeticKind::Add, 1),
+    ];
+    assert_eq!(fuse(&chain, &int()).expect("two operations").consumed, 2);
 }
 
 /// The prefix stops before an element the recognizer does not read.

@@ -690,14 +690,23 @@ boundary and is rejected.
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
 operator exists. It takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
-scalar builtins, `variant_wrap`, and `zip`s of such chains, and converts it to `MapResult(input,
+scalar builtins, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens and body are
+such chains, and reads of the variables they bind. It converts the prefix to `MapResult(input,
 Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
 program is a straight-line sequence of instructions over slots. Equal instructions share a slot, so
 a value is computed once however many times the chain expresses it, and a field path is read from
 the input as one slice. The arms of a `zip` in the prefix read the same input, so the fused chain
-has no `Memo`, `FanOut`, `Zip` or intermediate pair. A prefix is taken only when it holds at least
-two operations: `id` and a composition count as none, a `zip` as two, and every other element as
-one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
+has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the prefix reads its definiens once,
+at the rows the `let` reads, and each read of its variable reads that value whatever the variable is
+applied to. Conversion compiles an unfused `let` the same way: it fans the input to the definiens
+and the body, and reads the variable off the bound operator. So the wrap lowering puts around a
+function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and a function call inlined into a
+chain fuses with it. An unfused `let` converts its definiens as a chain, of one element when it is
+not a composition, so a definiens fuses even where its body does not. A variable the prefix does
+not bind is read from an operator outside the program, so the prefix ends before it. A prefix is
+taken only when it holds at least two operations:
+`id`, a composition, a `let` and a variable count as none, a `zip` as two, and every other element
+as one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
 operation keeps its own conversion, since it is one operator either way. A comparison of two
 records, `==` or `!=`, is read as one comparison per field both records carry, joined by `and` or
 `or`. Each record is read from the input, a constant, or built by a `zip` in the prefix. Two
@@ -756,14 +765,17 @@ takes one of three forms:
 - `(𝑔 ▷ filter_values) ≫ 𝑒`, where `𝑔` is an element-wise chain yielding `Bool`. The arm holds the
   rows where `𝑔` holds.
 - ``𝑠 ≫ variant_project(`𝑐) ≫ 𝑒``, where `𝑠` is an element-wise chain yielding a union read from
-  the input. The arm holds the rows whose value of `𝑠` carries `𝑐`, and `𝑒` reads the payload.
+  the input, or a union the program built before the conditional, as its input or a `let`
+  variable's value. A conditional whose arms construct a union builds one. The arm holds the rows
+  whose value of `𝑠` carries `𝑐`, and `𝑒` reads the payload.
 - ``(𝑓, 𝑠 ≫ variant_project(`𝑐)) ▷ zip ≫ 𝑒``, a `zip` of which exactly one item projects, such as
   ``(id, 𝑠 ≫ variant_project(`𝑐))``: the arm holds the same rows, and `𝑒` reads the pair of the
   other items and the payload.
 
 The operands are parsed as chains of the enclosing program. Equal expressions share an identity
 for gate proofs. Each arm's gate and result are then outlined into programs of their own.
-An input path or computed column supplied by the value entering the conditional becomes a capture.
+An input path, or a computed column held by the value entering the conditional or by a `let`
+variable in scope, becomes a capture.
 All other computations used by an arm are copied into its program, including equal expressions
 interned by a sibling. A payload path becomes the arm's payload field. Outlining discards the
 temporary instructions and leaves the conditional's result in the enclosing program. A conditional
@@ -788,8 +800,9 @@ element-wise, since a row in no arm leaves the output and a row in two arms is a
   and name every tag of `𝑠`'s extent.
 - A join that mixes the two kinds of gate is not fused.
 
-A `𝑠` built in the chain carries one known tag, so the arm naming it holds every row and the
-others hold none: the join reads as that arm alone, and the program builds no `Case`. Each arm's
+A `𝑠` that a `variant_wrap` or a variant constant in the chain builds carries one known tag, so
+the arm naming it holds every row and the others hold none: the join reads as that arm alone, and
+the program builds no `Case`. Each arm's
 result must have a column, as a prefix's result must, and the layout of the join's type. The
 result's extent is the join node's codomain (`OpConversionContext::extent_of`), so arms that wrap
 different tags yield one union column holding each arm's tag. A `DisjointJoin` counts as one

@@ -296,6 +296,8 @@ scrutinee tags to arm tags; surplus arm tags are valid. The fan-out for a `match
 combines restrictions on the same domain with
 `DisjointJoin`, as distinguished from `Copair` in
 [ir.md](ir.md#copair-and-disjointjoin--two-collection-combining-operations-not-one).
+Each restriction reads the scrutinee. With more than one arm, a scrutinee other than the lambda's
+parameter or a variable is first bound to a variable, `let 𝑠 = scrut in …`, so it is computed once.
 
 Pruning against the scrutinee read alone can remove tags still present in the enclosing lambda's
 domain: specialization may narrow the read without narrowing that parameter. The resulting body
@@ -309,6 +311,8 @@ A scalar `match` in value position compiles to a one-shot driver. Each tagged ar
 driver through `variant_project(tag)`, evaluates its body on the surviving payload, and combines
 the arms with `Copair`. `final_or_default` extracts the resulting scalar. The scrutinee enters
 each arm through `const(𝑠)`; it is not the input to the `iterate` driver, which accepts no input.
+With more than one tagged arm, a scrutinee that is not a variable is first bound to one, so the
+arms read one computation of it.
 The corresponding scalar guarded `if` uses guard restrictions and first-match complements instead of
 tag projections. A single tagged arm needs no union. `variant_project` takes its payload extent
 from its own type, which is available even when the scrutinee cannot carry that tag.

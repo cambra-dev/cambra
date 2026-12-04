@@ -150,6 +150,9 @@ pub enum SyntheticKind {
     /// The mutable variable exception elimination gives a loop whose body may raise, holding
     /// the first exception in position order ([`crate::ccl::exceptions`]).
     ExceptionLoop,
+    /// The variable lambda elimination binds a `match`'s scrutinee to, so that every arm reads
+    /// the one value ([`crate::ccl::lambda_elim`]).
+    Scrutinee,
 }
 
 impl SyntheticKind {
@@ -168,6 +171,7 @@ impl SyntheticKind {
             SyntheticKind::Output | SyntheticKind::WrittenOutput => "__output",
             SyntheticKind::Component => "__component",
             SyntheticKind::ExceptionLoop => "__loop",
+            SyntheticKind::Scrutinee => "__scrutinee",
         }
     }
 }
@@ -687,6 +691,12 @@ impl Name {
     /// `SyntheticKind::Component`).
     pub fn component() -> Self {
         Self::synthetic(SyntheticKind::Component)
+    }
+
+    /// The variable a `match`'s scrutinee is bound to in lambda elimination
+    /// ([`SyntheticKind::Scrutinee`]).
+    pub fn scrutinee() -> Self {
+        Self::synthetic(SyntheticKind::Scrutinee)
     }
 
     /// The display spelling. Total over every variant; never use it for an
