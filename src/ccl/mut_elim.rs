@@ -872,11 +872,12 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
         **body = flatten_spine(taken_body, Spine::OutsideLoops);
         return e;
     }
-    // Un-nest a nested sequence headed by one of the spine's statements (a spliced
-    // multi-statement writer body). Any other nested `ExprStmt` keeps its nesting.
+    // A nested sequence that performs an outer write must join the enclosing spine,
+    // even when its first effect is itself a computation or a nested writer call.
+    // Reassociate the sequence before descending so its writes reach the continuation.
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &e.node
-        && let TypedExprNode::ExprStmt { expr: a, .. } = &effect.node
-        && spine.statement(a)
+        && let TypedExprNode::ExprStmt { expr: first, .. } = &effect.node
+        && (spine.statement(first) || spine.performs(effect))
     {
         // Re-association is a 1:1 reparent (two `ExprStmt` wrappers in, two out):
         // carry both ids so the statements survive as self-edges, not fresh mints.
@@ -1649,6 +1650,7 @@ fn rewrite_projected_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     }
     name_projection_operand(value, &mut reads);
     let path = std::mem::take(&mut place.path);
+    place.root_ty = None;
     let written = std::mem::take(value.as_mut());
     let mut updated = update_at_path(root, path.into_iter(), written);
     for (binding, init) in reads.into_iter().rev() {

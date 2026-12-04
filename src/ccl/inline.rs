@@ -1920,7 +1920,10 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) => place.whole_term(value.ty),
+        TypedExprNode::Borrow(place) if place.is_whole() => {
+            place.read_term(&value.ty, crate::ccl::Ids::Kept)
+        }
+        TypedExprNode::Borrow(_) => return substitute(body, &param.name, &value),
         node => Expr { node, ..value },
     };
     if matches!(value.node, TypedExprNode::Lambda { .. }) {

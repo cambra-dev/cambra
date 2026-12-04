@@ -5543,7 +5543,7 @@ pub(super) fn list_component(passed: &Expr, j: usize) -> Expr {
     match &passed.node {
         // A borrow's place is what a later parameter's type reads, as one argument's is.
         TypedExprNode::Tuple(parts) => match &parts[j].node {
-            TypedExprNode::Borrow(place) => place.whole_term(parts[j].ty.clone()),
+            TypedExprNode::Borrow(place) => place.read_term(&parts[j].ty, crate::ccl::Ids::Kept),
             _ => parts[j].clone_preserving_ids(),
         },
         TypedExprNode::Let { body, .. } => {
