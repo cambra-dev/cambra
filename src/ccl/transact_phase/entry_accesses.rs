@@ -20,7 +20,7 @@ fn map_key_type(ty: &Type) -> Option<BaseType> {
     if ty.domain() != Some(Type::WitnessRef(*witness.id())) {
         return None;
     }
-    let TypeKind::SubtypesOf(key) = witness.type_kind() else {
+    let TypeKind::LosslessSubtypesOf(key) = witness.type_kind() else {
         return None;
     };
     match key.peel_refinements() {

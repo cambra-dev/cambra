@@ -450,6 +450,13 @@ pub(super) fn map_constrain_err(
             found: Box::new(coalesce_for_error(solver, &in_type)),
             at: ctx_label.to_string(),
         },
+        // A membership maps a lossless edge's refusal to its kind, so a forgetting step reaches
+        // here only from an edge with no kind to name.
+        ConstrainError::Forgets { key, in_type } => InferError::TypeMismatch {
+            ctx: format!("{ctx_label} (the edge forgets .{key})"),
+            found: Box::new(coalesce_for_error(solver, &in_type)),
+            expected: None,
+        },
         // `ExtraTag` is `MissingField`'s dual: the width violation is a *tag set*,
         // not a second type, so there is no demand to report and `expected` is
         // `None`. Giving it its own variant — as `MissingField` now has — is the

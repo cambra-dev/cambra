@@ -1559,9 +1559,8 @@ impl<'a, V> IntoIterator for &'a DeclMap<V> {
 ///
 /// A compute function's domain is contravariant, a data function's is invariant
 /// (`src/ccl/design/type-inference.md`, "Data domains are invariant"), and a codomain is
-/// covariant. A `SubtypesOf` kind is ordered by its bound covariantly
-/// (`constrain_type_kinds`), and a listed candidate is matched by equality, so it is
-/// invariant. A history is invariant in both children ([`Type::History`]).
+/// covariant. A data function's witnesses report their kinds through [`kind_occurrences`]. A
+/// history is invariant in both children ([`Type::History`]).
 fn occurrences(
     vars: &mut dyn Vars,
     ty: &Type,
@@ -1588,16 +1587,7 @@ fn occurrences(
         } => {
             if let FunKind::Data(Some(witnesses)) = fun_kind {
                 for w in witnesses.iter() {
-                    match &w.type_kind() {
-                        TypeKind::SubtypesOf(bound) => occurrences(vars, bound, at, f),
-                        TypeKind::Enumerated(candidates) => candidates
-                            .iter()
-                            .for_each(|c| occurrences(vars, c, Variance::Invariant, f)),
-                        TypeKind::UIntRanges | TypeKind::Type => {}
-                        TypeKind::Family { .. } => unreachable!(
-                            "a family's kind is a family parameter's, and no witness ranges over it"
-                        ),
-                    }
+                    kind_occurrences(vars, &w.type_kind(), at, f);
                 }
             }
             let domain_variance = if fun_kind.resolved_in(vars).is_data() {
@@ -1619,6 +1609,38 @@ fn occurrences(
             }
         }
         _ => ty.walk_children(|child| occurrences(vars, child, at, f)),
+    }
+}
+
+/// Report each type parameter occurring in `kind`, a witness's kind at variance `at`.
+///
+/// A `SubtypesOf` kind is ordered by its bound covariantly (`constrain_type_kinds`). A
+/// `LosslessSubtypesOf` or `LosslessSupertypesOf` kind is ordered by a lossless edge between its
+/// bounds, which an edge to a supertype of the bound need not be (a record with fewer fields), so
+/// the bound is invariant. A listed candidate is matched by equality, so it is invariant too. A
+/// union or an intersection reports each operand at `at`.
+fn kind_occurrences(
+    vars: &mut dyn Vars,
+    kind: &TypeKind,
+    at: Variance,
+    f: &mut dyn FnMut(TypeParamId, Variance),
+) {
+    match kind {
+        TypeKind::SubtypesOf(bound) => occurrences(vars, bound, at, f),
+        TypeKind::LosslessSubtypesOf(bound) | TypeKind::LosslessSupertypesOf(bound) => {
+            occurrences(vars, bound, Variance::Invariant, f)
+        }
+        TypeKind::Enumerated(candidates) => {
+            for candidate in candidates {
+                occurrences(vars, candidate, Variance::Invariant, f);
+            }
+        }
+        TypeKind::Union(arms) | TypeKind::Intersection(arms) => {
+            for arm in arms {
+                kind_occurrences(vars, arm, at, f);
+            }
+        }
+        TypeKind::UIntRanges | TypeKind::Type => {}
     }
 }
 
