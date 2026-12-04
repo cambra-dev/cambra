@@ -18,6 +18,18 @@ struct SourceHold {
     _retirement: crate::interpreter::SourceReaderRetirement,
 }
 
+/// A correlated record region can contain indexed products at any union arm.
+fn visit_products(region: &Predicate, visit: &mut impl FnMut(&Predicate)) {
+    match region.expanded_record().as_ref() {
+        Predicate::Or(arms) => {
+            for arm in arms {
+                visit_products(arm, visit);
+            }
+        }
+        product => visit(product),
+    }
+}
+
 pub(super) fn subscribe(
     op: Arc<IterateExtent>,
     fields: &HashMap<SmolStr, Extent>,
@@ -172,12 +184,6 @@ impl CartesianIteration {
     }
 
     fn keys(&self, guard: &TileGuard, tiling: &Tiling) -> Tile {
-        fn terms<'a>(predicate: &'a Predicate, into: &mut Vec<&'a Predicate>) {
-            match predicate {
-                Predicate::Or(arms) => arms.iter().for_each(|arm| terms(arm, into)),
-                one => into.push(one),
-            }
-        }
         let region = match guard.projection("IterateExtent") {
             part @ (Projection::Within { .. } | Projection::Or(_)) => {
                 Projection::refuse_part_of_values("CartesianIteration::terms", &part)
@@ -194,12 +200,9 @@ impl CartesianIteration {
             .iter()
             .map(|side| (side.name.clone(), side.extent.clone()))
             .collect();
-        let mut arms = Vec::new();
-        let region = region.expanded_record();
-        terms(&region, &mut arms);
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
-        for arm in arms {
+        visit_products(&region, &mut |arm| {
             let parts = arm.split_record(&fields);
             let columns = self
                 .sides
@@ -223,7 +226,7 @@ impl CartesianIteration {
                     keys.push(key);
                 }
             }
-        }
+        });
         Tile::from_values(
             keys,
             &tiling.domain_extent().expect("product keys have a domain"),
@@ -241,12 +244,7 @@ impl CartesianIteration {
             .map(|s| (s.name.clone(), s.extent.clone()))
             .collect();
         let mut freed: Vec<Predicate> = self.sides.iter().map(|_| Predicate::False).collect();
-        let released = released.expanded_record();
-        let arms = match released.as_ref() {
-            Predicate::Or(arms) => arms.as_slice(),
-            one => std::slice::from_ref(one),
-        };
-        for arm in arms {
+        visit_products(&released, &mut |arm| {
             let parts = arm.split_record(&fields);
             for (index, side) in self.sides.iter().enumerate() {
                 if parts
@@ -256,7 +254,7 @@ impl CartesianIteration {
                     freed[index] = freed[index].union(&parts[&side.name]);
                 }
             }
-        }
+        });
         for (side, freed) in self.sides.iter_mut().zip(&freed) {
             side.released = side.released.union(freed);
             side.tile
@@ -328,6 +326,7 @@ impl CartesianIteration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::{ccl::Type, interpreter::TestDataSource};
 
     fn source(name: &str) -> crate::ccl::SourceDefinition<TestDataSource> {
@@ -495,6 +494,64 @@ mod tests {
             ("b".into(), Value::UInt(0)),
         ]));
         assert!(held.covers_path(&[key]));
+    }
+
+    #[rstest::rstest]
+    #[case::batch_union(true)]
+    #[case::separate_union_arms(false)]
+    fn read_and_release_two_correlated_key_batches(#[case] normalize: bool) {
+        fn read(p: &mut dyn TileProducer, guard: TileGuard) -> Vec<(u64, u64)> {
+            let mut tile = p.read_in_pipeline(guard);
+            tile.compact();
+            let Tile::DataFunction { domain, .. } = tile else {
+                panic!("expected pairs");
+            };
+            let mut pairs: Vec<_> = (0..domain.len())
+                .map(|i| {
+                    let Value::Record(pair) = domain.index_at(i) else {
+                        panic!("expected a pair");
+                    };
+                    (pair["a"].as_uint(), pair["b"].as_uint())
+                })
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        }
+
+        let a = source("a");
+        add(&a, &[0, 1], prefix(1));
+        let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(4));
+        deliver(&*p);
+        let batch = |b| {
+            Predicate::from_column_value(&Tile::record(HashMap::from([
+                ("a".into(), Tile::from_uints(vec![0, 1])),
+                ("b".into(), Tile::from_uints(b)),
+            ])))
+        };
+        let arms = vec![batch(vec![0, 1]), batch(vec![2, 3])];
+        assert!(
+            arms.iter()
+                .all(|arm| matches!(arm, Predicate::Record(RecordPredicate::Indexed(_))))
+        );
+        let keys = if normalize {
+            let keys = Predicate::union_all(arms);
+            assert!(matches!(
+                keys,
+                Predicate::Record(RecordPredicate::Indexed(_))
+            ));
+            keys
+        } else {
+            Predicate::Or(arms)
+        };
+        let guard = TileGuard::Function(FunctionGuard::Domain(keys));
+        let all = p.tiling().universal_guard();
+        assert_eq!(
+            read(&mut *p, guard.clone()),
+            [(0, 0), (0, 2), (1, 1), (1, 3)]
+        );
+        p.release(guard.clone());
+        assert!(read(&mut *p, guard).is_empty());
+        assert_eq!(read(&mut *p, all), [(0, 1), (0, 3), (1, 0), (1, 2)]);
     }
 
     #[test]
