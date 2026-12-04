@@ -2985,3 +2985,122 @@ fn an_instance_must_meet_its_refined_trait_result() {
         "Annotation mismatch: annotated as {Int where _ >= 0}",
     );
 }
+
+#[rstest]
+#[case::array("sum(summon(Indexable(_))::values([1, 2, 3]))", 6)]
+#[case::sum("sum(summon(Indexable(_))::values(box([4, 5])))", 9)]
+#[case::map("sum(summon(Indexable(_))::values(map([1: 10, 2: 20])))", 30)]
+#[case::set("sum([1 for x in summon(Indexable(_))::values(set([1, 2]))])", 2)]
+#[case::comprehension("sum(summon(Indexable(_))::values([i + 1 for i in [1, 2, 3]]))", 9)]
+#[case::generic(indoc! {r#"
+    def total(c):
+        sum(summon(Indexable(_))::values(c))
+    total([1, 2, 3])
+"#}, 6)]
+#[case::written_requirement(indoc! {r#"
+    def total(C, c: C) => Int requires r: Indexable(C), r::Values <: _ |=> Int:
+        sum(summon(Indexable(C))::values(c))
+    total([1, 2, 3])
+"#}, 6)]
+#[case::nominal(indoc! {r#"
+    type Wrapped = List(Int)
+    instance Indexable(Wrapped):
+        Values = List(Int)
+        def values(c):
+            c.extract()
+    sum(summon(Indexable(_))::values(Wrapped::new(box([4, 5]))))
+"#}, 9)]
+#[case::generic_at_both_routes(indoc! {r#"
+    type Wrapped = List(Int)
+    instance Indexable(Wrapped):
+        Values = List(Int)
+        def values(c):
+            c.extract()
+    def total(c):
+        sum(summon(Indexable(_))::values(c))
+    total([1, 2, 3]) + total(Wrapped::new(box([4, 5])))
+"#}, 15)]
+#[case::feed(indoc! {r#"
+    out: Feed(Int)
+    out << 1
+    out << 2
+    sum(summon(Indexable(_))::values(out))
+"#}, 3)]
+fn structural_indexable_values(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::summoned(indoc! {r#"
+    f = \x -> x + 1
+    summon(Indexable(_))::values(f)
+"#}, "No Indexable instance")]
+#[case::required(indoc! {r#"
+    def f(x: Int) => Int requires Indexable(Int => Int):
+        x
+    f(1)
+"#}, "no instance of `Indexable` accepts (Int => Int)")]
+fn indexable_is_not_a_compute_function(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+/// A diagnostic prints a `values` call the program wrote, which a nominal argument would need.
+#[test]
+fn a_diagnostic_prints_a_written_values_call() {
+    check_compile_error(
+        indoc! {r#"
+            def pick(c):
+                ys = [x for x in summon(Indexable(_))::values(c) if x > 4]
+                ys[int_to_uint(9)]!
+            pick([4, 5, 6])
+        "#},
+        "expected {‹?1› where Indexable::values(c)[_]! > 4}",
+    );
+}
+
+#[test]
+fn structural_iterable_is_summonable_without_any_rows() {
+    check_scalar("sum(summon(Iterable(_))::elements([1, 2]))", Value::int(3));
+}
+
+#[rstest]
+#[case::mutable(indoc! {r#"
+    xs := [1, 2, 3]
+    out = test_sink()
+    out << summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+"#}, "[(): 2]")]
+#[case::nested(indoc! {r#"
+    xs = [[1, 2], [3, 4]]
+    row = summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+    out = test_sink()
+    out << summon(Indexable(_))::values(row)[int_to_uint(0)]!
+"#}, "[(): 3]")]
+#[case::row(indoc! {r#"
+    xs = [[1, 2], [3, 4]]
+    row = summon(Indexable(_))::values(xs)[int_to_uint(1)]!
+    out = test_sink()
+    out << sum(row)
+"#}, "[(): 7]")]
+#[case::lambda(indoc! {r#"
+    xs = [1, 2, 3]
+    f = \i -> summon(Indexable(_))::values(xs)[i]!
+    out = test_sink()
+    out << f(int_to_uint(1))
+"#}, "[(): 2]")]
+#[case::later_scalar_write(indoc! {r#"
+    xs := [1]
+    old = summon(Indexable(_))::values(xs)[int_to_uint(0)]!
+    xs := [2]
+    out = test_sink()
+    out << old + summon(Indexable(_))::values(xs)[int_to_uint(0)]!
+"#}, "[(): 3]")]
+#[case::later_record_write(indoc! {r#"
+    xs := [(a=1, b=2), (a=2, b=3)]
+    old = summon(Indexable(_))::values(xs)[int_to_uint(0)]!.a
+    xs := [(a=3), (a=4)]
+    out = test_sink()
+    out << old + summon(Indexable(_))::values(xs)[int_to_uint(0)]!.a
+"#}, "[(): 4]")]
+fn indexable_values_wait_for_the_collection(#[case] code: &str, #[case] expected: &str) {
+    super::helpers::check_sink(code, expected);
+}

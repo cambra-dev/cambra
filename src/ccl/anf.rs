@@ -241,10 +241,9 @@ pub(crate) fn temp_respelling_in(vars: &mut dyn Vars, expr: &Expr, ids: crate::c
         {
             let mut definition =
                 Subst::discharge_env_in_place_in(vars, (**bound_expr).copied(ids), env, ids);
-            // A loop source's `elements` call over a structural collection is the collection,
-            // as coalescing reads it.
+            // A call the collection rule answers is its argument, as coalescing reads it.
             if let Some(collection) =
-                crate::ccl::infer::solve::elements_of_a_collection(&mut definition)
+                crate::ccl::infer::solve::collection_rule_argument(&mut definition)
             {
                 definition = collection;
             }

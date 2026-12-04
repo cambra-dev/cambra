@@ -25,6 +25,7 @@ use std::rc::Rc;
 use smol_str::SmolStr;
 
 use crate::ccl::infer::solver::display::InferredPoly;
+use crate::ccl::infer::solver::traits::StdTrait;
 use crate::ccl::names::SyntheticKind;
 use crate::ccl::ty::{FunKind, PolyType, TypeKind, TypeParamId};
 use crate::ccl::{BaseType, BinOpKind, Builtin, Expr, HistoryKind, Lit, Name, Type, TypedExprNode};
@@ -1241,9 +1242,11 @@ impl Printer<'_, '_> {
                 written((Prec::Postfix, format!("{}({args})", p.spelling())))
             }
             TypedExprNode::Builtin(_) => None,
-            // A trait function that reads a collection as itself, as a loop source's
-            // `elements` call does, is the collection the program wrote.
-            TypedExprNode::TraitFn { trait_, .. } if trait_.reads_collections() => Some(argument),
+            // A loop source's `elements` call is the collection the program wrote. Another trait
+            // function prints as the call, which the program wrote.
+            TypedExprNode::TraitFn { trait_, .. } if trait_.is_std(StdTrait::Iterable) => {
+                Some(argument)
+            }
             TypedExprNode::TraitFn {
                 trait_, function, ..
             } => {
