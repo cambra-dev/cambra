@@ -87,7 +87,9 @@ rule.
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `int_to_uint`, `await_final`, `begin`, `stdin` and `summon`; any other name is unbound. `Option`
-and the operator traits come from `std` and need no import. `std::http` is the one std module a
+and the operator traits, `Iterable` and `Indexable` come from `std` and need no import.
+`summon(Indexable(_))::entries(c)` returns a structural collection itself or the key-to-value
+function supplied by its instance. `std::http` is the one std module a
 program runs, and `std::string` holds the string functions
 ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 

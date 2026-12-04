@@ -201,3 +201,13 @@ instance Negatable(Int):
 pub trait Iterable(C):
     Elements <: _ |=> _
     def elements(c: C) => Elements
+
+
+# --- Indexing ----------------------------------------------------------------------------------
+
+# `entries(c)` supplies the key-to-value function that a subscript reads. A structural
+# collection supplies itself; a nominal type supplies an instance of `Indexable`.
+@Builtin
+pub trait Indexable(C):
+    Entries <: _ |=> _
+    def entries(c: C) => Entries

@@ -3845,8 +3845,7 @@ pub(super) fn check_pending_requirements(ctx: &mut LoweringContext) -> Vec<Lower
 /// types it fixes unify with the requirement's, so some types are an instance of both, and each
 /// associated type `below` bounds, read at the types that unification gives the head's
 /// variables, may be below its bound ([`traits::may_be_below`]). The collection rule is a
-/// candidate beside the rows ([`Trait::structural_rule_admits`]), and makes the operand its own
-/// `Elements`.
+/// candidate beside the rows ([`Trait::structural_rule_admits`]), and associates its operand.
 ///
 /// [`Trait::structural_rule_admits`]: crate::ccl::infer::solver::traits::Trait::structural_rule_admits
 fn requirement_satisfiable(
@@ -3856,12 +3855,11 @@ fn requirement_satisfiable(
     below: &[(crate::ccl::infer::solver::traits::Assoc, Type)],
     instances: &crate::ccl::infer::solver::traits::InstanceTable,
 ) -> bool {
-    use crate::ccl::infer::solver::traits::{
-        Assoc, ITERABLE_ELEMENTS_ASSOC, apply_unifier, unifier,
-    };
+    use crate::ccl::infer::solver::traits::{apply_unifier, unifier};
     let by_rule = trait_.structural_rule_admits(args, assoc)
         && below.iter().all(|(name, bound)| {
-            *name != Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into())
+            !trait_.reads_collections()
+                || *name != trait_.collection_assoc()
                 || traits::may_be_below(&args[0], bound)
         });
     by_rule
