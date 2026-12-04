@@ -1948,6 +1948,29 @@ fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] nee
 }
 
 #[test]
+fn footprint_written_callback_captures_earlier_reference_parameter() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = Int
+            instance txn::Realm(Billing)
+            stock: Cell(Int, Billing) := 1
+            def invoke(r: Ref(Int, Billing), f: ((u: Int) => Int requires Transaction(Billing) causes WriteCell(*r))):
+                f(0)
+            def capture(r: Ref(Int, Billing)):
+                def perform(u: Int) => Int requires Transaction(Billing) causes only WriteCell(*r):
+                    *r := 7
+                    7
+                invoke(r, perform)
+            with begin(Billing):
+                capture(ref(stock))
+            await_final(stock)
+        "},
+        Value::Int(7),
+    );
+}
+
+#[test]
 fn footprint_written_callback_hole() {
     use cambra::ccl::context::{Phase, compile_to};
     let code = indoc! {r#"

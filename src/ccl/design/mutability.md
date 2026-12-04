@@ -383,9 +383,25 @@ The ordinary path checker types its projections against the content type; a loan
 same `Mut(V)` type as a loan of a named cell. The type of the Ref operand names the realm,
 which the place's transaction requirement records. Read and write capabilities use the
 transactional family for a reference root, including after substitution of a lent path.
-Overlap checks use reference site sets, keys and projected paths. The shared SMT encoder
+Cell regions use allocation-site address types for named and indirect accesses. A named cell's
+region has one site with a Unit key; it retains its lexical name for scope and substitution.
+Coverage and overlap compare site sets, selectors and projected paths. A local declaration
+does not alias a cell; a loan parameter whose storage is unknown may. The shared SMT encoder
 compares reference addresses as structural variants: a guard such as `r != s` establishes
 disjointness even when the references' site sets overlap.
+
+A written cell capability uses the ordinary place syntax, including `ReadCell(*r)` and
+`WriteCell(r->cart->items[k])`. The signature's parameter types supply each reference
+operand's address type. Clause keys close over the parameter coordinates and restate at
+the caller's arguments, including reference paths and their address types. Coverage of
+a reference region accepts an address subtype edge already recorded by inference, as well
+as a subset of settled allocation sites. Substitution of a specialized reference argument
+restates the address operand at the argument's settled type before restating its selector. Synthetic aliases for a reference-valued access
+retain its path in the summary. An evaluated key names an immutable value or a literal. A reference selector may also
+describe a path that reads another cell. Such a path does not establish equality of
+reference values at different reads. Entry indices and the equality terms in loan overlap
+queries admit only evaluated keys. Restating an entry index to a symbolic path widens its
+region or discards its exclusion.
 
 Before inlining, each reference becomes an abstract standard-library nominal value whose
 payload is the variant of the linked cell's declaration site with a `Unit` key. The site includes
@@ -394,8 +410,8 @@ inlining, each reference access with a closed address variant over root cells be
 the nominal payload and its site tag. Each arm reads or writes the corresponding named cell.
 The branch writes retain the original projection path. Inlining substitutes a reference loan
 as a place before this dispatch, so it introduces no storage or separate loan mechanism.
-Capability regions at those sites restate to the corresponding binding and path before
-transaction planning. A positive
+Before transaction planning, cell regions resolve to the corresponding storage bindings and
+paths, including the singleton regions of directly named cells. A positive
 region can widen to the union of the possible roots; an exclusion of a single unknown choice
 of root cannot widen to that union.
 

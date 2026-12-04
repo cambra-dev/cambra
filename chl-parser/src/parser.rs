@@ -3461,7 +3461,9 @@ where
             };
             Spanned::new(e.span(), node)
         });
-    top.or(expr).boxed()
+    top.then_ignore(one_of([Token::Comma, Token::RParen]).rewind())
+        .or(expr)
+        .boxed()
 }
 
 /// Whether a clause ends `ty`, a parameter's type written over `written`: the clause of an arrow

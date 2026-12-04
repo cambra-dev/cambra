@@ -621,6 +621,16 @@ impl ScopeEnv for ComponentScope<'_> {
     }
 }
 
+/// Whether the solver already records an unconditional subtype edge between these types.
+pub(crate) fn has_subtype_edge(solver: &Solver, sub: &Type, sup: &Type) -> bool {
+    let edge = |bound: &Bound, other: &Type| {
+        bound.ty == *other && bound.self_subst.is_id() && bound.ty_subst.is_id()
+    };
+    sub == sup
+        || matches!(sub, Type::Infer(var) if var.bounds(solver).upper().iter().any(|b| edge(b, sup)))
+        || matches!(sup, Type::Infer(var) if var.bounds(solver).lower().iter().any(|b| edge(b, sub)))
+}
+
 /// Constrain `lhs <: rhs`, mutating variable bounds in place.
 ///
 /// The cache argument breaks cycles; pass a fresh empty `HashSet` at

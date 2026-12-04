@@ -5084,6 +5084,22 @@ fn indirect_cell_ref_write_and_loan(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
+#[test]
+fn a_named_cell_clause_covers_a_reference_to_its_cell() {
+    check_scalar(
+        indoc! {r#"
+        stock: Cell(Int) := 1
+        r = ref(stock)
+        def bump() requires Transaction, ReadCell(stock) causes WriteCell(stock):
+            *r += 2
+        with begin():
+            bump()
+        await_final(stock)
+    "#},
+        Value::Int(3),
+    );
+}
+
 #[rstest]
 #[case::outside_transaction(indoc! {"
     a: Cell(Int) := 0
@@ -5150,6 +5166,173 @@ fn indirect_cell_ref_write_and_loan(#[case] code: &str, #[case] expected: i64) {
     0
 "}, "dereference of a reference")]
 fn indirect_cell_ref_write_and_loan_diagnostics(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
+}
+
+#[rstest]
+#[case::projected(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) requires Transaction, ReadCell(r->a) causes only WriteCell(r->a):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::whole(indoc! {"
+    stock: Cell(Int) := 1
+    def increment(r: Ref(Int)) requires Transaction, ReadCell(*r) causes only WriteCell(*r):
+        *r += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, 6)]
+#[case::named_realm(indoc! {"
+    import std::txn
+    type Billing = Int
+    instance txn::Realm(Billing)
+    stock: Cell({a: Int, b: Int}, Billing) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int}, Billing)) requires only Transaction(Billing), ReadCell(r->a) causes only WriteCell(r->a):
+        r->a += 5
+    with begin(Billing):
+        increment(ref(stock))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::keyed(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2), (2, 3)]))
+    def replace_value(r: Ref(Map(Int, Int)), k: Int) causes only WriteCell((*r)[k]):
+        (*r)[k] := 7
+    with begin():
+        replace_value(ref(stock), 1)
+    sum(await_final(stock))
+"}, 10)]
+#[case::nested(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def increment(r: Ref({target: Ref({a: Int, b: Int})})) causes only WriteCell(r->target->a):
+        r->target->a += 5
+    with begin():
+        increment(ref(holder))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::nested_call(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def increment(r: Ref({a: Int, b: Int})) causes only WriteCell(r->a):
+        r->a += 5
+    def through_holder(r: Ref({target: Ref({a: Int, b: Int})})) causes only WriteCell(r->target->a):
+        increment(r->target)
+    with begin():
+        through_holder(ref(holder))
+    await_final(stock).a
+"}, 6)]
+#[case::nested_keyed(indoc! {"
+    stock: Cell({items: Map(Int, Int)}) := (items=box(map([(1, 2), (2, 3)])))
+    holder: Cell({cart: Ref({items: Map(Int, Int)})}) := (cart=ref(stock))
+    def replace_value(s: Ref({cart: Ref({items: Map(Int, Int)})}), sku: Int) causes only WriteCell(s->cart->items[sku]):
+        s->cart->items[sku] := 7
+    with begin():
+        replace_value(ref(holder), 1)
+    sum(await_final(stock).items)
+"}, 10)]
+#[case::captured(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    r = ref(stock)
+    def increment() causes only WriteCell(r->a):
+        r->a += 5
+    with begin():
+        increment()
+    await_final(stock).a
+"}, 6)]
+#[case::stored(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell(Ref({a: Int, b: Int})) := ref(stock)
+    def increment() causes only WriteCell(holder->a):
+        holder->a += 5
+    with begin():
+        increment()
+    await_final(stock).a
+"}, 6)]
+#[case::callback(indoc! {"
+    import std::txn
+    type Billing = Int
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def replace_value(r: Ref(Int, Billing)) => Int requires Transaction(Billing) causes only WriteCell(*r):
+        *r := 7
+        7
+    def invoke(f: ((s: Ref(Int, Billing)) => Int requires Transaction(Billing) causes WriteCell(*s)), r: Ref(Int, Billing)):
+        f(r)
+    with begin(Billing):
+        invoke(replace_value, ref(stock))
+    await_final(stock)
+"}, 7)]
+fn written_ref_capability(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::wrong_field(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) causes only WriteCell(r->a):
+        r->b += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::non_ref(indoc! {"
+    def increment(r: Int) causes WriteCell(*r):
+        r + 1
+    increment(1)
+"}, "reference capability requires a Ref")]
+#[case::missing_field(indoc! {"
+    stock: Cell({a: Int}) := (a=1)
+    def increment(r: Ref({a: Int})) causes WriteCell(r->b):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "No field .b")]
+#[case::wrong_nested_path(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    def increment(r: Ref({first: Ref({a: Int, b: Int}), second: Ref({a: Int, b: Int})})) causes only WriteCell(r->first->a):
+        r->second->a += 5
+    holder: Cell({first: Ref({a: Int, b: Int}), second: Ref({a: Int, b: Int})}) := (first=ref(stock), second=ref(other))
+    with begin():
+        increment(ref(holder))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::excluded_ref_field(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) causes only (WriteCell(*) except WriteCell(r->a)):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::wrong_key_type(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def increment(r: Ref(Map(Int, Int)), k: String) causes WriteCell((*r)[k]):
+        (*r)[1] := 7
+    with begin():
+        increment(ref(stock), "one")
+    sum(await_final(stock))
+"#}, "written capability key of `r`: expected Int, found String")]
+#[case::read_sibling(indoc! {"
+    import std::txn
+    type Billing = Int
+    instance txn::Realm(Billing)
+    stock: Cell({a: Int, b: Int}, Billing) := (a=1, b=2)
+    def read(r: Ref({a: Int, b: Int}, Billing)) requires only Transaction(Billing), ReadCell(r->a):
+        r->b
+    with begin(Billing):
+        stock.a := read(ref(stock))
+    await_final(stock)
+"}, "ReadCell")]
+fn written_ref_capability_diagnostics(#[case] code: &str, #[case] error: &str) {
     check_compile_error(code, error);
 }
 

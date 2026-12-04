@@ -208,7 +208,7 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
 }
 
 fn hash_evaluated_key(
-    key: &Option<crate::ccl::place::EvaluatedKey>,
+    key: Option<&crate::ccl::place::EvaluatedKey>,
     env: &[&Name],
     free: FreeVars<'_>,
     state: &mut DefaultHasher,
@@ -228,6 +228,28 @@ fn hash_evaluated_key(
         Some(EvaluatedKey::Literal(lit)) => {
             2u8.hash(state);
             lit.hash(state);
+        }
+    }
+}
+
+fn hash_footprint_key(
+    key: Option<&crate::ccl::place::FootprintKey>,
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::FootprintKey;
+    match key {
+        None => 0u8.hash(state),
+        Some(FootprintKey::Evaluated(key)) => hash_evaluated_key(Some(key), env, free, state),
+        Some(FootprintKey::Project(value, step)) => {
+            3u8.hash(state);
+            hash_footprint_key(Some(value.as_ref()), env, free, state);
+            hash_footprint_path(std::slice::from_ref(step.as_ref()), env, free, state);
+        }
+        Some(FootprintKey::Deref(value)) => {
+            4u8.hash(state);
+            hash_footprint_key(Some(value.as_ref()), env, free, state);
         }
     }
 }
@@ -252,7 +274,7 @@ fn hash_footprint_root(
         } => {
             std::mem::discriminant(root).hash(state);
             hash_type(addresses, &mut env.to_vec(), &mut Vec::new(), free, state);
-            hash_evaluated_key(key, env, free, state);
+            hash_footprint_key(key.as_ref(), env, free, state);
         }
     }
 }
@@ -269,7 +291,7 @@ fn hash_footprint_path(
         std::mem::discriminant(step).hash(state);
         match step {
             FootprintStep::Field(key) => key.hash(state),
-            FootprintStep::Index(key) => hash_evaluated_key(key, env, free, state),
+            FootprintStep::Index(key) => hash_evaluated_key(key.as_ref(), env, free, state),
         }
     }
 }
