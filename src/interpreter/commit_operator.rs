@@ -58,6 +58,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::ccl::{F_WRITES, Label};
+use crate::interpreter::tile_operators::checkpoint;
+use crate::interpreter::tile_operators::{KeyedParts, Part};
 use crate::interpreter::{
     BaseType, ColumnValue, Consumer, CurryLevel, Extent, FunctionGuard, Path, Position, Predicate,
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
@@ -132,7 +134,7 @@ pub enum CommitOutcome {
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
@@ -1232,12 +1234,12 @@ impl Checkpointed for InductionStoreProducer {
     /// The engines, what the body stated complete, the position a predecessor reached, and whether
     /// a step has rendered the store. The rendered store is not copied: restore renders it again
     /// from the engines. The loop's run is run-local.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &InductionStoreCheckpoint {
                 resumed_after: self.resumed_after.clone(),
@@ -1254,10 +1256,13 @@ impl Checkpointed for InductionStoreProducer {
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionStoreCheckpoint,
-        >(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
+        let saved = checkpoint::decode::<InductionStoreCheckpoint>(&self.name(), state);
         // Set at construction from the compiled program, so the recompiled store holds it already.
         assert_eq!(
             self.resumed_after,
@@ -1287,6 +1292,11 @@ impl Checkpointed for InductionStoreProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
+    }
+
+    /// The engines hold maps, which encode in their iteration order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<InductionStoreCheckpoint>(&self.name(), a, b)
     }
 }
 impl InductionStoreProducer {
@@ -1720,12 +1730,12 @@ impl BreakingProducer for CommitProducer {
 impl Checkpointed for CommitProducer {
     /// The engine, the seed it has not taken, and per writer whether its last decision went
     /// stale, how far its stream was consumed and whether it is terminal.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &CommitCheckpoint {
                 stale: state
@@ -1753,11 +1763,13 @@ impl Checkpointed for CommitProducer {
 
     /// Installs the store and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<CommitCheckpoint>(
-            &self.name(),
-            state,
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
         );
+        let saved = checkpoint::decode::<CommitCheckpoint>(&self.name(), state);
         let mut guard = self
             .state
             .lock()
@@ -1793,6 +1805,11 @@ impl Checkpointed for CommitProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
+    }
+
+    /// The engine holds maps, which encode in their iteration order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<CommitCheckpoint>(&self.name(), a, b)
     }
 }
 impl CommitProducer {
@@ -1878,7 +1895,7 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
@@ -2843,7 +2860,7 @@ struct Publication {
 }
 
 /// A commit a gated store has made and not acknowledged to its writer.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Unacknowledged {
     /// The commit's tick, by its value.
     tick: Value,
@@ -2856,7 +2873,7 @@ struct Unacknowledged {
 }
 
 /// A [`CommitProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct CommitCheckpoint {
     /// Each writer's stale item ([`CommitState::stale`]), by its position's value.
     stale: Vec<Option<Value>>,
@@ -3946,7 +3963,7 @@ impl TileOperator for InductionStore {
 }
 
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct InductionStoreCheckpoint {
     resumed_after: Option<Position>,
     complete_rows: Vec<Predicate>,
@@ -6972,12 +6989,12 @@ impl Checkpointed for InductionDriverProducer {
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
     /// `subscribe_driver_inputs` records news of everything, so the cache is not copied.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &InductionDriverCheckpoint {
                 window: state.window.progress(),
@@ -6992,10 +7009,13 @@ impl Checkpointed for InductionDriverProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionDriverCheckpoint,
-        >(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
+        let saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -7946,12 +7966,12 @@ impl Checkpointed for TransactDriverProducer {
     /// cache of input the drive has not released, which a drive compiled again reads whole at its
     /// first step, as an induction drive does. A drive that released its source whole pulls it no
     /// more ([`advance`](Self::advance)), so only the copy keeps that the source ended.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &TransactDriverCheckpoint {
                 source_terminal: state.source.terminal,
@@ -7963,10 +7983,13 @@ impl Checkpointed for TransactDriverProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactDriverCheckpoint,
-        >(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
+        let saved = checkpoint::decode::<TransactDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -9285,12 +9308,12 @@ impl BreakingProducer for TransactWriterProducer {
 impl Checkpointed for TransactWriterProducer {
     /// The proposals the store has not released, where the stream's live window starts, the last
     /// decision acted on, and whether the drive has closed.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
+        checkpoint::encode(
             &self.name(),
             &TransactWriterCheckpoint {
                 last_decided_pos: state.last_decided_pos.clone(),
@@ -9303,10 +9326,13 @@ impl Checkpointed for TransactWriterProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactWriterCheckpoint,
-        >(&self.name(), state);
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
+        let saved = checkpoint::decode::<TransactWriterCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -12253,13 +12279,13 @@ mod tests {
         );
         let mut copy = None;
         first.visit_input_producers(&mut |_, producer| {
-            copy = Some(producer.as_breaking().expect("the drive").checkpoint());
+            copy = Some(producer.as_breaking().expect("the drive").encode_whole());
         });
         let copy = copy.expect("the drive has a breaker");
         let mut recovered = drive();
         recovered.visit_input_producers(&mut |_, producer| {
             let breaker = producer.as_breaking().expect("the drive");
-            breaker.restore(&copy);
+            breaker.apply_parts(&copy, Vec::new());
             breaker.reader_event(crate::interpreter::tile_operators::ReaderEvent::Released(
                 &through(1),
             ));

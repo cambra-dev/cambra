@@ -1,6 +1,11 @@
 //! The records a run's checkpoints are written as, and the errors their storage answers; no
 //! breaker sees either.
 
+#[cfg(test)]
+use std::collections::HashMap;
+
+use crate::interpreter::tile_operators::{KeyFilter, Part};
+
 /// A batch's log sequence number (LSN): its place in the order a store makes batches durable. A
 /// batch is durable once the store's
 /// [`durable_through`](super::CheckpointCommitter::durable_through) has reached its LSN, and every
@@ -14,18 +19,77 @@ pub(crate) struct Lsn(pub(super) u64);
 #[derive(Clone, Copy)]
 pub(crate) struct Fence(pub(super) u64);
 
-/// What a checkpoint record is of: a breaker, by its position in the durable run's walk of the
-/// graph (`crate::interpreter::durability`), or a sink, by its root's index among the run's roots.
-#[derive(Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(test, derive(Clone))]
+/// What a checkpoint record is of: a breaker's identity, the guards it released, or a part of its
+/// state, by the breaker's position in the durable run's walk of the graph
+/// (`crate::interpreter::durability`), or a sink, by its root's index among the run's roots. A
+/// breaker's first copy writes its identity, its released guards and its whole part, so a breaker
+/// with any record has all three.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CheckpointKey {
-    Breaker(usize),
+    /// The breaker's identity ([`Identity`](super::Identity)), written at its first copy and at a
+    /// copy of every part, and checked against the compiled graph at recovery.
+    Identity(usize),
+    /// The guard the breaker released to each input it visits, in visit order, written where it
+    /// moved.
+    Released(usize),
+    /// A part of a breaker's state, written where it changed.
+    Part { breaker: usize, part: Part },
     /// A sink's record, by the index of the root it pulls among the run's roots.
     Sink(usize),
 }
 
-/// Records that become durable together, each the latest checkpoint of its key.
-pub(crate) type Batch = Vec<(CheckpointKey, Vec<u8>)>;
+impl CheckpointKey {
+    /// The key of `breaker`'s whole part.
+    pub(crate) fn whole(breaker: usize) -> Self {
+        Self::Part {
+            breaker,
+            part: Part::Whole,
+        }
+    }
+}
+
+/// Records that become durable together: the removals first, then the writes.
+#[derive(Default)]
+pub(crate) struct Batch {
+    /// Each deletes the breaker's keyed records whose keys its filter names.
+    pub(crate) removals: Vec<Removal>,
+    /// Each sets its key's latest record, or, as `None`, deletes the key's record.
+    pub(crate) writes: Vec<(CheckpointKey, Option<Vec<u8>>)>,
+}
+
+impl Batch {
+    /// A batch of `writes` alone.
+    pub(crate) fn of(writes: Vec<(CheckpointKey, Option<Vec<u8>>)>) -> Self {
+        Self {
+            removals: Vec::new(),
+            writes,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removals.is_empty() && self.writes.is_empty()
+    }
+}
+
+/// The deletion of every keyed record of the breaker at `breaker` whose key `covers` names
+/// ([`Part::Key`]). The storage reads the breaker's keyed records to find them.
+pub(crate) struct Removal {
+    pub(crate) breaker: usize,
+    pub(crate) covers: KeyFilter,
+}
+
+impl Removal {
+    /// Whether the removal deletes the record of `key`.
+    pub(super) fn deletes(&self, key: &CheckpointKey) -> bool {
+        match key {
+            CheckpointKey::Part {
+                breaker,
+                part: Part::Key(key),
+            } => *breaker == self.breaker && (self.covers)(key),
+            _ => false,
+        }
+    }
+}
 
 /// Why a store refuses an open or a batch.
 #[derive(Clone, Debug)]
@@ -38,6 +102,8 @@ pub(crate) enum StoreError {
     /// record of another breaker than the graph holds at its position, a record no breaker or root
     /// of the graph claims, or a record that does not decode.
     Mismatch(std::sync::Arc<str>),
+    /// The store holds records in an encoding this build does not read.
+    OtherFormat,
     /// The store's writer has stopped: its storage panicked in a commit
     /// ([`CheckpointCommitter`](super::CheckpointCommitter)).
     Stopped,
@@ -59,6 +125,10 @@ impl std::fmt::Display for StoreError {
                     "the checkpoint store holds the checkpoints of another program"
                 )
             }
+            Self::OtherFormat => write!(
+                f,
+                "the checkpoint store holds records in an encoding this build does not read"
+            ),
             Self::Mismatch(message) => write!(
                 f,
                 "the checkpoint store's records do not fit this program: {message}"
@@ -69,15 +139,29 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-/// Check that `batch` holds a record and names each key once, as
+/// Check that `batch` holds a removal or a write and names each key once in its writes, as
 /// [`CheckpointCommitter::write`](super::CheckpointCommitter::write) requires.
 pub(super) fn check_batch(batch: &Batch) {
-    assert!(!batch.is_empty(), "a batch holds a record");
+    assert!(!batch.is_empty(), "a batch holds a removal or a write");
+    let mut keys = std::collections::HashSet::new();
     assert!(
-        batch
-            .iter()
-            .enumerate()
-            .all(|(at, (key, _))| batch[..at].iter().all(|(earlier, _)| earlier != key)),
-        "a batch holds one record per key"
+        batch.writes.iter().all(|(key, _)| keys.insert(key)),
+        "a batch holds one write per key"
     );
+}
+
+/// Make `batch` durable in `durable`, as a store does
+/// ([`CheckpointCommitter`](super::CheckpointCommitter)): delete the records its removals name,
+/// write each record as its key's latest, and delete each record the batch deletes.
+#[cfg(test)]
+pub(super) fn make_durable(durable: &mut HashMap<CheckpointKey, Vec<u8>>, batch: Batch) {
+    for removal in &batch.removals {
+        durable.retain(|key, _| !removal.deletes(key));
+    }
+    for (key, record) in batch.writes {
+        match record {
+            Some(record) => durable.insert(key, record),
+            None => durable.remove(&key),
+        };
+    }
 }

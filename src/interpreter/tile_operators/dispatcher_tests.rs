@@ -169,11 +169,16 @@ impl BreakingProducer for Scripted {
 }
 
 impl Checkpointed for Scripted {
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         unreachable!("no durable run copies a test breaker")
     }
 
-    fn restore(&self, _state: &[u8]) {
+    fn apply_parts(&self, _state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         unreachable!("no durable run restores a test breaker")
     }
 }

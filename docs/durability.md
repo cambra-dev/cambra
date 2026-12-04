@@ -1061,10 +1061,10 @@ reaches has a gate (`assert_gated_at_start` in `src/interpreter/durability/mod.r
 Each breaker and each root writes its own record as its operations end (`durability/capture.rs`). An
 operation is a consume, a finish, a pull, an acknowledgement or a release that reaches a breaker or
 a root, or a borrow of a store. It runs between `durability::begin` and an end, and carries a token
-from the run's counter. The end copies the breaker's released input guards and then its state.
-Where the copy differs from the breaker's latest record, the end writes it as a batch. The end then
-resolves the token to the LSN of the batch that holds the copy, or to the breaker's latest LSN where
-the copy is unchanged.
+from the run's counter. The end copies the breaker's released input guards and then its state, or
+the changes to its state. Where the copy differs from the breaker's latest record, the end writes it
+as a batch. The end then resolves the token to the LSN of the batch that holds the copy, or to the
+breaker's latest LSN where the copy is unchanged.
 
 A gate tags each release with the tokens of the operations it rests on: the operation that issued
 it, and for a fan-out's release upstream, the latest release through every slot and the store's
@@ -1093,13 +1093,53 @@ for the next borrow or the next pass. A store the run drops while tokens wait on
 last borrow as it drops. That copy does not wait for a member's operations, so a member with one in
 flight at the drop leaves the tokens unresolved.
 
-The group's copy skips a member that nothing has touched since its last copy (`Capture::touch`). A
-use of a borrow of the store touches the store, and an operation's begin touches its breaker. A
-call on a shared breaker's handle runs as an operation. The run's walk takes the store without
-touching it, and touches what it changes. A member that another producer owns, rather than a
-shared handle or the store cell, has calls that run as no operation of its own, so the group copies
-it at every end. A debug build compares a fresh copy of each skipped member with its latest
-record.
+Every copy skips a breaker that nothing has touched since its last copy (`Capture::touch`): an
+operation's end, the retry of a deferred copy, and the group's copy. A use of a borrow of the store
+touches the store, and an operation's begin touches its breaker. A call on a shared breaker's handle
+runs as an operation. The run's walk takes the store without touching it, and touches what it
+changes. A member that another producer owns, rather than a shared handle or the store cell, has
+calls that run as no operation of its own, so the group copies it at every end. A debug build
+compares a fresh copy of each skipped breaker with its latest record.
+
+##### Parts
+
+A breaker's state is a map from part to bytes (`Part` in `tile_operators/checkpoint.rs`). A
+whole-state breaker holds one part, `Part::Whole`. A keyed breaker holds one `Part::Key` per key of
+its state, and the state no key holds under `Part::Whole`. The store holds each part as its own
+record under `CheckpointKey::Part`, keyed by the breaker's position and the part's key. The
+breaker's identity and the guards it released to its inputs are records of their own
+(`CheckpointKey::Identity`, `CheckpointKey::Released`): a copy writes the identity only where it
+writes every part, and the released guards only where they moved. A copy writes each part it changes
+in place and deletes each part the breaker dropped, so the store holds one record per part the
+breaker holds, and recovery installs the whole part and every keyed part
+(`Checkpointed::apply_parts`).
+
+A copy of a touched breaker asks it what changed (`Checkpointed::take_changes`): the keys it added
+or replaced, the keys it dropped, the filters that name more keys it dropped, and whether the whole
+part changed. A keyed breaker gathers them under the lock that guards each change (`KeyChanges`),
+and the call clears them. A filter (`KeyFilter`) names keys by a region the breaker read off a
+release, so the breaker does not list the keys in it. A whole-state breaker answers a change of its
+whole part, so a copy rewrites the whole part whenever something touched the breaker.
+
+A copy writes a batch (`Batch` in `durability/store.rs`). Its removals come first: one per filter
+(`Removal`), which deletes each keyed record of the breaker whose key the filter names. The commit
+thread reads the breaker's keyed records to find them, and they sort together in the storage, so the
+read stays within that breaker's records. Its writes follow: the identity where the copy writes
+every part, the released guards where they moved, the whole part where it changed, each changed
+key's part, and a delete for each listed dropped key. A key a filter names and the breaker changed
+after the drop is written after the removal, so it stays. Where nothing changed and the released
+guards are as the latest record has them, the copy writes nothing. A copy writes every part, after a
+removal of every keyed record of the breaker, where the store holds no record of the breaker yet,
+where the breaker gathered nothing before the copy, and after a group's copy that took the changes
+was discarded (`Checkpointed::keyed_parts`). A breaker encodes each changed key and its part once,
+as it takes its changes (`KeyChanges::take`). A part's key encodes to one sequence of bytes per key
+value: a record value encodes its fields in name order (`src/interpreter/types/canonical.rs`). A
+debug build compares every recorded part with a fresh encoding, decoding where a part holds a map
+(`Checkpointed::same_part`). It checks at a breaker's first, second, fourth, and each further
+power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
+number of whole-state encodings per breaker rather than one per copy.
+
+Every breaker holds its state as one part, `Part::Whole`.
 
 ##### Publishing a commit
 

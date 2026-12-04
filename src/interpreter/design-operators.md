@@ -1038,12 +1038,20 @@ transaction store, which consumes one per writer. `consume_impl`, `input_tiling`
 which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
 adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`,
 the placement of the entry at an input, which a planner sets to that input's pipeline. Its
-supertrait `Checkpointed` holds `checkpoint` and `restore`, which encode the breaker's state as
-bytes and install it into the same breaker of a graph compiled again from the same text; a durable
-run (`src/interpreter/durability/`) is their only caller. Its `as_producer` answers itself, and the
-driver's push after each consume and `Breaker`'s default `finish` push through that producer.
-A sink's breaker is no producer, so its `as_producer` answers
+supertrait `Checkpointed` holds the breaker's state as a map from part to bytes: `encode_whole`
+encodes the whole part, `keyed_parts` every keyed part, and `apply_parts` installs every part into
+the same breaker of a graph compiled again from the same text; a durable run
+(`src/interpreter/durability/`) is their only caller. Its
+`as_producer` answers itself, and the driver's push after each consume and `Breaker`'s default
+`finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
+
+A durable run copies only the parts a breaker changed. `take_changes` answers the keys changed,
+each with its part encoded, and the keys removed since its previous answer, and whether the whole
+part changed. A keyed breaker records a change under the lock that guards the state it changes, and
+takes and encodes its changes under that lock. `same_part` compares two encodings of a part by the
+value they decode to, for a part that holds a map. A whole-state breaker keeps the defaults: one
+part, `Part::Whole`, changed at every copy ([Parts](../../docs/durability.md#parts)).
 
 `Breaker::input_claimed` answers the guard a breaker has claimed of an input: what it has released,
 and what it holds to release later. Only a sink's breaker holds such a region. It holds an answer's
