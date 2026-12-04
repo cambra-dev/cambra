@@ -238,17 +238,22 @@ pub struct RecordTrie {
 }
 
 impl RecordTrie {
-    // A record box can omit the type of an unrestricted field. Collect the
-    // missing types from its peers, or leave this union to the general form.
-    pub(super) fn boxes(arms: &[Predicate]) -> Option<Predicate> {
-        if arms.len() < 2 {
-            return None;
-        }
-        let Predicate::Record(first) = &arms[0] else {
-            return None;
+    // Prefer the schema of an existing trie. Otherwise a record box can omit the
+    // type of an unrestricted field, so infer its type from a peer box.
+    fn schema(arms: &[Predicate]) -> Option<Arc<[(SmolStr, Kind)]>> {
+        let first = match &arms[0] {
+            Predicate::RecordTrie(trie) => return Some(trie.fields.clone()),
+            Predicate::Record(fields) => fields,
+            _ => return None,
         };
+        if let Some(fields) = arms.iter().find_map(|arm| match arm {
+            Predicate::RecordTrie(trie) => Some(trie.fields.clone()),
+            _ => None,
+        }) {
+            return Some(fields);
+        }
         let names = crate::interpreter::fields_in_order(first.keys());
-        let schema = names
+        names
             .into_iter()
             .map(|name| {
                 let kind = arms.iter().find_map(|arm| {
@@ -268,9 +273,15 @@ impl RecordTrie {
                 })?;
                 Some((name.clone(), kind))
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect()
+    }
+
+    pub(super) fn boxes(arms: &[Predicate]) -> Option<Predicate> {
+        if arms.len() < 2 {
+            return None;
+        }
         let mut trie = Self {
-            fields: schema.into(),
+            fields: Self::schema(arms)?,
             root: Node::Accept,
         };
         // Balance the reductions: adding one box at a time would walk the
