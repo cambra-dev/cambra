@@ -1662,7 +1662,12 @@ impl Checkpointed for MapAggregateProducer {
                     .iter()
                     .filter(|path| !state.accumulators.contains_key(*path)),
             )
-            .map(|path| (checkpoint::encode_key(path), state.encode_group(&name, path)))
+            .map(|path| {
+                (
+                    checkpoint::encode_key(path),
+                    state.encode_group(&name, path),
+                )
+            })
             .collect()
     }
 

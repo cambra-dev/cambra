@@ -151,10 +151,6 @@ impl<K: Hash + Eq + Serialize> KeyChanges<K> {
     /// Record that the breaker dropped the part under every key `covers` names, a region it read
     /// off a release rather than a list of keys. A change recorded earlier of a key it names is
     /// dropped: the copy removes the key, and a later change writes it again after the removal.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no breaker in the library drops keys by a filter yet")
-    )]
     pub(crate) fn remove_where(&mut self, covers: KeyFilter) {
         self.changed.retain(|key| !covers(&encode_key(key)));
         self.removed_where.push(covers);

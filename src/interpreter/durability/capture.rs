@@ -1486,7 +1486,10 @@ mod tests {
         value.fetch_add(1, Ordering::SeqCst);
         let (gate, released) = gate_on_current();
         super::end(Some(inner), Some(&*handle));
-        assert!(capture.deferred(), "the outer operation keeps the copy waiting");
+        assert!(
+            capture.deferred(),
+            "the outer operation keeps the copy waiting"
+        );
         super::end(Some(outer), Some(&*handle));
         assert!(!capture.deferred(), "the last end copies the breaker");
         store.flush();

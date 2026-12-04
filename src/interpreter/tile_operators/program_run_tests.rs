@@ -3925,6 +3925,30 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
     "sum([p.a * sum(p.b) for p in [(a=x, b=[y * x for y in [1, 2]]) for x in source1()]])",
     "165"
 )]
+// A memo over a record holds its cache as one part, the collection field's rows included.
+#[case::a_memo_over_a_record(indoc! {"
+    p = (a=sum(source1()), b=[x * 2 for x in source1()])
+    [y + p.a for y in p.b]
+"}, "[u0: 17, u1: 19, u2: 21, u3: 23, u4: 25]")]
+// A memo over a variant holds its cache as one part, the arm's collection included.
+#[case::a_memo_over_a_variant(indoc! {"
+    type Held:
+        some(List(Int))
+        none
+
+    v = Held::some(box([1, 2, 3])) if sum(source1()) > 10 else Held::none
+    s = match v:
+        case Held::some(ys):
+            sum(ys)
+        case Held::none:
+            0
+    t = match v:
+        case Held::some(ys):
+            sum([y * y for y in ys])
+        case Held::none:
+            0
+    s + t
+"}, "20")]
 fn a_run_recovered_from_a_checkpoint_answers_as_one_run(
     #[case] source: &str,
     #[case] expected: Answer,

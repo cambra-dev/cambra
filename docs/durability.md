@@ -1133,16 +1133,25 @@ debug build compares every recorded part with a fresh encoding, decoding where a
 power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
 number of whole-state encodings per breaker rather than one per copy.
 
-The keyed breaker is `MapAggregate`:
+The keyed breakers are `MapAggregate` and a `Memo` over a collection:
 
 - `MapAggregate`. A part per group's path holds its accumulator and whether the key has nothing
   beneath it. A fold changes the groups it reached and the keys it left with nothing beneath, and a
   release drops the groups and keys it covers. The whole part is what its input's answers stated.
   A `Sole` group's accumulator holds its element. Where the element is a collection, the group's
   part grows with it, and a fold that reaches the group writes the whole element again.
+- `Memo` over a collection. A part per outermost key holds the key's rows with no statement
+  (`Tile::row_under`), and the whole part holds the cache's statements (`Tile::statements`). An
+  append changes the keys the answer holds rows under, and the deleted keys under which it restates
+  a row the cache holds. A release drops the keys its applied guard names whole by a filter of those
+  keys. It changes or drops each other key the guard reaches beneath, as the key still holds a row
+  or not, and finding those reads the cache's keys. Every append and release changes the whole part,
+  since a statement under one key can change with an append under another. Recovery installs the
+  statements and puts each key's rows in place (`Tile::replace_part`).
 
-Every other breaker holds its state as one part. A `Sole` aggregation's value can be a collection,
-so its part grows with that collection.
+Every other breaker holds its state as one part: a `Memo` over a record, a variant, a store, a
+scalar or an aggregation among them. A `Sole` aggregation's value can be a collection, so its part
+grows with that collection.
 
 ##### Publishing a commit
 
