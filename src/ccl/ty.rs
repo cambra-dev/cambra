@@ -662,10 +662,8 @@ impl KindPin {
     /// How many binders this pin is over, where it says.
     ///
     /// **A plain collection binds nothing, and that is an answer.** `Plain` is one of the
-    /// three settled points, so a comprehension built over a plain source adds zero
-    /// positions to its own width; reading it as unknown loses the width of every *other*
-    /// source beside it, and the comprehension then binds nothing at all. `Data` is the
-    /// genuine absence — data with plain-vs-sum still open.
+    /// three settled points, so its arity is zero rather than unknown. `Data` is the genuine
+    /// absence: data with plain-vs-sum still open.
     pub fn arity(&self) -> Option<usize> {
         match self {
             KindPin::Sum(n) => Some(*n),
@@ -677,10 +675,10 @@ impl KindPin {
 
 /// What a [`FunKindVar`] has recorded — polar bounds, like any other variable's.
 ///
-/// Everything a kind answers is *derived* from these rather than stored: whether it is a
-/// collection at all, how many binders it is over, and what each of those binders ranges
-/// over. That is what makes a fact reaching one end of an edge visible from the other, and
-/// what removes any need to propagate by hand.
+/// What each binder ranges over is derived from these rather than stored. What the kind is, a
+/// collection or not and over how many binders, is its pin class's ([`PinClasses`]), which each
+/// edge recorded here joins. So a fact reaching one end of an edge is visible from the other,
+/// with no propagation by hand.
 #[derive(Default)]
 struct FunKindBounds {
     /// What **construction** said this kind is, before any edge.
@@ -693,16 +691,6 @@ struct FunKindBounds {
     /// Kinds recorded **below** this variable — what has flowed into it — each with the
     /// substitution its edge was recorded under ([`FunKindVar::record_under`]).
     lower: Vec<(FunKind, crate::ccl::subst::Subst)>,
-    /// The kinds this one is a collection **built over**, in generator order.
-    ///
-    /// A different relation from the bounds, because it states something different. A
-    /// `Fun <: Fun` edge relates two spellings of *one* collection, so the two are over the
-    /// same number of binders and position *i* is position *i*. A comprehension is a
-    /// collection built over its generators, so it binds one position per position of each —
-    /// its arity is their **sum** and the correspondence is a concatenation. Recording it as
-    /// a bound would claim a subtyping that does not hold and pair positions that are not
-    /// the same position.
-    built_over: Vec<FunKind>,
     /// Kinds recorded **above** it — what it must satisfy — each with the substitution its
     /// edge was recorded under.
     upper: Vec<(FunKind, crate::ccl::subst::Subst)>,
@@ -719,22 +707,6 @@ struct FunKindBounds {
     /// Not an `Option` per slot: a name is picked for every position at once, because the
     /// arity is what says how many there are, and nothing before it can name any of them.
     settled: Vec<crate::ccl::infer_var::WitnessBinderId>,
-}
-
-/// The combined width of the sources a collection is **built over**, or `None` where
-/// nothing has said.
-///
-/// One position per position of each source, so the widths add. An empty list is not width
-/// zero: a kind nothing was built over says nothing about its width, and folding it to `0`
-/// would call every ordinary collection plain.
-fn built_width(vars: &dyn Vars, sources: &[FunKind]) -> Option<usize> {
-    if sources.is_empty() {
-        return None;
-    }
-    sources
-        .iter()
-        .map(|k| k.arity(vars))
-        .try_fold(0, |acc, n| Some(acc + n?))
 }
 
 /// A kind-inference variable — an unknown [`FunKind`], and **the identity of the binders the
@@ -781,15 +753,31 @@ pub struct FunKindVarFixed {
     /// ([`FunKind::fresh_data`]) and an annotation's funkind hole, which lowering mints before
     /// any run. A run can stamp it data later ([`FunKindVar::stamp_data`]).
     minted: KindPin,
+    /// The kind whose binders this one binds, where it binds another's: an extrusion's proxy
+    /// binds its original's ([`FunKindVar::proxy`]), so the function type it stands in, whose
+    /// parts name those binders, stays closed. `None` for a kind naming its own.
+    binders_of: Option<Rc<FunKindVar>>,
+}
+
+impl FunKindVarFixed {
+    /// These facts, binding `owner`'s binders: a copy of a proxy binds the binders of its
+    /// original's copy, or of its original where the copy leaves that in place.
+    pub(crate) fn binding_binders_of(self, owner: Rc<FunKindVar>) -> Self {
+        debug_assert!(
+            owner.fixed.binders_of.is_none(),
+            "the kind a kind binds the binders of binds its own"
+        );
+        FunKindVarFixed {
+            binders_of: Some(owner),
+            ..self
+        }
+    }
 }
 
 /// What a run has recorded on a [`FunKindVar`].
 #[derive(Default)]
 pub struct FunKindState {
     bounds: FunKindBounds,
-    /// [`FunKindVar::resolved`]'s answer, at the funkind revision it was computed at
-    /// ([`Solver::funkind_revision`](crate::ccl::infer::solver::Solver::funkind_revision)).
-    resolved_at: crate::ccl::infer::solver::state::Stamped<u64, KindPin>,
     /// [`FunKindVar::component`]'s answer, at the funkind revision it was computed at. Weak
     /// references, so a kind does not keep its relations alive through the cache.
     component_at: crate::ccl::infer::solver::state::Stamped<u64, Rc<KindComponent>>,
@@ -816,6 +804,92 @@ impl FunKindState {
     }
 }
 
+/// The **pin classes** of a run's funkind variables: the variables kind edges relate, as
+/// classes, each holding what its members say the kind is ([`FunKindVar::resolved_in`]).
+///
+/// A class holds the pin because an edge equates its two ends' pins. The `FunKind` lattice is
+/// flat, so an edge fixes both ends to one point, whichever side it was recorded on and under
+/// whatever substitution. What an edge says beyond the pin is directional and stays on the
+/// edges: a binder's range reaches a kind from what arrived below it (`var_binder_kind` in
+/// `crate::ccl::infer::solver::compact`), and a binder's position is read through each edge's
+/// substitution ([`FunKindVar::binder_position`]). A copy is in no class with its original: a
+/// pin the definition acquires later must not reach the instantiation.
+#[derive(Default)]
+pub struct PinClasses {
+    /// Each variable's node, made where the run first records on the variable.
+    index: std::collections::HashMap<FunKindVarId, usize>,
+    /// Each node's parent, the node itself at a class's root.
+    parent: Vec<usize>,
+    /// What each class says, held at its root.
+    facts: Vec<PinFacts>,
+}
+
+/// What a pin class's members say the kind is.
+#[derive(Default)]
+struct PinFacts {
+    /// The join of every point recorded on a member: its construction stamp, a stamp since, and
+    /// each kind an edge relates it to that is no run's variable.
+    pin: KindPin,
+    /// How many members the class has.
+    size: usize,
+}
+
+impl PinClasses {
+    /// `var`'s node, made in a class of its own with its construction stamp where it has none.
+    fn node(&mut self, var: &FunKindVar) -> usize {
+        if let Some(&n) = self.index.get(&var.uid) {
+            return n;
+        }
+        let n = self.parent.len();
+        self.index.insert(var.uid, n);
+        self.parent.push(n);
+        self.facts.push(PinFacts {
+            pin: var.fixed.minted.clone(),
+            size: 1,
+        });
+        n
+    }
+
+    fn find(&self, mut n: usize) -> usize {
+        while self.parent[n] != n {
+            n = self.parent[n];
+        }
+        n
+    }
+
+    /// What `var`'s class says it is, where the run has recorded on `var`.
+    pub(crate) fn pin_of(&self, var: &FunKindVar) -> Option<KindPin> {
+        let n = *self.index.get(&var.uid)?;
+        Some(self.facts[self.find(n)].pin.clone())
+    }
+
+    /// Join the classes of nodes `a` and `b`.
+    fn relate(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        // The smaller class joins the larger, so no node is more than `log₂ 𝑛` steps from its
+        // root. Which root stays does not matter: the join is commutative.
+        let (keep, gone) = if self.facts[ra].size >= self.facts[rb].size {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        self.parent[gone] = keep;
+        let moved = std::mem::take(&mut self.facts[gone]);
+        let into = &mut self.facts[keep];
+        into.pin = into.pin.clone().join(moved.pin);
+        into.size += moved.size;
+    }
+
+    /// Join `point` into the class of node `n`.
+    fn join_point(&mut self, n: usize, point: KindPin) {
+        let root = self.find(n);
+        self.facts[root].pin = self.facts[root].pin.clone().join(point);
+    }
+}
+
 /// One entry per field of a [`FunKindVar`] and of the [`FunKindState`] a run holds for it, for a
 /// copy of a funkind variable to name each field it carries or leaves, with why
 /// ([`FunKindVar::fields`]). A field added to either fails to compile in `fields`, and then at
@@ -824,10 +898,10 @@ pub(crate) struct FunKindVarFields {
     pub(crate) uid: (),
     pub(crate) hole: (),
     pub(crate) minted: (),
+    pub(crate) binders_of: (),
     pub(crate) home: (),
     pub(crate) level: (),
     pub(crate) bounds: (),
-    pub(crate) resolved_at: (),
     pub(crate) component_at: (),
     pub(crate) binder_positions_at: (),
 }
@@ -841,7 +915,12 @@ impl FunKindVar {
             home: _,
             initial_level: _,
             telescope: _,
-            fixed: FunKindVarFixed { hole: _, minted: _ },
+            fixed:
+                FunKindVarFixed {
+                    hole: _,
+                    minted: _,
+                    binders_of: _,
+                },
         } = self;
         let VarState {
             lowered_to: _,
@@ -849,7 +928,6 @@ impl FunKindVar {
         } = solver.var_state(self);
         let FunKindState {
             bounds: _,
-            resolved_at: _,
             component_at: _,
             binder_positions_at: _,
         } = solver.funkind_state(self);
@@ -857,10 +935,10 @@ impl FunKindVar {
             uid: (),
             hole: (),
             minted: (),
+            binders_of: (),
             home: (),
             level: (),
             bounds: (),
-            resolved_at: (),
             component_at: (),
             binder_positions_at: (),
         }
@@ -886,9 +964,53 @@ impl FunKindVar {
             FunKindVarFixed {
                 hole: false,
                 minted: KindPin::Unpinned,
+                binders_of: None,
             },
             FunKindState::default(),
         )
+    }
+
+    /// Mint a proxy of `original` at `level`: a fresh funkind variable in `original`'s
+    /// telescope that binds `original`'s binders ([`FunKindVarFixed::binders_of`]). The caller
+    /// relates the two by the edges the extrusion's polarity draws.
+    pub fn proxy(
+        solver: &mut Solver,
+        level: crate::ccl::infer_var::Level,
+        original: &Rc<FunKindVar>,
+    ) -> Rc<FunKindVar> {
+        FunKindVar::mint(
+            solver,
+            level,
+            original.telescope.clone(),
+            FunKindVarFixed {
+                hole: false,
+                minted: KindPin::Unpinned,
+                binders_of: Some(Rc::clone(original.binders_owner())),
+            },
+            FunKindState::default(),
+        )
+    }
+
+    /// The kind naming this one's binders: this one, or the kind it binds the binders of.
+    pub(crate) fn binders_owner(self: &Rc<Self>) -> &Rc<FunKindVar> {
+        self.fixed.binders_of.as_ref().unwrap_or(self)
+    }
+
+    /// [`Self::binders_owner`], borrowed. One step reaches it: a proxy takes its original's
+    /// owner ([`Self::proxy`]), so an owner binds its own binders.
+    fn names_owner(&self) -> &FunKindVar {
+        let owner = self.fixed.binders_of.as_deref().unwrap_or(self);
+        debug_assert!(
+            owner.fixed.binders_of.is_none(),
+            "the kind a kind binds the binders of binds its own"
+        );
+        owner
+    }
+
+    /// The kind whose binders this one binds where it is not their owner
+    /// ([`FunKindVarFixed::binders_of`]).
+    pub(crate) fn binders_of(&self) -> Option<&Rc<FunKindVar>> {
+        self.fixed.binders_of.as_ref()
     }
 
     /// Mint a data funkind variable outside every run, as lowering does: a mark in the program
@@ -898,16 +1020,19 @@ impl FunKindVar {
         SolverVar::unowned(FunKindVarFixed {
             hole,
             minted: KindPin::Data,
+            binders_of: None,
         })
     }
 
     /// This variable as its run closes it ([`crate::ccl::infer`]'s `Closer`): a variable no run
     /// minted, minted alike, which every solver reads as nothing recorded, as it reads
-    /// lowering's marks.
-    pub(crate) fn closed(&self) -> Rc<FunKindVar> {
+    /// lowering's marks. Where this one binds another's binders, the copy binds those of
+    /// `binders_of`, the other's closed copy.
+    pub(crate) fn closed(&self, binders_of: Option<Rc<FunKindVar>>) -> Rc<FunKindVar> {
         SolverVar::unowned(FunKindVarFixed {
             hole: self.fixed.hole,
             minted: self.fixed.minted.clone(),
+            binders_of,
         })
     }
 
@@ -949,7 +1074,22 @@ impl FunKindVar {
         }
         let b = &mut solver.funkind_state_mut(self).bounds;
         let side = if lower { &mut b.lower } else { &mut b.upper };
-        side.push((k, subst));
+        side.push((k.clone(), subst));
+        // The two ends of an edge have one pin ([`PinClasses`]).
+        let mine = solver.pin_classes_mut().node(self);
+        match &k {
+            FunKind::Var(other) if other.home().is_some() => {
+                let classes = solver.pin_classes_mut();
+                let theirs = classes.node(other);
+                classes.relate(mine, theirs);
+            }
+            // A concrete kind is its own point, and a kind lowering minted, on which no run
+            // records, is the point it was minted as.
+            outside => {
+                let point = outside.resolved_in(solver);
+                solver.pin_classes_mut().join_point(mine, point);
+            }
+        }
     }
 
     /// **What this kind is**, as far as everything recorded says: the join of every point
@@ -957,88 +1097,18 @@ impl FunKindVar {
     ///
     /// Both sides, because the `FunKind` lattice is flat — a compute function, a plain collection
     /// and a sum of a given width are mutually incomparable — so an edge fixes a variable
-    /// rather than bounding it, and which side the fact arrived on says nothing.
-    ///
-    /// `seen` guards the walk: a collection reaches itself through a recurrence, so the
-    /// relation is not required to be acyclic.
-    ///
-    /// The answer is the join over every kind the walk reaches, and a kind it reaches
-    /// reaches only kinds this one does, so a reached kind's cached answer stands in for
-    /// walking it. An answer is cached once a whole walk computes it, and is current until a
-    /// funkind variable is written ([`Solver::funkind_revision`](crate::ccl::infer::solver::Solver::funkind_revision)).
+    /// rather than bounding it, and which side the fact arrived on says nothing. So the answer
+    /// is what the kind's pin class says ([`PinClasses`]), and what construction said of a kind
+    /// the run has recorded nothing on.
     pub fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
-        let now = vars.funkind_revision();
-        fn cached(vars: &dyn Vars, v: &FunKindVar, now: u64) -> Option<KindPin> {
-            vars.funkind_state(v).resolved_at.at(&now)
-        }
-        fn go(
-            vars: &dyn Vars,
-            v: &FunKindVar,
-            now: u64,
-            seen: &mut std::collections::HashSet<FunKindVarId>,
-        ) -> KindPin {
-            if !seen.insert(v.uid) {
-                return KindPin::Unpinned;
-            }
-            if let Some(pin) = cached(vars, v, now) {
-                return pin;
-            }
-            let b = v.bounds(vars);
-            // **What a collection is built over says what it is.** It binds one position
-            // per position of each source, so its width is their sum — a sum of that
-            // width, or a plain collection where the sources bind nothing. Answered here
-            // rather than beside this, so "what is this kind" and "how wide is it" cannot
-            // give different answers about one kind.
-            let over = match built_width(vars, &b.built_over) {
-                Some(0) => KindPin::Plain,
-                Some(n) => KindPin::Sum(n),
-                None => KindPin::Unpinned,
-            };
-            b.lower.iter().chain(b.upper.iter()).map(|(k, _)| k).fold(
-                v.fixed.minted.clone().join(b.stamped.clone()).join(over),
-                |acc, k| {
-                    let point = match k {
-                        FunKind::Var(x) => go(vars, x, now, seen),
-                        other => other.resolved_in(vars),
-                    };
-                    acc.join(point)
-                },
-            )
-        }
-        if let Some(pin) = cached(vars, self, now) {
-            return pin;
-        }
-        let pin = go(vars, self, now, &mut std::collections::HashSet::new());
-        if vars.funkind_has_state(self) {
-            vars.funkind_state(self).resolved_at.store(now, pin.clone());
-        }
-        pin
+        vars.class_pin(self)
+            .unwrap_or_else(|| self.fixed.minted.clone())
     }
 
     /// [`Self::resolved_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
     pub fn resolved(&self) -> KindPin {
         self.resolved_in(&Closed::default())
-    }
-
-    /// Record that this collection is **built over** `src`, ahead of what is already there.
-    ///
-    /// See [`built_width`] for how the sources' widths add up to this one's.
-    ///
-    /// Front-first because a sum's positions are ordered — the outermost binds the first
-    /// generator — and the caller that has sources to register walks them backwards to nest
-    /// its applications. The order is the generator order, not the visit order.
-    pub fn contributes_first(&self, solver: &mut Solver, src: FunKind) {
-        solver
-            .funkind_state_mut(self)
-            .bounds
-            .built_over
-            .insert(0, src);
-    }
-
-    /// The kinds this one is built over, in generator order.
-    pub fn built_over(&self, solver: &Solver) -> Vec<FunKind> {
-        self.bounds(solver).built_over.clone()
     }
 
     /// How many binders this kind's function is over, where anything has said.
@@ -1057,12 +1127,13 @@ impl FunKindVar {
         let Some(arity) = self.arity(vars) else {
             return Vec::new();
         };
-        if self.bounds(vars).settled.len() < arity {
+        let owner = self.names_owner();
+        if owner.bounds(vars).settled.len() < arity {
             vars.solver_mut()
-                .funkind_names_mut(self)
+                .funkind_names_mut(owner)
                 .resize_with(arity, crate::ccl::infer_var::fresh_witness_binder_id);
         }
-        self.bounds(vars).settled[..arity]
+        owner.bounds(vars).settled[..arity]
             .iter()
             .copied()
             .map(WitnessId)
@@ -1077,17 +1148,19 @@ impl FunKindVar {
     /// The name of this funkind's binder at `position`, minted now whatever its arity
     /// turns out to be. A position past the arity is never bound.
     pub fn binder_id_at(&self, vars: &mut dyn Vars, position: usize) -> WitnessId {
-        if self.bounds(vars).settled.len() <= position {
+        let owner = self.names_owner();
+        if owner.bounds(vars).settled.len() <= position {
             vars.solver_mut()
-                .funkind_names_mut(self)
+                .funkind_names_mut(owner)
                 .resize_with(position + 1, crate::ccl::infer_var::fresh_witness_binder_id);
         }
-        WitnessId(self.bounds(vars).settled[position])
+        WitnessId(owner.bounds(vars).settled[position])
     }
 
     /// Every binder name minted so far, arity known or not.
     pub fn named_binder_ids(&self, vars: &dyn Vars) -> Vec<WitnessId> {
-        self.bounds(vars)
+        self.names_owner()
+            .bounds(vars)
             .settled
             .iter()
             .copied()
@@ -1099,6 +1172,9 @@ impl FunKindVar {
     /// fact that is not an edge, because no `FunKind` spells it.
     pub fn stamp_data(&self, solver: &mut Solver) {
         solver.funkind_state_mut(self).bounds.stamped = KindPin::Data;
+        let classes = solver.pin_classes_mut();
+        let node = classes.node(self);
+        classes.join_point(node, KindPin::Data);
     }
 
     /// A one-line rendering of everything recorded, for tracing.
@@ -1107,7 +1183,6 @@ impl FunKindVar {
         let stamped = self.stamped(solver);
         let lower: Vec<FunKind> = b.lower.iter().map(|(k, _)| k.clone()).collect();
         let upper: Vec<FunKind> = b.upper.iter().map(|(k, _)| k.clone()).collect();
-        let over = b.built_over.clone();
         let f = |ks: &Vec<FunKind>| {
             ks.iter()
                 .map(|k| match k {
@@ -1126,10 +1201,10 @@ impl FunKindVar {
         };
         // The names this kind has picked, where it has picked any: a reader comparing a
         // dump against a rendered type needs to know which `σ@n` belongs to which kind.
-        let names = b
-            .settled
+        let names = self
+            .named_binder_ids(solver)
             .iter()
-            .map(|b| format!("\u{03c3}@{b}"))
+            .map(|b| format!("\u{03c3}@{}", b.0))
             .collect::<Vec<_>>()
             .join(",");
         let from = match self.instantiated_from(solver) {
@@ -1137,11 +1212,10 @@ impl FunKindVar {
             None => String::new(),
         };
         format!(
-            "k{} stamp={stamped:?} lower=[{}] upper=[{}] over=[{}] arity={:?} binds=[{names}]{from}",
+            "k{} stamp={stamped:?} lower=[{}] upper=[{}] arity={:?} binds=[{names}]{from}",
             self.uid.0,
             f(&lower),
             f(&upper),
-            f(&over),
             self.arity(solver),
         )
     }
@@ -1178,6 +1252,9 @@ impl FunKindVar {
 
     /// Rewrite each kind recorded on an edge of this variable, below and above, through `f`:
     /// a copy's candidates read under the copy's names for its definition's binders.
+    ///
+    /// `f` keeps what each kind is: the pin class ([`PinClasses`]) joined it when the edge was
+    /// recorded, and a rewrite does not reach the class.
     pub(crate) fn map_edge_kinds(
         &self,
         solver: &mut Solver,
@@ -1187,13 +1264,22 @@ impl FunKindVar {
             let b = self.bounds(solver);
             (b.lower.clone(), b.upper.clone())
         };
+        let mut rewrite = |solver: &mut Solver, k: &FunKind| {
+            let rewritten = f(solver, k);
+            debug_assert_eq!(
+                rewritten.resolved_in(solver),
+                k.resolved_in(solver),
+                "an edge's kind rewritten to another point leaves its pin class stale"
+            );
+            rewritten
+        };
         let lower: Vec<_> = lower
             .iter()
-            .map(|(k, s)| (f(solver, k), s.clone()))
+            .map(|(k, s)| (rewrite(solver, k), s.clone()))
             .collect();
         let upper: Vec<_> = upper
             .iter()
-            .map(|(k, s)| (f(solver, k), s.clone()))
+            .map(|(k, s)| (rewrite(solver, k), s.clone()))
             .collect();
         let b = &mut solver.funkind_state_mut(self).bounds;
         b.lower = lower;
@@ -8146,7 +8232,7 @@ mod tests {
             0,
             &crate::ccl::infer_var::Telescope::empty(),
         )
-        .closed();
+        .closed(None);
         for vars in [&Solver::new() as &dyn Vars, &Closed::default()] {
             assert_eq!(data.resolved_in(vars), KindPin::Data);
             assert_eq!(open.resolved_in(vars), KindPin::Unpinned);
@@ -8839,10 +8925,9 @@ mod tests {
         );
     }
 
-    /// A kind's cached [`resolved`](FunKindVar::resolved) answer follows a later write to a
-    /// kind it reaches. `record` is exercised throughout the suite; `stamp_data` and
-    /// `contributes_first` are written today only on variables nothing reaches yet, so
-    /// only this pins their invalidation.
+    /// A kind's [`resolved`](FunKindVar::resolved) answer follows a later stamp on a kind it
+    /// reaches. `record` is exercised throughout the suite; `stamp_data` is written today only
+    /// on variables nothing reaches yet.
     #[test]
     fn a_resolved_kind_follows_a_later_write_to_a_kind_it_reaches() {
         let solver = &mut Solver::new();
@@ -8858,9 +8943,31 @@ mod tests {
         let (k1, k2) = reaching(solver);
         k2.stamp_data(solver);
         assert_eq!(k1.resolved_in(solver), KindPin::Data);
-        let (k1, k2) = reaching(solver);
-        k2.contributes_first(solver, FunKind::Data(None));
-        assert_eq!(k1.resolved_in(solver), KindPin::Plain);
+    }
+
+    /// Two kinds related through others share one pin ([`PinClasses`]): an edge between two
+    /// classes of several members each joins what both say, and every member reads the join.
+    #[test]
+    fn kinds_related_through_others_share_one_pin() {
+        let solver = &mut Solver::new();
+        let ks: Vec<_> = (0..5)
+            .map(|_| FunKindVar::fresh(solver, 0, &crate::ccl::infer_var::Telescope::empty()))
+            .collect();
+        // Two classes, {k0, k1, k2} and {k3, k4}, related both ways round.
+        ks[0].record(solver, FunKind::Var(Rc::clone(&ks[1])), true);
+        ks[2].record(solver, FunKind::Var(Rc::clone(&ks[1])), false);
+        ks[4].record(solver, FunKind::Var(Rc::clone(&ks[3])), true);
+        ks[4].stamp_data(solver);
+        assert_eq!(ks[0].resolved_in(solver), KindPin::Unpinned);
+        assert_eq!(ks[3].resolved_in(solver), KindPin::Data);
+        ks[3].record(solver, FunKind::Var(Rc::clone(&ks[2])), true);
+        for k in &ks {
+            assert_eq!(k.resolved_in(solver), KindPin::Data);
+        }
+        ks[1].record(solver, FunKind::Compute, false);
+        for k in &ks {
+            assert_eq!(k.resolved_in(solver), KindPin::Conflict);
+        }
     }
 
     /// Two predicates that each contain a [`TypedExprNode::Cast`] and differ

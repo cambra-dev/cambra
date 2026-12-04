@@ -2585,7 +2585,95 @@ i = f(1)
     "},
     6
 )]
+// A sum whose filtered arm's domain reads the definition's own names, the parameter and the
+// filter's source, leaves the definition through the hole at its result. Each call reads the
+// domain at its own argument.
+#[case::a_sum_with_a_filtered_arm_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum, its filter reading only the filter's source.
+#[case::a_sum_with_a_filter_reading_its_source_through_a_result_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            box([x for x in [1, 2, 3] if x > 1]) if c else box([1, 2, 3])
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    55
+)]
+// The same sum bound at a hole inside the definition.
+#[case::a_sum_with_a_filtered_arm_bound_at_a_hole(
+    indoc! {"
+        c: Bool = True
+        def f(n):
+            xs: _ |=> Int = box([x for x in [1, 2, 3] if x > n]) if c else box([1, 2, 3])
+            xs
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
+// The same sum in a definition nested in the one each call copies, used twice.
+#[case::a_sum_with_a_filtered_arm_in_a_nested_definition(
+    indoc! {"
+        c: Bool = True
+        def f(n) => Int:
+            def g(m) => _ |=> Int:
+                box([x for x in [1, 2, 3] if x > m]) if c else box([1, 2, 3])
+            sum(g(n)) + 10 * sum(g(n + 1))
+        f(0) + 100 * f(1)
+    "},
+    3556
+)]
+// The same sum three definitions deep.
+#[case::a_sum_with_a_filtered_arm_three_definitions_deep(
+    indoc! {"
+        c: Bool = True
+        def f(n) => _ |=> Int:
+            def g(m) => _ |=> Int:
+                def k(p) => _ |=> Int:
+                    box([x for x in [1, 2, 3] if x > p]) if c else box([1, 2, 3])
+                k(m)
+            g(n)
+        sum(f(1)) + 10 * sum(f(2))
+    "},
+    35
+)]
 fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+/// A definition returning a lambda whose filter reads the lambda's parameter, and the
+/// definition's own where it does. The comprehension's elements carry the filter, which reads
+/// the source `xs`; resolving the type of `xs`'s elements meets that same filter again, so the
+/// resolution reads itself. Each case returns its sum once that resolution stays inside `xs`'s
+/// own type.
+#[rstest]
+#[timeout(std::time::Duration::from_secs(10))]
+#[case::once(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+#[case::twice(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > k]
+    sum(mk(1)([1, 2, 3])) + sum(mk(2)([1, 5]))
+"}, 14)]
+#[case::a_filter_reading_a_constant(indoc! {"
+    def mk(k):
+        \\xs -> [y + k for y in xs if y > 1]
+    sum(mk(1)([1, 2, 3]))
+"}, 7)]
+// Pinned on the failure rather than ignored, so the case reports when the resolution stops
+// reading itself.
+#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
+fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 

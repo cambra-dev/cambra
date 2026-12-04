@@ -38,8 +38,8 @@ static SOLVER_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// Every write to such state goes through an accessor on [`Solver`] that moves its count: a
 /// solver variable's [`Solver::var_state_mut`], through its sort's [`Recorded::note_write`],
-/// [`Solver::funkind_names_mut`] for the binder names a funkind variable settles on, which
-/// [`FunKindVar::resolved`] does not read, and [`Solver::capability_run_mut`]. A cached answer
+/// [`Solver::pin_classes_mut`] for the classes kind edges form, [`Solver::funkind_names_mut`]
+/// for the binder names a funkind variable settles on, and [`Solver::capability_run_mut`]. A cached answer
 /// records the counts of everything it reads ([`Solver::funkind_revision`],
 /// [`Solver::capability_revision`]) and is reused only while they stand, so no write it reads
 /// can outlive it, while a write to state it does not read leaves it standing. Caches live
@@ -275,6 +275,9 @@ pub struct Solver {
     infer_slots: HashMap<InferVarId, usize>,
     /// What is recorded on each funkind variable.
     funkinds: VarTable<FunKind>,
+    /// The funkind variables kind edges relate, as classes, with what each class says the kind
+    /// is ([`crate::ccl::ty::PinClasses`]).
+    pin_classes: crate::ccl::ty::PinClasses,
     /// What is recorded on each capability variable.
     capabilities: VarTable<Capabilities>,
     /// What is recorded on each ordering requirement the run made.
@@ -365,6 +368,9 @@ pub trait Vars {
     fn funkind_state(&self, var: &FunKindVar) -> &FunKindState;
     /// Whether this kind has private state in which its cached answers can live.
     fn funkind_has_state(&self, var: &FunKindVar) -> bool;
+    /// What `var`'s pin class says it is, where the run has recorded on `var`
+    /// ([`crate::ccl::ty::PinClasses`]).
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin>;
     /// [`Solver::funkind_revision`].
     fn funkind_revision(&self) -> u64;
     /// [`Solver::funkind_names_revision`].
@@ -417,6 +423,9 @@ impl Vars for Solver {
     fn funkind_has_state(&self, var: &FunKindVar) -> bool {
         self.funkinds.has_state(self.id, var)
     }
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
+        self.pin_classes.pin_of(var)
+    }
     fn funkind_revision(&self) -> u64 {
         Solver::funkind_revision(self)
     }
@@ -458,6 +467,11 @@ impl Vars for Closed {
     fn funkind_has_state(&self, _: &FunKindVar) -> bool {
         false
     }
+    #[track_caller]
+    fn class_pin(&self, var: &FunKindVar) -> Option<crate::ccl::ty::KindPin> {
+        assert!(var.home().is_none(), "{REACHED_FROM_CLOSED}: {var:?}");
+        None
+    }
     fn funkind_revision(&self) -> u64 {
         0
     }
@@ -490,6 +504,7 @@ impl Solver {
             infer: Table::default(),
             infer_slots: HashMap::new(),
             funkinds: Table::default(),
+            pin_classes: Default::default(),
             capabilities: Table::default(),
             orderings: Table::default(),
             reading: 0,
@@ -575,8 +590,7 @@ impl Solver {
         }
     }
 
-    /// The revision a funkind variable's resolution reads at: the facts recorded on funkind
-    /// variables, the only state it reads.
+    /// The revision of the facts recorded on funkind variables, their pin classes included.
     pub(crate) fn funkind_revision(&self) -> u64 {
         self.revisions.funkind
     }
@@ -885,6 +899,13 @@ impl Solver {
     /// What has been recorded on the kind `var`, for recording more ([`Revisions`]).
     pub(crate) fn funkind_state_mut(&mut self, var: &FunKindVar) -> &mut FunKindState {
         &mut self.var_state_mut(var).own
+    }
+
+    /// The funkind variables kind edges relate, as classes, with what each class says the kind
+    /// is ([`crate::ccl::ty::PinClasses`]), for recording more ([`Revisions`]).
+    pub(crate) fn pin_classes_mut(&mut self) -> &mut crate::ccl::ty::PinClasses {
+        self.revisions.funkind += 1;
+        &mut self.pin_classes
     }
 }
 

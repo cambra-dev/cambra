@@ -2415,6 +2415,10 @@ impl Solved for Capabilities {
 pub(crate) struct CapabilityState {
     own: BTreeSet<LocatedCapability>,
     incoming: Vec<(Rc<CapabilityVar>, Filter)>,
+    /// The variables this one flows into, each with the edge's filter: the other end of an
+    /// entry in each one's `incoming`. A copy reads it to keep the edges into variables the
+    /// freshening leaves in place, as a copied inference variable keeps its bounds on them.
+    outgoing: Vec<(Rc<CapabilityVar>, Filter)>,
     /// [`CapabilityVar::resolved`]'s answer, at the revision it was computed at
     /// ([`Solver::capability_revision`]).
     resolved_at: crate::ccl::infer::solver::state::Stamped<
@@ -2601,16 +2605,27 @@ impl CapabilityVar {
         }
     }
 
+    /// Whether only each use supplies what this variable holds, and nothing at the definition
+    /// fills it: an open input ([`Self::open_input`]) with nothing flowing into it, nothing
+    /// recorded on it, and no upper bound closing its effects. A bound that closes a hole's
+    /// effects has the hole hold what it admits ([`Self::bound_holes_reaching`]), so a use adds
+    /// nothing the hole does not already hold.
+    pub(crate) fn supplied_only_by_uses(&self, solver: &Solver) -> bool {
+        let state = self.state(solver);
+        state.open_input
+            && state.own.is_empty()
+            && self.incoming(solver).is_empty()
+            && !self.closed(solver).1
+    }
+
     fn has_open_ordering_input(&self, solver: &mut Solver) -> bool {
         let mut seen = HashSet::new();
-        let mut stack = self.incoming(solver);
-        if self.open_input(solver)
-            && stack.is_empty()
-            && self.state(solver).own.is_empty()
-            && !self.excludes_ordering(solver)
-        {
+        // A variable that excludes ordering has an upper bound closing its effects, so it is not
+        // supplied only by uses.
+        if self.supplied_only_by_uses(solver) {
             return true;
         }
+        let mut stack = self.incoming(solver);
         while let Some((var, filter)) = stack.pop() {
             if filter.of_causes == Some(false)
                 || !filter.holds(solver)
@@ -2619,11 +2634,10 @@ impl CapabilityVar {
             {
                 continue;
             }
-            let incoming = var.incoming(solver);
-            if var.open_input(solver) && incoming.is_empty() && var.state(solver).own.is_empty() {
+            if var.supplied_only_by_uses(solver) {
                 return true;
             }
-            stack.extend(incoming);
+            stack.extend(var.incoming(solver));
         }
         false
     }
@@ -2790,7 +2804,12 @@ impl CapabilityVar {
     }
 
     /// Record that what `source` holds, through `filter`, is held here too.
-    pub fn flows_from(&self, solver: &mut Solver, source: &Rc<CapabilityVar>, filter: Filter) {
+    pub fn flows_from(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        source: &Rc<CapabilityVar>,
+        filter: Filter,
+    ) {
         if source.uid == self.uid && filter.discharges.is_empty() {
             return;
         }
@@ -2806,6 +2825,10 @@ impl CapabilityVar {
                     .try_edges
                     .push((Rc::clone(catch), Rc::clone(source)));
             }
+            source
+                .state_mut(solver)
+                .outgoing
+                .push((Rc::clone(self), filter.clone()));
             self.state_mut(solver)
                 .incoming
                 .push((Rc::clone(source), filter));
@@ -3139,6 +3162,12 @@ impl CapabilityVar {
     /// The edges into this variable.
     pub fn incoming(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
         self.state(solver).incoming.clone()
+    }
+
+    /// The variables this one flows into, each with the edge's filter
+    /// ([`CapabilityState`]'s `outgoing`).
+    pub fn outgoing(&self, solver: &Solver) -> Vec<(Rc<CapabilityVar>, Filter)> {
+        self.state(solver).outgoing.clone()
     }
 }
 
@@ -3831,21 +3860,6 @@ pub fn input_capability_level(solver: &Solver, ty: &crate::ccl::Type) -> Level {
         }
     }
     go(solver, ty, true)
-}
-
-/// Lower every capability variable in `ty` to at most `level`: `ty` is becoming a bound of a
-/// variable at `level`, so its capability variables are no longer local to a deeper scope.
-///
-/// Separate from [`crate::ccl::infer::solver::type_level`], which leaves capabilities out: an
-/// capability variable decides nothing about whether a definition is polymorphic, and counting it
-/// there would generalize every function.
-pub fn lower_capability_levels(solver: &mut Solver, ty: &crate::ccl::Type, level: Level) {
-    if let crate::ccl::Type::Fun { capabilities, .. } = ty
-        && let Repr::Var(v) = capabilities.repr()
-    {
-        v.lower_level(solver, level);
-    }
-    ty.walk_children(|child| lower_capability_levels(solver, child, level));
 }
 
 impl crate::ccl::infer::solver::held::HoldsSolverState for Capabilities {
