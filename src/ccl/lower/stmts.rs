@@ -2077,18 +2077,21 @@ pub(super) fn lower_keyed_write(
 ) -> Result<Expr, LoweringError> {
     // Only a bare name resolves to a mutable variable today. A path (`a.b[k] := v`)
     // parses, so say what is missing rather than failing on the shape.
-    let ChlExpr::Name(id) = &target.node else {
+    let ChlExpr::Name(_) = &target.node else {
         return Err(LoweringError::unsupported(
             target.span,
             "a keyed write's collection must be a variable; writing through a path \
              (`a.b[k] := …`) is not supported",
         ));
     };
-    let name = id.as_str().to_string();
-    let key = lower_expr(index, ctx)?;
+    let mut place = lower_place(target, ctx)?;
+    place
+        .path
+        .push(crate::ccl::place::Projection::Index(Box::new(lower_expr(
+            index, ctx,
+        )?)));
     let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
-    let occurrence = ctx.occurrence_at(target.span);
-    Ok(ctx.tag_image(Expr::mut_write_keyed(name, occurrence, key, val), span))
+    Ok(ctx.tag_image(Expr::mut_write_place(place, val), span))
 }
 
 /// Infallible variant of [`extract_name_target`]: returns the name when

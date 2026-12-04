@@ -52,6 +52,7 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1205,13 +1206,14 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         // top-level `cnt += 1`, or an inlined borrowing writer
         // (`bump(&cnt)`) spliced between statements. There is no recurrence to
         // build; normalize it to a shadowing `let` (see `normalize_bare_write`).
-        if let TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key: None,
-            value,
-        } = effect.node
+        if matches!(&effect.node, TypedExprNode::MutWrite { place, .. } if place.is_whole())
+            && let TypedExprNode::MutWrite { place, value } = effect.node
         {
+            let Place {
+                root: name,
+                occurrence: name_occurrence,
+                ..
+            } = place;
             // The shadowing `let` this mints is captured against the statement
             // node it replaces, with the `MutWrite` blamed. Neither is claimed
             // dead: both are absent from the output tree, so the boundary
@@ -1284,8 +1286,8 @@ fn merges_in_place(case: &Expr) -> bool {
                 | TypedExprNode::Define { .. }
                 | TypedExprNode::For { .. }
                 | TypedExprNode::Begin { .. }
-                | TypedExprNode::MutWrite { key: Some(_), .. }
-        ) || e.any_child(holds_a_statement_of_its_own)
+        ) || matches!(&e.node, TypedExprNode::MutWrite { place, .. } if !place.is_whole())
+            || e.any_child(holds_a_statement_of_its_own)
     }
     !holds_a_statement_of_its_own(case)
 }
@@ -1463,11 +1465,11 @@ fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
             (Some(&mut **init), Some(value_ty))
         }
         TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key: None,
+            place: Place {
+                root: name, path, ..
+            },
             value,
-        } => (Some(&mut **value), value_tys.get(name).cloned()),
+        } if path.is_empty() => (Some(&mut **value), value_tys.get(name).cloned()),
         _ => (None, None),
     };
     if let (Some(value), Some(value_ty)) = (value, value_ty)
@@ -1665,18 +1667,21 @@ fn value_type_of(ty: &Type) -> Type {
 fn rewrite_keyed_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     expr.walk_children_mut(&mut |c| rewrite_keyed_writes(c, value_tys));
     let write_id = expr.node_id();
-    let TypedExprNode::MutWrite {
-        name_occurrence: _,
-        name,
-        key,
-        value,
-    } = &mut expr.node
-    else {
+    let TypedExprNode::MutWrite { place, value } = &mut expr.node else {
         return;
     };
-    let Some(key) = key.take() else {
+    if place.is_whole() {
         return;
+    }
+    assert_eq!(
+        place.path.len(),
+        1,
+        "lowering emits only whole or single-index writes"
+    );
+    let crate::ccl::place::Projection::Index(key) = place.path.pop().unwrap() else {
+        unreachable!("lowering emits only whole or single-index writes");
     };
+    let name = &place.root;
     // `m := insert(m, k, v)` is what `m[k] := v` denotes, so the nodes below are that
     // write's faithful expansion and the recording names the write. Opened after the
     // recursion and after the two returns that abandon it.
@@ -1952,7 +1957,11 @@ fn names_scoped_by(e: &Expr, out: &mut HashSet<Name>) {
     e.walk_bound_names(|name| {
         out.insert(name.clone());
     });
-    if let TypedExprNode::MutWrite { name, .. } = &e.node {
+    if let TypedExprNode::MutWrite {
+        place: Place { root: name, .. },
+        ..
+    } = &e.node
+    {
         out.insert(name.clone());
     }
     e.walk_children(|child| names_scoped_by(child, out));
@@ -3005,8 +3014,12 @@ fn collect_writes_in(
         return;
     }
     if let TypedExprNode::MutWrite {
-        name,
-        name_occurrence,
+        place:
+            Place {
+                root: name,
+                occurrence: name_occurrence,
+                ..
+            },
         ..
     } = &expr.node
         && !introduced.contains(name)
@@ -3599,10 +3612,13 @@ impl<'a> WriterWalk<'a> {
                         self.walk_chain(*body, kept)
                     }
                     TypedExprNode::MutWrite {
-                        name_occurrence,
-                        name,
+                        place:
+                            Place {
+                                root: name,
+                                occurrence: name_occurrence,
+                                ..
+                            },
                         value,
-                        ..
                     } => {
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
@@ -4727,7 +4743,10 @@ fn is_true_lit(e: &Expr) -> bool {
 fn rename_uses(e: &mut Expr, from: &Name, to: &Name) {
     match &mut e.node {
         TypedExprNode::Var(n) if n == from => *n = to.clone(),
-        TypedExprNode::MutWrite { name, .. } if name == from => *name = to.clone(),
+        TypedExprNode::MutWrite {
+            place: Place { root: name, .. },
+            ..
+        } if name == from => *name = to.clone(),
         _ => {}
     }
     e.walk_children_mut(|c| rename_uses(c, from, to));

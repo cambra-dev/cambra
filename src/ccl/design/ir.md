@@ -101,7 +101,8 @@ are:
 | `For` | `position` and `target` bind in `body`, and `target`'s type is in `position`'s scope; `iter` is outside their scope. |
 | `Case` | A branch pattern's payload binder binds in that branch's `guard` and `body` only. |
 | `Comprehension` | A generator's `target` binds in its own `guards`, in every later generator, and in `element`; its own `iter` is outside its scope. |
-| `Feed`, `Define`, `MutWrite` | `name` is a use of an enclosing binder. |
+| `Feed`, `Define` | `name` is a use of an enclosing binder. |
+| `Borrow`, `MutWrite` | The place root is a use of an enclosing binder. Each index expression is in the enclosing scope. |
 | `Transact` | Keys and writer footprints are history-record labels, not variable uses; the node binds nothing. |
 
 `Binders` borrows binder slots without allocating a list and implements the `shadows` check for
@@ -266,9 +267,9 @@ source left in place inside the level, out of the domain's scope.
 ### `MutDecl` — the mutable variable introduction
 
 `x := init` introduces a mutable variable with `MutDecl { binding, init, body }`. The binder is
-live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite` names an existing
-mutable variable and optionally carries a key for a keyed write. The mutability phases eliminate
-these nodes into a causal `LetRec` or, for sequential positions, shadowing `Let`s.
+live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
+writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
+causal `LetRec` or, for sequential positions, shadowing `Let`s.
 
 `MutDecl` is the node that introduces a mutable variable in an expression body. A `Let` over a
 mutable initializer binds the value read from it; `b = a` does not create a mutable alias. A
@@ -458,15 +459,21 @@ distinct candidates of a sum and are merged under the sum's bound. See
 
 ### `Borrow` — a place argument
 
-`Borrow(place)` denotes a temporary borrow, written `&x` in a source call. `Type::as_place`
-classifies mutable and deferred places and exposes their ordinary read type. `ParameterMode`
-records a source parameter's value or borrow mode independently of the type inferred at a use.
-Unmarked arguments read values. Place types never nest in source values.
+`Borrow(place)` denotes a call-duration borrow, written `&x`. Both `Borrow` and `MutWrite`
+carry a `Place`, consisting of a root name, its source occurrence, and a path of projections.
+An empty path denotes the whole place. A product projection carries its field key; a collection
+projection carries an ordinary index expression. The index expressions are children in path
+order. The root is a reference to a declaration, not an expression that reads its value.
 
-The marker survives inference so later checks distinguish a borrow from a value read of the same
-variable. Dependent application substitutes the underlying place identity; the borrow marker is not
-an ordinary value term. After inference, `check_places` refuses a `&` reaching a value parameter, an exclusive place reached twice among one call's arguments (`exclusive_borrows`), and a function writing an induction variable it captures (`captured_induction_writes`). A borrowed parameter is an ordinary binder of its function, so a function capturing it cannot outlive the call (`InferCtx::escaping_results`). Beta reduction consumes the marker when
-substituting its place into a named parameter. No `Borrow` reaches channelization or planning.
+`Type::as_place` classifies mutable and deferred places and exposes their ordinary read type.
+`ParameterMode` records whether the parameter borrows. Inference accepts whole-place borrows
+and whole-place or single-index writes. It refuses a projected borrow. Dependent application
+substitutes the root reference at its occurrence; the borrow marker is not a value term.
+
+After inference, `check_places` refuses a borrow reaching a value parameter, an exclusive place
+reached twice in one call, and a function writing a captured induction variable. A borrow
+cannot outlive its call (`InferCtx::escaping_results`). Beta reduction consumes the marker when
+substituting the lent place for the parameter. No `Borrow` reaches channelization or planning.
 
 ### The program's outputs are a trailing `Record`
 

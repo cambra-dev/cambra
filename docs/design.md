@@ -131,6 +131,10 @@ Mutability has two forms:
 - **Inductive** mutability is an exclusive mutable variable over a statically-determined time domain. The time domain is all of the writes to that variable.
 - **Transactional** mutability is the _only_ mechanism for shared, mutable state. The time domain is defined by an external oracle (the transaction engine), which establishes an atomic, serializable order of transactions at runtime.
 
+At the CCL boundary, [places](../src/ccl/design/ir.md#borrow--a-place-argument) distinguish
+references to mutable declarations from reads of the values they hold. A write or a call-duration
+borrow carries a declaration root and a path of projections. Ordinary arguments read values.
+
 The implemented surface:
 
 ```python

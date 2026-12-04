@@ -109,15 +109,14 @@ fn parameter_uses(body: &Expr, name: &Name) -> ParameterUses {
             {
                 uses.deferred = true
             }
-            TypedExprNode::MutWrite { name: target, .. } if target == name => {
+            TypedExprNode::MutWrite {
+                place: crate::ccl::place::Place { root: target, .. },
+                ..
+            } if target == name => {
                 uses.mutable = true;
                 uses.transactional |= in_transaction;
             }
-            TypedExprNode::Borrow(place)
-                if crate::ccl::ccl_utils::is_free_in_value(name, place) =>
-            {
-                uses.borrow = true
-            }
+            TypedExprNode::Borrow(place) if &place.root == name => uses.borrow = true,
             _ => {}
         }
         let in_transaction = in_transaction || matches!(expr.node, TypedExprNode::Begin { .. });
@@ -869,6 +868,18 @@ mod tests {
     use super::super::*;
     use crate::ccl::symbolic::symbolic;
     use rstest::rstest;
+
+    #[test]
+    fn only_the_root_of_a_borrow_infers_a_borrowing_parameter() {
+        use crate::ccl::place::{Place, Projection};
+        let place = Place {
+            path: vec![Projection::Index(Box::new(Expr::var("key")))],
+            ..Place::whole("items", Occurrence::mint())
+        };
+        let body = Expr::borrow(place);
+        assert!(super::parameter_uses(&body, &Name::raw("items")).borrow);
+        assert!(!super::parameter_uses(&body, &Name::raw("key")).borrow);
+    }
 
     // -----------------------------------------------------------------------
     // Regular function definition tests
