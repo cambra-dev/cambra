@@ -175,6 +175,8 @@ fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64
 /// directly from the stored [`IntervalSet<u64>`], so arbitrary non-contiguous
 /// releases are handled without any external accumulator.
 fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
+    let expanded = pred.expanded_record();
+    let pred = expanded.as_ref();
     match extent {
         Extent::Record(fields) => match pred {
             p if p.as_bool().is_some_and(|p| p) => {
@@ -415,6 +417,7 @@ impl TileProducer for IterateExtentProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
     use intervalsets::MaybeEmpty;
     use intervalsets::ops::Contains;
@@ -656,7 +659,7 @@ mod tests {
         let predicate = extent.complete_region();
 
         match predicate {
-            Predicate::Record(fields) => {
+            Predicate::Record(RecordPredicate::Product(fields)) => {
                 assert_eq!(fields.len(), 2, "Record should have 2 fields");
                 assert_eq!(
                     fields.get(&tuple_field(0)),
@@ -677,7 +680,7 @@ mod tests {
                 assert!(!preds.is_empty(), "OR predicate should have terms");
                 for pred in &preds {
                     match pred {
-                        Predicate::Record(fields) => {
+                        Predicate::Record(RecordPredicate::Product(fields)) => {
                             assert_eq!(fields.len(), 2, "Record predicate should have all fields");
                         }
                         _ => panic!("Expected Record predicates in OR, got {pred:?}"),
@@ -841,7 +844,7 @@ mod projection_tests {
             .collect(),
         );
         let mut head = head(extent);
-        let first_a = Predicate::Record(
+        let first_a = Predicate::record(
             [
                 (SmolStr::new("a"), Predicate::point(Value::UInt(0))),
                 (SmolStr::new("b"), Predicate::True),

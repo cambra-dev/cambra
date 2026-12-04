@@ -195,6 +195,7 @@ impl CartesianIteration {
             .map(|side| (side.name.clone(), side.extent.clone()))
             .collect();
         let mut arms = Vec::new();
+        let region = region.expanded_record();
         terms(&region, &mut arms);
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
@@ -240,7 +241,8 @@ impl CartesianIteration {
             .map(|s| (s.name.clone(), s.extent.clone()))
             .collect();
         let mut freed: Vec<Predicate> = self.sides.iter().map(|_| Predicate::False).collect();
-        let arms = match &released {
+        let released = released.expanded_record();
+        let arms = match released.as_ref() {
             Predicate::Or(arms) => arms.as_slice(),
             one => std::slice::from_ref(one),
         };
@@ -298,7 +300,7 @@ impl CartesianIteration {
                 (side.name.clone(), domain_predicate.clone())
             })
             .collect();
-        Predicate::Record(decided)
+        Predicate::record(decided)
     }
 
     fn offer(&self, guard: TileGuard, tiling: &Tiling, obsolete: &TileGuard) -> Tile {
@@ -354,7 +356,7 @@ mod tests {
         Predicate::at_or_below(Value::UInt(last))
     }
     fn product(a: Predicate, b: Predicate) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
             ("a".into(), a),
             ("b".into(), b),
         ]))))
@@ -533,7 +535,7 @@ mod tests {
         );
         assert_eq!(rows(&mut *p), 8);
         p.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("a".into(), prefix(0)),
                 ("b".into(), Predicate::True),
                 ("c".into(), Predicate::True),
@@ -572,7 +574,7 @@ mod tests {
         let mut p = head(nested, Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 8);
         p.release(product(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("x".into(), prefix(0)),
                 ("y".into(), Predicate::True),
             ])),

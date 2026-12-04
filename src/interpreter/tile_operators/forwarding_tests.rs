@@ -740,7 +740,7 @@ fn uncurry_at_the_outermost_level_restates_outer_keys_as_the_pairs_they_head() {
     let Projection::Keys { keys: outer, .. } = region() else {
         unreachable!("the region names keys")
     };
-    let pairs = Projection::admitting(Predicate::Record(HashMap::from([
+    let pairs = Projection::admitting(Predicate::record(HashMap::from([
         (crate::interpreter::tuple_field(0), outer),
         (crate::interpreter::tuple_field(1), Predicate::True),
     ])));
@@ -832,7 +832,7 @@ fn permute_record_domain() -> Built {
 
 /// Tuple keys named field by field: field `i` admits the key `fields[i]`.
 fn tuple_keys(fields: &[Predicate]) -> Predicate {
-    Predicate::Record(
+    Predicate::record(
         fields
             .iter()
             .enumerate()
