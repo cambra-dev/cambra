@@ -2057,20 +2057,23 @@ impl Tile {
         if domain.len() <= row {
             return None;
         }
-        // Only this row's group is gathered, and only its path is read, so taking every row's
-        // group out in turn costs the level once rather than once per row.
-        let mut group = codomain.select_rows(&[row]);
-        // The group is a collection in its own right, so its completeness is stated over its
-        // own paths ([`Predicate::within`]). A key some level above calls complete is
-        // complete at every depth beneath it, and the group taken out on its own has no
-        // level above to read that from, so it says so itself.
         let path = self.path_to(enclosing, row);
-        let row_complete = self.completion_at(enclosing).contains_path(&path);
-        group.map_level_predicates(&mut |depth, pred| match row_complete {
-            true => Predicate::True,
-            false => pred.within(&path, depth),
+        let complete = self.completion_at(enclosing).contains_path(&path);
+        Some(Cow::Owned(codomain.group_under(row, &path, complete)))
+    }
+
+    /// Extract one row from this codomain and restate its level predicates relative to
+    /// the parent path. A complete parent closes every level in its group.
+    pub(crate) fn group_under(&self, row: usize, parent: &[Value], parent_complete: bool) -> Tile {
+        let mut group = self.select_rows(&[row]);
+        group.map_level_predicates(&mut |depth, pred| {
+            if parent_complete {
+                Predicate::True
+            } else {
+                pred.within(parent, depth)
+            }
         });
-        Some(Cow::Owned(group))
+        group
     }
 
     /// The key path of key `index` of `level`, outermost key first: the path
