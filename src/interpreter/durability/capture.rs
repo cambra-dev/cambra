@@ -1121,14 +1121,13 @@ mod tests {
     use crate::interpreter::dispatcher::BreakerHandle;
     use crate::interpreter::durability::gate::ReleaseGate;
     use crate::interpreter::durability::{CheckpointCommitter, identity_of};
-    use crate::interpreter::tile_operators::checkpoint::KeyChanges;
     use crate::interpreter::tile_operators::checkpoint::{decode, decode_key, encode, encode_key};
     use crate::interpreter::tile_operators::test_helpers::two_levels_of_ints;
     use crate::interpreter::tile_operators::{
         Breaker, BreakingProducer, Checkpointed, InputId, ProducerBase, Store, StoreCell,
         TileProducer, impl_producer_base, share_breaker,
     };
-    use crate::interpreter::tile_operators::{Changes, KeyedParts, Part};
+    use crate::interpreter::tile_operators::{Changes, KeyChanges, KeyedParts, Part};
     use crate::interpreter::{Tile, TileGuard, Tiling};
 
     /// A breaker whose state is one number, which the test changes while it holds the breaker,
