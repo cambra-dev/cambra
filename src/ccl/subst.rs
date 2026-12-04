@@ -2220,21 +2220,11 @@ impl Subst {
             // renamed exactly like a Feed target (a discharge to a
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
-            MutWrite {
-                name_occurrence,
-                name,
-                key,
-                value,
-            } => {
-                let key = key.as_ref().map(|k| Box::new(self.apply_expr_in(vars, k)));
-                let (name, value) = self.apply_place_use(vars, name, value);
-                MutWrite {
-                    name_occurrence: name_occurrence.copied(self.ids),
-                    name,
-                    key,
-                    value,
-                }
-            }
+            MutWrite { place, value } => MutWrite {
+                place: self.apply_place(vars, place),
+                value: Box::new(self.apply_expr_in(vars, value)),
+            },
+            Borrow(place) => Borrow(self.apply_place(vars, place)),
 
             Lambda { params, body } => {
                 // Domain refinements ride each param's *type* (a
@@ -2366,6 +2356,31 @@ impl Subst {
             if let Some(annotation) = &mut target.user_annotation {
                 annotation.ty = self.under_binders_ty(vars, &binder, &annotation.ty);
             }
+        }
+    }
+
+    fn apply_place(
+        &self,
+        vars: &mut dyn Vars,
+        place: &crate::ccl::place::Place,
+    ) -> crate::ccl::place::Place {
+        use crate::ccl::place::{Place, Projection};
+        Place {
+            root: self.place_target(&place.root),
+            occurrence: place.occurrence.copied(self.ids),
+            path: place
+                .path
+                .iter()
+                .map(|step| match step {
+                    Projection::Field { key, occurrence } => Projection::Field {
+                        key: key.clone(),
+                        occurrence: occurrence.copied(self.ids),
+                    },
+                    Projection::Index(key) => {
+                        Projection::Index(Box::new(self.apply_expr_in(vars, key)))
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -6697,9 +6712,7 @@ mod rewrite_tests {
                 value: Box::new(int(1)),
             }),
             TypedExpr::new(TypedExprNode::MutWrite {
-                name_occurrence: Occurrence::mint(),
-                name: Name::raw("h"),
-                key: None,
+                place: crate::ccl::place::Place::whole(Name::raw("h"), Occurrence::mint()),
                 value: Box::new(int(1)),
             }),
             var("h"),

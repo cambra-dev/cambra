@@ -553,7 +553,19 @@ fn hash_payload<'a>(
 ) {
     use TypedExprNode as N;
     match &e.node {
-        N::Borrow(_) => {}
+        N::Borrow(place) | N::MutWrite { place, .. } => {
+            use crate::ccl::place::Projection;
+            place.path.len().hash(h);
+            for step in &place.path {
+                match step {
+                    Projection::Field { key, .. } => {
+                        0u8.hash(h);
+                        key.hash(h);
+                    }
+                    Projection::Index(_) => 1u8.hash(h),
+                }
+            }
+        }
         // The shape — how many generators, and how many guards each holds —
         // plus each generator's binder. The sources, guards and element are
         // children, reached by the scoped fold.
@@ -604,8 +616,7 @@ fn hash_payload<'a>(
         | N::DisjointJoin(_)
         | N::Realized { .. }
         | N::Feed { .. }
-        | N::Define { .. }
-        | N::MutWrite { .. } => {}
+        | N::Define { .. } => {}
 
         // The cast's `target` is hashed in full, which includes any
         // domain-refinement predicate — a load-bearing term (a comprehension's

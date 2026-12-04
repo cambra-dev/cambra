@@ -1466,7 +1466,10 @@ fn first_reached<'a>(
     let read = match &expr.node {
         TypedExprNode::Source(name, _) => return Some((name.clone(), Forbidden::Source)),
         TypedExprNode::Var(name)
-        | TypedExprNode::MutWrite { name, .. }
+        | TypedExprNode::MutWrite {
+            place: crate::ccl::place::Place { root: name, .. },
+            ..
+        }
         | TypedExprNode::Feed { name, .. }
         | TypedExprNode::Define { name, .. } => Some(name),
         _ => None,

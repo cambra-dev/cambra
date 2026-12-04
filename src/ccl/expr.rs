@@ -6,6 +6,7 @@
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
 use crate::ccl::provenance::NodeId;
 use smol_str::SmolStr;
 
@@ -480,7 +481,7 @@ impl std::fmt::Debug for CallObligation {
 #[derive(Debug, PartialEq)]
 pub enum TypedExprNode {
     /// A call argument that lends a place. Inlining consumes it with its call.
-    Borrow(Box<TypedExpr>),
+    Borrow(Place),
     /// A literal constant.
     Lit(Lit),
 
@@ -1015,20 +1016,9 @@ pub enum TypedExprNode {
     /// Same transient class as [`TypedExprNode::For`] — eliminated by the
     /// unified phase, which threads the write through the letrec recurrence.
     MutWrite {
-        /// The mutable variable being written.
-        name: Name,
-        /// The applied occurrence of `name`, where the write names the variable.
-        name_occurrence: Occurrence,
-        /// The key written, for a write to one key of a mutable collection
-        /// (`m[k] := v`); [`None`] for a whole-variable write (`x := v`).
-        ///
-        /// A scalar mutable variable's key is its variable name, which `name` already
-        /// carries, so the two write forms differ in whether a *second* key sits
-        /// below that one — which is what this option says. The store the write
-        /// eliminates to is keyed either way.
-        key: Option<Box<TypedExpr>>,
-        /// The written value. For a whole-variable write it must be a subtype of
-        /// the variable's type; for a keyed write, of the collection's codomain.
+        /// The place written, with an empty path for an overwrite of the whole variable.
+        place: Place,
+        /// The value written to that place.
         value: Box<TypedExpr>,
     },
 
@@ -1360,6 +1350,8 @@ pub enum OccurrenceOf<'a> {
     Use(&'a Name),
     /// A record literal's label.
     Label(&'a RecordEntry),
+    /// A field named by a place projection.
+    Projection(&'a ProjKey),
     /// A variant constructor's tag.
     Tag {
         tag: &'a Label,
@@ -1679,15 +1671,8 @@ impl Duplicate for TypedExprNode {
                 init: init.copied(ids),
                 body: body.copied(ids),
             },
-            N::MutWrite {
-                name,
-                name_occurrence,
-                key,
-                value,
-            } => N::MutWrite {
-                name: name.clone(),
-                name_occurrence: name_occurrence.copied(ids),
-                key: key.copied(ids),
+            N::MutWrite { place, value } => N::MutWrite {
+                place: place.copied(ids),
                 value: value.copied(ids),
             },
             N::Tuple(es) => N::Tuple(es.copied(ids)),
@@ -2117,10 +2102,12 @@ impl TypedExpr {
 
     /// Construct a whole-variable write, `x := value`.
     pub fn mut_write(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
+        Self::mut_write_place(Place::whole(name, name_occurrence), value)
+    }
+
+    pub fn mut_write_place(place: Place, value: Self) -> Self {
         Self::new(TypedExprNode::MutWrite {
-            name: name.into(),
-            name_occurrence,
-            key: None,
+            place,
             value: Box::new(value),
         })
     }
@@ -2132,12 +2119,13 @@ impl TypedExpr {
         key: Self,
         value: Self,
     ) -> Self {
-        Self::new(TypedExprNode::MutWrite {
-            name: name.into(),
-            name_occurrence,
-            key: Some(Box::new(key)),
-            value: Box::new(value),
-        })
+        Self::mut_write_place(
+            Place {
+                path: vec![crate::ccl::place::Projection::Index(Box::new(key))],
+                ..Place::whole(name, name_occurrence)
+            },
+            value,
+        )
     }
 
     pub fn feed(name: impl Into<Name>, name_occurrence: Occurrence, value: Self) -> Self {
@@ -2533,8 +2521,8 @@ impl TypedExpr {
         ))
     }
 
-    pub fn borrow(place: Self) -> Self {
-        Self::new(TypedExprNode::Borrow(Box::new(place)))
+    pub fn borrow(place: Place) -> Self {
+        Self::new(TypedExprNode::Borrow(place))
     }
 
     /// Construct an n-ary composition expression.
@@ -2810,7 +2798,8 @@ impl TypedExpr {
                 f(left.as_ref());
                 f(right.as_ref());
             }
-            TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Borrow(inner) => f(inner.as_ref()),
+            TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_ref()),
+            TypedExprNode::Borrow(place) => place.indices().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_ref()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_ref()),
             TypedExprNode::Let {
@@ -2890,9 +2879,9 @@ impl TypedExpr {
             // The key is a child like the value: it is an ordinary expression the
             // write evaluates, so every walk has to reach it or its nodes go
             // unvisited by uniquify, substitution, and the provenance fold.
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(k) = key {
-                    f(k.as_ref());
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices() {
+                    f(key);
                 }
                 f(value.as_ref());
             }
@@ -3032,7 +3021,8 @@ impl TypedExpr {
                 f(left.as_mut());
                 f(right.as_mut());
             }
-            TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Borrow(inner) => f(inner.as_mut()),
+            TypedExprNode::UnaryOp(_, inner, _) => f(inner.as_mut()),
+            TypedExprNode::Borrow(place) => place.indices_mut().for_each(f),
             TypedExprNode::Lambda { body, .. } => f(body.as_mut()),
             TypedExprNode::Aggregate { input, .. } => f(input.as_mut()),
             TypedExprNode::Let {
@@ -3109,9 +3099,9 @@ impl TypedExpr {
             TypedExprNode::Feed { value, .. } | TypedExprNode::Define { value, .. } => {
                 f(value.as_mut())
             }
-            TypedExprNode::MutWrite { key, value, .. } => {
-                if let Some(k) = key {
-                    f(k.as_mut());
+            TypedExprNode::MutWrite { place, value } => {
+                for key in place.indices_mut() {
+                    f(key);
                 }
                 f(value.as_mut());
             }
@@ -3229,12 +3219,15 @@ impl TypedExpr {
                 name,
                 name_occurrence,
                 ..
-            }
-            | TypedExprNode::MutWrite {
-                name,
-                name_occurrence,
-                ..
             } => f(name_occurrence, OccurrenceOf::Use(name)),
+            TypedExprNode::MutWrite { place, .. } | TypedExprNode::Borrow(place) => {
+                f(&place.occurrence, OccurrenceOf::Use(&place.root));
+                for step in &place.path {
+                    if let crate::ccl::place::Projection::Field { key, occurrence } = step {
+                        f(occurrence, OccurrenceOf::Projection(key));
+                    }
+                }
+            }
             TypedExprNode::Record(entries) => {
                 for entry in entries {
                     f(&entry.label_occurrence, OccurrenceOf::Label(entry));
@@ -3269,7 +3262,6 @@ impl TypedExpr {
             | TypedExprNode::Comprehension { .. }
             | TypedExprNode::BinOp { .. }
             | TypedExprNode::UnaryOp(..)
-            | TypedExprNode::Borrow(_)
             | TypedExprNode::Lambda { .. }
             | TypedExprNode::Aggregate { .. }
             | TypedExprNode::Let { .. }
