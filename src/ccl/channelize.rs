@@ -3340,18 +3340,29 @@ fn extract_for_defer_impl(
             op,
             right,
             obligation,
-        } => TypedExprNode::BinOp {
-            obligation,
-            left: Box::new(extract_for_defer(*left, cx, feeds, define, in_inner_scope)?),
-            op,
-            right: Box::new(extract_for_defer(
-                *right,
-                cx,
-                feeds,
-                define,
-                in_inner_scope,
-            )?),
-        },
+        } => {
+            // `and` and `or` evaluate their right operand only where the left leaves the result
+            // open. `mut_elim::branch_conditional_effects` makes a right operand that feeds a
+            // branch, so every feed this arm meets is evaluated wherever the operator is.
+            assert!(
+                !crate::ccl::ccl_utils::short_circuits(op) || !feeds_defer(&right, defer_name),
+                "a right operand of `and` or `or` feeds `{defer_name}`; `mut_elim` makes each \
+                 such operand a branch: {}",
+                crate::ccl::symbolic::symbolic(&right)
+            );
+            TypedExprNode::BinOp {
+                obligation,
+                left: Box::new(extract_for_defer(*left, cx, feeds, define, in_inner_scope)?),
+                op,
+                right: Box::new(extract_for_defer(
+                    *right,
+                    cx,
+                    feeds,
+                    define,
+                    in_inner_scope,
+                )?),
+            }
+        }
         TypedExprNode::UnaryOp(op, inner, obligation) => TypedExprNode::UnaryOp(
             op,
             Box::new(extract_for_defer(
@@ -3767,6 +3778,30 @@ fn extract_for_defer_impl(
             // For arms with feeds where the feed value references arm-local
             // bindings, the Record wrap inside the arm keeps those bindings
             // in scope at the publication site.
+            //
+            // A `Case` evaluates its scrutinee, or its first guard where it has none, wherever
+            // the `Case` is evaluated, so a feed there contributes as a feed beside the `Case`
+            // does. A later guard is tried only where every guard before it failed, and
+            // `mut_elim::branch_conditional_effects` makes each later guard that feeds the first
+            // guard of a `Case` of its own.
+            let scrutinee = scrutinee
+                .map(|s| extract_for_defer(*s, cx, feeds, define, in_inner_scope).map(Box::new))
+                .transpose()?;
+            let mut branches = branches;
+            let unconditional_guards = usize::from(scrutinee.is_none()).min(branches.len());
+            for b in &mut branches[..unconditional_guards] {
+                let guard = std::mem::take(&mut b.guard);
+                b.guard = extract_for_defer(guard, cx, feeds, define, in_inner_scope)?;
+            }
+            for b in &branches[unconditional_guards..] {
+                assert!(
+                    !feeds_defer(&b.guard, defer_name),
+                    "a guard that a `Case` does not try wherever it is evaluated feeds \
+                     `{defer_name}`; `mut_elim` makes each such guard the first of a `Case` of \
+                     its own: {}",
+                    crate::ccl::symbolic::symbolic(&b.guard)
+                );
+            }
             let mut per_branch: Vec<(Option<Pattern>, Expr, Vec<Contribution>, Expr)> =
                 Vec::with_capacity(branches.len());
             let mut any_feed = false;

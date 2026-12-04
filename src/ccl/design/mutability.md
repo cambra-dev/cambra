@@ -871,14 +871,23 @@ Input: a typed, inlined, surface-CCL tree. Output: pure CCL (`let`/`letrec` alge
    its value is `unit`). A slot evaluated before its node that A-normalization leaves unnamed (a
    mutable variable's initial value, a loop's source, a write's or feed's value, a `Case`'s
    scrutinee or first guard) is bound ahead of the node when it writes, and its writes lift from
-   there. A writer in an operand never arises: inlining keeps a definiens that writes a variable
-   it does not declare bound where A-normalization put it (`writes_a_variable_bound_outside`).
+   there. A write or feed that a condition performs on only some paths is first made a branch's
+   (`branch_conditional_effects`). A right operand of `and` or `or` that writes or feeds becomes
+   the conditional the operator denotes: `𝑎 and 𝑏` is `Case[𝑎 → 𝑏; true → false]`, and `𝑎 or 𝑏` is
+   `Case[𝑎 → true; true → 𝑏]`. An `if` chain splits ahead of a later guard that writes or feeds.
+   With `𝑔₂` writing, `Case[𝑔₁ → 𝑏₁; 𝑔₂ → 𝑏₂; true → 𝑏₃]` becomes
+   `Case[𝑔₁ → 𝑏₁; true → Case[𝑔₂ → 𝑏₂; true → 𝑏₃]]`, and `𝑔₂` is then the first guard of the inner
+   `Case`. A write or feed in any other operand never arises: inlining keeps a definiens that
+   writes or feeds a place it does not declare bound where A-normalization put it
+   (`writes_or_feeds_a_place_bound_outside`).
    Inside a for-loop body a `Feed` counts as a write does, because the loop's chain reads each feed
    as a tap on its path: a function that feeds and returns a value, inlined into a binding
    (`y = f(i)`), has its feed lifted onto the body's spine. Outside a loop, `channelize` collects a
-   feed wherever it sits. A write left off a spine after normalization is a compiler bug, and the
-   phase panics on it (`assert_writes_on_spines`), so downstream collection and read-your-writes
-   rewriting see only on-spine writes, and only on-spine feeds in a loop body.
+   feed wherever it sits: one in a `Case`'s scrutinee or first guard contributes as one beside the
+   `Case` does, and one in a branch contributes under that branch's guard. A write left off a
+   spine after normalization is a compiler bug, and the phase panics on it
+   (`assert_writes_on_spines`), so downstream collection and read-your-writes rewriting see only
+   on-spine writes, and only on-spine feeds in a loop body.
 1. **Collects** the `Mut` introductions and each variable's writing sites (loops, `with begin():`
    blocks — post-inline, so writes through `Mut` parameters have landed), and each feed's sites.
 2. **Resolves domains**: an induction variable takes its writing loop's source domain; a `Txn`
