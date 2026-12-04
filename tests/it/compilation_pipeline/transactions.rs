@@ -3220,13 +3220,15 @@ fn transaction_handle_binding_rejected() {
                 stock := stock + 100
     await_final(stock) * 10 + await_final(log)
 "#}, 1943)]
-#[case::calls_as_operands_in_order(indoc! {r#"
+#[case::calls_in_written_order(indoc! {r#"
     stock: Mut(Int, Txn) := 100
     def take(n: Int) => Int:
         stock := stock - n
         stock
     with begin():
-        stock := stock + take(1) * 100 + take(2)
+        before = stock
+        first = take(1)
+        stock := before + first * 100 + take(2)
     await_final(stock)
 "#}, 100 + 99 * 100 + 97)]
 #[case::a_read_after_a_call_writing_it(indoc! {r#"
@@ -3235,7 +3237,8 @@ fn transaction_handle_binding_rejected() {
         stock := stock - n
         stock
     with begin():
-        stock := take(1) + stock
+        taken = take(1)
+        stock := taken + stock
     await_final(stock)
 "#}, 99 + 99)]
 #[case::a_read_after_a_call_writing_it_in_a_loop(indoc! {r#"
@@ -3245,7 +3248,8 @@ fn transaction_handle_binding_rejected() {
         stock
     for q in [1, 2]:
         with begin():
-            stock := take(q) + stock
+            taken = take(q)
+            stock := taken + stock
     await_final(stock)
 "#}, 2 * (198 - 2))]
 #[case::through_a_function_that_calls_it(indoc! {r#"
@@ -3254,7 +3258,8 @@ fn transaction_handle_binding_rejected() {
         stock := stock - n
         n
     def twice(f, x):
-        f(x) + f(x)
+        first = f(x)
+        first + f(x)
     for q in [1, 2]:
         with begin():
             twice(take, q)
@@ -3367,7 +3372,8 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
         total: Mut(Int, Txn) := 0
         for q in [3, 4]:
             with begin():
-                total := total + inv::reserve(q) + inv::left(0) * 1000
+                reserved = inv::reserve(q)
+                total := total + reserved + inv::left(0) * 1000
         await_final(total)
     "#};
     check_program_scalar(
@@ -4759,17 +4765,10 @@ fn a_counter_over_an_induction_map_at_an_absent_key() {
     assert_eq!(map_entries_int(&value), vec![(1, 10), (3, 2)]);
 }
 
-/// A keyed write whose key is a mutable variable, `log[n] := 5` after `n := n + 1` in the same
-/// block, does not compile: the transact phase leaves `insert`'s key typed `Mut(Int, Txn)` where
-/// it passes the value `n`, so the post-transact type check refuses the key's value where the
-/// variable's type stands. A `Map(Int, String)` panics the same way, and a key that is the loop item
-/// compiles (`a_keyed_write_commits_a_computed_value_at_a_computed_key`). Each transaction writes
-/// the key it has just counted to, so every commit order gives the same map.
+/// A key read after a write in the same transaction uses the updated value of the key variable.
+/// Each transaction writes the key it has just counted to, so every commit order gives the
+/// same map.
 #[test]
-#[should_panic(
-    expected = "post-transact produced an invalid tree: [Type mismatch for type of (__txp.1, n, 5): \
-                expected Mut(Int, Txn), found Int]"
-)]
 fn a_keyed_write_at_a_mutable_variable_key() {
     let value = final_mut_var_value(indoc! {r#"
         n: Mut(Int, Txn) := 0

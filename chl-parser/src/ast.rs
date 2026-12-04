@@ -945,10 +945,7 @@ pub enum BindingTransparency {
 /// The left-hand side of an assignment, augmented assignment, defer-define,
 /// for-loop, or comprehension `for` clause — i.e. anywhere CHL binds names.
 ///
-/// Restricted to bare names, (possibly-nested) tuple patterns, and a subscript.
-/// Attribute targets (`obj.f = ...`) are not part of CHL today; if added later
-/// they would extend this enum rather than reopening the `target: Expr` escape
-/// hatch the previous AST allowed.
+/// A target either binds a pattern or writes an existing place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AssignTarget {
     /// A bare identifier: `x = ...`.
@@ -956,24 +953,8 @@ pub enum AssignTarget {
 
     /// A tuple destructuring pattern: `(a, b), c = ...`. May nest.
     Tuple(Vec<Spanned<AssignTarget>>),
-    /// One key of a `Map`: `m[k] := v`.
-    ///
-    /// Not a binding position, unlike the other two: the collection is not being
-    /// bound, one of its keys is being written. Only `:=` accepts it, a keyed write
-    /// being a write to a mutable collection (`src/ccl/design/mutability.md`,
-    /// "Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`"); every other
-    /// statement form rejects it at lowering, where the message can name the binder
-    /// the form wanted. The proven spelling `m[k]! := v` is refused earlier, in
-    /// [`expr_to_assign_target`](crate::parser), because it is not a
-    /// target this enum can hold rather than a target used in the wrong statement.
-    ///
-    /// The target is an arbitrary expression rather than a name so that a write
-    /// through a path (`a.b[k] := v`) has somewhere to land; lowering accepts only
-    /// the shapes it can resolve a mutable variable from.
-    Subscript {
-        target: Box<Spanned<Expr>>,
-        index: Box<Spanned<Expr>>,
-    },
+    /// A field or indexed path from an existing place. It binds no name.
+    Projected(Box<Spanned<Expr>>),
     /// A variable of another module or run, `c::count := v`
     /// (`docs/chl-spec.md`, "9.6 Qualified references").
     Qualified(QualifiedName),
@@ -985,7 +966,7 @@ pub enum AssignTarget {
 impl AssignTarget {
     /// The names the target binds, in the order written: a name, each name a tuple
     /// pattern's components bind, and each binder of a constructor pattern. The wildcard
-    /// `_`, a keyed write and another module's variable bind none.
+    /// `_`, a projected write and another module's variable bind none.
     pub fn bound_names(&self) -> Vec<&SmolStr> {
         let mut names = Vec::new();
         self.collect_bound_names(&mut names);
@@ -1006,7 +987,7 @@ impl AssignTarget {
                     .flatten()
                     .filter_map(|binder| binder.node.as_ref()),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
 }
@@ -1346,6 +1327,17 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The root of a name-rooted field or index path, if this expression is one.
+    pub fn place_root_name(&self) -> Option<&str> {
+        match self {
+            Expr::Name(name) => Some(name.as_str()),
+            Expr::Attribute { target, .. } | Expr::Subscript { target, .. } => {
+                target.node.place_root_name()
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this expression in type position reads as variant **arms**: a
     /// backticked tag, or a `|`-chain whose every leaf is one.
     ///
