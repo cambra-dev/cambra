@@ -146,7 +146,13 @@ iteration at a time in any order is written inside `with concurrency::limit(1):`
 - **Any other block takes the `Concurrency` of the block around it.** A loop body and the branches
   of an `if` or a `match` take it.
 
-**[Open]** — whether a run can give a module's top level `sequential`, as a script may need.
+**[Tentative]** **A module whose top level requires `InOrder` is a script.** Its top level is
+`sequential`, because where an `InOrder` holds, `Concurrency` is `sequential`. The module states the
+requirement. It is not inferred, because it changes the top level's `Concurrency`, as
+`requires Concurrency` changes a function body's. A command that runs a script once, such as
+`cambra exec` (a placeholder), gives its top level `sequential`, a new `InOrder` and `Temporal`
+([Anchors](#anchors)). It refuses a module that does not require `InOrder`. `cambra run` gives a
+module's top level `concurrent` and no `InOrder`, so it refuses a script.
 
 #### Which functions require `InOrder`
 
@@ -154,7 +160,7 @@ iteration at a time in any order is written inside `with concurrency::limit(1):`
 
 - **`InOrder` is a capability.** `with concurrency::sequential():` and `with external::begin():`
   supply a new one to their bodies. `with concurrency::unlimited():` removes it from its body, and
-  the run supplies none to a module's top level.
+  `cambra run` supplies none to a module's top level.
 - **`requires InOrder` marks a function as meant to be called from a sequential context.** It is
   part of the function's contract, chosen by its author. Neither `AffectWorld` nor `ObserveWorld`
   implies it.
@@ -281,8 +287,8 @@ one function, such as `handle(order)`, needs no block, because a function body s
 **[Decided]** These follow from `|`, from the places that give `concurrent`, and from what
 `with concurrency::unlimited():` removes ([The context model](#the-context-model)).
 
-- **A concurrent context holds no `InOrder`.** The run supplies none to a module's top level, and
-  `with concurrency::unlimited():` removes it from its body.
+- **A concurrent context holds no `InOrder`.** `cambra run` supplies none to a module's top level,
+  and `with concurrency::unlimited():` removes it from its body.
 - **`with concurrency::unlimited():` keeps every capability that it does not remove,** such as
   `Transaction`, `Temporal` and `ReadLock(𝑙)`.
 - **A call to a function is one statement, whatever its body holds.** The body has a context of its
@@ -875,8 +881,8 @@ Two requests run their read and write of the configuration one at a time, so no 
 
 1. **Spelling.** The blocks keep `with`, and `concurrency`, `txn` and `external` are modules. The
    name `begin` is open.
-2. **Running a module.** Which `Concurrency` a run gives a module's top level, such as `sequential`
-   for a script, which commands supply `Temporal`, and whether `cambra exec` is one.
+2. **Running a module.** How a module states `requires InOrder`, which commands supply `Temporal`,
+   and the name of the command that runs a script.
 3. **The std audit.** Which std APIs require `InOrder`, starting from the table under
    [Which functions require `InOrder`](#which-functions-require-inorder).
 4. **`try` and `try:`.** One of the two needs another spelling.
