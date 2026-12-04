@@ -3,7 +3,7 @@
 # Shows: records, variant tags, `map`, an `Option` lookup, a nominal type with a method, a refined
 # parameter, a join, `groupby` and a generator.
 #
-# Result: (by_customer: Function [ "ada" -> 1215, "bo" -> 1500, "cy" -> 0 ], largest: 1500)
+# Result: (by_customer: Function [ "ada": 1215, "bo": 1500, "cy": 0 ], largest: 1500)
 
 # A record value is `(field=value)`. Braces are type syntax only: `{name: String}` is the type of
 # `(name="ada")`. A tag (`gold) is a variant arm; it needs no declaration.
@@ -21,7 +21,7 @@ orders = [
 ]
 
 # A list of pairs is still a list: `map(…)` re-keys it by each pair's first component.
-prices = map(["pen" -> 150, "ink" -> 900])
+prices = map(["pen": 150, "ink": 900])
 
 # A nominal type. `type N = R` declares one constructor, `N::new(r)`, and `n.extract()`.
 # `type Shape:` with one constructor per line declares several. A value of either is matched with

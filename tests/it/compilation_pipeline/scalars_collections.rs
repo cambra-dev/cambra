@@ -305,6 +305,14 @@ fn an_unannotated_empty_map_is_rejected(#[case] code: &str) {
     check_compile_error(code, "Nothing determines the type of this expression");
 }
 
+#[rstest]
+#[case::entries("[1: 10, 1: 20]")]
+#[case::comprehension("[1: v for v in [10, 20]]")]
+#[case::tuples("[(1, 10), (1, 20)]")]
+fn an_entry_list_preserves_repeated_keys(#[case] entries: &str) {
+    check_scalar(&format!("sum([v for k, v in {entries}])"), Value::Int(30));
+}
+
 // A map's entry is a key and a value, so an entry of any other width is refused rather than
 // read for its first two components.
 #[rstest]
@@ -1150,7 +1158,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
 #[case(
     indoc! {"
         out: Feed(_)
-        for k -> v in [(1, 10), (2, 20)]:
+        for k, v in [(1, 10), (2, 20)]:
             out << k + v
         sum(out)
     "},
@@ -1187,10 +1195,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
     Value::Int(133)
 )]
 #[case("sum([a * b for (a, b) in [(1, 10), (2, 20)]])", Value::Int(50))]
-#[case(
-    "sum([k + v for k -> v in [(1, 10), (2, 20)] if k > 1])",
-    Value::Int(22)
-)]
+#[case("sum([k + v for k, v in [(1, 10), (2, 20)] if k > 1])", Value::Int(22))]
 #[case("sum([a * b for a, b in [(1, 10), (2, 20)]])", Value::Int(50))]
 #[case("sum([1 for _ in [7, 8, 9]])", Value::Int(3))]
 // A later generator rebinding a pattern's name shadows it there.

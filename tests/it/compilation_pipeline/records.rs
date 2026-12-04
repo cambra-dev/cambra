@@ -580,7 +580,7 @@ fn test_computed_collection_component(#[case] code: &str, #[case] expected: Valu
 /// collection, so it tiles as two levels, and the component keeps both.
 ///
 /// Held rather than read back: reading a partition's entries takes
-/// `for k -> v in g`, which this version does not lower. What is pinned is that
+/// `for k, v in g`, which this version does not lower. What is pinned is that
 /// holding one compiles and leaves its siblings readable, bound by a `let` or not.
 #[rstest]
 #[timeout(Duration::from_secs(10))]

@@ -303,7 +303,7 @@ fn a_parameter_list_is_not_a_tuple(#[case] code: &str, #[case] expected: Value) 
     f((1, 2))
 "}, "annotated as {Int, Int} => Int, but inferred as (Int, Int) => Int")]
 #[case::a_list_keying_a_collection(indoc! {"
-    m: (Int, Int) |=> Int = [(1, 2) -> 3]
+    m: (Int, Int) |=> Int = [(1, 2): 3]
     1
 "}, "a collection is keyed by one value, not a parameter list")]
 fn a_call_passes_its_function_s_parameter_list(#[case] code: &str, #[case] needle: &str) {
@@ -934,14 +934,14 @@ fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
             yield hx * 3
     out = test_sink()
     out << sum([x for x in [1, 4, 7] if max(triples([1, 2])) > x + 1])
-"#}, "[() -> 5]")]
+"#}, "[(): 5]")]
 #[case::in_a_key(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
             yield hx * 3
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> max(triples([1, 2])) // e)])
-"#}, "[() -> 4]")]
+"#}, "[(): 4]")]
 #[case::in_a_key_under_a_loop(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
@@ -1171,7 +1171,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[2, 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]]"
+    "[(): [[2, 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]]"
 )]
 #[case::filtered(
     indoc! {r#"
@@ -1179,7 +1179,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g if z > 1]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 4], [2 -> 6, 3 -> 8, 4 -> 10], [5 -> 12, 6 -> 14, 7 -> 16]]]"
+    "[(): [[1: 4], [2: 6, 3: 8, 4: 10], [5: 12, 6: 14, 7: 16]]]"
 )]
 #[case::through_a_binding(
     indoc! {r#"
@@ -1188,7 +1188,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [sum([y for y in h if y > x]) for x in h]
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[1 -> 0], [2 -> 9, 3 -> 5, 4 -> 0], [5 -> 15, 6 -> 8, 7 -> 0]]]"
+    "[(): [[1: 0], [2: 9, 3: 5, 4: 0], [5: 15, 6: 8, 7: 0]]]"
 )]
 #[case::with_a_second_argument(
     indoc! {r#"
@@ -1196,7 +1196,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z for z in g if z > t]
     "#},
     r"[above(g, 2) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [[], [2 -> 3, 3 -> 4, 4 -> 5], [5 -> 6, 6 -> 7, 7 -> 8]]]"
+    "[(): [[], [2: 3, 3: 4, 4: 5], [5: 6, 6: 7, 7: 8]]]"
 )]
 #[case::calling_another_definition(
     indoc! {r#"
@@ -1206,7 +1206,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             sum(small(g))
     "#},
     r"[big(g) for g in groupby([1, 2, 3, 4, 5, 6, 7, 8], \e -> e // 3)]",
-    "[() -> [3, 15, 24]]"
+    "[(): [3, 15, 24]]"
 )]
 #[case::used_twice(
     indoc! {r#"
@@ -1214,7 +1214,7 @@ fn a_generalized_sibling_shares_a_monomorphic_binding(#[case] code: &str) {
             [z * 2 for z in g]
     "#},
     r"[(big(g), big(g)) for g in groupby([1, 2, 3, 4], \e -> e // 3)]",
-    "[() -> [(_0: [2, 4], _1: [2, 4]), (_0: [2 -> 6, 3 -> 8], _1: [2 -> 6, 3 -> 8])]]"
+    "[(): [(_0: [2, 4], _1: [2, 4]), (_0: [2: 6, 3: 8], _1: [2: 6, 3: 8])]]"
 )]
 fn a_definition_applied_to_each_group(
     #[case] definitions: &str,

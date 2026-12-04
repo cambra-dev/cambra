@@ -252,12 +252,6 @@ assignments are the four above.
 `\` introduces a lambda binder and `->` separates it from the body —
 `\x -> body` (§3.10).
 
-`->` is also the **pair arrow**: `a -> b` is the two-tuple `(a, b)`
-([2.4 Atoms](#24-atoms)), which makes a map literal the list of entry pairs
-`[k -> v, …]` and a map comprehension `[k -> v for …]`. A lambda's `->` closes
-its binder list before the pair arrow is reached, so `\x -> x -> 1` is a lambda
-whose body is a pair ([2.3 Expression precedence](#23-expression-precedence)).
-
 `=>` is the function-type arrow. It separates a `def`'s parameter list
 from its return-type annotation — `def f(x: Int) => Int:` (§4.1), which
 type inference checks against the body's value. It is also a general type
@@ -368,9 +362,8 @@ block_value     ::= if_stmt | match_stmt | try_stmt | with_stmt
 
 aug_op          ::= "+=" | "-=" | "*=" | "//="
 
-assign_target   ::= pair_target
-                 |  pair_target ( "," pair_target )+ [ "," ]
-pair_target     ::= target_atom [ "->" target_atom ]      -- a pair: the two-tuple (k, v)
+assign_target   ::= target_atom
+                 |  target_atom ( "," target_atom )+ [ "," ]
 target_atom     ::= ident                          -- `_` binds nothing
                  |  "(" assign_target ( "," assign_target )* [ "," ] ")"
                  |  type_path "::" ident [ "(" ident ( "," ident )* [ "," ] ")" ]  -- constructor
@@ -463,22 +456,21 @@ noted:
 | 1 | `\x -> …` (lambda), `yield` | prefix forms; non-associative |
 | 2 | `=>`, `\|=>` | function type and data-function type; *right*-associative — the codomain is the whole expression to its right ([1.8 Operators and punctuation](#18-operators-and-punctuation)) |
 | 3 | `<<` | feed operator (right-associative is not meaningful — see [3.7 Feed operator `<<`](#37-feed-operator-)) |
-| 4 | `->` | pair; non-associative — `a -> b -> c` is a parse error. The value admits a lambda, the key does not ([2.4 Atoms](#24-atoms)) |
-| 5 | `e₁ if cond else e₂` | ternary; *right*-associative |
-| 6 | `or` | short-circuit; n-ary flattening |
-| 7 | `and` | short-circuit; n-ary flattening |
-| 8 | `not` | prefix |
-| 9 | `==` `!=` `<` `<=` `>` `>=`, and `in` `not in` (**[Decided]**) | chained, *not* left-fold (see [3.4 Comparisons](#34-comparisons)); `in` and `not in` do not chain ([Membership expressions](#membership-expressions-decided)) |
-| 10 | `\|` | logical or |
-| 11 | `^` | logical xor |
-| 12 | `&` | logical and |
-| 13 | `++` | collection union |
-| 14 | `+` `-` | additive |
-| 15 | `*` `//` | multiplicative |
-| 16 | unary `-` | prefix |
-| 17 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 16 rather than sitting under it — see below |
-| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
-| 19 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
+| 4 | `e₁ if cond else e₂` | ternary; *right*-associative |
+| 5 | `or` | short-circuit; n-ary flattening |
+| 6 | `and` | short-circuit; n-ary flattening |
+| 7 | `not` | prefix |
+| 8 | `==` `!=` `<` `<=` `>` `>=`, and `in` `not in` (**[Decided]**) | chained, *not* left-fold (see [3.4 Comparisons](#34-comparisons)); `in` and `not in` do not chain ([Membership expressions](#membership-expressions-decided)) |
+| 9 | `\|` | logical or |
+| 10 | `^` | logical xor |
+| 11 | `&` | logical and |
+| 12 | `++` | collection union |
+| 13 | `+` `-` | additive |
+| 14 | `*` `//` | multiplicative |
+| 15 | unary `-` | prefix |
+| 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
+| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
+| 18 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
 its right, which is why one level cannot place it: `-2 ** 2` is `-(2 ** 2)`,
@@ -492,7 +484,7 @@ the other way — `(2 ** 3) ** 2` — compiles, the grouping being what the
 rejection is about rather than the associativity.
 
 ```ebnf
-expression ::= lambda_expr | yield_expr | fun_type | feed_expr | pair
+expression ::= lambda_expr | yield_expr | fun_type | feed_expr
              | ternary | bool_or | bool_and | bool_not
              | comparison | log_or | log_xor | log_and | collection_union
              | sum_expr | product | unary | power | postfix | atom
@@ -517,14 +509,17 @@ atom ::= literal
        | "(" expression "," ")"              -- one-tuple
        | "(" expression ( "," expression )+ [ "," ] ")"   -- tuple
        | "(" record_field ( "," record_field )* [ "," ] ")"   -- record value
-       | "[" [ expression ( "," expression )* [ "," ] ] "]"   -- list
-       | "[" expression comp_for ( comp_for | comp_if )* "]"  -- collection comprehension
+       | "[" [ bracketed_expression ( "," bracketed_expression )* [ "," ] ] "]"  -- list
+       | "[" bracketed_expression comp_for ( comp_for | comp_if )* "]"  -- comprehension
+       | "[" entry ( "," entry )* [ "," ] "]"  -- entry list
+       | "[" entry comp_for ( comp_for | comp_if )* "]"  -- entry comprehension
        | "(" expression comp_for ( comp_for | comp_if )* ")"  -- collection comprehension (paren form)
        | "{" typed_ident ( "," typed_ident )* [ "," ] "}"   -- record type (§6.1)
        | "{" expression "," "}"                           -- one-tuple type (§6.1)
        | "{" expression ( "," expression )+ [ "," ] "}"   -- tuple type (§6.1)
        | "{" "}"                                          -- unit type (§6.6)
 
+entry        ::= expression ":" bracketed_expression
 record_field ::= ident "=" expression
 typed_ident  ::= ident ":" expression
 comp_for     ::= "for" assign_target "in" expression
@@ -536,24 +531,20 @@ A record **value** is a parenthesised list of `name=value` fields:
 shared with tuples — `(1, 2)` is a tuple, `(x=1, y=2)` a record, `(e)` a
 parenthesised `e`, `(e,)` a one-tuple.
 
-**The pair arrow builds a two-tuple.** `a -> b` is `(a, b)` — one value with two
-spellings — so a map literal `[k -> v, …]` is a list of entry pairs, a map
-comprehension `[k -> v for …]` a comprehension of them
-([3.12 Comprehensions](#312-comprehensions)), and `for k -> v in m` a tuple
-binder ([4.6 `for` — iteration](#46-for--iteration)). Reading such a list as a
-`Map` is a separate step. The explicit constructor `map([…])` performs it today;
-the annotation and usage routes are **[Decided]** and unimplemented
-([3.11 List, tuple, record literals](#311-list-tuple-record-literals)).
-
-The value operand admits a lambda where the key does not, so `["inc" -> \x -> x + 1]`
-is a map of functions. A lambda on the key side would take the pair's own `->` as
-its binder terminator.
+An entry list `[k: v, …]` and an entry comprehension `[k: v for …]` are bracketed collection
+forms. Every item in an entry list has a key and a value separated by `:`. An ordinary list
+contains expressions, including tuple expressions `(k, v)`, and cannot mix them with entries.
+An entry list denotes a positional list of pairs; repeated keys are allowed. An entry
+comprehension yields pairs over its sources' domains. Its value can be a lambda or a one-line
+`match`; a one-line `match` used as a key needs parentheses. `map([…])` constructs a map from
+the pairs. Outside the entry forms, `:` is not pair syntax.
+See [Keyed constructors](#keyed-constructors).
 
 A `{...}` literal is **type** syntax (§6.1), never a term-level value: bare
 identifier keys with `:` make a record type (`{x: T, y: U}`) and a colon-free
 list makes a tuple type (`{T, U}`). A `{...}` in value position is a lowering
-error pointing at the `(…)` form. (Finite maps are a collection, written
-`[k -> v, …]` — §6.3 — not a brace form.)
+error pointing at the `(…)` form. (A finite map is constructed with
+`map([k: v, …])` — §6.3 — not a brace form.)
 
 **Braces in type position are always a product or a sum, never grouping.** Two
 consequences, both enforced:
@@ -624,30 +615,12 @@ payload's whenever the payload has any, and the tag's when it does not.
 > | Delimiter | Role | Examples |
 > | --- | --- | --- |
 > | `( … )` | product **terms** | tuple `(1, 2, 3)`, record `(f1=1, f2=2)` |
-> | `[ … ]` | **collections** — definition *and* lookup | list `[1, 2, 3]`, map `[k -> v, …]`, indexing `counts[word]`, `xs[0]` |
+> | `[ … ]` | **collections** — definition *and* lookup | list `[1, 2, 3]`, entry list `[k: v, …]`, indexing `counts[word]`, `xs[0]` |
 > | `{ … }` | structural **types** | tuple type `{T, U}`, record type `{f: T}`, variant type ``{ `some{T} \| `none }``, refinement `{T where _ > 0}` |
 >
-> Under that scheme `{…}` never appears at the term level: record values are
-> written `(name=e, …)`, and finite maps are collection literals
-> `[k -> v, …]`.
->
-> Map entries use `->`, not `=`, so a map literal is a collection of entry
-> pairs, matching the collections-are-functions model (§6.3). It also keeps the two
-> operators' binding disciplines distinct: the left of `=` is always a
-> *definition target* (a name, a record field label, a collection
-> point `c[i]`), while the left of `->` is an *evaluated key
-> expression*. And it removes a one-character trap: `[x = 5]` (map)
-> vs `[x == 5]` (one-element list of `Bool`). Three earlier sketches
-> are superseded: map entries as `[k: v, …]` (`:` is settling on
-> annotation/type duty), as `[k=v, …]` (which read as keyword
-> arguments), and Unicode `[k ↦ v, …]` (CHL is ASCII-only —
-> [1.8 Operators and punctuation](#18-operators-and-punctuation)). An *empty* map is `empty_map()`
-> ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)), which the `[k -> v, …]`
-> form has no way to write: with no entry there is no key to read a type
-> off. The record-syntax / call-argument interaction is
-> resolved by the functions-take-one-product-argument direction
-> (§3.8): `f(x=1)` *is* `f` applied to a record — keyword arguments
-> and record arguments are the same thing.
+> Record values use `(name=e, …)`. Entry lists use `[k: v, …]`, where `k` is an evaluated key.
+> `empty_map()` supplies an empty map whose key type comes from context.
+> See [3.11 List, tuple, record literals](#311-list-tuple-record-literals).
 
 ---
 
@@ -986,15 +959,14 @@ the first form expects.
 | `a if k in s else b` | `a if (k in s) else b` |
 | `\r -> r.key in allowed` | `\r -> (r.key in allowed)` |
 | `{String where _ in ks}` | the strings `ks` holds |
-| `u -> u in admins` | `u -> (u in admins)`, a pair whose value is a `Bool` |
+| `(u, u in admins)` | `(u, (u in admins))`, a pair whose value is a `Bool` |
 | `x in s == true` | parse error; `(x in s) == true` |
 | `a < b in s` | parse error; `(a < b) and (b in s)` |
 | `x in s \| y in t` | parse error: `\|` binds tighter, so this is `x in (s \| y) in t`; `(x in s) or (y in t)` |
 
 `for x in xs` and a comprehension's `for x in xs` keep `in` as a keyword. What stands between
 `for` and that `in` is an `assign_target`, a name or a tuple of names, which holds no
-expression, so its `in` is never read as membership. A pair target `for k -> v in m` is a tuple
-target. The iterated expression after that `in` is an ordinary expression, so `for x in a in b`
+expression. The iterated expression after that `in` can contain membership, so `for x in a in b`
 iterates `a in b`.
 
 ### 3.5 Short-circuit `not`, `and`, `or`
@@ -1372,8 +1344,8 @@ A parameter may state its type, `\x: T -> body` or `\x <: T -> body`, as a `def`
 does (§4.1), refinements included: an argument outside it is refused at the call. The annotation
 ends at the `->` that ends the binder list, so a function type in it is parenthesised,
 `\f: (Int => Int) -> f(1)`. In a type, a lambda is a family
-([Family parameters](#family-parameters)). `\x -> x -> 1` (a lambda returning a pair, §2.4) is
-unambiguous: the first `->` closes the binder list, and the rest is the body.
+([Family parameters](#family-parameters)). A lambda returning a pair writes an ordinary tuple,
+`\x -> (x, 1)`.
 
 A capitalized lambda binder is an error. A capitalized name is a type, bound only by an alias
 ([6.7 Type-alias statements](#67-type-alias-statements)), a `def`'s type parameter, or a
@@ -1385,6 +1357,7 @@ polymorphic type `forall (T) V` (**[Planned]**,
 | Form | Meaning |
 |---|---|
 | `[]`, `[e₀, e₁, …]` | A positional collection. Element types must unify; indices are zero-based. Iteration order is unspecified by default. |
+| `[k₀: v₀, k₁: v₁, …]` | An entry list. A positional collection of key/value pairs; repeated keys are allowed. |
 | `(e,)`, `(e₀, e₁, …)`, `e₀, e₁, …` | A heterogeneous tuple. Positions are significant: `(1, 2)` differs from `(2, 1)`. |
 | `(name=e, …)` | A record with named fields, whose types may differ. |
 
@@ -1414,8 +1387,7 @@ tuple. Its type is `{}`; see [The empty product is unit](#66-the-empty-product-i
 
 #### Keyed constructors
 
-`k -> v` and `(k, v)` produce the same tuple node. Consequently, `[k -> v, …]` is a positional
-list of pairs, not intrinsically a map. Current keyed construction requires an explicit call:
+`[k: v, …]` is a positional list of pairs. An explicit constructor re-keys a collection:
 
 | Expression | Key | Value |
 |---|---|---|
@@ -1423,7 +1395,7 @@ list of pairs, not intrinsically a map. Current keyed construction requires an e
 | `map(entries)` | The first component of each pair. | The second component. |
 
 Both return concrete data functions over the present keys. A sum annotation requires `box`,
-for example `m: Map(Int, Int) = box(map([1 -> 10, 2 -> 20]))`.
+for example `m: Map(Int, Int) = box(map([1: 10, 2: 20]))`.
 `list(...)` is not a builtin; `box([1, 2])` can satisfy a `List(Int)` annotation.
 
 Repeated set elements produce one key. Duplicate keys in a constant map are a compile-time error;
@@ -1455,9 +1427,9 @@ Inference details and the distinction between empty positional and keyed domains
 
 #### Re-keying is explicit [Decided]
 
-A literal is a positional collection, and a pair literal is a list of pairs. Only an explicit
+A list literal is a positional collection, including an entry list. Only an explicit
 constructor re-keys one: `set([…])` by the element, and `map([…])` by each pair's first component.
-Neither an annotation nor a use inserts a constructor, so `m: Map(K, V) = [k -> v, …]` is a type
+Neither an annotation nor a use inserts a constructor, so `m: Map(K, V) = [k: v, …]` is a type
 error pointing at `map([…])`, and a keyed lookup on a list of pairs does not make it a `Map`.
 `Set`, `Map` and `FullMap` are nominal types
 ([6.3 Direction: collection types [Decided]](#63-direction-collection-types-decided)), so a literal
@@ -1525,22 +1497,19 @@ elements as inputs arrive.
 
 > **Direction — comprehensions and entry iteration [Decided].** A comprehension's result is a
 > structural collection over its sources' domains, whatever its element and whatever its sources.
-> It is never a `Set`, `Map` or `FullMap`. `[k -> v for …]` is a comprehension of pairs, the
-> element `k -> v` being the 2-tuple `(k, v)`
-> ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)), and reading it as a `Map`
-> is `map([k -> v for …])`. A set comprehension is `set([e for …])`.
+> A comprehension such as `[k: v for …]` yields pairs `(k, v)`.
+> `map([k: v for …])` constructs a map and `set([e for …])` constructs a set.
 >
 > Iterating a **keyed** collection yields its *entries* as pairs, destructured with the 2-tuple
-> pattern in the `for` binder: `for k -> v in m` (≡ `for (k, v) in m`), and likewise
-> `for k -> g in groupby(c, key)`. A single binder takes the whole entry rather than the group
+> pattern in the `for` binder, as in `for k, v in m` or `for (k, v) in m`, and likewise
+> `for k, g in groupby(c, key)`. A single binder takes the whole entry rather than the group
 > ([4.6 `for` — iteration](#46-for--iteration)), so iterating the groups alone is
 > `groupby(c, key).values()`.
 >
-> The `->` in a binder and the `->` in an element are both the 2-tuple, so
-> `[k -> v for k -> v in m]` and `[e for e in m]` denote one collection. With `m: Map(K, V)`,
+> `[k: v for k, v in m]` and `[e for e in m]` denote one collection. With `m: Map(K, V)`,
 > both are a collection of `{K, V}` entries over `m`'s key domain: a lookup at a key of `m` answers
 > that key's entry, and iteration yields the entries. `map(…)` of either is a `Map(K, V)` again.
-> The group-by rollup composes as `map([k -> agg(g) for k -> g in groupby(c, key)])`.
+> The group-by rollup composes as `map([k: agg(g) for k, g in groupby(c, key)])`.
 
 ### 3.13 `yield`
 
@@ -2025,10 +1994,10 @@ element is chosen per type — it is *not* uniformly the value:
 | `Set(K)` | the key `K` |
 | `Map(K, V)` / `FullMap(K, V)` | the entry `(K, V)` |
 
-A **single** target binds the whole element; a **tuple / `->`** target
-destructures it, so a map iterates entries unpacked as `for k -> v in m:` (the
+A **single** target binds the whole element; a **tuple** target
+destructures it, so a map iterates entries unpacked as `for k, v in m:` (the
 north-star `storefront` rollup, §7.2). The keyed element carries its membership
-proof, so for a key from `for k -> v in m` (or `for k in s`) the refinement on `m[k]` excludes
+proof, so for a key from `for k, v in m` (or `for k in s`) the refinement on `m[k]` excludes
 `Option::none`, and `m[k]! : V` type-checks (§3.9). Reaching a map's keys or values as their own
 collections is `m.keys()` / `m.values()` / `m.items()` (§6.3).
 
@@ -2050,10 +2019,8 @@ argument's own instance. An ordered loop requires `Orderable` of its source's po
 
 > **[Interim].** Today `for`-in binds the **value** (codomain) for every
 > collection — so a map iterates its values (as `groupby` results do) and a set
-> iterates `unit`. A destructuring target takes the element apart, in either
-> spelling, `(k, v)` and `k -> v` alike. Entry/key iteration is the [Planned]
-> work; it only *adds* the type-directed element choice, so `for k -> v in m` is
-> the form to write once it lands. Design:
+> iterates `unit`. A tuple pattern destructures that value. Iterating the entries of a map is
+> [Planned]. See
 > [collections.md, "Operations: how the trait layer dispatches [Planned]"](../src/ccl/design/collections.md#operations-how-the-trait-layer-dispatches-planned).
 
 **Iterations are unordered and may run in parallel** (§3) unless the loop is ordered: a
@@ -2463,7 +2430,7 @@ marked one carries its status per "How to read this document".)
 - `{T where p(_)}` — refinement type (§6.4), where `_` refers to the value being refined.
 - `Mut(V)` / `Mut(V, Txn)` — mutable-variable / transactional-variable
   type (§6.2, §8).
-- `Map(K, V)` — finite-map type. The map literal `[k -> v, …]`
+- `Map(K, V)` — finite-map type. The entry list `[k: v, …]`
   ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)) parses as the list of
   entry pairs that `map([…])` re-keys.
 - `FullMap(K, V)` — *total*-map type (§6.3): every value of `K` is a key. `K` is the finite domain
@@ -4960,7 +4927,7 @@ what `groupby` is primarily designed to support.
 > ([3.12 Comprehensions](#312-comprehensions)):
 >
 > ```python
-> map([key -> sum([o.price for o in g]) for key -> g in groupby(paid, \o -> o.sku)])
+> map([key: sum([o.price for o in g]) for key, g in groupby(paid, \o -> o.sku)])
 > ```
 >
 > (the north-star `storefront` `/stats` rollup). A single binder takes the whole
@@ -5774,7 +5741,7 @@ with `T` as an upper bound.
 ```python
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k -> q * 10000 for k -> q in held])
+qty_units: Mut(Map(String, Int), Txn) := map([k: q * 10000 for k, q in held])
 ```
 
 Iterating a map binds each entry, and `map` re-keys the scaled pairs by their keys
@@ -6450,7 +6417,7 @@ A public member's type may mention private members. A public alias's refinement 
 value, and a public function's inferred type may carry a refinement over one:
 
 ```python
-catalog = ["tee" -> 25, "mug" -> 12]          # private
+catalog = ["tee": 25, "mug": 12]          # private
 pub SKU = {String where _ in catalog.keys()}  # public, over a private value
 ```
 
@@ -6963,12 +6930,10 @@ with parser-level support that lowering rejects:
   runtime gap, not a surface one.
 - **The term-level delimiter migration** — record values are `(f=1, …)`, and `{…}` no longer
   denotes a term-level value (it is record-type / tuple-type / unit syntax,
-  [2.4 Atoms](#24-atoms)). The map literal `[k -> v, …]` parses, and `map([…])` is the only reading
+  [2.4 Atoms](#24-atoms)). The entry list `[k: v, …]` parses, and `map([…])` is the only reading
   of it as a `Map` (**[Decided]**, [3.11 List, tuple, record literals](#311-list-tuple-record-literals)).
-  Earlier plans to spell the entries `[k: v, …]`, `[k=v, …]`,
-  or Unicode `[k ↦ v, …]` are superseded by the map-literal decision.
-- **Map comprehensions** — `[k -> v for …]` is a comprehension of pairs, and reading one as a
-  `Map` is `map([k -> v for …])` ([3.12 Comprehensions](#312-comprehensions)).
+- **Entry comprehensions** — `[k: v for …]` is a comprehension of pairs, and reading one as a
+  `Map` is `map([k: v for …])` ([3.12 Comprehensions](#312-comprehensions)).
 - **Nominal types** — a recursive `type` declaration, `@RenamedFrom` on a type, and carrying a
   value of a nominal type over a reload are **[Decided]** and unimplemented
   ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).

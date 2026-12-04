@@ -318,7 +318,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
                         pool := pool + 1
                         out << pool
     "#};
-    check_sink(source, "[1 -> 1, 2 -> 2]");
+    check_sink(source, "[1: 1, 2: 2]");
 }
 
 /// The value of an `if` or `match` whose branches write merges as a written variable does,
@@ -785,7 +785,7 @@ fn a_reply_over_a_concatenation_is_keyed_by_its_item() {
                     pool := pool - r
                     out << r
         "#},
-        "[`0(0) -> 10, `0(1) -> 20, `1(0) -> 30]",
+        "[`0(0): 10, `0(1): 20, `1(0): 30]",
     );
 }
 
@@ -5120,7 +5120,7 @@ fn a_block_value_in_a_list_is_refused() {
             seen := seen + 1
             x * 2
         out << doubled
-"}, "[`0(0) -> 2, `0(1) -> 4, `1(0) -> 6]")]
+"}, "[`0(0): 2, `0(1): 4, `1(0): 6]")]
 // A block that writes nothing commits nothing: its value is one snapshot of the variables it
 // reads.
 #[case::a_snapshot(indoc! {"
@@ -5130,7 +5130,7 @@ fn a_block_value_in_a_list_is_refused() {
     x = with begin():
         (a, b)
     out << x.0 * 10 + x.1
-"}, "[() -> 12]")]
+"}, "[(): 12]")]
 fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
@@ -5163,7 +5163,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             pool
         if r > 1:
             out << r
-"}, "[1 -> 2, 2 -> 3]")]
+"}, "[1: 2, 2: 3]")]
 #[case::a_match_on_the_value(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -5174,7 +5174,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
                 out << v
             case `b(w):
                 pass
-"}, "[1 -> 2, 2 -> 3]")]
+"}, "[1: 2, 2: 3]")]
 #[case::a_read_only_value_in_a_loop(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -5189,7 +5189,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
     if x > 50:
         out << x
     out << 0
-"}, "[`out<<(()) -> 99, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 99, `out<<#1(()): 0]")]
 #[case::an_elif_chain_on_the_value_in_a_loop(indoc! {"
     for r in [1, 2, 3]:
         x = with begin():
@@ -5201,7 +5201,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             out << 2
         else:
             out << 3
-"}, "[`out<<(0) -> 1, `out<<#1(1) -> 2, `out<<#2(2) -> 3]")]
+"}, "[`out<<(0): 1, `out<<#1(1): 2, `out<<#2(2): 3]")]
 #[case::an_elif_chain_on_the_value_outside_a_loop(indoc! {"
     x = with begin():
         pool := pool - 2
@@ -5212,7 +5212,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
         out << 2
     else:
         out << 3
-"}, "[`out<<#1(()) -> 2]")]
+"}, "[`out<<#1(()): 2]")]
 #[case::a_default_arm_on_the_value_outside_a_loop(indoc! {"
     x = with begin():
         pool := pool - 1
@@ -5222,14 +5222,14 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             out << v
         case _:
             out << 0
-"}, "[`out<<#1(()) -> 0]")]
+"}, "[`out<<#1(()): 0]")]
 #[case::a_condition_on_a_read_only_value_outside_a_loop(indoc! {"
     x = with begin():
         pool
     if x > 50:
         out << x
     out << 0
-"}, "[`out<<(()) -> 100, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 100, `out<<#1(()): 0]")]
 fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str) {
     check_sink(
         &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
@@ -5424,7 +5424,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
                 pool := pool - r
                 pool
             out << x
-"}, "[1 -> 98, 2 -> 95]")]
+"}, "[1: 98, 2: 95]")]
 #[case::beside_an_else_that_feeds(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
@@ -5434,7 +5434,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             out << x
         else:
             out << 0 - r
-"}, "[`out<<(1) -> 98, `out<<(2) -> 95, `out<<#1(0) -> -1]")]
+"}, "[`out<<(1): 98, `out<<(2): 95, `out<<#1(0): -1]")]
 // The condition reads a binding the block's store never names: the site gates its source on it.
 #[case::outside_a_loop_on_a_binding(indoc! {"
     c = 3
@@ -5444,14 +5444,14 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             pool
         out << x
     out << 0
-"}, "[`out<<(()) -> 97, `out<<#1(()) -> 0]")]
+"}, "[`out<<(()): 97, `out<<#1(()): 0]")]
 #[case::a_block_that_only_reads(indoc! {"
     for r in [1, 2, 3]:
         if r > 1:
             x = with begin():
                 pool
             out << x + r
-"}, "[1 -> 102, 2 -> 103]")]
+"}, "[1: 102, 2: 103]")]
 // A read-only block in a loop under a branch, and under a condition on its loop's accumulator.
 #[case::a_read_only_block_in_a_loop_under_an_if(indoc! {"
     c = 1
@@ -5460,7 +5460,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
             with begin():
                 out << pool + r
     out << 0
-"}, "[`out<<(0) -> 101, `out<<(1) -> 102, `out<<#1(()) -> 0]")]
+"}, "[`out<<(0): 101, `out<<(1): 102, `out<<#1(()): 0]")]
 #[case::a_read_only_block_under_a_condition_on_an_accumulator(indoc! {"
     n := 0
     for r in [1, 2, 3]:
@@ -5468,7 +5468,7 @@ fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[cas
         if n > 2:
             with begin():
                 out << pool + r
-"}, "[1 -> 102, 2 -> 103]")]
+"}, "[1: 102, 2: 103]")]
 fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &str) {
     check_sink(
         &format!("pool: Mut(Int, Txn) := 100\nout = test_sink()\n{code}"),
@@ -5492,7 +5492,7 @@ fn a_feed_in_a_block_under_a_condition_on_a_binding() {
                     out << pool
             out << 0
         "},
-        "[`out<<(0) -> 97, `out<<#1(()) -> 0]",
+        "[`out<<(0): 97, `out<<#1(()): 0]",
     );
 }
 
@@ -5861,8 +5861,8 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
             spend(20)
         "},
         &[
-            "[`out<<(()) -> 90, `spend()/spend.out<<(0) -> 70]",
-            "[`out<<(()) -> 70, `spend()/spend.out<<(0) -> 80]",
+            "[`out<<(()): 90, `spend()/spend.out<<(0): 70]",
+            "[`out<<(()): 70, `spend()/spend.out<<(0): 80]",
         ],
     );
 }
@@ -5984,7 +5984,7 @@ fn a_feed_after_the_loop_reads_the_accumulator_its_block_value_feeds() {
                 total := total + x
             out << total
         "},
-        "[() -> 290]",
+        "[(): 290]",
     );
 }
 

@@ -60,12 +60,12 @@ const BROKEN: &[(&str, &str, &str)] = &[
     ("loop_source_in_loop", "union", "CompilerRejects"),
     ("nested3_mut_source", "dup_union", "CompilerRejects"),
     ("nested3_mut_source", "generator_coll", "CompilerRejects"),
-    ("nested3_mut_source", "map_arrow", "InterpreterGap"),
+    ("nested3_mut_source", "map_entry", "InterpreterGap"),
     ("nested3_mut_source", "map_lit", "InterpreterGap"),
     ("nested3_mut_source", "union", "CompilerRejects"),
     ("nested_mut_source", "dup_union", "CompilerRejects"),
     ("nested_mut_source", "generator_coll", "CompilerRejects"),
-    ("nested_mut_source", "map_arrow", "InterpreterGap"),
+    ("nested_mut_source", "map_entry", "InterpreterGap"),
     ("nested_mut_source", "map_lit", "InterpreterGap"),
     ("nested_mut_source", "union", "CompilerRejects"),
     ("record_in_list", "comp_sum", "CompilerRejects"),
@@ -1589,7 +1589,7 @@ fn fillers() -> Vec<Filler> {
         Filler { name: "binder_records_compared", ty: Ty::Bool, needs: &[Ty::Int], decls: "", expr: "(z={b} * 2) == (z={b} + 1)" },
         Filler { name: "binder_comp", ty: Ty::IntColl, needs: &[Ty::Int], decls: "", expr: "[z2 * {b} for z2 in [1, 2]]" },
         Filler { name: "binder_filtered_comp", ty: Ty::IntColl, needs: &[Ty::Int], decls: "", expr: "[z2 * {b} for z2 in [1, 2, 3] if z2 > {b}]" },
-        Filler { name: "map_arrow", ty: Ty::IntColl, needs: &[], decls: "", expr: "map([\"a\" -> 1, \"b\" -> 2])" },
+        Filler { name: "map_entry", ty: Ty::IntColl, needs: &[], decls: "", expr: "map([\"a\": 1, \"b\": 2])" },
         // --- conditional collections: same-domain arms and boxed ones, chosen once or per row
         Filler { name: "cond_coll", ty: Ty::IntColl, needs: &[], decls: "", expr: "([1, 2] if 2 > 1 else [3, 4])" },
         Filler { name: "cond_boxed", ty: Ty::IntColl, needs: &[], decls: "", expr: "(box([1, 2]) if 2 > 1 else box([3, 4, 5]))" },
@@ -1867,7 +1867,7 @@ fn shape(v: &Value) -> String {
             let entries: std::collections::BTreeSet<String> = c
                 .entries()
                 .iter()
-                .map(|(k, v)| format!("{} -> {}", shape(k), shape(v)))
+                .map(|(k, v)| format!("{}: {}", shape(k), shape(v)))
                 .collect();
             format!("[{}]", entries.into_iter().collect::<Vec<_>>().join(", "))
         }

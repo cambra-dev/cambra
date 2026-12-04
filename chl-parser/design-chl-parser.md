@@ -151,9 +151,10 @@ Key shape choices:
   Its operands are expressions; lowering validates their use as types.
   A `def` return annotation consumes its delimiter before this production runs, so its
   return type may itself contain `=>`.
-- `k -> v` constructs `Expr::Tuple`, the same node as `(k, v)`. No map-literal node is
-  introduced. Pair-arrow precedence places `k -> v if c else w` around the conditional
-  value, and `m << k -> v` feeds the pair. Chaining `->` reports a custom error.
+- An entry list `[k: v, …]` and an entry comprehension `[k: v for …]` are distinct bracket
+  forms. The parser checks that every item in an entry list is an entry, then desugars the
+  entries to `Expr::Tuple` elements in `Expr::List` or `Expr::ListComp`. An ordinary list may
+  contain tuple expressions, but cannot mix them with entries.
 - `Expr::Feed` and `Stmt::Define` directly represent `<<` and `<<=`. They are not
   shift-operator variants requiring later reclassification.
 - **Type parameters are split out of the parameter list.** A capitalized `def` parameter is a
@@ -599,9 +600,7 @@ runs after them. An unrecovered grammar failure returns no AST. Recovery can ret
 containing `Expr::Error` or `Stmt::Error`. A `validate` rule can instead report a custom error while
 retaining an ordinary node; a nonempty error list does not imply that the AST contains a hole.
 
-For example, `parse_expression(file, "1 +")` has no AST, whereas
-`parse_expression(file, "1 -> 2 -> 3")`
-retains a pair node and reports that the pair arrow does not chain.
+For example, `parse_expression(file, "1 +")` has no AST.
 `is_ok()` requires both a value and no errors. `into_result()` rejects any recorded error;
 if both outputs are empty, it synthesizes a parse error at `0..0`.
 
@@ -646,7 +645,7 @@ possible errors were discovered. Regressions include `multiple_parse_errors_all_
 
 `ParseErrorInfo` owns source-independent diagnostic data: a primary span, optional custom
 message, found token, categorized expected entries, and context labels with spans.
-Four mechanisms construct that information:
+Five mechanisms construct that information:
 
 1. `Token::Display` supplies source-like token names, such as `(` or `integer literal`,
    rather than enum debug names.
@@ -655,6 +654,10 @@ Four mechanisms construct that information:
 3. `rich_to_info` collapses complete expected-token categories from `CATEGORIES`.
 4. A validation rule can emit `Rich::custom`. Its message replaces the derived
    found/expected text in both single-line and source-context rendering.
+5. `rich_to_info` gives a failure at a `->` that the expected set lacks the custom message
+   `STRAY_ARROW`. That message names `=>` for function and return types, and `(k, v)` or `k: v`
+   for pairs. `->` ends a lambda's binders and has no other use. The grammar has no production
+   for a misplaced arrow, so expected sets never list `->` outside a lambda.
 
 The labeled productions include atoms and the outer expression choice (`expression`),
 attribute/lambda names (`identifier`), function and parameter names, the block opener

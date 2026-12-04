@@ -81,8 +81,8 @@
 //!   design (including wire serialization for bare non-String responses —
 //!   /stats answers with the revenue map itself), and no isolating program
 //!   yet.
-//! - `k -> g` entry-pair iteration of a keyed `groupby` result and a map
-//!   comprehension (`[k -> v for …]`), which /stats needs on top of the
+//! - `for k, g in …` entry iteration of a keyed `groupby` result and a map
+//!   comprehension (`[k: v for …]`), which /stats needs on top of the
 //!   rollup `groupby_rollup` covers.
 //! - Record terms `(f=v)` — `reachability`.
 //! - `Feed(...)` annotations — `fanout`.
@@ -90,7 +90,7 @@
 //! - Serving two versions at once across a branch point — no isolating program
 //!   yet (deferred with the still-open versioning surface).
 //!
-//! The variant tags, the refinement braces and the `->` entry pairs of the
+//! The variant tags, the refinement braces and the `:` entry pairs of the
 //! `catalog` and `inventory` literals all parse now (`docs/chl-spec.md`,
 //! "3.15 Variant constructors", "6.4 Refinement syntax" and "2.4 Atoms"), so both
 //! files pin the same blocker behind them: `SKU`'s predicate
@@ -102,16 +102,18 @@
 //! refuses them.
 //!
 //! `/stats`'s rollup shape is pinned by `entry_pair_rollup_from_the_storefront` in
-//! `tests/it/chl_parser_roundtrip.rs`. Recovery reaches those lines in this run and they
-//! parse, which the `found '->'` half of the assertion checks.  What the rollup still needs is
-//! entry iteration:
-//! `for key -> g in groupby(…)` binds a pair only once a keyed collection iterates entries
+//! `tests/it/chl_parser_roundtrip.rs`. The two `->` exclusions check that the parser
+//! accepts the lambda separators in these files. The rollup still needs entry iteration:
+//! `for key, g in groupby(…)` binds a pair only once a keyed collection iterates entries
 //! (`src/ccl/design/collections.md`, "Telling `Set` and `Map` apart [Decided]").
 
 use super::common::expect_compile_error_past;
 
 #[test]
 fn storefront_currently_blocked_in_the_front_end() {
-    expect_compile_error_past(include_str!("v0.cambra"), "found 'in'", "found '->'");
-    expect_compile_error_past(include_str!("v1.cambra"), "found 'in'", "found '->'");
+    for program in [include_str!("v0.cambra"), include_str!("v1.cambra")] {
+        for cleared in ["found '->'", "write `=>` for a function type"] {
+            expect_compile_error_past(program, "found 'in'", cleared);
+        }
+    }
 }

@@ -54,7 +54,7 @@ except Overdrawn as e:
     total := 0
 
 opaque ^= False
-pairs = [k -> v for k in keys] ++ [x for x in "a\tb\"c\d"]
+pairs = [k: v for k in keys] ++ [x for x in "a\tb\"c\d"]
 escapes = ["\n\r\\\0", '\'']
 totals = sum([max(xs), groupby(xs, \x -> x)])
 inc = \x -> x + 1

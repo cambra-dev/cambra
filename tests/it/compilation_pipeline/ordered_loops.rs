@@ -16,7 +16,7 @@ use rstest_log::rstest;
     s
 "}, 312)]
 #[case::a_map_by_key(indoc! {"
-    m = map([3 -> 30, 1 -> 10, 2 -> 20])
+    m = map([3: 30, 1: 10, 2: 20])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -40,13 +40,13 @@ use rstest_log::rstest;
         for v in c:
             last := v
         last + 0
-    lastof([1, 5, 2]) * 100 + lastof(map([2 -> 7, 1 -> 9]))
+    lastof([1, 5, 2]) * 100 + lastof(map([2: 7, 1: 9]))
 "}, 207)]
 #[case::a_nominal_key_by_its_declarations_order(indoc! {"
     type Q = {zeta: Int, alpha: Int}
     instance Equatable(Q, Q)
     instance Orderable(Q, Q)
-    m = map([Q::new((zeta=1, alpha=9)) -> 10, Q::new((zeta=2, alpha=0)) -> 20])
+    m = map([Q::new((zeta=1, alpha=9)): 10, Q::new((zeta=2, alpha=0)): 20])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -57,7 +57,7 @@ use rstest_log::rstest;
         new(zeta: Int, alpha: Int)
     instance Equatable(P, P)
     instance Orderable(P, P)
-    m = map([P::new(2, 0) -> 20, P::new(1, 9) -> 10])
+    m = map([P::new(2, 0): 20, P::new(1, 9): 10])
     s := 0
     for v in m:
         s := s * 100 + v
@@ -65,7 +65,7 @@ use rstest_log::rstest;
 "}, 1020)]
 #[case::a_loop_that_only_feeds_needs_no_order(indoc! {"
     o: Feed(_)
-    m = map([(a=1) -> 10, (a=2) -> 20])
+    m = map([(a=1): 10, (a=2): 20])
     for v in m:
         o << v
     sum(o)
@@ -108,7 +108,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
 /// between them. The refusal says what orders the loop and what its source's positions are.
 #[rstest]
 #[case::record_keys(indoc! {"
-    m = map([(a=1) -> 10, (a=2) -> 20])
+    m = map([(a=1): 10, (a=2): 20])
     last := 0
     for v in m:
         last := v
@@ -120,7 +120,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
         for v in m:
             t += v
         t + 0
-    total(box(map([(a=1) -> 10])))
+    total(box(map([(a=1): 10])))
 "}, "keys of type `{a: Int}`, which have no order")]
 #[case::a_concatenation(indoc! {"
     acc := 0
@@ -240,7 +240,7 @@ fn an_escaping_raise_orders_a_loop_of_blocks() {
 #[rstest]
 #[case::a_list("[1, 2, 3]", false)]
 #[case::a_concatenation("[1, 2] ++ [3]", true)]
-#[case::a_map_with_record_keys("map([(a=1) -> 1, (a=2) -> 2])", true)]
+#[case::a_map_with_record_keys("map([(a=1): 1, (a=2): 2])", true)]
 fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] refused: bool) {
     let code = indoc! {"
         def each(f, xs):
@@ -481,8 +481,8 @@ fn a_printed_ordering_contract_can_annotate_its_definition(
 }
 
 #[rstest]
-#[case::integer_keys("box(map([2 -> 20, 1 -> 10]))")]
-#[case::string_keys(r#"box(map(["b" -> 20, "a" -> 10]))"#)]
+#[case::integer_keys("box(map([2: 20, 1: 10]))")]
+#[case::string_keys(r#"box(map(["b": 20, "a": 10]))"#)]
 fn a_callback_requirement_accepts_orderable_map_keys(#[case] source: &str) {
     let code = indoc! {"
         def each(f, xs):

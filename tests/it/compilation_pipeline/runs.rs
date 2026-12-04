@@ -177,7 +177,7 @@ fn two_runs_of_a_module_have_their_own_sinks() {
     );
     assert_eq!(
         observe(&program, &["a::out", "b::out"]),
-        ["Function [ () -> 7 ]", "Function [ () -> 7 ]"]
+        ["Function [ (): 7 ]", "Function [ (): 7 ]"]
     );
 }
 
@@ -261,7 +261,7 @@ fn a_run_runs_its_own_runs() {
     );
     assert_eq!(
         observe(&program, &["t::a::out", "t::b::out"]),
-        ["Function [ () -> 7 ]", "Function [ () -> 7 ]"]
+        ["Function [ (): 7 ]", "Function [ (): 7 ]"]
     );
 }
 

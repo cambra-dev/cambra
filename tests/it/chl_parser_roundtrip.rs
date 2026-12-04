@@ -104,11 +104,11 @@ fn lists_and_comprehensions() {
 #[test]
 fn map_literals_and_entry_pairs() {
     for src in &[
-        r#"["a" -> 1, "b" -> 2]"#,
-        "[k -> k * 10 for k in [1, 2]]",
-        "map([1 -> 10, 2 -> 20])",
-        "[k -> v for k in ks for v in vs if k == v]",
-        "counts << word -> 1",
+        r#"["a": 1, "b": 2]"#,
+        "[k: k * 10 for k in [1, 2]]",
+        "map([1: 10, 2: 20])",
+        "[k: v for k in ks for v in vs if k == v]",
+        "counts << (word, 1)",
     ] {
         let _ = must_parse_expr(src);
     }
@@ -119,8 +119,8 @@ fn entry_pair_rollup_from_the_storefront() {
     // The north-star `/stats` rollup: a map comprehension over a `groupby`,
     // iterated by entry, spread over two lines inside its brackets.
     must_parse_module(indoc! {r#"
-        revenue = [key -> sum([o.price for o in g])
-            for key -> g in groupby(paid, \o -> o.sku)]
+        revenue = [key: sum([o.price for o in g])
+            for key, g in groupby(paid, \o -> o.sku)]
         revenue
     "#});
 }
@@ -150,7 +150,7 @@ fn records_and_brace_types() {
     // Bare-ident brace keys → record *type* (`BraceRecord`).
     let rt = must_parse_expr("{x: 1, y: 2}");
     assert!(matches!(rt.node, Expr::BraceRecord(_)));
-    // Expression-key braces are not a valid type — a map is `[k -> v]`.
+    // Expression-key braces are not a valid type — a map is `[k: v]`.
     assert!(
         !parse_mod(r#"{"name": "alice"}"#).errors.is_empty(),
         "expression-key braces should be a parse error"
