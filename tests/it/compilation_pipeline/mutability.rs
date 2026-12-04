@@ -247,6 +247,16 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
     r.a += bump(&r.b)
     r.a * 1000 + r.b
 "#}, 2012)]
+#[case::compound_write_beside_a_loan_at_a_distinct_key(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    r: Mut(Array(2, Int)) := [1, 2]
+    r[a] += bump(&r[b])
+    r[a]! * 1000 + r[b]!
+"#}, 2012)]
 fn projected_writes(#[case] program: &str, #[case] expected: i64) {
     check_scalar(program, Value::Int(expected));
 }
@@ -355,6 +365,27 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
     r: Mut(Array(2, Int)) := [4, 5]
     r[int_to_uint(pick(&calls))] += calls
     calls
+"#})]
+#[case::compound_write_beside_a_loan_at_an_equal_key(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    a = int_to_uint(0)
+    b = int_to_uint(0)
+    r: Mut(Array(2, Int)) := [1, 2]
+    r[a] += bump(&r[b])
+    r[a]!
+"#})]
+#[case::compound_write_beside_a_captured_write_at_an_equal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(0)
+    def set_b() => Int:
+        stock[b] := 9
+        1
+    with begin():
+        stock[a] += set_b()
+    await_final(stock)
 "#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");

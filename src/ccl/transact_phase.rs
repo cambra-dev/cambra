@@ -4086,16 +4086,14 @@ struct HoistedFeed {
 /// in-block feed to `Feed(defer, tap)`, and binds each block's values. `recognize` inverts this straight into
 /// the `Transact{keys, writers, domain: Txn}` node.
 ///
-/// **Inverse pair:** the per-writer commit-record shape this emits — the
-/// positional `{F_TIME, F_WRITE_TARGETS, F_DECISION}` record and the
-/// `let t = begin(r) in …` body — is destructured by
-/// [`plan_loops`](crate::ccl::planning::plan_loops)'s `recover_writer` helper, which must stay
-/// in exact structural lockstep with this function (the shared `F_*` field-name
-/// constants pin the field names; the tuple positions and nesting are pinned
-/// only by these two sites). A mismatch surfaces as a runtime `panic!` in
-/// `recover_writer`, not a compile error. (Planned simplification #3 in
-/// `design/mutability.md` retires this serialize/deserialize round-trip by
-/// recognizing on the point-free `LetRec` directly.)
+/// The commit-record binding has a `let t = begin(r) in …` body and the fields
+/// `F_TIME`, `F_WRITE_TARGETS` and `F_DECISION`.
+/// [`plan_loops`](crate::ccl::planning::plan_loops)'s `recover_writer` destructures that
+/// shape, so the two change together: the shared `F_*` constants pin the field names, and a
+/// mismatch in the body's shape panics in `recover_writer` instead of failing to compile. It
+/// recovers the write targets from the fields and factors the normalized decision at its oracle
+/// reads and independent source inputs, so the original snapshot tuple need not survive
+/// simplification.
 fn plan_store(
     key_names: Vec<Name>,
     all_hist: &HashMap<Name, Name>,

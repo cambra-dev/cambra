@@ -680,12 +680,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
 
 /// Map a literal to its base [`Type`].
 pub(super) fn lit_base(lit: &Lit) -> Type {
-    match lit {
-        Lit::Int(_) => prim(BaseType::Int),
-        Lit::String(_) => prim(BaseType::String),
-        Lit::Bool(_) => prim(BaseType::Bool),
-        Lit::Unit => prim(BaseType::Unit),
-    }
+    prim(lit.base_type())
 }
 
 /// The type of a literal: its base refined by the **singleton** predicate

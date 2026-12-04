@@ -5651,8 +5651,20 @@ below it.
 A transaction's footprint is the union of the regions named by its read requirements and write
 effects, including capabilities held by tops. A concrete region is a root and a path.
 `place::Footprint` excludes source occurrences and inference slots so it is stable in an ordered
-capability set. It retains fields and literal keys; an index whose term is not a literal ranges
-over all entries. Steps after a wildcard still describe a part of each entry.
+capability set. `EvaluatedKey` retains a literal or the name of an immutable value. ANF names
+computed index operands, so the footprint does not carry their expression trees or inference
+slots. An index whose key is unnameable ranges over all entries. Steps after a wildcard still
+name a part of each entry.
+
+A positive access crossing a capability edge retains the storage root by the existing place
+scope rule. Each key value has its own lexical scope. `CapabilityVar::record` and its incoming
+edges widen a key absent from the receiving telescope to a wildcard. Leaving an opaque binder's
+lexical scope also widens the key: its retained type fact does not denote the same evaluated
+value across calls or iterations. Emission restates a transparent name bound to a literal or
+another name through the existing scope-exit definition, including a compound write's key alias.
+An exclusion mentioning an unavailable key is dropped, not widened. Substitution restates key names at literal or named arguments and widens unrepresentable
+arguments. A callee-local key, including a parameter not bound outside the function, therefore
+has a wildcard in the outward clause.
 
 Inference records the written or lent region of a projected write or explicit loan. A value read
 records, on its mention, the regions its uses select as emission reaches them: product
@@ -5666,9 +5678,13 @@ A whole-place clause covers its subregions; two regions overlap if their roots a
 their paths may reach the same part. `CapabilitySet::states` checks coverage, and
 `CapabilitySet::normalized` removes covered read and write regions through the same pruning
 operation used for other capabilities. `CapabilitySet::may_include` checks possible overlap,
-including tops and clause parameters. Exclusivity uses the same region relation. A path through
-a borrowed parameter is prefixed by the argument's path when `Subst::apply_capabilities`
-discharges the parameter. Renaming its binder keeps the path.
+including tops and clause parameters. `Footprint::overlaps_in` checks direct loans and captured
+accesses under the call's `BinderScope`: overlap requires all common exact keys to be equal.
+A solver proof that these equalities contradict the facts in scope establishes disjointness.
+An unavailable or unsupported key supplies no equality. Coverage without a scope remains
+structural; distinct symbolic keys that might coincide have no expressible exact intersection.
+A path through a borrowed parameter is prefixed by the argument's path when
+`Subst::apply_capabilities` discharges the parameter. Renaming a binder renames its key references.
 
 Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
 onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including
@@ -5679,7 +5695,7 @@ definition has in each clone what that clone's use brings
 The commit store remains keyed by whole roots. `transact_phase::block_keys` selects every root
 overlapping a read or write region; it also requests a snapshot for the whole-value
 reconstruction of projected writes. This keeps the physical read/write set conservative.
-Written path clauses, symbolic keys and conflict elision remain unimplemented.
+Dependent key contracts, written path clauses and conflict elision remain unimplemented.
 
 
 ## 5. CCL-specific inference rules
