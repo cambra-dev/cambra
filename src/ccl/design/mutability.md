@@ -258,9 +258,10 @@ the parts the program then looks at. A read's region is the union of what its us
 (`mut_read::selections`):
 
 - A product projection selects a component and an application at a key selects the entry there,
-  as in `x.a[1]`. A checked lookup selects the entry too, and nothing selects from its `Option`.
+  as in `x.a[k]`. A checked lookup selects the entry too, and nothing selects from its `Option`.
   Applying a stored function selects its result at the key: a function is written only whole,
-  and a whole write overlaps every key. A key other than a literal selects every entry.
+  and a whole write overlaps every key. A key that is neither a literal nor the name of an
+  immutable value selects every entry.
 - A `let` copying a selection binds it, whether `mut_read` minted the binder or the source wrote
   it (`s = x`), and each use of the binder selects from it as the same use of the read would. A
   copy is never an alias: `s` keeps the value `x` held where the read was performed.
@@ -272,7 +273,8 @@ selecting from an operand extends the operand's selection by its step, and a use
 records its region on the mention's own capability variable, because the mention performs the read
 ([Capabilities on every expression](type-inference.md#capabilities-on-every-expression)). A region
 recorded after the mention left emission reaches every variable the mention's reaches, since a
-capability variable resolves through its edges when it is read. The read segments, the bindings and
+capability variable resolves through its edges when it is read. A key bound after the mention is
+outside the mention's scope, so the region names any key there. The read segments, the bindings and
 the evaluation order stay as they are.
 
 ## Surface language
@@ -355,7 +357,7 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   each containing value once, projects the unaffected fields, and reconstructs the product.
   An index replacement uses `insert`; an intermediate index reads the existing entry first.
   The write capability names the logical access region: its root and path, as a field or
-  literal entry, with a wildcard for an unrecognized key. The history phases still receive
+  entry named by a literal or immutable value, with a wildcard for an unnameable key. The history phases still receive
   whole-value writes. The commit planner projects the footprint onto its roots and obtains a
   snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
   validation set.
@@ -539,16 +541,19 @@ place type, with regular mutable loans retaining their binding class even when l
 content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-Mut it captures (`captured_mut_writes`). Loan pairs and capabilities use `Footprint::overlaps` to
-compare regions. For two explicit loans, the resolved index expressions supply an additional SMT
-query: the loans are disjoint if their shared indices cannot all be equal. The call check retains
-each loan separately because a set of capabilities does not record repeated loans.
+Mut it captures (`captured_mut_writes`). Loan pairs and captured capabilities use
+`Footprint::overlaps_in` to compare regions. The existing SMT scope supplies the types and facts
+for their shared symbolic keys. Disjointness holds when the shared indices cannot all be equal.
+The call check retains each loan separately because a set of capabilities does not record repeated
+loans.
 `unordered_accesses` refuses two parts of one statement that no rule orders when one writes a region
 the other reads or writes (`docs/chl-spec.md`, "Ordering within a statement"). A statement's parts
 are the chain of A-normalization's bindings ahead of it, with a compound write's indices among
 them, and a part runs after the parts it names. A read binding is shared by the reads of a segment
 and may move ahead of a loop (`mut_read`), so the check counts a read at each use: beside the
 operands of the part it is an operand of, or within the part whose branch or body holds it.
+It compares regions in the same SMT scope as `exclusive_borrows`, with the statement's parts bound,
+so indices at keys the scope proves distinct do not conflict.
 A compute function's latent capabilities state its captured access; its own parameters and local
 places are bound in its body. `find_latent_capability` checks the functions in a value's type,
 including nominal payloads, both for overlapping access and for effects forbidden inside a place's
@@ -1253,22 +1258,31 @@ for one mutable variable.
 
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 
-`plan_loops` (in `planning/loops.rs`) runs **after `lambda_elim`**, on the letrec's point-free normal
-form — anchored on the builtins (`get_prev_seq`, `get_prev_txn`, `begin_<site>`), which are opaque,
-like aggregates, so `lambda_elim` normalizes *around* them without destroying the scaffold. Because
-`mut_elim` emits decision-factored bindings, the writer body arrives already point-free and loop
-planning lifts it verbatim; the causal accessor's defaults carry the key inits and the snapshot's
-trailing slot the source. A constant decision, `⟨record⟩ ▷ const`, has neither snapshot nor
-source term, and `constant_decision_writer` recovers its writer from the site's domain alone: it
-reads no keys and iterates the extent, restricted when the extent is refined. The planned
-recurrence travels to op-conversion on the **`Transact` node**
-`Transact { keys, writers, domain, parameter }` — explicit key/writer header slots plus the opaque
-writer body, and for an inner loop the enclosing parameter every component is a morphism of
-([`ir.md`, "`Transact` — the domain-parameterized recurrence carrier"](ir.md#transact--the-domain-parameterized-recurrence-carrier))
-— which `planning` iterate-wraps the writer sources of and op-conversion builds the engine from. One node serves both domains — there is no separate loop node. It is the loop analog of the
-other planning-phase iteration recognizers (`plan_loop_join` for joins, group-by for aggregates), so
-it sits beside them in `planning/`. Causality is re-checked at loop planning's wall by the point-free
-causal matcher (`letrec::check_letrec_causal`).
+`plan_loops` (in `planning/loops.rs`) recognizes point-free `LetRec` groups after `lambda_elim`.
+The causal accessors `get_prev_seq` and `get_prev_txn` and the commit-time oracle `begin_<site>`
+identify the recurrence. The accessors' defaults carry the key initial values. An induction
+decision's snapshot tuple carries its source in its trailing slot.
+
+For transactions, `factor_txn_decision` recovers the writer inputs from the decision's
+compositions and zips. A read `__t ≫ hist_k` contributes one snapshot of key `k`. Further
+computation using that snapshot remains in the decision. An oracle-independent input morphism
+runs at the source position, and a constant capture outside the group remains in the decision.
+A read of another writer's tap runs in the source, where `fed_back` binds the tap. If there
+are several source morphisms, a zip combines them; if there are none, the identity over the
+site's declared extent supplies the positions. The same extent rule recovers an induction
+writer whose decision is constant. A refinement on the extent restricts the positions.
+
+The remaining transaction decision reads a `WriterParam` tuple of snapshots and source item.
+Substitution restates the recovered input names as projections of the tuple, and lambda
+elimination returns the point-free body. Neither the body nor the source reads the commit-time
+oracle. A collection-valued key initial value is an unfed value component and receives an
+iteration marker.
+
+Both recurrence kinds use the [`Transact` node](ir.md#transact--the-domain-parameterized-recurrence-carrier)
+`Transact { keys, writers, domain, parameter }`. For an inner induction loop, the enclosing
+parameter makes each component a morphism of that parameter. Planning inserts iteration markers
+in the writer sources, and operator conversion builds the engine selected by the domain.
+`letrec::check_letrec_causal` checks causality again at recognition.
 
 The engine does not evaluate a causal accessor's history argument: a store reads each key's latest
 write itself. Recognition checks that the argument is that history, so the letrec states the
@@ -1378,8 +1392,7 @@ order, since `incr_commits` reads `𝑐𝑛𝑡` and `𝑐𝑛𝑡` is self-guar
 `Transact`s (`InductionStore` outer, commit engine inner) with **no** cross-domain group logic. The read itself
 rides the **writer source**: an accumulator the decision reads is zipped into the source,
 `source ↦ λ 𝑟 → (reqs(𝑟), 𝑐𝑛𝑡-view(𝑟)) : 𝐼 ⤇ (item, 𝑉)`, and the decision body reads it off the item
-tuple's slot. This keeps recognition's writer round-trip intact — `recover_writer` lifts the source
-verbatim (a `zip` is opaque to its shape parser), so no recognition change is needed.
+tuple's slot. Recognition retains the oracle-independent source, including the accumulator view.
 
 **Engine — co-iterating the accumulator with the loop source.** Two small changes carry it:
 

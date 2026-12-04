@@ -10,7 +10,7 @@ use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
 use crate::ccl::infer::solver::state::Home as SolverHome;
 use crate::ccl::infer::solver::var::{Solved, SolverVar};
-use crate::ccl::place::Footprint;
+use crate::ccl::place::{EvaluatedKey, Footprint, FootprintStep};
 use crate::ccl::ty::RenderCtx;
 use smol_str::SmolStr;
 use std::{
@@ -469,7 +469,7 @@ impl Requirement {
                 self.trait_.clone(),
                 Footprint {
                     root: f(&region.root),
-                    path: region.path.clone(),
+                    path: region.path.iter().map(|step| step.map_name(f)).collect(),
                 },
             ),
             None => self.clone(),
@@ -779,6 +779,15 @@ impl Effect {
         }
     }
 
+    fn map_names(&self, f: &mut dyn FnMut(&Name) -> Name) -> Self {
+        match self {
+            Effect::Write(p) => Effect::Write(p.map_names(f)),
+            Effect::WriteCell(p) => Effect::WriteCell(p.map_names(f)),
+            Effect::Append(name) => Effect::Append(f(name)),
+            _ => self.clone(),
+        }
+    }
+
     /// This naming `to` instead of the variable it names.
     fn naming(&self, to: Name) -> Effect {
         match self {
@@ -1002,11 +1011,15 @@ impl Capabilities {
 
     /// Restate a capability at the place substituted for its root. A plain name
     /// is a whole-place prefix. An erased root drops what names it.
-    pub fn mapped(&self, map: &impl Fn(&Name) -> Option<Footprint>) -> Capabilities {
+    pub fn mapped(
+        &self,
+        map: &impl Fn(&Name) -> Option<Footprint>,
+        map_key: &impl Fn(&Name) -> Option<EvaluatedKey>,
+    ) -> Capabilities {
         let set = match self.repr() {
             Repr::Children(children) => {
                 return Capabilities(Rc::new(Repr::Children(
-                    children.map_parts(&mut |part| part.mapped(map)),
+                    children.map_parts(&mut |part| part.mapped(map, map_key)),
                 )));
             }
             Repr::Known(set) => set,
@@ -1019,7 +1032,10 @@ impl Capabilities {
             tops: BTreeSet::new(),
             ..set.clone()
         };
-        for item in set.items().filter_map(|item| item.mapped_place(map)) {
+        for item in set
+            .items()
+            .filter_map(|item| item.mapped_place(map, map_key, true))
+        {
             match item {
                 Capability::Requires(r) => {
                     mapped.requires.insert(r);
@@ -1040,8 +1056,12 @@ impl Capabilities {
 
     /// Whether a concrete read/write capability may reach the region. Tops and
     /// clause parameters are handled conservatively at the root.
-    pub fn accesses(&self, region: &Footprint) -> bool {
-        self.set().items().any(|item| item.accesses(region))
+    pub(crate) fn accesses(
+        &self,
+        region: &Footprint,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> bool {
+        self.set().items().any(|item| item.accesses(region, scope))
     }
 }
 
@@ -2107,27 +2127,43 @@ impl Capability {
         }
     }
 
-    fn mapped_place(&self, map: &impl Fn(&Name) -> Option<Footprint>) -> Option<Self> {
+    fn mapped_place(
+        &self,
+        map: &impl Fn(&Name) -> Option<Footprint>,
+        map_key: &impl Fn(&Name) -> Option<EvaluatedKey>,
+        widen: bool,
+    ) -> Option<Self> {
+        let restate = |region: &Footprint| {
+            let prefix = map(&region.root)?;
+            if !widen
+                && prefix
+                    .path
+                    .iter()
+                    .any(|step| matches!(step, FootprintStep::Index(None)))
+            {
+                return None;
+            }
+            Some(region.mapped_keys(map_key, widen)?.under(&prefix))
+        };
         Some(match self {
             Capability::Requires(r) => {
                 if let Some(region) = r.footprint() {
                     Capability::Requires(Requirement::read_region_of(
                         r.trait_.clone(),
-                        region.under(&map(&region.root)?),
+                        restate(region)?,
                     ))
                 } else if let Some(order) = r.ordering() {
-                    Capability::Requires(
-                        r.with_ordering(order.positions.clone(), order.capabilities.mapped(map)),
-                    )
+                    Capability::Requires(r.with_ordering(
+                        order.positions.clone(),
+                        order.capabilities.mapped(map, map_key),
+                    ))
                 } else {
                     Capability::Requires(r.clone())
                 }
             }
-            Capability::Causes(Effect::Write(p)) => {
-                Capability::Causes(Effect::Write(p.under(&map(&p.root)?)))
-            }
+            Capability::Causes(Effect::Write(p)) => Capability::Causes(Effect::Write(restate(p)?)),
             Capability::Causes(Effect::WriteCell(p)) => {
-                Capability::Causes(Effect::WriteCell(p.under(&map(&p.root)?)))
+                Capability::Causes(Effect::WriteCell(restate(p)?))
             }
             Capability::Causes(e) => Capability::Causes(match e.variable() {
                 None => e.clone(),
@@ -2137,7 +2173,7 @@ impl Capability {
                 except: top
                     .except
                     .iter()
-                    .filter_map(|item| item.mapped_place(map))
+                    .filter_map(|item| item.mapped_place(map, map_key, !widen))
                     .collect(),
                 ..top.clone()
             }),
@@ -2145,11 +2181,60 @@ impl Capability {
                 except: p
                     .except
                     .iter()
-                    .filter_map(|item| item.mapped_place(map))
+                    .filter_map(|item| item.mapped_place(map, map_key, !widen))
                     .collect(),
                 ..p.clone()
             }),
         })
+    }
+
+    fn map_names(&self, f: &mut dyn FnMut(&Name) -> Name) -> Self {
+        match self {
+            Capability::Requires(r) => Capability::Requires(r.map_terms(f)),
+            Capability::Causes(e) => Capability::Causes(e.map_names(f)),
+            Capability::Every(top) => Capability::Every(Every {
+                except: top.except.iter().map(|item| item.map_names(f)).collect(),
+                ..top.clone()
+            }),
+            Capability::Param(p) => Capability::Param(ClauseParam {
+                except: p.except.iter().map(|item| item.map_names(f)).collect(),
+                ..p.clone()
+            }),
+        }
+    }
+
+    fn key_names(&self) -> impl Iterator<Item = &Name> {
+        self.footprint()
+            .into_iter()
+            .flat_map(|region| &region.path)
+            .filter_map(FootprintStep::key_name)
+    }
+
+    fn any_key(&self, pred: &impl Fn(&Name) -> bool) -> bool {
+        self.key_names().any(pred)
+            || match self {
+                Capability::Every(t) => t.except.iter().any(|item| item.any_key(pred)),
+                Capability::Param(p) => p.except.iter().any(|item| item.any_key(pred)),
+                _ => false,
+            }
+    }
+
+    /// Restate entry keys without changing the storage root.
+    pub(crate) fn map_keys(self, map: &impl Fn(&Name) -> Option<EvaluatedKey>) -> Self {
+        if !self.any_key(&|_| true) {
+            return self;
+        }
+        self.mapped_place(&|name| Some(name.clone().into()), map, true)
+            .expect("key mapping does not remove a positive capability")
+    }
+
+    /// Leaving a key's lexical scope widens a positive access. An exclusion mentioning
+    /// that key is dropped rather than widened.
+    fn within_key_scope(self, bound: &impl Fn(&Name) -> bool) -> Self {
+        if !self.any_key(&|name| !bound(name)) {
+            return self;
+        }
+        self.map_keys(&|name| bound(name).then(|| EvaluatedKey::Value(name.clone())))
     }
 
     fn footprint(&self) -> Option<&Footprint> {
@@ -2206,9 +2291,13 @@ impl Capability {
     }
 
     /// Whether this may read or overwrite the region, irrespective of access family.
-    pub fn accesses(&self, region: &Footprint) -> bool {
+    pub(crate) fn accesses(
+        &self,
+        region: &Footprint,
+        scope: &crate::ccl::infer::solver::smt::BinderScope,
+    ) -> bool {
         if let Some(access) = self.footprint() {
-            return access.overlaps(region);
+            return access.overlaps_in(region, scope);
         }
         match self {
             Capability::Every(_) | Capability::Param(_) => [
@@ -2218,7 +2307,11 @@ impl Capability {
                 Capability::Causes(Effect::WriteCell(region.clone())),
             ]
             .iter()
-            .any(|item| self.may_include(&mut Closed::default(), item)),
+            .any(|item| {
+                self.clone()
+                    .within_key_scope(&|name| scope.contains_lexical(name))
+                    .may_include(&mut Closed::default(), item)
+            }),
             _ => self.variable() == Some(&region.root),
         }
     }
@@ -2993,7 +3086,10 @@ impl CapabilityVar {
     }
 
     /// Record `capability` on this variable.
-    pub fn record(&self, solver: &mut Solver, capability: LocatedCapability) {
+    pub fn record(&self, solver: &mut Solver, mut capability: LocatedCapability) {
+        capability.item = capability
+            .item
+            .within_key_scope(&|name| self.telescope.contains_lexical(name));
         debug_assert!(
             self.in_scope(&capability.item),
             "a capability enters only a variable whose telescope binds its named place"
@@ -3197,9 +3293,12 @@ impl CapabilityVar {
                         }
                     })
                     .filter(|l| into_var.in_scope(&l.item))
-                    .map(|l| LocatedCapability {
-                        at: filter.at.or(l.at),
-                        ..l
+                    .map(|mut l| {
+                        l.item = l
+                            .item
+                            .within_key_scope(&|name| into_var.telescope.contains_lexical(name));
+                        l.at = filter.at.or(l.at);
+                        l
                     })
                     .collect();
                 let into = sets.get_mut(id).expect("every reached variable has a set");
@@ -3659,23 +3758,37 @@ impl CapabilitySet {
     /// Each variable this set's capabilities name, those its tops and clause variables take
     /// away included.
     pub fn names(&self) -> Vec<&Name> {
-        let mut out: Vec<&Name> = self.items_named().collect();
+        fn collect<'a>(item: &'a Capability, out: &mut Vec<&'a Name>) {
+            out.extend(item.variable());
+            out.extend(item.key_names());
+            match item {
+                Capability::Every(top) => top.except.iter().for_each(|e| collect(e, out)),
+                Capability::Param(p) => p.except.iter().for_each(|e| collect(e, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for r in &self.requires {
+            if let Some(region) = r.footprint() {
+                out.push(&region.root);
+                out.extend(region.path.iter().filter_map(FootprintStep::key_name));
+            }
+        }
+        for e in &self.causes {
+            out.extend(e.variable());
+            if let Some(p) = e.footprint() {
+                out.extend(p.path.iter().filter_map(FootprintStep::key_name));
+            }
+        }
         for except in self
             .tops
             .iter()
             .map(|t| &t.except)
             .chain(self.params.iter().map(|p| &p.except))
         {
-            out.extend(except.iter().filter_map(Capability::variable));
+            except.iter().for_each(|item| collect(item, &mut out));
         }
         out
-    }
-
-    fn items_named(&self) -> impl Iterator<Item = &Name> + '_ {
-        self.requires
-            .iter()
-            .filter_map(|r| r.footprint().map(|region| &region.root))
-            .chain(self.causes.iter().filter_map(Effect::variable))
     }
 }
 
@@ -3714,12 +3827,7 @@ impl Written {
             .set
             .causes
             .iter()
-            .map(|e| match e {
-                Effect::Write(x) => Effect::Write(x.renamed(f(&x.root))),
-                Effect::WriteCell(x) => Effect::WriteCell(x.renamed(f(&x.root))),
-                Effect::Append(x) => Effect::Append(f(x)),
-                Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => e.clone(),
-            })
+            .map(|e| e.map_names(&mut f))
             .collect();
         Written {
             set: CapabilitySet {
@@ -3739,17 +3847,7 @@ impl Written {
 
     /// These clauses with `f` applied to each variable what their `except` takes away names.
     fn map_except_names(mut self, mut f: impl FnMut(&Name) -> Name) -> Written {
-        let mut item = |item: &Capability| match item {
-            Capability::Causes(Effect::Write(x)) => {
-                Capability::Causes(Effect::Write(x.renamed(f(&x.root))))
-            }
-            Capability::Causes(Effect::WriteCell(x)) => {
-                Capability::Causes(Effect::WriteCell(x.renamed(f(&x.root))))
-            }
-            Capability::Causes(Effect::Append(x)) => Capability::Causes(Effect::Append(f(x))),
-            Capability::Requires(r) => Capability::Requires(r.map_terms(&mut f)),
-            item => item.clone(),
-        };
+        let mut item = |item: &Capability| item.map_names(&mut f);
         self.set.params = self
             .set
             .params
@@ -4352,13 +4450,16 @@ mod tests {
         let var = Capabilities::var(CapabilityVar::fresh(solver, 0, &Telescope::empty()));
         let union = of_parts_in(solver, &[&var, &known]);
         assert!(union.names(&y));
-        let renamed = union.mapped(&|n| {
-            Some(if *n == y {
-                Name::from("z").into()
-            } else {
-                n.clone().into()
-            })
-        });
+        let renamed = union.mapped(
+            &|n| {
+                Some(if *n == y {
+                    Name::from("z").into()
+                } else {
+                    n.clone().into()
+                })
+            },
+            &|name| Some(EvaluatedKey::Value(name.clone())),
+        );
         assert!(
             renamed
                 .set_in(solver)
@@ -4688,8 +4789,8 @@ mod tests {
             path: vec![FootprintStep::Index(k)],
         };
         let any = key(None);
-        let first = key(Some(Lit::Int(1)));
-        let second = key(Some(Lit::Int(2)));
+        let first = key(Some(EvaluatedKey::Literal(Lit::Int(1))));
+        let second = key(Some(EvaluatedKey::Literal(Lit::Int(2))));
         assert!(root.covers(&a));
         assert!(!a.covers(&root));
         assert!(!a.overlaps(&b));
@@ -4723,6 +4824,151 @@ mod tests {
         assert!(bound.holds(&mut Closed::default(), &write(b)));
         assert!(bound.overlaps(&write(root.clone())));
         assert!(write(root).may_include(&mut Closed::default(), &Capability::Every(bound)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "requirements hash and order by stable identity, as in CapabilityVar::resolved"
+    )]
+    fn footprint_symbolic_scope_weakens_accesses_but_not_exclusions() {
+        let solver = &mut Solver::new();
+        let root = Name::fresh("cell");
+        let key = Name::fresh("k");
+        let region = Footprint {
+            root: root.clone(),
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
+        };
+        let outer = Telescope::empty().extended(root);
+        let inner = outer.extended(key.clone());
+        outer.enter_opaque(&key);
+        assert!(outer.contains(&key));
+        let access = Capability::Causes(Effect::WriteCell(region.clone()));
+        let excluded = Capability::Every(Family::WriteCell.top().less(solver, [access.clone()]));
+        let input = CapabilityVar::fresh(solver, 0, &inner);
+        input.record(
+            solver,
+            LocatedCapability {
+                item: access.clone(),
+                at: None,
+            },
+        );
+        input.record(
+            solver,
+            LocatedCapability {
+                item: excluded.clone(),
+                at: None,
+            },
+        );
+        assert!(input.own(solver).iter().any(|c| c.item == access));
+        assert!(input.own(solver).iter().any(|c| c.item == excluded));
+        let output = CapabilityVar::fresh(solver, 0, &outer);
+        output.flows_from(solver, &input, Filter::default());
+        let set = output.resolved(solver);
+        let wildcard = Footprint {
+            path: vec![FootprintStep::Index(None)],
+            ..region
+        };
+        assert!(
+            set.iter()
+                .any(|c| c.item == Capability::Causes(Effect::WriteCell(wildcard.clone())))
+        );
+        assert!(
+            set.iter()
+                .any(|c| c.item == Capability::Every(Family::WriteCell.top()))
+        );
+    }
+
+    #[test]
+    fn footprint_symbolic_nested_exclusions_reverse_weakening() {
+        let root = Name::fresh("cell");
+        let key = Name::fresh("k");
+        let region = Footprint {
+            root: root.clone(),
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
+        };
+        let inner = Capability::Every(Family::WriteCell.top().less(
+            &mut Closed::default(),
+            [Capability::Causes(Effect::WriteCell(region))],
+        ));
+        let outer =
+            Capability::Every(Every::of_direction(true).less(&mut Closed::default(), [inner]));
+        let renamed = Name::fresh("new_key");
+        let mapped = outer.map_names(&mut |name| {
+            if name == &key {
+                renamed.clone()
+            } else {
+                name.clone()
+            }
+        });
+        assert!(!mapped.any_key(&|name| name == &key));
+        assert!(mapped.any_key(&|name| name == &renamed));
+        let weakened = mapped.within_key_scope(&|_| false);
+        let Capability::Every(top) = weakened else {
+            unreachable!()
+        };
+        let Some(Capability::Every(excluded)) = top.except.iter().next() else {
+            panic!("nested exclusion was lost")
+        };
+        let expected = Capability::Causes(Effect::WriteCell(Footprint {
+            root,
+            path: vec![FootprintStep::Index(None)],
+        }));
+        assert!(excluded.except.contains(&expected));
+    }
+
+    #[test]
+    fn footprint_symbolic_keys_are_mapped_by_substitution() {
+        use crate::ccl::{Expr, Lit, subst::Subst};
+        let key = Name::fresh("k");
+        let region = Footprint {
+            root: Name::fresh("cell"),
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key.clone())))],
+        };
+        let mut set = CapabilitySet::default();
+        set.causes.insert(Effect::WriteCell(region.clone()));
+        let expr = Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set));
+        let replacement = Rc::new(Expr::lit(Lit::Int(3)));
+        let restated = Subst::discharge(key.clone(), replacement).apply_expr(&expr);
+        assert!(!restated.own_capabilities.names(&key));
+        let expected = Footprint {
+            path: vec![FootprintStep::Index(Some(EvaluatedKey::Literal(Lit::Int(
+                3,
+            ))))],
+            ..region
+        };
+        assert!(
+            restated
+                .own_capabilities
+                .set()
+                .causes
+                .contains(&Effect::WriteCell(expected))
+        );
+    }
+
+    #[test]
+    fn footprint_symbolic_hash_uses_binder_identity_not_uid() {
+        use crate::ccl::{Expr, Lit, content_hash::content_hash};
+        let root = Name::from("store");
+        let expression = |key| {
+            let mut set = CapabilitySet::default();
+            let region = Footprint {
+                root: root.clone(),
+                path: vec![FootprintStep::Index(Some(EvaluatedKey::Value(key)))],
+            };
+            set.requires
+                .insert(Requirement::read_cell_region(region.clone()));
+            set.causes.insert(Effect::WriteCell(region));
+            Expr::lit(Lit::Unit).doing_of_its_own(&Capabilities::known(set))
+        };
+        assert_eq!(
+            content_hash(&expression(Name::fresh("key"))),
+            content_hash(&expression(Name::fresh("key")))
+        );
+        assert_ne!(
+            content_hash(&expression(Name::fresh("key"))),
+            content_hash(&expression(Name::fresh("other")))
+        );
     }
 
     #[test]
@@ -4798,7 +5044,9 @@ mod tests {
             .insert(Requirement::read_region(region.clone()));
         set.causes.insert(Effect::Write(region));
         let c = Capabilities::known(set)
-            .mapped(&|_| Some(prefix.clone()))
+            .mapped(&|_| Some(prefix.clone()), &|n| {
+                Some(EvaluatedKey::Value(n.clone()))
+            })
             .set();
         let expected = Footprint {
             root: prefix.root.clone(),

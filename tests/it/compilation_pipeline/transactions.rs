@@ -3703,6 +3703,190 @@ fn footprint_overlapping_capture_is_rejected() {
     );
 }
 
+/// A captured access and an explicit loan may use distinct symbolic keys.
+#[rstest]
+#[case::write(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::callback(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_a(n: Int):
+        stock[a] := n
+    def update(other: Mut(Int), callback):
+        callback(7)
+        other := 9
+    with begin():
+        update(&stock[b], set_a)
+    await_final(stock)
+"#})]
+#[case::compound_varying_source(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int), n: Int):
+        stock[a] += n
+        other := 9
+    for n in [2, 4]:
+        with begin():
+            update(&stock[b], n)
+    await_final(stock)
+"#})]
+#[case::compound_unused_source_item(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a] += 2
+        other := 9
+    for n in [1, 2, 3]:
+        with begin():
+            update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::compound_write_beside_a_captured_write(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_b() => Int:
+        stock[b] := 9
+        1
+    with begin():
+        stock[a] += set_b()
+    await_final(stock)
+"#})]
+fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
+    let value = final_mut_var_value(code);
+    let Value::Function(bindings) = value else {
+        panic!("expected a collection, got {value:?}")
+    };
+    let mut entries: Vec<_> = bindings
+        .into_iter()
+        .map(|b| match (b.input, b.output) {
+            (Value::UInt(k), Value::Int(v)) => (k, v),
+            pair => panic!("expected UInt and Int, got {pair:?}"),
+        })
+        .collect();
+    entries.sort();
+    assert_eq!(entries, [(0, 7), (1, 9)]);
+}
+
+const SYMBOLIC_COMPOUND_CAPTURE: &str = indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int)):
+        stock[a] += 6
+        other := 9
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#};
+
+#[test]
+fn footprint_symbolic_compound_capture_typechecks() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let inferred = compile_to(
+        &LoadedProgram::test(SYMBOLIC_COMPOUND_CAPTURE),
+        Phase::Infer,
+    )
+    .expect("the immutable alias of the compound-write key remains in scope");
+    fn block(e: &cambra::ccl::Expr) -> Option<String> {
+        if matches!(e.node, cambra::ccl::TypedExprNode::Begin { .. }) {
+            return Some(e.capabilities.to_string());
+        }
+        let mut found = None;
+        e.walk_children(|c| {
+            if found.is_none() {
+                found = block(c);
+            }
+        });
+        found
+    }
+    let clauses = block(&inferred).expect("a transaction block");
+    assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+    assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
+}
+
+#[test]
+fn footprint_symbolic_compound_capture_commits() {
+    footprint_symbolic_disjoint_capture(SYMBOLIC_COMPOUND_CAPTURE);
+}
+
+/// A guard proves two keys distinct where their values are unknown. The keys must be local to
+/// `edit`, as a parameter key widens when it leaves its function here, so `update` captures them
+/// as a closure; the planner does not yet order a write reached through a function value, so
+/// this checks inference only.
+#[test]
+fn footprint_symbolic_guarded_capture() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        if a != b:
+            update(&stock[b])
+        0
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#};
+    compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("the guard proves the keys disjoint");
+}
+
+#[rstest]
+#[case::same_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def update(other: Mut(Int)):
+        stock[a] := 7
+        other := 9
+    with begin():
+        update(&stock[a])
+    await_final(stock)
+"#})]
+#[case::unknown_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        update(&stock[b])
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#})]
+#[case::callee_local_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def update(k: {Int where 0 <= _ and _ < 2}, other: Mut(Int)):
+        a = int_to_uint(k)
+        stock[a] := 7
+        other := 9
+    b = int_to_uint(1)
+    with begin():
+        update(0, &stock[b])
+    await_final(stock)
+"#})]
+fn footprint_symbolic_overlap_is_refused(#[case] code: &str) {
+    check_compile_error(code, "reached twice");
+}
+
 /// A captured read-modify-write reads as well as writes its field. It does
 /// not reach a disjoint lent field.
 #[rstest]
