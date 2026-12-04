@@ -7073,3 +7073,201 @@ fn a_feed_under_a_condition_on_a_block_value() {
         "[90]",
     );
 }
+
+const RECORD_CELL_SIBLING_WRITES: &str = indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    with begin():
+        stock.a += 6
+    with begin():
+        stock.b += 7
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#};
+
+#[test]
+fn record_cell_sibling_writes_use_disjoint_commit_keys() {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    fn check_writers(expr: &Expr) -> bool {
+        if let TypedExprNode::Transact { keys, writers, .. } = &expr.node {
+            assert_eq!(keys.len(), 2);
+            let [a, b] = writers.as_slice() else {
+                panic!("expected two writers")
+            };
+            for writer in [a, b] {
+                assert_eq!(writer.read_keys.len(), 1, "{:?}", writer.read_keys);
+                assert_eq!(writer.write_keys.len(), 1, "{:?}", writer.write_keys);
+                assert_eq!(
+                    writer.read_keys[0].field_key(),
+                    writer.write_keys[0].field_key()
+                );
+            }
+            assert_ne!(a.write_keys[0].field_key(), b.write_keys[0].field_key());
+            true
+        } else {
+            expr.any_child(check_writers)
+        }
+    }
+
+    let planned = compile_to(
+        &LoadedProgram::test(RECORD_CELL_SIBLING_WRITES),
+        Phase::Planning,
+    )
+    .expect("plan the sibling writes");
+    assert!(check_writers(&planned));
+    check_scalar(RECORD_CELL_SIBLING_WRITES, Value::Int(79));
+}
+
+#[test]
+fn record_cell_whole_writes_and_reads_use_one_snapshot() {
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=3, b=7)
+        with begin():
+            stock := (a=4, b=6)
+        observed = with begin():
+            stock
+        final = await_final(stock)
+        (observed.a + observed.b) * 100 + final.a * 10 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[]⇒[__cell.stock.a,__cell.stock.b]",
+            "[__cell.stock.a,__cell.stock.b]⇒[]"
+        ]
+    );
+    check_scalar(code, Value::Int(1046));
+}
+
+/// A copy of a product cell's read reads the components its uses select, as the read itself
+/// would, and a copy used whole reads every component.
+#[test]
+fn record_cell_copies_read_the_components_their_uses_select() {
+    let code = indoc! {r#"
+        def total(p: {a: Int, b: Int}) => Int:
+            p.a + p.b
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            copy = stock
+            again = copy
+            stock.b := again.a + 10
+        with begin():
+            copy = stock
+            stock.a := total(copy)
+        final = await_final(stock)
+        final.a * 100 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[__cell.stock.a]⇒[__cell.stock.b]",
+            "[__cell.stock.a,__cell.stock.b]⇒[__cell.stock.a]"
+        ]
+    );
+    check_scalar(code, Value::Int(1211));
+}
+
+#[test]
+fn record_cell_overlapping_writes_keep_their_snapshot_dependency() {
+    let code = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a += 3
+        with begin():
+            stock.a += 5
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        ["[__cell.stock.a]⇒[__cell.stock.a]"; 2]
+    );
+    check_scalar(code, Value::Int(92));
+}
+
+#[test]
+fn record_cell_await_waits_for_a_writer_of_another_field() {
+    let code = indoc! {r#"
+        out = test_sink()
+        stock: Cell({a: Int, b: Int}) := (a=0, b=0)
+        with begin():
+            stock.a := 3
+        for item in source1():
+            with begin():
+                stock.b := item
+        out << await_final(stock).a
+    "#};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    {
+        let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
+        source.add_data(&[(Value::UInt(0), Value::Int(100))]);
+        source.set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
+    }
+    crate::it::serving::dispatch_until_idle(&mut program);
+    assert!(out.value().is_err(), "the cell still has a live writer");
+    source
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    crate::it::serving::dispatch_until_idle(&mut program);
+    let Value::Function(rows) = out.value().expect("all cell writers are complete") else {
+        panic!("the sink holds rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, Value::Int(3));
+}
+
+/// A tuple cell splits like a record cell: each position is a key of the cell's store.
+#[test]
+fn tuple_cell_sibling_writes_use_disjoint_commit_keys() {
+    let code = indoc! {r#"
+        stock: Cell({Int, Int}) := (1, 2)
+        with begin():
+            stock.0 += 6
+        with begin():
+            stock.1 += 7
+        final = await_final(stock)
+        final.0 * 10 + final.1
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[__cell.stock._0]⇒[__cell.stock._0]",
+            "[__cell.stock._1]⇒[__cell.stock._1]"
+        ]
+    );
+    check_scalar(code, Value::Int(79));
+}
+
+#[test]
+fn tuple_cell_whole_writes_and_reads_use_one_snapshot() {
+    let code = indoc! {r#"
+        stock: Cell({Int, Int}) := (3, 7)
+        with begin():
+            stock := (4, 6)
+        observed = with begin():
+            stock
+        final = await_final(stock)
+        (observed.0 + observed.1) * 100 + final.0 * 10 + final.1
+    "#};
+    assert_eq!(
+        writer_footprints(code),
+        [
+            "[]⇒[__cell.stock._0,__cell.stock._1]",
+            "[__cell.stock._0,__cell.stock._1]⇒[]"
+        ]
+    );
+    check_scalar(code, Value::Int(1046));
+}

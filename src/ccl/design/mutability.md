@@ -850,6 +850,36 @@ condition permits it. Under a condition reading a recursive value, `channelize` 
 such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for example
 `out << [y for y in ys if y < r]` in a loop over `r`.
 
+### Product cell keys
+
+A cell whose content is a nonempty record or tuple has one storage key for each immediate
+component: each field of a record, each position of a tuple. The components share the cell's
+commit clock. `product_cells::split` binds the initializer once and seeds each key from its
+projection. A projection read takes its component's value at the read's position. A whole read
+assembles the product from one snapshot. A copy of a read reads the components its uses select, as
+the read itself would
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)). A whole
+write evaluates its operand once and contributes all its components at one commit. A write within
+one component updates that component's value.
+
+`block_keys` uses the inferred and written footprint regions to select storage keys. The store
+validates only the keys in the proposal's snapshot. Sibling updates therefore have independent
+validation and carry forward through each other's commits. Projections beneath the same component
+share its key. A cell whose content has an enclosing refinement, or is a dependent tuple, uses the
+whole value as its key: its components have no closed types of their own.
+
+Each key's binder records its cell and its component (`Name::for_cell_part`). The key reaches
+planning as a history binding of the transaction phase's `LetRec`, through every pass between, and
+its binder is what each of those passes carries, as a member's binder carries its home
+([modules.md](../../../docs/modules.md#names-carry-their-home)). The transaction phase, planning and
+the interpreter read the cell and the component there (`Name::cell_part`), never off the key's
+spelling, which only keeps the key's label distinct within its store.
+
+`await_final` observes completion of every writer of the cell. The keys share that completion even
+when a consumer selects only one result component. State takeover assembles the components under
+the cell's declaration identity and projects the carried value when seeding its keys. See
+[Inherit and load](program-evolution.md#inherit-and-load).
+
 ### How many commit stores a program has
 
 **One per set of mutable variables a `with begin():` block relates** — not one per program, and

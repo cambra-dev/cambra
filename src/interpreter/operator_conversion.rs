@@ -374,6 +374,8 @@ struct KeyReadInfo {
     /// record, and an identity has to be unique per program. Assigned by the walk
     /// the guard also reads ([`state_identities`]).
     carried: Option<VarPath>,
+    /// The component this key supplies where the carried variable is a product cell.
+    cell_part: Option<ProjKey>,
     /// The runtime key the variable's value lives under in the commit store map
     /// (`commit` stores only; `Value::Unit` for induction stores).
     runtime_key: Value,
@@ -396,6 +398,46 @@ impl KeyReadInfo {
     }
 }
 
+fn carried_extent(keys: &[&KeyReadInfo]) -> Extent {
+    match keys {
+        [key] if key.cell_part.is_none() => key.value_extent.clone(),
+        parts => Extent::Record(
+            parts
+                .iter()
+                .map(|key| {
+                    (
+                        key.cell_part
+                            .as_ref()
+                            .expect("a split cell has component keys")
+                            .runtime_key(),
+                        key.value_extent.clone(),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn carried_value(tile: &Tile, keys: &[&KeyReadInfo]) -> Option<Value> {
+    match keys {
+        [key] if key.cell_part.is_none() => store_value_now(tile, &key.runtime_key),
+        parts => parts
+            .iter()
+            .map(|key| {
+                let component = key
+                    .cell_part
+                    .as_ref()
+                    .expect("a split cell has component keys");
+                Some((
+                    component.runtime_key(),
+                    store_value_now(tile, &key.runtime_key)?,
+                ))
+            })
+            .collect::<Option<_>>()
+            .map(Value::Record),
+    }
+}
+
 impl StoreReadInfo {
     /// This store's keys that carry state, each with the identity it carries it
     /// under.
@@ -403,6 +445,14 @@ impl StoreReadInfo {
         self.keys
             .values()
             .filter_map(|k| k.carried.as_ref().map(|path| (path, k)))
+    }
+
+    fn carried_variables(&self) -> HashMap<&VarPath, Vec<&KeyReadInfo>> {
+        let mut variables: HashMap<_, Vec<_>> = HashMap::new();
+        for (path, key) in self.carried_keys() {
+            variables.entry(path).or_default().push(key);
+        }
+        variables
     }
 }
 
@@ -679,8 +729,8 @@ impl OperatorMap {
             // its seed where the store has decided nothing. A store that has run no
             // position still holds a value to hand on: its own init, or — for one
             // this version already resumed — the value the version before it left.
-            for (path, key) in info.carried_keys() {
-                if let Some(value) = store_value_now(&tile, &key.runtime_key) {
+            for (path, keys) in info.carried_variables() {
+                if let Some(value) = carried_value(&tile, &keys) {
                     let prior = out.insert(path.clone(), value);
                     debug_assert!(
                         prior.is_none(),
@@ -696,10 +746,10 @@ identities is not distinguishing them",
     /// The extent the graph's store declares for `path`, which is what a value
     /// read off it is.
     fn declared_extent(&self, path: &VarPath) -> Option<Extent> {
-        self.stores()
-            .flat_map(StoreReadInfo::carried_keys)
-            .find(|(p, _)| *p == path)
-            .map(|(_, key)| key.value_extent.clone())
+        self.stores().find_map(|store| {
+            let keys = store.carried_variables();
+            keys.get(path).map(|keys| carried_extent(keys))
+        })
     }
 
     /// Whether the variable at `path` is declared at a type that mentions a nominal type.
@@ -1580,7 +1630,7 @@ in it has a correspondent",
         }
 
         for info in predecessor.stores() {
-            for (path, key) in info.carried_keys() {
+            for (path, keys) in info.carried_variables() {
                 let Some(decl) = declared.get(path) else {
                     // Declared by the new version or read by a `@LoadFrom`: an *or*,
                     // and doing both is ordinary — that is how a program keeps
@@ -1593,16 +1643,17 @@ in it has a correspondent",
                 // A declared type the conversion context cannot resolve to an
                 // extent is a compile error the real compile will raise with its
                 // own diagnostic; the extent comparison has nothing to add.
-                if key.holds_nominal || decl.ty.mentions_nominal() {
+                if keys.iter().any(|key| key.holds_nominal) || decl.ty.mentions_nominal() {
                     out.push(StateConflict::NominalState { path: path.clone() });
-                } else if let Ok(extent) = self.extent_of(&decl.ty)
-                    && extent != key.value_extent
-                {
-                    out.push(StateConflict::Retyped {
-                        path: path.clone(),
-                        held: key.value_extent.clone(),
-                        declared: extent,
-                    });
+                } else if let Ok(extent) = self.extent_of(&decl.ty) {
+                    let held = carried_extent(&keys);
+                    if extent != held {
+                        out.push(StateConflict::Retyped {
+                            path: path.clone(),
+                            held,
+                            declared: extent,
+                        });
+                    }
                 }
                 if let Some(now) = site_moved(path, info.site, &declared) {
                     out.push(StateConflict::Moved {
@@ -1675,18 +1726,22 @@ in it has a correspondent",
             // into. Only a variable with neither begins empty, so only those can be
             // missing a prefix — counting a loaded one as fresh reported a position that
             // was never lost, and taking it as proof the store restarts hid one that was.
+            let loaded: HashSet<_> = vars
+                .iter()
+                .filter(|v| load_from_derived.contains(&v.key.init.node_id()))
+                .map(|v| &v.path)
+                .collect();
+            let resumes = |path: &VarPath| carried.contains_key(path) || loaded.contains(path);
+            let mut fresh_paths = HashSet::new();
             let fresh: Vec<&VarPath> = vars
                 .iter()
-                .filter(|v| {
-                    !carried.contains_key(&v.path)
-                        && !load_from_derived.contains(&v.key.init.node_id())
-                })
                 .map(|v| &v.path)
+                .filter(|path| !resumes(path) && fresh_paths.insert(*path))
                 .collect();
             if fresh.is_empty() {
                 continue;
             }
-            let continues = fresh.len() < vars.len();
+            let continues = vars.iter().any(|v| resumes(&v.path));
             let Some(writer_sources) = sources.get(&node) else {
                 continue;
             };
@@ -4131,7 +4186,15 @@ fn build_commit_store(
         // a transaction decides without discarding what it has committed — the
         // same rule the induction path follows, and the reason state is keyed by
         // variable rather than by store.
-        let carried = ctx.offer.mutable_state.get(&paths[i]);
+        let carried = ctx.offer.mutable_state.get(&paths[i]).map(|value| {
+            let Some((_, component)) = k.name.cell_part() else {
+                return value;
+            };
+            let Value::Record(fields) = value else {
+                unreachable!("state takeover checks the cell's product extent");
+            };
+            &fields[&component.runtime_key()]
+        });
         let seed_op: Arc<dyn TileOperator> = match carried {
             Some(carried) => {
                 trace!("resuming transactional {field} from the retired version's value");
@@ -4146,6 +4209,7 @@ fn build_commit_store(
                 by_item: None,
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: k.name.cell_part().map(|(_, component)| component.clone()),
                 runtime_key,
                 value_extent: key_value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
@@ -4206,7 +4270,33 @@ fn build_commit_store(
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let mut cells: HashMap<&Name, Vec<Value>> = HashMap::new();
+    let mut roots = HashMap::new();
+    for key in keys {
+        if let Some((root, _)) = key.name.cell_part() {
+            let key = runtime_key(&key.name);
+            cells.entry(root).or_default().push(key.clone());
+            roots.insert(key, root);
+        }
+    }
+    let completion = (!cells.is_empty()).then(|| {
+        writer_write_keys
+            .iter()
+            .map(|writes| {
+                let mut keys = Vec::new();
+                let mut seen = HashSet::new();
+                for k in writes {
+                    let group = roots
+                        .get(k)
+                        .map_or(std::slice::from_ref(k), |root| cells[root].as_slice());
+                    keys.extend(group.iter().filter(|k| seen.insert(*k)).cloned());
+                }
+                keys
+            })
+            .collect()
+    });
+    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
+        .with_completion_keys(completion);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
@@ -4340,6 +4430,7 @@ fn build_commit_store(
                     // versions.
                     carry_forward: false,
                     carried: None,
+                    cell_part: None,
                     runtime_key: store_key(&field),
                     value_extent: tap_value_extent,
                     holds_nominal: false,
@@ -4797,6 +4888,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
             // is the node, not the key.
             let site = content_hash(e);
             let value_tys = key_value_types(e);
+            let mut cell_paths = HashMap::<&Name, VarPath>::new();
             for k in keys {
                 // A store the source writes is named by its loop's or its declaration's
                 // site. One the compiler introduced, an exception scan's, has no place in the
@@ -4805,20 +4897,31 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                     Some(store) => scope_segments(store),
                     None => w.chain.clone(),
                 };
-                let name = k.name.field_key().to_string();
-                let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
-                w.out.variables.push(MutableVariable {
-                    path: VarPath {
+                let path_for = |name: &Name| {
+                    let name = name.field_key().to_string();
+                    let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
+                    let path = VarPath {
                         scope,
                         name,
                         index: *index,
-                    },
+                    };
+                    *index += 1;
+                    path
+                };
+                let path = match k.name.cell_part() {
+                    Some((root, _)) => cell_paths
+                        .entry(root)
+                        .or_insert_with(|| path_for(root))
+                        .clone(),
+                    None => path_for(&k.name),
+                };
+                w.out.variables.push(MutableVariable {
+                    path,
                     key: k,
                     value_ty: value_tys[&k.name.field_key()].clone(),
                     declared_by: e.node_id(),
                     site,
                 });
-                *index += 1;
             }
         }
         if let TypedExprNode::LoadFrom(name) = &e.node {
@@ -4911,18 +5014,49 @@ impl<'e> StateIdentities<'e> {
     /// disagreement reads as a variable that is still declared having been
     /// dropped.
     fn declared(&self) -> HashMap<VarPath, DeclaredVariable> {
-        self.variables
-            .iter()
-            .map(|v| {
-                (
+        let mut declared = HashMap::new();
+        let mut products: HashMap<&VarPath, (_, Vec<(&ProjKey, &Type)>)> = HashMap::new();
+        for v in &self.variables {
+            if let Some((_, component)) = v.key.name.cell_part() {
+                products
+                    .entry(&v.path)
+                    .or_insert_with(|| (v.site, Vec::new()))
+                    .1
+                    .push((component, &v.value_ty));
+            } else {
+                declared.insert(
                     v.path.clone(),
                     DeclaredVariable {
                         ty: v.value_ty.clone(),
                         site: v.site,
                     },
-                )
-            })
-            .collect()
+                );
+            }
+        }
+        // A product cell's state is its record or tuple, assembled from its component keys.
+        for (path, (site, mut parts)) in products {
+            let ty = match parts.first().map(|(component, _)| component) {
+                Some(ProjKey::Index(_)) => {
+                    parts.sort_by_key(|(component, _)| *component);
+                    Type::Tuple(parts.into_iter().map(|(_, ty)| ty.clone()).collect())
+                }
+                _ => Type::Record(
+                    parts
+                        .into_iter()
+                        .map(|(component, ty)| {
+                            let ProjKey::Field(label) = component else {
+                                unreachable!(
+                                    "a product cell's components are all fields or all positions"
+                                )
+                            };
+                            (label.clone(), ty.clone())
+                        })
+                        .collect(),
+                ),
+            };
+            declared.insert(path.clone(), DeclaredVariable { ty, site });
+        }
+        declared
     }
 
     /// The value each `@LoadFrom(x)` site this version reads resolves to, given
@@ -5253,6 +5387,7 @@ fn store_parts(
                 by_item: None,
                 carry_forward: false, // a tap fires only at its own position
                 carried: None,
+                cell_part: None,
                 runtime_key,
                 value_extent,
                 holds_nominal: false,
@@ -5440,6 +5575,7 @@ fn build_nested_induction_store(
                 // against.
                 carry_forward: true,
                 carried: None,
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: false,
@@ -5579,6 +5715,7 @@ fn build_induction_store_single(
                 // computed-init empty fold.
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
