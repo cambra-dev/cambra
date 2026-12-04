@@ -1032,7 +1032,11 @@ storage replaces the fence, and the committer then refuses every batch of the ea
 
 The committer writes to a `CheckpointStorage`. Its `write` queues the batch and returns, so no
 operation waits for storage. Its thread takes every batch queued since its last commit, commits them
-to the storage in one commit, and then advances `durable_through`.
+to the storage in one commit, and then advances `durable_through`. The storage on disk is a
+`RedbStorage`: a redb file that keeps the latest record of each key and commits each group in one
+write transaction with immediate durability. redb locks the file for the process that opens it, so
+the fence excludes only a `CheckpointCommitter` whose storage another `CheckpointCommitter` in the
+same process opened later.
 
 ##### Release gates
 
@@ -1133,9 +1137,11 @@ boundary. The store is a `CheckpointCommitter` whose thread holds the queued bat
 point, and once at every third. A crash keeps what the storage has committed. The test recovers
 after a crash at a sample of the crash points that ends at a run's last step, and at every crash
 point with `CAMBRA_EVERY_CRASH_POINT=1`. It also crashes with each prefix of the queued batches
-committed. The storage is in memory. A loop's store's release of its body stops at the drive's gate,
-so the drive reclaims an emitted row only once a durable checkpoint of the store holds the decision
-the row fed.
+committed. The storage is in memory. With every row in one pull, a retaining source and one worker,
+the test also runs each program over a `RedbStorage`, and the recovered process opens a copy of the
+file taken at the crash point. A loop's store's release of its body stops at the drive's gate, so
+the drive reclaims an emitted row only once a durable checkpoint of the store holds the decision the
+row fed.
 
 ### Sinks persist their release
 

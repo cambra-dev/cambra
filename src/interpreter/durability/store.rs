@@ -43,7 +43,6 @@ pub(crate) enum StoreError {
     Stopped,
     /// The storage failed, as the message says. The writer commits nothing after
     /// it.
-    #[expect(dead_code, reason = "no storage fails until a storage on disk exists")]
     Storage(std::sync::Arc<str>),
 }
 

@@ -5,7 +5,8 @@
 //! A [`CheckpointCommitter`] writes through a thread of its own to a
 //! [`committer::CheckpointStorage`]: a write queues its batch and returns, and the thread commits
 //! the batches queued since its last commit in one commit, under the fence the committer's open
-//! answered.
+//! answered. The storage on disk is a [`redb_storage::RedbStorage`], which keeps the latest record
+//! of each key in a redb file and makes each commit one durable write transaction.
 //!
 //! A run is durable when it starts through [`DurableRun::start`]. The start restores the graph from
 //! the store's records and installs a [`ReleaseGate`] on each data holder ([`visit_holders`]).
@@ -148,6 +149,7 @@
 mod capture;
 mod committer;
 mod gate;
+mod redb_storage;
 mod store;
 
 #[cfg(doc)]
@@ -161,6 +163,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) use capture::{Capture, Operation, as_issued, begin, current, end};
 pub(crate) use committer::CheckpointCommitter;
 pub(crate) use gate::ReleaseGate;
+#[cfg(test)]
+pub(crate) use redb_storage::{RedbStorage, TempFile};
 pub(crate) use store::{CheckpointKey, StoreError};
 
 use crate::interpreter::TileGuard;
