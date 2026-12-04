@@ -704,18 +704,9 @@ impl TileProducer for MapExtractAggregateProducer {
         // Extracted collections are a column over the groups kept, so their statements name
         // only those paths. The input's enclosing completion statements remain unchanged.
         let values = CurryLevel::new(self.input.tiling().levels());
-        if output.values_at(values).holds_a_level() {
-            let rows = Predicate::union_all(
-                output
-                    .row_paths_at(values.index())
-                    .iter()
-                    .map(|path| Predicate::exactly(path))
-                    .collect(),
-            );
-            output
-                .values_at_mut(values)
-                .map_level_predicates(&mut |depth, stated| stated.qualified_by(&rows, depth));
-        }
+        let mut extracted = output.values_at_mut(values).take();
+        extracted.qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(keys)));
+        *output.values_at_mut(values) = extracted;
         // A key whose aggregation is not terminal is held back, not absent: no statement may
         // call it decided, so the answer is restricted to the other keys, which also cuts a
         // statement above that would state it ([`Tile::restrict_to`]).

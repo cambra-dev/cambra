@@ -332,6 +332,11 @@ impl HeldPrefix {
 }
 
 impl Tile {
+    /// Move this tile out, leaving an allocation-free placeholder.
+    pub(crate) fn take(&mut self) -> Tile {
+        std::mem::replace(self, Tile::Scalar(ColumnValue::Units(0)))
+    }
+
     /// Whether every logical row can be read as a materialized value.
     pub(crate) fn is_complete_column(&self) -> bool {
         match self {
@@ -2269,8 +2274,25 @@ impl Tile {
             "qualifying by keys reads them as whole paths, so the collection is one row with no \
              level above: {self:?}"
         );
-        let rows = Predicate::from_column_value(domain);
-        codomain.map_level_predicates(&mut |depth, pred| pred.qualified_by(&rows, depth));
+        codomain.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            Predicate::from_column_value(domain)
+        }));
+    }
+
+    /// Restate nested completion under the rows that supplied this column. Several
+    /// columns from the same read can share the rows. A flat value or an empty
+    /// statement never forces their construction.
+    pub(crate) fn qualify_under_rows(
+        &mut self,
+        rows: &std::cell::LazyCell<Predicate, impl FnOnce() -> Predicate>,
+    ) {
+        self.map_level_predicates(&mut |depth, stated| {
+            if stated.is_false() {
+                Predicate::False
+            } else {
+                stated.qualified_by(rows, depth)
+            }
+        });
     }
 
     /// Replace every collection level's `domain_predicate` along this chain, outermost
@@ -4930,6 +4952,26 @@ mod tests {
             stated,
             BitSet::new(),
         )
+    }
+
+    #[test]
+    fn qualifying_columns_only_reads_parent_paths_for_nonempty_statements() {
+        let calls = std::cell::Cell::new(0);
+        let rows = std::cell::LazyCell::new(|| {
+            calls.set(calls.get() + 1);
+            Predicate::point(Value::UInt(7))
+        });
+        Tile::from_uints(vec![1]).qualify_under_rows(&rows);
+        group(vec![], vec![], Predicate::False).qualify_under_rows(&rows);
+        assert_eq!(calls.get(), 0);
+        for _ in 0..2 {
+            let mut closed = group(vec![], vec![], Predicate::True);
+            closed.qualify_under_rows(&rows);
+            let statement = closed.level_statement();
+            assert!(statement.contains_path(&[Value::UInt(7), Value::UInt(1)]));
+            assert!(!statement.contains_path(&[Value::UInt(8), Value::UInt(1)]));
+        }
+        assert_eq!(calls.get(), 1);
     }
 
     /// The path to one key, read up the levels above it, is the one `paths_at` gives it, an
