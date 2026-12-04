@@ -1418,27 +1418,42 @@ impl TileProducer for MakeRecordProducer {
         Tile::record(fields)
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        // A record guard names one guard per field, and each goes to that field's operand.
-        // A later pull re-reads every operand, and each withholds what it was told.
-        match &obsolete_guard {
-            g if g.is_empty() => {}
-            TileGuard::Record(fields) => {
-                for (name, input) in self.names.iter().zip(self.inputs.iter()) {
-                    if let Some(field) = fields.get(name) {
-                        input.release(field.clone());
-                    }
-                }
+    fn obsolete_guard(&self) -> TileGuard {
+        TileGuard::Record(
+            self.names
+                .iter()
+                .cloned()
+                .zip(self.inputs.iter().map(|input| input.obsolete_guard()))
+                .collect(),
+        )
+    }
+
+    fn release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        // A release after retirement still reaches the operands so they can finish
+        // reclamation on a repeated delivery, including an empty one.
+        let guard = if guard.is_empty() {
+            let released = self.obsolete_guard();
+            if !released.is_universal() {
+                return;
             }
-            g if g.is_universal() => {
-                for input in self.inputs.iter() {
-                    input.release(input.tiling().universal_guard());
-                }
-            }
-            other => panic!(
-                "{} cannot honor the release guard {other:?}, which does not name its fields",
-                self.name()
-            ),
+            released
+        } else {
+            guard
+        };
+        let TileGuard::Record(fields) = guard else {
+            unreachable!("a normalized release of a product value names its fields")
+        };
+        for (name, input) in self.names.iter().zip(&self.inputs) {
+            input.release(fields[name].clone());
         }
     }
 }
@@ -2177,12 +2192,11 @@ mod tests {
         };
 
         producer.release(out_tiling.universal_guard());
+        producer.release(out_tiling.empty_guard());
         for (i, log) in logs.iter().enumerate() {
             let seen = log.read().unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                seen.iter().any(|g| g.is_universal()),
-                "operand {i} should have been released universally, saw {seen:?}"
-            );
+            assert_eq!(seen.len(), 2, "operand {i} receives the repeat release");
+            assert!(seen.iter().all(TileGuard::is_universal));
         }
     }
 
@@ -2261,6 +2275,42 @@ mod tests {
             "the other operand is not, got {:?}",
             logs[1].read().unwrap_or_else(PoisonError::into_inner),
         );
+    }
+
+    #[test]
+    fn make_record_reads_a_sibling_after_field_release_and_reports_its_inputs() {
+        let int = Extent::Base(BaseType::Int);
+        let field = |value| {
+            Arc::new(Constant::new(Value::Int(value), int.clone())) as Arc<dyn TileOperator>
+        };
+        let op = Arc::new(MakeRecord::new_named(vec![
+            ("qty".into(), field(3)),
+            ("price".into(), field(50)),
+        ]));
+        let whole = op.tiling().universal_guard();
+        let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let qty = Projection::of_field("qty", Projection::Everything).guard(reader.tiling());
+        reader.release(qty.clone());
+        assert_eq!(reader.obsolete_guard(), qty);
+        let read = || crate::interpreter::dispatcher::in_a_run(|| reader.get(whole.clone()));
+        let Tile::Record { fields, .. } = read() else {
+            panic!("expected a record")
+        };
+        assert!(fields["qty"].is_empty());
+        assert_eq!(fields["price"], Tile::from_ints(vec![50]));
+
+        // The second operand records its own release. A separate local record would
+        // still describe price as live until MakeRecord itself received another release.
+        reader.visit_input_producers(&mut |role, input| {
+            if role == "1" {
+                input.release(input.tiling().universal_guard());
+            }
+        });
+        assert!(reader.obsolete_guard().is_universal());
+        let Tile::Record { fields, .. } = read() else {
+            panic!("expected a record")
+        };
+        assert!(fields.values().all(Tile::is_empty));
     }
 
     /// `UInt ⤇ {a: Int, xs: UInt ⤇ Int}`: a record holding a collection, under a level.
