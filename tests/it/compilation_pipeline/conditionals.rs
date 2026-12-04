@@ -1519,6 +1519,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
 
 /// A branch's binding, read twice by the paths below it, is evaluated only where the branch
 /// is taken: `t` is `12 // i`, which divides by zero at the position the outer guard refuses.
+/// The inner guard proves `u`, bound to `t - 4`, nonzero.
 #[test]
 fn a_branch_binding_read_by_nested_guards_is_evaluated_only_in_the_branch() {
     let source = indoc! {r#"
@@ -1527,7 +1528,8 @@ fn a_branch_binding_read_by_nested_guards_is_evaluated_only_in_the_branch() {
             if i != 0:
                 t = 12 // i
                 if t != 4:
-                    if 12 // (t - 4) < 0:
+                    u = t - 4
+                    if 12 // u < 0:
                         x += t
         x
     "#};
@@ -1545,7 +1547,8 @@ fn a_branch_binding_two_writes_read_is_evaluated_only_in_the_branch() {
         y := 0
         for i in [1, 2, 3]:
             if i != 2:
-                t = 10 // (i - 2)
+                d = i - 2
+                t = 10 // d
                 x += t
                 y += t * t
             out << x * 100 + y

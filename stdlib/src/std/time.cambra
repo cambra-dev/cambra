@@ -43,10 +43,10 @@ pub type Instant = Int
 
 # A length of time in nanoseconds: positive, zero or negative.
 #
-# Durations compare, add and subtract. `Duration * Int` is a `Duration`, and
-# `Duration // Duration` is the `Int` count of whole divisor lengths in the dividend, rounded toward
-# negative infinity as `Int` division is. Division by a zero `Duration` is undefined, as `Int`
-# division by zero is (docs/chl-spec.md, "Partiality is not yet defined [Open]").
+# Durations compare, add and subtract. `Duration * Int` and `Duration // Int` are `Duration`s. The
+# quotient rounds toward negative infinity and takes a nonzero `Int` divisor, as `Int` division
+# does. A `//`'s divisor is an `Int` whichever instance answers it, so two durations divide through
+# their counts: `as_nanoseconds(d) // as_nanoseconds(e)`, with the divisor's count proven nonzero.
 pub type Duration = Int
 
 instance Equatable(Instant, Instant)
@@ -84,10 +84,10 @@ instance Multipliable(Duration, Int):
     def mul(d, n):
         Duration::new(d.extract() * n)
 
-instance Divisible(Duration, Duration):
-    Output = Int
-    def div(d, e):
-        d.extract() // e.extract()
+instance Divisible(Duration, Int):
+    Output = Duration
+    def div(d, n):
+        Duration::new(d.extract() // n)
 
 # The runtime's clock, in nanoseconds since the Unix epoch: a reading, whose value the compiler
 # supplies (docs/chl-spec.md, "9.16 The std root").

@@ -110,17 +110,10 @@ fn broken_kind(cell: &str) -> Option<&'static str> {
 /// leaves it undefined. The interpreter's refusal is the answer, so a cell here agrees when the
 /// interpreter refuses, whatever the compiler does
 /// (`undefined_cells_are_refused_by_the_interpreter`).
-const UNDEFINED: &[(&str, &str)] = &[
-    (
-        "max_arg/all_filtered",
-        "`max` of an empty collection is not defined (`docs/chl-spec.md`, \"7.1 Aggregates\")",
-    ),
-    (
-        "mut_write_rhs/binder_floordiv_left[acc]",
-        "`acc` is 0 when `100 // acc` first reads it, and division by zero is not defined \
-         (`docs/chl-spec.md`, \"3. Expression semantics\")",
-    ),
-];
+const UNDEFINED: &[(&str, &str)] = &[(
+    "max_arg/all_filtered",
+    "`max` of an empty collection is not defined (`docs/chl-spec.md`, \"7.1 Aggregates\")",
+)];
 
 /// Whether `cell` is one of the [`UNDEFINED`] cells.
 fn is_undefined(cell: &str) -> bool {
@@ -1529,8 +1522,9 @@ fn fillers() -> Vec<Filler> {
                 hn * 2
         "#}, expr: "helper_fn2({b})" },
         Filler { name: "binder_ternary", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "({b} if {b} > 1 else 0)" },
-        // An arm that divides by zero where the binder is 1, which its guard keeps off-path.
-        Filler { name: "binder_partial_ternary", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "(6 // ({b} - 1) if {b} > 1 else 0)" },
+        // An arm that divides by zero where the binder is 0, which its guard keeps off-path. The
+        // guard is also what proves the divisor nonzero.
+        Filler { name: "binder_partial_ternary", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "(6 // {b} if {b} != 0 else 0)" },
         Filler { name: "binder_elif", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "({b} if {b} > 2 else {b} * 10 if {b} > 1 else 0)" },
         Filler { name: "binder_pow", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "{b} ** 2" },
         // A correlated filter whose body reads the binder too, beside `binder_in_comp_filter`,
@@ -1575,7 +1569,6 @@ fn fillers() -> Vec<Filler> {
         Filler { name: "binder_sub_right", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "{b} - 7" },
         Filler { name: "binder_sub_left", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "7 - {b}" },
         Filler { name: "binder_floordiv_right", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "{b} // 3" },
-        Filler { name: "binder_floordiv_left", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "100 // {b}" },
         Filler { name: "binder_mul_left", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "3 * {b}" },
         Filler { name: "binder_literal_chain", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "({b} + 1) * 2 - 3" },
         Filler { name: "binder_shared_operand", ty: Ty::Int, needs: &[Ty::Int], decls: "", expr: "{b} * {b} + {b}" },

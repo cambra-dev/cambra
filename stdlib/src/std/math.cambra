@@ -4,9 +4,7 @@
 # `std::math` declares no state and opens no source, so a module imports it
 # (docs/chl-spec.md, "9.7 Importing asserts a shareable module").
 #
-# Each function answers every argument of its parameter types, except `abs` of the least
-# `Int`: its absolute value is not representable
-# (docs/chl-spec.md, "Partiality is not yet defined [Open]").
+# Each function answers every argument of its parameter types.
 #
 # Example, the position of a value among `n` buckets, from `0` through `n - 1`:
 #
@@ -27,21 +25,21 @@ pub def sign(n: Int) => {Int where _ >= -1 and _ <= 1}:
 
 # Returns the larger of `a` and `b`. `max` is the aggregate over a collection's elements, so the
 # function of two `Int`s is `max_of`.
-pub def max_of(a: Int, b: Int) => Int:
+pub def max_of(a: Int, b: Int) => {Int where _ >= a and _ >= b and (_ == a or _ == b)}:
     a if a >= b else b
 
 # Returns the smaller of `a` and `b`. `min` is the aggregate over a collection's elements, so the
 # function of two `Int`s is `min_of`.
-pub def min_of(a: Int, b: Int) => Int:
+pub def min_of(a: Int, b: Int) => {Int where _ <= a and _ <= b and (_ == a or _ == b)}:
     a if a <= b else b
 
 # Returns `n` where it is from `low` through `high`, `low` where `n` is below `low`, and `high`
-# where `n` is above `high`. Where `low` is above `high`, the result is `low`.
-pub def clamp(n: Int, low: Int, high: Int) => Int:
-    max_of(low, min_of(n, high))
+# where `n` is above `high`. `high` is at least `low`.
+pub def clamp(n: Int, low: Int, high: {Int where _ >= low}) => {Int where _ >= low and _ <= high}:
+    low if n < low else (high if n > high else n)
 
 # Returns the remainder of floor division, as Python's `a % b`: the remainder is `0` or has
 # `b`'s sign, and its magnitude is less than `b`'s magnitude.
-# `mod(-7, 3)` is `2`; `mod(7, -3)` is `-2`. The result is representable for every nonzero divisor.
+# `mod(-7, 3)` is `2`; `mod(7, -3)` is `-2`.
 @Builtin
 pub def mod(a: Int, b: {Int where _ != 0}) => Int
