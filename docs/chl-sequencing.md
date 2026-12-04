@@ -354,12 +354,10 @@ context juxtaposes them.
 ([Juxtaposition](#juxtaposition)).
 
 - **A loop's iterations run in its source's position order in a sequential context, and
-  concurrently in a concurrent one.** A comprehension evaluates its elements in the same way. Apart
-  from a loop whose body lets an exception escape
-  ([Exceptions and loop order](#exceptions-and-loop-order)), a loop is ordered only in a sequential
-  context.
+  concurrently in a concurrent one.** A comprehension evaluates its elements in the same way.
 - **A loop in a concurrent context writes no `Mut` declared outside it, and its body does not
-  require `InOrder`.** Its body takes `concurrent`.
+  require `InOrder`.** Its body takes `concurrent`. Its body also lets no exception escape
+  ([Exceptions and loop order](#exceptions-and-loop-order)).
 - **A sequential context does not change a loop's result.** The compiler may run the iterations of
   `total += x` in parallel where it proves the result the same.
 - **No loop needs a header that sets its order.** `with concurrency::unlimited():` around a loop
@@ -439,11 +437,10 @@ the two needs another spelling.
 
 #### Exceptions and loop order
 
-**[Decided]** An exception that leaves a loop body orders the loop.
-
-**[Open]** — whether the order an escaping exception imposes needs a sequential context. If it
-does, a loop in a concurrent context whose body lets an exception escape is an error, as a loop that
-writes a `Mut` declared outside it is. If it does not, the visible `try` is the only mark.
+**[Decided]** A loop whose body lets an exception escape runs only in a sequential context. In a
+concurrent context it is an error, as a loop that writes a `Mut` declared outside it is. A
+comprehension whose element lets an exception escape follows the same rule. The rule does not apply
+to an exception that the body catches.
 
 ### Consequences of the exception model
 
@@ -844,8 +841,9 @@ Two requests run their read and write of the configuration one at a time, so no 
 ## Changes to other documents
 
 - [Collections are unordered](chl-spec.md#collections-are-unordered) and
-  [Ordered loops](chl-spec.md#ordered-loops): an ordered loop occurs only in a sequential context,
-  or where an exception leaves its body. No loop has a header that sets its order.
+  [Ordered loops](chl-spec.md#ordered-loops): an ordered loop occurs only in a sequential context.
+  A loop whose body lets an exception escape is an error in a concurrent context. No loop has a
+  header that sets its order.
 - [Evaluation order is unspecified](chl-spec.md#evaluation-order-is-unspecified) and
   [8.5 Ordering and concurrency](chl-spec.md#85-ordering-and-concurrency): program start is not an
   event. Juxtaposed statements run in written order in a sequential context and concurrently in a
@@ -881,21 +879,19 @@ Two requests run their read and write of the configuration one at a time, so no 
 3. **The std audit.** Which std APIs require `InOrder`, starting from the table under
    [Which functions require `InOrder`](#which-functions-require-inorder).
 4. **`try` and `try:`.** One of the two needs another spelling.
-5. **An escaping exception in a concurrent context.** Under
-   [Exceptions and loop order](#exceptions-and-loop-order).
-6. **The mechanism for `Temporal`.** A trait on domains or a property that the compiler tracks.
-7. **The name `Temporal`.** Temporal is also the name of a durable-execution product, so a reader
+5. **The mechanism for `Temporal`.** A trait on domains or a property that the compiler tracks.
+6. **The name `Temporal`.** Temporal is also the name of a durable-execution product, so a reader
    may take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
-8. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
+7. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
    Boxing a source's collection keeps its anchor only if a witness kind can carry a trait instance.
-9. **Inference of source domains.** Whether inference keeps a source's domain through derived
+8. **Inference of source domains.** Whether inference keeps a source's domain through derived
    collections, and tells an aggregate from a result over the same domain, has not been checked.
-10. **Deadlines.** A reply that never arrives holds a sequential block, and the reply to the request
-    that started it, open without limit. Whether every external call takes a deadline is open.
-11. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
+9. **Deadlines.** A reply that never arrives holds a sequential block, and the reply to the request
+   that started it, open without limit. Whether every external call takes a deadline is open.
+10. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
     limit, and whether a program can read the available parallelism
     ([Limits on a concurrent context](#limits-on-a-concurrent-context)).
-12. **Calls that may not return.** How a signature states the property, and whether the keyword
+11. **Calls that may not return.** How a signature states the property, and whether the keyword
     is `await`. `await_final(x)` is a call that may not return where a writer of `x` stays live, so
     the two spellings overlap ([Calls that may not return](#calls-that-may-not-return)).
 

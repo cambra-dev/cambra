@@ -727,9 +727,9 @@ section is implemented.
 > **Direction [Decided] — loops are ordered only in a sequential context.** Under
 > [chl-sequencing.md](chl-sequencing.md#loops), a loop's iterations are juxtaposed under the
 > context in which the loop is written. They run in order in a sequential context, and
-> concurrently in a concurrent one. A loop is also ordered where an exception leaves its body. A
-> body that writes a `Mut` declared outside the loop is an error in a concurrent context rather
-> than an ordered loop. No loop has a header that sets its order.
+> concurrently in a concurrent one. A body that writes a `Mut` declared outside the loop, or that
+> lets an exception escape, is an error in a concurrent context rather than an ordered loop. No loop
+> has a header that sets its order.
 
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
