@@ -19,7 +19,8 @@ use crate::ccl::{AggregateComponent, AggregateKind, Aggregates, Label};
 /// The zip's input is a collection, `𝐷 ⤇ 𝑉`, and each `𝑔ᵢ` maps one element `𝑉 ⇒ 𝑊ᵢ`. A tuple
 /// zip fuses the same way, its fields named by position. Bottom-up, so a zip inside an arm is
 /// fused before the arm is read. An arm that filters its elements before it folds them becomes a
-/// component with a keep field ([`arm_fold`]).
+/// component with a keep field ([`arm_fold`]). A zip that has other arms besides at least two
+/// such aggregations fuses those beside the others ([`fused_arms`]).
 ///
 /// A run of adjacent `let`s that each aggregate an element-wise map of one let-bound collection
 /// `𝑋` folds the same way, into one `let` of the `aggregates` that each binding projects:
@@ -59,7 +60,7 @@ pub(super) fn fuse_aggregates(expr: &mut Expr) {
     // The fused steps join the chain, which `simplify` left flat. A chain that was only the pair
     // and its arms is the fused steps themselves.
     let TypedExprNode::Compose(steps) = fused.node else {
-        unreachable!("fused arms are a map then an `aggregates`")
+        unreachable!("fused arms are a chain of steps")
     };
     elts.extend(steps);
     debug_assert!(elts.len() >= 2, "a chain holds at least two steps");
@@ -77,9 +78,9 @@ pub(super) fn fuse_aggregates(expr: &mut Expr) {
 /// collection made of it: `(a=sum(g), b=sum([x for x in [y for y in g if 𝑝] if 𝑞]))` pairs `g`
 /// with its filtered copy. The arms over the group are the case whose pair is `id`.
 struct ArmZip<'a> {
-    /// Each arm with the field its result is stored under: a record's label, or a tuple
-    /// position's field name.
-    arms: Vec<(SmolStr, &'a Expr)>,
+    /// Each arm with the field its result is stored under, a record's label or a tuple
+    /// position's field name, and a record arm's entry.
+    arms: Vec<(SmolStr, Option<&'a RecordEntry>, &'a Expr)>,
     /// The pair's components, or `None` where the arms read the group itself.
     pair: Option<&'a [Expr]>,
     /// The group, a collection `𝐷 ⤇ 𝑉`.
@@ -97,15 +98,15 @@ impl<'a> ArmZip<'a> {
         if !is_builtin(function, Builtin::Zip) {
             return None;
         }
-        let read: Vec<(SmolStr, &Expr)> = match &argument.node {
+        let read: Vec<(SmolStr, Option<&RecordEntry>, &Expr)> = match &argument.node {
             TypedExprNode::Record(entries) => entries
                 .iter()
-                .map(|e| (e.label.runtime_key(), &e.value))
+                .map(|e| (e.label.runtime_key(), Some(e), &e.value))
                 .collect(),
             TypedExprNode::Tuple(elts) => elts
                 .iter()
                 .enumerate()
-                .map(|(i, e)| (crate::interpreter::tuple_field(i), e))
+                .map(|(i, e)| (crate::interpreter::tuple_field(i), None, e))
                 .collect(),
             _ => return None,
         };
@@ -138,6 +139,22 @@ impl<'a> ArmZip<'a> {
             input,
             result: arms.ty.codomain()?,
         })
+    }
+
+    /// The type of the field `field` of what the zip yields.
+    fn result_of(&self, field: &SmolStr) -> Option<Type> {
+        match self.result.peel_refinements() {
+            Type::Record(fields) => fields
+                .iter()
+                .find(|(label, _)| label.runtime_key() == *field)
+                .map(|(_, ty)| ty.clone()),
+            Type::Tuple(elts) => self
+                .arms
+                .iter()
+                .position(|(f, _, _)| f == field)
+                .and_then(|i| elts.get(i).cloned()),
+            _ => None,
+        }
     }
 
     /// The arm `arm` of a zip over a pair, `.𝑖 ≫ 𝑟`, as a function of the group: `𝑓ᵢ ≫ 𝑟`, with
@@ -180,8 +197,24 @@ impl<'a> ArmZip<'a> {
 }
 
 /// The fused form of the zip `arms`, read through `pair` where there is one ([`ArmZip`]), where
-/// every arm aggregates an element-wise map of the group. The result is `row ▷ map ≫
-/// aggregates(…)`, a function of the group.
+/// at least two arms aggregate an element-wise map of the group. The result is a function of the
+/// group.
+///
+/// Where every arm does, it is `row ▷ map ≫ aggregates(…)`. Otherwise the fused arms fold beside
+/// the others, which read the pair as they did, and each field is read back into the zip's
+/// shape:
+///
+/// ```text
+/// pair ≫ (𝑎: 𝑟₁, 𝑏: 𝑟₂, 𝑐: 𝑠, 𝑑: 𝑡) ▷ zip
+///     ⟹  (fused?: fused(𝑎: 𝑟₁, 𝑏: 𝑟₂), rest?: pair ≫ (𝑐: 𝑠, 𝑑: 𝑡) ▷ zip) ▷ zip
+///          ≫ (𝑎: .fused? ≫ .𝑎, 𝑏: .fused? ≫ .𝑏, 𝑐: .rest? ≫ .𝑐, 𝑑: .rest? ≫ .𝑑) ▷ zip
+/// ```
+///
+/// A lone unfused arm is `rest?` itself, `pair ≫ 𝑠`, read back as `.rest?`.
+///
+/// The fused arms read the group through their components of the pair, so a component a fused
+/// arm reads becomes steps of the row. The arms left unfused read one copy of the pair together,
+/// so the pair is built once for all of them, not once per arm.
 fn fused_arms(pair: Option<&Expr>, arms: &Expr) -> Option<Expr> {
     let zip = ArmZip::read(pair, arms)?;
     let input = zip.input.peel_refinements().clone();
@@ -194,17 +227,24 @@ fn fused_arms(pair: Option<&Expr>, arms: &Expr) -> Option<Expr> {
         return None;
     };
     let element = (**element).clone();
-    // The recording spans the match: reading an arm through the pair duplicates its component,
-    // and `arm_fold` duplicates its stages, and a zip whose arms do not fuse drops the copies,
-    // as transients of this node.
+    // The recording spans the rewrite: reading an arm through the pair duplicates its component,
+    // `arm_fold` duplicates its stages, and the subset form duplicates the pair and the unfused
+    // arms. A zip whose arms do not fuse drops the copies, as transients of this node.
     let _g = provenance::enter(
         arms.node_id(),
         "planning.fuse_aggregates",
         provenance::Nature::Machinery,
     );
     let mut folds = Vec::with_capacity(zip.arms.len());
-    for (field, arm) in &zip.arms {
-        folds.push((field.clone(), zip.fold(arm, &element)?));
+    let mut unfused = Vec::new();
+    for (field, _, arm) in &zip.arms {
+        match zip.fold(arm, &element) {
+            Some(fold) => folds.push((field.clone(), fold)),
+            None => unfused.push((field.clone(), *arm)),
+        }
+    }
+    if folds.len() < 2 {
+        return None;
     }
     // A zip over the group keeps its own type, a generalized one included. Over a pair, the
     // fused steps take the pair's input.
@@ -212,7 +252,145 @@ fn fused_arms(pair: Option<&Expr>, arms: &Expr) -> Option<Expr> {
         None => arms.ty.clone(),
         Some(_) => Type::fun(zip.input.clone(), zip.result.clone()),
     };
-    Some(fused(folds, &element, &input, zip.result.clone()).with_ty(ty))
+    if unfused.is_empty() {
+        return Some(fused(folds, &element, &input, zip.result.clone()).with_ty(ty));
+    }
+    let fused_names: Vec<SmolStr> = folds.iter().map(|(f, _)| f.clone()).collect();
+    let record_of = |fields: &[SmolStr]| -> Option<Type> {
+        Some(Type::record(
+            fields
+                .iter()
+                .map(|f| Some((Label::from_runtime_key(f), zip.result_of(f)?)))
+                .collect::<Option<Vec<_>>>()?,
+        ))
+    };
+    let fused_ty = record_of(&fused_names)?;
+    let fused = fused(folds, &element, &input, fused_ty.clone());
+
+    // The arms left unfused, over what they read: `pair ≫ (𝑐: 𝑠, …) ▷ zip`, or `(𝑐: 𝑠, …) ▷ zip`
+    // over the group. A lone one is the arm itself, `pair ≫ 𝑠`. Operator conversion compiles a
+    // one-arm zip over a collection to a `RecordWrap` of the arm's values at the zip's level
+    // (`zip_arms_named_at`), and a collection-valued arm's values there are no column; the
+    // `a_subset_beside_a_collection_fuses` case fails without it. Two or more arms compile to a
+    // `Zip`, which pairs collection-valued arms.
+    let lone = match unfused.as_slice() {
+        [(field, _)] => Some(field.clone()),
+        _ => None,
+    };
+    let (rest_over, rest_ty) = match unfused.as_slice() {
+        [(field, arm)] => (arm.duplicate(), zip.result_of(field)?),
+        _ => {
+            let names: Vec<SmolStr> = unfused.iter().map(|(f, _)| f.clone()).collect();
+            let ty = record_of(&names)?;
+            let rest_zip = record_zip(
+                unfused
+                    .iter()
+                    .map(|(f, arm)| (f.clone(), arm.duplicate()))
+                    .collect(),
+                Type::fun(arms.ty.domain()?, ty.clone()),
+            );
+            (rest_zip, ty)
+        }
+    };
+    let rest = match pair {
+        Some(pair) => Expr::compose(vec![pair.duplicate(), rest_over])
+            .with_ty(Type::fun(zip.input.clone(), rest_ty.clone())),
+        None => rest_over,
+    };
+
+    // `(fused?: …, rest?: …) ▷ zip`, a function of the group.
+    let fused_key = SmolStr::new(FUSED_FIELD);
+    let rest_key = SmolStr::new(REST_FIELD);
+    let inner_ty = Type::record(vec![
+        (Label::from_runtime_key(&fused_key), fused_ty.clone()),
+        (Label::from_runtime_key(&rest_key), rest_ty.clone()),
+    ]);
+    let inner = record_zip(
+        vec![(fused_key.clone(), fused), (rest_key.clone(), rest)],
+        Type::fun(zip.input.clone(), inner_ty.clone()),
+    );
+
+    // The zip's own shape, each field read from where it now stands.
+    let read_back = |field: &SmolStr| -> Option<Expr> {
+        let project = |key: &SmolStr, from: &Type, to: Type| {
+            Expr::proj_field(Label::from_runtime_key(key)).with_ty(Type::fun(from.clone(), to))
+        };
+        if lone.as_ref() == Some(field) {
+            return Some(project(&rest_key, &inner_ty, rest_ty.clone()));
+        }
+        let (key, part_ty) = if fused_names.contains(field) {
+            (&fused_key, &fused_ty)
+        } else {
+            (&rest_key, &rest_ty)
+        };
+        Some(typed_compose(vec![
+            project(key, &inner_ty, part_ty.clone()),
+            project(field, part_ty, zip.result_of(field)?),
+        ]))
+    };
+    let shape = match zip.arms.first() {
+        Some((_, Some(_), _)) => {
+            let entries = zip
+                .arms
+                .iter()
+                .map(|(field, entry, _)| {
+                    let entry = entry.expect("a record zip's arms are entries");
+                    Some(RecordEntry {
+                        label: entry.label.clone(),
+                        label_occurrence: entry.label_occurrence.duplicate(),
+                        value: read_back(field)?,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let ty = Type::record(
+                entries
+                    .iter()
+                    .map(|e| (e.label.clone(), e.value.ty.clone()))
+                    .collect(),
+            );
+            Expr::new(TypedExprNode::Record(entries)).with_ty(ty)
+        }
+        _ => {
+            let elts = zip
+                .arms
+                .iter()
+                .map(|(field, _, _)| read_back(field))
+                .collect::<Option<Vec<_>>>()?;
+            let ty = Type::Tuple(elts.iter().map(|e| e.ty.clone()).collect());
+            Expr::tuple(elts).with_ty(ty)
+        }
+    };
+    let reshape = apply_primitive(shape, Builtin::Zip, Type::fun(inner_ty, zip.result.clone()));
+    Some(Expr::compose(vec![inner, reshape]).with_ty(ty))
+}
+
+/// The fields of the intermediate record of a zip fused beside arms that do not fuse: the fused
+/// arms' record and the other arms' record. A CHL identifier holds no `?` (the `Ident` token in
+/// `chl-parser/src/lexer.rs`), so neither field is an arm's field.
+const FUSED_FIELD: &str = "fused?";
+const REST_FIELD: &str = "rest?";
+
+/// `(𝑓₁: 𝑒₁, …) ▷ zip : ty`, each field labelled by its runtime key.
+fn record_zip(fields: Vec<(SmolStr, Expr)>, ty: Type) -> Expr {
+    let entries: Vec<RecordEntry> = fields
+        .into_iter()
+        .map(|(field, value)| RecordEntry {
+            label: Label::from_runtime_key(&field),
+            label_occurrence: crate::ccl::expr::Occurrence::mint(),
+            value,
+        })
+        .collect();
+    let arms_ty = Type::record(
+        entries
+            .iter()
+            .map(|e| (e.label.clone(), e.value.ty.clone()))
+            .collect(),
+    );
+    apply_primitive(
+        Expr::new(TypedExprNode::Record(entries)).with_ty(arms_ty),
+        Builtin::Zip,
+        ty,
+    )
 }
 
 /// `row ▷ map ≫ aggregates(…) : (𝐷 ⤇ 𝑉) ⇒ result_ty`, folding each of `arms` into its field.
