@@ -958,13 +958,17 @@ fn for_each_stmt<'a>(
                     for_each_stmt(&h.body, bodies, f);
                 }
             }
+            Stmt::AugAssign { target, value, .. } | Stmt::MutAssign { target, value, .. } => {
+                if let AssignTarget::Projected(path) = &target.node {
+                    for_each_block(path, bodies, f);
+                }
+                for_each_block(value, bodies, f);
+            }
             Stmt::Expr(e)
             | Stmt::Raise(e)
             | Stmt::Return(Some(e))
             | Stmt::Assign { value: e, .. }
             | Stmt::AnnAssign { value: e, .. }
-            | Stmt::AugAssign { value: e, .. }
-            | Stmt::MutAssign { value: e, .. }
             | Stmt::Define { value: e, .. } => for_each_block(e, bodies, f),
             _ => {}
         }
@@ -1250,9 +1254,9 @@ fn written_names(body: &[Spanned<Stmt>], out: &mut BTreeSet<String>) {
                 AssignTarget::Name(n) => {
                     out.insert(n.to_string());
                 }
-                AssignTarget::Subscript { target, .. } => {
-                    if let Expr::Name(n) = &target.node {
-                        out.insert(n.to_string());
+                AssignTarget::Projected(path) => {
+                    if let Some(name) = path.node.place_root_name() {
+                        out.insert(name.to_string());
                     }
                 }
                 _ => {}
@@ -1477,45 +1481,32 @@ impl Interp {
                 annotation,
                 value,
             } => {
-                let v = self.eval(value)?;
                 match &target.node {
-                    AssignTarget::Name(n) => match self.mut_cell(n) {
-                        Some(cell) => self.write(n, &cell, v)?,
-                        None => {
-                            let txn = annotation.as_ref().is_some_and(is_txn_annotation);
-                            self.cells_made += 1;
-                            let cell = Rc::new(RefCell::new(MutCell {
-                                value: v,
-                                txn,
-                                born: self.cells_made,
-                                writer_site: None,
-                            }));
-                            self.bind(n.to_string(), Slot::Mut(cell));
+                    AssignTarget::Name(n) => {
+                        let v = self.eval(value)?;
+                        match self.mut_cell(n) {
+                            Some(cell) => self.write(n, &cell, v)?,
+                            None => {
+                                let txn = annotation.as_ref().is_some_and(is_txn_annotation);
+                                self.cells_made += 1;
+                                let cell = Rc::new(RefCell::new(MutCell {
+                                    value: v,
+                                    txn,
+                                    born: self.cells_made,
+                                    writer_site: None,
+                                }));
+                                self.bind(n.to_string(), Slot::Mut(cell));
+                            }
                         }
-                    },
-                    AssignTarget::Subscript { target, index } => {
-                        let Expr::Name(n) = &target.node else {
-                            return err("a keyed write names a mutable variable");
+                    }
+                    AssignTarget::Projected(path) => {
+                        let (name, path) = self.eval_place_path(path)?;
+                        let value = self.eval(value)?;
+                        let Some(cell) = self.mut_cell(&name) else {
+                            return err(format!("`{name}` is not a mutable variable"));
                         };
-                        let key = self.eval(index)?;
-                        let Some(cell) = self.mut_cell(n) else {
-                            return err(format!("`{n}` is not a mutable variable"));
-                        };
-                        let current = cell.borrow().value.clone();
-                        if any_pending([&key, &v, &current]) {
-                            self.write(n, &cell, Value::Pending)?;
-                            return Ok(None);
-                        }
-                        let Value::Collection(c) = current else {
-                            return err(format!("`{n}` is not a mutable collection"));
-                        };
-                        // Last write wins per key, in place; a key not yet present is added.
-                        let mut entries = c.entries().to_vec();
-                        match entries.iter_mut().find(|(k, _)| *k == key) {
-                            Some(entry) => entry.1 = v,
-                            None => entries.push((key, v)),
-                        }
-                        self.write(n, &cell, Value::Collection(collection(entries)?))?;
+                        let current = self.read_mut(&name, &cell)?;
+                        self.write(&name, &cell, replace_path(current, &path, value)?)?;
                     }
                     other => return err(format!("unsupported write target: {other:?}")),
                 }
@@ -1525,11 +1516,14 @@ impl Interp {
             // `x += e` is the compound form of `x := x + e`, so it writes a mutable variable
             // and nothing else.
             Stmt::AugAssign { target, op, value } => {
-                let name = name_of(target)?;
+                let (name, path) = match &target.node {
+                    AssignTarget::Projected(path) => self.eval_place_path(path)?,
+                    _ => (name_of(target)?, Vec::new()),
+                };
                 let Some(cell) = self.mut_cell(&name) else {
                     return err(format!("`{name}` is not a mutable variable"));
                 };
-                let current = self.read_mut(&name, &cell)?;
+                let current = read_path(self.read_mut(&name, &cell)?, &path)?;
                 let rhs = self.eval(value)?;
                 // The operator is the one `x := x op e` applies, an instance's included.
                 let updated = self.arithmetic(
@@ -1542,6 +1536,11 @@ impl Interp {
                     current,
                     rhs,
                 )?;
+                let updated = if path.is_empty() {
+                    updated
+                } else {
+                    replace_path(self.read_mut(&name, &cell)?, &path, updated)?
+                };
                 self.write(&name, &cell, updated)?;
                 Ok(None)
             }
@@ -2376,6 +2375,36 @@ impl Interp {
     /// Read a mutable variable where `docs/chl-spec.md`, "8.3 Reads" makes the read
     /// determinate, and refuse where it does not: a `Txn` variable outside a block, or inside
     /// one that does not write it.
+    fn eval_place_path(
+        &mut self,
+        expr: &Spanned<Expr>,
+    ) -> Result<(String, Vec<ValueProjection>), Error> {
+        match &expr.node {
+            Expr::Name(name) => Ok((name.to_string(), Vec::new())),
+            Expr::Attribute {
+                target,
+                attr,
+                attr_qualifier,
+                ..
+            } => {
+                unqualified(attr_qualifier, "field label")?;
+                let (name, mut path) = self.eval_place_path(target)?;
+                let field = match attr.parse::<usize>() {
+                    Ok(i) => format!("_{i}"),
+                    Err(_) => attr.to_string(),
+                };
+                path.push(ValueProjection::Field(field));
+                Ok((name, path))
+            }
+            Expr::Subscript { target, index, .. } => {
+                let (name, mut path) = self.eval_place_path(target)?;
+                path.push(ValueProjection::Index(self.eval(index)?));
+                Ok((name, path))
+            }
+            _ => err("a projected write must name a place variable"),
+        }
+    }
+
     fn read_mut(&self, name: &str, cell: &Rc<RefCell<MutCell>>) -> Result<Value, Error> {
         let cell = cell.borrow();
         if cell.txn {
@@ -2876,6 +2905,75 @@ fn tuple_binds(
     }
 }
 
+/// Evaluated keys are shared by a compound write's read and its replacement.
+enum ValueProjection {
+    Field(String),
+    Index(Value),
+}
+
+fn read_path(value: Value, path: &[ValueProjection]) -> Result<Value, Error> {
+    let Some((step, rest)) = path.split_first() else {
+        return Ok(value);
+    };
+    if matches!(value, Value::Pending) {
+        return Ok(value);
+    }
+    let child = match (step, value) {
+        (ValueProjection::Field(field), Value::Record(fields)) => fields
+            .into_iter()
+            .find(|(key, _)| key == field)
+            .map(|(_, v)| v)
+            .ok_or_else(|| Error::Message(format!("no field `{field}`")))?,
+        (ValueProjection::Index(Value::Pending), _) => Value::Pending,
+        (ValueProjection::Index(key), Value::Collection(c)) => c
+            .entries()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| Error::Message("a projected read requires a present key".to_string()))?,
+        _ => return err("a projection does not match its containing value"),
+    };
+    read_path(child, rest)
+}
+
+fn replace_path(current: Value, path: &[ValueProjection], value: Value) -> Result<Value, Error> {
+    let Some((step, rest)) = path.split_first() else {
+        return Ok(value);
+    };
+    if any_pending([&current, &value]) {
+        return Ok(Value::Pending);
+    }
+    match (step, current) {
+        (ValueProjection::Field(field), Value::Record(mut fields)) => {
+            let entry = fields
+                .iter_mut()
+                .find(|(key, _)| key == field)
+                .ok_or_else(|| Error::Message(format!("no field `{field}`")))?;
+            entry.1 = replace_path(entry.1.clone(), rest, value)?;
+            if matches!(entry.1, Value::Pending) {
+                return Ok(Value::Pending);
+            }
+            Ok(Value::Record(fields))
+        }
+        (ValueProjection::Index(Value::Pending), _) => Ok(Value::Pending),
+        (ValueProjection::Index(key), Value::Collection(c)) => {
+            let mut entries = c.entries().to_vec();
+            match entries.iter_mut().find(|(k, _)| k == key) {
+                Some(entry) => {
+                    entry.1 = replace_path(entry.1.clone(), rest, value)?;
+                    if matches!(entry.1, Value::Pending) {
+                        return Ok(Value::Pending);
+                    }
+                }
+                None if rest.is_empty() => entries.push((key.clone(), value)),
+                None => return err("a projected write requires a present intermediate key"),
+            }
+            Ok(Value::Collection(collection(entries)?))
+        }
+        _ => err("a projection does not match its containing value"),
+    }
+}
+
 /// The single name an assignment target binds.
 fn name_of(target: &Spanned<AssignTarget>) -> Result<String, Error> {
     match &target.node {
@@ -2893,7 +2991,7 @@ fn target_form(target: &AssignTarget) -> &'static str {
         AssignTarget::Name(_) => "a name",
         AssignTarget::Tuple(_) => "a tuple pattern",
         AssignTarget::Constructor(_) => "a constructor pattern",
-        AssignTarget::Subscript { .. } => "a keyed write",
+        AssignTarget::Projected(_) => "a projected write",
         AssignTarget::Qualified(_) => "another module's variable",
     }
 }

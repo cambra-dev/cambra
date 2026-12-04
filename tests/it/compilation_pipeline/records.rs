@@ -179,6 +179,18 @@ fn test_record_field_call(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+#[test]
+fn constant_subfields_and_pushed_subfields_of_a_nested_record_both_settle() {
+    check_scalar(
+        indoc! {r#"
+            r = (a=(x=1, y=2), b=3)
+            s = (a=(x=7, y=r.a.y), b=r.b)
+            s.a.x + s.a.y + s.b
+        "#},
+        Value::Int(12),
+    );
+}
+
 /// A `Mut`-parameter function held in a field is refused. A field's call is tupled, and a
 /// `Mut`-parameter `def` is curried so that its parameter stays a named binder, so the call
 /// does not match the function's type. Pinned so a change to either shape surfaces here.

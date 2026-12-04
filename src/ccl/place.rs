@@ -107,7 +107,7 @@ impl Place {
                 matches!(
                     (a, b),
                     (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
-                        if a != b
+                        if !same_field(a, b)
                 )
             })
     }
@@ -120,6 +120,16 @@ impl Place {
             "a projected place is not a variable reference"
         );
         Expr::preserve(self.occurrence.id(), TypedExprNode::Var(self.root.clone())).with_ty(ty)
+    }
+
+    /// Read the part of `root`, the value of this place's root, that the path selects: each
+    /// step reads from the value the step before it read. `index` gives the term each index
+    /// operand stands for there.
+    pub(crate) fn read_path(&self, root: Expr, mut index: impl FnMut(&Expr) -> Expr) -> Expr {
+        self.path.iter().fold(root, |read, step| match step {
+            Projection::Field { key, .. } => select_field(read, key.clone()),
+            Projection::Index(key) => select_entry(read, index(key)),
+        })
     }
 
     pub fn indices(&self) -> impl Iterator<Item = &Expr> {
@@ -135,6 +145,38 @@ impl Place {
             Projection::Field { .. } => None,
         })
     }
+}
+
+fn same_field(a: &ProjKey, b: &ProjKey) -> bool {
+    a == b || matches!((a.tuple_index(), b.tuple_index()), (Some(a), Some(b)) if a == b)
+}
+
+/// Read field `key` of `container`. Before inference a container has no type, and neither
+/// has the read; after it, the read has the field's type.
+pub(crate) fn select_field(container: Expr, key: ProjKey) -> Expr {
+    let projection = Expr::new(TypedExprNode::Proj(key.clone()));
+    if container.ty == Type::Hole {
+        return Expr::apply(container, projection);
+    }
+    let content = container.ty.read_value_type().clone();
+    let (_, field) = content
+        .product_field(&key)
+        .expect("inference checked the projected field");
+    let field = field.clone();
+    let projection = projection.with_ty(Type::fun(content, field.clone()));
+    Expr::apply(container, projection).with_ty(field)
+}
+
+/// Read the entry of `container` at `key`, typed as [`select_field`] is.
+pub(crate) fn select_entry(container: Expr, key: Expr) -> Expr {
+    if container.ty == Type::Hole {
+        return Expr::apply(key, container);
+    }
+    let Type::Fun { codomain, .. } = container.ty.read_value_type().peel_refinements() else {
+        unreachable!("inference checks presence of an indexed key in an explicit domain");
+    };
+    let entry = (**codomain).clone();
+    Expr::apply(key, container).with_ty(entry)
 }
 
 /// Visit every place type in `ty`, with whether it stands where a place may: the whole type of a
@@ -218,6 +260,20 @@ pub(crate) fn resolve_borrow_bindings(expr: &mut Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tuple_position_and_its_field_label_overlap() {
+        let root = Place::whole("tuple", Occurrence::mint());
+        let with = |key| Place {
+            path: vec![Projection::Field {
+                key,
+                occurrence: Occurrence::mint(),
+            }],
+            ..root.duplicate()
+        };
+        assert!(with(ProjKey::Index(0)).may_overlap(&with(ProjKey::Field("_0".into()))));
+        assert!(!with(ProjKey::Index(1)).may_overlap(&with(ProjKey::Field("_0".into()))));
+    }
+
     #[test]
     fn field_paths_overlap_at_ancestors_but_not_siblings() {
         let whole = Place::whole("r", Occurrence::mint());

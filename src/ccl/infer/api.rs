@@ -826,6 +826,8 @@ pub enum InferError {
 pub enum PlaceDefect {
     /// Two exclusive borrows of one place in one call.
     BorrowedTwice,
+    /// Two parts of one statement that nothing orders access a place, and one writes it.
+    Unordered,
     /// A function writes an induction variable it captures.
     CapturedInductionWrite,
     /// A `&` argument reaches a parameter that receives a value.
@@ -2362,6 +2364,12 @@ impl std::fmt::Debug for InferError {
                         "{place} is reached twice in one call, by two `&` arguments or by a \
                          borrow and captured access; a mutable borrow is exclusive"
                     ),
+                    PlaceDefect::Unordered => write!(
+                        f,
+                        "{place} is written by one part of this statement and used by another, \
+                         and neither part uses the other's value, so nothing orders them; \
+                         compute one of them in a statement of its own first"
+                    ),
                     PlaceDefect::CapturedInductionWrite => write!(
                         f,
                         "a function writes the mutable variable {place} it captures; an \
@@ -3703,6 +3711,7 @@ pub fn check_places(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
     collect_places(expr, &mut places);
     check_places_go(expr, false, &mut errors);
     exclusive_borrows(expr, &places, &mut errors);
+    unordered_accesses(expr, &places, &mut errors);
     captured_induction_writes(expr, &places, &mut errors);
     // A function returning a mutable variable carries it at the lambda, its binding and each
     // use, so a nested `Mut` is reported once per value.
@@ -4041,6 +4050,301 @@ fn exclusive_borrows(
         }
     }
     expr.walk_children(|c| exclusive_borrows(c, places, errors));
+}
+
+/// Two parts of one statement that neither orders must not access overlapping places where either
+/// writes (`docs/chl-spec.md`, "Ordering within a statement"). A part runs after every part whose
+/// value it uses. After A-normalization a statement's parts are the chain of bindings hoisted
+/// ahead of it ([`statement_parts`]), and one part uses another's value when it names that
+/// binding, directly or through others. A part's accesses are its capabilities. The statement
+/// itself uses every part, so its own accesses come after them all.
+///
+/// A read of a mutable variable is a binding of its own, which mutable-read naming shares among
+/// the reads of one segment and moves ahead of a loop that only reads
+/// (`crate::ccl::mut_read`). So a read counts at each use instead: one that is an operand of a
+/// part stands beside the part's other operands, and one inside a part's branch, body or block
+/// runs within that part.
+fn unordered_accesses(
+    expr: &Expr,
+    places: &HashMap<Name, crate::ccl::place::PlaceKind>,
+    errors: &mut Vec<LocatedInferError>,
+) {
+    let mut reads = HashMap::new();
+    collect_reads(expr, places, &mut reads);
+    visit_statements(expr, &reads, errors);
+}
+
+/// Each binding of a mutable variable's read, to the read's capabilities.
+fn collect_reads<'a>(
+    expr: &'a Expr,
+    places: &HashMap<Name, crate::ccl::place::PlaceKind>,
+    reads: &mut HashMap<&'a Name, &'a crate::ccl::capabilities::Capabilities>,
+) {
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        ..
+    } = &expr.node
+        && is_part_binding(&binding.name)
+        && matches!(&bound_expr.node, TypedExprNode::Var(x) if places.contains_key(x))
+    {
+        reads.insert(&binding.name, &bound_expr.capabilities);
+    }
+    expr.walk_children(|c| collect_reads(c, places, reads));
+}
+
+/// Whether a `let` binding `name` is one of a statement's parts: A-normalization's, or
+/// mutable-read naming's.
+fn is_part_binding(name: &Name) -> bool {
+    name.is_anf_temp() || name.is_mut_read()
+}
+
+/// The parts hoisted ahead of the statement at `expr`, and the statement.
+fn statement_parts(expr: &Expr) -> (Vec<(&Name, &Expr)>, &Expr) {
+    let mut parts = Vec::new();
+    let mut at = expr;
+    while let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &at.node
+        && is_part_binding(&binding.name)
+    {
+        parts.push((&binding.name, bound_expr.as_ref()));
+        at = body;
+    }
+    (parts, at)
+}
+
+fn visit_statements(
+    expr: &Expr,
+    reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
+    errors: &mut Vec<LocatedInferError>,
+) {
+    let (parts, statement) = statement_parts(expr);
+    if parts.is_empty() {
+        expr.walk_children(|c| visit_statements(c, reads, errors));
+        return;
+    }
+    check_statement(&parts, statement, reads, errors);
+    for (_, part) in &parts {
+        visit_statements(part, reads, errors);
+    }
+    visit_statements(statement, reads, errors);
+}
+
+/// The names `expr` reads as operands it evaluates before its own step, rather than in a
+/// branch, a body or a block it runs.
+fn operand_names(expr: &Expr) -> Vec<&Name> {
+    fn operand<'a>(e: &'a Expr, names: &mut Vec<&'a Name>) {
+        match &e.node {
+            TypedExprNode::Var(name) => names.push(name),
+            TypedExprNode::Arguments(components) | TypedExprNode::Tuple(components) => names
+                .extend(components.iter().filter_map(|c| match &c.node {
+                    TypedExprNode::Var(name) => Some(name),
+                    _ => None,
+                })),
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    match &expr.node {
+        TypedExprNode::Case { scrutinee, .. } => {
+            if let Some(scrutinee) = scrutinee {
+                operand(scrutinee, &mut names);
+            }
+        }
+        TypedExprNode::For { iter, .. } => operand(iter, &mut names),
+        TypedExprNode::Lambda { .. }
+        | TypedExprNode::Let { .. }
+        | TypedExprNode::Run { .. }
+        | TypedExprNode::LetType { .. }
+        | TypedExprNode::Try { .. }
+        | TypedExprNode::Transact { .. }
+        | TypedExprNode::LetRec { .. }
+        | TypedExprNode::DefGroup { .. }
+        | TypedExprNode::MutDecl { .. }
+        | TypedExprNode::ExprStmt { .. }
+        | TypedExprNode::Begin { .. }
+        | TypedExprNode::Comprehension { .. }
+        | TypedExprNode::Compose(_)
+        | TypedExprNode::Copair(_)
+        | TypedExprNode::Realized { .. } => {}
+        _ => expr.walk_children(|c| operand(c, &mut names)),
+    }
+    names
+}
+
+/// The node a statement's operands stand under: past the binding or the write naming it.
+fn statement_root(mut statement: &Expr) -> &Expr {
+    loop {
+        statement = match &statement.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                ..
+            } if !is_part_binding(&binding.name) => bound_expr,
+            TypedExprNode::ExprStmt { expr, .. } => expr,
+            TypedExprNode::MutDecl { init, .. } => init,
+            _ => return statement,
+        }
+    }
+}
+
+fn check_statement(
+    parts: &[(&Name, &Expr)],
+    statement: &Expr,
+    reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
+    errors: &mut Vec<LocatedInferError>,
+) {
+    use crate::ccl::capabilities::Capabilities;
+    /// A part, a read standing as an operand, or the statement: what it does, and where.
+    struct Node<'a> {
+        accesses: Vec<&'a Capabilities>,
+        at: &'a Expr,
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    // `before[x]`: the nodes `x` runs directly before.
+    let mut before: Vec<Vec<usize>> = Vec::new();
+    let mut part_node: HashMap<&Name, usize> = HashMap::new();
+    for (name, part) in parts {
+        if !reads.contains_key(name) {
+            part_node.insert(*name, nodes.len());
+            nodes.push(Node {
+                accesses: vec![&part.capabilities],
+                at: part,
+            });
+            before.push(Vec::new());
+        }
+    }
+    // The statement uses every part, so it comes after them all: only the reads among its
+    // operands can stand beside a part.
+    let root = statement_root(statement);
+    let users: Vec<(usize, &Expr, bool)> = parts
+        .iter()
+        .filter_map(|(name, part)| part_node.get(name).map(|&n| (n, *part, true)))
+        .chain(std::iter::once((nodes.len(), root, false)))
+        .collect();
+    nodes.push(Node {
+        accesses: Vec::new(),
+        at: root,
+    });
+    before.push(Vec::new());
+    // The node standing for each operand of a user: the part it names, or a read.
+    let mut operand_node: HashMap<(usize, &Name), usize> = HashMap::new();
+    for &(user, expr, whole) in &users {
+        let operands = operand_names(expr);
+        let used: Vec<Name> = if whole {
+            crate::ccl::ccl_utils::free_names_in_value(expr)
+                .into_iter()
+                .collect()
+        } else {
+            operands.iter().map(|name| (*name).clone()).collect()
+        };
+        for name in &used {
+            if let Some((key, &part)) = part_node.get_key_value(name) {
+                before[part].push(user);
+                operand_node.insert((user, *key), part);
+            }
+            let Some((key, &read)) = reads.get_key_value(name) else {
+                continue;
+            };
+            if operands.contains(key) {
+                operand_node.insert((user, *key), nodes.len());
+                nodes.push(Node {
+                    accesses: vec![read],
+                    at: expr,
+                });
+                before.push(vec![user]);
+            } else {
+                nodes[user].accesses.push(read);
+            }
+        }
+    }
+    // The right operand of `and` or `or` runs after the left one.
+    let reach = reachability(&before);
+    let mut sequenced = Vec::new();
+    for &(user, expr, _) in &users {
+        let TypedExprNode::BinOp {
+            left,
+            op:
+                crate::ccl::BinOpKind::BoolLogic(
+                    crate::ccl::LogicKind::And
+                    | crate::ccl::LogicKind::AndRefined
+                    | crate::ccl::LogicKind::Or
+                    | crate::ccl::LogicKind::OrRefined,
+                ),
+            right,
+            ..
+        } = &expr.node
+        else {
+            continue;
+        };
+        let operand = |e: &Expr| match &e.node {
+            TypedExprNode::Var(name) => operand_node.get(&(user, name)).copied(),
+            _ => None,
+        };
+        if let (Some(left), Some(right)) = (operand(left), operand(right)) {
+            for x in (0..nodes.len()).filter(|&x| x == right || reach[x].contains(&right)) {
+                sequenced.push((left, x));
+            }
+        }
+    }
+    for (x, y) in sequenced {
+        before[x].push(y);
+    }
+    let reach = reachability(&before);
+    let writes: Vec<Vec<Name>> = nodes.iter().map(|n| written(&n.accesses)).collect();
+    let mut reported = HashSet::new();
+    for y in 0..nodes.len() {
+        for x in (0..y).filter(|&x| !reach[x].contains(&y) && !reach[y].contains(&x)) {
+            let touches =
+                |side: usize, place: &&Name| nodes[side].accesses.iter().any(|c| c.names(place));
+            let Some((place, writer)) = (writes[x].iter().find(|w| touches(y, w)).map(|w| (w, x)))
+                .or_else(|| writes[y].iter().find(|w| touches(x, w)).map(|w| (w, y)))
+            else {
+                continue;
+            };
+            if reported.insert(place.clone()) {
+                errors.push(LocatedInferError::new(
+                    InferError::Place {
+                        name: place.source_spelling().unwrap_or_default().to_string(),
+                        defect: PlaceDefect::Unordered,
+                    },
+                    nodes[writer].at.node_id(),
+                ));
+            }
+        }
+    }
+}
+
+/// For each node, the nodes it runs before: those `before` leads it to.
+fn reachability(before: &[Vec<usize>]) -> Vec<HashSet<usize>> {
+    (0..before.len())
+        .map(|from| {
+            let mut seen = HashSet::new();
+            let mut stack = before[from].clone();
+            while let Some(x) = stack.pop() {
+                if seen.insert(x) {
+                    stack.extend(&before[x]);
+                }
+            }
+            seen
+        })
+        .collect()
+}
+
+/// The places `accesses` write.
+fn written(accesses: &[&crate::ccl::capabilities::Capabilities]) -> Vec<Name> {
+    use crate::ccl::capabilities::Effect;
+    accesses
+        .iter()
+        .flat_map(|c| c.set().causes)
+        .filter_map(|effect| match effect {
+            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
+            _ => None,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

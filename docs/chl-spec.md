@@ -345,8 +345,8 @@ pass_stmt       ::= "pass"
 assign_stmt     ::= assign_target "=" expression
 ann_assign_stmt ::= assign_target ":" expression "=" expression
 decl_stmt       ::= assign_target ":" expression
-mut_assign_stmt ::= assign_target [ ":" expression ] ":=" expression
-aug_assign_stmt ::= assign_target aug_op expression
+mut_assign_stmt ::= mut_target [ ":" expression ] ":=" expression
+aug_assign_stmt ::= mut_target aug_op expression
 define_stmt     ::= assign_target "<<=" expression
 expr_stmt       ::= expression
 
@@ -354,13 +354,15 @@ expr_stmt       ::= expression
 -- The block's DEDENT ends the statement, so no NEWLINE follows it.
 block_assign_stmt ::= assign_target "=" block_value
                    |  assign_target ":" expression "=" block_value
-                   |  assign_target [ ":" expression ] ":=" block_value
-                   |  assign_target aug_op block_value
+                   |  mut_target [ ":" expression ] ":=" block_value
+                   |  mut_target aug_op block_value
                    |  assign_target "<<=" block_value
 
 block_value     ::= if_stmt | match_stmt | try_stmt | with_stmt
 
 aug_op          ::= "+=" | "-=" | "*=" | "//="
+mut_target      ::= assign_target | place_path
+place_path      ::= ident ( "." ( ident | integer ) | "[" expression "]" )+
 
 assign_target   ::= target_atom
                  |  target_atom ( "," target_atom )+ [ "," ]
@@ -416,13 +418,10 @@ valid). Every binding LHS is therefore a static pattern: which names a
 statement introduces is decidable from the syntax alone, without any
 runtime evaluation.
 
-`mut_assign_stmt` is the `:=` **mutation** statement (§4.3, §8.1),
-introducing or writing a mutable variable, in bare (`x := e`) or annotated
-(`x: T := e`) form; the annotation is the same position as
-`ann_assign_stmt`, with `:=` in place of `=` selecting mutation. `+=` and
-friends (`aug_assign_stmt`) are compound mutations and require a mutable
-target — the mutability check is semantic (§8.1), not grammatical, so the
-production is shared with pre-`:=` code shapes.
+`mut_assign_stmt` introduces or writes a mutable variable. A name target may carry an annotation
+(`x: T := e`). A projected target names an existing place and takes no annotation.
+`aug_assign_stmt` reads and writes the selected place without introducing a variable.
+[Mutation is explicit](#81-mutation-is-explicit-the--operator) states the path rules.
 
 `with_stmt` is a transaction block (§8.2). Its context expression is any
 `expression` in the grammar, but lowering accepts only `begin()`. The optional `ident "="`
@@ -435,7 +434,7 @@ prefix names the block's transaction, which a program uses only before `::` (§8
 
 > **Direction.** Planned statement forms, not in today's grammar: `rec x = e` recursive bindings
 > (**[Decided]**, §4.3), and out-of-line collection definition through a subscript target,
-> `c[i] = v` (**[Tentative]**, §6.3 — this would relax the no-subscript-target rule above). A
+> `c[i] = v` (**[Tentative]**, §6.3 — this would extend the binding-target forms above). A
 > `type` declaration, a `def` whose name is qualified by a type (`def Price::discounted(…)`), and
 > `@RenamedFrom` on either a `type` or one of its constructors are **[Decided]**, with their grammar
 > in [6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided).
@@ -784,11 +783,12 @@ Most CHL expressions are *pure* (see the effect inventory above): a pure express
 observable effect, so the order in which the sub-expressions of a compound expression evaluate is
 **not specified** by this document. Argument evaluation order in a call, operand order in a binary
 operator, the relative order of two independent feeds in the same loop body — none of these are
-sequenced unless they interact through effects (below). The append effects (`<<`, `yield`)
+sequenced beyond what [Ordering within a statement](#ordering-within-a-statement) lists, and two
+parts it leaves unsequenced may not share a place one of them writes. The append effects (`<<`, `yield`)
 contribute to bag-valued feeds and generator results and commute, so they too impose no order among
 themselves beyond data dependencies. The one place order *is* observable — effecting calls and
 transactional writes — is governed by the dependency-edge model of §8.5, in which source position
-decides only which way an edge points between two pieces of one evaluation that interact.
+decides only which way an edge points between two statements of one evaluation that interact.
 
 The only constraints on execution order are **data dependencies**:
 if expression `A` produces a value that expression `B` consumes,
@@ -801,9 +801,9 @@ introduce such dependencies are:
   `for` loop along the accumulator's update chain,
 - short-circuit `and` / `or` (§3.5) and ternary `if`/`else` (§3.6),
   which select which sub-expressions contribute to the result,
-- written order within one evaluation, between statements, arguments or operands that
-  interact through effects ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)): one
-  writes a variable the other reads or writes, or one may raise and the other causes something,
+- written order between the statements of one evaluation that interact through effects
+  ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)): one writes a variable the other
+  reads or writes, or one may raise and the other causes something,
 - sink contracts (e.g. an HTTP route's response-paired-with-request
   rule — §7.3), which fix ordering at the boundary between the
   program and the outside world.
@@ -811,6 +811,56 @@ introduce such dependencies are:
 A consequence worth highlighting: a program may not rely on the
 order in which two independent feed expressions execute, even if
 they appear on consecutive source lines.
+
+### Ordering within a statement
+
+The parts of one statement, the arguments and operands of its expressions and a write's indices
+and value, have no order of their own. Only these rules order them:
+
+- **A part runs after every part whose value it uses.** A call runs after its function and its
+  arguments, an operator after its operands, an index read `c[k]` after `k`, and a write
+  `p := e` after `e` and the indices of `p`. A part also runs after whatever its operands use, so
+  in `f(x + 1, &x)` the read of `x` runs before the call.
+- **The right operand of `and` or `or` runs after the left one** ([3.5 Short-circuit `not`,
+  `and`, `or`](#35-short-circuit-not-and-or)).
+- **A condition runs before what it selects.** A ternary's condition runs before its branches,
+  an `if` or `elif` condition before its block and the conditions after it, a `match` subject
+  before its arms, a `for` source before the loop body, and a comprehension's source before its
+  guard and its element, with the guard before the element. A `try` block runs before its
+  handlers.
+- **Statements take effect in the order they are written** wherever two of them interact
+  ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)).
+
+Two parts of one statement that these rules leave unordered must not access overlapping places
+where either one writes. A part's accesses are its capabilities: a read of a mutable variable, a
+write, and what a call does through a borrow or a captured cell. Two reads never conflict, and
+neither do two appends to a feed. A function's body runs where it is called, so writing a lambda
+accesses nothing. The iterations of a loop are ordered by [Ordered loops](#ordered-loops), not by
+these rules.
+
+A compound write `p op= e` is `p := p op e`, which reads `p` beside `e`:
+
+```python
+def bump(c: Mut(Int)) => Int:
+    c += 10
+    1
+
+def keep(v: Int, c: Mut(Int)) => Int:
+    c += 10
+    v
+
+x: Mut(Int) := 1
+x := bump(&x)       # the write uses bump's result, so it runs after bump
+y = keep(x, &x)     # x is read before the call writes it
+x += bump(&x)       # error: the read of x and the call are unordered
+x := x + bump(&x)   # error, for the same reason
+```
+
+A statement of its own orders a part: `b = bump(&x)` followed by `x += b`.
+
+Exceptions are the one place written order reaches inside a statement. A part that causes anything
+runs only where no part written before it raised, so the first exception in written order escapes
+([Exceptions](#exceptions)). That order does not let two parts share a place one of them writes.
 
 ### Partiality is not yet defined [Open]
 
@@ -976,7 +1026,8 @@ at least one operand is true. All operands must have type `Bool`, and the result
 There is no truthiness conversion or Python-style return of an operand.
 
 Once a prefix of the operands determines the result, the remaining operands need not be defined.
-This is a definedness rule, not a requirement to evaluate operands in source order:
+The right operand runs after the left one
+([Ordering within a statement](#ordering-within-a-statement)):
 
 ```python
 b: Int = 0
@@ -984,6 +1035,10 @@ False and (10 // b > 0)
 ```
 
 is `False`, though `10 // b` is not defined.
+
+**[Decided]** `and` and `or` short-circuit. The right operand runs only where the left one does
+not decide the result, as in `b if a else False` and `True if a else b`, so a right operand that
+does not run causes nothing.
 
 ### 3.6 Ternary
 
@@ -1764,8 +1819,8 @@ executes, so it can be the source of an unbounded stream (e.g. when
 |---|---|
 | `target = value` | Evaluate `value`, bind it to `target` as an **immutable** binding for the rest of the enclosing scope. Never mutates. |
 | `target: T = value` | Same, additionally checking that `value` has type `T`. |
-| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable variable. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
-| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target **must** be a mutable variable (one introduced with `:=`); a `+=` to an immutable binding is a type error, not a silent rebind. |
+| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable place. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
+| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target names an existing mutable place; a `+=` to an immutable binding is a type error. |
 | `target <<= value` | Gives the feed `target` the value `value` (§4.4). |
 
 `target` is an `AssignTarget` (§2.2). Tuple destructuring:
@@ -4031,9 +4086,9 @@ def checked_or_zero(qty):
 - **Within an expression, the first exception in written order escapes.** An argument or operand
   that causes anything is evaluated only where none of the arguments or operands written before it
   raised, so in `f(a) + g(b)`, where both calls may raise, `g(b)` runs only if `f(a)` did not raise.
-  This is the written order of one evaluation ([8.5 Ordering and
-  concurrency](#85-ordering-and-concurrency)), which leaves an operand that causes nothing
-  unordered.
+  This is the one way written order reaches inside a statement
+  ([Ordering within a statement](#ordering-within-a-statement)), and it leaves an operand that
+  causes nothing unordered.
 - **A call causes each `Raise(E)` its callee causes** and does not catch.
 - **An exception is an output.** An expression that may raise raises whether its value is used or
   not, and a statement whose only effect is an exception is not inert
@@ -5365,6 +5420,34 @@ balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit 
   §8.1 already gives. To seed a *new* mutable from one, use `:=`
   (`b := a`); no annotation is required.
 
+#### Projected writes
+
+A write to a path from a mutable variable replaces that part of the value and preserves its
+siblings. A field projection names a record field or a tuple component. An index projection
+names a collection entry. A projected target never introduces a variable.
+
+```python
+cart: Mut({items: Map(String, Int), count: Int}, Txn) := (items=box(map([("tea", 1)])), count=0)
+with begin():
+    cart.items["tea"] := 2
+    cart.count += 1
+```
+
+- A terminal index of a partial map may introduce an entry. Its key must inhabit the declared
+  key type, including refinements. An exact-domain collection accepts only keys in its domain.
+- A projection through an existing entry, and a compound write to an entry, require presence.
+  A compound write `p op= e` is `p := p op e`, which reads `p` beside `e`
+  ([Ordering within a statement](#ordering-within-a-statement)).
+- Index expressions are evaluated once, beside the right-hand side, and a compound write uses
+  each for both its read and its write. The replacement preserves the containing value's other
+  parts.
+- **[Interim]** The compiler accepts field paths through non-dependent products and index
+  paths through exact-domain collections. A terminal index may write a partial map. It cannot
+  yet prove the presence of an intermediate index in a partial map, reestablish a refinement
+  of a containing value, or write a key-dependent codomain. The product's shape must be known
+  at the write; an annotation may leave the field types to inference. Projected borrows remain
+  unimplemented.
+
 A name needs `:=` exactly when its history spans iterations or
 transactions; a value computed once and never rewritten stays a plain `=`.
 
@@ -5549,7 +5632,9 @@ callbacks: Feed(Int => {})
 callbacks << emit           # error: `callbacks` would hold a function causing `Append(out)`
 ```
 
-Mutable borrows are exclusive during one call. Deferred borrows are shared and unordered: a function
+Mutable borrows are exclusive during one call, and a statement's parts that are not ordered with
+the call may not touch a lent place
+([Ordering within a statement](#ordering-within-a-statement)). Deferred borrows are shared and unordered: a function
 may receive `&out` twice and contribute through both parameters. A borrowed place cannot escape
 through a returned or stored callback. A function in a Feed's declaring module may
 capture it and contribute. Captured induction Mut writers are rejected; captured transactional
@@ -5603,11 +5688,13 @@ interleaved (or parallel) otherwise. The events:
   commit record.
 
   Within one evaluation — the top level's, a block's, an iteration's or a call's — written order
-  decides which way such an edge points. Its statements, and the arguments and operands of each
-  expression in it, take effect in the order they are written wherever two of them interact: a
-  read sees the writes written before it and none written after it, a later write leaves what an
-  earlier read saw unchanged, and whatever is written after a piece that raised runs only where it
-  did not raise ([Exceptions](#exceptions)). Two pieces that cannot change each other's values or
+  decides which way such an edge points between statements. Its statements take effect in the
+  order they are written wherever two of them interact: a read sees the writes written before it
+  and none written after it, a later write leaves what an earlier read saw unchanged, and a
+  statement after one that raised runs only where it did not raise ([Exceptions](#exceptions)).
+  The parts of one statement are ordered only as
+  [Ordering within a statement](#ordering-within-a-statement) states, and two of them that it
+  leaves unordered may not share a place one of them writes. Two pieces that cannot change each other's values or
   outputs, in either order, are unordered: appends to a feed commute, two reads commute, and a
   reading is keyed by its call path rather than by when it is taken
   ([Inputs from outside the program](#inputs-from-outside-the-program)). Commits are ordered by

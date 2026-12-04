@@ -309,15 +309,19 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   a mutable variable (a borrowed `Mut` parameter aside), which is what makes
   "is this binder mutable?" a question about the node rather than about a type that
   happened to survive inference.
-- `MutWrite { place, value }` — writes a place and yields `Unit`. The root must have type
-  `Mut(𝑉, 𝐷)`. An empty path writes the whole variable and requires `value ⊑ 𝑉`. A write
-  to a value variable is a type error. `x += e` lowers to a write of `x + e` at the root `x`.
-  A single index projection denotes a keyed write `m[k] := v`. The key is checked against the
-  collection's key type and the value against its codomain. The key need not already be present.
-  Dependent codomain writes are refused. The key check peels the domain's entire refinement
-  set, including any predicate other than membership. `mut_elim::desugar_keyed_writes` rewrites
-  a keyed write to `m := insert(m, k, v)` before the history phases. No projected write reaches
-  those phases.
+- `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
+  `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
+  type. A product field uses the product's field type. A terminal map index checks the declared
+  key type; it may insert a missing entry. An index into an exact-domain collection requires a
+  key in that domain. The compiler refuses an intermediate index in a partial map, dependent
+  codomains, and projected writes through refined or dependent containers that it cannot
+  check. Product shape must be known where the write is emitted.
+
+  `mut_elim::desugar_projected_writes` rebuilds the value from the root and the path. It binds
+  each containing value once, projects the unaffected fields, and reconstructs the product.
+  An index replacement uses `insert`; an intermediate index reads the existing entry first.
+  The history phases receive whole-value writes. A transaction consequently writes the
+  whole root and reads it to preserve the unchanged parts.
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
@@ -508,7 +512,13 @@ scope. After
 inference, `check_places` classifies declaration and parameter binders with `Type::as_place`.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-induction place it captures (`captured_induction_writes`). A compute function's latent capabilities
+induction place it captures (`captured_induction_writes`). `unordered_accesses` refuses two parts of
+one statement that no rule orders when one writes a place the other uses (`docs/chl-spec.md`,
+"Ordering within a statement"). A statement's parts are the chain of A-normalization's bindings
+ahead of it, with a compound write's indices among them, and a part runs after the parts it
+names. A read binding is shared by the reads of a segment and may move ahead of a loop
+(`mut_read`), so the check counts a read at each use: beside the operands of the part it is an
+operand of, or within the part whose branch or body holds it. A compute function's latent capabilities
 state its captured access; its own parameters and local places are bound in its body. A collection's
 capabilities record its construction and do not represent a later access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and

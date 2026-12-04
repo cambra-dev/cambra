@@ -782,7 +782,11 @@ pub(super) fn lower_call_arg(
     let Some(place) = borrowed_place(arg) else {
         return lower_expr(arg, ctx);
     };
-    let place = lower_place(&place, ctx)?;
+    let place = lower_place(
+        &place,
+        ctx,
+        "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, and a call or an operation yields a value",
+    )?;
     Ok(ctx.tag_image(Expr::borrow(place), arg.span))
 }
 
@@ -791,6 +795,7 @@ pub(super) fn lower_call_arg(
 pub(super) fn lower_place(
     expr: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
+    invalid_root: &str,
 ) -> Result<crate::ccl::place::Place, LoweringError> {
     use crate::ccl::place::{Place, Projection};
     match &expr.node {
@@ -801,7 +806,7 @@ pub(super) fn lower_place(
             attr_span,
             attr_qualifier,
         } => {
-            let mut place = lower_place(target, ctx)?;
+            let mut place = lower_place(target, ctx, invalid_root)?;
             place.path.push(Projection::Field {
                 key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
                 occurrence: ctx.occurrence_at(*attr_span),
@@ -809,18 +814,25 @@ pub(super) fn lower_place(
             Ok(place)
         }
         ChlExpr::Subscript { target, index, .. } => {
-            let mut place = lower_place(target, ctx)?;
+            let mut place = lower_place(target, ctx, invalid_root)?;
             place
                 .path
                 .push(Projection::Index(Box::new(lower_expr(index, ctx)?)));
             Ok(place)
         }
-        _ => Err(LoweringError::unsupported(
-            expr.span,
-            "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, \
-             and a call or an operation yields a value",
-        )),
+        _ => Err(LoweringError::unsupported(expr.span, invalid_root)),
     }
+}
+
+pub(super) fn lower_write_place(
+    path: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    lower_place(
+        path,
+        ctx,
+        "a projected write must name a place variable or a path from one, not a computed value",
+    )
 }
 
 pub(super) fn borrowed_place(expr: &Spanned<ChlExpr>) -> Option<Spanned<ChlExpr>> {
@@ -964,17 +976,68 @@ pub(super) fn lower_aug_binop(
         stmt_span,
         "lower.aug_binop",
     );
+    Ok(aug_binop(left_expr, op, right_expr, stmt_span, ctx))
+}
+
+fn aug_binop(
+    left_expr: Expr,
+    op: AugOp,
+    right_expr: Expr,
+    stmt_span: Span,
+    ctx: &mut LoweringContext,
+) -> Expr {
     let kind = match op {
         AugOp::Add => BinOpKind::Arithmetic(ArithmeticKind::Add),
         AugOp::Sub => BinOpKind::Arithmetic(ArithmeticKind::Sub),
         AugOp::Mul => BinOpKind::Arithmetic(ArithmeticKind::Mul),
         AugOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
     };
-    Ok(ctx.tag_machinery(
+    ctx.tag_machinery(
         Expr::binop(left_expr, kind, right_expr),
         stmt_span,
         "lower.aug_binop",
-    ))
+    )
+}
+
+/// A compound write reads the same place it writes. Bind each computed index
+/// once, for the value read and the write. The bindings are A-normalization's own, so the
+/// indices stay operands of the write beside its right-hand side
+/// ([`crate::ccl::infer::check_places`]).
+pub(super) fn lower_projected_aug_write(
+    path: &Spanned<ChlExpr>,
+    op: AugOp,
+    rhs: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let mut place = lower_write_place(path, ctx)?;
+    let mut bindings = Vec::new();
+    for key in place.indices_mut() {
+        let name = Name::anf_temp();
+        let init = std::mem::replace(
+            key,
+            ctx.tag_machinery(Expr::var(&name), span, "lower.place_key"),
+        );
+        bindings.push((name, init));
+    }
+    let read = place.read_path(Expr::var(&place.root), |key| {
+        let TypedExprNode::Var(name) = &key.node else {
+            unreachable!("all compound-write indices have a binding");
+        };
+        Expr::var(name)
+    });
+    let read = ctx.tag_machinery_tree(read, span, "lower.place_read");
+    let value = aug_binop(read, op, rhs, span, ctx);
+    let mut write = ctx.tag_image(Expr::mut_write_place(place, value), span);
+    for (name, init) in bindings.into_iter().rev() {
+        let occurrence = ctx.occurrence_at(span);
+        write = ctx.tag_machinery(
+            Expr::let_bind(name, occurrence, init, write),
+            span,
+            "lower.place_key",
+        );
+    }
+    Ok(write)
 }
 
 pub(super) fn lower_feed(
