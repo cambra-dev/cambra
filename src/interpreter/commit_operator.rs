@@ -2874,15 +2874,12 @@ impl CommitProducer {
 }
 
 impl CommitProducer {
-    /// Open the store once every seed key's value is final ([`open_store`](Self::open_store)), and
-    /// answer whether it is open. Before it opens the store has no tick 0 and no frontier, so a
-    /// writer has nothing to build an attempt against.
-    pub(crate) fn open_if_ready(&self) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.open_store(&mut state)
+    pub(crate) fn is_open(&mut self) -> bool {
+        self.state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .is_some()
     }
 
     fn open_store(&self, state: &mut CommitState) -> bool {
@@ -13174,7 +13171,11 @@ mod tests {
             let store = producer
                 .as_transaction_store_mut()
                 .expect("a transaction store");
-            [store.open_if_ready(), store.open_if_ready()]
+            let mut state = store
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            [store.open_store(&mut state), store.open_store(&mut state)]
         };
         assert_eq!(
             opens(seed(Predicate::True, KeysFollow::Follows)),

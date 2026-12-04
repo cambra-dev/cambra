@@ -3750,8 +3750,13 @@ mod tests {
     }
 
     fn two_writer_run() -> (StoreCell, transaction_scope::TransactionRun) {
+        plan_two_writers(&two_writer_fan())
+    }
+
+    fn plan_two_writers(
+        fan: &crate::interpreter::tile_operators::FanOut,
+    ) -> (StoreCell, transaction_scope::TransactionRun) {
         use crate::interpreter::tile_operators::StoreRead;
-        let fan = two_writer_fan();
         let mut planner = Planner::default();
         planner.store_pipeline(StoreRead {
             fan: fan.id(),
@@ -3995,6 +4000,31 @@ mod tests {
                 .input_released(input)
                 .is_universal()
         );
+    }
+
+    #[test]
+    fn writer_admission_leaves_a_ready_seed_for_its_package() {
+        let fan = two_writer_fan();
+        let (store, run) = plan_two_writers(&fan);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let mut execution = Execution::new(&[None], &mut dispatcher);
+        let mut runs = ScopeRuns::new();
+        runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
+        execution.attach_transaction(&store, 0, PipelineId(0), &mut dispatcher);
+
+        let mut txn = transaction_scope::transaction(&store);
+        let seed = InputId::ONLY;
+        txn.begin_run();
+        assert!(txn.writer_of(seed).is_none());
+        let request = txn.input_tiling(txn.writer_input(0)).universal_guard();
+        txn.writer_body(0).offer(&request);
+        assert!(txn.writer_body(0).has_offers(&dispatcher));
+        assert!(!txn.queue_requests(&dispatcher, 0));
+        assert!(txn.input_released(seed).is_empty());
+
+        in_a_run(|| txn.consume_impl(seed, txn.input_tiling(seed).universal_guard()));
+        assert!(txn.input_released(seed).is_universal());
+        assert!(txn.queue_requests(&dispatcher, 0));
     }
 
     #[test]

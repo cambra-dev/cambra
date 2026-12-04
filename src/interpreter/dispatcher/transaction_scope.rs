@@ -236,7 +236,9 @@ impl CommitProducer {
         if !self.writer_body(writer).has_offers(dispatcher) {
             return false;
         }
-        let open = self.open_if_ready();
+        // The seed pipeline opens the store and releases its input. Reading a seed here can
+        // reclaim a newly completed value before its producer has queued the seed package.
+        let open = self.is_open();
         self.writer_body_mut(writer).queue_offered(dispatcher, open)
     }
 
