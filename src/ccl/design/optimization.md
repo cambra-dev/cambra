@@ -694,8 +694,10 @@ boundary and is rejected.
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
 operator exists. It takes the longest prefix that is a function of the input column built from `id`,
-projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
-scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
+projections, closed constants (a literal, or a tuple, record or variant of them), values computed
+outside the chain
+([Values computed outside a chain](#values-computed-outside-a-chain)), binary and unary scalar
+builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
 and body are such chains, and reads of the variables they bind. It converts the prefix to
 `MapResult(input,
 Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
@@ -734,7 +736,7 @@ reads a union from the input. A primitive answering an `Option` yields a union c
 builds, or the input of a conditional.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
-a constant that is not closed, and a conditional whose arms are not proved to split the rows
+and a conditional whose arms are not proved to split the rows
 ([A conditional in an element-wise chain](#a-conditional-in-an-element-wise-chain)) stay operators.
 Conversion also declines when the input is a bare product, whose fields are tiles, or when its
 values at the current level hold a collection, since neither is a column. An input column of base values, records and unions is
@@ -759,6 +761,34 @@ and compiled as a shared history store. End-to-end cases are in
 `tests/it/compilation_pipeline/`.
 See [Operator Conversion](../../interpreter/design-operators.md#operator-conversion-interpreteroperator_conversionrs)
 for the operator-level contracts.
+
+#### Values computed outside a chain
+
+A `𝑒 ▷ const` whose `𝑒` is not closed, such as `total ▷ const` for a variable bound outside the
+loop or `xs ▷ sum ▷ const`, is the same value at every row, computed outside the chain. The program
+reads it as one more input (`Parser::outside`), when its values are base values, records or unions
+of them; a collection ends the prefix. Equal values are one input. The program's input is then the
+record `{_0: 𝑥, _1: {o0: 𝑒₀, …}}` of the chain's input value `𝑥` and the values it reads, numbered
+in the order the parse first reads them (`place_outside_values`). Conversion builds that record as
+it builds `(𝑓, 𝑒 ▷ const) ▷ zip`: each value is converted with no input, and
+`MapResultToConst(input, MakeRecord{o0: …}, ZipRight)` repeats it at every row
+(`with_outside_values`). So `[x * 100 // total for x in xs]` is one program,
+`s0 = _._0; s1 = 100; s2 = *(s0, s1); s3 = _._1.o0; s4 = //(s2, s3)`, where it was a map per
+operation.
+
+#### Expressions with no input
+
+An expression converted with no input, such as a top-level value, is one value rather than a
+column, and every operand it reads is computed outside it: `(c, 0) ▷ gt` applies `gt` to a tuple
+of a variable and a literal. `operator_conversion::fused_root` reads such an expression as a value
+(`Parser::value`): a literal is a constant, a tuple or record of values a product, a `let` a value
+its body reads, and an operation the chain parse reads, applied to a value, that operation. Any
+other subexpression, a variable bound outside it or an aggregate such as `xs ▷ sum`, is an outside
+value, and so is one whose parse fails part way. An expression that computes a base value with at
+least two operations, from at least one outside value, converts to one program over the one-row
+record `{o0: 𝑒₀, …}` of its outside values, `MapResult(MakeRecord{o0: …}, Scalar(program))`. So
+`sum(xs) // c * 2 + 1` is `s0 = _.o0; s1 = _.o1; s2 = //(s0, s1); s3 = 2; s4 = *(s2, s3); …` over
+`{o0: xs ▷ sum, o1: c}`.
 
 #### A conditional in an element-wise chain
 

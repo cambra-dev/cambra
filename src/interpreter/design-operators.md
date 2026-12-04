@@ -1522,6 +1522,11 @@ type (`apply_primitive`).
 
 `ScalarProgram` in `scalar_expr/mod.rs` is a straight-line instruction sequence. Instruction 𝑖
 defines slot 𝑖, and operands refer only to earlier slots. The last instruction produces the result.
+A value computed outside the program, such as a variable bound outside the loop or a top-level
+operand, is a field of the program's input, which the map's input operator builds and repeats at
+every row; the program reads it with `Input` ([optimization.md, "Values computed outside a
+chain"](../ccl/design/optimization.md#values-computed-outside-a-chain) and ["Expressions with no
+input"](../ccl/design/optimization.md#expressions-with-no-input)).
 
 | Instruction | Value |
 |---|---|

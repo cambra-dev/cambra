@@ -85,6 +85,33 @@ struct Parser<'t> {
     placeholders: usize,
     /// The value of each `let` variable in scope, innermost last ([`Parser::step`]).
     lets: Vec<(Name, Val)>,
+    /// Each value computed outside the chain that the chain reads, `𝑒` in `𝑒 ▷ const`, with the
+    /// extent of its values, in the order first read. The parse reads value `𝑘` as the input path
+    /// `[OUTSIDE, o𝑘]` ([`Parser::outside`]), which [`fuse_prefix`] moves to where the program's
+    /// input holds it.
+    outside: Vec<(Expr, Extent)>,
+}
+
+/// The first field of the input path a parse reads an outside value at ([`Parser::outside`]). A
+/// name no CHL field takes.
+const OUTSIDE: &str = "~outside";
+
+/// The field the program's input holds outside value `k` in.
+fn outside_field(k: usize) -> SmolStr {
+    SmolStr::new(format!("o{k}"))
+}
+
+/// Whether `e` reads the variable `name`.
+fn mentions(e: &Expr, name: &Name) -> bool {
+    matches!(&e.node, TypedExprNode::Var(n) if n == name) || e.any_child(|c| mentions(c, name))
+}
+
+/// The outside value an input `path` reads, when it reads one ([`Parser::outside`]).
+fn outside_index(path: &[SmolStr]) -> Option<usize> {
+    match path {
+        [first, field, ..] if first == OUTSIDE => field.strip_prefix('o')?.parse().ok(),
+        _ => None,
+    }
 }
 
 impl<'t> Parser<'t> {
@@ -97,7 +124,97 @@ impl<'t> Parser<'t> {
             ops: 0,
             placeholders: 0,
             lets: Vec::new(),
+            outside: Vec::new(),
         }
+    }
+
+    /// `e`, an expression with no input, as a value of the program: a literal is a constant, a
+    /// tuple or record of values is a product, a `let` binds its value, and an operation the chain
+    /// parse reads, applied to a value, is that operation. Any other expression, a variable bound
+    /// outside or an aggregate, is computed outside the program and read as one more input
+    /// ([`Parser::outside`]), and so is an expression whose parse fails part way, whose
+    /// instructions and outside values are discarded.
+    fn value(&mut self, e: &Expr) -> Option<Val> {
+        let (instrs, outside, ops) = (self.instrs.len(), self.outside.len(), self.ops);
+        if let Some(value) = self.value_of(e) {
+            return Some(value);
+        }
+        self.truncate(instrs);
+        self.outside.truncate(outside);
+        self.ops = ops;
+        self.outside(e)
+    }
+
+    /// [`Parser::value`] of `e` when the program computes it, or `None`.
+    fn value_of(&mut self, e: &Expr) -> Option<Val> {
+        match &e.node {
+            TypedExprNode::Lit(_) => {
+                let value = expr_to_value(e).ok()?;
+                let extent = match value_extent(&value) {
+                    Some(extent) => extent,
+                    None => (self.extent_of)(&e.ty)?,
+                };
+                Self::constant(value, extent)
+            }
+            TypedExprNode::Tuple(elems) => elems
+                .iter()
+                .map(|elem| self.value(elem))
+                .collect::<Option<Vec<_>>>()
+                .map(Val::Tuple),
+            TypedExprNode::Record(entries) => entries
+                .iter()
+                .map(|entry| Some((entry.label.runtime_key(), self.value(&entry.value)?)))
+                .collect::<Option<Vec<_>>>()
+                .map(Val::Record),
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                let bound = self.value(bound_expr)?;
+                self.lets.push((binding.name.clone(), bound));
+                let value = self.value(body);
+                self.lets.pop();
+                value
+            }
+            TypedExprNode::Var(name) => self
+                .lets
+                .iter()
+                .rev()
+                .find(|(bound, _)| bound == name)
+                .map(|(_, value)| value.clone()),
+            TypedExprNode::Apply { argument, function } => {
+                let argument = self.value(argument)?;
+                self.step(function, argument)
+            }
+            _ => None,
+        }
+    }
+
+    /// `𝑒`, a value computed outside the chain, at every position: a read of the field the
+    /// program's input will hold it in. Equal values are one field. `None` for a value that is
+    /// not a column `eval` reads ([`is_plain`]), such as a collection.
+    fn outside(&mut self, e: &Expr) -> Option<Val> {
+        let extent = (self.extent_of)(&e.ty)?;
+        // A value reading a `let` the program binds is no value outside it: conversion converts
+        // an outside value where the program stands, outside that `let`.
+        if !is_plain(&extent) || self.lets.iter().any(|(name, _)| mentions(e, name)) {
+            return None;
+        }
+        let k = match self.outside.iter().position(|(o, _)| o == e) {
+            Some(k) => k,
+            None => {
+                self.outside.push((
+                    crate::ccl::Duplicate::clone_preserving_ids(e),
+                    extent.clone(),
+                ));
+                self.outside.len() - 1
+            }
+        };
+        Some(Val::Read(
+            vec![SmolStr::new(OUTSIDE), outside_field(k)],
+            extent,
+        ))
     }
 
     /// The slot of `instr`: an equal instruction's slot when one was emitted, or a new one. An
@@ -469,9 +586,12 @@ impl<'t> Parser<'t> {
             TypedExprNode::Apply { argument, function } => match &function.node {
                 // `𝑐 ▷ const` for a closed value: the same value at every position. A variant
                 // value names only its own arm, so a value holding one takes its extent from the
-                // node's codomain.
+                // node's codomain. Any other `𝑒 ▷ const` is computed outside the chain and read
+                // as one more input ([`Parser::outside`]).
                 TypedExprNode::Builtin(Builtin::Const) => {
-                    let value = expr_to_value(argument).ok()?;
+                    let Ok(value) = expr_to_value(argument) else {
+                        return self.outside(argument);
+                    };
                     let extent = match value_extent(&value) {
                         Some(extent) => extent,
                         None => (self.extent_of)(&e.ty.codomain()?)?,
@@ -618,23 +738,120 @@ pub fn fuse_prefix(
     let (_, codomain) = parser
         .root_of(&root)
         .expect("the root is read from the state it was chosen in");
-    let program = ScalarProgram {
-        instrs: parser.instrs,
-    };
+    let (instrs, outside, domain) =
+        place_outside_values(parser.instrs, parser.outside, Some(input));
+    let program = ScalarProgram { instrs };
     debug_assert!(
         program.constructors_build_only_the_result(),
         "a constructor is the last instruction or a field or payload of a later one, and no \
          operation reads one; got {program}"
     );
     debug_assert!(
-        program.operands_have_views(input),
-        "an operation reads only a column with a view, over {input}; got {program}"
+        program.operands_have_views(&domain),
+        "an operation reads only a column with a view, over {domain}; got {program}"
     );
     Some(Fused {
         program,
-        domain: input.clone(),
+        domain,
         codomain,
         consumed,
+        outside,
+    })
+}
+
+/// Lay out the input of a program whose `instrs` read the `outside` values the parse met at
+/// [`OUTSIDE`] paths, numbered in the order first read.
+///
+/// A chain's program, over values of `input`, reads the record `{_0: 𝑥, _1: {o0: 𝑒₀, …}}` of the
+/// chain's input value `𝑥` and the outside values: the record `MapResultToConst` builds when it
+/// pairs a row with a constant on its right. One that reads no outside value keeps `input` as it
+/// is. An expression's program, with no input ([`fuse_root`]), reads the record `{o0: 𝑒₀, …}`.
+///
+/// Returns the instructions reading that record, the outside values it holds, and its extent. An
+/// outside value the parse met only in elements past the prefix is not read, so it is dropped.
+fn place_outside_values(
+    mut instrs: Vec<Instr>,
+    outside: Vec<(Expr, Extent)>,
+    input: Option<&Extent>,
+) -> (Vec<Instr>, Vec<Expr>, Extent) {
+    let mut read: Vec<usize> = Vec::new();
+    for instr in &instrs {
+        if let Instr::Input { path } = instr
+            && let Some(k) = outside_index(path)
+            && !read.contains(&k)
+        {
+            read.push(k);
+        }
+    }
+    if read.is_empty()
+        && let Some(input) = input
+    {
+        return (instrs, Vec::new(), input.clone());
+    }
+    let (row, values) = (tuple_field(0), tuple_field(1));
+    for instr in &mut instrs {
+        let Instr::Input { path } = instr else {
+            continue;
+        };
+        *path = match outside_index(path) {
+            Some(k) => {
+                let placed = read.iter().position(|&r| r == k).expect("collected above");
+                input
+                    .map(|_| values.clone())
+                    .into_iter()
+                    .chain([outside_field(placed)])
+                    .chain(path[2..].iter().cloned())
+                    .collect()
+            }
+            None => std::iter::once(row.clone())
+                .chain(path.iter().cloned())
+                .collect(),
+        };
+    }
+    let mut outside: Vec<Option<(Expr, Extent)>> = outside.into_iter().map(Some).collect();
+    let mut extents = HashMap::with_capacity(read.len());
+    let mut kept = Vec::with_capacity(read.len());
+    for (placed, &k) in read.iter().enumerate() {
+        let (e, extent) = outside[k].take().expect("each value is placed once");
+        extents.insert(outside_field(placed), extent);
+        kept.push(e);
+    }
+    let domain = match input {
+        Some(input) => Extent::Record(HashMap::from([
+            (row, input.clone()),
+            (values, Extent::Record(extents)),
+        ])),
+        None => Extent::Record(extents),
+    };
+    (instrs, kept, domain)
+}
+
+/// `e`, an expression converted with no input, as one program over the values computed outside
+/// it ([`Parser::value`]), or `None` unless it computes a base value with two or more operations
+/// from at least one outside value. The program's input is the record `{o0: 𝑒₀, …}` of those
+/// values, one row of each. See `src/ccl/design/optimization.md`, "Expressions with no input".
+pub fn fuse_root(e: &Expr, extent_of: &dyn Fn(&Type) -> Option<Extent>) -> Option<Fused> {
+    let mut parser = Parser::new(extent_of);
+    let value = parser.value_of(e)?;
+    if parser.ops < 2 || !matches!(value, Val::Slot(_, Extent::Base(_))) {
+        return None;
+    }
+    let (_, codomain) = parser.root_of(&value)?;
+    let (instrs, outside, domain) = place_outside_values(parser.instrs, parser.outside, None);
+    if outside.is_empty() {
+        return None;
+    }
+    let program = ScalarProgram { instrs };
+    debug_assert!(
+        program.operands_have_views(&domain),
+        "an operation reads only a column with a view, over {domain}; got {program}"
+    );
+    Some(Fused {
+        program,
+        domain,
+        codomain,
+        consumed: 1,
+        outside,
     })
 }
 
@@ -664,5 +881,44 @@ mod tests {
         let negated = parser.emit(Instr::Un(UnaryOpKind::Neg, sum));
         assert!(parser.root_of(&Val::Slot(sum, int())).is_none());
         assert!(parser.root_of(&Val::Slot(negated, int())).is_some());
+    }
+
+    /// The program's input holds the outside values it reads, renumbered in the order first
+    /// read, beside the chain's row; one the parse met only past the prefix is dropped.
+    #[test]
+    fn outside_values_are_placed_beside_the_row() {
+        let outside_path = |k: usize| vec![SmolStr::new(OUTSIDE), outside_field(k)];
+        let add = InterpreterBinOp::from(BinOpKind::Arithmetic(ArithmeticKind::Add));
+        let instrs = vec![
+            Instr::Input { path: Vec::new() },
+            Instr::Input {
+                path: outside_path(1),
+            },
+            Instr::Bin(add, 0, 1),
+        ];
+        let outside = vec![(Expr::var("a"), int()), (Expr::var("b"), int())];
+        let (instrs, kept, domain) = place_outside_values(instrs, outside, Some(&int()));
+        assert_eq!(
+            instrs[..2],
+            [
+                Instr::Input {
+                    path: vec![tuple_field(0)]
+                },
+                Instr::Input {
+                    path: vec![tuple_field(1), outside_field(0)]
+                },
+            ]
+        );
+        assert_eq!(kept, vec![Expr::var("b")]);
+        assert_eq!(
+            domain,
+            Extent::Record(HashMap::from([
+                (tuple_field(0), int()),
+                (
+                    tuple_field(1),
+                    Extent::Record(HashMap::from([(outside_field(0), int())]))
+                ),
+            ]))
+        );
     }
 }
