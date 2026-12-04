@@ -67,6 +67,11 @@ implemented, or syntax copied from a program that does not compile.
   `trim`, `trim_start`, `trim_end`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`,
   `is_lower`, `code_point` and `from_code_point` are the rest. There is no `s[i]`, splitting,
   joining or formatting ([7.7 Strings](../../../docs/chl-spec.md#77-strings)).
+- **Encodings are in `std::encoding`.** After `import std::encoding`: `encoding::base64_encode(s)`,
+  `encoding::url_encode(s)` for one URL component, `encoding::html_escape(s)`, and
+  `encoding::json_quote(s)`, which is how a value enters a JSON body built with `+`.
+  `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
+  ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).

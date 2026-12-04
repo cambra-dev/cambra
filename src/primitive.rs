@@ -42,6 +42,12 @@ macro_rules! primitives {
             StringIsLower, "std::string", "is_lower", is_lower(s: String) -> Base(Bool);
             StringIsAlnum, "std::string", "is_alnum", is_alnum(s: String) -> Base(Bool);
             StringCasefold, "std::string", "casefold", casefold(s: String) -> Base(String);
+            EncodingBase64Encode, "std::encoding", "base64_encode", base64_encode(s: String) -> Base(String);
+            EncodingBase64Decode, "std::encoding", "base64_decode", base64_decode(s: String) -> Option(String);
+            EncodingUrlEncode, "std::encoding", "url_encode", url_encode(s: String) -> Base(String);
+            EncodingUrlDecode, "std::encoding", "url_decode", url_decode(s: String) -> Option(String);
+            EncodingHtmlEscape, "std::encoding", "html_escape", html_escape(s: String) -> Base(String);
+            EncodingJsonQuote, "std::encoding", "json_quote", json_quote(s: String) -> Base(String);
         }
     };
 }
@@ -456,6 +462,75 @@ pub mod row {
         }
         s.chars().skip(start).take(end - start).collect()
     }
+
+    /// The base64 encoding of `s`'s UTF-8 bytes, with the standard alphabet and `=` padding
+    /// (RFC 4648, section 4), as Python's `base64.b64encode(s.encode())` answers it.
+    pub fn base64_encode(s: &str) -> SmolStr {
+        use base64::Engine as _;
+        SmolStr::from(base64::engine::general_purpose::STANDARD.encode(s))
+    }
+
+    /// The string whose UTF-8 bytes `s` encodes in base64, read as [`base64_encode`] writes it;
+    /// `None` where `s` is not that encoding of any bytes, or the bytes are not UTF-8. So each
+    /// string has exactly one encoding this reads: padding must be present, and the bits after
+    /// the last byte must be zero. Python's `base64.b64decode(s, validate=True)` also accepts
+    /// nonzero bits there, and without `validate=True` it also skips characters outside the
+    /// alphabet, such as line breaks, and each `=` that is not the final padding.
+    pub fn base64_decode(s: &str) -> Option<SmolStr> {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+        String::from_utf8(bytes).ok().map(SmolStr::from)
+    }
+
+    /// The bytes [`url_encode`] leaves as they are: RFC 3986's unreserved characters, the ASCII
+    /// letters and digits and `-`, `.`, `_` and `~`.
+    const URL_UNRESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+
+    /// `s` with each UTF-8 byte outside RFC 3986's unreserved characters written as `%` and two
+    /// uppercase hexadecimal digits, as Python's `urllib.parse.quote(s, safe="")` answers it. The
+    /// result is one URL component: `/`, `?`, `&`, `=` and `+` are encoded too.
+    pub fn url_encode(s: &str) -> SmolStr {
+        SmolStr::from(percent_encoding::utf8_percent_encode(s, URL_UNRESERVED).to_string())
+    }
+
+    /// `s` with each `%` and two hexadecimal digits replaced by the byte they write; `None`
+    /// where the resulting bytes are not UTF-8. A `%` that two hexadecimal digits do not follow
+    /// stays as it is, and so does `+`, as in Python's `urllib.parse.unquote(s, errors="strict")`.
+    /// Python's default `unquote(s)` replaces bytes that are not UTF-8 with U+FFFD instead.
+    pub fn url_decode(s: &str) -> Option<SmolStr> {
+        let decoded = percent_encoding::percent_decode_str(s).decode_utf8().ok()?;
+        Some(SmolStr::from(decoded.as_ref()))
+    }
+
+    /// `s` with `&`, `<`, `>`, `"` and `'` replaced by their HTML character references, as
+    /// Python's `html.escape(s)` answers it: `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#x27;`. The
+    /// result stands for `s` in an HTML element's text and in a quoted attribute value.
+    pub fn html_escape(s: &str) -> SmolStr {
+        let mut escaped = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => escaped.push_str("&amp;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                '"' => escaped.push_str("&quot;"),
+                '\'' => escaped.push_str("&#x27;"),
+                c => escaped.push(c),
+            }
+        }
+        SmolStr::from(escaped)
+    }
+
+    /// `s` as a JSON string literal (RFC 8259, section 7), quotes included, as Python's
+    /// `json.dumps(s, ensure_ascii=False)` answers it. `"` and `\` are escaped with `\`, the
+    /// controls U+0000 through U+001F as `\b`, `\f`, `\n`, `\r`, `\t` or `\u00` and two
+    /// lowercase hexadecimal digits, and every other character stands as itself.
+    pub fn json_quote(s: &str) -> SmolStr {
+        SmolStr::from(serde_json::to_string(s).expect("a string serializes as JSON"))
+    }
 }
 
 #[cfg(test)]
@@ -696,5 +771,52 @@ mod tests {
         for n in [-1, 0xd800, 0xdfff, 0x110000, i64::MAX] {
             assert_eq!(from_code_point(n), None, "{n:#x}");
         }
+    }
+
+    /// Each string has one encoding that decodes, the one `base64_encode` writes.
+    #[test]
+    fn base64_reads_back_only_its_own_encoding() {
+        assert_eq!(base64_encode(""), "");
+        assert_eq!(base64_encode("hi"), "aGk=");
+        assert_eq!(base64_encode("héllo"), "aMOpbGxv");
+        assert_eq!(base64_encode("🙂"), "8J+Zgg==");
+        assert_eq!(base64_decode("aGk=").as_deref(), Some("hi"));
+        assert_eq!(base64_decode("").as_deref(), Some(""));
+        // Missing or excess padding, a line break, nonzero bits after the last byte, a length
+        // no bytes have.
+        for t in ["aGk", "aGk==", "aG\nk=", "aGl=", "a", "===="] {
+            assert_eq!(base64_decode(t), None, "{t:?}");
+        }
+        // The byte 0xff, which is not UTF-8.
+        assert_eq!(base64_decode("/w=="), None);
+    }
+
+    #[test]
+    fn a_url_component_keeps_only_the_unreserved_characters() {
+        assert_eq!(url_encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(url_encode("a+b=c&d?"), "a%2Bb%3Dc%26d%3F");
+        assert_eq!(url_encode("~-._"), "~-._");
+        assert_eq!(url_encode("é"), "%C3%A9");
+        assert_eq!(url_decode("%C3%a9").as_deref(), Some("é"));
+        assert_eq!(url_decode("a+b").as_deref(), Some("a+b"));
+        for t in ["100%", "%zz", "%4", "%"] {
+            assert_eq!(url_decode(t).as_deref(), Some(t), "{t:?}");
+        }
+        // A lone 0xe9 byte, which is not UTF-8.
+        assert_eq!(url_decode("%e9"), None);
+    }
+
+    #[test]
+    fn markup_and_json_escape_as_python_does() {
+        assert_eq!(
+            html_escape(r#"<a href="x">'&'</a>"#),
+            "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;"
+        );
+        assert_eq!(json_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(json_quote("\n\t\r\u{8}\u{c}"), r#""\n\t\r\b\f""#);
+        assert_eq!(
+            json_quote("\u{0}\u{1f}\u{7f}é🙂"),
+            "\"\\u0000\\u001f\u{7f}é🙂\""
+        );
     }
 }
