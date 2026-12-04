@@ -676,6 +676,7 @@ boundary and is rejected.
 | `zip((a: f, b: g))` | `zip_arms_named_at` selects `Zip` or `MakeRecord`, unless the enclosing chain is element-wise (see [Element-wise chains](#element-wise-chains)) |
 | `.n`, `.field` | Project a tuple or record field |
 | `add`, `neg`, and other scalar builtins | Apply the corresponding scalar operator |
+| `primitive(𝑝)` | `MapResult` applying `FunctionDef::Primitive(𝑝)` to its argument, the value or the tuple of the values ([ir.md, "Primitives"](ir.md#primitives)) |
 | `(true ▷ const) ▷ iterate` | `IterateExtent` over the declared domain |
 | `p ▷ iterate`, nontrivial `p` | `IterateExtent` followed by `Restrict` |
 | `upstream ▷ (p ▷ restrict)` | Filter the upstream with `Restrict` |
@@ -690,8 +691,9 @@ boundary and is rejected.
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
 operator exists. It takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
-scalar builtins, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens and body are
-such chains, and reads of the variables they bind. It converts the prefix to `MapResult(input,
+scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
+and body are such chains, and reads of the variables they bind. It converts the prefix to
+`MapResult(input,
 Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
 program is a straight-line sequence of instructions over slots. Equal instructions share a slot, so
 a value is computed once however many times the chain expresses it, and a field path is read from
@@ -723,7 +725,9 @@ with an arm that holds a collection is a union of tiles, not a column, so its wr
 constants stay operators. The union's extent comes from the node's codomain
 (`OpConversionContext::extent_of`), since the payload names only its own arm. No operation reads a
 union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
-reads a union from the input.
+reads a union from the input. A primitive answering an `Option` yields a union column with the arms
+`none` and `some`. It is the prefix's result, a field or payload of a product or variant the prefix
+builds, or the input of a conditional.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows
@@ -766,8 +770,9 @@ takes one of three forms:
   rows where `𝑔` holds.
 - ``𝑠 ≫ variant_project(`𝑐) ≫ 𝑒``, where `𝑠` is an element-wise chain yielding a union read from
   the input, or a union the program built before the conditional, as its input or a `let`
-  variable's value. A conditional whose arms construct a union builds one. The arm holds the rows
-  whose value of `𝑠` carries `𝑐`, and `𝑒` reads the payload.
+  variable's value. A primitive answering an `Option` builds a union, and so does a conditional
+  whose arms construct one. The arm holds the rows whose value of `𝑠` carries `𝑐`, and `𝑒` reads
+  the payload.
 - ``(𝑓, 𝑠 ≫ variant_project(`𝑐)) ▷ zip ≫ 𝑒``, a `zip` of which exactly one item projects, such as
   ``(id, 𝑠 ≫ variant_project(`𝑐))``: the arm holds the same rows, and `𝑒` reads the pair of the
   other items and the payload.

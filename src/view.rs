@@ -4,6 +4,7 @@
 //! Shared by `crate::scalar_ops` and the interpreter; both import `View` from this module.
 
 use crate::interpreter::RowIndex;
+use std::iter::{RepeatN, repeat_n};
 use std::ops::Range;
 
 /// A borrowed region of a column: stored values, one value repeated `len` times, or the stored
@@ -61,6 +62,19 @@ impl<'a, T> View<'a, T> {
         }
     }
 
+    /// The values in order. The iterator's variant is the view's, fixed when it is made, so a
+    /// loop over it takes the same branch at every value.
+    pub fn iter(self) -> Iter<'a, T> {
+        match self {
+            View::Slice(values) => Iter::Slice(values.iter()),
+            View::Constant { value, len } => Iter::Constant(repeat_n(value, len)),
+            View::Selected { values, positions } => Iter::Selected {
+                values,
+                positions: positions.iter(),
+            },
+        }
+    }
+
     /// The values in `range`.
     pub fn range(self, range: Range<usize>) -> Self {
         match self {
@@ -95,6 +109,39 @@ impl<'a, T> View<'a, T> {
         }
     }
 }
+
+/// The values of a [`View`], in order ([`View::iter`]).
+pub enum Iter<'a, T> {
+    Slice(std::slice::Iter<'a, T>),
+    Constant(RepeatN<&'a T>),
+    Selected {
+        values: &'a [T],
+        positions: std::slice::Iter<'a, RowIndex>,
+    },
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        match self {
+            Iter::Slice(values) => values.next(),
+            Iter::Constant(value) => value.next(),
+            Iter::Selected { values, positions } => positions.next().map(|&p| &values[p]),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Iter::Slice(values) => values.size_hint(),
+            Iter::Constant(value) => value.size_hint(),
+            Iter::Selected { positions, .. } => positions.size_hint(),
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for Iter<'_, T> {}
 
 #[cfg(test)]
 mod tests {

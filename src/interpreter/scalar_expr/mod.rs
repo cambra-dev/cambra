@@ -42,6 +42,11 @@ enum Instr {
     Const(Value),
     Bin(InterpreterBinOp, Slot, Slot),
     Un(UnaryOpKind, Slot),
+    /// A std primitive applied to its arguments, one slot per parameter in order, answering the
+    /// column [`primitive_result_column`](super::primitive_result_column) shapes. One answering a
+    /// base type is an operation. One answering an `Option`, a union, is a constructor, as
+    /// [`Instr::Record`] is ([`constructs`]).
+    Prim(crate::primitive::Primitive, Vec<Slot>),
     /// A column of records, one field per slot named, sorted by field name. A tuple's fields are
     /// `_0`, `_1`, …, which sort as strings: `_10` before `_2`.
     ///
@@ -71,19 +76,36 @@ enum Instr {
     },
 }
 
+/// Whether the primitive `p` answers a column with no view, a union for an `Option`, so that its
+/// [`Instr::Prim`] is a constructor rather than an operation.
+fn constructs(p: crate::primitive::Primitive) -> bool {
+    match p.signature().result {
+        crate::primitive::ResultType::Base(_) => false,
+        crate::primitive::ResultType::Option(_) => true,
+    }
+}
+
 impl Instr {
+    /// Whether this instruction computes a column of a base type from operand slots: a
+    /// [`Instr::Bin`], an [`Instr::Un`], or an [`Instr::Prim`] answering a base type. An operation
+    /// writes its slot's scratch buffer, and its operands are never constructors.
+    fn is_operation(&self) -> bool {
+        match self {
+            Instr::Bin(..) | Instr::Un(..) => true,
+            Instr::Prim(p, _) => !constructs(*p),
+            _ => false,
+        }
+    }
+
     /// Whether this instruction builds part of the result: a [`Instr::Record`], a [`Instr::Wrap`],
-    /// or a [`Instr::Case`] that constructs.
+    /// an [`Instr::Prim`] answering an `Option`, or a [`Instr::Case`] that constructs.
     fn is_constructor(&self) -> bool {
-        matches!(
-            self,
-            Instr::Record(_)
-                | Instr::Wrap { .. }
-                | Instr::Case {
-                    constructs: true,
-                    ..
-                }
-        )
+        match self {
+            Instr::Record(_) | Instr::Wrap { .. } => true,
+            Instr::Prim(p, _) => constructs(*p),
+            Instr::Case { constructs, .. } => *constructs,
+            Instr::Input { .. } | Instr::Const(_) | Instr::Bin(..) | Instr::Un(..) => false,
+        }
     }
 }
 
@@ -167,21 +189,20 @@ impl ScalarProgram {
             _ => false,
         };
         arms_are_placed
-            && self
-                .instrs
-                .iter()
-                .enumerate()
-                .all(|(slot, instr)| match instr {
+            && self.instrs.iter().enumerate().all(|(slot, instr)| {
+                let reads_no_constructor = match instr {
                     Instr::Bin(_, a, b) => !is_constructor(a) && !is_constructor(b),
                     Instr::Un(_, a) => !is_constructor(a),
-                    instr if instr.is_constructor() => {
-                        slot == last
-                            || self.instrs[slot + 1..]
-                                .iter()
-                                .any(|later| builds(later, slot))
-                    }
+                    Instr::Prim(_, args) => !args.iter().any(is_constructor),
                     _ => true,
-                })
+                };
+                let placed = !instr.is_constructor()
+                    || slot == last
+                    || self.instrs[slot + 1..]
+                        .iter()
+                        .any(|later| builds(later, slot));
+                reads_no_constructor && placed
+            })
     }
 
     /// Check operand views after outlining, including the captures and payloads of each case.
@@ -219,6 +240,12 @@ impl ScalarProgram {
                     let left = shapes.get(*a as usize)?.view()?;
                     shapes.get(*b as usize)?.view()?;
                     super::binop_result_column(*op, &left)
+                }
+                Instr::Prim(p, args) => {
+                    for arg in args {
+                        shapes.get(*arg as usize)?.view()?;
+                    }
+                    super::primitive_result_column(*p)
                 }
                 Instr::Record(fields) => Tile::record(captures_of(fields, &shapes)?),
                 Instr::Wrap { tag, payload } => Tile::Union(crate::ccl::TagMap::from_arms(vec![(
@@ -273,6 +300,10 @@ impl std::fmt::Display for Instr {
             Instr::Un(op, a) => write!(f, "{op:?}(s{a})"),
             Instr::Bin(op, a, b) => {
                 write!(f, "{}(s{a}, s{b})", crate::pretty_graph::fmt_binop(op))
+            }
+            Instr::Prim(p, args) => {
+                let args: Vec<String> = args.iter().map(|a| format!("s{a}")).collect();
+                write!(f, "{}({})", p.spelling(), args.join(", "))
             }
             Instr::Record(fields) => {
                 write!(f, "(")?;

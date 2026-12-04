@@ -6,13 +6,13 @@ use std::collections::HashMap;
 
 use smol_str::SmolStr;
 
-use super::{Fused, Instr, ScalarProgram, Slot, has_view, value_extent};
+use super::{Fused, Instr, ScalarProgram, Slot, constructs, has_view, value_extent};
 use crate::ccl::{Builtin, Expr, FieldKey, Name, ProjKey, Type, TypedExprNode};
 use crate::interpreter::binop::compared_fields;
 use crate::interpreter::operator_conversion::expr_to_value;
 use crate::interpreter::{
-    BaseType, BinOpKind as InterpreterBinOp, CompareKind, Extent, LogicKind, UnaryOpKind, Value,
-    binop_output_extent, tuple_field,
+    BaseType, BinOpKind as InterpreterBinOp, CompareKind, Extent, LogicKind, Tile, UnaryOpKind,
+    Value, binop_output_extent, primitive_result_column, tuple_field,
 };
 
 /// A value during recognition. Products retain their fields without emitting record instructions;
@@ -34,7 +34,9 @@ enum Val {
     /// The payload of a variant at `tag`, with the extent of the whole union: what a
     /// `variant_wrap` builds, or a variant constant. Only [`Parser::output`] reads it.
     Wrap(FieldKey, Box<Val>, Extent),
-    /// A `Case` that constructs, with its extent. Only [`Parser::output`] reads it.
+    /// A `Case` that constructs, or a primitive answering a union, with its extent. Only
+    /// [`Parser::output`] reads it, and a `Tag` gate whose conditional is applied to it or to a
+    /// `let` variable holding it.
     Built(Slot, Extent),
 }
 
@@ -251,6 +253,46 @@ impl<'t> Parser<'t> {
         }
     }
 
+    /// `op` applied to the pair `cur` holds, as a binary operation's point-free form takes its
+    /// operands.
+    fn pair_operation(&mut self, op: InterpreterBinOp, cur: &Val) -> Option<Val> {
+        let Val::Tuple(items) = cur else { return None };
+        let [a, b] = items.as_slice() else {
+            return None;
+        };
+        let (slot, extent) = self.operation(op, a, b)?;
+        Some(Val::Slot(slot, extent))
+    }
+
+    /// `p` applied to `cur`: the argument for one parameter, and the tuple of the arguments for
+    /// several, as lowering applies it ([`crate::primitive`]). `result` is the extent of its
+    /// declared result type. Lowering checked that type against `p`'s signature. A result whose
+    /// columns are not the ones `p` answers is left to conversion, which refuses it.
+    fn primitive(
+        &mut self,
+        p: crate::primitive::Primitive,
+        result: Extent,
+        cur: &Val,
+    ) -> Option<Val> {
+        if Tile::from_values(Vec::new(), &result) != primitive_result_column(p) {
+            return None;
+        }
+        let args = match (p.arity(), cur) {
+            (1, one) => vec![self.column(one)?.0],
+            (n, Val::Tuple(items)) if items.len() == n => items
+                .iter()
+                .map(|item| Some(self.column(item)?.0))
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        let slot = self.emit(Instr::Prim(p, args));
+        Some(if constructs(p) {
+            Val::Built(slot, result)
+        } else {
+            Val::Slot(slot, result)
+        })
+    }
+
     /// `a op b` for a binary operation. `==` and `!=` read as [`Parser::comparison`] reads them. A
     /// comparison decided while parsing computes no column, so it has no program here.
     fn operation(&mut self, op: InterpreterBinOp, a: &Val, b: &Val) -> Option<(Slot, Extent)> {
@@ -391,13 +433,10 @@ impl<'t> Parser<'t> {
                 .find(|(bound, _)| bound == name)
                 .map(|(_, value)| value.clone()),
             TypedExprNode::Proj(key) => Self::project(cur, key),
-            TypedExprNode::Builtin(Builtin::BinOp(op)) => {
-                let Val::Tuple(items) = &cur else { return None };
-                let [a, b] = items.as_slice() else {
-                    return None;
-                };
-                let (slot, extent) = self.operation((*op).into(), a, b)?;
-                Some(Val::Slot(slot, extent))
+            TypedExprNode::Builtin(Builtin::BinOp(op)) => self.pair_operation((*op).into(), &cur),
+            TypedExprNode::Builtin(Builtin::Primitive(p)) => {
+                let result = (self.extent_of)(&e.ty.codomain()?)?;
+                self.primitive(*p, result, &cur)
             }
             TypedExprNode::Builtin(b @ (Builtin::Neg | Builtin::NotFn | Builtin::IntToUint)) => {
                 let (a, operand) = self.column(&cur)?;

@@ -1,0 +1,700 @@
+//! The scalar functions the compiler supplies as the bodies of pure `@Builtin def`s
+//! (`docs/chl-spec.md`, "9.16 The std root"): what each one computes on one row's values, and the
+//! types its implementation reads and answers.
+//!
+//! The `@Builtin def` declares a primitive's type, and lowering stamps that type on the
+//! [`crate::ccl::Builtin::Primitive`] node. Lowering refuses a declaration whose types, under any
+//! refinement, differ from the primitive's [`Signature`], so the runtime receives and answers
+//! only the types the implementation handles. Constant evaluation calls the same row functions.
+//! The runtime maps [`row`]'s function for a primitive over one column per parameter
+//! (`crate::interpreter::primitive_op`). This module lives below `ccl` and the interpreter, as
+//! [`crate::scalar_ops`] does, because the layering forbids `ccl` from depending on the
+//! interpreter.
+
+/// Each row names the compiler primitive, its CHL declaration, and its typed row function.
+/// Both the column kernel and constant evaluator derive their dispatch from this inventory.
+macro_rules! primitives {
+    ($consumer:ident) => {
+        $consumer! {
+            StringLen, "std::string", "len", len(s: String) -> Base(Int);
+            StringFromInt, "std::string", "from_int", from_int(n: Int) -> Base(String);
+            StringParseInt, "std::string", "parse_int", parse_int(s: String) -> Option(Int);
+            StringToLower, "std::string", "to_lower", to_lower(s: String) -> Base(String);
+            StringToUpper, "std::string", "to_upper", to_upper(s: String) -> Base(String);
+            StringTrim, "std::string", "trim", trim(s: String) -> Base(String);
+            StringContains, "std::string", "contains", contains(s: String, part: String) -> Base(Bool);
+            StringStartsWith, "std::string", "starts_with", starts_with(s: String, prefix: String) -> Base(Bool);
+            StringEndsWith, "std::string", "ends_with", ends_with(s: String, suffix: String) -> Base(Bool);
+            StringSlice, "std::string", "slice", slice(s: String, start: Int, end: Int) -> Base(String);
+            StringReplace, "std::string", "replace", replace(s: String, part: String, by: String) -> Base(String);
+            StringCodePoint, "std::string", "code_point", code_point(s: String) -> Option(Int);
+            StringFromCodePoint, "std::string", "from_code_point", from_code_point(n: Int) -> Option(String);
+            StringTrimStart, "std::string", "trim_start", trim_start(s: String) -> Base(String);
+            StringTrimEnd, "std::string", "trim_end", trim_end(s: String) -> Base(String);
+            StringIsDigit, "std::string", "is_digit", is_digit(s: String) -> Base(Bool);
+            StringIsAlpha, "std::string", "is_alpha", is_alpha(s: String) -> Base(Bool);
+            StringIsSpace, "std::string", "is_space", is_space(s: String) -> Base(Bool);
+            StringFind, "std::string", "find", find(s: String, part: String) -> Option(Int);
+            StringCount, "std::string", "count", count(s: String, part: String) -> Base(Int);
+            StringRepeat, "std::string", "repeat", repeat(s: String, n: Int) -> Base(String);
+            StringRfind, "std::string", "rfind", rfind(s: String, part: String) -> Option(Int);
+            StringIsUpper, "std::string", "is_upper", is_upper(s: String) -> Base(Bool);
+            StringIsLower, "std::string", "is_lower", is_lower(s: String) -> Base(Bool);
+            StringIsAlnum, "std::string", "is_alnum", is_alnum(s: String) -> Base(Bool);
+            StringCasefold, "std::string", "casefold", casefold(s: String) -> Base(String);
+        }
+    };
+}
+pub(crate) use primitives;
+
+/// A base type a primitive's implementation reads or answers, one of the base types a column
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScalarType {
+    Int,
+    Bool,
+    String,
+}
+
+/// The type a primitive's implementation answers: a base type, or std's `Option` of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResultType {
+    Base(ScalarType),
+    Option(ScalarType),
+}
+
+/// The base types a primitive's implementation reads, one per parameter in the order the
+/// declaration writes them, and the type it answers. The declaration states the primitive's type,
+/// and lowering checks it against this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Signature {
+    pub params: &'static [ScalarType],
+    pub result: ResultType,
+}
+
+/// A base value passed to a primitive during constant evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScalarValue {
+    Int(i64),
+    Bool(bool),
+    String(smol_str::SmolStr),
+}
+
+/// The value a primitive answers during constant evaluation.
+pub(crate) enum ScalarResult {
+    Base(ScalarValue),
+    Option(Option<ScalarValue>),
+}
+
+macro_rules! read_value {
+    (String, $arg:ident) => {{
+        let ScalarValue::String(s) = $arg else {
+            return None;
+        };
+        s.as_str()
+    }};
+    (Int, $arg:ident) => {{
+        let ScalarValue::Int(n) = $arg else {
+            return None;
+        };
+        *n
+    }};
+    (Bool, $arg:ident) => {{
+        let ScalarValue::Bool(b) = $arg else {
+            return None;
+        };
+        *b
+    }};
+}
+
+macro_rules! result_value {
+    (Base, $ty:ident, $result:expr) => {
+        ScalarResult::Base(ScalarValue::$ty($result))
+    };
+    (Option, $ty:ident, $result:expr) => {
+        ScalarResult::Option($result.map(|v| ScalarValue::$ty(v)))
+    };
+}
+
+macro_rules! define_primitives {
+    ($($variant:ident, $module:literal, $name:literal, $func:ident($($arg:ident: $ty:ident),*) -> $kind:ident($result:ident);)*) => {
+        /// A pure function the compiler supplies to a std declaration.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Primitive {
+            $(#[doc = concat!($module, "::", $name)]
+            $variant,)*
+        }
+
+        impl Primitive {
+            /// Every primitive.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+            /// The module and name of the declaration.
+            pub fn declared_at(self) -> (&'static str, &'static str) {
+                match self { $(Self::$variant => ($module, $name),)* }
+            }
+
+            /// The types the implementation reads and answers.
+            pub fn signature(self) -> Signature {
+                match self {
+                    $(Self::$variant => Signature {
+                        params: &[$(ScalarType::$ty,)*],
+                        result: ResultType::$kind(ScalarType::$result),
+                    },)*
+                }
+            }
+
+            /// Evaluate at link time, before the argument types are checked. A wrong argument
+            /// shape or an undefined result answers `None`.
+            pub(crate) fn evaluate(self, args: &[ScalarValue]) -> Option<ScalarResult> {
+                if !self.defined_at(args) { return None; }
+                Some(match self {
+                    $(Self::$variant => {
+                        let [$($arg),*] = args else { return None };
+                        result_value!($kind, $result, row::$func($(read_value!($ty, $arg)),*))
+                    },)*
+                })
+            }
+        }
+    };
+}
+primitives!(define_primitives);
+
+impl Primitive {
+    /// The primitive supplied by a std declaration.
+    pub fn supplied_by(module: &str, name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.declared_at() == (module, name))
+    }
+
+    /// The qualified spelling of a call.
+    pub fn spelling(self) -> String {
+        let (module, name) = self.declared_at();
+        let last = module.rsplit("::").next().unwrap_or(module);
+        format!("{last}::{name}")
+    }
+
+    /// Number of parameters.
+    pub fn arity(self) -> usize {
+        self.signature().params.len()
+    }
+
+    /// Exclude undefined computations before running a primitive at link time.
+    fn defined_at(self, args: &[ScalarValue]) -> bool {
+        match (self, args) {
+            (Self::StringRepeat, [ScalarValue::String(s), ScalarValue::Int(n)]) => {
+                row::repeat_fits(s, *n)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// What each primitive computes on one row's values, one function per [`Primitive`].
+pub mod row {
+    use smol_str::{SmolStr, format_smolstr};
+
+    /// The number of characters in `s`, each a Unicode scalar value. A string's length never
+    /// exceeds `isize::MAX` bytes, and each character takes at least one, so the count fits an
+    /// `i64`.
+    pub fn len(s: &str) -> i64 {
+        i64::try_from(s.chars().count()).expect("a string holds at most isize::MAX characters")
+    }
+
+    /// `n` in decimal, with a leading `-` when it is negative.
+    pub fn from_int(n: i64) -> SmolStr {
+        format_smolstr!("{n}")
+    }
+
+    /// The full Unicode lowercase mapping of `s`, including contextual mappings.
+    pub fn to_lower(s: &str) -> SmolStr {
+        SmolStr::from(s.to_lowercase())
+    }
+
+    /// `s` with each character mapped to its Unicode uppercase.
+    pub fn to_upper(s: &str) -> SmolStr {
+        SmolStr::from(s.to_uppercase())
+    }
+
+    /// `s` with each character replaced by its full Unicode case folding, as Python's
+    /// `s.casefold()`: `"Straße"` folds to `"strasse"`. Folding is for comparing strings without
+    /// case, not for display.
+    pub fn casefold(s: &str) -> SmolStr {
+        SmolStr::from(unicase::UniCase::unicode(s).to_folded_case())
+    }
+
+    /// `s` without the whitespace ([`is_whitespace`]) at either end.
+    pub fn trim(s: &str) -> SmolStr {
+        SmolStr::from(s.trim_matches(is_whitespace))
+    }
+
+    /// `s` without the whitespace ([`is_whitespace`]) at its start.
+    pub fn trim_start(s: &str) -> SmolStr {
+        SmolStr::from(s.trim_start_matches(is_whitespace))
+    }
+
+    /// `s` without the whitespace ([`is_whitespace`]) at its end.
+    pub fn trim_end(s: &str) -> SmolStr {
+        SmolStr::from(s.trim_end_matches(is_whitespace))
+    }
+
+    /// Whether `s` holds at least one character and each is an ASCII digit, `0` through `9`: the
+    /// digits [`parse_int`] reads. Python's `str.isdigit` also accepts the digits of other
+    /// scripts and superscripts, such as `٣` and `²`.
+    pub fn is_digit(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// Whether `s` holds at least one character and each has Unicode's `Alphabetic` property.
+    /// Python's `str.isalpha` accepts letters only, Unicode's categories `Lu`, `Ll`, `Lt`, `Lm`
+    /// and `Lo`, so it rejects the letter numbers, such as `Ⅻ`, and the marks, such as U+093E,
+    /// that `Alphabetic` also holds.
+    pub fn is_alpha(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(char::is_alphabetic)
+    }
+
+    /// Whether `s` holds at least one character and each is whitespace ([`is_whitespace`]), as
+    /// Python's `str.isspace` answers.
+    pub fn is_space(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(is_whitespace)
+    }
+
+    /// Whether `s` holds at least one character and each is a letter, as [`is_alpha`] reads one,
+    /// or a digit, as [`is_digit`] reads one. Python's `str.isalnum` also accepts the digits of
+    /// other scripts and numerals such as `½`.
+    pub fn is_alnum(s: &str) -> bool {
+        !s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
+    }
+
+    /// Whether `s` holds at least one uppercase character and no lowercase or titlecase one, as
+    /// Python's `str.isupper` answers. Uppercase and lowercase are Unicode's `Uppercase` and
+    /// `Lowercase` properties, and a character with neither and no titlecase, such as a digit, is
+    /// ignored: `is_upper("ABC1")` holds.
+    pub fn is_upper(s: &str) -> bool {
+        cased_as(s, char::is_uppercase, char::is_lowercase)
+    }
+
+    /// Whether `s` holds at least one lowercase character and no uppercase or titlecase one, as
+    /// Python's `str.islower` answers, reading cases as [`is_upper`] does.
+    pub fn is_lower(s: &str) -> bool {
+        cased_as(s, char::is_lowercase, char::is_uppercase)
+    }
+
+    /// Whether some character of `s` is `case` and none is `other` or titlecase.
+    fn cased_as(s: &str, case: fn(char) -> bool, other: fn(char) -> bool) -> bool {
+        let mut cased = false;
+        for c in s.chars() {
+            if other(c) || is_titlecase(c) {
+                return false;
+            }
+            cased |= case(c);
+        }
+        cased
+    }
+
+    /// Whether `c` is a titlecase letter, Unicode's category `Lt`, such as `ǅ`: a capital
+    /// followed by a small letter, written as one character. Unicode has held the same 31 since
+    /// version 3.2, and Rust's `char` has no test for them.
+    fn is_titlecase(c: char) -> bool {
+        matches!(
+            c,
+            '\u{1c5}'
+                | '\u{1c8}'
+                | '\u{1cb}'
+                | '\u{1f2}'
+                | '\u{1f88}'..='\u{1f8f}'
+                | '\u{1f98}'..='\u{1f9f}'
+                | '\u{1fa8}'..='\u{1faf}'
+                | '\u{1fbc}'
+                | '\u{1fcc}'
+                | '\u{1ffc}'
+        )
+    }
+
+    /// Whether `part` occurs in `s`.
+    pub fn contains(s: &str, part: &str) -> bool {
+        s.contains(part)
+    }
+
+    /// The position, in characters, of the first occurrence of `part` in `s`, as Python's
+    /// `s.find(part)` answers it; `None` where `part` does not occur. The empty string occurs at
+    /// position `0`.
+    pub fn find(s: &str, part: &str) -> Option<i64> {
+        s.find(part).map(|byte| len(&s[..byte]))
+    }
+
+    /// The position, in characters, of the last occurrence of `part` in `s`, as Python's
+    /// `s.rfind(part)` answers it; `None` where `part` does not occur. The empty string's last
+    /// occurrence is at the end, position [`len`]`(s)`.
+    pub fn rfind(s: &str, part: &str) -> Option<i64> {
+        s.rfind(part).map(|byte| len(&s[..byte]))
+    }
+
+    /// The number of occurrences of `part` in `s`, found left to right without overlap, as
+    /// [`replace`] finds them. The empty string occurs before each character and at the end, so
+    /// it occurs one more time than `s` has characters. That count fits an `i64`, as [`len`]'s
+    /// does.
+    pub fn count(s: &str, part: &str) -> i64 {
+        i64::try_from(s.matches(part).count()).expect("a string holds fewer than i64::MAX matches")
+    }
+
+    /// Whether `s` begins with `prefix`.
+    pub fn starts_with(s: &str, prefix: &str) -> bool {
+        s.starts_with(prefix)
+    }
+
+    /// Whether `s` ends with `suffix`.
+    pub fn ends_with(s: &str, suffix: &str) -> bool {
+        s.ends_with(suffix)
+    }
+
+    /// `s` with each occurrence of `part` replaced by `replacement`, the occurrences found left to
+    /// right without overlap.
+    pub fn replace(s: &str, part: &str, replacement: &str) -> SmolStr {
+        SmolStr::from(s.replace(part, replacement))
+    }
+
+    /// `s` repeated `n` times, as Python's `s * n`: empty where `n` is `0` or negative.
+    ///
+    /// # Panics
+    ///
+    /// Where the result would take more than `isize::MAX` bytes, the most a string holds. A
+    /// smaller result that memory cannot hold fails as any other allocation does.
+    pub fn repeat(s: &str, n: i64) -> SmolStr {
+        if n <= 0 || s.is_empty() {
+            return SmolStr::default();
+        }
+        let fits = repeat_fits(s, n);
+        let n = usize::try_from(n).expect("a repeat count fits usize");
+        assert!(
+            fits,
+            "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
+            s.len()
+        );
+        SmolStr::from(s.repeat(n))
+    }
+
+    /// Whether the repeated string fits the maximum string length.
+    pub(super) fn repeat_fits(s: &str, n: i64) -> bool {
+        n <= 0
+            || s.is_empty()
+            || usize::try_from(n)
+                .ok()
+                .and_then(|n| s.len().checked_mul(n))
+                .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+    }
+
+    /// The Unicode scalar value of `s`'s one character, as Python's `ord(s)` answers it; `None`
+    /// where `s` holds no character or more than one.
+    pub fn code_point(s: &str) -> Option<i64> {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(i64::from(u32::from(c))),
+            _ => None,
+        }
+    }
+
+    /// The string of one character whose scalar value is `n`, as Python's `chr(n)` answers it;
+    /// `None` where `n` is no Unicode scalar value: negative, above U+10FFFF, or a surrogate,
+    /// U+D800 through U+DFFF. Python's `chr` answers a surrogate too, but a string here holds
+    /// scalar values only.
+    pub fn from_code_point(n: i64) -> Option<SmolStr> {
+        let c = char::from_u32(u32::try_from(n).ok()?)?;
+        Some(SmolStr::new(c.encode_utf8(&mut [0; 4])))
+    }
+
+    /// Whether `c` is whitespace: a character with Unicode's `White_Space` property, or one of
+    /// the controls U+001C through U+001F (the file, group, record and unit separators). These
+    /// are the characters Python's `str.isspace` accepts.
+    pub fn is_whitespace(c: char) -> bool {
+        c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+    }
+
+    /// The `Int` that `s` spells in base 10, read as Python's `int(s)` reads one from ASCII
+    /// digits. Inside whitespace at either end, `s` is an optional sign followed by runs of ASCII
+    /// digits, each two runs separated by a single `_`. `None` where `s` spells no `Int` or its
+    /// value is outside `i64`.
+    ///
+    /// One difference from Python: `int` rejects U+001C through U+001F around the digits,
+    /// although `str.isspace` accepts them. This skips every character [`is_whitespace`] accepts,
+    /// as [`trim`] removes them.
+    pub fn parse_int(s: &str) -> Option<i64> {
+        let s = s.trim_matches(is_whitespace);
+        let (sign, digits) = match s.strip_prefix('-') {
+            Some(digits) => ("-", digits),
+            None => ("", s.strip_prefix('+').unwrap_or(s)),
+        };
+        let runs_are_digits = digits
+            .split('_')
+            .all(|run| !run.is_empty() && run.bytes().all(|b| b.is_ascii_digit()));
+        if !runs_are_digits {
+            return None;
+        }
+        format!("{sign}{}", digits.replace('_', "")).parse().ok()
+    }
+
+    /// The characters of `s` at positions `start` up to and excluding `end`, as Python's
+    /// `s[start:end]` takes them. A negative position counts back from the end, so `-1` is the
+    /// last character. Each position is then clamped to `0` through the number of characters,
+    /// and the result is empty where `end` is at or before `start`.
+    pub fn slice(s: &str, start: i64, end: i64) -> SmolStr {
+        let len = len(s);
+        // A negative `position` plus a non-negative `len` cannot overflow.
+        let index = |position: i64| {
+            let from_start = if position < 0 {
+                position + len
+            } else {
+                position
+            };
+            usize::try_from(from_start.clamp(0, len)).expect("a clamped position is non-negative")
+        };
+        let (start, end) = (index(start), index(end));
+        if end <= start {
+            return SmolStr::default();
+        }
+        s.chars().skip(start).take(end - start).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row::*;
+    use super::*;
+
+    /// Each primitive is found at the path it states, and no two state one path.
+    #[test]
+    fn a_primitive_is_found_by_its_declaration() {
+        for &p in Primitive::ALL {
+            let (module, name) = p.declared_at();
+            assert_eq!(Primitive::supplied_by(module, name), Some(p));
+        }
+        assert_eq!(Primitive::supplied_by("std::string", "split"), None);
+        assert_eq!(Primitive::StringLen.spelling(), "string::len");
+    }
+
+    /// `len` counts characters, not bytes.
+    #[test]
+    fn a_length_counts_characters() {
+        for (s, n) in [("", 0), ("abc", 3), ("héllo", 5), ("日本", 2)] {
+            assert_eq!(len(s), n);
+        }
+    }
+
+    /// An `Int` is an optional sign and ASCII digits, a single `_` allowed between two digits,
+    /// inside whitespace at either end and within `Int`'s range.
+    #[test]
+    fn an_int_is_an_optional_sign_and_digits() {
+        for (s, value) in [
+            ("0", 0),
+            ("42", 42),
+            ("-7", -7),
+            ("+7", 7),
+            ("007", 7),
+            (" 1", 1),
+            ("1 ", 1),
+            ("\t-12\n", -12),
+            ("\u{3000}3", 3),
+            ("\u{1c}5\u{1f}", 5),
+            ("1_000", 1000),
+            ("0_7", 7),
+            ("+1_0", 10),
+            ("9223372036854775807", i64::MAX),
+            ("-9223372036854775808", i64::MIN),
+        ] {
+            assert_eq!(parse_int(s), Some(value), "{s:?}");
+        }
+        for s in [
+            "",
+            "-",
+            "+",
+            " ",
+            "- 1",
+            "1 2",
+            "+-1",
+            "1__000",
+            "_1",
+            "1_",
+            "-_1",
+            "1.0",
+            "0x10",
+            "١٢",
+            "9223372036854775808",
+        ] {
+            assert_eq!(parse_int(s), None, "{s:?}");
+        }
+    }
+
+    /// `from_int` writes what `parse_int` reads back.
+    #[test]
+    fn a_decimal_reads_back() {
+        for n in [0, 1, -1, 1234, i64::MIN, i64::MAX] {
+            assert_eq!(parse_int(&from_int(n)), Some(n));
+        }
+        assert_eq!(from_int(-30), "-30");
+    }
+
+    /// Case maps each character, so a mapping may change the length; `trim` removes whitespace at
+    /// both ends only, the controls U+001C through U+001F included.
+    #[test]
+    fn case_and_whitespace_follow_unicode() {
+        assert_eq!(to_lower("ÀbC"), "àbc");
+        assert_eq!(to_upper("straße"), "STRASSE");
+        assert_eq!(trim("\u{3000} a b \n"), "a b");
+        assert_eq!(trim("\u{1c}a\u{1f}"), "a");
+    }
+
+    /// The empty string occurs in every string, at both ends.
+    #[test]
+    fn the_empty_string_occurs_everywhere() {
+        assert!(contains("abc", ""));
+        assert!(starts_with("abc", ""));
+        assert!(ends_with("", ""));
+        assert!(contains("abc", "bc"));
+        assert!(!starts_with("abc", "bc"));
+        assert!(ends_with("abc", "bc"));
+        assert!(!contains("ab", "abc"));
+    }
+
+    /// A slice counts characters, counts a negative position back from the end, and clamps both
+    /// positions into the string, as Python's `s[start:end]` does.
+    #[test]
+    fn a_slice_takes_positions_as_python_does() {
+        assert_eq!(slice("héllo", 1, 3), "él");
+        assert_eq!(slice("héllo", -2, 5), "lo");
+        assert_eq!(slice("héllo", 1, -1), "éll");
+        assert_eq!(slice("héllo", -4, -2), "él");
+        assert_eq!(slice("héllo", -1, 0), "");
+        assert_eq!(slice("héllo", -99, 2), "hé");
+        assert_eq!(slice("héllo", 3, 99), "lo");
+        assert_eq!(slice("héllo", 3, 3), "");
+        assert_eq!(slice("héllo", 4, 1), "");
+        assert_eq!(slice("héllo", i64::MIN, i64::MAX), "héllo");
+        assert_eq!(slice("", -1, 1), "");
+    }
+
+    /// Occurrences are replaced left to right without overlap; the empty string occurs between
+    /// every two characters and at both ends.
+    #[test]
+    fn a_replacement_covers_each_occurrence() {
+        assert_eq!(replace("a-b-c", "-", "+"), "a+b+c");
+        assert_eq!(replace("aaa", "aa", "b"), "ba");
+        assert_eq!(replace("ab", "", "-"), "-a-b-");
+        assert_eq!(replace("ab", "x", "y"), "ab");
+    }
+
+    /// `trim_start` and `trim_end` each remove the whitespace `trim` removes, at one end.
+    #[test]
+    fn one_end_is_trimmed() {
+        assert_eq!(trim_start("\u{1c} a b \n"), "a b \n");
+        assert_eq!(trim_end("\u{1c} a b \u{3000}"), "\u{1c} a b");
+        assert_eq!(trim_start("  "), "");
+    }
+
+    /// A class holds a string when it holds each of at least one character.
+    #[test]
+    fn a_class_holds_each_character() {
+        assert!(is_digit("0123"));
+        assert!(!is_digit(""));
+        assert!(!is_digit("-1"));
+        assert!(!is_digit("٣"));
+        assert!(!is_digit("²"));
+        assert!(is_alpha("héllo"));
+        assert!(is_alpha("日本"));
+        assert!(is_alpha("Ⅻ"));
+        assert!(is_alpha("\u{93e}"));
+        assert!(!is_alpha("a1"));
+        assert!(!is_alpha(""));
+        assert!(is_space(" \t\n\u{3000}\u{1f}"));
+        assert!(!is_space(""));
+        assert!(!is_space(" a"));
+    }
+
+    /// `rfind` answers the last occurrence's position in characters.
+    #[test]
+    fn the_last_occurrence_is_found() {
+        assert_eq!(rfind("héllo", "l"), Some(3));
+        assert_eq!(rfind("héllo", "x"), None);
+        assert_eq!(rfind("abc", ""), Some(3));
+        assert_eq!(rfind("aaa", "aa"), Some(1));
+    }
+
+    /// A case test reads the cased characters only, and a titlecase one fails both.
+    #[test]
+    fn a_case_test_reads_the_cased_characters() {
+        assert!(is_upper("ABC1"));
+        assert!(is_upper("ÀÉ"));
+        assert!(!is_upper("123"));
+        assert!(!is_upper("AbC"));
+        assert!(!is_upper("A\u{1c5}B"));
+        assert!(is_lower("abc1"));
+        assert!(is_lower("straße"));
+        assert!(!is_lower(""));
+        assert!(!is_lower("a\u{1c5}"));
+        assert!(!is_upper("\u{1c5}") && !is_lower("\u{1c5}"));
+        assert!(is_alnum("abc123"));
+        assert!(is_alnum("日本1"));
+        assert!(!is_alnum("a-1"));
+        assert!(!is_alnum("٣"));
+        assert!(!is_alnum(""));
+    }
+
+    /// Folding maps case away fully, so strings differing in case compare equal once folded.
+    #[test]
+    fn folding_removes_case() {
+        assert_eq!(casefold("Straße"), "strasse");
+        assert_eq!(casefold("ﬁ"), "fi");
+        assert_eq!(casefold("ΣΑΣ"), "σασ");
+        assert_eq!(casefold("MiXeD"), "mixed");
+        assert_eq!(casefold("STRASSE"), casefold("straße"));
+    }
+
+    /// `find` answers the first occurrence's position in characters, and `count` the occurrences
+    /// `replace` replaces.
+    #[test]
+    fn occurrences_are_found_left_to_right() {
+        assert_eq!(find("héllo", "l"), Some(2));
+        assert_eq!(find("héllo", "x"), None);
+        assert_eq!(find("abc", ""), Some(0));
+        assert_eq!(find("", ""), Some(0));
+        assert_eq!(count("aaaa", "aa"), 2);
+        assert_eq!(count("a-b-c", "-"), 2);
+        assert_eq!(count("ab", "x"), 0);
+        assert_eq!(count("héllo", ""), 6);
+        assert_eq!(count("", ""), 1);
+    }
+
+    /// A string repeats `n` times, and not at all for `n` at or below `0`.
+    #[test]
+    fn a_string_repeats() {
+        assert_eq!(repeat("ab", 3), "ababab");
+        assert_eq!(repeat("ab", 0), "");
+        assert_eq!(repeat("ab", -2), "");
+        assert_eq!(repeat("", i64::MAX), "");
+    }
+
+    /// A result longer than any string refuses rather than wrapping its length.
+    #[test]
+    #[should_panic(expected = "exceeds the largest string")]
+    fn a_repetition_longer_than_any_string_refuses() {
+        repeat("ab", i64::MAX);
+    }
+
+    /// `code_point` reads one character's scalar value, and `from_code_point` writes it back.
+    #[test]
+    fn a_code_point_reads_back() {
+        assert_eq!(code_point("A"), Some(65));
+        assert_eq!(code_point("é"), Some(0xe9));
+        assert_eq!(code_point("😀"), Some(0x1f600));
+        assert_eq!(code_point(""), None);
+        assert_eq!(code_point("ab"), None);
+        for n in [0, 65, 0xe9, 0xd7ff, 0xe000, 0x1f600, 0x10ffff] {
+            let s = from_code_point(n).expect("a scalar value");
+            assert_eq!(code_point(&s), Some(n));
+        }
+        for n in [-1, 0xd800, 0xdfff, 0x110000, i64::MAX] {
+            assert_eq!(from_code_point(n), None, "{n:#x}");
+        }
+    }
+}

@@ -294,6 +294,32 @@ fn fold(expr: &mut Expr) -> bool {
         expr.node = TypedExprNode::Lit(value);
         changed = true;
     }
+    if let TypedExprNode::Apply { argument, function } = &expr.node
+        && let TypedExprNode::Builtin(crate::ccl::Builtin::Primitive(p)) = &function.node
+    {
+        let args = if p.arity() == 1 {
+            vec![argument.as_ref()]
+        } else if let TypedExprNode::Tuple(items) = &argument.node {
+            items.iter().collect()
+        } else {
+            Vec::new()
+        };
+        let args = args
+            .into_iter()
+            .map(|arg| match &arg.node {
+                TypedExprNode::Lit(lit) => Some(ConstTerm::Lit(lit.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(args) = args
+            && args.len() == p.arity()
+            && let Some(primitive) = crate::ccl::constant::ConstPrimitive::new(*p, None)
+            && let Ok(ConstTerm::Lit(lit)) = ConstTerm::Primitive(primitive, args).normalized()
+        {
+            expr.node = TypedExprNode::Lit(lit);
+            changed = true;
+        }
+    }
     let negated = match &expr.node {
         TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand, _) => match operand.node {
             TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),

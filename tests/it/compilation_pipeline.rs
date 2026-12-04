@@ -51,6 +51,7 @@ mod runs;
 mod scalars_collections;
 mod secondary_labels;
 mod sources_incremental;
+mod std_string;
 mod sums;
 mod traits;
 mod transactions;

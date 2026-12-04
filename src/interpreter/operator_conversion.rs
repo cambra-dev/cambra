@@ -3239,6 +3239,19 @@ fn convert_impl_inner(
                         ctx.level(),
                     )))
                 }
+                Builtin::Primitive(p) => {
+                    let codomain = match expr.ty.codomain() {
+                        Some(codomain) => ctx.extent_of(&codomain)?,
+                        None => {
+                            return Err(ConversionError::TypeError(format!(
+                                "{} must have a function type, got {}",
+                                p.spelling(),
+                                expr.ty
+                            )));
+                        }
+                    };
+                    apply_primitive(input, *p, codomain, ctx.level())
+                }
                 b if let Some(op) = builtin_to_binop(b.clone()) => {
                     apply_binop(input, op, ctx.level())
                 }
@@ -6207,6 +6220,37 @@ fn union_operand_ops(
             )))
         }
     }
+}
+
+/// Apply a std primitive to `input`, which holds its argument: the one parameter's value, or the
+/// record `{_0, _1, …}` of the arguments' tuple. `codomain` is the extent of the declared result
+/// type, which lowering checked against the primitive's signature, so its columns are the ones the
+/// primitive answers ([`primitive_result_column`](crate::interpreter::primitive_result_column)).
+/// Returns `MapResult(input, Constant(Primitive(p)))`.
+fn apply_primitive(
+    input: Arc<dyn TileOperator>,
+    p: crate::primitive::Primitive,
+    codomain: Extent,
+    level: CurryLevel,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let answered = crate::interpreter::primitive_result_column(p);
+    if Tile::from_values(Vec::new(), &codomain) != answered {
+        return Err(ConversionError::TypeError(format!(
+            "{} answers the column {answered:?}, but its declared result type's extent is {codomain:?}",
+            p.spelling()
+        )));
+    }
+    let in_extent = value_extent_at(input.tiling(), level);
+    let fn_value = Value::ComputableFunction(FunctionDef::Primitive(p));
+    let fn_extent = Extent::Function {
+        domain: Box::new(in_extent),
+        codomain: Box::new(codomain),
+    };
+    Ok(Arc::new(MapResult::new_at(
+        input,
+        Arc::new(Constant::new(fn_value, fn_extent)),
+        level,
+    )))
 }
 
 /// Apply a built-in unary operation to the input stream.

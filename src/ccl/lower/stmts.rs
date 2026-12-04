@@ -12,15 +12,16 @@ use std::{collections::HashSet, rc::Rc};
 use super::modules::Reached;
 use super::modules::{MODULE_BODY, fill_module_body, is_module_body, module_body};
 use super::*;
+use crate::primitive::{Primitive, ResultType};
 use crate::{
     ccl::{
-        BaseType, BindingTransparency, Branch, Expr, FieldKey, Label, Lit, Pattern, PatternHead,
-        Reading, ReadingKind, Type, TypedBinding, TypedExprNode,
+        BaseType, BindingTransparency, Branch, Builtin, Expr, FieldKey, Label, Lit, Pattern,
+        PatternHead, Reading, ReadingKind, Type, TypedBinding, TypedExprNode,
     },
     chl_parser::ast::{
         AnnotationMode, ArmPattern, AssignTarget, BinOp as ChlBinOp, Clause, EntryForm, IfBranch,
-        KindAnnotation, MatchArm, ModuleTypeEntry, PayloadPattern, Requirement, Span, Spanned,
-        Stmt as ChlStmt, TraitType, TypeAnnotation, TypeParam, is_type_name,
+        KindAnnotation, MatchArm, ModuleTypeEntry, Param, PayloadPattern, Requirement, Span,
+        Spanned, Stmt as ChlStmt, TraitType, TypeAnnotation, TypeParam, is_type_name,
     },
 };
 
@@ -1160,9 +1161,16 @@ pub(super) fn lower_middle_stmt(
         } => {
             let supplied = match builtin {
                 None => None,
-                Some(at) => Some(builtin_body(*at, &name.node, is_top_level, ctx)?),
+                Some(at) => Some(builtin_body(
+                    *at,
+                    &name.node,
+                    params,
+                    output.as_ref(),
+                    is_top_level,
+                    ctx,
+                )?),
             };
-            let (func_expr, annotation) = lower_def(
+            let (mut func_expr, annotation) = lower_def(
                 stmt.span,
                 type_params,
                 params,
@@ -1175,6 +1183,23 @@ pub(super) fn lower_middle_stmt(
                 },
                 ctx,
             )?;
+            if let Some(at) = builtin
+                && let Some(primitive) = supplied.as_ref().and_then(|body| match &body.node {
+                    TypedExprNode::Apply { function, .. } => match &function.node {
+                        TypedExprNode::Builtin(Builtin::Primitive(p)) => Some(*p),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            {
+                stamp_primitive(
+                    *at,
+                    primitive,
+                    params,
+                    output.as_ref().expect("builtin result").span,
+                    &mut func_expr,
+                )?;
+            }
             Ok(bind_lowered_function(
                 name, func_expr, annotation, body, stmt.span, ctx,
             ))
@@ -5680,7 +5705,7 @@ fn family_argument(
 /// domain, and a `_` domain takes the binder's.
 fn family_binders(
     of: &str,
-    params: &[chl_parser::ast::Param],
+    params: &[Param],
     domains: &[Type],
     span: Span,
     ctx: &mut LoweringContext,
@@ -6497,28 +6522,199 @@ fn pre_declare_builtin_type(
     }
 }
 
-/// The body the compiler supplies for the `@Builtin` function `name`, marked at `at`: a reading
-/// keyed by the function's site, for a function of a std module's top level the compiler knows
-/// by its path (`docs/chl-spec.md`, "9.16 The std root").
+/// The body the compiler supplies for the `@Builtin` function `name` of a std module's top level,
+/// marked at `at`, which the compiler knows by its path (`docs/chl-spec.md`, "9.16 The std root").
+/// A function of no parameters is a reading keyed by the function's site. A function of
+/// parameters runs a primitive, applied to its one parameter or to the tuple of its parameters,
+/// whose type is the one the declaration writes ([`stamp_primitive`]).
 fn builtin_body(
     at: Span,
     name: &str,
+    params: &[Param],
+    output: Option<&Spanned<ChlExpr>>,
     is_top_level: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let module = builtin_module(at, is_top_level, ctx)?;
-    let Some(kind) = ReadingKind::supplied_by(&module, name) else {
+    if let Some(kind) = ReadingKind::supplied_by(&module, name) {
+        if let Some(param) = params.first() {
+            return Err(LoweringError::unsupported(
+                param.name_span,
+                format!("`{module}::{name}` is a reading, which takes no parameters"),
+            ));
+        }
+        let reading = Expr::new(TypedExprNode::Reading(Reading {
+            kind,
+            site: ctx.places.site(at),
+        }))
+        .with_ty(Type::Base(BaseType::Int));
+        return Ok(ctx.tag_image(reading, at));
+    }
+    let Some(primitive) = Primitive::supplied_by(&module, name) else {
         return Err(LoweringError::unsupported(
             at,
             format!("the compiler supplies no function `{module}::{name}`"),
         ));
     };
-    let reading = Expr::new(TypedExprNode::Reading(Reading {
-        kind,
-        site: ctx.places.site(at),
-    }))
-    .with_ty(Type::Base(BaseType::Int));
-    Ok(ctx.tag_image(reading, at))
+    if params.len() != primitive.arity() {
+        let count = |n: usize| match n {
+            0 => "no parameters".to_string(),
+            1 => "one parameter".to_string(),
+            2 => "two parameters".to_string(),
+            n => format!("{n} parameters"),
+        };
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "`{module}::{name}` takes {}, and its declaration writes {}",
+                count(primitive.arity()),
+                count(params.len())
+            ),
+        ));
+    }
+    let mut args: Vec<Expr> = params
+        .iter()
+        .map(|p| {
+            let read = Expr::var(p.name.as_str().to_string());
+            ctx.tag_machinery(read, p.name_span, "lower.builtin_def")
+        })
+        .collect();
+    let argument = match args.len() {
+        1 => args.pop().expect("one argument"),
+        _ => ctx.tag_machinery(Expr::tuple(args), at, "lower.builtin_def"),
+    };
+    for param in params {
+        if param.annotation.is_none() {
+            return Err(LoweringError::unsupported(
+                param.name_span,
+                format!(
+                    "`{module}::{name}` is a `@Builtin def`, so its declaration writes the type of each parameter, and `{}` has none",
+                    param.name
+                ),
+            ));
+        }
+    }
+    if output.is_none() {
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "`{module}::{name}` is a `@Builtin def`, so its declaration writes its result type"
+            ),
+        ));
+    }
+    let function = ctx.tag_machinery(
+        Expr::builtin(Builtin::Primitive(primitive)),
+        at,
+        "lower.builtin_def",
+    );
+    Ok(ctx.tag_image(Expr::apply(argument, function), at))
+}
+
+/// Stamp the primitive from the lowered function's declaration. The parameter and result
+/// annotations are lowered by the ordinary definition path. Their refinements are trusted;
+/// the implementation's signature checks only their underlying types.
+fn stamp_primitive(
+    at: Span,
+    primitive: Primitive,
+    params: &[Param],
+    output: Span,
+    func: &mut Expr,
+) -> Result<(), LoweringError> {
+    let (module, name) = primitive.declared_at();
+    let TypedExprNode::Lambda {
+        params: bindings,
+        body,
+    } = &mut func.node
+    else {
+        unreachable!("a definition lowers to a lambda");
+    };
+    let mut domain: Vec<Type> = bindings
+        .iter()
+        .map(|b| b.annotation_ty().expect("builtin parameter type").clone())
+        .collect();
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        ..
+    } = &mut body.node
+    else {
+        unreachable!("a result annotation lowers to a let");
+    };
+    let result = binding
+        .annotation_ty()
+        .expect("builtin result type")
+        .clone();
+    if let Some(param) = params
+        .iter()
+        .find(|p| crate::ccl::subst::type_free_vars(&result).contains(&Name::from(p.name.as_str())))
+    {
+        return Err(LoweringError::unsupported(
+            output,
+            format!(
+                "the result type of the `@Builtin def` `{module}::{name}` reads its parameter `{}`; a primitive's result type reads none of its parameters",
+                param.name
+            ),
+        ));
+    }
+    let signature = primitive.signature();
+    let base = |t: crate::primitive::ScalarType| match t {
+        crate::primitive::ScalarType::Int => BaseType::Int,
+        crate::primitive::ScalarType::Bool => BaseType::Bool,
+        crate::primitive::ScalarType::String => BaseType::String,
+    };
+    let reads = |ty: &Type, t| matches!(ty.peel_refinements(), Type::Base(b) if *b == base(t));
+    let answers = |ty: &Type| match signature.result {
+        ResultType::Base(t) => reads(ty, t),
+        ResultType::Option(t) => ty
+            .peel_refinements()
+            .option_payload()
+            .is_some_and(|payload| reads(payload, t)),
+    };
+    let answered = match signature.result {
+        ResultType::Base(t) => base(t).to_string(),
+        ResultType::Option(t) => format!("{}({})", crate::ccl::nominal::OPTION, base(t)),
+    };
+    let agrees = domain.len() == signature.params.len()
+        && domain
+            .iter()
+            .zip(signature.params)
+            .all(|(ty, t)| reads(ty, *t))
+        && answers(&result);
+    if !agrees {
+        let written = |types: &mut dyn Iterator<Item = String>, result: String| {
+            let types: Vec<String> = types.collect();
+            match types.as_slice() {
+                [one] => format!("`{one} => {result}`"),
+                _ => format!("`({}) => {result}`", types.join(", ")),
+            }
+        };
+        return Err(LoweringError::unsupported(
+            at,
+            format!(
+                "the compiler's `{module}::{name}` is {}, and its declaration writes {}",
+                written(
+                    &mut signature.params.iter().map(|t| base(*t).to_string()),
+                    answered
+                ),
+                written(
+                    &mut domain.iter().map(|ty| ty.peel_refinements().to_string()),
+                    result.peel_refinements().to_string()
+                ),
+            ),
+        ));
+    }
+    let domain = match domain.len() {
+        1 => domain.pop().expect("one parameter"),
+        _ => Type::Tuple(domain),
+    };
+    let TypedExprNode::Apply { function, .. } = &mut bound_expr.node else {
+        unreachable!("a primitive body applies its compiler-supplied function");
+    };
+    assert!(
+        matches!(function.node, TypedExprNode::Builtin(Builtin::Primitive(p)) if p == primitive)
+    );
+    function.ty = Type::fun(domain, result);
+    Ok(())
 }
 
 #[cfg(test)]

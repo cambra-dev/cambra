@@ -464,6 +464,8 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (Precedence::Atom, format!("reading({})", reading.kind))
         }
 
+        TypedExprNode::Builtin(Builtin::Primitive(p)) => (Precedence::Atom, p.spelling()),
+
         TypedExprNode::Builtin(b) => (Precedence::Atom, b.name().to_string()),
         TypedExprNode::TraitFn {
             trait_, function, ..

@@ -172,20 +172,23 @@ impl UnionArm {
         );
     }
 
-    /// Append the rows `rows`, each past every row this arm carries, with the payloads that
-    /// `extend` appends to this arm's payload column, one per row. The caller keeps the enclosing
-    /// union a partition: no other arm of it carries a row in `rows`.
-    pub fn extend_rows(&mut self, rows: Range<usize>, extend: impl FnOnce(&mut Tile)) {
+    /// Append ascending rows beyond the last carried row, with one payload per row.
+    /// The caller keeps the enclosing union a partition.
+    pub fn extend_rows(
+        &mut self,
+        rows: impl IntoIterator<Item = usize>,
+        extend: impl FnOnce(&mut Tile),
+    ) {
+        let carried = self.rows.len();
+        self.rows.extend(rows);
         assert!(
-            self.rows.last().is_none_or(|&last| rows.start > last),
+            self.rows[carried.saturating_sub(1)..].is_sorted_by(|a, b| a < b),
             "UnionArm::extend_rows: appended rows must stay ascending"
         );
-        let want = self.tile.len() + rows.len();
-        self.rows.extend(rows);
         extend(&mut self.tile);
         assert_eq!(
             self.tile.len(),
-            want,
+            self.rows.len(),
             "UnionArm::extend_rows: one payload per appended row"
         );
     }

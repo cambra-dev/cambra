@@ -24,6 +24,7 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
 | `std::random` | [src/std/random.cambra](src/std/random.cambra) | `import std::random` | `next()`, a random `Int` read once per position |
 | `std::http` | [src/std/http.cambra](src/std/http.cambra) | `import std::http` | Nominal HTTP values and pure response helpers |
 | `std::http::serve` | [src/std/http/serve.cambra](src/std/http/serve.cambra) | `run std::http::serve(…) as server` | A route's request domain, requests, and complete response connection |
+| `std::string` | [src/std/string.cambra](src/std/string.cambra) | `import std::string` | String length, case, whitespace, character classes, searching, substrings, replacement, repetition and padding, and conversions to and from `Int` and code points |
 | `std::time` | [src/std/time.cambra](src/std/time.cambra) | `import std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time |
 
 - **A module whose top level requires or causes something is run; every other module is imported.**
@@ -36,9 +37,11 @@ and `src/std.cambra` is `std`, the core module. `tests/` holds the programs that
   language's own constructs answer or require, such as `Option` and `Addable`. The prelude imports
   them, so they read bare.
 - **`@Builtin` marks what the compiler implements.** The declaration states the member's type,
-  and the compiler supplies what CHL cannot state: a trait's answers beyond its instances, and an
-  instance's primitives ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). Only a std
-  module declares one, and only `std` a `@Builtin` trait or instance.
+  and the compiler supplies what CHL cannot state: a trait's answers beyond its instances, an
+  instance's primitives, and a function's reading or primitive
+  ([9.16 The std root](../docs/chl-spec.md#916-the-std-root)). Only a std module declares one, and
+  only `std` a `@Builtin` trait or instance. A new primitive is an entry in the registry in
+  `src/primitive.rs`, found by the path of its `@Builtin def`.
 - **Every other module holds one concept, named by a noun:** `time`, `http`. A module's members
   read qualified, `time::now()`, so a member does not repeat the module's name: `time::seconds`, not
   `time::time_seconds`.
@@ -117,6 +120,6 @@ compiler's std root, which holds only the modules that compile, with the compile
 program, and every std module it reaches, must parse and resolve its module paths. A module that no
 program loads fails the test.
 
-HTTP runtime tests compile and exercise the embedded module. Other proposed modules are only
-loaded. The `[proposed]` lines record what each module waits on. The compiler's tests compile
-`Option` and the compiler traits through the prelude.
+The programs for implemented libraries also compile against the compiler's embedded std root.
+Runtime tests exercise the implemented functions and HTTP serving. Proposed modules are loaded
+but not checked. Their `[proposed]` lines name the constructs they require.

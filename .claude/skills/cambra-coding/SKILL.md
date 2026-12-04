@@ -58,6 +58,15 @@ implemented, or syntax copied from a program that does not compile.
   `run std::http::serve(port="8080", method="POST", path="/echo") as route` takes string constants.
   With `import std::http`, `route::respond([http::ok_text(r.body()) for r in route::requests])`
   returns each request's body as a text response ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
+- **String functions are in `std::string`.** After `import std::string`: `string::len(s)` counts
+  characters, `string::from_int(n)` writes an `Int`, `string::parse_int(s)` is an `Option(Int)`,
+  `string::slice(s, start, end)` takes characters by position as Python's `s[start:end]` does, and
+  `string::find(s, part)` and `string::rfind(s, part)` are each an `Option(Int)` where Python's
+  `find` and `rfind` answer `-1`. `contains`, `count`, `starts_with`, `ends_with`, `strip_prefix`,
+  `strip_suffix`, `replace`, `repeat`, `pad_start`, `pad_end`, `to_lower`, `to_upper`, `casefold`,
+  `trim`, `trim_start`, `trim_end`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`,
+  `is_lower`, `code_point` and `from_code_point` are the rest. There is no `s[i]`, splitting,
+  joining or formatting ([7.7 Strings](../../../docs/chl-spec.md#77-strings)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
   ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).

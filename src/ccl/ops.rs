@@ -446,6 +446,8 @@ impl UnaryOpKind {
 ///   authority for those. The rest are minted post-inference: their type is
 ///   stamped on the node at emission, and the post-phase CHECK-mode
 ///   `typecheck` trusts the stamp.
+/// - A primitive ([`Builtin::Primitive`]) is visible to inference too, and carries no scheme:
+///   lowering stamps on its node the type its `@Builtin def` declares, and inference reads that.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Builtin {
     // Categorical combinators (introduced by lambda elimination).
@@ -975,6 +977,13 @@ pub enum Builtin {
     ///
     /// **Never executed**, for the reason [`Self::CtorIs`] is not.
     CtorPayload(CtorRef),
+    /// `primitive(p) : 𝐴 ⇒ 𝐵` — the scalar function `p` that a std module's `@Builtin def` with
+    /// parameters runs (`docs/chl-spec.md`, "9.16 The std root"). `𝐴` is the declared type of the
+    /// definition's one parameter, or the tuple of its parameters' declared types, and `𝐵` its
+    /// declared result type, refinements included. Lowering stamps that type on the node and
+    /// applies the node to the parameters as the definition's body. It checks the types under any
+    /// refinement against [`crate::primitive::Signature`], which supplies no type.
+    Primitive(crate::primitive::Primitive),
 }
 
 /// A constructor of a nominal type, as [`Builtin::CtorIs`] and [`Builtin::CtorPayload`] name
@@ -983,6 +992,21 @@ pub enum Builtin {
 pub struct CtorRef {
     pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     pub ctor: SmolStr,
+}
+
+impl PartialOrd for CtorRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CtorRef {
+    /// Structural term order, not the order of values built by the constructors.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.decl
+            .term_order(&other.decl)
+            .then_with(|| self.ctor.cmp(&other.ctor))
+    }
 }
 
 impl CtorRef {
@@ -1111,6 +1135,7 @@ impl Builtin {
             Self::Reading(_) => "reading",
             Self::CtorIs(_) => "ctor_is",
             Self::CtorPayload(_) => "ctor_payload",
+            Self::Primitive(p) => p.declared_at().1,
         }
     }
 
