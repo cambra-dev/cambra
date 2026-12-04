@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::ccl::{Expr, Name, TypedBinding, TypedExprNode};
+use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 
 /// The mutable variables in scope, by the binder that introduced them.
 #[derive(Clone, Default)]
@@ -101,7 +101,11 @@ pub fn is_mut_param(param: &TypedBinding) -> bool {
 pub fn bound_in(e: &Expr) -> Muts {
     fn go(e: &Expr, out: &mut Muts) {
         match &e.node {
-            TypedExprNode::MutDecl { binding, .. } => out.insert(binding),
+            TypedExprNode::MutDecl {
+                binding, storage, ..
+            } => {
+                out.vars.insert(binding.name.clone(), storage.is_cell());
+            }
             TypedExprNode::Let { binding, .. }
                 if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow
                     && is_mut_param(binding) =>
@@ -123,8 +127,10 @@ pub fn bound_in(e: &Expr) -> Muts {
 }
 
 /// The mutable declaration's body has its variable in scope.
-pub fn with(muts: &Muts, binding: &TypedBinding) -> Muts {
-    muts.with_bindings([binding])
+pub fn with_storage(muts: &Muts, binding: &TypedBinding, storage: StorageKind) -> Muts {
+    let mut out = muts.clone();
+    out.vars.insert(binding.name.clone(), storage.is_cell());
+    out
 }
 
 /// A parameter scope: `muts` plus each borrowed mutable parameter, or `muts` itself when none is.

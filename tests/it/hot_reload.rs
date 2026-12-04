@@ -31,10 +31,10 @@
 //! | `two-loops` | `POST /a` and `POST /b` each accumulate into their own variable. Independent, so a store each — one is kept while the other is rebuilt. |
 //! | `two-accumulators` | One loop carrying two variables (`left` and `right`), for the cases about telling them apart. |
 //! | `one-stateful-loop` | `POST /p` accumulates, `POST /q` does not — the pair a variable can move between. |
-//! | `latest-write` | A transactional variable (`Mut(String, Txn)`) that `POST /set` overwrites and `GET /get` reads. Also the base the `@LoadFrom` variants migrate from. |
-//! | `running-log` | A transactional variable that `POST /set` appends to, so every commit leaves a mark a replay would show. |
-//! | `one-transactional-loop` | `POST /a` commits into a transactional variable, `POST /b` holds nothing — the pair a transactional writer can be added to. |
-//! | `two-transactions` | Two transactional variables written and read from disjoint endpoint pairs, so they fall in different causal groups and each gets its own commit store. |
+//! | `latest-write` | A root cell (`Cell(String)`) that `POST /set` overwrites and `GET /get` reads. Also the base the `@LoadFrom` variants migrate from. |
+//! | `running-log` | A root cell that `POST /set` appends to, so every commit leaves a mark a replay would show. |
+//! | `one-transactional-loop` | `POST /a` commits into a root cell, `POST /b` holds nothing — the pair a transactional writer can be added to. |
+//! | `two-transactions` | Two root cells written and read from disjoint endpoint pairs, so they fall in different causal groups and each gets its own commit store. |
 //!
 //! The `stdin` cases drive the binary as a subprocess
 //! ([`launch_under_control`]), because a `main` output fed by `stdin` belongs to

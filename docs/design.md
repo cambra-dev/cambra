@@ -59,7 +59,7 @@ def repeat(n: Int, y: String) => String: # return type syntax is [Sketched]
 
 A `Mut(_)` parameter gives a function access to its caller's mutable variable. Mutable variables
 flow into calls but cannot be returned or stored in data structures
-([mutability](../src/ccl/design/mutability.md)). A function may capture a transactional variable and
+([mutability](../src/ccl/design/mutability.md)). A function may capture a root cell and
 write it inside a `with begin():` block, or require the transaction of its caller.
 
 ### Function requirements and effects
@@ -140,10 +140,10 @@ The implemented surface:
 ```python
 cnt := 0                       # mutable by the introducing operator; := writes, += is shorthand
 cnt: Mut(Int) := 0             # optional annotation; value type inferred if omitted
-balance: Mut(Int, Txn) := 0    # transactional variable over the commit order — Txn is never inferred
+balance: Cell(Int) := 0         # transactional storage over the commit order
 ```
 
-`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never mutates. Transactions are `with begin():` blocks: writes to `Txn`-domain variables are legal only inside one, all writes in a block commit atomically on exit, and reads inside a block see one snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the program must spell (`Mut(V, Txn)`). It's never inferred.
+`:=` is imperative assignment (in the Algol tradition); plain `=` is an immutable binding and never mutates. Transactions are `with begin():` blocks: writes to `Txn`-domain variables are legal only inside one, all writes in a block commit atomically on exit, and reads inside a block see one snapshot-consistent view. Sharing state across concurrent writers is a semantic commitment the program must spell (`Cell(V)`). It's never inferred.
 
 Mutability is still being implemented. See the [not-yet-implemented list](../src/ccl/design/mutability.md#not-yet-implemented) for the authoritative list.
 
@@ -236,7 +236,7 @@ The connections between the layers above and the capabilities Cambra claims:
 | Streaming sources and sinks (`stdin`, `std::http`) | Implemented |
 | Generator functions | Implemented (single-`for` bodies; general shapes **[Planned]**) |
 | `:=` mutation and loop accumulators (induction histories) | Implemented |
-| Transactions: `with begin():` over `Mut(V, Txn)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |
+| Transactions: `with begin():` over `Cell(V)` variables | Implemented; naming a transaction, `with txn = begin():`, **[Decided]** |
 | Aggregates | `sum`, `max`, `min` implemented; `count`/`avg`/`len` **[Planned]** |
 | Refinement typing | Machinery implemented (internal); surface syntax **[Decided]** |
 | Feed channels | `Feed(_)` declarations, `Feed(_)` parameters and `std::http` implemented |

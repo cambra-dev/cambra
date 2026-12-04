@@ -263,7 +263,7 @@ fn a_chain_of_writing_if_values_in_a_writing_block_stays_linear() {
             d,
             "      ",
             indoc::indoc! {r#"
-                acc: Mut(Int, Txn) := 0
+                acc: Cell(Int) := 0
                 for i in [1, 2, 3]:
                     with begin():
                 "#},
@@ -352,7 +352,7 @@ fn a_chain_in_a_read_only_block_stays_linear() {
             d,
             "        ",
             indoc::indoc! {r#"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 out: Feed(_)
                 for i in [1, 2, 3]:
                     with begin():
@@ -372,7 +372,7 @@ fn a_chain_in_a_writing_block_stays_linear() {
             d,
             "        ",
             indoc::indoc! {r#"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 for i in [1, 2, 3]:
                     with begin():
                 "#},
@@ -393,7 +393,7 @@ fn a_chain_read_under_a_guard_in_a_writing_block_stays_linear() {
             d,
             "        ",
             indoc::indoc! {r#"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 out: Feed(_)
                 for i in [1, 2, 3]:
                     with begin():
@@ -417,7 +417,7 @@ fn a_chain_inside_a_guard_in_a_writing_block_stays_linear() {
             d,
             "            ",
             indoc::indoc! {r#"
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 for i in [1, 2, 3]:
                     with begin():
                         if i > 1:
@@ -434,7 +434,7 @@ fn a_chain_inside_a_guard_in_a_writing_block_stays_linear() {
 fn block_with_writes(depth: usize, write: &str) -> String {
     indoc::formatdoc!(
         r#"
-            pool: Mut(Int, Txn) := 1
+            pool: Cell(Int) := 1
             for i in [1, 2, 3]:
                 with begin():
             {}await_final(pool)
@@ -584,7 +584,7 @@ fn copies_of(marker: i64, code: &str) -> usize {
     sum(ys) + sum(zs)
 "})]
 #[case::in_a_writing_block(indoc::indoc! {"
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     zs: Feed(_)
     for x in [1, 2]:

@@ -151,7 +151,7 @@ enum Ty {
     Rows,
     /// A function from an integer to an integer.
     IntFn,
-    /// A transactional mutable variable. Nothing evaluates to one, so it names what a binder
+    /// A root cell. Nothing evaluates to one, so it names what a binder
     /// denotes and never what a hole wants or a filler produces; `no_hole_wants_a_store`
     /// holds that.
     TxnStore,
@@ -525,7 +525,7 @@ fn skeletons() -> Vec<Skeleton> {
         // after the write reads its own write.
         Skeleton { name: "txn_write_rhs", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := {}
@@ -534,7 +534,7 @@ fn skeletons() -> Vec<Skeleton> {
         // A guard reading the store decides on the in-context value the write replaces.
         Skeleton { name: "txn_guard", hole: Ty::Bool, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if {}:
@@ -543,7 +543,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_reply", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r
@@ -553,7 +553,7 @@ fn skeletons() -> Vec<Skeleton> {
         // the path that writes nothing commits its reads and has a value too.
         Skeleton { name: "txn_value", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 left = with begin():
                     if r > 1:
@@ -563,7 +563,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_value_standalone", hole: Ty::Int, scope: &[("pool", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             x = with begin():
                 pool := pool - 1
                 {}
@@ -571,7 +571,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 got = try:
                         with begin():
@@ -586,7 +586,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_standalone", hole: Ty::Int, scope: &[("pool", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             got = try:
                     with begin():
                         pool := pool - 1
@@ -599,8 +599,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_if", hole: Ty::Int, scope: &[("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            misses: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            misses: Cell(Int) := 0
             for r in [1, 2, 3]:
                 y = {}
                 if y > 2:
@@ -615,7 +615,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_if_standalone", hole: Ty::Int, scope: &[], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             x = {}
             if x > 2:
                 with begin():
@@ -624,7 +624,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_before", hole: Ty::Int, scope: &[("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2, 3]:
                 try:
                     if r == 2:
@@ -638,8 +638,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_value_then_block", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            log: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            log: Cell(Int) := 0
             for r in [1, 2, 3]:
                 v = with begin():
                     pool := pool - r
@@ -651,8 +651,8 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "txn_raise_then_block", hole: Ty::Int, scope: &[("pool", Ty::Int), ("r", Ty::Int)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
-            log: Mut(Int, Txn) := 0
+            pool: Cell(Int) := 100
+            log: Cell(Int) := 0
             for r in [1, 2, 3]:
                 try:
                     with begin():
@@ -905,7 +905,7 @@ fn skeletons() -> Vec<Skeleton> {
         // the block that writes it; `await_final` waits for the whole commit history.
         Skeleton { name: "terminal_read", hole: Ty::Int, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r
@@ -913,7 +913,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "terminal_read_after_guard", hole: Ty::Int, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     if r > 1:
@@ -922,7 +922,7 @@ fn skeletons() -> Vec<Skeleton> {
         "#}},
         Skeleton { name: "terminal_read_guard", hole: Ty::Bool, scope: &[("pool", Ty::TxnStore)], body: indoc! {r#"
             out = test_sink()
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [1, 2]:
                 with begin():
                     pool := pool - r

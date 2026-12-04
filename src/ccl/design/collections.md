@@ -141,7 +141,7 @@ component that no value reaches the same way. With no use, the element is unit, 
 annotation also works because `Set(𝐾)` is represented as `Map(𝐾, unit)`.
 
 ```python
-cart: Mut(Map(String, Int), Txn) := empty_map()
+cart: Cell(Map(String, Int)) := empty_map()
 ```
 
 The builtin introduces the sum directly, without `box`. Boxing an empty list retains its

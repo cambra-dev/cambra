@@ -24,22 +24,22 @@ const COUNTER: &str = indoc! {"
     pub def item(p):
         (price=p, cost=1)
     pub Small = {Int where _ < limit}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run folds a loop into an induction variable and publishes the
-/// result. Its transactional variable makes it a run.
+/// result. Its root cell makes it a run.
 const SUMMER: &str = indoc! {"
     total := 0
     for x in [1, 2, 3]:
         total += x
     pub sum = total
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run commits a transaction on its own variable.
 const BANK: &str = indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     with begin():
         pool := pool - 10
     pub left = await_final(pool)
@@ -143,14 +143,14 @@ fn two_runs_of_a_module_have_their_own_state(
     indoc! {"
         pub def f(x: {Int where _ > 0}) => Int:
             x
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::f(1) + b::f(2)"
 )]
 #[case::constructor(
     indoc! {"
         pub type P = {Int where _ > 0}
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::P::new(1).extract() + b::P::new(2).extract()"
 )]
@@ -584,7 +584,7 @@ const STEPPER: &str = indoc! {"
     param base: Int
     param step: Int = 1
     pub total = base + step
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A run's parameters take its arguments, and a parameter without one takes
@@ -665,7 +665,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     &[("bump", indoc! {"
         param k: _
         pub v = k + 1
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "})],
     4
 )]
@@ -916,7 +916,7 @@ fn a_run_given_a_run_is_run() {
                     "store",
                     indoc! {"
                         pub v = 3
-                        visits: Mut(Int, Txn) := 0
+                        visits: Cell(Int) := 0
                     "},
                 ),
                 (
@@ -1023,43 +1023,20 @@ fn a_module_borrow_cannot_escape_in_an_exported_mutable_writer() {
     assert_refused(
         &program(
             indoc! {r#"
-        counter: Mut(Int, Txn) := 0
+        counter: Mut(Int) := 0
         run holder(state=&counter) as h
         0
     "#},
             &[(
                 "holder",
                 indoc! {r#"
-        param state: Mut(Int, Txn)
+        param state: Mut(Int)
         pub def deposit(value):
             state += value
     "#},
             )],
         ),
-        "`deposit` is public and its type has `WriteTxn(state)`",
-    );
-}
-
-#[test]
-fn a_module_borrows_transactional_state_for_its_run() {
-    check_program_scalar(
-        &program(
-            indoc! {r#"
-        counter: Mut(Int, Txn) := 0
-        run accumulator(counter=&counter)
-        await_final(counter)
-    "#},
-            &[(
-                "accumulator",
-                indoc! {r#"
-        param counter: Mut(Int, Txn)
-        for value in [1, 2, 3]:
-            with begin():
-                counter += value
-    "#},
-            )],
-        ),
-        Value::Int(6),
+        "`deposit` is public and its type has `Write(state)`",
     );
 }
 

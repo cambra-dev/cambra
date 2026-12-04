@@ -1,4 +1,4 @@
-//! A refined transactional store: `Mut(Map(String, {Int where _ >= 0}), Txn)`
+//! A refined transactional store: `Cell(Map(String, {Int where _ >= 0}))`
 //! states "stock never goes negative" once, in the store's type, and the
 //! compiler enforces it on every write path.  The `stock >= qty` guard in
 //! `reserve` is what proves the decrement stays non-negative — deleting the

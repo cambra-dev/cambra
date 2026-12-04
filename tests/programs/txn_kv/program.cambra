@@ -1,8 +1,7 @@
 import std::http as http_api
 # Transactional KV store over HTTP, with a stats endpoint.  /get and /set are
 # handled concurrently, so the shared state MUST be transactional: `store` is
-# mutable over the transaction time domain (the second type argument — the
-# default global `Txn`).  Every access runs inside `with begin():`, so the
+# a cell in the default transaction realm.  Every access runs inside `with begin():`, so the
 # store is never observed in a torn state and the read-modify-write in /set is
 # atomic.
 #
@@ -21,9 +20,9 @@ set_route_replies: Feed(http_api::Response)
 run std::http::serve(port="8080", method="GET", path="/stats") as stats_route
 stats_route_replies: Feed(http_api::Response)
 
-store: Mut(Map(String, String), Txn) := []
+store: Cell(Map(String, String)) := []
 
-def put(store: Mut(Map(String, String), Txn), key: String, value: String) requires Transaction:
+def put(store: Mut(Map(String, String)), key: String, value: String) requires Transaction:
     store[key] := value
 
 for req in set_route::requests:

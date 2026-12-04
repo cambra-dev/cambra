@@ -43,7 +43,7 @@ implemented, or syntax copied from a program that does not compile.
 - **`=` binds once; `:=` declares and writes a mutable variable.** Declare it before the loop that
   writes it. After the loop, a bare reference is its final value
   ([8.1](../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)).
-- **State shared between loops is `x: Mut(V, Txn) := init`.** It is read and written only inside
+- **State shared between loops is `x: Cell(V) := init`.** It is read and written only inside
   `with begin():`, or in a function such a block calls. The blocks of a loop commit in an order the
   runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
   read of a final value ([8. Mutability, transactions, and

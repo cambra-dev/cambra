@@ -123,9 +123,9 @@ use super::modules::{compile_errors, program, report_count};
 #[case::transaction(indoc! {r#"
     type Counter = Int
     impl Counter:
-        def inc(self: Mut(Counter, Txn), n: Int):
+        def inc(self: Mut(Counter), n: Int):
             self := Counter::new(self.extract() + n)
-    c: Mut(Counter, Txn) := Counter::new(2)
+    c: Cell(Counter) := Counter::new(2)
     with begin():
         &c.inc(3)
     await_final(c).extract()
@@ -191,11 +191,12 @@ fn borrowed_methods(#[case] code: &str, #[case] expected: i64) {
 "#}, "annotate the receiver with a nominal type")]
 #[case::module_state_capture(indoc! {r#"
     type Counter = Int
-    stock: Mut(Int, Txn) := 0
-    def bump(v: Mut(Int, Txn)):
+    stock: Cell(Int) := 0
+    def bump(v: Mut(Int)):
         v += 1
     def Counter::bad(self):
-        bump(&stock)
+        with begin():
+            bump(&stock)
     1
 "#}, "mutable variable of its module")]
 #[case::module_feed_capture(indoc! {r#"
@@ -558,13 +559,13 @@ fn a_parameter_inside_another_nominal_type_takes_its_variance() {
 fn an_invariant_parameter_relates_only_equal_arguments() {
     check_compile_error(
         indoc! {r#"
-            type Cell(T):
+            type Transform(T):
                 cell(T, T => T)
 
-            def take(c: Cell({a: Int})) => Int:
+            def take(c: Transform({a: Int})) => Int:
                 1
 
-            c: Cell({a: Int, b: Int}) = Cell::cell((a=1, b=2), \r -> r)
+            c: Transform({a: Int, b: Int}) = Transform::cell((a=1, b=2), \r -> r)
             take(c)
         "#},
         "has no such field",
@@ -572,24 +573,24 @@ fn an_invariant_parameter_relates_only_equal_arguments() {
 }
 
 /// A join of two applications of an invariant type is typed at what both arms accept, or
-/// refused with a diagnostic; it never reaches a compiler panic. `Cell`'s `T` occurs at both
+/// refused with a diagnostic; it never reaches a compiler panic. `Transform`'s `T` occurs at both
 /// polarities, so the join's argument has an input side and an output side
 /// (`src/ccl/design/nominal-types.md`, "Variance").
 #[rstest_log::rstest]
 #[case::equal_after_widening(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell(1, \r -> r) if c else Cell::cell(2, \r -> r + 1)
+    x = Transform::cell(1, \r -> r) if c else Transform::cell(2, \r -> r + 1)
     7
 "#})]
 #[case::no_common_argument(indoc! {r#"
-    type Cell(T):
+    type Transform(T):
         cell(T, T => T)
 
     c = 1 > 0
-    x = Cell::cell((a=1), \r -> r) if c else Cell::cell((a=1, b=2), \r -> r)
+    x = Transform::cell((a=1), \r -> r) if c else Transform::cell((a=1, b=2), \r -> r)
     7
 "#})]
 fn a_join_of_an_invariant_type_reaches_no_compiler_panic(#[case] src: &str) {
@@ -1136,7 +1137,7 @@ fn a_destructuring_assignment_in_a_transaction() {
         indoc! {r#"
             type Price = Int
 
-            c: Mut(Int, Txn) := 0
+            c: Cell(Int) := 0
             with begin():
                 Price::new(x) = Price::new(3)
                 c := c + x
@@ -1536,8 +1537,8 @@ fn a_constructor_list_declares_no_extract() {
     );
 }
 
-/// An arm's binder shadows an outer binding of the same name, a transactional mutable
-/// variable included, whose read outside a `with begin():` block would otherwise be refused.
+/// An arm's binder shadows an outer binding of the same name, a root
+/// cell included, whose read outside a `with begin():` block would otherwise be refused.
 #[test]
 fn a_constructor_arms_binder_shadows_an_outer_name() {
     check_scalar(
@@ -1545,7 +1546,7 @@ fn a_constructor_arms_binder_shadows_an_outer_name() {
             type Shape:
                 circle(radius: Int)
 
-            r: Mut(Int, Txn) := 0
+            r: Cell(Int) := 0
             def radius(s: Shape) => Int:
                 match s:
                     case Shape::circle(r):

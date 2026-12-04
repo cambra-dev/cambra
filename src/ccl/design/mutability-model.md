@@ -319,9 +319,7 @@ either a structure of cells linked by `Ref`s, or a table whose rows hold keys.
 | `Ref(𝑉, 𝑅)` | An opaque reference to a cell | Yes | Keeps its cell alive |
 | `Pin(𝑉, 𝑅)` | A transparent key to an allocated cell, for references that leave the program | Yes, and serializable | Until `unpin`, or until its time-to-live passes |
 
-`Cell(𝑉, 𝑅)` replaces `Mut(𝑉, Txn)`. With `Txn` gone from `Mut`, the domain slot of `Mut` holds
-only induction domains, which inference always supplies, so the surface type is `Mut(𝑉)`. `Txn(𝑅)`
-remains as the internal domain of cell histories.
+`Mut(𝑉)` has an inferred sequencing domain. `Txn(𝑅)` is the internal domain of cell histories.
 
 The second argument is the cell's realm ([Realms](#realms)), fixed where the cell is created. A root
 cell's declaration names it; `x: Cell(𝑉) := init` places the cell in the default realm.
@@ -1553,9 +1551,9 @@ that land with it. Work not listed here is in [Future work](#future-work).
    writing transaction, and `@index` ([In-transaction materialized
    views](#in-transaction-materialized-views)). Their footprint and latency fall on the writers.
 
-## Changes relative to the current implementation and the effects stack
+## Changes from the implementation before the mutability rework
 
-| Today | This design |
+| Earlier implementation | This design |
 |---|---|
 | `Mut(𝑉, Txn)` | `Cell(𝑉, 𝑅)`, with `𝑅` the default realm when omitted |
 | `Mut(𝑉, 𝐷)` with an inferred induction domain | `Mut(𝑉)` |

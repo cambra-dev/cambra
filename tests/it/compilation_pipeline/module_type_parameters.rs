@@ -19,7 +19,7 @@ const BOX: &str = indoc! {"
     pub held: T = x
     pub def get(d: T) => T:
         d
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module of a value and a type alias over its type parameter.
@@ -32,7 +32,7 @@ const HOLDER: &str = indoc! {"
 const PAIRS: &str = indoc! {"
     param T
     pub Pair = {first: T, second: T}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module of a value of its type parameter's type.
@@ -47,7 +47,7 @@ const ADDER: &str = indoc! {"
     param T
     param x: T
     pub y = x + 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose second type parameter defaults to a type over its first.
@@ -66,7 +66,7 @@ const NEST: &str = indoc! {"
     param y: U
     run box(T={a: U}, x=(a=y)) as b
     pub out = b::held
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// Each run of a module takes its own type arguments, in its run's types and

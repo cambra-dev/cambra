@@ -1,5 +1,5 @@
 //! The transactional slice of the unified phase: rewrite every `with begin():`
-//! writer of a `Mut(V, Txn)` mutable variable into a **`get_prev_txn`-guarded `LetRec`** —
+//! writer of a root cell into a **`get_prev_txn`-guarded `LetRec`** —
 //! histories + commit records over the [`Type::Txn`] commit domain — which
 //! [`crate::ccl::planning::plan_loops`] then destructures into the
 //! `Transact{keys, writers, domain: Txn}` node the commit engine consumes.
@@ -17,8 +17,8 @@
 //! and *before* [`crate::ccl::mut_elim`], so the induction phase never sees a
 //! transaction loop. Lowering emits each `with begin():` block — standalone or
 //! as a `for` body — as a direct-mirror `ExprStmt(For{target, iter, block}, cont)`
-//! whose block writes transactional variables (recognized by their α-unique binder
-//! [`Name`] — the `Mut(_, Txn)` bindings [`collect_txn_mut_vars`] gathers from the
+//! whose block writes root cells (recognized by their α-unique binder
+//! [`Name`] — the cell declarations [`crate::ccl::place::root_cells`] gathers from the
 //! typed tree). This phase:
 //!
 //! 1. **strips** every such `For` site, building one [`WriterSite`] per site
@@ -41,8 +41,8 @@
 //!
 //! Recognition rebuilds the `Transact{domain: Txn}` node that op-conversion's
 //! `build_commit_store` compiles to the commit engine (`CommitOperator` + fused
-//! `TransactWriter`s in a cyclic `FanOut`). Every block that mentions a transactional
-//! variable is a site, a block that only reads included, so every read of one is a
+//! `TransactWriter`s in a cyclic `FanOut`). Every block that mentions a root
+//! cell is a site, a block that only reads included, so every read of one is a
 //! transaction's snapshot read. The one read outside a block is the surface
 //! [`Builtin::AwaitFinal`] marker, which [`resolve_await_finals`] replaces with a
 //! [`Builtin::FinalRead`] over the key's history binding. Each
@@ -51,16 +51,14 @@
 //! The in-block feed mirrors the induction phase's in-loop feeds
 //! ([`crate::ccl::mut_elim`]).
 //!
-//! **Being a transactional variable is the `Mut(_, Txn)` type; a variable's identity
-//! is its α-unique binder [`Name`].** The type demarcates the *class* (every
-//! `Mut(_, Txn)` binding is one); the binder name picks out *which*.
-//! [`collect_txn_mut_vars`] walks the inlined, typed tree for `Let` bindings whose
-//! type (or [`crate::ccl::TypedBinding::user_annotation`]) is `Mut(_, Txn)` and
-//! collects their α-unique [`Name`]s; every membership test here (footprint
-//! collection, `writes_any`) is exact-`Name`. This is immune to shadowing — an
-//! unrelated local spelled the same has a distinct binder identity — and sees
-//! cross-function variables whose writers were inlined to their call site (see
-//! `src/ccl/design/mutability.md`, "`Mut` is a CCL type").
+//! **A root cell is a declaration whose storage is [`crate::ccl::StorageKind::Cell`]; its
+//! identity is its α-unique binder [`Name`].** Lowering sets the storage kind and types the
+//! binder `Mut(V, Txn)`, whose domain is the commit order.
+//! [`crate::ccl::place::root_cells`] collects the binders of the cell declarations on the
+//! inlined, typed tree; every membership test here (footprint collection, `writes_any`) is
+//! exact-`Name`. This is immune to shadowing — an unrelated local spelled the same has a
+//! distinct binder identity — and sees cross-function variables whose writers were inlined
+//! to their call site (see `src/ccl/design/mutability.md`, "`Mut` is a CCL type").
 
 use crate::ccl::Label;
 use crate::ccl::Occurrence;
@@ -84,49 +82,7 @@ use crate::ccl::{
     subst::Subst,
 };
 
-/// Collect the α-unique [`Name`]s of every transactional mutable variable — a `Let`
-/// binding *bound at* `Mut(_, Txn)`. The type classifies a binding as one;
-/// the binder `Name` *is* its identity — this is the source of truth [`run`] keys
-/// on (replacing the lowering-time base-name registry).
-///
-/// Run on the **inlined, typed** tree: a cross-function writer
-/// (`def transfer(src: Mut(Int, Txn), …)`) has already been beta-reduced to its
-/// call site, so its writes name the caller's mutable variable binding (`a`/`b`), and the
-/// stores themselves are the caller's top-level `Mut(_, Txn)` `let`s — which
-/// this finds. The binder slot carries the wrapper because it records what the
-/// binder is *bound at*; while it recorded the initializer's type instead it
-/// coalesced to the bare value type `V`, and this had to check the annotation as
-/// a second candidate position.
-pub fn collect_txn_mut_vars(expr: &Expr) -> HashSet<Name> {
-    /// Whether `ty` is (a refinement of) `Mut(_, Txn)`.
-    fn is_txn_mut_var(ty: &Type) -> bool {
-        match ty {
-            Type::History { .. } => is_txn_domain(ty.history_parts().expect("a history").0),
-            Type::Refinement(inner, _) => is_txn_mut_var(inner),
-            _ => false,
-        }
-    }
-    fn is_txn_domain(domain: &Type) -> bool {
-        match domain {
-            Type::Txn => true,
-            Type::Refinement(inner, _) => is_txn_domain(inner),
-            _ => false,
-        }
-    }
-    fn go(expr: &Expr, out: &mut HashSet<Name>) {
-        if let TypedExprNode::MutDecl { binding, .. } = &expr.node
-            && is_txn_mut_var(&binding.ty)
-        {
-            out.insert(binding.name.clone());
-        }
-        expr.walk_children(|c| go(c, out));
-    }
-    let mut out = HashSet::new();
-    go(expr, &mut out);
-    out
-}
-
-/// The value type `V` of a mutable variable reference. A transactional mutable variable's binding and
+/// The value type `V` of a mutable variable reference. A root cell's binding and
 /// its in-block references are `Mut(V, Txn)`-typed after inference, but the
 /// histories and commit records this phase emits — and the `final_or_default`
 /// reads it rebinds — are over `V`. Peel a `Mut` wrapper (through transparent
@@ -147,7 +103,7 @@ fn mut_var_value_ty(ty: &Type) -> Type {
     fn under_mut(ty: &Type) -> Option<&Type> {
         match ty {
             // Only a mutable variable peels to its value; a feed history reads as
-            // its whole stream and is never a transactional mutable variable target.
+            // its whole stream and is never a root cell target.
             Type::History {
                 history_kind: HistoryKind::Overwrite,
                 ..
@@ -243,19 +199,18 @@ type StoreWriters = (
     Vec<Option<BlockValue>>,
 );
 
-/// Rewrite every `with begin():` writer of a `Mut(_, Txn)` mutable variable into one shared
+/// Rewrite every `with begin():` writer of a root cell into one shared
 /// commit `Transact`. A no-op (returns the input untouched) on programs that
-/// write no transactional mutable variable.
+/// write no root cell.
 ///
-/// `txn_mut_vars` is the set of α-unique mutable variable [`Name`]s — the `Mut(_, Txn)`
-/// bindings on the inlined, typed tree (see
-/// [`collect_txn_mut_vars`]). Keying on the exact binder identity (not the surface
+/// `root_cells` is the set of α-unique binder [`Name`]s of the cell declarations on the
+/// inlined, typed tree ([`crate::ccl::place::root_cells`]). Keying on the exact binder identity (not the surface
 /// base name) makes the fold immune to an unrelated local variable merely
 /// *spelled* like a mutable variable.
-pub fn run(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Located<String>> {
-    let mut out = compile_blocks(expr, txn_mut_vars)?;
-    // Every block is a commit site and every transactional variable a store's history, so
-    // nothing runs a transaction, needs one, or reads or writes a transactional variable.
+pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
+    let mut out = compile_blocks(expr, root_cells)?;
+    // Every block is a commit site and every root cell a store's history, so
+    // nothing runs a transaction, needs one, or reads or writes a root cell.
     crate::ccl::capabilities::discharge(&mut out, &|item| {
         use crate::ccl::capabilities::{Capability, Effect};
         use crate::ccl::infer::solver::traits::Trait;
@@ -278,14 +233,14 @@ pub fn run(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Located<Str
     Ok(out)
 }
 
-/// [`run`] up to its discharge: each block compiled to a commit site and each transactional
-/// variable to a store's history.
-fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Located<String>> {
+/// [`run`] up to its discharge: each block compiled to a commit site and each root
+/// cell to a store's history.
+fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
     // Strip whenever a `with begin():` block is present. A block need not mention a
-    // transactional mutable variable — one that mentions none (`out << r`) must still be
-    // unwrapped off the loop spine — so we cannot short-circuit on `txn_mut_vars` alone;
+    // root cell — one that mentions none (`out << r`) must still be
+    // unwrapped off the loop spine — so we cannot short-circuit on `root_cells` alone;
     // but with neither a mutable variable nor a block there is nothing to do.
-    if txn_mut_vars.is_empty() && !contains_begin(&expr) {
+    if root_cells.is_empty() && !contains_begin(&expr) {
         return Ok(expr);
     }
     // A write inside a `Case` bound by a `Let` is off the statement spine, so its
@@ -311,13 +266,13 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
         )
         .with_related(statement, "the block reaches it through this"));
     }
-    let expr = snapshot_accumulator_reads(expr, txn_mut_vars);
+    let expr = snapshot_accumulator_reads(expr, root_cells);
     // Over the tree before its blocks are stripped, which leaves each block's body outside it.
     let mut declared = Declared::of(&expr);
     // Keys are ordered as their variables are declared: a store's keys, and each site's.
-    let order = declaration_order(&expr, txn_mut_vars);
+    let order = declaration_order(&expr, root_cells);
     let mut harvest = Stripped::default();
-    let stripped = strip(expr, txn_mut_vars, None, &mut Path::default(), &mut harvest);
+    let stripped = strip(expr, root_cells, None, &mut Path::default(), &mut harvest);
     // Post-strip invariants (release asserts, like the letrec-phase
     // post-conditions): every `Begin` was consumed (stripped into a site or
     // unwrapped), and no transactional write survives outside a block — a
@@ -329,8 +284,8 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
         "transact_phase: a `with begin():` block (`Begin`) survived stripping"
     );
     assert!(
-        !writes_any(&stripped, txn_mut_vars),
-        "transact_phase: a `MutWrite` to a transactional mutable variable survived stripping — an \
+        !writes_any(&stripped, root_cells),
+        "transact_phase: a `MutWrite` to a root cell survived stripping — an \
          out-of-block write inference should have refused"
     );
     let Stripped { mut sites } = harvest;
@@ -386,8 +341,8 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
     for k in &key_names {
         assert!(
             key_init.contains_key(k),
-            "transact_phase: mutable variable key `{k}` has no `let` binding to fold (its `Mut(_, Txn)` \
-             declaration must be a top-level `let`)"
+            "transact_phase: mutable variable key `{k}` has no declaration to fold (a cell is \
+             declared at the top level)"
         );
     }
 
@@ -405,7 +360,7 @@ fn compile_blocks(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Result<Expr, Loca
     // `zip` of the loop iter and the accumulator's per-position view), which the
     // commit engine co-iterates. A non-entangled induction loop is left for
     // `mut_elim`.
-    let cross_reads = cross_domain_reads(&sites, txn_mut_vars);
+    let cross_reads = cross_domain_reads(&sites, root_cells);
     let mut cross = CrossDomain::default();
     let mut stripped = fold_cross_domain_loops(stripped, &cross_reads, &mut declared, &mut cross);
 
@@ -609,24 +564,24 @@ struct CrossAcc {
     final_var: Name,
 }
 
-/// Every `Var` a commit-decision block reads that is not a transactional variable — the
+/// Every `Var` a commit-decision block reads that is not a root cell — the
 /// candidate induction accumulators. [`fold_cross_domain_loops`] confirms each by
 /// intersecting with the actual loop-`MutWrite` targets (names are α-unique, so a
 /// match is the same variable).
-fn cross_domain_reads(sites: &[RawSite], txn_mut_vars: &HashSet<Name>) -> HashSet<Name> {
-    fn collect(e: &Expr, txn_mut_vars: &HashSet<Name>, out: &mut HashSet<Name>) {
+fn cross_domain_reads(sites: &[RawSite], root_cells: &HashSet<Name>) -> HashSet<Name> {
+    fn collect(e: &Expr, root_cells: &HashSet<Name>, out: &mut HashSet<Name>) {
         if let TypedExprNode::Var(n) = &e.node
-            && !txn_mut_vars.contains(n)
+            && !root_cells.contains(n)
         {
             out.insert(n.clone());
         }
-        e.walk_children(|c| collect(c, txn_mut_vars, out));
+        e.walk_children(|c| collect(c, root_cells, out));
     }
     let mut names = HashSet::new();
     for s in sites {
-        collect(&s.block, txn_mut_vars, &mut names);
+        collect(&s.block, root_cells, &mut names);
         if let Some(gate) = &s.gate {
-            collect(gate, txn_mut_vars, &mut names);
+            collect(gate, root_cells, &mut names);
         }
     }
     names
@@ -711,25 +666,25 @@ fn fold_cross_domain_loops(
 }
 
 /// The induction accumulators a loop body writes: every `MutWrite` target that
-/// is not a transactional mutable variable (including induction writes lifted from inside a
+/// is not a root cell (including induction writes lifted from inside a
 /// `with begin():` block, which `strip` moves onto the loop spine). Used to tell
 /// a *co-indexed* accumulator read in a commit decision (written per request by
 /// the txn's own loop → threaded through the writer source) from a *cross-domain*
 /// read (written by a different, completed loop → its final value broadcast).
-fn loop_induction_writes(body: &Expr, txn_mut_vars: &HashSet<Name>) -> HashSet<Name> {
-    fn go(e: &Expr, txn_mut_vars: &HashSet<Name>, out: &mut HashSet<Name>) {
+fn loop_induction_writes(body: &Expr, root_cells: &HashSet<Name>) -> HashSet<Name> {
+    fn go(e: &Expr, root_cells: &HashSet<Name>, out: &mut HashSet<Name>) {
         if let TypedExprNode::MutWrite {
             place: Place { root: name, .. },
             ..
         } = &e.node
-            && !txn_mut_vars.contains(name)
+            && !root_cells.contains(name)
         {
             out.insert(name.clone());
         }
-        e.walk_children(|c| go(c, txn_mut_vars, out));
+        e.walk_children(|c| go(c, root_cells, out));
     }
     let mut out = HashSet::new();
-    go(body, txn_mut_vars, &mut out);
+    go(body, root_cells, &mut out);
     out
 }
 
@@ -769,7 +724,7 @@ fn rename_var_uses(e: &mut Expr, from: &Name, to: &Name) {
 /// loop does around it. A site takes a read in its block, in the test of a branch around it,
 /// whose condition gates its source ([`RawSite::gate`]), and in a binding of the loop's body it
 /// copies ([`restrict_to_path`]).
-fn snapshot_accumulator_reads(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Expr {
+fn snapshot_accumulator_reads(expr: Expr, root_cells: &HashSet<Name>) -> Expr {
     fn histories(e: &Expr, out: &mut HashMap<Name, Type>) {
         if let TypedExprNode::MutDecl { binding, .. } = &e.node {
             out.insert(binding.name.clone(), binding.ty.clone());
@@ -779,7 +734,7 @@ fn snapshot_accumulator_reads(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Expr 
     let mut history = HashMap::new();
     histories(&expr, &mut history);
     Snapshot {
-        txn_mut_vars,
+        root_cells,
         history,
         minted: std::cell::Cell::new(0),
     }
@@ -788,7 +743,7 @@ fn snapshot_accumulator_reads(expr: Expr, txn_mut_vars: &HashSet<Name>) -> Expr 
 
 /// [`snapshot_accumulator_reads`]' walk: `history` is each mutable variable's binder type.
 struct Snapshot<'a> {
-    txn_mut_vars: &'a HashSet<Name>,
+    root_cells: &'a HashSet<Name>,
     history: HashMap<Name, Type>,
     /// How many snapshots the walk has minted: a recurrence's record keys its accumulators by
     /// spelling, so each snapshot is spelled apart from the accumulator and every other.
@@ -848,7 +803,7 @@ impl Snapshot<'_> {
         let TypedExprNode::For { body, .. } = &mut effect.node else {
             unreachable!("called on a loop")
         };
-        let accumulators: HashSet<Name> = loop_induction_writes(body, self.txn_mut_vars)
+        let accumulators: HashSet<Name> = loop_induction_writes(body, self.root_cells)
             .into_iter()
             .filter(|n| !n.is_exception_loop())
             .collect();
@@ -928,7 +883,7 @@ impl Snapshot<'_> {
         accumulators: &HashSet<Name>,
         after: &HashSet<Name>,
     ) -> HashSet<Name> {
-        loop_induction_writes(rest, self.txn_mut_vars)
+        loop_induction_writes(rest, self.root_cells)
             .into_iter()
             .filter(|n| accumulators.contains(n))
             .chain(after.iter().cloned())
@@ -950,7 +905,7 @@ impl Snapshot<'_> {
         let mut writes = Vec::new();
         // What a block writes of an accumulator is moved after it (`partition_block`), which
         // orders its own reads of that accumulator.
-        let own = loop_induction_writes(&e, self.txn_mut_vars);
+        let own = loop_induction_writes(&e, self.root_cells);
         let mut snapshot = |e: &mut Expr, writes: &mut Vec<(Name, Name)>| {
             for n in free_names_in_value(e) {
                 if accumulators.contains(&n) && after.contains(&n) && !own.contains(&n) {
@@ -972,7 +927,7 @@ impl Snapshot<'_> {
                 // The tests run where the branch stands; a write in any arm comes after them.
                 let in_arms: HashSet<Name> = branches
                     .iter()
-                    .flat_map(|b| loop_induction_writes(&b.body, self.txn_mut_vars))
+                    .flat_map(|b| loop_induction_writes(&b.body, self.root_cells))
                     .filter(|n| accumulators.contains(n))
                     .chain(after.iter().cloned())
                     .collect();
@@ -1517,7 +1472,7 @@ fn contains_begin(expr: &Expr) -> bool {
 }
 
 /// What [`strip`] harvests off the spine: one [`RawSite`] per `with begin():` block that
-/// mentions a transactional variable, whose footprint decides its keys' store
+/// mentions a root cell, whose footprint decides its keys' store
 /// ([`partition_keys`]).
 #[derive(Default)]
 struct Stripped {
@@ -1814,12 +1769,12 @@ fn gated_source(source: Expr, target: &TypedBinding, condition: Expr) -> Expr {
 }
 
 /// Replace every transaction `For` site (`ExprStmt(For{…}, cont)` whose block reads or writes a
-/// transactional mutable variable) with its stripped continuation, accumulating a [`RawSite`] per
+/// root cell) with its stripped continuation, accumulating a [`RawSite`] per
 /// site in source order (the commit serialization order). `path` is where `expr` stands in the loop
 /// body or branch around it ([`Path`]).
 fn strip(
     expr: Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
     enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
     path: &mut Path,
     out: &mut Stripped,
@@ -1829,7 +1784,7 @@ fn strip(
         && matches!(bound_expr.node, TypedExprNode::Begin { .. })
     {
         let stmt_id = expr.node_id();
-        let (rest, value) = strip_valued_block(expr, txn_mut_vars, enclosing, path, out);
+        let (rest, value) = strip_valued_block(expr, root_cells, enclosing, path, out);
         // In a loop the block's value is read at the loop's position from `values`, which a
         // later block reading it has its source carry.
         let depth = path.lets.len();
@@ -1843,7 +1798,7 @@ fn strip(
                 .push((binding.duplicate(), PathBound::BlockValue { values }));
             (binding, read)
         });
-        let rest = strip(rest, txn_mut_vars, enclosing, path, out);
+        let rest = strip(rest, root_cells, enclosing, path, out);
         path.lets.truncate(depth);
         return match read {
             Some((binding, read)) => {
@@ -1903,8 +1858,8 @@ fn strip(
                 *block,
             ))
         };
-        if is_site(&footprint, &block, txn_mut_vars) {
-            // A block that mentions a transactional variable → a commit-record site keyed on the
+        if is_site(&footprint, &block, root_cells) {
+            // A block that mentions a root cell → a commit-record site keyed on the
             // *enclosing* loop, or on a singleton outside one, restricted to the positions its
             // branches run at. A block that only reads is a transaction like any other: it takes a
             // tick, and its replies ride its commit (`src/ccl/design/mutability.md`, "Every
@@ -1928,10 +1883,10 @@ fn strip(
                     "transact_phase: inference refuses a commit inside a `with begin():` body"
                 );
                 let (position, target, source, enclosing_writes) = site_source(enclosing);
-                let (txn_block, lifted) = partition_block(*block, txn_mut_vars);
+                let (txn_block, lifted) = partition_block(*block, root_cells);
                 let (target, source, txn_block, gate) =
                     restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-                let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
+                let (read_keys, write_keys) = block_keys(&footprint, &txn_block, root_cells);
                 out.sites.push(RawSite {
                     parent: stmt_id,
                     target,
@@ -1949,9 +1904,9 @@ fn strip(
                 });
                 prepend_effects(lifted, *rest)
             };
-            return strip(new_rest, txn_mut_vars, enclosing, path, out);
+            return strip(new_rest, root_cells, enclosing, path, out);
         }
-        // A block that mentions no transactional variable reads nothing a commit orders, so
+        // A block that mentions no root cell reads nothing a commit orders, so
         // it is unwrapped onto the loop spine, or outside a loop where it stands.
         let spliced = {
             // `splice_block` re-types the spine as it re-points each statement's
@@ -1967,7 +1922,7 @@ fn strip(
             g.blame(&[begin_id]);
             splice_block(*block, *rest)
         };
-        return strip(spliced, txn_mut_vars, enclosing, path, out);
+        return strip(spliced, root_cells, enclosing, path, out);
     }
     // A `For`: thread it as the enclosing loop for its body (its source is
     // evaluated in the outer scope, so it keeps the outer `enclosing`).
@@ -1990,13 +1945,13 @@ fn strip(
         else {
             unreachable!("guarded above")
         };
-        let source = strip(*iter, txn_mut_vars, enclosing, path, out);
+        let source = strip(*iter, root_cells, enclosing, path, out);
         // The loop's own induction accumulators (direct writes + those lifted
         // from its `with begin():` blocks). A site inside this loop co-indexes a
         // read of one of these; a read of any other accumulator is a completed
         // sibling loop's final value (broadcast). Computed before recursing so it
         // is available to every site the body strips.
-        let enclosing_writes = loop_induction_writes(&body, txn_mut_vars);
+        let enclosing_writes = loop_induction_writes(&body, root_cells);
         // A binding in the body is out of scope where the stores are placed. The branches
         // around the loop run it at all of its positions or at none, so a site in it keeps
         // their conditions, which read nothing of the loop's item, and the bindings ahead of
@@ -2033,7 +1988,7 @@ fn strip(
         };
         let body = strip(
             *body,
-            txn_mut_vars,
+            root_cells,
             Some((&position, &target, &site_source, &enclosing_writes)),
             &mut inner,
             out,
@@ -2072,7 +2027,7 @@ fn strip(
         else {
             unreachable!("guarded above")
         };
-        let bound_expr = strip(*bound_expr, txn_mut_vars, enclosing, path, out);
+        let bound_expr = strip(*bound_expr, root_cells, enclosing, path, out);
         let depth = path.lets.len();
         if path.local {
             // The path holds the binding, the node's own copied.
@@ -2082,7 +2037,7 @@ fn strip(
                 PathBound::Value(bound_expr.clone_preserving_ids()),
             ));
         }
-        let body = strip(*body, txn_mut_vars, enclosing, path, out);
+        let body = strip(*body, root_cells, enclosing, path, out);
         path.lets.truncate(depth);
         return Expr {
             node: TypedExprNode::Let {
@@ -2118,7 +2073,7 @@ fn strip(
         else {
             unreachable!("guarded above")
         };
-        let scrutinee = scrutinee.map(|s| Box::new(strip(*s, txn_mut_vars, enclosing, path, out)));
+        let scrutinee = scrutinee.map(|s| Box::new(strip(*s, root_cells, enclosing, path, out)));
         let mut tests: Vec<ArmTest> = Vec::new();
         let branches = branches
             .into_iter()
@@ -2128,7 +2083,7 @@ fn strip(
                     guard,
                     body,
                 } = branch;
-                let guard = strip(guard, txn_mut_vars, enclosing, path, out);
+                let guard = strip(guard, root_cells, enclosing, path, out);
                 let depth = path.lets.len();
                 let local = std::mem::replace(&mut path.local, true);
                 let test = match (&pattern, &scrutinee) {
@@ -2155,7 +2110,7 @@ fn strip(
                 tests.push(test);
                 path.conditions
                     .push(tests.iter().map(ArmTest::copy).collect());
-                let body = strip(body, txn_mut_vars, enclosing, path, out);
+                let body = strip(body, root_cells, enclosing, path, out);
                 path.conditions.pop();
                 path.local = local;
                 path.lets.truncate(depth);
@@ -2182,7 +2137,7 @@ fn strip(
         .absorbing_children_capabilities();
     }
     let mut expr = expr;
-    expr.map_children(|c| strip(c, txn_mut_vars, enclosing, path, out));
+    expr.map_children(|c| strip(c, root_cells, enclosing, path, out));
     expr
 }
 
@@ -2224,13 +2179,13 @@ pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<Str
 /// commits nothing the loop reads, so its store follows the loop.
 pub fn refuse_valued_blocks_reading_their_loop(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     /// `loop_state` holds the accumulators of the innermost loop around `e` and the bindings
     /// reading them; `under` is whether a condition around `e` in that loop reads one.
     fn walk(
         e: &Expr,
-        txn_mut_vars: &HashSet<Name>,
+        root_cells: &HashSet<Name>,
         loop_state: &mut HashSet<Name>,
         under: bool,
     ) -> Result<(), Located<String>> {
@@ -2239,9 +2194,9 @@ pub fn refuse_valued_blocks_reading_their_loop(
         };
         match &e.node {
             TypedExprNode::For { iter, body, .. } => {
-                walk(iter, txn_mut_vars, loop_state, under)?;
-                let mut state = loop_induction_writes(body, txn_mut_vars);
-                return walk(body, txn_mut_vars, &mut state, false);
+                walk(iter, root_cells, loop_state, under)?;
+                let mut state = loop_induction_writes(body, root_cells);
+                return walk(body, root_cells, &mut state, false);
             }
             TypedExprNode::Let { bound_expr, .. }
                 if matches!(bound_expr.node, TypedExprNode::Begin { .. })
@@ -2260,11 +2215,11 @@ pub fn refuse_valued_blocks_reading_their_loop(
                 bound_expr,
                 body,
             } => {
-                walk(bound_expr, txn_mut_vars, loop_state, under)?;
+                walk(bound_expr, root_cells, loop_state, under)?;
                 if reads_state(bound_expr, loop_state) {
                     loop_state.insert(binding.name.clone());
                 }
-                return walk(body, txn_mut_vars, loop_state, under);
+                return walk(body, root_cells, loop_state, under);
             }
             // An arm runs where its own test holds and no earlier arm's did, so it is under
             // every test up to its own.
@@ -2277,12 +2232,12 @@ pub fn refuse_valued_blocks_reading_their_loop(
                     .as_ref()
                     .is_some_and(|s| reads_state(s, loop_state));
                 if let Some(s) = scrutinee {
-                    walk(s, txn_mut_vars, loop_state, under)?;
+                    walk(s, root_cells, loop_state, under)?;
                 }
                 for branch in branches {
-                    walk(&branch.guard, txn_mut_vars, loop_state, under)?;
+                    walk(&branch.guard, root_cells, loop_state, under)?;
                     tested = tested || reads_state(&branch.guard, loop_state);
-                    walk(&branch.body, txn_mut_vars, loop_state, under || tested)?;
+                    walk(&branch.body, root_cells, loop_state, under || tested)?;
                 }
                 return Ok(());
             }
@@ -2290,32 +2245,32 @@ pub fn refuse_valued_blocks_reading_their_loop(
         }
         let mut result = Ok(());
         e.any_child(|c| {
-            result = walk(c, txn_mut_vars, loop_state, under);
+            result = walk(c, root_cells, loop_state, under);
             result.is_err()
         });
         result
     }
-    walk(expr, txn_mut_vars, &mut HashSet::new(), false)
+    walk(expr, root_cells, &mut HashSet::new(), false)
 }
 
 /// Refuse a `with begin():` block an exception escapes ([`TypedExprNode::Begin`]'s
 /// `commits_on`) where the abort is not compiled: one that writes a variable that is not
-/// transactional, and one that mentions no transactional variable but sends output. The first's
+/// transactional, and one that mentions no root cell but sends output. The first's
 /// induction writes leave the block onto the enclosing loop ([`partition_block`]), and the
 /// second is unwrapped onto it, so in both the writes or the outputs stand whatever the block
 /// decides, where the abort must undo them (`docs/chl-spec.md`, "Exceptions"). A block that only
-/// reads a transactional variable is a site, and its abort sends nothing as a writing block's
+/// reads a root cell is a site, and its abort sends nothing as a writing block's
 /// does.
 pub fn refuse_uncompiled_aborting_blocks(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     if let TypedExprNode::Begin {
         body,
         commits_on: Some(_),
     } = &expr.node
     {
-        if let Some(name) = first_non_txn_write(body, txn_mut_vars) {
+        if let Some(name) = first_non_txn_write(body, root_cells) {
             return Err(Located::new(
                 format!(
                     "`{name}`, which is not transactional, is written inside a `with begin():` block \
@@ -2331,10 +2286,10 @@ pub fn refuse_uncompiled_aborting_blocks(
             .causes
             .iter()
             .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)));
-        if !is_site(&expr.capabilities, body, txn_mut_vars) && sends {
+        if !is_site(&expr.capabilities, body, root_cells) && sends {
             return Err(Located::new(
                 "a `with begin():` block an exception escapes that sends output and mentions no \
-                 transactional variable is not compiled yet"
+                 root cell is not compiled yet"
                     .to_string(),
                 expr.node_id(),
             ));
@@ -2342,17 +2297,17 @@ pub fn refuse_uncompiled_aborting_blocks(
     }
     let mut result = Ok(());
     expr.any_child(|c| {
-        result = refuse_uncompiled_aborting_blocks(c, txn_mut_vars);
+        result = refuse_uncompiled_aborting_blocks(c, root_cells);
         result.is_err()
     });
     result
 }
 
-/// Refuse a `with begin():` block that reads or writes a transactional variable, a site of its
+/// Refuse a `with begin():` block that reads or writes a root cell, a site of its
 /// store, where [`strip`] cannot give its site the positions it runs at ([`restrict_to_path`]):
 ///
 /// - in a branch whose condition reads an induction accumulator of another loop or the value of
-///   a block that mentions no transactional variable: no source the site could carry holds
+///   a block that mentions no root cell: no source the site could carry holds
 ///   either. The value of a site is carried, and an accumulator of the block's own loop gates
 ///   its source ([`restrict_to_path`], [`RawSite::gate`]);
 /// - in a loop under a branch whose condition reads the value of a site outside the loop, a
@@ -2365,16 +2320,16 @@ pub fn refuse_uncompiled_aborting_blocks(
 ///
 /// Exception elimination places a block after a statement that may raise in the branch where
 /// nothing raised, and a block in a loop an exception escapes in the branch where no earlier
-/// iteration raised (`crate::ccl::exceptions`). A block that mentions no transactional variable
+/// iteration raised (`crate::ccl::exceptions`). A block that mentions no root cell
 /// is unwrapped where it stands, so the branch still gates it.
 pub fn refuse_conditional_sites(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     struct Walk<'a> {
-        txn_mut_vars: &'a HashSet<Name>,
+        root_cells: &'a HashSet<Name>,
         /// Names a condition cannot read: induction accumulators, and bindings of the value of a
-        /// block that mentions no transactional variable or of a value reading one.
+        /// block that mentions no root cell or of a value reading one.
         opaque: HashSet<Name>,
         /// Those of them holding or reading the exception a loop's earlier iterations raised,
         /// the accumulator exception elimination gives a loop an exception escapes.
@@ -2424,7 +2379,7 @@ pub fn refuse_conditional_sites(
             conditions: &[HashSet<Name>],
             outside: usize,
         ) -> Result<(), Located<String>> {
-            if !is_site(footprint, body, self.txn_mut_vars) {
+            if !is_site(footprint, body, self.root_cells) {
                 return Ok(());
             }
             // The first `outside` conditions are those of the branches around the block's loop.
@@ -2435,8 +2390,8 @@ pub fn refuse_conditional_sites(
                 .any(|name| self.block_values.contains(name))
             {
                 return Err(Located::new(
-                    "a loop holding a `with begin():` block that reads or writes a transactional \
-                     variable, under a condition on the value of a `with begin():` block outside \
+                    "a loop holding a `with begin():` block that reads or writes a root \
+                     cell, under a condition on the value of a `with begin():` block outside \
                      the loop, is not compiled yet"
                         .to_string(),
                     begin,
@@ -2451,7 +2406,7 @@ pub fn refuse_conditional_sites(
             // exception its earlier iterations raised, held in an accumulator of its own.
             if opaque.iter().any(|name| self.escaping.contains(*name)) {
                 return Err(Located::new(
-                    "a `with begin():` block that reads or writes a transactional variable, in a \
+                    "a `with begin():` block that reads or writes a root cell, in a \
                      loop an exception escapes, is not compiled yet"
                         .to_string(),
                     begin,
@@ -2461,9 +2416,9 @@ pub fn refuse_conditional_sites(
             opaque.retain(|name| !self.own.contains(*name) || around_the_loop.contains(*name));
             if !opaque.is_empty() {
                 return Err(Located::new(
-                    "a `with begin():` block that reads or writes a transactional variable, under \
+                    "a `with begin():` block that reads or writes a root cell, under \
                      a condition that reads an induction accumulator or the value of a `with \
-                     begin():` block that mentions no transactional variable, is not compiled yet"
+                     begin():` block that mentions no root cell, is not compiled yet"
                         .to_string(),
                     begin,
                 ));
@@ -2481,7 +2436,7 @@ pub fn refuse_conditional_sites(
                 .any(|(_, effect)| *effect)
             {
                 return Err(Located::new(
-                    "a `with begin():` block that reads or writes a transactional variable, \
+                    "a `with begin():` block that reads or writes a root cell, \
                      reading or under a condition reading a binding in its loop or branch whose \
                      value writes, feeds or holds a loop or a block, is not compiled yet"
                         .to_string(),
@@ -2503,7 +2458,7 @@ pub fn refuse_conditional_sites(
                     return self.block(e.node_id(), body, &e.capabilities, conditions, outside);
                 }
                 TypedExprNode::MutDecl { binding, .. }
-                    if !self.txn_mut_vars.contains(&binding.name) =>
+                    if !self.root_cells.contains(&binding.name) =>
                 {
                     self.opaque.insert(binding.name.clone());
                     if binding.name.is_exception_loop() {
@@ -2519,7 +2474,7 @@ pub fn refuse_conditional_sites(
                     // commits, which its own source carries.
                     let mut block_value = false;
                     if let TypedExprNode::Begin { body: block, .. } = &bound_expr.node {
-                        block_value = is_site(&bound_expr.capabilities, block, self.txn_mut_vars);
+                        block_value = is_site(&bound_expr.capabilities, block, self.root_cells);
                         self.block(
                             bound_expr.node_id(),
                             block,
@@ -2598,7 +2553,7 @@ pub fn refuse_conditional_sites(
                     let outside = conditions.len();
                     let own = std::mem::replace(
                         &mut self.own,
-                        loop_induction_writes(body, self.txn_mut_vars),
+                        loop_induction_writes(body, self.root_cells),
                     );
                     let result = self.walk(body, true, conditions, outside);
                     self.own = own;
@@ -2615,7 +2570,7 @@ pub fn refuse_conditional_sites(
         }
     }
     Walk {
-        txn_mut_vars,
+        root_cells,
         opaque: HashSet::new(),
         escaping: HashSet::new(),
         local: HashMap::new(),
@@ -2629,7 +2584,7 @@ pub fn refuse_conditional_sites(
 /// the continuation that reads its value ([`BlockValue`]), with, in a loop, the binding `x` and
 /// the `values` it is read from, which a later block reading `x` has its source carry.
 ///
-/// A block that mentions no transactional mutable variable needs no commit: its value is the value
+/// A block that mentions no root cell needs no commit: its value is the value
 /// of its chain. A block that mentions one becomes a site whose spine ends in `let __v = tail in
 /// __block_value << __v`: the walk merges a tail `Case` that writes as it merges a bound one
 /// ([`WriterWalk`]), so the feed sits on the spine and every path commits. Outside a loop the site
@@ -2637,7 +2592,7 @@ pub fn refuse_conditional_sites(
 /// one, `x` is the value committed at the loop's position, read where the block stood.
 fn strip_valued_block(
     expr: Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
     enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
     path: &Path,
     out: &mut Stripped,
@@ -2661,7 +2616,7 @@ fn strip_valued_block(
     else {
         unreachable!("called on a `let` of a `Begin`")
     };
-    if !is_site(&footprint, &block, txn_mut_vars) {
+    if !is_site(&footprint, &block, root_cells) {
         let g = provenance::enter(
             stmt_id,
             "transact.unwrap_block",
@@ -2689,12 +2644,12 @@ fn strip_valued_block(
     let values = Name::fresh("__values");
     let block = feed_block_value(*block, &defer, &value_ty);
     let block = crate::ccl::ccl_utils::statement_tag_cases_to_guards(&mut Closed::default(), block);
-    let (txn_block, lifted) = partition_block(block, txn_mut_vars);
+    let (txn_block, lifted) = partition_block(block, root_cells);
     // In a branch the site runs where the branch's condition holds, and the path lends the block
     // the bindings it reads and the values of earlier blocks ([`restrict_to_path`]).
     let (site_target, source, txn_block, gate) =
         restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
-    let (read_keys, write_keys) = block_keys(&footprint, &txn_block, txn_mut_vars);
+    let (read_keys, write_keys) = block_keys(&footprint, &txn_block, root_cells);
     out.sites.push(RawSite {
         parent: stmt_id,
         target: site_target,
@@ -2803,8 +2758,8 @@ fn feed_block_value(block: Expr, defer: &Name, value_ty: &Type) -> Expr {
 }
 
 /// Splice a `with begin():` block's statement chain onto an enclosing spine by replacing the
-/// block's terminal `Unit` with `rest`. Used to unwrap a block that mentions no transactional
-/// variable (its feeds/local `let`s become ordinary loop-body statements). Each rebuilt node's type
+/// block's terminal `Unit` with `rest`. Used to unwrap a block that mentions no root
+/// cell (its feeds/local `let`s become ordinary loop-body statements). Each rebuilt node's type
 /// follows its new continuation.
 fn splice_block(block: Expr, rest: Expr) -> Expr {
     match block.node {
@@ -2862,7 +2817,7 @@ fn splice_block(block: Expr, rest: Expr) -> Expr {
             "splice_block: a mutable variable declared inside a `with begin():` block — \
              lowering cannot produce one yet"
         ),
-        // A block that mentions no transactional variable is a `Let`/`ExprStmt`(feed)
+        // A block that mentions no root cell is a `Let`/`ExprStmt`(feed)
         // chain ending in `Unit`;
         // any other terminal is unexpected — sequence it defensively before rest.
         _ => {
@@ -2878,7 +2833,7 @@ fn splice_block(block: Expr, rest: Expr) -> Expr {
 }
 
 /// Partition a writing block by mutable variable domain: remove each induction `MutWrite`
-/// (a target *not* in `txn_mut_vars`) from the block spine and return it in the
+/// (a target *not* in `root_cells`) from the block spine and return it in the
 /// `Vec`, leaving the transactional remainder (mutable variable writes/reads, local
 /// `let`s, feeds) as the block returned. The lifted induction writes become
 /// siblings on the enclosing loop body (see [`strip`]), keeping the induction
@@ -2887,10 +2842,10 @@ fn splice_block(block: Expr, rest: Expr) -> Expr {
 /// top-level spine writes are lifted; a *guarded* induction write is rejected
 /// up front by [`check_no_guarded_induction_write_in_block`] (it would need commit-gated
 /// carry-forward), so it never reaches here.
-fn partition_block(block: Expr, txn_mut_vars: &HashSet<Name>) -> (Expr, Vec<Expr>) {
+fn partition_block(block: Expr, root_cells: &HashSet<Name>) -> (Expr, Vec<Expr>) {
     let mut lifted = Vec::new();
     let mut env = HashMap::new();
-    let txn_block = partition_spine(block, txn_mut_vars, &mut lifted, &mut env);
+    let txn_block = partition_spine(block, root_cells, &mut lifted, &mut env);
     (txn_block, lifted)
 }
 
@@ -2920,7 +2875,7 @@ fn partition_block(block: Expr, txn_mut_vars: &HashSet<Name>) -> (Expr, Vec<Expr
 /// reads.
 fn partition_spine(
     expr: Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
     lifted: &mut Vec<Expr>,
     env: &mut HashMap<Name, Expr>,
 ) -> Expr {
@@ -2934,17 +2889,17 @@ fn partition_spine(
         site,
     } = expr;
     match node {
-        TypedExprNode::ExprStmt { expr: effect, body } if matches!(&effect.node, TypedExprNode::MutWrite { place: Place { root: name, .. }, .. } if !txn_mut_vars.contains(name)) =>
+        TypedExprNode::ExprStmt { expr: effect, body } if matches!(&effect.node, TypedExprNode::MutWrite { place: Place { root: name, .. }, .. } if !root_cells.contains(name)) =>
         {
             lifted.push(Subst::discharge_env_in_place(
                 *effect,
                 env,
                 crate::ccl::Ids::Fresh,
             ));
-            partition_spine(*body, txn_mut_vars, lifted, env)
+            partition_spine(*body, root_cells, lifted, env)
         }
         TypedExprNode::ExprStmt { expr: effect, body } => {
-            let body = partition_spine(*body, txn_mut_vars, lifted, env);
+            let body = partition_spine(*body, root_cells, lifted, env);
             Expr {
                 node: TypedExprNode::ExprStmt {
                     expr: effect,
@@ -2974,7 +2929,7 @@ fn partition_spine(
                     crate::ccl::Ids::Fresh,
                 ),
             );
-            let body = partition_spine(*body, txn_mut_vars, lifted, env);
+            let body = partition_spine(*body, root_cells, lifted, env);
             // A binding the remainder does not name is one the lift took the last
             // consumer of. Dropping it is what keeps the remainder's reads the
             // block's reads. A type naming it counts: a filter reading a mutable
@@ -3027,7 +2982,7 @@ fn prepend_effects(effects: Vec<Expr>, rest: Expr) -> Expr {
 }
 
 /// Reject an **induction-only transaction**: a `with begin():` block that writes
-/// an induction accumulator (`Mut(…)`, non-`Txn`) but no transactional mutable variable.
+/// an induction accumulator (`Mut(…)`, non-`Txn`) but no root cell.
 ///
 /// Such a block provides no atomicity — its only effect is an induction write
 /// that would be lifted onto the enclosing loop anyway (see [`partition_block`]),
@@ -3038,11 +2993,11 @@ fn prepend_effects(effects: Vec<Expr>, rest: Expr) -> Expr {
 /// caught here, on the inlined, typed tree.
 pub fn check_no_induction_only_transactions(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     if let TypedExprNode::Begin { body, .. } = &expr.node
-        && !writes_any(body, txn_mut_vars)
-        && let Some(name) = first_non_txn_write(body, txn_mut_vars)
+        && !writes_any(body, root_cells)
+        && let Some(name) = first_non_txn_write(body, root_cells)
     {
         // `name` is any non-transactional `MutWrite` target — an induction
         // accumulator, or a plain non-`Mut` binding (itself a type error caught
@@ -3050,10 +3005,10 @@ pub fn check_no_induction_only_transactions(
         // mutable variable, so keep the message neutral on which it is.
         return Err(Located::new(
             format!(
-                "`{name}` is written inside a `with begin():` block that commits no transactional \
-             mutable variable, so the block provides no atomicity. If `{name}` is an induction \
+                "`{name}` is written inside a `with begin():` block that commits no root \
+             cell, so the block provides no atomicity. If `{name}` is an induction \
              accumulator, move its write outside the block; if it should be a transactional \
-             mutable variable, declare it `Mut(…, Txn)` and write it alongside a mutable variable in the block"
+             cell, declare it `Cell(V)` and write it alongside a cell in the block"
             ),
             expr.node_id(),
         ));
@@ -3061,7 +3016,7 @@ pub fn check_no_induction_only_transactions(
     let mut result = Ok(());
     expr.walk_children(|c| {
         if result.is_ok() {
-            result = check_no_induction_only_transactions(c, txn_mut_vars);
+            result = check_no_induction_only_transactions(c, root_cells);
         }
     });
     result
@@ -3069,28 +3024,28 @@ pub fn check_no_induction_only_transactions(
 
 /// Reject a **guarded** induction write inside a `with begin():` block —
 /// `mutable variable := …; if p: cnt += 1`, where `cnt` is an induction accumulator, not a
-/// transactional mutable variable.
+/// root cell.
 ///
 /// [`partition_spine`] lifts only *top-level spine* induction writes out onto the
 /// enclosing loop; a write nested inside a statement-`Case` (an `if`) stays in the
 /// block. There, the writer walk has no `write_key` for it (`allowed_writes` holds
-/// only the transactional mutable variables), so its value would be folded into the env and
+/// only the root cells), so its value would be folded into the env and
 /// **silently dropped** from the decision record — the worst failure for a DB
 /// substrate, and one a `debug_assert` alone would let through in release. Catch
 /// it here as a user-facing error before the phase runs.
 pub fn check_no_guarded_induction_write_in_block(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     if let TypedExprNode::Begin { body, .. } = &expr.node
-        && let Some(name) = guarded_non_txn_write(body, txn_mut_vars, false)
+        && let Some(name) = guarded_non_txn_write(body, root_cells, false)
     {
         return Err(Located::new(
             format!(
                 "`{name}` is written under an `if` or a `match` arm inside a `with begin():` \
              block. A branch-guarded induction write in a transaction block is not supported \
              — move the write outside the block, or (if it should be shared across the \
-             transaction) declare it `Mut(…, Txn)` and write it directly, not under a branch"
+             transaction) declare it `Cell(V)` and write it directly, not under a branch"
             ),
             expr.node_id(),
         ));
@@ -3098,7 +3053,7 @@ pub fn check_no_guarded_induction_write_in_block(
     let mut result = Ok(());
     expr.walk_children(|c| {
         if result.is_ok() {
-            result = check_no_guarded_induction_write_in_block(c, txn_mut_vars);
+            result = check_no_guarded_induction_write_in_block(c, root_cells);
         }
     });
     result
@@ -3124,10 +3079,10 @@ pub fn check_no_guarded_induction_write_in_block(
 /// reads is already on the far side of it.
 pub fn check_no_induction_write_reading_past_a_write(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
     if let TypedExprNode::Begin { body, .. } = &expr.node
-        && let Some(var) = induction_write_reading_past_a_write(body, txn_mut_vars)
+        && let Some(var) = induction_write_reading_past_a_write(body, root_cells)
     {
         return Err(Located::new(
             format!(
@@ -3143,7 +3098,7 @@ pub fn check_no_induction_write_reading_past_a_write(
     let mut result = Ok(());
     expr.walk_children(|c| {
         if result.is_ok() {
-            result = check_no_induction_write_reading_past_a_write(c, txn_mut_vars);
+            result = check_no_induction_write_reading_past_a_write(c, root_cells);
         }
     });
     result
@@ -3158,10 +3113,7 @@ pub fn check_no_induction_write_reading_past_a_write(
 /// is invalidated too: discharge inlines the invalidated read into the new
 /// definiens. An induction write reading an invalidated binding is the rejected
 /// shape.
-fn induction_write_reading_past_a_write(
-    block: &Expr,
-    txn_mut_vars: &HashSet<Name>,
-) -> Option<Name> {
+fn induction_write_reading_past_a_write(block: &Expr, root_cells: &HashSet<Name>) -> Option<Name> {
     // Binder ⟼ the names its discharged definiens reads, so a write's target can be
     // matched against every binding it invalidates.
     let mut reads: HashMap<Name, HashSet<Name>> = HashMap::new();
@@ -3194,7 +3146,7 @@ fn induction_write_reading_past_a_write(
             }
             TypedExprNode::ExprStmt { expr: effect, body } => {
                 if let TypedExprNode::MutWrite { place, value } = &effect.node
-                    && !txn_mut_vars.contains(&place.root)
+                    && !root_cells.contains(&place.root)
                 {
                     let mut free = free_names_in_value(value);
                     for key in place.indices() {
@@ -3463,10 +3415,10 @@ fn check_store_acyclicity(
         if let Some(j) = clash(&awaited_in(&key_init[k].init, &marked), store_of(k)) {
             return Err(Located::new(
                 format!(
-                    "the seed of transactional mutable variable `{}` depends on `await_final({})`, and the \
+                    "the seed of root cell `{}` depends on `await_final({})`, and the \
                  two share a commit store — `{}`'s value at commit tick 0 would await that \
                  store's own completion. (An induction accumulator may be seeded from an await: \
-                 it is a different recurrence. Two transactional mutable variables land in one store \
+                 it is a different recurrence. Two root cells land in one store \
                  only when some `with begin():` block mentions them together.)",
                     k.base(),
                     j.base(),
@@ -3488,8 +3440,8 @@ fn check_store_acyclicity(
                     format!(
                         "a `with begin():` block's {what} depends on `await_final({0})`, and the \
                      block commits into `{0}`'s own store — one store is one recurrence, so a \
-                     value read out of it cannot feed a writer back into it. (Two transactional \
-                     mutable variables land in one store only when some `with begin():` block \
+                     value read out of it cannot feed a writer back into it. (Two root \
+                     cells land in one store only when some `with begin():` block \
                      mentions them together, reads included.)",
                         k.base()
                     ),
@@ -3564,16 +3516,12 @@ fn contains_await_final(e: &Expr) -> bool {
 /// (an `if` or `match` arm) within `block` — a guarded induction write. `in_case`
 /// marks whether the walk is currently under such an arm; a guard is
 /// spine-evaluated, so only arm *bodies* set it.
-fn guarded_non_txn_write(
-    block: &Expr,
-    txn_mut_vars: &HashSet<Name>,
-    in_case: bool,
-) -> Option<Name> {
+fn guarded_non_txn_write(block: &Expr, root_cells: &HashSet<Name>, in_case: bool) -> Option<Name> {
     match &block.node {
         TypedExprNode::MutWrite {
             place: Place { root: name, .. },
             ..
-        } if in_case && !txn_mut_vars.contains(name) => {
+        } if in_case && !root_cells.contains(name) => {
             return Some(name.clone());
         }
         // Both `Case` forms: an `if` arm and a `match` arm are equally
@@ -3581,7 +3529,7 @@ fn guarded_non_txn_write(
         // has to recognize the tag form as it stands.
         TypedExprNode::Case { branches, .. } => {
             for b in branches {
-                if let Some(n) = guarded_non_txn_write(&b.body, txn_mut_vars, true) {
+                if let Some(n) = guarded_non_txn_write(&b.body, root_cells, true) {
                     return Some(n);
                 }
             }
@@ -3592,48 +3540,48 @@ fn guarded_non_txn_write(
     let mut found = None;
     block.walk_children(|c| {
         if found.is_none() {
-            found = guarded_non_txn_write(c, txn_mut_vars, in_case);
+            found = guarded_non_txn_write(c, root_cells, in_case);
         }
     });
     found
 }
 
-/// The first `MutWrite` target in a block that is *not* a transactional mutable variable,
+/// The first `MutWrite` target in a block that is *not* a root cell,
 /// in first-occurrence order — the induction accumulator to name in the error above.
-fn first_non_txn_write(block: &Expr, txn_mut_vars: &HashSet<Name>) -> Option<Name> {
+fn first_non_txn_write(block: &Expr, root_cells: &HashSet<Name>) -> Option<Name> {
     if let TypedExprNode::MutWrite {
         place: Place { root: name, .. },
         ..
     } = &block.node
-        && !txn_mut_vars.contains(name)
+        && !root_cells.contains(name)
     {
         return Some(name.clone());
     }
     let mut found = None;
     block.walk_children(|c| {
         if found.is_none() {
-            found = first_non_txn_write(c, txn_mut_vars);
+            found = first_non_txn_write(c, root_cells);
         }
     });
     found
 }
 
-/// Each of `txn_mut_vars` in the order `expr` declares them.
-fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
-    fn go(e: &Expr, txn_mut_vars: &HashSet<Name>, out: &mut Vec<Name>) {
+/// Each of `root_cells` in the order `expr` declares them.
+fn declaration_order(expr: &Expr, root_cells: &HashSet<Name>) -> Vec<Name> {
+    fn go(e: &Expr, root_cells: &HashSet<Name>, out: &mut Vec<Name>) {
         if let TypedExprNode::MutDecl { binding, .. } = &e.node
-            && txn_mut_vars.contains(&binding.name)
+            && root_cells.contains(&binding.name)
         {
             out.push(binding.name.clone());
         }
-        e.walk_children(|c| go(c, txn_mut_vars, out));
+        e.walk_children(|c| go(c, root_cells, out));
     }
     let mut out = Vec::new();
-    go(expr, txn_mut_vars, &mut out);
+    go(expr, root_cells, &mut out);
     out
 }
 
-/// The keys a block reads and writes: each of `txn_mut_vars` whose read or write `footprint`,
+/// The keys a block reads and writes: each of `root_cells` whose read or write `footprint`,
 /// the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"),
 /// each in name order until `run` orders them as declared. A top in it holds every key it holds
 /// of its family, `WriteTxn(*)` every key and `WriteTxn(inv::*)` each of `inv`'s.
@@ -3647,7 +3595,7 @@ fn declaration_order(expr: &Expr, txn_mut_vars: &HashSet<Name>) -> Vec<Name> {
 fn block_keys(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> (Vec<Name>, Vec<Name>) {
     use crate::ccl::capabilities::{Capability, Effect, Requirement};
     let set = footprint.set();
@@ -3657,7 +3605,7 @@ fn block_keys(
          block its use's effects: {}",
         crate::ccl::capabilities::clauses(&mut Closed::default(), Vec::new(), footprint)
     );
-    let mut keys: Vec<&Name> = txn_mut_vars.iter().collect();
+    let mut keys: Vec<&Name> = root_cells.iter().collect();
     keys.sort();
     let writes: Vec<Name> = keys
         .iter()
@@ -3684,14 +3632,14 @@ fn block_keys(
 }
 
 /// Whether a `with begin():` block, `block` under the type that states `footprint`, reads or
-/// writes a transactional variable, which makes it a site of its store, a block that only reads
+/// writes a root cell, which makes it a site of its store, a block that only reads
 /// included. A block reads and writes what its type states it does ([`block_keys`]).
 fn is_site(
     footprint: &crate::ccl::capabilities::Capabilities,
     block: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
 ) -> bool {
-    let (reads, writes) = block_keys(footprint, block, txn_mut_vars);
+    let (reads, writes) = block_keys(footprint, block, root_cells);
     !reads.is_empty() || !writes.is_empty()
 }
 
@@ -3830,7 +3778,7 @@ fn build_writer(
     // writes) — the path-scoped deny semantics.
     //
     // The legal `MutWrite` targets inside this block: exactly the site's write
-    // keys (transactional mutable variables `block_keys` gave the sites), the only
+    // keys (root cells `block_keys` gave the sites), the only
     // ones the decision's write set holds.
     let allowed_writes: HashSet<Name> = site.write_keys.iter().cloned().collect();
     let writes = site
@@ -4544,7 +4492,7 @@ impl StorePlan {
                 .any(|(b, _)| is_free_in_value(&b.name, e))
     }
 
-    /// Assert that `body` reads no key of this store. Every read of a transactional variable
+    /// Assert that `body` reads no key of this store. Every read of a root cell
     /// sits in a block, and every block that reads one is a site of its store, so the code
     /// around the store reads a key only through `await_final`, which
     /// [`resolve_await_finals`] has already made a read of the history binding.
@@ -4614,7 +4562,7 @@ impl StorePlan {
 ///
 /// **Where a store goes.** A store's letrec must sit *below* everything its bindings
 /// need — a writer's iteration source, chiefly — and *above* everything that reads its
-/// keys. Variable-key declarations (`let x: Mut(_, Txn) = init`, always top-level) are
+/// keys. Cell declarations (`x: Cell(V) := init`, always top-level) are
 /// dropped on the way past: their seeds ride `key_init` and are consumed by the history
 /// bindings, and each key is re-bound by [`StorePlan::reads`] inside its own store. The
 /// lower bound is what fixes a key declared *above* a writer's source binding (`pool:
@@ -5122,7 +5070,7 @@ mod tests {
         );
     }
 
-    /// The typed direct-mirror tree for `pool: Mut(Int, Txn) = 100; for r in
+    /// The typed direct-mirror tree for `pool: Cell(Int) := 100; for r in
     /// [10]: with begin(): pool = pool - r` as lowering + inference leave it:
     /// `let pool = 100 in ExprStmt(For{r, [10], ExprStmt(Begin{pool := pool - r;
     /// unit}, unit)}, unit)` — the `with begin():` block is a `Begin` marker on
@@ -5192,9 +5140,10 @@ mod tests {
         let mut init = Expr::new(TypedExprNode::Lit(Lit::Int(100)));
         init.ty = int;
         // The mutable variable introduction is a `MutDecl`, not a `let`: that is what makes
-        // it findable as a declaration (`collect_txn_mut_vars`, `collect_key_inits`)
+        // it findable as a declaration (`place::root_cells`, `collect_key_inits`)
         // without asking whether a `let` happens to carry a `Mut` annotation.
-        let mut tree = Expr::mut_decl(
+        let mut tree = Expr::storage_decl(
+            crate::ccl::StorageKind::Cell,
             pool.clone(),
             Occurrence::mint(),
             Type::mutable(Type::Txn, Type::Base(BaseType::Int)),

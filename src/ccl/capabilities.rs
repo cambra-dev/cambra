@@ -398,7 +398,7 @@ impl Requirement {
         Requirement::of(Trait::observe_world(), Vec::new())
     }
 
-    /// The history of the transactional variable `x` binds, which the run supplies and a read
+    /// The history of the root cell `x` binds, which the run supplies and a read
     /// of it reads.
     pub fn read_txn(x: Name) -> Requirement {
         Requirement::of(Trait::read_txn(), vec![x])
@@ -457,7 +457,7 @@ impl Ord for Requirement {
 pub enum Effect {
     /// A write to the induction variable the name binds.
     Write(Name),
-    /// A write to the transactional variable the name binds, which belongs to the run, so no
+    /// A write to the root cell the name binds, which belongs to the run, so no
     /// scope discharges it (`docs/chl-spec.md`, "Discharging requirements and effects").
     WriteTxn(Name),
     /// A contribution to the feed the name binds.
@@ -1390,9 +1390,9 @@ pub enum Family {
     Read,
     /// `Write(x)` for every induction variable `x`.
     Write,
-    /// `ReadTxn(x)` for every transactional variable `x`.
+    /// `ReadTxn(x)` for every root cell `x`.
     ReadTxn,
-    /// `WriteTxn(x)` for every transactional variable `x`.
+    /// `WriteTxn(x)` for every root cell `x`.
     WriteTxn,
     /// `Append(f)` for every feed `f`.
     Append,
@@ -1465,11 +1465,11 @@ impl fmt::Display for Family {
 }
 
 /// The run whose transactional state a top of `ReadTxn` or `WriteTxn` holds, `inv` in
-/// `WriteTxn(inv::*)`: every transactional variable of the run and of the runs it declares
+/// `WriteTxn(inv::*)`: every root cell of the run and of the runs it declares
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
-    /// A run, by its home. A shared import holds no transactional variable.
+    /// A run, by its home. A shared import holds no root cell.
     Home(Home),
     /// The run a qualifier of the module being lowered reaches, a run it declares or a
     /// Module-typed parameter, until creating a run of the module puts that run's home in its
@@ -1492,7 +1492,7 @@ impl Owner {
         }
     }
 
-    /// Whether `x`, a transactional variable, is this run's or one it declares.
+    /// Whether `x`, a root cell, is this run's or one it declares.
     fn holds_variable(&self, x: &Name) -> bool {
         match (self, x.home()) {
             (Owner::Home(Home::Run(outer)), Some(Home::Run(inner))) => inner.is_within(outer),
@@ -4485,7 +4485,7 @@ mod tests {
         assert!(!context.holds(solver, &write("x")));
     }
 
-    /// A run's top, `WriteTxn(h::*)`, holds a write to each transactional variable of the run
+    /// A run's top, `WriteTxn(h::*)`, holds a write to each root cell of the run
     /// and of the runs it declares, and no other: the global top holds it, and two runs' tops
     /// meet only where one run is within the other.
     #[test]

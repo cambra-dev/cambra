@@ -800,7 +800,7 @@ fn signature_types(
     Ok((inputs, output))
 }
 
-/// A parameter's type in a trait's signature. `Mut(V)`, `Mut(V, Txn)` and `Feed(V)` state a
+/// A parameter's type in a trait's signature. `Mut(V)` and `Feed(V)` state a
 /// borrowed parameter, as they do on a `def`'s: the caller lends its place as the argument, and
 /// the function writes it (`docs/chl-spec.md`, "Declaring a trait").
 fn signature_input(
@@ -817,12 +817,8 @@ fn parameter_type(
     ctx: &mut LoweringContext,
     lower: impl FnOnce(&Spanned<ChlExpr>, &mut LoweringContext) -> Result<Type, LoweringError>,
 ) -> Result<Type, LoweringError> {
-    if let Some(parts) = mut_annotation_parts(annotation, ctx) {
-        let (value, transactional) = parts?;
-        return Ok(Type::mutable(
-            if transactional { Type::Txn } else { Type::Hole },
-            value,
-        ));
+    if let Some(value) = mut_annotation_value(annotation, ctx) {
+        return Ok(Type::mutable(Type::Hole, value?));
     }
     if matches!(&annotation.node, ChlExpr::Call { func, .. }
         if matches!(&func.node, ChlExpr::Name(head) if head == "Feed"))
@@ -1974,9 +1970,9 @@ fn lower_instance_def(
             None => {
                 let alias = signature_alias(i);
                 // A borrowed parameter is recognized by its written annotation
-                // (`Mut(V, Txn)`, `Feed(V)`), so the instance's parameter states the
+                // (`Mut(V)`, `Feed(V)`), so the instance's parameter states the
                 // signature's history type that way, over an alias of its value type.
-                let ty = if let Some((domain, value, kind)) = stated.history_parts() {
+                let ty = if let Some((_, value, kind)) = stated.history_parts() {
                     ctx.declare_type_throughout(
                         alias.as_str(),
                         None,
@@ -1986,9 +1982,6 @@ fn lower_instance_def(
                     let name = |n: &str| Spanned::new(at, ChlExpr::Name(n.into()));
                     let (head, args) = match kind {
                         crate::ccl::ty::HistoryKind::Append => ("Feed", vec![name(alias.as_str())]),
-                        _ if matches!(domain, Type::Txn) => {
-                            ("Mut", vec![name(alias.as_str()), name("Txn")])
-                        }
                         _ => ("Mut", vec![name(alias.as_str())]),
                     };
                     Spanned::new(

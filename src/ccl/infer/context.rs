@@ -168,6 +168,7 @@ pub(super) struct InferCtx {
     /// emitted; which capability variables a capability reaches is decided by their telescopes
     /// ([`CapabilityVar::in_scope`]).
     places: HashMap<Name, PlaceBinding>,
+    root_cells: HashSet<Name>,
     /// Each statement emitted, with the variable collecting what it causes and the one of
     /// the body it stands in.
     capability_statements: Vec<(NodeId, Rc<CapabilityVar>, Option<CapabilityVarId>)>,
@@ -486,7 +487,7 @@ struct CapabilityFrame {
 /// Where emission bound a mutable variable or a feed ([`InferCtx::places`]).
 #[derive(Debug, Clone)]
 struct PlaceBinding {
-    /// A transactional mutable variable, or a parameter passed one: reading or writing it
+    /// A root cell, or a parameter passed one: reading or writing it
     /// requires `Transaction`, and its capabilities are `ReadTxn` and `WriteTxn`.
     transactional: bool,
     /// A feed, which a clause names in `Append(f)`; every other binder here is a mutable
@@ -1002,6 +1003,7 @@ impl InferCtx {
             written_type_predicates: 0,
             predicate_root_next: false,
             places: HashMap::new(),
+            root_cells: HashSet::new(),
             capability_statements: Vec::new(),
             effect_loops: Vec::new(),
             ordered_loops: Vec::new(),
@@ -1190,19 +1192,18 @@ impl InferCtx {
             .expect("the top level's frame stays open through emission")
     }
 
-    /// Enter into the root scope each transactional variable `tree`'s top level declares, whose history no scope ends (`docs/chl-spec.md`,
+    /// Enter into the root scope each root cell `tree`'s top level declares, whose history no scope ends (`docs/chl-spec.md`,
     /// "Discharging requirements and effects"). Every telescope of the run extends the root
     /// scope, so a capability naming one enters every capability variable. Run before
-    /// anything is minted. Lowering refuses a transactional variable declared anywhere but on
+    /// anything is minted. Lowering refuses a cell declared anywhere but on
     /// the top-level chain, and a public member is bound on it.
     pub(super) fn enter_run_owned(&mut self, tree: &Expr) {
+        self.root_cells = crate::ccl::place::root_cells(tree);
         for statement in tree.chain_statements() {
             let owned = match &statement.node {
-                TypedExprNode::MutDecl { binding, .. } => binding
-                    .ty
-                    .history_parts()
-                    .is_some_and(|(domain, _, _)| matches!(domain, Type::Txn))
-                    .then_some(&binding.name),
+                TypedExprNode::MutDecl {
+                    binding, storage, ..
+                } if storage.is_cell() => Some(&binding.name),
                 _ => None,
             };
             if let Some(name) = owned {
@@ -1325,18 +1326,22 @@ impl InferCtx {
     /// Record where `name` is bound, at the innermost function body, when `ty` is a
     /// mutable variable's or a feed's. `declares` is false for a parameter, whose history
     /// is its argument's.
-    fn bind_capability_name(&mut self, name: &Name, ty: &Type, declares: bool) {
-        if let Some((domain, _, history_kind)) = ty.history_parts() {
-            let transactional = matches!(history_kind, crate::ccl::ty::HistoryKind::Overwrite)
-                && matches!(domain, Type::Txn);
+    fn bind_capability_name(
+        &mut self,
+        name: &Name,
+        ty: &Type,
+        declares: bool,
+        storage: Option<crate::ccl::StorageKind>,
+    ) {
+        if let Some((_, _, history_kind)) = ty.history_parts() {
+            let run_owned = storage.is_some_and(crate::ccl::StorageKind::is_cell);
             let top_level = self.at_top_level();
             debug_assert!(
-                !(declares && transactional) || top_level,
-                "lowering refuses `{name}`, a transactional variable declared below a module's \
+                !run_owned || top_level,
+                "lowering refuses `{name}`, a cell declared below a module's \
                  top level"
             );
-            // The root scope binds each run-owned transactional variable before emission.
-            let run_owned = declares && transactional;
+            // The root scope binds each run-owned cell before emission.
             assert!(
                 !run_owned || self.capability_frames[0].outer.contains(name),
                 "`{name}` is run-owned, so the root scope binds it before emission"
@@ -1350,8 +1355,7 @@ impl InferCtx {
                     .declares;
                 match history_kind {
                     crate::ccl::ty::HistoryKind::Append => declared.feed = true,
-                    _ if !transactional => declared.variable = true,
-                    _ => {}
+                    crate::ccl::ty::HistoryKind::Overwrite => declared.variable = true,
                 }
             }
             let outlived_by = if run_owned {
@@ -1364,13 +1368,13 @@ impl InferCtx {
             self.places.insert(
                 name.clone(),
                 PlaceBinding {
-                    transactional,
+                    transactional: run_owned,
                     feed: matches!(history_kind, crate::ccl::ty::HistoryKind::Append),
                     outlived_by,
                 },
             );
             // Declaring transactional state writes it; its capability outlives this scope.
-            if declares && transactional {
+            if run_owned {
                 self.record_capability(Capability::Causes(Effect::Write(name.clone())));
             }
         }
@@ -3248,7 +3252,7 @@ impl InferCtx {
                 poisoned: false,
             },
         );
-        self.bind_capability_name(name, ty, false);
+        self.bind_capability_name(name, ty, false, None);
         let r = self.under_binder(name, f);
         self.scopes.pop_scope();
         self.scope_exits.get_mut(name).and_then(Vec::pop);
@@ -4036,6 +4040,10 @@ impl Typing for InferCtx {
         self.scopes.lookup(name).is_some()
     }
 
+    fn is_root_cell(&self, name: &Name) -> bool {
+        self.root_cells.contains(name)
+    }
+
     fn binds_place(&self, name: &Name) -> bool {
         self.places.contains_key(name)
     }
@@ -4512,7 +4520,7 @@ impl Typing for InferCtx {
         // naming a variable the body binds, its parameters' included, enters it
         // ([`CapabilityVar::in_scope`]). So does what its parameters' refinement predicates
         // require, since each call supplies what the parameter types read: a version for a
-        // transactional variable, a position for an induction variable. A body or a predicate
+        // root cell, a position for an induction variable. A body or a predicate
         // nothing reaches holds no variable, and adds nothing to the function's.
         let frame = self
             .node_capabilities
@@ -4688,7 +4696,7 @@ impl Typing for InferCtx {
         node.record(&mut self.solver, capability);
     }
 
-    fn record_transactional_access(&mut self, name: &Name) {
+    fn record_cell_access(&mut self, name: &Name) {
         if self.places.get(name).is_some_and(|b| b.transactional) {
             self.record_capability(Capability::Requires(Requirement::transaction()));
         }
@@ -4706,11 +4714,11 @@ impl Typing for InferCtx {
         let Some(place) = self.places.get(name) else {
             return;
         };
-        // A written type's predicate reading a transactional variable makes the type one per
+        // A written type's predicate reading a root cell makes the type one per
         // version, which needs a transaction to supply it and grants no access to the variable
         // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
         let version_only = place.transactional && self.written_type_predicates > 0;
-        self.record_transactional_access(name);
+        self.record_cell_access(name);
         if !version_only {
             self.record_capability(Capability::Requires(Requirement::read(name.clone())));
         }
@@ -4920,8 +4928,13 @@ impl Typing for InferCtx {
         }
     }
 
-    fn declare_mutable(&mut self, name: &Name, ty: &Type) {
-        self.bind_capability_name(name, ty, true);
+    fn declare_mutable(
+        &mut self,
+        name: &Name,
+        ty: &Type,
+        storage: Option<crate::ccl::StorageKind>,
+    ) {
+        self.bind_capability_name(name, ty, true, storage);
     }
 
     fn transaction_body<R>(&mut self, valued: bool, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -5103,7 +5116,7 @@ impl Typing for InferCtx {
         self.scopes.push_scope();
         self.scopes.bind(binding.name.clone(), entry);
         if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
-            self.bind_capability_name(&binding.name, &binding.ty, false);
+            self.bind_capability_name(&binding.name, &binding.ty, false, None);
         }
         let r = self.under_binder(&binding.name, f);
         self.scopes.pop_scope();

@@ -743,8 +743,8 @@ pub enum Builtin {
     /// lives in the commit-record binding, not in the oracle.
     BeginTxn,
 
-    /// `await_final : Mut(𝑉, Txn) ⇒ 𝑉` — the **terminal read** of a transactional
-    /// mutable variable: its final committed value, once the whole commit history is
+    /// `await_final : Mut(𝑉, Txn) ⇒ 𝑉` — the **terminal read** of a root
+    /// cell: its final committed value, once the whole commit history is
     /// complete. Applied to the mutable variable's *place* (`x ▷ await_final`), which is
     /// why its domain is a `Mut` and not a `𝑉`: `await_final` reduces the history rather than
     /// consuming one sampled value, so the operand is a place position like a

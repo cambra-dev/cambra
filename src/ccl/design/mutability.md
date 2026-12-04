@@ -104,7 +104,7 @@ kinds of variable:
 - An **induction variable** has exactly one writer (its loop), and its domain is that writer's
   domain. Its history binding is directly the recurrence:
   `cnt = λ 𝑟 → get_prev_seq(cnt, 𝑟, init) + 1`.
-- A **transactional variable**'s domain (`Txn`) is no writer's domain — writers iterate
+- A **root cell**'s domain (`Txn`) is no writer's domain — writers iterate
   request streams, and an oracle assigns each transaction a commit time. So its history is defined
   *indirectly*, through **commit records**: each writing site produces one `{time, write}` record
   per iteration, and the variable's history searches those records by time. The commit-time oracle
@@ -187,9 +187,10 @@ spells it: a binding on a writer's spine is an operator in the graph, and the ph
 a read by its term. Every use of such a binder precedes the write that ended the segment, which is
 what makes the substitution sound; `inline` moves uses, so it runs after.
 
-Captured induction Mut writers are rejected after inference (`captured_induction_writes`), including
-writers capturing borrowed parameters: their writes would lack positions in the caller's history.
-Transactional state, currently spelled `Mut(V, Txn)`, supports captured writers because commit time
+Captured Mut writers are rejected after inference (`captured_mut_writes`), including writers
+capturing ordinary borrowed parameters even when the loan is made from a cell. Contributions
+through a Mut must be marked within its scope.
+Root cells, declared with `Cell(V)`, support captured writers because commit time
 orders its writes. Deferred writers may capture a Feed within its declaring scope because their
 contributions need no source ordering.
 
@@ -260,7 +261,7 @@ everything below is how that contract is met.
 Two surface facts are load-bearing for the realization and worth restating here:
 
 - **`:=` introduces and writes; `Txn` is never inferred.** A mutable variable is made by the `:=`
-  operator, not the annotation; a transactional mutable variable must be spelled `x: Mut(𝑉, Txn) := …`
+  operator, not the annotation; a cell is declared as `x: Cell(𝑉) := …`
   (`Txn` never arises by inference). Type application is parenthesised at both the surface and the
   CCL `Display` level, so `Mut(𝑉, 𝐷)` renders the same way throughout this document and in the
   language.
@@ -298,17 +299,22 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
 - `For { position, target, iter, body }` — every statement `for` loop, generator / side-effecting /
   mutation alike (comprehensions keep their expression lowering). Lowering does not distinguish
   the loop kinds — that classification is the phase's, post-inference (see
-  [Mutability is the type](#mutability-is-the-type-no-lowering-registry)). Value `Unit`;
+  [Mutability is the type](#mutable-declarations-and-writes)). Value `Unit`;
   `iter : (𝑟 : 𝐼) ⤇ 𝑇(𝑟)`, with `position : 𝐼` and `target : 𝑇(position)` bound in `body`. The
   recurrence `mut_elim` builds binds the loop's position as its own.
-- `MutDecl { binding, init, body }` — one mutable variable **introduction** (`x := init`),
+- `MutDecl { storage, binding, init, body }` — one mutable variable **introduction** (`x := init`),
   binding `x` as a mutable variable over `body`. The declaring half of `:=`, paired with
   `MutWrite` for its writing half; before it existed the introduction was a `Let`
   carrying a `Mut` annotation, and every pass that had to recognize one consulted
   that annotation as a proxy for the declaration. It is the only node that binds
   a mutable variable (a borrowed `Mut` parameter aside), which is what makes
   "is this binder mutable?" a question about the node rather than about a type that
-  happened to survive inference.
+  happened to survive inference. `storage` names the declared storage class, local
+  induction or run-owned cell, independently of the history domain. `Cell(V)`
+  declares default-realm storage; its content is lent by the ordinary `&place`
+  construct inside a transaction. The loan has the ordinary `Mut(V)` type with a Unit
+  carrier domain, not the cell's commit domain. `Place::root_ty` retains the root's storage
+  type for substitution. A loan requires `Transaction`. The transaction phase collects cells by their declaration kind.
 - `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type
   `Mut(𝑉, 𝐷)`. Inference walks the path in `𝑉` and checks the contribution against the selected
   type. A product field uses the product's field type. A terminal map index checks the declared
@@ -340,17 +346,13 @@ no pass executes, eliminated wholesale by mut_elim + channelize. The purity inva
 ([src/ccl/CLAUDE.md](../CLAUDE.md)) holds the same way it does for `Defer` — the phase asserts no
 residue, and planning/op-conversion never see them.
 
-### Mutability is the type (no lowering registry)
+### Mutable declarations and writes
 
-A mutable place has type `Type::History { history_kind: Overwrite }`, displayed `Mut(𝑉, 𝐷)`.
-Lowering keeps no mutable-variable registry. It records declarations, writes and borrowed parameters;
-inference checks these markers against their place types.
-
-Scope distinguishes a declaration from a write: `x := e` where `x` is out of scope is an
-introduction — a `MutDecl` binding `x` at `Mut(𝑉, 𝐷)` (`𝐷 = Txn` iff annotated `Mut(𝑉, Txn)`, else a
-`Hole` the phase resolves). `x := e` / `x += e` where `x` is in scope is a write — a bare
-`MutWrite(x, e)`. The choice is membership in the ambient scope set (which lowering already threads
-for other reasons); it consults no mutability record.
+A mutable place has an internal `Type::History { history_kind: Overwrite }`.
+A `MutDecl` for local storage has a domain inferred from the writing loop or statement spine.
+A cell declaration fixes its domain to the commit order. Lowering tracks root cell
+names to route writes and recognize `await_final`. Inference checks the place types
+of reads, writes and borrowed parameters.
 
 Lowering decides nothing about the loop: every `for` becomes a `For` marker (above), generator
 and mutating alike, because the classification needs a type that does not exist yet.
@@ -386,16 +388,7 @@ wrapper variant carried on the introduction's binding and on every reference to 
   (`def bump(c: Mut(Int)): c += 1`) and write *the caller's* variable. Because mut_elim
   runs after inlining, this needs no new machinery: beta-reduction substitutes the argument
   variable for the parameter, so the callee's `MutWrite`s land at the call site naming the actual
-  mutable variable — the same route by which `Feed`-parameter UDFs work. The cross-function transactional
-  writer falls out:
-
-  ```python
-  def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt: Int):
-      with begin():
-          src -= amt
-          dst += amt
-  ```
-
+  mutable variable.
 - **Mutability survives α-renaming structurally** — a type rides the binding through every rename.
 
 Typing:
@@ -418,8 +411,8 @@ Typing:
   argument does establish, but of the value it denotes rather than of the place.
 - A parameter `Mut(Int)` means `Mut(Int, _)`; the domain instantiates per call site through the
   let-generalization of UDF bindings. Whether a write site requires `Txn` is the phase's structural
-  check, post-inline — so one `bump` can serve an induction accumulator and a transactional
-  mutable variable.
+  check, post-inline — so one `bump` can serve an induction accumulator and a root
+  cell.
 
 #### A mutable collection's key set varies with the position
 
@@ -510,16 +503,18 @@ checks it on resolved types beside the rule that a place type nests in no other 
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the
 function's effect does not reach a target whose type was formed outside the written variable's
 scope. After
-inference, `check_places` classifies declaration and parameter binders with `Type::as_place`.
+inference, `check_places` classifies declarations by their storage kind and parameters by their
+place type, with regular mutable loans retaining their binding class even when lent a cell's
+content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-induction place it captures (`captured_induction_writes`). `unordered_accesses` refuses two parts of
-one statement that no rule orders when one writes a place the other uses (`docs/chl-spec.md`,
-"Ordering within a statement"). A statement's parts are the chain of A-normalization's bindings
-ahead of it, with a compound write's indices among them, and a part runs after the parts it
-names. A read binding is shared by the reads of a segment and may move ahead of a loop
-(`mut_read`), so the check counts a read at each use: beside the operands of the part it is an
-operand of, or within the part whose branch or body holds it. A compute function's latent capabilities
+Mut it captures (`captured_mut_writes`). `unordered_accesses` refuses two parts of one statement
+that no rule orders when one writes a place the other uses (`docs/chl-spec.md`, "Ordering within a
+statement"). A statement's parts are the chain of A-normalization's bindings ahead of it, with a
+compound write's indices among them, and a part runs after the parts it names. A read binding is
+shared by the reads of a segment and may move ahead of a loop (`mut_read`), so the check counts a
+read at each use: beside the operands of the part it is an operand of, or within the part whose
+branch or body holds it. A compute function's latent capabilities
 state its captured access; its own parameters and local places are bound in its body. A collection's
 capabilities record its construction and do not represent a later access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and
@@ -606,7 +601,7 @@ Symbolic rendering: `letrec 𝑏₁ = 𝑒₁; …; 𝑏ₙ = 𝑒ₙ in body`.
 | `begin_<site>` | `𝐼 ⇒ Txn` | the commit-time oracle for one `with begin():` site — where site `𝑠`'s iteration `𝑟` lands in the global commit order |
 | `final_or_default` | `(𝐷 ⤇ 𝑉, 𝑉) ⇒ 𝑉` | final value of a completed stream; the default if the domain is empty. Compiles to `ExtractFinal`. A mutable variable's final value is `final_read`, a different term |
 | `final_read` | `(𝐷 ⤇ 𝑉) ⇒ 𝑉` | a mutable variable's value where its writers finish, sampled from the settled store, and its seed where they wrote nothing. `mut_elim` mints it for a loop's trailing read and `transact_phase` for `await_final`; it compiles to `StoreFinalRead`, one per enclosing position for an inner loop's |
-| `await_final` | `Mut(𝑉, Txn) ⇒ 𝑉` | the terminal read of a transactional mutable variable — a surface marker `transact_phase` replaces with a `final_read` over the mutable variable's history binding, which compiles to `StoreFinalRead`. Its domain is the **handle**, not a value. See [`await_final`](#await_final) |
+| `await_final` | `Mut(𝑉, Txn) ⇒ 𝑉` | the terminal read of a root cell — a surface marker `transact_phase` replaces with a `final_read` over the mutable variable's history binding, which compiles to `StoreFinalRead`. Its domain is the **handle**, not a value. See [`await_final`](#await_final) |
 
 Lowering records each block's structure, and the transaction phase mints one `begin_<site>` per
 site. The opaque oracles have pairwise-disjoint ranges and preserve the program's causal
@@ -718,10 +713,10 @@ leaves nothing to lose — a generator body is `For` + `Feed` nodes against an i
 substituted wholesale.
 
 **A call in a `with begin():` block joins the block's transaction.** A function that reads or
-writes a transactional mutable variable outside a block of its own, the variable captured or a
-`Mut(_, Txn)` parameter, requires `Transaction`, which only a block's body supplies, so inference
+writes a cell outside a block of its own requires `Transaction`. A block's
+body supplies that requirement, so inference
 refuses a call of it that no block encloses (`InferError::TransactionOutsideBlock`). Lowering
-does not decide it: a `:=` to a captured transactional variable in a function body is a
+does not decide it: a `:=` to a captured root cell in a function body is a
 `MutWrite`, and a block holds call statements. Inlined, the call leaves the callee's body where
 the call stood, in a statement, a binding's definition, an operand or a guard's first condition,
 as a chain of bindings and statements ending in its value; a function passed to another and
@@ -1047,7 +1042,7 @@ The walk inlines five kinds of binding rather than keeping them:
 
 ## Worked example
 
-A transactional mutable variable and an induction counter shared across two HTTP endpoints:
+A root cell and an induction counter shared across two HTTP endpoints:
 
 ```python
 import std::http
@@ -1059,7 +1054,7 @@ get_reqs = get::requests
 incr_replies: Feed(http::Response)
 get_replies: Feed(http::Response)
 
-balance: Mut(Int, Txn) := 0
+balance: Cell(Int) := 0
 cnt: Mut(Int) := 0
 
 for req in incr_reqs:
@@ -1169,7 +1164,7 @@ this section states how the letrec model *delivers* them.
   advances per request even though its write sits inside the block (a mix the current lowering
   rejects — see the caveat there); only `Txn`-domain variables participate in the atomic commit. A
   program that needs the counter transactionally consistent with the mutable variable declares it
-  `Mut(Int, Txn)`.
+  `Cell(Int)`.
 - **Liveness.** Induction domains are finite or stream-complete; a `Txn` history completes when the
   writers of its key do. Only [`await_final`](#await_final) waits for that completion; every other
   read is a transaction's snapshot read.
@@ -1459,7 +1454,7 @@ An item's value is final at its commit
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
 `RekeySorted`).
 
-A block that mentions no transactional variable has nothing to commit: it is unwrapped to
+A block that mentions no root cell has nothing to commit: it is unwrapped to
 `let x = block in rest`.
 
 `strip` keys a block by the `For` around it, and a lambda's body runs once per application rather
@@ -1481,7 +1476,7 @@ state](#a-condition-the-channels-type-cannot-state)).
 
 ### A block in a branch
 
-A block that reads or writes a transactional variable, a site, in a branch of an `if` or a `match`
+A block that reads or writes a root cell, a site, in a branch of an `if` or a `match`
 runs at the positions of its loop where the branch's condition holds, or outside a loop at the
 singleton when it holds there. Exception elimination puts a block after a statement that may raise
 in the branch where nothing raised, so that block is one too. `transact_phase::strip` tracks the
@@ -1517,14 +1512,14 @@ gates the zipped source on it. A block in value position under such a condition 
 loop reads the values its store commits while the store reads the loop's accumulator
 (`refuse_valued_blocks_reading_their_loop`).
 
-A condition cannot read a transactional variable: a `Txn` variable is read only inside a `with
+A condition cannot read a root cell: a `Txn` variable is read only inside a `with
 begin():` block (the CHL spec, [reads](../../../docs/chl-spec.md#83-reads)). A check against a
 variable is written inside the block, where the snapshot it reads is the one the block commits on.
 
 `refuse_conditional_sites` refuses, before the phase and at the block:
 
 - A block under a condition that reads an induction accumulator of another loop or the value of a
-  block that mentions no transactional variable. No source the site could carry holds either; a
+  block that mentions no root cell. No source the site could carry holds either; a
   site's value is carried, as [A block reading another block's
   value](#a-block-reading-another-blocks-value) describes. The accumulator exception elimination gives a loop an exception escapes is one, and
   the refusal names the escaping exception rather than the accumulator.
@@ -1584,7 +1579,7 @@ the loop (`Name::exception_loop`), refused at the block as [A block in a
 branch](#a-block-in-a-branch) describes.
 
 Two shapes are refused at the block before the phase. An induction write in such a block is
-lifted onto the enclosing loop, and a block that mentions no transactional variable is unwrapped
+lifted onto the enclosing loop, and a block that mentions no root cell is unwrapped
 onto it, so their writes and outputs would stand whatever the block decides
 (`refuse_uncompiled_aborting_blocks`). Such a block in a branch is refused as [A block in a
 branch](#a-block-in-a-branch) describes.
@@ -1599,7 +1594,7 @@ the tile's keys rather than the domain. Typing a reply at its image, `{𝐼 | __
 
 ## `await_final`
 
-The **terminal read of a transactional mutable variable**. Surface, semantics, and the
+The **terminal read of a root cell**. Surface, semantics, and the
 unreferenceable-after rule are specified in the
 [CHL spec, "`await_final`"](../../../docs/chl-spec.md#86-await_final); in the [ordering
 model](../../../docs/chl-spec.md#85-ordering-and-concurrency) it is the commit-domain analog of
@@ -1645,7 +1640,7 @@ lowering resolves 𝑥 by name, as it does a write target, rather than through t
 which would make it a read requiring `Transaction` outside a block.
 
 **Four rules, in three places.** Two are order-independent and belong at lowering: the operand must
-be a `Mut(_, Txn)` mutable variable named bare, and the await may not sit inside a `with begin():`
+be a root cell named directly, and the await may not sit inside a `with begin():`
 block. The other two need the inlined tree in source order — lowering folds its statement chain
 right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only once inlined:
 

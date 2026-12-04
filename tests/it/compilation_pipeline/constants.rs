@@ -23,7 +23,7 @@ const SHOP: &str = indoc! {"
     pub type Tag = Int
     pub def Tag::rate(self) => Int:
         max_rate
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// [`SHOP`] without its state, so it is imported.
@@ -41,7 +41,7 @@ const MID: &str = indoc! {"
     const param r: Int
     run shop(max_rate=r + 1) as s
     pub t = s::Tag::new(1)
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A binding whose definition is built from literals, constants, operators and the fields of
@@ -619,7 +619,7 @@ const CALC: &str = indoc! {"
     const param d: Int
     pub q = 10 // d if d != 0 else 0
     pub big = d != 0 and 10 // d > 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A run's value decides a condition or a boolean operation, which leaves the other operand
@@ -652,7 +652,7 @@ const TIERS: &str = indoc! {"
     const param m: Int
     lim = 10 if m > 3 else 1
     pub type T = {Int where _ <= lim}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A declaration's refinement reads a ternary over a `const` parameter, which takes the arm
@@ -789,7 +789,7 @@ const ORDERS_RUN: &str = indoc! {"
         match o:
             case Order::placed(a):
                 a.extract()
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A type that reaches a `const` parameter through another type takes each run's value for

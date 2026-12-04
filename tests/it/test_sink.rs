@@ -295,7 +295,7 @@ fn test_sink_outside_the_top_level_is_rejected() {
     0
 "#})]
 #[case::with_block(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     for x in [1, 2]:
         with begin():
             out = test_sink()

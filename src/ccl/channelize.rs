@@ -1839,6 +1839,7 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
                 binding,
                 init: value,
                 body,
+                ..
             } => {
                 walk(value, out);
                 if holds_a_letrec(value) || reads_any(value, out) {

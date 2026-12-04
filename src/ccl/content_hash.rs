@@ -690,7 +690,15 @@ fn hash_payload<'a>(
                 hash_binding(b, env, wenv, free, fold, h);
             }
         }
-        N::Let { binding: b, .. } | N::MutDecl { binding: b, .. } | N::For { target: b, .. } => {
+        N::MutDecl {
+            binding: b,
+            storage,
+            ..
+        } => {
+            storage.hash(h);
+            hash_binding(b, env, wenv, free, fold, h)
+        }
+        N::Let { binding: b, .. } | N::For { target: b, .. } => {
             hash_binding(b, env, wenv, free, fold, h)
         }
         N::LetRec { bindings, .. } | N::DefGroup { bindings, .. } => {
