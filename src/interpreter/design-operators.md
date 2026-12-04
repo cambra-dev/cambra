@@ -798,6 +798,10 @@ calling the implementation, so ignoring it does not cancel the promise. Operator
 support whole-value release use `TileGuard::expect_universal_or_empty` to reject partial guards
 at release time, even if no subsequent pull would exercise the `get` postcondition.
 
+A keyed `VariantIs` forwards released keys to its input and reads the released region there.
+A pull overlapping that forwarding can still see the key until the input records its release.
+Every pull started after the release returns omits the key.
+
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
 `Tile::Record::absent` records its absence
