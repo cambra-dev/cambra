@@ -6009,6 +6009,13 @@ fn convert_chain(
             rest = &rest[fused.consumed..];
             continue;
         }
+        if result.is_some()
+            && let Some(gated) = short_circuit_as_arms(rest)
+        {
+            result = Some(convert_impl(&gated, result.take(), ctx)?);
+            rest = &rest[2..];
+            continue;
+        }
         result = Some(convert_impl(elem, result.take(), ctx)?);
         if crate::ccl::simplify::narrows_keys(elem) {
             ctx.narrowed += 1;
@@ -6018,6 +6025,118 @@ fn convert_chain(
     }
     ctx.narrowed -= narrowed_here;
     Ok(result.expect("a chain with no input has an element"))
+}
+
+/// `𝑎 and 𝑏` or `𝑎 or 𝑏` at the head of `chain`, read as `(𝑎, 𝑏) ▷ zip ≫ and`, as the arms an `if`
+/// inside a lambda compiles to: `𝑏 if 𝑎 else False` for `and` and `True if 𝑎 else 𝑏` for `or`. Each
+/// arm filters the rows by `𝑎` or by `not 𝑎`, so `𝑏` is computed only at the rows where `𝑎` leaves
+/// the result open. `None` unless `𝑏` may fail ([`may_fail`]).
+///
+/// [`convert_chain`] asks only where the pair does not fuse: a program computes a fused pair's
+/// right operand only at those rows itself. See `src/ccl/design/optimization.md`, "`and` and `or`
+/// outside a program".
+fn short_circuit_as_arms(chain: &[Expr]) -> Option<Expr> {
+    use crate::ccl::Duplicate as _;
+    let [pair, logic, ..] = chain else {
+        return None;
+    };
+    let TypedExprNode::Builtin(Builtin::BinOp(op)) = &logic.node else {
+        return None;
+    };
+    if !crate::ccl::ccl_utils::short_circuits(*op) {
+        return None;
+    }
+    let TypedExprNode::Apply { argument, function } = &pair.node else {
+        return None;
+    };
+    let (TypedExprNode::Builtin(Builtin::Zip), TypedExprNode::Tuple(operands)) =
+        (&function.node, &argument.node)
+    else {
+        return None;
+    };
+    let [left, right] = operands.as_slice() else {
+        return None;
+    };
+    if !may_fail(right) {
+        return None;
+    }
+    let row = pair.ty.domain()?;
+    let fun_kind = pair
+        .ty
+        .fun_kind()
+        .cloned()
+        .unwrap_or(crate::ccl::FunKind::Compute);
+    let ty = crate::ccl::ccl_utils::chain_type_in(&mut Closed::default(), &chain[..2], fun_kind);
+    let _g = crate::ccl::provenance::enter(
+        pair.node_id(),
+        "opconv.short_circuit",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let bool_ty = Type::Base(BaseType::Bool);
+    let rows_where = |holds: Expr| {
+        crate::ccl::ccl_utils::apply_primitive(
+            holds,
+            Builtin::FilterValues,
+            Type::fun(row.clone(), row.clone()),
+        )
+    };
+    let decided = |value: bool| {
+        crate::ccl::ccl_utils::apply_primitive(
+            Expr::lit(Lit::Bool(value)).with_ty(bool_ty.clone()),
+            Builtin::Const,
+            Type::fun(row.clone(), bool_ty.clone()),
+        )
+    };
+    let holds = rows_where(left.clone_preserving_ids());
+    let fails = rows_where(crate::ccl::ccl_utils::typed_compose(vec![
+        left.duplicate(),
+        Expr::builtin(Builtin::NotFn).with_ty(Type::fun(bool_ty.clone(), bool_ty.clone())),
+    ]));
+    let right = right.clone_preserving_ids();
+    let (where_holds, where_fails) =
+        if op.unrefined() == crate::ccl::BinOpKind::BoolLogic(crate::ccl::LogicKind::And) {
+            (right, decided(false))
+        } else {
+            (decided(true), right)
+        };
+    Some(
+        Expr::disjoint_join(vec![
+            crate::ccl::ccl_utils::typed_compose(vec![holds, where_holds]),
+            crate::ccl::ccl_utils::typed_compose(vec![fails, where_fails]),
+        ])
+        .with_ty(ty),
+    )
+}
+
+/// Whether computing the morphism `e` at a row may fail there: whether it holds an operation that
+/// is not total ([`InterpreterBinOp::is_total`], [`UnaryOpKind::is_total`]). A node that only
+/// routes values fails only where a part of it does: a composition, an application, a product, a
+/// projection, a literal, a `let` and its variable, a `DisjointJoin`, `zip`, `const`,
+/// `filter_values` and a variant's wrap and projection. Every other node counts as able to fail.
+fn may_fail(e: &Expr) -> bool {
+    let here = match &e.node {
+        TypedExprNode::Builtin(Builtin::BinOp(op)) => !InterpreterBinOp::from(*op).is_total(),
+        TypedExprNode::Builtin(Builtin::NotFn) => !UnaryOpKind::Not.is_total(),
+        TypedExprNode::Builtin(
+            Builtin::Id
+            | Builtin::Zip
+            | Builtin::Const
+            | Builtin::FilterValues
+            | Builtin::VariantWrap(_)
+            | Builtin::VariantProject(_),
+        )
+        | TypedExprNode::Compose(_)
+        | TypedExprNode::Apply { .. }
+        | TypedExprNode::Tuple(_)
+        | TypedExprNode::Record(_)
+        | TypedExprNode::Proj(_)
+        | TypedExprNode::Lit(_)
+        | TypedExprNode::Let { .. }
+        | TypedExprNode::Var(_)
+        | TypedExprNode::DisjointJoin(_) => false,
+        _ => true,
+    };
+    here || e.any_child(may_fail)
 }
 
 /// `input` with each row paired with the values computed outside a fused chain that its program
@@ -6041,11 +6160,17 @@ fn with_outside_values(
 }
 
 /// The record `{o0: 𝑒₀, …}` of the values computed outside a fused program that it reads, each
-/// converted with no input, as a `const`'s argument is.
+/// converted with no input, as a `const`'s argument is, or the unit value when there is none.
 fn outside_values(
     outside: &[Expr],
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    if outside.is_empty() {
+        return Ok(Arc::new(Constant::new(
+            Value::Unit,
+            Extent::Base(BaseType::Unit),
+        )));
+    }
     let values = outside
         .iter()
         .enumerate()

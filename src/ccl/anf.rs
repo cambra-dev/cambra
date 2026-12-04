@@ -6,6 +6,10 @@
 //! collection literal's elements, and so on are rewritten so that only an
 //! atomic term — a literal, a variable other than a mutable one, a `Lambda`
 //! value, a data-source or projection reference — occupies those positions.
+//! The right operand of `and` and `or` is normalized in place instead, a scope
+//! of its own as a branch body is: its left operand decides whether it is
+//! evaluated, and inference types it under the left's fact
+//! (`ccl_utils::short_circuit_facts`).
 //! This is the opposite of `src/ccl/design/ir.md`'s documented "Less normalized
 //! than ANF" decision; this pass makes CCL strict ANF instead, and no later
 //! pass undoes the shape wholesale. Individual bindings do go:
@@ -322,10 +326,9 @@ fn holds_raise(e: &Expr) -> bool {
 
 /// Make each `𝑎 and 𝑏` and `𝑎 or 𝑏` whose `𝑏` is compound an `if` with `𝑏` as a branch.
 ///
-/// `𝑏` is evaluated only where `𝑎` decides it is, and A-normalization would name it ahead of
-/// the operator, evaluating it everywhere. That changes nothing a pure `𝑏` denotes, so it is
-/// done only in a tree that raises, where `𝑏` may hold a call that raises
-/// (`docs/chl-spec.md`, "Exceptions").
+/// `𝑏` is evaluated only where `𝑎` decides it is, and the operator, as compiled, evaluates both
+/// operands everywhere. That changes nothing a pure `𝑏` denotes, so it is done only in a tree
+/// that raises, where `𝑏` may hold a call that raises (`docs/chl-spec.md`, "Exceptions").
 fn short_circuits_as_branches(e: &mut Expr) {
     e.walk_children_mut(short_circuits_as_branches);
     let TypedExprNode::BinOp {
@@ -690,8 +693,16 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             obligation,
         } => {
             let (mut binds, left) = atomize(*left, muts);
-            let (right_binds, right) = atomize(*right, muts);
-            binds.extend(right_binds);
+            // The right operand of `and` and `or` is evaluated only where the left decides it
+            // is, so it is a scope of its own, as a branch body is: its bindings stay in it,
+            // where it is typed under the left's fact (`ccl_utils::short_circuit_facts`).
+            let right = if crate::ccl::ccl_utils::short_circuits(op) {
+                normalize(*right, muts)
+            } else {
+                let (right_binds, right) = atomize(*right, muts);
+                binds.extend(right_binds);
+                right
+            };
             let_chain(
                 binds,
                 rebuild(TypedExprNode::BinOp {

@@ -90,6 +90,24 @@ struct Parser<'t> {
     /// `[OUTSIDE, o𝑘]` ([`Parser::outside`]), which [`fuse_prefix`] moves to where the program's
     /// input holds it.
     outside: Vec<(Expr, Extent)>,
+    /// The second item of the pair the last parse ended at, a two-arm `zip` or a pair of values,
+    /// which an `and` or `or` read next takes as its right operand ([`Parser::short_circuit`]).
+    /// [`Parser::step`] and [`Parser::value_of`] take it as they begin, so it holds only for the
+    /// parse right after the pair.
+    right_arm: Option<RightArm>,
+    /// The fewest instructions the parse has held since [`fuse_prefix`] last set it: a
+    /// short-circuit `and` or `or` discards the instructions of its right operand
+    /// ([`Parser::short_circuit`]).
+    fewest: usize,
+}
+
+/// The second item of a pair, as [`Parser::short_circuit`] outlines it.
+struct RightArm {
+    /// The instructions its parse emitted.
+    instrs: std::ops::Range<usize>,
+    /// The slots of the value a `zip` read its arms from. Every row computes them before the
+    /// pair, so the right operand reads them as captures. A pair of values reads no such value.
+    input: Vec<Slot>,
 }
 
 /// The first field of the input path a parse reads an outside value at ([`Parser::outside`]). A
@@ -125,6 +143,8 @@ impl<'t> Parser<'t> {
             placeholders: 0,
             lets: Vec::new(),
             outside: Vec::new(),
+            right_arm: None,
+            fewest: 0,
         }
     }
 
@@ -142,11 +162,13 @@ impl<'t> Parser<'t> {
         self.truncate(instrs);
         self.outside.truncate(outside);
         self.ops = ops;
+        self.right_arm = None;
         self.outside(e)
     }
 
     /// [`Parser::value`] of `e` when the program computes it, or `None`.
     fn value_of(&mut self, e: &Expr) -> Option<Val> {
+        self.right_arm = None;
         match &e.node {
             TypedExprNode::Lit(_) => {
                 let value = expr_to_value(e).ok()?;
@@ -156,16 +178,32 @@ impl<'t> Parser<'t> {
                 };
                 Self::constant(value, extent)
             }
-            TypedExprNode::Tuple(elems) => elems
-                .iter()
-                .map(|elem| self.value(elem))
-                .collect::<Option<Vec<_>>>()
-                .map(Val::Tuple),
-            TypedExprNode::Record(entries) => entries
-                .iter()
-                .map(|entry| Some((entry.label.runtime_key(), self.value(&entry.value)?)))
-                .collect::<Option<Vec<_>>>()
-                .map(Val::Record),
+            // A pair's second element is the right operand of an `and` or `or` applied to it, as
+            // a two-arm `zip`'s second arm is ([`Parser::short_circuit`]).
+            TypedExprNode::Tuple(elems) => {
+                let mut items = Vec::with_capacity(elems.len());
+                let mut start = 0;
+                for (i, elem) in elems.iter().enumerate() {
+                    if i == 1 {
+                        start = self.instrs.len();
+                    }
+                    items.push(self.value(elem)?);
+                }
+                self.right_arm = (elems.len() == 2).then(|| RightArm {
+                    instrs: start..self.instrs.len(),
+                    input: Vec::new(),
+                });
+                Some(Val::Tuple(items))
+            }
+            TypedExprNode::Record(entries) => {
+                let record = entries
+                    .iter()
+                    .map(|entry| Some((entry.label.runtime_key(), self.value(&entry.value)?)))
+                    .collect::<Option<Vec<_>>>()
+                    .map(Val::Record);
+                self.right_arm = None;
+                record
+            }
             TypedExprNode::Let {
                 binding,
                 bound_expr,
@@ -238,6 +276,7 @@ impl<'t> Parser<'t> {
     /// operation count: probing an output must not undo the count accumulated by
     /// [`Parser::step`].
     fn truncate(&mut self, len: usize) {
+        self.fewest = self.fewest.min(len);
         self.instrs.truncate(len);
         self.slots.retain(|_, slot| (*slot as usize) < len);
     }
@@ -516,6 +555,7 @@ impl<'t> Parser<'t> {
 
     /// Read `e` as a function applied to `cur`.
     fn step(&mut self, e: &Expr, cur: Val) -> Option<Val> {
+        let right_arm = self.right_arm.take();
         self.ops += match &e.node {
             TypedExprNode::Compose(_)
             | TypedExprNode::Builtin(Builtin::Id)
@@ -530,7 +570,10 @@ impl<'t> Parser<'t> {
         };
         match &e.node {
             TypedExprNode::Compose(elts) => elts.iter().try_fold(cur, |cur, e| self.step(e, cur)),
-            TypedExprNode::Builtin(Builtin::Id) => Some(cur),
+            TypedExprNode::Builtin(Builtin::Id) => {
+                self.right_arm = right_arm;
+                Some(cur)
+            }
             // `let 𝑣 = 𝑒 in 𝑏` reads `𝑒` at the rows the `let` reads, once, and each `𝑣` in `𝑏`
             // reads that value whatever it is applied to. Conversion compiles the same: it fans
             // the input to `𝑒` and `𝑏`, and reads the variable off the bound operator
@@ -553,7 +596,16 @@ impl<'t> Parser<'t> {
                 .find(|(bound, _)| bound == name)
                 .map(|(_, value)| value.clone()),
             TypedExprNode::Proj(key) => Self::project(cur, key),
-            TypedExprNode::Builtin(Builtin::BinOp(op)) => self.pair_operation((*op).into(), &cur),
+            TypedExprNode::Builtin(Builtin::BinOp(op)) => {
+                let op: InterpreterBinOp = (*op).into();
+                match (op, right_arm) {
+                    (
+                        InterpreterBinOp::BoolLogic(logic @ (LogicKind::And | LogicKind::Or)),
+                        Some(arm),
+                    ) => self.short_circuit(logic, &cur, &arm),
+                    _ => self.pair_operation(op, &cur),
+                }
+            }
             TypedExprNode::Builtin(Builtin::Primitive(p)) => {
                 let result = (self.extent_of)(&e.ty.codomain()?)?;
                 self.primitive(*p, result, &cur)
@@ -600,21 +652,39 @@ impl<'t> Parser<'t> {
                 }
                 // Every arm is a function of the value the zip is applied to.
                 TypedExprNode::Builtin(Builtin::Zip) => match &argument.node {
-                    TypedExprNode::Tuple(arms) => arms
-                        .iter()
-                        .map(|arm| self.step(arm, cur.clone()))
-                        .collect::<Option<Vec<_>>>()
-                        .map(Val::Tuple),
-                    TypedExprNode::Record(arms) => arms
-                        .iter()
-                        .map(|entry| {
-                            Some((
-                                entry.label.runtime_key(),
-                                self.step(&entry.value, cur.clone())?,
-                            ))
-                        })
-                        .collect::<Option<Vec<_>>>()
-                        .map(Val::Record),
+                    TypedExprNode::Tuple(arms) => {
+                        let mut items = Vec::with_capacity(arms.len());
+                        let mut start = 0;
+                        for (i, arm) in arms.iter().enumerate() {
+                            if i == 1 {
+                                start = self.instrs.len();
+                            }
+                            items.push(self.step(arm, cur.clone())?);
+                        }
+                        self.right_arm = (arms.len() == 2).then(|| {
+                            let mut input = Vec::new();
+                            cur.available_slots(&mut input);
+                            RightArm {
+                                instrs: start..self.instrs.len(),
+                                input,
+                            }
+                        });
+                        Some(Val::Tuple(items))
+                    }
+                    TypedExprNode::Record(arms) => {
+                        let record = arms
+                            .iter()
+                            .map(|entry| {
+                                Some((
+                                    entry.label.runtime_key(),
+                                    self.step(&entry.value, cur.clone())?,
+                                ))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .map(Val::Record);
+                        self.right_arm = None;
+                        record
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -709,10 +779,19 @@ pub fn fuse_prefix(
     // its output reads the fields of a product, and the value it ends at.
     let mut best: Option<(usize, usize, Val)> = None;
     for (k, e) in chain.iter().enumerate() {
+        parser.fewest = parser.instrs.len();
         let Some(next) = parser.step(e, cur.clone()) else {
             break;
         };
         cur = next;
+        // A short-circuit `and` or `or` after a pair discards the instructions of the pair's right
+        // item, so a prefix ending at the pair no longer has its result.
+        if best
+            .as_ref()
+            .is_some_and(|(_, len, _)| *len > parser.fewest)
+        {
+            best = None;
+        }
         if parser.ops >= 2 {
             // Probing a product output emits instructions that later elements must not read.
             // Discard them now and rebuild the output only for the chosen prefix.
@@ -765,7 +844,8 @@ pub fn fuse_prefix(
 /// A chain's program, over values of `input`, reads the record `{_0: 𝑥, _1: {o0: 𝑒₀, …}}` of the
 /// chain's input value `𝑥` and the outside values: the record `MapResultToConst` builds when it
 /// pairs a row with a constant on its right. One that reads no outside value keeps `input` as it
-/// is. An expression's program, with no input ([`fuse_root`]), reads the record `{o0: 𝑒₀, …}`.
+/// is. An expression's program, with no input ([`fuse_root`]), reads the record `{o0: 𝑒₀, …}`,
+/// or the unit value when it reads no outside value.
 ///
 /// Returns the instructions reading that record, the outside values it holds, and its extent. An
 /// outside value the parse met only in elements past the prefix is not read, so it is dropped.
@@ -821,15 +901,16 @@ fn place_outside_values(
             (row, input.clone()),
             (values, Extent::Record(extents)),
         ])),
+        None if kept.is_empty() => Extent::Base(BaseType::Unit),
         None => Extent::Record(extents),
     };
     (instrs, kept, domain)
 }
 
 /// `e`, an expression converted with no input, as one program over the values computed outside
-/// it ([`Parser::value`]), or `None` unless it computes a base value with two or more operations
-/// from at least one outside value. The program's input is the record `{o0: 𝑒₀, …}` of those
-/// values, one row of each. See `src/ccl/design/optimization.md`, "Expressions with no input".
+/// it ([`Parser::value`]), or `None` unless it computes a base value with two or more operations.
+/// The program's input is one row: the record `{o0: 𝑒₀, …}` of those values, or the unit value
+/// when there is none. See `src/ccl/design/optimization.md`, "Expressions with no input".
 pub fn fuse_root(e: &Expr, extent_of: &dyn Fn(&Type) -> Option<Extent>) -> Option<Fused> {
     let mut parser = Parser::new(extent_of);
     let value = parser.value_of(e)?;
@@ -838,9 +919,6 @@ pub fn fuse_root(e: &Expr, extent_of: &dyn Fn(&Type) -> Option<Extent>) -> Optio
     }
     let (_, codomain) = parser.root_of(&value)?;
     let (instrs, outside, domain) = place_outside_values(parser.instrs, parser.outside, None);
-    if outside.is_empty() {
-        return None;
-    }
     let program = ScalarProgram { instrs };
     debug_assert!(
         program.operands_have_views(&domain),

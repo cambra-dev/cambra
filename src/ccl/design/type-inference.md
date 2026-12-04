@@ -2165,6 +2165,12 @@ Within the root's own predicate, `__elem.b` is rerooted onto `x.b`; it does not 
 query-subject field. For `x = (a=10, b=2 + 1)`, a function body `t + x.b` can therefore satisfy
 the result refinement `__elem == t + 3`.
 
+Two products are equal where their components are, pairwise (`Encode::terms_equal`). Each side
+is a path, read through its fields, or a tuple or record literal, whose component is read as
+itself (`smt::literal_read`). Inlining writes a call's argument where the callee read its
+parameter, so `__elem == t` becomes `__elem == (a: 1, b: 2)`, which `{a: Int@1, b: Int@2}`
+meets field by field.
+
 ##### A nominal value is reached through its tag and payloads
 
 A value `𝑜` of a nominal type `N` with `𝑛` constructors has no sort either. A predicate reaches it
@@ -2230,16 +2236,18 @@ this prevents an unrelated contradictory binder from proving an otherwise unsupp
 
 | Caller/environment | Available assumptions and policy |
 | --- | --- |
-| Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types. `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. |
-| Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
-| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). A loop target or pattern binder contributes no type. An argument that is a path is assumed equal to the parameter's value (`smt::equal_to`), which links the arm facts about the path to the query. |
-| Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
+| Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types, and the facts of the arms enclosing the position ([Arm facts](#arm-facts), [Guard facts](#guard-facts)). `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. A path checked against a refined type is taken at its value where the scope entails the refinement (`emit::at_path`). |
+| Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`, and the facts of the arms enclosing the position. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. A path is taken at its value as in emission. |
+| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders enclosing the call, the opaque binders met so far, and the facts of the arms enclosing the call. A loop target or pattern binder contributes no type. An argument that is a path is assumed equal to the parameter's value (`smt::equal_to`), which links the facts about the path to the query. |
+| Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, and the facts of the arms enclosing the position. A specialization decides both of its pin edges under it. |
 | `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
 | `SkipSmtScope` | Suppresses the query. `constrain_subtype` uses this structural-only policy. |
 
 `ScopeEnv::facts` supplies the scope's facts: `Bool` terms over names the scope binds, each of
-which holds wherever the query runs. A `match` arm's facts are the case
-([Arm facts](#arm-facts)). Every query assumes them.
+which holds wherever the query runs. An arm's facts about the value it matched and its guards are
+the case ([Arm facts](#arm-facts), [Guard facts](#guard-facts)). Every query assumes them, and a
+scope that wraps another, such as the one a dependent tuple's later component is compared under,
+states the facts of the one it wraps.
 
 Emission does not instantiate a generalized binder merely to create an SMT assumption. An
 unsupported type provides no usable sort. An unresolved one provides an uninterpreted sort
@@ -5782,6 +5790,84 @@ writes or feeds is no term, so the refinement stays off the `match`es the mutabi
 into guards (`tag_case_to_guard_case`), whose re-derived type would lack it. The term grammar is
 closed under substituting a term for a name, so inlining does not change whether a `match` states
 its result.
+
+#### Guard facts
+
+An arm's guard is a fact as well. Arm `𝑖`'s guard is evaluated only where no earlier arm's guard
+held, and its body only where its own guard also holds (`docs/chl-spec.md`, "4.5 `if` / `elif` /
+`else`"). So `not 𝑔ⱼ` for each earlier guard `𝑔ⱼ` holds while arm `𝑖` is typed, and `𝑔ᵢ` holds as
+well while its body is (`ccl_utils::FirstMatch`). An arm with a pattern is also passed over where
+its pattern does not match, so the negation of its guard does not hold after it. A guard states a
+fact only where it is a term (`smt::is_term`), read in the spelling predicates are compared in
+(`ccl_utils::predicate_term`): the conjunction `n >= 0 and n <= 10` is stated whole, though
+A-normalization names its operands. A guard that is no term states each of its `and` conjuncts that
+is one where its body is evaluated. The conjuncts are read through the `let`s A-normalization binds
+a guard's calls in, and a conjunct reading a name those `let`s bind is left out. The negation of a
+guard that is no term states nothing after it. Emission and the post-inference checks add guard facts through
+`Typing::assuming`, coalescing through `ResolvingScope`, and inlining through
+`BinderScope::assuming`, as they add arm facts.
+
+No type records a guard fact. A guard does not narrow a read, and the `Case`'s own type is the join
+of its arms. A type that held only under a guard would stop holding when a later pass rewrote the
+guard, and the post-inference checks re-derive each node's type from the tree as the passes left
+it.
+
+A guard fact reaches a refinement through a path. A check of a path `𝑝`'s value against a resolved
+refined type takes `𝑝` at its type refined by the target's refinements, where the scope entails
+them of `𝑝` (`emit::at_path`). The edge matches the target's own refinements as written. The check
+runs in four places:
+
+- a call's argument meets a refined parameter, each argument of an argument list its own;
+- a node's annotation is reconciled, as for the exponent of `**`;
+- a `let`'s annotation is reconciled with its initializer, a function's result annotation with
+  its body included: `def f(a: Int) => {Int where _ >= a}: a` is accepted;
+- an arm's value meets an annotation held for its `Case`.
+
+In `half(n, d) if d > 0 else 0`, `d` meets `d: {Int where _ > 0}` under the fact `d > 0`. A path
+whose refinements the scope does not entail is taken at its own type, so a refused check reports
+that type. The strengthened type is recorded nowhere: its target holds no inference variable.
+
+A path whose type is still an inference variable is checked under the facts where the scope does
+not entail the target's refinements of it. The check takes `𝑝` at its type refined by what the
+facts in scope state of `𝑝` (`smt::restated_about`). The encoding gives a value of an unsolved
+variable's type equality alone, with no order or arithmetic (`smt::Encode::settled_operand`), so a
+guard that orders such a value entails nothing of it. A fact is read through the definitions the
+scope gives the binders it names, other than `𝑝`'s root, so the name A-normalization binds an
+`and`'s left operand to reads as that operand. A conjunct of the fact that reads `𝑝` and no other
+binder is restated with `__elem` in place of `𝑝`. Any other conjunct states nothing of `𝑝`. Unless
+the restated facts state the target's refinements as written, the edge is a guarded bound on the
+variable, and each type that reaches the variable is checked under them
+([A variable base takes a guarded bound](#a-variable-base-takes-a-guarded-bound)). In
+`def f(x): need(x) if x >= 1 else 0`, the call `f(3)` checks `Int@3` against `{Int where _ > 0}`
+under `__elem >= 1`, and `f(-2)` contradicts the guard, so its check holds.
+
+Inlining writes a call's argument where the callee read its parameter, in the facts and in the
+arguments alike, so a path becomes a term. The inliner's check of a call it inlines links any term
+argument to its value (`inline::refinement_discharged_by`), and the encoding reads a literal's
+component as the component itself (`smt::literal_read`). Under `if p.a > 0`, `need(p.a)` inlined
+with `p` as `(a: 3, b: 1)` checks `(a: 3, b: 1).a`, which reads `3`, under `(a: 3, b: 1).a > 0`.
+
+A `let`'s exact annotation is held for its definiens when a `Case` produces the definiens' value
+(`Typing::expecting`), and the binder is bound at the annotation. The node emitted next takes a
+held annotation. A `let` hands it to its body and a `Case` to each arm's body; any other node's
+value meets it there, under the facts in scope. Joined first, the arms would meet it where no arm's
+facts hold. In `def clamp(n: Int) => {Int where _ >= 0}: n if n >= 0 else 0`, the arm `n` meets the
+annotation under `n >= 0`, and each arm of an `elif` chain meets it under its own guard. An
+annotation that leaves a position unresolved (a hole, or the barrier variable an unannotated result
+is bound at) is completed from the joined arms, and a function annotation adopts the initializer's
+binder, so neither is held (`emit::held_for_case`). The post-inference checks trust
+the binder's recorded type and check no annotation, so they re-check nothing the hold decided.
+
+The right operand of `and` and `or` assumes what its left operand leaves undecided, as an arm
+assumes its guard: `𝑎 and 𝑏` reads as `{𝑎 → 𝑏; true → false}`, and `𝑎 or 𝑏` as
+`{𝑎 → true; true → 𝑏}` (`ccl_utils::short_circuit_facts`). A-normalization keeps the right operand
+in place, a scope of its own as a branch body is, so its bindings are typed under the fact. In
+`n > 0 and need(n) > 3`, `n` meets `need`'s parameter `v: {Int where _ > 0}`. The left operand
+assumes nothing of the right.
+
+A value computed from a path carries no guard fact: `n - 1` meets `{Int where _ >= 0}` under
+`n >= 1` only if its own type states its value. Nor does a `Case`'s value bound to a name:
+`m = n if n >= 0 else 0` binds `m` at the join `Int`.
 
 #### Unreachable arms
 

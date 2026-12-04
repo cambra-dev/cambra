@@ -120,10 +120,11 @@ pub enum ArithmeticKind {
     FloorDiv,
     /// Exponentiation (`**`).
     ///
-    /// The exponent is non-negative, which is what makes this total: lowering states
-    /// `{Int | __elem >= 0}` of it (`src/ccl/lower/exprs.rs`'s
-    /// `pow_with_checked_exponent`), so a negative one is a type error and never reaches
-    /// the interpreter.
+    /// The exponent is non-negative wherever the interpreter computes this, which is what makes
+    /// it total. Lowering states `{Int | __elem >= 0}` of the exponent
+    /// (`src/ccl/lower/exprs.rs`'s `pow_with_checked_exponent`), and inference checks it under
+    /// the guards in scope, so a negative exponent is a type error unless a guard rules it out. A
+    /// program computes the operation only at the rows where those guards hold.
     Pow,
 }
 

@@ -986,6 +986,11 @@ False and (10 // b > 0)
 
 is `False`, though `10 // b` is not defined.
 
+An operand is type-checked where the operands before it leave the result undecided: in `a and b`,
+`b` is checked assuming `a`, and in `a or b`, assuming `not a`, as an `if` branch assumes its guard
+([4.5 `if` / `elif` / `else`](#45-if--elif--else)). Under `def need(v: {Int where _ > 0})`,
+`n > 0 and need(n) > 3` is accepted for any `n: Int`.
+
 ### 3.6 Ternary
 
 ```python
@@ -994,7 +999,8 @@ then_expr if cond else else_expr
 
 The condition must have type `Bool`. The result is `then_expr` when the condition is `True`
 and `else_expr` otherwise. An unselected branch need not have a defined value and contributes
-no feed or yield effect. Both branches must still type-check.
+no feed or yield effect. Both branches must still type-check, each under the facts an `if`
+branch assumes ([4.5 `if` / `elif` / `else`](#45-if--elif--else)).
 
 This guarded division evaluates to `0` without evaluating the division by zero:
 
@@ -1969,6 +1975,22 @@ An `if` chain selects the first branch whose guard holds, in source order. If no
 it selects `else` when present; otherwise it produces no value or binding. Guards after the
 selected branch need not be defined, and unselected blocks contribute no effects. These are
 semantic selection rules, as for [short-circuit Boolean operators](#35-short-circuit-not-and-or).
+
+Inside a branch, its guard holds and no earlier guard held. Each operand of an `and` in the guard
+holds there as well. A refinement checked inside the branch assumes these facts where a name's
+value, or a field of one, meets the refinement:
+
+- an argument to a refined parameter: `half(n, d) if d > 0 else 0` passes `d` to
+  `d: {Int where _ > 0}`;
+- the exponent of `**`: `b ** e if e >= 0 else 1`;
+- an annotated binding's value: inside `if n >= 0:`, `x: {Int where _ >= 0} = n` is accepted;
+- a branch's value, where the chain's value meets an exact annotation. Each branch meets the
+  annotation under its own facts, so `n if n >= 0 else 0` is the body of
+  `def clamp(n: Int) => {Int where _ >= 0}`.
+
+A value computed from the name carries none of the facts, as
+[computed results carry no operand refinements](#31-literals). Neither does the chain's value bound
+to a name: after `m = n if n >= 0 else 0`, `m` has type `Int`.
 
 An `if` chain produces a value when used as a block's final contributing statement or on an
 [assignment's right-hand side](#43-assignment-forms). In those positions it requires an `else`,

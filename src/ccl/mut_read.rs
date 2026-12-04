@@ -111,14 +111,15 @@
 //!
 //! # Blocks nest
 //!
-//! A `for` body, a `with begin():` body, a lambda body and a `match` arm are
-//! each their own block, and their segments start fresh: a read inside one names
-//! its own binding rather than an enclosing block's. A fresh read denotes the
-//! variable's value at that point whatever the enclosing block did, and the
-//! binding lands per-call in a lambda and per-iteration in a loop body that
-//! writes the variable (below). A write
-//! anywhere inside such a block still ends the enclosing block's segment — the
-//! walk for mentions descends through the whole statement.
+//! A `for` body, a `with begin():` body, a lambda body, and a `Case` arm's guard
+//! and body are each their own block. A read in a lambda body or a
+//! `with begin():` body names its own binding rather than an enclosing block's,
+//! so the binding lands per call in a lambda and inside the transaction. A loop
+//! body and an arm start with the enclosing block's binders open on the
+//! variables nothing before them writes (below). A read of any other variable
+//! names a binding of the block's own, per iteration in a loop body that writes
+//! it. A write anywhere inside such a block still ends the enclosing block's
+//! segment — the walk for mentions descends through the whole statement.
 //!
 //! # A loop reads what it does not write once
 //!
@@ -135,6 +136,23 @@
 //! ends at, over the whole body ([`writes`]). A block nested in the body still
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
+//!
+//! # A branch reads what nothing before it writes
+//!
+//! A `Case` arm's guard and body, and the right operand of `and` and `or`, start
+//! with a segment open on each mutable variable they read that nothing evaluated
+//! before them writes, under the enclosing block's binder for it
+//! ([`reading_through`]). A guard is evaluated after the scrutinee and the
+//! guards before it, and a body after its own guard as well. An earlier arm's
+//! body is not evaluated before a later guard. The right operand of `and` and
+//! `or` is evaluated after its left operand, as the body of the arm it reads as
+//! (`ccl_utils::short_circuit_facts`). A guard and the body it admits then read
+//! one binder, so the guard's fact about the value reaches a refinement checked
+//! of the read in the body (`src/ccl/design/type-inference.md`, "Guard facts").
+//!
+//! A guard, or a right operand, that is a bare reference reads the variable
+//! there ([`read_block`]), as an operand does, rather than standing as a
+//! block's terminal place.
 
 use crate::ccl::Occurrence;
 use std::collections::{HashMap, HashSet};
@@ -429,13 +447,20 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
                 expr
             }
 
+            // Each guard and each body is a block of its own. It reads through the enclosing
+            // segment's binder each variable that nothing evaluated before it writes (module
+            // docs, "A branch reads what nothing before it writes"). A guard runs after the
+            // scrutinee and the guards before it, and a body after its own guard as well; an
+            // earlier body never runs before it.
             TypedExprNode::Case {
                 scrutinee,
                 branches,
                 ..
             } => {
+                let mut written = HashSet::new();
                 if let Some(scrutinee) = scrutinee {
                     **scrutinee = operand(std::mem::take(scrutinee), muts, open, minted);
+                    writes(scrutinee, muts, &mut written);
                 }
                 for Branch {
                     pattern: _,
@@ -443,9 +468,38 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
                     body,
                 } in branches.iter_mut()
                 {
-                    *guard = operand(std::mem::take(guard), muts, open, minted);
-                    *body = block(std::mem::take(body), muts);
+                    *guard = reading_through(
+                        std::mem::take(guard),
+                        muts,
+                        open,
+                        minted,
+                        &written,
+                        read_block,
+                    );
+                    writes(guard, muts, &mut written);
+                    *body =
+                        reading_through(std::mem::take(body), muts, open, minted, &written, spine);
                 }
+                expr
+            }
+
+            // The right operand of `and` and `or` is evaluated only where the left decides it
+            // is, as the arm `𝑏` of `{𝑎 → 𝑏; true → false}` or `{𝑎 → true; true → 𝑏}`, so it is
+            // rewritten as that arm's body would be: after the left operand.
+            TypedExprNode::BinOp {
+                left, op, right, ..
+            } if crate::ccl::ccl_utils::short_circuits(*op) => {
+                **left = operand(std::mem::take(left), muts, open, minted);
+                let mut written = HashSet::new();
+                writes(left, muts, &mut written);
+                **right = reading_through(
+                    std::mem::take(right),
+                    muts,
+                    open,
+                    minted,
+                    &written,
+                    read_block,
+                );
                 expr
             }
 
@@ -488,15 +542,28 @@ fn read_binder(name: &Name, open: &mut Open, minted: &mut Minted) -> Name {
 /// Rewrite a loop body as a block of its own whose reads of a variable the
 /// loop never writes go through the enclosing segment's binder (module docs,
 /// "A loop reads what it does not write once").
+fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
+    let mut written = HashSet::new();
+    writes(&body, muts, &mut written);
+    reading_through(body, muts, open, minted, &written, spine)
+}
+
+/// Rewrite `body` with `rewrite` as a block of its own whose reads of a mutable variable outside
+/// `written` go through the enclosing segment's binder.
 ///
 /// The body's block starts with those binders open. One the enclosing segment
 /// has not opened yet is minted provisionally and handed to `minted` only if the
 /// rewritten body uses it: a mention a nested block makes reads through a
 /// binding of that block's own, and a mention that survives the rewrite closes
 /// the body's segment as it would any other.
-fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
-    let mut written = HashSet::new();
-    writes(&body, muts, &mut written);
+fn reading_through(
+    body: Expr,
+    muts: &Muts,
+    open: &mut Open,
+    minted: &mut Minted,
+    written: &HashSet<Name>,
+    rewrite: fn(Expr, &Muts, &mut Open) -> Expr,
+) -> Expr {
     let mut invariant: Vec<Name> = free_names_in_value(&body)
         .into_iter()
         .filter(|name| muts.contains(name) && !written.contains(name))
@@ -513,7 +580,7 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
         });
         inner.insert(name, binder);
     }
-    let body = spine(body, muts, &mut inner);
+    let body = rewrite(body, muts, &mut inner);
     let used = free_names_in_value(&body);
     for (binder, name) in provisional {
         if used.contains(&binder) {
@@ -522,6 +589,18 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
         }
     }
     body
+}
+
+/// Rewrite `e` as a block of its own whose value is read: a guard, or the right operand of `and`
+/// or `or`. A bare reference to a mutable variable there is a read, as an operand's is, where it
+/// would be a block's terminal place ([`spine`]).
+fn read_block(e: Expr, muts: &Muts, open: &mut Open) -> Expr {
+    if !is_mut_var(&e, muts) {
+        return spine(e, muts, open);
+    }
+    let mut minted = Minted::new();
+    let e = operand(e, muts, open, &mut minted);
+    wrap(minted, e)
 }
 
 /// Collect the mutable variables `expr` may write: a [`TypedExprNode::MutWrite`]'s
@@ -1284,6 +1363,122 @@ mod tests {
             .find("__read ^= x")
             .unwrap_or_else(|| panic!("a binding: {s}"));
         assert!(first > s.find('λ').unwrap(), "inside the body: {s}");
+    }
+
+    /// `{𝑔ᵢ → 𝑏ᵢ; …}` with no scrutinee, bound to a name ahead of `unit`.
+    fn a_case(arms: Vec<(Expr, Expr)>) -> Expr {
+        let case = Expr::new(TypedExprNode::Case {
+            scrutinee: None,
+            branches: arms
+                .into_iter()
+                .map(|(guard, body)| Branch {
+                    pattern: None,
+                    guard,
+                    body,
+                })
+                .collect(),
+            refuted: Vec::new(),
+        });
+        Expr::let_in(
+            TypedBinding::new_unannotated(Name::fresh("y"), Occurrence::mint()),
+            case,
+            Expr::lit(Lit::Unit),
+        )
+    }
+
+    /// `x > 𝑛`.
+    fn above(x: &Name, n: i64) -> Expr {
+        Expr::binop(
+            Expr::var(x.clone()),
+            BinOpKind::Compare(crate::ccl::CompareKind::Greater),
+            lit(n),
+        )
+    }
+
+    /// `let z = 𝑒 in z`: a block whose read is a statement's, as A-normalization leaves a guard
+    /// or a body.
+    fn bound(e: Expr) -> Expr {
+        let z = Name::fresh("z");
+        Expr::let_in(
+            TypedBinding::new_unannotated(z.clone(), Occurrence::mint()),
+            e,
+            Expr::var(z),
+        )
+    }
+
+    /// A guard and its body read `x`, which nothing before them writes, through one binding ahead
+    /// of the `Case`.
+    #[test]
+    fn a_branch_reads_what_nothing_before_it_writes_once() {
+        let x = Name::fresh("x");
+        let arms = vec![
+            (
+                bound(above(&x, 0)),
+                bound(Expr::binop(Expr::var(x.clone()), ADD, lit(1))),
+            ),
+            (Expr::lit(Lit::Bool(true)), lit(0)),
+        ];
+        let s = symbolic(&run(accumulator(&x, a_case(arms))));
+        assert_eq!(s.matches("__read ^= x").count(), 1, "one binding: {s}");
+        assert!(
+            s.find("__read ^= x").unwrap() < s.find('→').unwrap(),
+            "ahead of the `Case`: {s}"
+        );
+        assert!(
+            s.contains("__read > 0") && s.contains("__read + 1"),
+            "both reads named: {s}"
+        );
+    }
+
+    /// A guard that writes `x` leaves every later guard and body reading it afresh: they run
+    /// after the write.
+    #[test]
+    fn a_branch_after_a_writing_guard_reads_afresh() {
+        let x = Name::fresh("x");
+        let writing = Expr::expr_stmt(
+            Expr::mut_write(x.clone(), Occurrence::mint(), lit(1)),
+            Expr::lit(Lit::Bool(false)),
+        );
+        let arms = vec![
+            (writing, lit(0)),
+            (
+                bound(above(&x, 5)),
+                bound(Expr::binop(Expr::var(x.clone()), ADD, lit(1))),
+            ),
+        ];
+        let s = symbolic(&run(accumulator(&x, a_case(arms))));
+        assert_eq!(
+            s.matches("__read ^= x").count(),
+            2,
+            "a binding in the guard and one in the body: {s}"
+        );
+        assert!(
+            s.find("__read ^= x").unwrap() > s.find('→').unwrap(),
+            "none ahead of the `Case`: {s}"
+        );
+    }
+
+    /// The right operand of `and` reads `x`, which its left operand does not write, through the
+    /// left's binder.
+    #[test]
+    fn a_right_operand_reads_through_the_left_operands_binder() {
+        let x = Name::fresh("x");
+        let both = Expr::binop(
+            above(&x, 0),
+            BinOpKind::BoolLogic(crate::ccl::LogicKind::And),
+            bound(above(&x, 2)),
+        );
+        let body = Expr::let_in(
+            TypedBinding::new_unannotated(Name::fresh("y"), Occurrence::mint()),
+            both,
+            Expr::lit(Lit::Unit),
+        );
+        let s = symbolic(&run(accumulator(&x, body)));
+        assert_eq!(s.matches("__read ^= x").count(), 1, "one binding: {s}");
+        assert!(
+            s.contains("__read > 0") && s.contains("__read > 2"),
+            "both reads named: {s}"
+        );
     }
 
     /// With no type spelling a binder, unbinding restores the tree the phase was

@@ -27,7 +27,7 @@ use crate::ccl::subst::Subst;
 use crate::ccl::ty::{FunBinder, FunKind, KindPin, TypeKind};
 use crate::ccl::{
     BarrierUpper, BaseType, Bound, HistoryKind, InferVar, InferVarId, Level, Name, Refinement,
-    RefinementSet, Type,
+    RefinementSet, Type, TypedExpr,
 };
 
 use super::barrier::EdgeReport;
@@ -568,6 +568,9 @@ impl ScopeEnv for SkipSmtScope {
     fn binder_type(&self, _solver: &mut Solver, _name: &Name) -> Option<Type> {
         None
     }
+    fn facts(&self) -> Vec<TypedExpr> {
+        Vec::new()
+    }
     fn is_skip_smt(&self) -> bool {
         true
     }
@@ -615,6 +618,9 @@ impl ScopeEnv for ComponentScope<'_> {
             .find(|(n, _)| n == name)
             .map(|(_, t)| t.clone())
             .or_else(|| self.outer.binder_type(solver, name))
+    }
+    fn facts(&self) -> Vec<TypedExpr> {
+        self.outer.facts()
     }
     fn is_skip_smt(&self) -> bool {
         self.outer.is_skip_smt()

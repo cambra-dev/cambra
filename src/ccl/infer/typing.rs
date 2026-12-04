@@ -358,13 +358,27 @@ pub(super) trait Typing {
         Self: Sized;
 
     /// Run `f` with `facts` holding in the scope, in addition to those already there: what a
-    /// refinement query under them assumes ([`ScopeEnv::facts`]). A `match` arm's facts about
-    /// the value it matched are the case (`src/ccl/design/type-inference.md`, "Arm facts").
+    /// refinement query under them assumes ([`ScopeEnv::facts`]). An arm's facts about the value
+    /// it matched and its guards are the case (`src/ccl/design/type-inference.md`, "Arm facts",
+    /// "Guard facts").
     ///
     /// [`ScopeEnv::facts`]: crate::ccl::infer::solver::smt::ScopeEnv::facts
     fn assuming<R>(&mut self, facts: Vec<Expr>, f: impl FnOnce(&mut Self) -> R) -> R
     where
         Self: Sized;
+
+    /// Run `f` with `annotation` held for the node `f` emits first. A `let` hands it to its body
+    /// and a `Case` to each arm's body, and any other node's value meets it under the facts in
+    /// scope there (`src/ccl/design/type-inference.md`, "Guard facts"). An exact annotation over a
+    /// `Case` is checked this way, as an arm's facts do not hold where the arms join. Check trusts
+    /// the binder type inference recorded and checks no annotation, so it holds nothing.
+    fn expecting<R>(&mut self, annotation: Type, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        let _ = annotation;
+        f(self)
+    }
 
     /// Run `f` with every read of `name` typed at its type refined by `refinements`: a
     /// `match` arm's narrowing of the value it matched (`src/ccl/design/type-inference.md`,
@@ -391,6 +405,11 @@ pub(super) trait Typing {
     /// `recorded` is whether the `Case` records the arm as refuted. A derivation that decides
     /// no refinement answers it in place of a proof.
     fn refutes(&mut self, facts: Vec<Expr>, recorded: bool) -> bool;
+
+    /// What the facts in scope here ([`Typing::assuming`]) say about the value `path` reads,
+    /// each a predicate over `__elem` alone
+    /// ([`restated_about`](crate::ccl::infer::solver::smt::restated_about)).
+    fn facts_about(&mut self, path: &Expr) -> Vec<Expr>;
 
     /// Enter one parameter of the lambda whose parameters `group` names, the first of them:
     /// a contribution through any parameter crosses the whole signature. Ordinary lexical
