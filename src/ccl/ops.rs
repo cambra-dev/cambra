@@ -3,6 +3,8 @@
 //! enum, and projection keys.
 
 use smol_str::SmolStr;
+
+use crate::int::Int;
 use std::fmt;
 
 use crate::ccl::{AggregateKind, FieldKey, Label};
@@ -74,14 +76,21 @@ impl BaseType {
 /// an unrelated operator struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lit {
-    /// An integer constant.
-    Int(i64),
+    /// An integer constant, of any size.
+    Int(Int),
     /// A string constant.
     String(SmolStr),
     /// A boolean constant.
     Bool(bool),
     /// The unit (null/None) constant.
     Unit,
+}
+
+impl Lit {
+    /// The integer constant `n`.
+    pub fn int(n: impl Into<Int>) -> Lit {
+        Lit::Int(n.into())
+    }
 }
 
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].
@@ -935,10 +944,8 @@ pub enum Builtin {
     /// `Int`. The result's refinement relates it to the argument, so the solver knows
     /// `int_to_uint(1)` is the `UInt` `1`.
     ///
-    /// A negative argument has no `UInt` equal to it, so the codomain is empty there. The
-    /// runtime operator panics on one rather than producing a value its type does not admit,
-    /// and the refinement is sound only because of that panic: the solver assumes
-    /// `𝑥 == __elem ∧ __elem >= 0` of every result.
+    /// The codomain is empty when `𝑥` is outside `0..=u64::MAX`. The runtime operator faults
+    /// in that case. The solver assumes `𝑥 == __elem` and the bounds of `UInt` for every result.
     ///
     /// Monomorphic, so it carries no [`crate::ccl::infer::OperatorSchemes`] scheme: lowering
     /// stamps [`crate::ccl::ty::int_to_uint_type`] on the node.

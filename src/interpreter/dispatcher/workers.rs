@@ -630,7 +630,7 @@ mod tests {
                 TestBreaker::RecordMemoReleasing | TestBreaker::RecordMemoDiscarded => {
                     let tile = Tile::record(
                         [
-                            ("left".into(), Tile::Scalar(ColumnValue::Ints(vec![11]))),
+                            ("left".into(), Tile::Scalar(ColumnValue::ints(vec![11]))),
                             ("right".into(), two_levels_of_ints().0),
                         ]
                         .into(),
@@ -771,7 +771,7 @@ mod tests {
                 };
                 assert_eq!(
                     fields[field(key)].deepest_values(),
-                    &Tile::Scalar(ColumnValue::Ints(vec![if key == 0 { 11 } else { 12 }])),
+                    &Tile::Scalar(ColumnValue::ints(vec![if key == 0 { 11 } else { 12 }])),
                 );
                 assert!(fields[field(1 - key)].is_empty());
             } else if nested {
@@ -797,7 +797,7 @@ mod tests {
                 };
                 assert_eq!(
                     tile.deepest_values(),
-                    &Tile::Scalar(ColumnValue::Ints(values))
+                    &Tile::Scalar(ColumnValue::ints(values))
                 );
             } else {
                 assert_eq!(package.guard, claim(key));
@@ -830,7 +830,7 @@ mod tests {
             assert_eq!(terminal, vec![true]);
             assert_eq!(
                 *accumulator,
-                Tile::Scalar(ColumnValue::Ints(vec![30 * key as i64 + 3]))
+                Tile::Scalar(ColumnValue::ints(vec![30 * key as i64 + 3]))
             );
         };
         let timeout = Duration::from_secs(5);
@@ -926,8 +926,8 @@ mod tests {
         );
         let record = Tile::record(
             [
-                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![17]))),
-                ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![29]))),
+                ("a".into(), Tile::Scalar(ColumnValue::ints(vec![17]))),
+                ("b".into(), Tile::Scalar(ColumnValue::ints(vec![29]))),
             ]
             .into(),
         );
@@ -979,7 +979,7 @@ mod tests {
             );
             assert_eq!(
                 fields["history"].deepest_values(),
-                &Tile::Scalar(ColumnValue::Ints(vec![value]))
+                &Tile::Scalar(ColumnValue::ints(vec![value]))
             );
         }
         assert!(!remaining.contains_guarded(&field(2)));
@@ -1016,10 +1016,10 @@ mod tests {
         else {
             panic!("profile")
         };
-        assert_eq!(profile["rank"], Tile::Scalar(ColumnValue::Ints(vec![1])));
+        assert_eq!(profile["rank"], Tile::Scalar(ColumnValue::ints(vec![1])));
         assert_eq!(
             profile["visits"].deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![1]))
+            &Tile::Scalar(ColumnValue::ints(vec![1]))
         );
         assert!(fields["history"].is_empty());
     }
@@ -1073,7 +1073,7 @@ mod tests {
             **seed = Tile::record(
                 [(
                     "balance".into(),
-                    Tile::Scalar(ColumnValue::Ints(vec![value])),
+                    Tile::Scalar(ColumnValue::ints(vec![value])),
                 )]
                 .into(),
             );
@@ -1109,11 +1109,11 @@ mod tests {
                         "total".into(),
                         Tile::Aggregation {
                             kind: AggregateKind::Sum,
-                            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(totals.into()))),
+                            accumulator: Box::new(Tile::Scalar(ColumnValue::ints(totals.into()))),
                             terminal: finished.into(),
                         },
                     ),
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                 ]
                 .into(),
             )),
@@ -1156,14 +1156,14 @@ mod tests {
         let Tile::Record { fields, .. } = &**seed else {
             unreachable!()
         };
-        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::Ints(vec![13])));
+        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![13])));
         let Tile::Record { fields, .. } = second.deepest_values() else {
             unreachable!()
         };
         let Tile::Aggregation { accumulator, .. } = &fields["total"] else {
             unreachable!()
         };
-        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::Ints(vec![3])));
+        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::ints(vec![3])));
     }
 
     #[test]
@@ -1201,7 +1201,7 @@ mod tests {
         let Tile::Aggregation { accumulator, .. } = &fields["total"] else {
             unreachable!()
         };
-        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::Ints(vec![11])));
+        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::ints(vec![11])));
         let store = in_a_run(|| memo.get(account));
         let Tile::Record { fields, .. } = store.deepest_values() else {
             unreachable!()
@@ -1212,7 +1212,7 @@ mod tests {
         let Tile::Record { fields, .. } = &**seed else {
             unreachable!()
         };
-        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::Ints(vec![29])));
+        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![29])));
     }
 
     fn customers_with_history() -> Tile {
@@ -1233,7 +1233,7 @@ mod tests {
             group(
                 vec![0, 2, 3],
                 vec![2, 4, 4, 4],
-                Tile::Scalar(ColumnValue::Ints(vec![72, 74, 75, 84])),
+                Tile::Scalar(ColumnValue::ints(vec![72, 74, 75, 84])),
             ),
         );
         let mut customers = group(
@@ -1241,18 +1241,18 @@ mod tests {
             vec![7, 8],
             Tile::record(
                 [
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                     (
                         "profile".into(),
                         Tile::record(
                             [
-                                ("rank".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                                ("rank".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                                 (
                                     "visits".into(),
                                     group(
                                         vec![0, 1],
                                         vec![0, 1],
-                                        Tile::Scalar(ColumnValue::Ints(vec![1, 3])),
+                                        Tile::Scalar(ColumnValue::ints(vec![1, 3])),
                                     ),
                                 ),
                             ]
@@ -1737,7 +1737,7 @@ mod tests {
         "};
         for dop in [1, 2, 4] {
             let run = evaluate(source, dop);
-            assert_eq!(run.main, Some(Tile::Scalar(ColumnValue::Ints(vec![7]))));
+            assert_eq!(run.main, Some(Tile::Scalar(ColumnValue::ints(vec![7]))));
             let seed = run
                 .planned
                 .iter()

@@ -1656,10 +1656,11 @@ values of a slice at a list of positions (`Selected`). `View::select` makes a se
 and of a repeated value a shorter repeat, without copying. It builds no selection of a selection,
 which would need a new list of positions, so such a view is copied instead. Each kernel reads a
 selection through its positions.
-`ColumnView` (`types/column_view.rs`) wraps views of `Int`, `UInt`, `String`, or `Bool`. Record,
-union, and `Units` columns have no view. Taking a view or subrange does not copy the operand into
-another column. `ColumnValue::extend_from_view` copies a view into a column of the same element
-type and panics on a type mismatch.
+`ColumnView` (`types/column_view.rs`) wraps views of `Int` (in either of its column forms, [`Int`
+columns](#int-columns)), `UInt`, `String`, or `Bool`. Record, union, and `Units` columns have no
+view. Taking a view or subrange does not copy the operand into another column.
+`Tile::extend_from_view` copies a view into a column of the same element type and panics on a type
+mismatch.
 
 The binary kernels in `src/scalar_ops.rs` append results to caller-owned buffers and require equal
 operand lengths. `apply_binop_views` truncates operands to their common prefix before dispatch;
@@ -1667,6 +1668,31 @@ operand lengths. `apply_binop_views` truncates operands to their common prefix b
 accept `ColumnValue`s; `apply_binop_column` also handles record comparisons. With two constant
 operands, a binary kernel computes the result once and repeats it. At zero length it does not
 evaluate the operation, so an empty division by a constant zero does not fault.
+
+#### `Int` columns
+
+The run-time `Int` holds a machine integer inline or shares a heap integer outside the machine
+range. `IntColumn` owns either a dense `i64` buffer or a buffer of `Int`s. `IntView` borrows
+a slice, a repeated value or selected rows of either representation. Column equality compares the
+values across representations.
+
+An empty integer column starts in machine storage. Appending a value outside `i64` promotes the
+buffer. In-place row removal retains the allocation. A fresh selection chooses storage for the
+selected values, and clearing the column returns it to machine storage.
+
+Arithmetic over machine views appends results with one overflow flag per invocation
+(`scalar_ops::flagged`). On overflow the kernel truncates the tentative results and
+`IntColumn::calculate` runs the exact kernel into the promoted column. An exact kernel borrows its
+operands. Mixed-representation results keep machine storage where all new values fit. Powers with
+base −1, 0 or 1 fit at every nonnegative exponent.
+
+Grouped aggregates borrow each group's range of the shared column. A sum of machine integers
+accumulates that range in `i128` and adds the batch total to the group's accumulator. An integer
+primitive reads the exact argument and checks or clamps it against the bounds of its own operation.
+
+A `UInt` key lies between 0 and 2⁶⁴ − 1. A guard with no upper bound admits keys through
+that maximum. A finite run retains its explicit endpoint so the dispatcher can cut it into
+packages. A tail strictly beyond the maximum holds no keys.
 
 ### Sum compilation
 

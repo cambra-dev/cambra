@@ -5644,7 +5644,7 @@ mod review_tests {
         let shared = Rc::new(TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Greater),
-            TypedExpr::lit(Lit::Int(0)),
+            TypedExpr::lit(Lit::int(0)),
         ));
         let mut r1 = Refinement::sharing(&shared);
         let mut r2 = Refinement::sharing(&shared);
@@ -5687,9 +5687,9 @@ mod review_tests {
     #[test]
     fn a_node_nothing_reaches_holds_no_capability_variable() {
         let mut expr = TypedExpr::binop(
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             BinOpKind::Compare(CompareKind::Greater),
-            TypedExpr::lit(Lit::Int(0)),
+            TypedExpr::lit(Lit::int(0)),
         );
         let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
         ctx.instances = crate::ccl::infer::solver::traits::InstanceTable::std();
@@ -5722,7 +5722,7 @@ mod review_tests {
                 "x",
                 crate::ccl::Occurrence::mint(),
                 Type::mutable(Type::Txn, Type::Base(BaseType::Int)),
-                TypedExpr::lit(Lit::Int(0)),
+                TypedExpr::lit(Lit::int(0)),
                 body,
             );
             let mut ctx = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());

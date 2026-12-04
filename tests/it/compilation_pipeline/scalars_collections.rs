@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use bit_set::BitSet;
+use cambra::int::Int;
 use cambra::interpreter::{ColumnValue, Predicate, Tile, Value};
 use indoc::indoc;
 use rstest_log::rstest;
@@ -18,7 +19,7 @@ use super::helpers::*;
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("2", Value::Int(2))]
+#[case("2", Value::int(2))]
 #[case(r#""hello""#, Value::String("hello".into()))]
 #[case("True", Value::Bool(true))]
 fn test_literals(#[case] code: &str, #[case] expected: Value) {
@@ -33,15 +34,15 @@ fn test_literals(#[case] code: &str, #[case] expected: Value) {
 // Capitalized primitive.
 #[case(indoc::indoc! {r#"
     x: Int = 5
-    x"#}, Value::Int(5))]
+    x"#}, Value::int(5))]
 // Record type `(name=T, …)`.
 #[case(indoc::indoc! {r#"
     p: {a: Int, b: Int} = (a=1, b=2)
-    p.a"#}, Value::Int(1))]
+    p.a"#}, Value::int(1))]
 // Tuple type `{T, U}` (colon-free brace group).
 #[case(indoc::indoc! {r#"
     t: {Int, Bool} = (1, True)
-    t.0"#}, Value::Int(1))]
+    t.0"#}, Value::int(1))]
 fn test_type_annotation_forms(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -102,7 +103,7 @@ fn test_list_literals(#[case] code: &str, #[case] expected: Tile) {
         xs: List(Int) = box([])
         sum([x for x in xs]) + 1
     "#},
-    Value::Int(1)
+    Value::int(1)
 )]
 // An operator reading an element. Nothing here names `Int`; `+` does.
 #[case::operator_read(
@@ -110,7 +111,7 @@ fn test_list_literals(#[case] code: &str, #[case] expected: Tile) {
         xs = []
         sum([x + 1 for x in xs]) + 2
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // A **join** with a collection that does name one: the element's type is fixed through
 // `++`, not through an operator on the aggregate results.
@@ -119,7 +120,7 @@ fn test_list_literals(#[case] code: &str, #[case] expected: Tile) {
         xs = []
         sum([x for x in xs ++ [10, 20]])
     "#},
-    Value::Int(30)
+    Value::int(30)
 )]
 fn empty_list_takes_its_element_type_from_the_use_site(
     #[case] code: &str,
@@ -142,7 +143,7 @@ fn an_empty_literal_in_a_definition_takes_each_uses_element_type() {
             ys: List(String) = box(f(2))
             sum([x for x in xs]) + 5
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -176,7 +177,7 @@ fn an_empty_literal_in_a_definition_takes_each_joins_element_type(
             {result}
             "#
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -213,7 +214,7 @@ fn a_loop_over_the_empty_list_keeps_its_seed() {
                 x += 1
             x
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -235,7 +236,7 @@ fn a_loop_over_the_empty_list_keeps_its_seed() {
     sum([v for v in m])
 "#})]
 fn an_empty_map_takes_its_types_from_the_annotation(#[case] code: &str) {
-    check_scalar(code, Value::Int(0));
+    check_scalar(code, Value::int(0));
 }
 
 // `Set(K)` is `Map(K, unit)`, so the same term answers it — the annotation decides which
@@ -268,7 +269,7 @@ fn an_empty_map_is_a_typed_empty_tile() {
             m"#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::Strings(vec![])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -289,7 +290,7 @@ fn a_checked_lookup_on_the_empty_map_is_none() {
                 case Option::none:
                     7
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -310,7 +311,7 @@ fn an_unannotated_empty_map_is_rejected(#[case] code: &str) {
 #[case::comprehension("[1: v for v in [10, 20]]")]
 #[case::tuples("[(1, 10), (1, 20)]")]
 fn an_entry_list_preserves_repeated_keys(#[case] entries: &str) {
-    check_scalar(&format!("sum([v for k, v in {entries}])"), Value::Int(30));
+    check_scalar(&format!("sum([v for k, v in {entries}])"), Value::int(30));
 }
 
 // A map's entry is a key and a value, so an entry of any other width is refused rather than
@@ -344,7 +345,7 @@ fn a_map_entry_is_a_pair(#[case] code: &str) {
 "#})]
 fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
     let expected = if code.contains(r#"["a"]"#) { 1 } else { 0 };
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// An empty re-keyed literal joined with another takes the other's key type, as a joined value
@@ -395,7 +396,7 @@ fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
     0
 "#}, 0)]
 fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[case] count: i64) {
-    check_scalar(code, Value::Int(count));
+    check_scalar(code, Value::int(count));
 }
 
 /// Pinned: a `def` returning an empty re-keyed literal keeps its key type as a candidate of the
@@ -420,26 +421,26 @@ fn a_def_returning_an_empty_set_takes_no_key_from_its_calls_yet() {
 // chain: each `let` binds the literal its own bound expression folded to.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum([1 + 2, 3])", Value::Int(6))]
+#[case("sum([1 + 2, 3])", Value::int(6))]
 #[case(
     indoc::indoc! {r#"
         one_dollar = 100000000
         sum([500 * one_dollar])"#},
-    Value::Int(50_000_000_000)
+    Value::int(50_000_000_000)
 )]
 #[case(indoc::indoc! {r#"
     one = 100
-    sum([one, 2])"#}, Value::Int(102))]
+    sum([one, 2])"#}, Value::int(102))]
 #[case(indoc! {r"
     a = 2
     b = a * 3
     c = b + 1
-    sum([c])"}, Value::Int(7))]
+    sum([c])"}, Value::int(7))]
 // A shadowing binder hides the constant rather than substituting through it: `x` in the
 // comprehension body is the element, not the 100 the outer `let` binds.
 #[case(indoc::indoc! {r#"
     x = 100
-    sum([x * 2 for x in [1, 2, 3]])"#}, Value::Int(12))]
+    sum([x * 2 for x in [1, 2, 3]])"#}, Value::int(12))]
 fn test_folded_collection_elements(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -456,7 +457,7 @@ fn a_discharged_definition_survives_planning() {
             y = x ^+ 2
             y
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -483,21 +484,26 @@ fn a_collection_reading_element_is_rejected() {
 #[case("sum([(-9223372036854775807 - 1) // 3])", -3_074_457_345_618_258_603)]
 #[case("sum([1 // (-9223372036854775807 - 1)])", -1)]
 fn signed_floor_division_elements_fold(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// An operation with **no result** is left for the runtime, which is where it faults.
 ///
-/// Folding it would answer where the runtime does not: an overflowing `*` panics in a debug
-/// build, and `// 0` panics in both.
+/// Folding it would answer where the runtime does not: `// 0` panics.
+#[test]
+#[should_panic(expected = "constant folding did not reduce this one")]
+fn an_element_with_no_result_is_rejected() {
+    run_pipeline("sum([1 // 0])");
+}
+
+/// An element whose `Int` lies outside `i64` folds, as a collection literal's element must: a
+/// literal holds an `Int` of any size (`Lit::Int`).
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::overflow("sum([9223372036854775807 * 2])")]
-#[case::division_by_zero("sum([1 // 0])")]
-#[case::division_overflow("sum([(-9223372036854775807 - 1) // (0 - 1)])")]
-#[should_panic(expected = "constant folding did not reduce this one")]
-fn an_element_with_no_result_is_rejected(#[case] code: &str) {
-    run_pipeline(code);
+#[case::product("sum([9223372036854775807 * 2])", (1 << 64) - 2)]
+#[case::quotient("sum([(-9223372036854775807 - 1) // (0 - 1)])", 1 << 63)]
+fn an_element_past_i64_folds(#[case] code: &str, #[case] expected: i128) {
+    check_scalar(code, Value::Int(Int::from(expected)));
 }
 
 /// A **compound** constant read inside an element is moved into it before planning, so the
@@ -513,7 +519,7 @@ fn an_element_built_from_a_compound_constant_folds() {
         indoc! {r"
             p = (1, 2)
             sum([p.0 + p.1])"},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -537,7 +543,7 @@ fn a_downstream_refined_sum_folds_its_element() {
             y = sum([1 + 2, 3])
             z = y ^+ 1
             z"},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -549,7 +555,7 @@ fn an_unrefined_downstream_sum_leaves_the_element_foldable() {
             y = sum([1 + 2, 3])
             z = y + 1
             z"},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -570,7 +576,7 @@ fn an_unrefined_downstream_sum_leaves_the_element_foldable() {
         def f(c: Collection(Int)):
             sum(c)
         f(box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -578,7 +584,7 @@ fn an_unrefined_downstream_sum_leaves_the_element_foldable() {
         def f(c: Collection(Int)):
             sum(c)
         f(box([10, 20]))"#},
-    Value::Int(30)
+    Value::int(30)
 )]
 // A `List(Int)` param — the `UIntRanges` kind — resolves the same way.
 #[case(
@@ -587,7 +593,7 @@ fn an_unrefined_downstream_sum_leaves_the_element_foldable() {
         def f(c: List(Int)):
             sum(c)
         f(box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -595,7 +601,7 @@ fn an_unrefined_downstream_sum_leaves_the_element_foldable() {
         def f(c: List(Int)):
             sum(c)
         f(box([10, 20, 30]))"#},
-    Value::Int(60)
+    Value::int(60)
 )]
 fn test_collection_param_consumed(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -607,28 +613,28 @@ fn test_collection_param_consumed(#[case] code: &str, #[case] expected: Value) {
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("2 + 3", Value::Int(5))]
-#[case("4 * 5", Value::Int(20))]
-#[case("4 - 5", Value::Int(-1))]
-#[case("1 + 2 - 3 * 4", Value::Int(-9))]
-#[case("1 + 2 * 3 - 4", Value::Int(3))]
-#[case("1 + 2 * (3 - 4)", Value::Int(-1))]
-#[case("7 // 2", Value::Int(3))]
+#[case("2 + 3", Value::int(5))]
+#[case("4 * 5", Value::int(20))]
+#[case("4 - 5", Value::int(-1))]
+#[case("1 + 2 - 3 * 4", Value::int(-9))]
+#[case("1 + 2 * 3 - 4", Value::int(3))]
+#[case("1 + 2 * (3 - 4)", Value::int(-1))]
+#[case("7 // 2", Value::int(3))]
 // `^+` computes the sum `+` computes; the two differ only in the result type
 // (`tests/it/type_check.rs`, `refining_addition_records_the_sum`), and op-conversion
 // maps both to the one runtime addition.
-#[case("2 ^+ 3", Value::Int(5))]
-#[case("1 ^+ 2 * 3 - 4", Value::Int(3))]
+#[case("2 ^+ 3", Value::int(5))]
+#[case("1 ^+ 2 * 3 - 4", Value::int(3))]
 // `**` scales a constant without spelling out the zeroes.
-#[case("10 ** 8", Value::Int(100_000_000))]
+#[case("10 ** 8", Value::int(100_000_000))]
 // Parenthesised, an inner `**` is a base rather than an exponent. The other grouping is
 // rejected (`an_exponent_not_shown_non_negative_is_rejected`'s `chain`).
-#[case("(2 ** 3) ** 2", Value::Int(64))]
+#[case("(2 ** 3) ** 2", Value::int(64))]
 // Tighter than `*` on either side.
-#[case("2 * 3 ** 2", Value::Int(18))]
-#[case("3 ** 2 * 2", Value::Int(18))]
+#[case("2 * 3 ** 2", Value::int(18))]
+#[case("3 ** 2 * 2", Value::int(18))]
 // Tighter than the unary minus on its left: `-(2 ** 2)`.
-#[case("-2 ** 2", Value::Int(-4))]
+#[case("-2 ** 2", Value::int(-4))]
 fn test_arithmetic(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -662,11 +668,11 @@ fn an_exponent_not_shown_non_negative_is_rejected(#[case] code: &str) {
 /// What a program *can* show, which is what the refinement admits.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::literal("2 ** 3", Value::Int(8))]
-#[case::zero("2 ** 0", Value::Int(1))]
+#[case::literal("2 ** 3", Value::int(8))]
+#[case::zero("2 ** 0", Value::int(1))]
 // `a ** 0` is `1` for every base, `0` included: the fold seeds at the identity and the
 // loop never runs.
-#[case::zero_to_the_zero("0 ** 0", Value::Int(1))]
+#[case::zero_to_the_zero("0 ** 0", Value::int(1))]
 // The caller carries the proof, so the body needs none of its own.
 #[case::annotated_parameter(
     indoc! {r#"
@@ -675,7 +681,7 @@ fn an_exponent_not_shown_non_negative_is_rejected(#[case] code: &str) {
 
         f(3)
     "#},
-    Value::Int(8)
+    Value::int(8)
 )]
 fn a_provably_non_negative_exponent_is_accepted(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -688,7 +694,7 @@ fn a_provably_non_negative_exponent_is_accepted(#[case] code: &str, #[case] expe
 #[test]
 #[should_panic(expected = "post-inference produced an invalid tree: [Type mismatch")]
 fn bug_comprehension_exponent_loses_its_bound() {
-    check_scalar("sum([2 ** x for x in [1, 2, 3]])", Value::Int(14));
+    check_scalar("sum([2 ** x for x in [1, 2, 3]])", Value::int(14));
 }
 
 /// A negative element is rejected as a type error, not an internal invariant failure.
@@ -700,18 +706,102 @@ fn a_negative_comprehension_element_is_rejected_as_an_exponent() {
     );
 }
 
-/// BUG: exponentiation silently wraps an unrepresentable result in every profile.
-/// These cases pin the current wrong values, not a language overflow policy. CHL has not
-/// chosen how to handle integer overflow; see `docs/chl-spec.md`, "Partiality is not yet
-/// defined [Open]". Replace these expectations when that policy is implemented.
-/// Addition, subtraction, and multiplication retain profile-dependent overflow behavior,
-/// tracked in the vault issue `interpreter-integer-arithmetic-divergences`.
+/// `Int` arithmetic is exact at every size: a result past `i64` is the integer itself, and
+/// one that comes back inside `i64` is an ordinary `Int` again.
+///
+/// The constants fold to literals of any size; the comprehensions compute every element at run
+/// time, and `sum` adds past `i64` too.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::past_the_width("2 ** 64", Value::Int(0))]
-#[case::the_sign_bit("2 ** 63", Value::Int(i64::MIN))]
-fn bug_exponentiation_silently_wraps(#[case] code: &str, #[case] expected: Value) {
-    check_scalar(code, expected);
+#[case::power_at_the_sign_bit("2 ** 63", 1 << 63)]
+#[case::power_past_the_width("2 ** 64", 1 << 64)]
+#[case::power_of_a_negative("(0 - 3) ** 41", -(3_i128.pow(41)))]
+#[case::sum("9223372036854775807 + 1", 1 << 63)]
+#[case::difference("(-9223372036854775807 - 1) - 1", -(1 << 63) - 1)]
+#[case::product("9223372036854775807 * 9223372036854775807", (i64::MAX as i128) * (i64::MAX as i128))]
+#[case::back_inside("(9223372036854775807 + 1) - 2", (i64::MAX - 1) as i128)]
+#[case::per_element_sum("sum([x + 1 for x in [9223372036854775807]])", 1 << 63)]
+#[case::per_element_product("sum([x * x for x in [-9223372036854775807 - 1]])", 1 << 126)]
+#[case::per_element_quotient("sum([x // (0 - 1) for x in [-9223372036854775807 - 1]])", 1 << 63)]
+#[case::per_element_power("sum([x ** 70 for x in [2]])", 1 << 70)]
+#[case::aggregate("sum([9223372036854775807, 9223372036854775807, 2])", 1 << 64)]
+#[case::aggregate_back_inside("sum([9223372036854775807, 1, -2])", (i64::MAX - 1) as i128)]
+fn int_arithmetic_is_exact_past_i64(#[case] code: &str, #[case] expected: i128) {
+    check_scalar(code, Value::Int(Int::from(expected)));
+}
+
+/// An integer literal has no size limit: one written past `i64` is that integer, as a constant,
+/// a list element and an operand.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::past_i64("9223372036854775808", "9223372036854775808")]
+#[case::negated_to_the_minimum("-9223372036854775808", "-9223372036854775808")]
+#[case::sum("9223372036854775808 + 1", "9223372036854775809")]
+#[case::back_inside("18446744073709551616 - 18446744073709551615", "1")]
+#[case::quotient("18446744073709551616 // 3", "6148914691236517205")]
+#[case::product_past_i128(
+    "340282366920938463463374607431768211456 * 340282366920938463463374607431768211456",
+    "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+)]
+#[case::element("sum([18446744073709551616, -1])", "18446744073709551615")]
+#[case::per_element(
+    "sum([x * 2 for x in [340282366920938463463374607431768211456]])",
+    "680564733841876926926749214863536422912"
+)]
+#[case::filter(
+    "sum([x for x in [18446744073709551616, 5] if x > 9223372036854775807])",
+    "18446744073709551616"
+)]
+#[case::binding(
+    indoc! {"
+        big = 18446744073709551616
+        big - 1
+    "},
+    "18446744073709551615"
+)]
+fn an_integer_literal_has_no_size_limit(#[case] code: &str, #[case] expected: &str) {
+    check_scalar(code, Value::Int(expected.parse().unwrap()));
+}
+
+/// Literals past `i64` compare by value, against each other and against small integers.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::greater("9223372036854775808 > 9223372036854775807", true)]
+#[case::equal("18446744073709551616 == 2 ** 64", true)]
+#[case::negative_below("-18446744073709551616 < 0 - 9223372036854775807", true)]
+fn a_literal_past_i64_compares_by_value(#[case] code: &str, #[case] expected: bool) {
+    check_scalar(code, Value::Bool(expected));
+}
+
+/// A constant whose value is larger than constant folding builds is computed at run time, and
+/// is the same integer: `2 ** 1000000` has a million bits, past the fold's cap
+/// (`src/ccl/planning/const_fold.rs`, "What does not fold").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
+    check_scalar("2 ** 1000000 // 2 ** 999999", Value::int(2));
+}
+
+/// `UInt - UInt` is an `Int`: the difference of two naturals is any integer, negative where
+/// the right is larger (`std.cambra`'s `Subtractable(UInt, UInt)`).
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::negative(indoc! {"
+    def diff(a: UInt, b: UInt) => Int:
+        a - b
+    diff(int_to_uint(3), int_to_uint(5))
+"}, -2)]
+#[case::per_element("sum([int_to_uint(x) - int_to_uint(10) for x in [1, 2, 3]])", -24)]
+#[case::largest_uint_round_trip(
+    "int_to_uint(18446744073709551615) - int_to_uint(0)",
+    18446744073709551615
+)]
+#[case::addition_retains_uint(
+    "sum([(int_to_uint(x) + int_to_uint(2)) - int_to_uint(3) for x in [4, 5]])",
+    7
+)]
+fn a_uint_difference_is_an_int(#[case] code: &str, #[case] expected: i128) {
+    check_scalar(code, Value::Int(Int::from(expected)));
 }
 
 // ---------------------------------------------------------------------------
@@ -756,9 +846,9 @@ fn test_bool_ops(#[case] code: &str, #[case] expected: Value) {
 // operators.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("sum([1 for x in [1, 2, 3] if (x > 1) ^ True])", Value::Int(1))]
-#[case("sum([1 for x in [1, 2, 3] if (x > 1) & True])", Value::Int(2))]
-#[case("sum([1 for x in [1, 2, 3] if (x > 1) | False])", Value::Int(2))]
+#[case("sum([1 for x in [1, 2, 3] if (x > 1) ^ True])", Value::int(1))]
+#[case("sum([1 for x in [1, 2, 3] if (x > 1) & True])", Value::int(2))]
+#[case("sum([1 for x in [1, 2, 3] if (x > 1) | False])", Value::int(2))]
 fn test_bool_ops_on_computed_operands(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -768,14 +858,14 @@ fn test_bool_ops_on_computed_operands(#[case] code: &str, #[case] expected: Valu
 /// these nothing reaches `apply_binop_column`'s dispatch for them.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::sub("sum([x - 1 for x in [1, 2, 3]])", Value::Int(3))]
-#[case::mul("sum([x * 2 for x in [1, 2, 3]])", Value::Int(12))]
-#[case::floor_div("sum([x // 2 for x in [2, 4, 6]])", Value::Int(6))]
-#[case::pow("sum([x ** 2 for x in [1, 2, 3]])", Value::Int(14))]
-#[case::add("sum([x + 10 for x in [1, 2]])", Value::Int(23))]
-#[case::concat(r#"sum([1 for x in ["a", "b"] if x + "!" == "a!"])"#, Value::Int(1))]
-#[case::string_order(r#"sum([1 for x in ["a", "b"] if x < "b"])"#, Value::Int(1))]
-#[case::int_order("sum([1 for x in [1, 2, 3] if x >= 2])", Value::Int(2))]
+#[case::sub("sum([x - 1 for x in [1, 2, 3]])", Value::int(3))]
+#[case::mul("sum([x * 2 for x in [1, 2, 3]])", Value::int(12))]
+#[case::floor_div("sum([x // 2 for x in [2, 4, 6]])", Value::int(6))]
+#[case::pow("sum([x ** 2 for x in [1, 2, 3]])", Value::int(14))]
+#[case::add("sum([x + 10 for x in [1, 2]])", Value::int(23))]
+#[case::concat(r#"sum([1 for x in ["a", "b"] if x + "!" == "a!"])"#, Value::int(1))]
+#[case::string_order(r#"sum([1 for x in ["a", "b"] if x < "b"])"#, Value::int(1))]
+#[case::int_order("sum([1 for x in [1, 2, 3] if x >= 2])", Value::int(2))]
 fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -792,7 +882,7 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
     Tile::data_function(Tile::positional_union(&[0, 0, 0, 1, 1], vec![
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; x ++ x ++ x",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
@@ -800,7 +890,7 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; y = x ++ x ++ x; y",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
@@ -808,11 +898,11 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
-#[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::Ints(vec![3])))]
-#[case("sum([1 for y in [1] ++ [2]])", Tile::Scalar(ColumnValue::Ints(vec![2])))]
-#[case("sum([1 for y in [1] ++ [2] ++ [3]])", Tile::Scalar(ColumnValue::Ints(vec![3])))]
-#[case("sum([1] ++ [2] ++ [3])", Tile::Scalar(ColumnValue::Ints(vec![6])))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
+#[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::ints(vec![3])))]
+#[case("sum([1 for y in [1] ++ [2]])", Tile::Scalar(ColumnValue::ints(vec![2])))]
+#[case("sum([1 for y in [1] ++ [2] ++ [3]])", Tile::Scalar(ColumnValue::ints(vec![3])))]
+#[case("sum([1] ++ [2] ++ [3])", Tile::Scalar(ColumnValue::ints(vec![6])))]
 fn test_unions(#[case] code: &str, #[case] expected: Tile) {
     let result = run_pipeline(code);
     assert_eq!(result, expected);
@@ -829,7 +919,7 @@ fn test_unions(#[case] code: &str, #[case] expected: Tile) {
 fn an_inline_union_generator_beside_a_second_generator() {
     check_scalar(
         "sum([x + y for x in ([1, 2] ++ [3, 4]) for y in [10, 20]])",
-        Value::Int(140),
+        Value::int(140),
     );
 }
 
@@ -842,7 +932,7 @@ fn a_let_bound_union_generator_beside_a_second_generator() {
         indoc! {r"
             xs = [1, 2] ++ [3, 4]
             sum([x + y for x in xs for y in [10, 20]])"},
-        Value::Int(140),
+        Value::int(140),
     );
 }
 
@@ -852,9 +942,9 @@ fn a_let_bound_union_generator_beside_a_second_generator() {
 //
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("x = 2; x", Value::Int(2))]
-#[case("x = 2; y = x; y", Value::Int(2))]
-#[case("x = 2; y = x; y + x + 1", Value::Int(5))]
+#[case("x = 2; x", Value::int(2))]
+#[case("x = 2; y = x; y", Value::int(2))]
+#[case("x = 2; y = x; y + x + 1", Value::int(5))]
 fn test_let_bindings(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -869,25 +959,25 @@ fn test_let_bindings(#[case] code: &str, #[case] expected: Value) {
 #[case(indoc::indoc! {r#"
     x := 0
     x += 1
-    x"#}, Value::Int(1))]
+    x"#}, Value::int(1))]
 #[case(indoc::indoc! {r#"
     x := 10
     x -= 3
-    x"#}, Value::Int(7))]
+    x"#}, Value::int(7))]
 #[case(indoc::indoc! {r#"
     x := 2
     x *= 5
-    x"#}, Value::Int(10))]
+    x"#}, Value::int(10))]
 #[case(indoc::indoc! {r#"
     x := 7
     x //= 2
-    x"#}, Value::Int(3))]
+    x"#}, Value::int(3))]
 // Chained augmented assignments accumulate correctly.
 #[case(indoc::indoc! {r#"
     x := 0
     x += 1
     x += 2
-    x"#}, Value::Int(3))]
+    x"#}, Value::int(3))]
 // Mix of an immutable `=` binding and a mutable `+=`: the plain local `y` is read
 // into the mutable-variable update. (A pre-mutation *snapshot* of the mutable variable — `y: Int = x`
 // before `x += 4` — is deliberately not tested here: a top-level mutable read
@@ -897,7 +987,7 @@ fn test_let_bindings(#[case] code: &str, #[case] expected: Value) {
     x := 0
     y = 10
     x += y
-    x"#}, Value::Int(10))]
+    x"#}, Value::int(10))]
 fn test_augmented_assignment(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -923,14 +1013,14 @@ fn test_let_nonscalar(#[case] code: &str, #[case] expected: Tile) {
 #[timeout(Duration::from_secs(10))]
 #[case(
     "('a', 1)",
-    make_tuple(&[Value::String("a".into()), Value::Int(1)])
+    make_tuple(&[Value::String("a".into()), Value::int(1)])
 )]
 #[case("('a', 1).0", Value::String("a".into()))]
-#[case("('a', 1).1", Value::Int(1))]
+#[case("('a', 1).1", Value::int(1))]
 #[case("x = ('a', 1); x.0", Value::String("a".into()))]
 // A positional key and a named one are the same operation, so they compose freely.
-#[case("r = (p=('a', 1), q=2); r.p.1", Value::Int(1))]
-#[case("t = ((1, 2), 3); t.0.1", Value::Int(2))]
+#[case("r = (p=('a', 1), q=2); r.p.1", Value::int(1))]
+#[case("t = ((1, 2), 3); t.0.1", Value::int(2))]
 fn test_tuples(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -938,16 +1028,16 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
 // A tuple pattern binds each name to its position, with or without parentheses, at any depth.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("a, b = (1, 2); a * 10 + b", Value::Int(12))]
-#[case("(a, b) = (1, 2); a * 10 + b", Value::Int(12))]
-#[case("(a, (b, c)) = (1, (2, 3)); a * 100 + b * 10 + c", Value::Int(123))]
-#[case("a, (b, c) = (1, (2, 3)); a * 100 + b * 10 + c", Value::Int(123))]
+#[case("a, b = (1, 2); a * 10 + b", Value::int(12))]
+#[case("(a, b) = (1, 2); a * 10 + b", Value::int(12))]
+#[case("(a, (b, c)) = (1, (2, 3)); a * 100 + b * 10 + c", Value::int(123))]
+#[case("a, (b, c) = (1, (2, 3)); a * 100 + b * 10 + c", Value::int(123))]
 // Every element is read before any name binds, so a swap reads the old values.
-#[case("a, b = (1, 2); b, a = (a, b); a * 10 + b", Value::Int(21))]
+#[case("a, b = (1, 2); b, a = (a, b); a * 10 + b", Value::int(21))]
 // A value that is not a tuple literal is taken apart by projection.
 #[case(
     "t = (1, (2, 3)); a, (b, c) = t; a * 100 + b * 10 + c",
-    Value::Int(123)
+    Value::int(123)
 )]
 #[case(
     indoc! {"
@@ -956,18 +1046,18 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
         a, b = f(5)
         a * 10 + b
     "},
-    Value::Int(56),
+    Value::int(56),
 )]
 // A feed place read out of a tuple is the channel it names, whether the tuple is taken apart
 // where it is written or bound to a name first.
-#[case("out: Feed(_); o, k = (out, 3); out << k; sum(o)", Value::Int(3))]
+#[case("out: Feed(_); o, k = (out, 3); out << k; sum(o)", Value::int(3))]
 #[case(
     "out: Feed(_); t = (1, (2, out)); o = t.1.1; out << t.0; sum(o)",
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case(
     "out: Feed(_); t = (1, (2, out)); a, (b, o) = t; out << a + b; sum(o)",
-    Value::Int(3)
+    Value::int(3)
 )]
 // A pattern binds in a loop body, a function body and a transaction block as at the top level.
 #[case(
@@ -978,7 +1068,7 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
             t += a + b
         t
     "},
-    Value::Int(33)
+    Value::int(33)
 )]
 #[case(
     indoc! {"
@@ -988,7 +1078,7 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
             out << a * b
         sum(out)
     "},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case(
     indoc! {"
@@ -997,7 +1087,7 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
             a * 10 + b
         f((1, 2))
     "},
-    Value::Int(12)
+    Value::int(12)
 )]
 // A constructor pattern takes its component apart.
 #[case(
@@ -1006,7 +1096,7 @@ fn test_tuples(#[case] code: &str, #[case] expected: Value) {
         (Price::new(p), q) = (Price::new(3), 4)
         p * 10 + q
     "},
-    Value::Int(34)
+    Value::int(34)
 )]
 fn test_tuple_patterns(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1102,7 +1192,7 @@ fn a_wildcard_is_no_outer_binding_of_a_loop() {
                 _ = x
             a
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1120,7 +1210,7 @@ fn a_mutable_assignment_to_the_wildcard_declares_nothing() {
                 _ := bump(&x)
             x
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1153,7 +1243,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
             total += a * b
         total
     "},
-    Value::Int(50)
+    Value::int(50)
 )]
 #[case(
     indoc! {"
@@ -1162,7 +1252,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
             out << k + v
         sum(out)
     "},
-    Value::Int(33)
+    Value::int(33)
 )]
 #[case(
     indoc! {"
@@ -1171,7 +1261,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
             total += 1
         total
     "},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc! {"
@@ -1180,7 +1270,7 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
                 yield a + b
         sum(pair_sums([(1, 2), (3, 4)]))
     "},
-    Value::Int(10)
+    Value::int(10)
 )]
 // A pattern's names are the loop's, so `a` shadows the mutable variable it spells over the
 // body and leaves it unwritten.
@@ -1192,18 +1282,18 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
             total += a + c
         total + a
     "},
-    Value::Int(133)
+    Value::int(133)
 )]
-#[case("sum([a * b for (a, b) in [(1, 10), (2, 20)]])", Value::Int(50))]
-#[case("sum([k + v for k, v in [(1, 10), (2, 20)] if k > 1])", Value::Int(22))]
-#[case("sum([a * b for a, b in [(1, 10), (2, 20)]])", Value::Int(50))]
-#[case("sum([1 for _ in [7, 8, 9]])", Value::Int(3))]
+#[case("sum([a * b for (a, b) in [(1, 10), (2, 20)]])", Value::int(50))]
+#[case("sum([k + v for k, v in [(1, 10), (2, 20)] if k > 1])", Value::int(22))]
+#[case("sum([a * b for a, b in [(1, 10), (2, 20)]])", Value::int(50))]
+#[case("sum([1 for _ in [7, 8, 9]])", Value::int(3))]
 // A later generator rebinding a pattern's name shadows it there.
 #[case(
     "ys = [100, 200]; sum([a + b for (a, b) in [(1, 10)] for a in ys])",
-    Value::Int(320)
+    Value::int(320)
 )]
-#[case("_, b = (1, 2); b", Value::Int(2))]
+#[case("_, b = (1, 2); b", Value::int(2))]
 // A type with one constructor matches every value, so its constructor pattern is a binder.
 #[case(
     indoc! {"
@@ -1213,14 +1303,14 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
             total += c
         total
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 #[case(
     indoc! {"
         type Price = {Int where _ >= 0}
         sum([c for Price::new(c) in [Price::new(3), Price::new(4)] if c > 3])
     "},
-    Value::Int(4)
+    Value::int(4)
 )]
 // A pattern binder on an inner loop and on an inner generator, whose guard reads both binders.
 #[case(
@@ -1231,11 +1321,11 @@ fn a_pattern_binding_a_name_twice_is_refused(#[case] code: &str) {
                 total += a * b + x
         total
     "},
-    Value::Int(106)
+    Value::int(106)
 )]
 #[case(
     "sum([a * b + c for c in [1, 2] for (a, b) in [(1, 10), (2, 20)] if a < c])",
-    Value::Int(12)
+    Value::int(12)
 )]
 fn test_binder_patterns(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1415,7 +1505,7 @@ fn a_constant_list_element_is_not_refused_as_varying(#[case] body: &str) {
     5
 )]
 fn a_filter_holds_at_each_use_of_a_generic_definition(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A definition generic in two collections it joins refuses a call passing them differently

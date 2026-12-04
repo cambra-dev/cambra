@@ -36,6 +36,8 @@ use chl_parser::ast::{
 use crate::value::{Collection, Value};
 use chl_parser::SurfaceBuiltin;
 use chl_parser::places::{Place, places, site_tag};
+use num_bigint::BigInt;
+use num_traits::{One, Pow, Signed, ToPrimitive, Zero};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -1752,8 +1754,8 @@ impl Interp {
                 let mut entries = c.entries().to_vec();
                 let positional = entries.iter().all(|(k, _)| matches!(k, Value::Int(_)));
                 if positional {
-                    entries.sort_by_key(|(k, _)| match k {
-                        Value::Int(i) => *i,
+                    entries.sort_by(|(a, _), (b, _)| match (a, b) {
+                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
                         _ => unreachable!("checked above"),
                     });
                 } else {
@@ -2927,7 +2929,7 @@ impl Interp {
 
     fn eval_expr(&mut self, e: &Spanned<Expr>) -> Result<Value, Error> {
         match &e.node {
-            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(*i)),
+            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(BigInt::from(i))),
             Expr::Lit(Lit::String(s)) => Ok(Value::Str(s.to_string())),
             Expr::Lit(Lit::Bool(b)) => Ok(Value::Bool(*b)),
 
@@ -3064,10 +3066,7 @@ impl Interp {
                 }
                 match (op.unrefined(), v) {
                     (_, Value::Pending) => Ok(Value::Pending),
-                    (UnaryOp::Neg, Value::Int(i)) => i
-                        .checked_neg()
-                        .map(Value::Int)
-                        .ok_or_else(|| Error::Message(format!("-({i}) is not defined"))),
+                    (UnaryOp::Neg, Value::Int(i)) => Ok(Value::Int(-i)),
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     (op, v) => err(format!("unsupported unary {op:?} on {v}")),
                 }
@@ -3334,7 +3333,7 @@ impl Interp {
                     Value::Pending => return Ok(Value::Pending),
                     _ => return err("`sum` takes a collection"),
                 };
-                let mut total = Value::Int(0);
+                let mut total = Value::Int(BigInt::from(0));
                 for (_, v) in c.entries() {
                     let Value::Int(_) = v else {
                         return err("`sum` takes a collection of integers");
@@ -3677,53 +3676,59 @@ impl Interp {
 }
 
 /// Integer division rounding toward negative infinity, the `//` of `docs/chl-spec.md`, "3.3
-/// Arithmetic and logical operators".
-fn floor_div(a: i64, b: i64) -> Option<i64> {
-    let q = a.checked_div(b)?;
-    let rounds_down = a % b != 0 && ((a < 0) != (b < 0));
+/// Arithmetic and logical operators", or `None` for a zero divisor.
+fn floor_div(a: &BigInt, b: &BigInt) -> Option<BigInt> {
+    if b.is_zero() {
+        return None;
+    }
+    let q = a / b;
+    let rounds_down = !(a % b).is_zero() && (a.is_negative() != b.is_negative());
     Some(if rounds_down { q - 1 } else { q })
 }
 
-/// `base ** exponent`, or `None` where it has no value: a negative exponent, or a result
-/// outside `i64`. The exponent is taken whole, so `1 ** 5000000000` is `1`.
-///
-/// Computes by squaring and checks each square for overflow. A square that overflows is a power
-/// of `base` no larger than the result's, so the result overflows too.
-fn int_pow(mut base: i64, exponent: i64) -> Option<i64> {
-    let mut exponent = u64::try_from(exponent).ok()?;
-    let mut acc: i64 = 1;
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            acc = acc.checked_mul(base)?;
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base = base.checked_mul(base)?;
-        }
+/// `base ** exponent`, or `None` where it has no value the interpreter can compute: a negative
+/// exponent, or a power past a `u32` exponent of a base other than `0`, `1` and `-1`, too large
+/// to hold. The exponent is taken whole, so `1 ** 5000000000` is `1`.
+fn int_pow(base: &BigInt, exponent: &BigInt) -> Option<BigInt> {
+    if exponent.is_negative() {
+        return None;
     }
-    Some(acc)
+    if let Some(e) = exponent.to_u32() {
+        return Some(Pow::pow(base, e));
+    }
+    if base.is_zero() || base.is_one() {
+        Some(base.clone())
+    } else if *base == BigInt::from(-1) {
+        Some(if (exponent % 2u8).is_zero() {
+            BigInt::from(1)
+        } else {
+            base.clone()
+        })
+    } else {
+        None
+    }
 }
 
-/// Apply a binary operator. An overflow or a division by zero is an [`Error`]: the spec leaves
-/// it undefined (`docs/chl-spec.md`, "Partiality is not yet defined [Open]").
+/// Apply a binary operator. A division by zero is an [`Error`]: the spec leaves it undefined
+/// (`docs/chl-spec.md`, "Partiality is not yet defined [Open]"). Integer arithmetic is exact.
 fn binop(op: BinOp, l: Value, r: Value) -> Result<Value, Error> {
     if any_pending([&l, &r]) {
         return Ok(Value::Pending);
     }
-    let int = |v: Option<i64>| {
+    let int = |v: Option<BigInt>| {
         v.map(Value::Int)
             .ok_or_else(|| Error::Message(format!("{l} {op:?} {r} is not defined")))
     };
     match (op, &l, &r) {
-        (BinOp::Add | BinOp::AddRefined, Value::Int(a), Value::Int(b)) => int(a.checked_add(*b)),
+        (BinOp::Add | BinOp::AddRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a + b)),
         (BinOp::Add, Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-        (BinOp::Sub | BinOp::SubRefined, Value::Int(a), Value::Int(b)) => int(a.checked_sub(*b)),
-        (BinOp::Mul | BinOp::MulRefined, Value::Int(a), Value::Int(b)) => int(a.checked_mul(*b)),
-        (BinOp::FloorDiv, Value::Int(a), Value::Int(b)) => int(floor_div(*a, *b)),
+        (BinOp::Sub | BinOp::SubRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a - b)),
+        (BinOp::Mul | BinOp::MulRefined, Value::Int(a), Value::Int(b)) => Ok(Value::Int(a * b)),
+        (BinOp::FloorDiv, Value::Int(a), Value::Int(b)) => int(floor_div(a, b)),
         // The interpreter discharges no refinement, so a negative exponent the compiler rejects
         // where it is written (`docs/chl-spec.md`, "3.3 Arithmetic and logical operators")
         // arrives here and is refused.
-        (BinOp::Pow, Value::Int(a), Value::Int(b)) => int(int_pow(*a, *b)),
+        (BinOp::Pow, Value::Int(a), Value::Int(b)) => int(int_pow(a, b)),
         (BinOp::LogicalAnd, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a && *b)),
         (BinOp::LogicalOr, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(*a || *b)),
         (BinOp::LogicalXor, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
@@ -3773,10 +3778,7 @@ fn builtin_function(
             _ => return None,
         },
         ("Negatable", "neg") => match values {
-            [Value::Int(i)] => i
-                .checked_neg()
-                .map(Value::Int)
-                .ok_or_else(|| Error::Message(format!("-({i}) is not defined"))),
+            [Value::Int(i)] => Ok(Value::Int(-i)),
             _ => return None,
         },
         _ => return None,
@@ -3850,12 +3852,13 @@ mod tests {
 
     #[test]
     fn floor_division_rounds_toward_negative_infinity() {
-        assert_eq!(floor_div(7, 2), Some(3));
-        assert_eq!(floor_div(7, -2), Some(-4));
-        assert_eq!(floor_div(-7, 2), Some(-4));
-        assert_eq!(floor_div(-7, -2), Some(3));
-        assert_eq!(floor_div(6, -2), Some(-3));
-        assert_eq!(floor_div(1, 0), None);
+        let div = |a: i64, b: i64| floor_div(&a.into(), &b.into());
+        assert_eq!(div(7, 2), Some(3.into()));
+        assert_eq!(div(7, -2), Some((-4).into()));
+        assert_eq!(div(-7, 2), Some((-4).into()));
+        assert_eq!(div(-7, -2), Some(3.into()));
+        assert_eq!(div(6, -2), Some((-3).into()));
+        assert_eq!(div(1, 0), None);
     }
 
     /// A qualified label or tag is a different one from the unqualified label or
@@ -4167,11 +4170,11 @@ mod tests {
             out << 2 ** 10 + 0 ** 0 + (-3) ** 3
         "#});
         assert_eq!(v.to_string(), "[(): 998]");
-        let e = refused(indoc! {r#"
+        let v = out(indoc! {r#"
             out = test_sink()
             out << 2 ** 64
         "#});
-        assert!(e.contains("is not defined"), "{e}");
+        assert_eq!(v.to_string(), "[(): 18446744073709551616]");
         let e = refused(indoc! {r#"
             out = test_sink()
             out << 2 ** (0 - 3)
@@ -4290,7 +4293,8 @@ mod tests {
         assert_eq!(v.to_string(), "[(): 34]");
     }
 
-    /// An exponent past `u32` still has a value where the power does not overflow.
+    /// An exponent past `u32` has a value for a base of `-1`, `0` or `1`, whose powers stay
+    /// that small.
     #[test]
     fn a_large_exponent_of_a_unit_base_is_defined() {
         let v = out(indoc! {r#"
@@ -4300,11 +4304,24 @@ mod tests {
         assert_eq!(v.to_string(), "[(): 0]");
     }
 
+    /// Integer arithmetic is exact at every size, and a literal may lie past `i64`.
     #[test]
-    fn overflow_is_not_defined() {
+    fn integer_arithmetic_is_exact() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            out << (9223372036854775807 + 1, 2 ** 64 - 18446744073709551616, (0 - 9223372036854775808) // (0 - 1), -(0 - 9223372036854775808))
+        "#});
+        assert_eq!(
+            v.to_string(),
+            "[(): (_0: 9223372036854775808, _1: 0, _2: 9223372036854775808, _3: 9223372036854775808)]"
+        );
+    }
+
+    #[test]
+    fn a_zero_divisor_is_not_defined() {
         let e = refused(indoc! {r#"
             out = test_sink()
-            out << 9223372036854775807 + 1
+            out << 1 // (1 - 1)
         "#});
         assert!(e.contains("is not defined"), "{e}");
     }

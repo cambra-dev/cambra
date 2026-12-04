@@ -3802,7 +3802,7 @@ fn curried_levels(ty: &Type) -> usize {
 pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
     match &expr.node {
         TypedExprNode::Lit(lit) => Ok(match lit {
-            Lit::Int(n) => Value::Int(*n),
+            Lit::Int(n) => Value::Int(n.clone()),
             Lit::String(s) => Value::String(s.clone()),
             Lit::Bool(b) => Value::Bool(*b),
             Lit::Unit => Value::Unit,
@@ -3885,7 +3885,7 @@ pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
 /// Compile a CCL literal to a [`Constant`] scalar operator.
 fn compile_lit(lit: &Lit) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let (value, extent) = match lit {
-        Lit::Int(n) => (Value::Int(*n), Extent::Base(BaseType::Int)),
+        Lit::Int(n) => (Value::Int(n.clone()), Extent::Base(BaseType::Int)),
         Lit::String(s) => (Value::String(s.clone()), Extent::Base(BaseType::String)),
         Lit::Bool(b) => (Value::Bool(*b), Extent::Base(BaseType::Bool)),
         Lit::Unit => (Value::Unit, Extent::Base(BaseType::Unit)),
@@ -5949,7 +5949,7 @@ fn apply_binop(
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let record_extent = value_extent_at(input.tiling(), level);
-    let out_extent = binop_output_extent(&op);
+    let out_extent = binop_output_extent(op, &field_extent_of(&record_extent, &tuple_field(0))?);
     let fn_value = Value::ComputableFunction(FunctionDef::BinOp(op));
     let fn_extent = Extent::Function {
         domain: Box::new(record_extent),
@@ -6558,7 +6558,11 @@ fn extract_usize_list(expr: &Expr) -> Result<Vec<usize>, ConversionError> {
                     "permute_domain requires literal list arg".into(),
                 ));
             };
-            Ok(*n as usize)
+            n.to_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    ConversionError::Unsupported("permute_domain position is not a `usize`".into())
+                })
         })
         .collect::<Result<Vec<_>, _>>()
 }
@@ -6636,7 +6640,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::let_bind(
                 "b",
                 Occurrence::mint(),
@@ -6679,7 +6683,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::tuple(vec![inner, outer_use]),
         );
 
@@ -6743,7 +6747,7 @@ mod variant_ctor_tests {
     /// the net-new `VariantCtor` op-conversion arm end-to-end (construct → read).
     #[test]
     fn variant_ctor_op_conversion_reads_back_union() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(7)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(7)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -6765,7 +6769,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(7)),
+                inner: Box::new(Value::int(7)),
             }
         );
     }
@@ -6805,7 +6809,7 @@ mod variant_ctor_tests {
     /// that lets a later branch emit a variant-shaped decision through the pipeline.
     #[test]
     fn variant_ctor_survives_channelize_and_lambda_elim() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(3)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(3)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -6829,7 +6833,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(3)),
+                inner: Box::new(Value::int(3)),
             }
         );
     }
@@ -7024,13 +7028,13 @@ mod variant_ctor_tests {
         let stream_tile = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::record(HashMap::from([
-                ("time".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                ("time".into(), Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
                     Tile::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
-                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                     )])),
                 ),
             ]))),
@@ -7065,9 +7069,9 @@ mod variant_ctor_tests {
         // payload (1, 2), so the outer element and the payload co-iterate by key.
         assert_eq!(
             fields["out_t"],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
-        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::ints(vec![1, 2])));
     }
 
     /// **In-lambda `VariantCtor` composes** — the writer-decision shape. A
@@ -7091,7 +7095,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Compare(CompareKind::Equals),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(0)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(0)), int_ty.clone())),
                 obligation: Default::default(),
             },
             Type::Base(CclBase::Bool),
@@ -7100,7 +7104,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Arithmetic(ArithmeticKind::Add),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(1)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(1)), int_ty.clone())),
                 obligation: Default::default(),
             },
             int_ty.clone(),
@@ -7160,7 +7164,7 @@ mod variant_ctor_tests {
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: Tile::data_function(
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -7190,7 +7194,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(1)),
+                inner: Box::new(Value::int(1)),
             }
         );
         assert_eq!(

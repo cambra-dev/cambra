@@ -57,9 +57,9 @@
 //! downstream `^+` on a scalar binder leaves the literal foldable
 //! (`a_downstream_refined_sum_folds_its_element`).
 //!
-//! **A string longer than [`MAX_FOLDED_STRING`].** Concatenation is the one fold whose
-//! result can be much larger than its operands, and a doubling chain is exponential in the
-//! source's length; above the cap the runtime builds the value once instead.
+//! **A result exceeding the compile-time limit.** A string or integer magnitude can occupy up
+//! to `MAX_FOLDED_BYTES` bytes. The pass checks a lower bound before multiplication or
+//! exponentiation and checks the computed result against the cap afterward.
 //!
 //! **A compound constant**, including a `Let` of a tuple, a record or a variant.
 //! Substituting one copies nodes, and a copy needs minted [`NodeId`]s and a recording
@@ -67,9 +67,8 @@
 //! with a `Lit` mints nothing and duplicates no id, which is why this pass opens no
 //! recording.
 //!
-//! **An operation with no result**: integer overflow, and division by zero. Every
-//! arithmetic case goes through a guard or a `checked_*`, and declining leaves the
-//! application in place for the runtime to evaluate as it would have.
+//! **An undefined operation.** Examples include division by zero and a negative exponent.
+//! Declining leaves the application for runtime evaluation.
 //!
 //! **Types.** A refinement predicate is a shared `Rc` whose structural identity is what
 //! matches a producer's contract against its consumer's
@@ -90,6 +89,8 @@
 
 use super::*;
 use crate::ccl::scope::{ScopedItemMut, for_each_scoped_item_mut};
+use crate::constant_eval::{ConstEvalError, MAX_FOLDED_BYTES, MAX_FOLDED_INT_BITS};
+use crate::int::Int;
 
 /// Replace every closed scalar computation in `expr` with its value.
 pub(super) fn fold_constants(expr: &mut Expr) {
@@ -390,10 +391,12 @@ fn reduce(expr: &Expr, consts: &Consts) -> Option<Reduction> {
                     else {
                         return None;
                     };
-                    eval_binop(*op, left, right)
+                    eval_binop(*op, left, right).ok()
                 }
                 Builtin::Neg => match &argument.node {
-                    TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),
+                    TypedExprNode::Lit(Lit::Int(n)) if n.bits() <= MAX_FOLDED_INT_BITS => {
+                        Some(Lit::Int(-n))
+                    }
                     _ => None,
                 },
                 Builtin::NotFn => match &argument.node {
@@ -418,68 +421,33 @@ fn reduce(expr: &Expr, consts: &Consts) -> Option<Reduction> {
     lit.map(Reduction::Lit)
 }
 
-/// The longest string concatenation this pass will build.
-///
-/// Folding trades compile-time memory for run-time work, and concatenation is where that
-/// trade turns over: the result is as large as both operands together, it is stored in
-/// `Consts`, and it is cloned at every occurrence the substitution reaches.
-const MAX_FOLDED_STRING: usize = 64 * 1024;
-
-/// Fold one closed application, or decline.
-///
-/// **The runtime computes the value; this decides whether to ask.** The kernel
-/// [`crate::scalar_ops`] holds is the same one the `BinOp` operator will run, called here
-/// on a one-element column, so agreement is by construction rather than by two
-/// implementations being kept in step. What belongs to the fold is the exclusion list, and
-/// that is what [`runtime_answers`] is.
-pub(crate) fn eval_binop(op: BinOpKind, left: &Lit, right: &Lit) -> Option<Lit> {
-    let rt = crate::scalar_ops::BinOpKind::from(op);
-    if !runtime_answers(rt, left, right) {
-        return None;
-    }
-    apply_one(rt, left, right)
-}
-
-/// Whether the runtime answers this application at all.
-///
-/// Each arm is one of the module doc's exclusions. Declining leaves the application in
-/// place, and the operator evaluates it as it would have.
-fn runtime_answers(op: crate::scalar_ops::BinOpKind, left: &Lit, right: &Lit) -> bool {
-    use crate::scalar_ops::{ArithmeticKind as A, BinOpKind as B};
-    match (op, left, right) {
-        (B::Arithmetic(a), Lit::Int(l), Lit::Int(r)) => match a {
-            A::Add => l.checked_add(*r).is_some(),
-            A::Sub => l.checked_sub(*r).is_some(),
-            A::Mul => l.checked_mul(*r).is_some(),
-            A::FloorDiv => l.checked_div(*r).is_some(),
-            // Exponentiation has no no-result case: the runtime raises by squaring through
-            // `wrapping_mul`, so a result past `i64` is a wrapped value and the fold
-            // answers the same one. A negative exponent cannot arrive — `**` states
-            // `{Int | __elem >= 0}` of it (`src/ccl/lower/exprs.rs`) — and is excluded here
-            // because the kernel asserts on one rather than declining.
-            A::Pow => *r >= 0,
-        },
-        // Bounded, because a chain of doublings is linear in the source and exponential in
-        // the result: thirty `s = s + s` lines reach a gigabyte, and the value is then
-        // copied into `Consts` and again at every occurrence it is read at. Above the cap
-        // the runtime builds it once, lazily, as it did before this pass.
-        (B::Concat, Lit::String(l), Lit::String(r)) => l.len() + r.len() <= MAX_FOLDED_STRING,
-        // `unit` is excluded: the runtime has no comparison for it and panics, so folding
-        // one would answer a program the runtime refuses.
-        (B::Compare(_), Lit::Int(_), Lit::Int(_))
-        | (B::Compare(_), Lit::String(_), Lit::String(_))
-        | (B::Compare(_), Lit::Bool(_), Lit::Bool(_))
-        | (B::BoolLogic(_), Lit::Bool(_), Lit::Bool(_)) => true,
-        _ => false,
+/// Decline growth that must exceed the result cap before running the kernel. For multiplication
+/// and powers the upper bound is at most twice the cap whenever the lower bound fits.
+fn check_int_operation(
+    op: crate::scalar_ops::ArithmeticKind,
+    left: &Int,
+    right: &Int,
+) -> Result<(), ConstEvalError> {
+    use crate::scalar_ops::ArithmeticKind as A;
+    let (lb, rb) = (left.bits(), right.bits());
+    match op {
+        A::FloorDiv if right.is_zero() => Err(ConstEvalError::Undefined),
+        A::Pow if right.is_negative() => Err(ConstEvalError::Undefined),
+        A::Mul if lb > 0 && rb > 0 => {
+            ConstEvalError::check_size(lb.saturating_add(rb - 1) <= MAX_FOLDED_INT_BITS)
+        }
+        A::Pow if lb > 1 => ConstEvalError::check_size(
+            right
+                .to_u64()
+                .is_some_and(|e| e <= (MAX_FOLDED_INT_BITS - 1) / (lb - 1)),
+        ),
+        _ => Ok(()),
     }
 }
 
-/// The kernel's answer for one pair, as a literal.
-///
-/// A one-element column in and the single position out. `None` is a pairing the kernel has
-/// no arm for, which [`runtime_answers`] has already excluded — kept as a `None` rather
-/// than an `unreachable!` because the two enumerations are separate matches.
-fn apply_one(op: crate::scalar_ops::BinOpKind, left: &Lit, right: &Lit) -> Option<Lit> {
+/// Evaluate a closed scalar application with the runtime kernel and a compile-time result cap.
+pub(crate) fn eval_binop(op: BinOpKind, left: &Lit, right: &Lit) -> Result<Lit, ConstEvalError> {
+    let op = crate::scalar_ops::BinOpKind::from(op);
     use crate::scalar_ops as rt;
     use crate::view::View;
     /// One position per operand: a value repeated once.
@@ -489,35 +457,49 @@ fn apply_one(op: crate::scalar_ops::BinOpKind, left: &Lit, right: &Lit) -> Optio
     match (op, left, right) {
         (rt::BinOpKind::Arithmetic(a), Lit::Int(l), Lit::Int(r)) => {
             let mut out = Vec::new();
-            rt::zip_arithmetic(a, one(l), one(r), &mut out);
-            Some(Lit::Int(out.pop()?))
+            check_int_operation(a, l, r)?;
+            rt::zip_big_arithmetic(a, one(l), one(r), &mut out);
+            let value = out.pop().expect("one input row computes one result");
+            ConstEvalError::check_size(value.bits() <= MAX_FOLDED_INT_BITS)?;
+            Ok(Lit::Int(value))
         }
         (rt::BinOpKind::Concat, Lit::String(l), Lit::String(r)) => {
             let mut out = Vec::new();
+            ConstEvalError::check_size(l.len().saturating_add(r.len()) <= MAX_FOLDED_BYTES)?;
             rt::zip_concat(one(l), one(r), &mut out);
-            Some(Lit::String(out.pop()?))
+            Ok(Lit::String(
+                out.pop().expect("one input row computes one result"),
+            ))
         }
         (rt::BinOpKind::Compare(c), Lit::Int(l), Lit::Int(r)) => {
             let mut out = Vec::new();
             rt::zip_compare(c, one(l), one(r), &mut out);
-            Some(Lit::Bool(out.pop()?))
+            Ok(Lit::Bool(
+                out.pop().expect("one input row computes one result"),
+            ))
         }
         (rt::BinOpKind::Compare(c), Lit::String(l), Lit::String(r)) => {
             let mut out = Vec::new();
             rt::zip_compare(c, one(&l.as_str()), one(&r.as_str()), &mut out);
-            Some(Lit::Bool(out.pop()?))
+            Ok(Lit::Bool(
+                out.pop().expect("one input row computes one result"),
+            ))
         }
         (rt::BinOpKind::Compare(c), Lit::Bool(l), Lit::Bool(r)) => {
             let mut out = Vec::new();
             rt::zip_bool_compare(c, one(l), one(r), &mut out);
-            Some(Lit::Bool(out.pop()?))
+            Ok(Lit::Bool(
+                out.pop().expect("one input row computes one result"),
+            ))
         }
         (rt::BinOpKind::BoolLogic(g), Lit::Bool(l), Lit::Bool(r)) => {
             let mut out = Vec::new();
             rt::zip_bool_logic(g, one(l), one(r), &mut out);
-            Some(Lit::Bool(out.pop()?))
+            Ok(Lit::Bool(
+                out.pop().expect("one input row computes one result"),
+            ))
         }
-        _ => None,
+        _ => Err(ConstEvalError::Undefined),
     }
 }
 
@@ -588,7 +570,7 @@ mod tests {
     /// its body to `2`, and the chain stays.
     #[test]
     fn a_binding_of_a_chain_ending_in_a_literal_reads_as_the_literal() {
-        let lit = |n| Expr::new(TypedExprNode::Lit(Lit::Int(n))).with_ty(int());
+        let lit = |n: i64| Expr::new(TypedExprNode::Lit(Lit::int(n))).with_ty(int());
         let output = Name::output();
         let read = Expr::new(TypedExprNode::Var(output.clone())).with_ty(int());
         let chain =
@@ -609,7 +591,7 @@ mod tests {
             panic!("the binding stays: {}", symbolic(&expr));
         };
         assert!(
-            matches!(body.node, TypedExprNode::Lit(Lit::Int(2))),
+            matches!(body.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 2),
             "{}",
             symbolic(&expr)
         );
@@ -619,7 +601,7 @@ mod tests {
     /// is `let g = 10 in 13`.
     #[test]
     fn a_program_binding_of_a_literal_stays() {
-        let lit = |n| Expr::new(TypedExprNode::Lit(Lit::Int(n))).with_ty(int());
+        let lit = |n: i64| Expr::new(TypedExprNode::Lit(Lit::int(n))).with_ty(int());
         let mut expr =
             Expr::let_bind("g", crate::ccl::Occurrence::mint(), lit(10), lit(13)).with_ty(int());
         fold_constants(&mut expr);
@@ -743,6 +725,52 @@ mod tests {
         let mut expr = compose(vec![zipped, logic]);
         fold_constants(&mut expr);
         assert_eq!(elements(&expr).len(), 2);
+    }
+
+    /// An `Int` result past `i64` folds to its literal, and one past [`MAX_FOLDED_INT_BITS`] is
+    /// left for the runtime, judged from the operands' sizes before anything is computed. A
+    /// power of `-1`, `0` or `1` is one bit at most, so it folds at any exponent.
+    #[test]
+    fn an_int_folds_up_to_the_cap() {
+        use crate::ccl::ops::ArithmeticKind as A;
+        let fold =
+            |a, l: Int, r: Int| eval_binop(BinOpKind::Arithmetic(a), &Lit::Int(l), &Lit::Int(r));
+        let two = || Int::from(2);
+        let past_u64: Int = "100000000000000000000".parse().unwrap();
+
+        assert_eq!(
+            fold(A::Pow, two(), Int::from(64)),
+            Ok(Lit::Int(two().pow(&Int::from(64))))
+        );
+        assert_eq!(
+            fold(A::Mul, Int::from(i64::MAX), two()),
+            Ok(Lit::int(i128::from(i64::MAX) * 2))
+        );
+        assert_eq!(
+            fold(A::Pow, two(), Int::from(MAX_FOLDED_INT_BITS + 1)),
+            Err(ConstEvalError::Budget)
+        );
+        let power = fold(A::Pow, two(), Int::from(300_000)).unwrap();
+        assert!(matches!(power, Lit::Int(value) if value.bits() == 300_001));
+        assert_eq!(
+            fold(A::FloorDiv, two(), Int::ZERO),
+            Err(ConstEvalError::Undefined),
+        );
+        let at_the_cap = two().pow(&Int::from(MAX_FOLDED_INT_BITS / 2 - 1));
+        assert_eq!(
+            fold(A::Mul, at_the_cap.clone(), at_the_cap.clone()),
+            Ok(Lit::Int(&at_the_cap * &at_the_cap))
+        );
+        let past_the_cap = &at_the_cap * &two();
+        assert_eq!(
+            fold(A::Mul, past_the_cap.clone(), past_the_cap),
+            Err(ConstEvalError::Budget)
+        );
+        assert_eq!(
+            fold(A::Pow, Int::from(-1), past_u64.clone()),
+            Ok(Lit::int(1))
+        );
+        assert_eq!(fold(A::Pow, Int::from(0), past_u64), Ok(Lit::int(0)));
     }
 
     /// `nand`, `nor` and `xor` are not folded: only `and` and `or` have an absorbing element.

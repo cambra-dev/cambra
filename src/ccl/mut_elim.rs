@@ -4741,7 +4741,7 @@ mod tests {
 
     /// The integer literal `n`, typed by inference.
     fn typed_literal(n: i64) -> Expr {
-        let mut value = Expr::lit(Lit::Int(n));
+        let mut value = Expr::lit(Lit::int(n));
         crate::ccl::infer::infer(
             &mut value,
             &mut crate::ccl::infer::TypeInferenceContext::new(),
@@ -4882,7 +4882,7 @@ mod tests {
             [1, 2, 3]
                 .iter()
                 .map(|n| {
-                    let mut l = Expr::new(TypedExprNode::Lit(Lit::Int(*n)));
+                    let mut l = Expr::new(TypedExprNode::Lit(Lit::int(*n)));
                     l.ty = int.clone();
                     l
                 })
@@ -4925,7 +4925,7 @@ mod tests {
 
         let mut stmt = Expr::expr_stmt(for_node, tvar(&x, int.clone()));
         stmt.ty = int.clone();
-        let mut init = Expr::new(TypedExprNode::Lit(Lit::Int(0)));
+        let mut init = Expr::new(TypedExprNode::Lit(Lit::int(0)));
         init.ty = int.clone();
         // The accumulator is a mutable variable *introduction*, so it is a `MutDecl` bound
         // at its history — the shape lowering produces. Building it as a plain
@@ -5005,7 +5005,7 @@ mod tests {
         let x = Name::fresh("x");
 
         // The bare write `c := 1`.
-        let mut one = Expr::new(TypedExprNode::Lit(Lit::Int(1)));
+        let mut one = Expr::new(TypedExprNode::Lit(Lit::int(1)));
         one.ty = int.clone();
         let mut write = Expr::mut_write(c, Occurrence::mint(), one);
         write.ty = Type::Base(BaseType::Unit);

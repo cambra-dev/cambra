@@ -71,7 +71,7 @@ use rstest_log::rstest;
     sum(o)
 "}, 30)]
 fn runs_in_position_order(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// `max`, `min` and `<` read the order an ordered loop runs in.
@@ -100,7 +100,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
         instance Equatable(Q, Q)
         instance Orderable(Q, Q)
     "};
-    check_scalar(&format!("{q}{code}"), Value::Int(expected));
+    check_scalar(&format!("{q}{code}"), Value::int(expected));
 }
 
 /// A loop that must run in order is refused over positions with no order: record keys, a map's
@@ -209,7 +209,7 @@ fn a_loop_of_blocks_over_a_concatenation_runs() {
                     t := t + y
             await_final(t)
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -261,7 +261,7 @@ fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] r
             "this call runs a loop in its source's position order",
         );
     } else {
-        check_scalar(&code, Value::Int(1));
+        check_scalar(&code, Value::int(1));
     }
 }
 
@@ -279,7 +279,7 @@ fn an_appending_callback_needs_no_ordered_positions() {
         each(push, [1, 2] ++ [3])
         sum(out)
     "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -305,7 +305,7 @@ fn callback_ordering_is_checked_through_forwarding_and_per_use() {
         forward(push, [1, 2] ++ [3])
         sum(out) + first
     "},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -497,7 +497,7 @@ fn a_callback_requirement_accepts_orderable_map_keys(#[case] source: &str) {
             e
     "}
     .replace("SOURCE", source);
-    check_scalar(&code, Value::Int(10));
+    check_scalar(&code, Value::int(10));
 }
 
 #[test]

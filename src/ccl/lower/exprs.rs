@@ -24,7 +24,7 @@ use crate::{
 
 pub(super) fn lower_constant(constant: &ChlLit) -> Result<Expr, LoweringError> {
     let lit = match constant {
-        ChlLit::Int(n) => Lit::Int(*n),
+        ChlLit::Int(n) => Lit::Int(n.clone()),
         ChlLit::String(s) => Lit::String(s.clone()),
         ChlLit::Bool(b) => Lit::Bool(*b),
     };
@@ -877,7 +877,7 @@ fn pow_with_checked_exponent(
     let predicate = Expr::binop(
         Expr::var(Name::elem()),
         BinOpKind::Compare(CompareKind::GreaterOrEq),
-        Expr::lit(Lit::Int(0)),
+        Expr::lit(Lit::int(0)),
     );
     // Every node of the predicate, before it is sealed into a type slot where the tree walk
     // no longer reaches it.
@@ -1046,7 +1046,7 @@ pub(super) fn lower_unaryop(
     if let UnaryOpKind::Neg = kind
         && let TypedExprNode::Lit(Lit::Int(n)) = &inner.node
     {
-        return Ok(Expr::lit(Lit::Int(-*n)));
+        return Ok(Expr::lit(Lit::Int(-n)));
     }
     Ok(Expr::unary(kind, inner))
 }

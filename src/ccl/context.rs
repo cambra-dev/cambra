@@ -4881,8 +4881,8 @@ Error: lowering error
         }
 
         let (target, in_target) = refined();
-        let cast = Expr::cast(Expr::lit(Lit::Int(5)), target);
-        let root = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(1)), cast);
+        let cast = Expr::cast(Expr::lit(Lit::int(5)), target);
+        let root = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(1)), cast);
         let TypedExprNode::Let { body, .. } = &root.node else {
             unreachable!()
         };

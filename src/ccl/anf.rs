@@ -1520,7 +1520,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     #[test]

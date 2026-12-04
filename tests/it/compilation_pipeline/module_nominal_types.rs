@@ -106,7 +106,7 @@ fn a_module_uses_the_types_it_declares(#[case] root: &str, #[case] state: &str) 
         "};
     check_program_scalar(
         &program(root, &[("shop", &format!("{shop}{state}"))]),
-        Value::Int(18),
+        Value::int(18),
     );
 }
 
@@ -156,7 +156,7 @@ fn another_module_names_a_public_type(#[case] root: &str, #[case] expected: i64)
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -192,7 +192,7 @@ fn a_public_associated_function_is_called_through_its_module(
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -230,7 +230,7 @@ fn a_use_name_names_another_modules_type(#[case] root: &str, #[case] expected: i
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -273,7 +273,7 @@ fn a_method_call_reaches_a_type_through_another_module(
 ) {
     check_program_scalar(
         &program(root, &[("mid", &holder(reach, qualifier)), ("lib", lib)]),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -314,7 +314,7 @@ fn a_method_call_through_another_module_takes_the_values_instance(
             &format!("{root}m::p.wrap(5)\n"),
             &[("mid", mid), ("lib", lib)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -336,7 +336,7 @@ fn a_method_call_above_a_run_takes_a_copy_in_scope() {
                 ("lib", STATEFUL_SHOP_PRICE),
             ],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -371,7 +371,7 @@ fn an_abstract_type_s_values_are_reached_through_its_functions() {
             "},
             &[("shop", SHOP)],
         ),
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -499,7 +499,7 @@ fn a_record_payload_is_built_with_qualified_keyword_arguments() {
             "},
             &[("shop", SHOP)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -537,7 +537,7 @@ const ORDERS: &str = indoc! {"
 )]
 #[timeout(Duration::from_secs(10))]
 fn imports_given_one_argument_share_a_type(#[case] root: &str, #[case] expected: i64) {
-    check_program_scalar(&program(root, &[("orders", ORDERS)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("orders", ORDERS)]), Value::int(expected));
 }
 
 #[rstest]
@@ -729,7 +729,7 @@ fn an_associated_function_calls_a_run_s_type(#[case] body: &str) {
                 "#},
             &[("shop", &shop), ("counted", COUNTED)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -761,7 +761,7 @@ fn a_run_s_type_joins_the_identity_of_a_type_calling_it() {
     "};
     check_program_scalar(
         &program(root, &[("shop", shop), ("lib", lib)]),
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -840,7 +840,7 @@ fn an_associated_function_reads_its_modules_constants() {
                 "},
             )],
         ),
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -870,7 +870,7 @@ fn a_run_below_an_impl_block_is_created() {
                 ("inner", INNER),
             ],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -901,7 +901,7 @@ fn a_nominal_type_fills_a_module_types_type_member() {
     "};
     check_program_scalar(
         &program(root, &[("stripe", STRIPE), ("checkout", CHECKOUT)]),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 

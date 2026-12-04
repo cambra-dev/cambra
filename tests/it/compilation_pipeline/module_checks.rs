@@ -35,7 +35,7 @@ fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
         run m(x=3) as a
         a::y
     "};
-    check_program_scalar(&program(root, &[("m", module)]), Value::Int(3));
+    check_program_scalar(&program(root, &[("m", module)]), Value::int(3));
 }
 
 #[rstest]
@@ -1086,7 +1086,7 @@ fn a_check_reaches_the_imports_of_each_module_it_runs(#[case] root: &str) {
 "})]
 #[timeout(Duration::from_secs(10))]
 fn a_program_runs_a_module_that_imports_another(#[case] root: &str) {
-    check_program_scalar(&program(root, &RUN_MODULES), Value::Int(352));
+    check_program_scalar(&program(root, &RUN_MODULES), Value::int(352));
 }
 
 /// An import of a module that runs another is refused, and the refusal is the only error: the

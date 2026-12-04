@@ -147,8 +147,9 @@ fn response_header(name: &str, value: &str) -> Result<Header, String> {
 fn decode_response(value: &Value) -> Result<(u16, Vec<Header>, String), String> {
     let payload = nominal_payload(value);
     let status = tuple_part(payload, 0).as_int();
-    let status = u16::try_from(status)
-        .ok()
+    let status = status
+        .to_i64()
+        .and_then(|s| u16::try_from(s).ok())
         .filter(|s| (200..=599).contains(s))
         .ok_or("invalid final response status")?;
     let Value::Function(headers) = tuple_part(payload, 1) else {
@@ -1101,7 +1102,7 @@ mod tests {
         }];
         let value = |body: &str, headers| {
             construct(http_tuple([
-                Value::Int(200),
+                Value::int(200),
                 Value::Function(headers),
                 Value::String(body.into()),
             ]))

@@ -1926,7 +1926,7 @@ mod tests {
         let a = Name::from("a");
         let non_negative = refined(
             CompareKind::GreaterOrEq,
-            TypedExpr::lit(Lit::Int(0)).with_ty(prim(BaseType::Int)),
+            TypedExpr::lit(Lit::int(0)).with_ty(prim(BaseType::Int)),
         );
         let equals_a = refined(
             CompareKind::Equals,
@@ -1945,7 +1945,7 @@ mod tests {
     /// `{Int | __elem < 0}`: neither domain refinement entails the other.
     fn applied_across_unequal_domains(over: fn(Type, Type) -> Type) -> TypedExpr {
         let int = prim(BaseType::Int);
-        let zero = || TypedExpr::lit(Lit::Int(0)).with_ty(int.clone());
+        let zero = || TypedExpr::lit(Lit::int(0)).with_ty(int.clone());
         let xs = TypedExpr::var(Name::fresh("xs"))
             .with_ty(over(refined(CompareKind::Greater, zero()), int.clone()));
         let g = TypedExpr::var(Name::fresh("g")).with_ty(Type::fun(
@@ -1991,10 +1991,10 @@ mod tests {
     fn check_accumulates_one_error_per_failing_node() {
         // Applying a literal is an `ExpectedFunction` failure. Two of them,
         // siblings, so neither can mask the other.
-        let bad_a = TypedExpr::apply(TypedExpr::lit(Lit::Int(1)), TypedExpr::lit(Lit::Int(2)));
+        let bad_a = TypedExpr::apply(TypedExpr::lit(Lit::int(1)), TypedExpr::lit(Lit::int(2)));
         let bad_b = TypedExpr::apply(
             TypedExpr::lit(Lit::String("s".into())),
-            TypedExpr::lit(Lit::Int(3)),
+            TypedExpr::lit(Lit::int(3)),
         );
         let (a_id, b_id) = (bad_a.node_id(), bad_b.node_id());
         let mut tree = TypedExpr::tuple(vec![bad_a, bad_b]);

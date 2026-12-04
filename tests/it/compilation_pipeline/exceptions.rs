@@ -18,7 +18,7 @@ use rstest_log::rstest;
     except Int:
         t := t + 100
     t
-"}, Value::Int(105))]
+"}, Value::int(105))]
 #[case::reraise_to_an_outer_try(indoc! {r#"
     y = try:
             try:
@@ -28,7 +28,7 @@ use rstest_log::rstest;
         except String as s:
             9
     y
-"#}, Value::Int(9))]
+"#}, Value::int(9))]
 #[case::first_operand_wins(indoc! {"
     def f(x):
         if x > 0:
@@ -39,7 +39,7 @@ use rstest_log::rstest;
         except Int as e:
             e
     y
-"}, Value::Int(1))]
+"}, Value::int(1))]
 #[case::and_short_circuits(indoc! {"
     def f(x):
         if x > 0:
@@ -63,7 +63,7 @@ use rstest_log::rstest;
         except Int as e:
             e - 1
     y
-"}, Value::Int(-1))]
+"}, Value::int(-1))]
 #[case::feed_after_a_raise_skipped(indoc! {"
     ys: Feed(_)
     try:
@@ -73,7 +73,7 @@ use rstest_log::rstest;
     except Int:
         ys << 3
     sum([y for y in ys])
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_nominal_exception(indoc! {"
     type Negative = {qty: Int}
     def checked(qty: Int) => Int:
@@ -86,7 +86,7 @@ use rstest_log::rstest;
         except Negative:
             0
     checked_or_zero(-3) * 10 + checked_or_zero(4)
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::an_operand_feeds_before_a_later_operand_raises(indoc! {"
     o: Feed(_)
     def g(x: Int, o: Feed(Int)) => Int:
@@ -101,7 +101,7 @@ use rstest_log::rstest;
         except Int as e:
             e
     y * 100 + sum(o)
-"}, Value::Int(105))]
+"}, Value::int(105))]
 #[case::a_function_raising_in_a_guard_called_twice(indoc! {"
     def p(x: Int) => Bool:
         if x == 3:
@@ -119,7 +119,7 @@ use rstest_log::rstest;
         except Int as e:
             e * 1000
     y
-"}, Value::Int(30))]
+"}, Value::int(30))]
 #[case::a_caught_exception_and_a_passed_one(indoc! {"
     type NotFound = {key: String}
     type Timeout = {ms: Int}
@@ -139,7 +139,7 @@ use rstest_log::rstest;
         except Timeout as t:
             -1
     y
-"}, Value::Int(-1))]
+"}, Value::int(-1))]
 fn straight_line(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -308,7 +308,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
     r
 "}, 10)]
 fn loops(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A comprehension whose elements may raise raises the exception of its first raising
@@ -409,7 +409,7 @@ fn comprehensions(#[case] code: &str, #[case] expected: i64) {
                 raise x
             x * 10
     "};
-    check_scalar(&format!("{f}{code}"), Value::Int(expected));
+    check_scalar(&format!("{f}{code}"), Value::int(expected));
 }
 
 /// A guard that raises is evaluated only where the guards before it failed.
@@ -487,7 +487,7 @@ fn raising_guards(#[case] code: &str, #[case] expected: i64) {
                 raise 100 + x
             x > 1
     "};
-    check_scalar(&format!("{p}{code}"), Value::Int(expected));
+    check_scalar(&format!("{p}{code}"), Value::int(expected));
 }
 
 /// `Raise(T)` in a `causes` clause: under `only`, a body raising a subtype of `T` fits.
@@ -524,7 +524,7 @@ fn raising_guards(#[case] code: &str, #[case] expected: i64) {
     y
 "}, 5)]
 fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 #[rstest]
@@ -674,7 +674,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Array(2, Int) as e:
             sum([v * 10 for v in e])
     y
-"}, Value::Int(110))]
+"}, Value::int(110))]
 #[case::a_collection_beside_a_base_type(indoc! {"
     def f(x: Int) => Int:
         if x > 3:
@@ -689,7 +689,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Array(2, Int) as e:
             sum(e)
     y
-"}, Value::Int(11))]
+"}, Value::int(11))]
 #[case::a_type_parameter_by_itself(indoc! {r#"
     def g(A, x: A) => Int:
         try:
@@ -697,7 +697,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except A:
             1
     g(3) + g("s")
-"#}, Value::Int(2))]
+"#}, Value::int(2))]
 #[case::a_parameter_raised_out_to_the_caller(indoc! {"
     def g(A, x: A) => Int:
         raise x
@@ -706,7 +706,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_function_every_path_through_which_raises(indoc! {"
     def g(x):
         raise x
@@ -715,7 +715,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::through_a_generic_caller(indoc! {"
     def g(x):
         raise x
@@ -726,7 +726,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
         except Int as e:
             e + 1
     y
-"}, Value::Int(4))]
+"}, Value::int(4))]
 #[case::a_call_standing_as_a_statement(indoc! {"
     def g(x):
         raise x
@@ -736,7 +736,7 @@ fn a_feed_after_a_block_an_exception_escapes_runs_on_its_path() {
     except Int as e:
         t := e
     t
-"}, Value::Int(3))]
+"}, Value::int(3))]
 fn an_exception_of_any_type_is_caught(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -948,7 +948,7 @@ fn a_clause_taking_part_of_a_type_refused(#[case] code: &str, #[case] clause: &s
     y
 "}, 5)]
 fn a_clause_covering_or_excluding_accepted(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// What is known of a raised value never decides the clause that catches it: `raise 2` is
@@ -971,7 +971,7 @@ fn a_raise_is_caught_by_a_covering_type(#[case] literal: i64, #[case] expected: 
         "},
         literal = literal
     );
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// A `try` inside a `with begin():` block: its blocks are paths of the transaction, as an `if`'s
@@ -1023,7 +1023,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
     "};
     check_scalar(
         &format!("{defs}{code}\nawait_final(pool)"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1118,7 +1118,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
             v
         pool: Mut(Int, Txn) := 100
     "};
-    check_scalar(&format!("{defs}{code}"), Value::Int(expected));
+    check_scalar(&format!("{defs}{code}"), Value::int(expected));
 }
 
 /// A block an exception escapes whose abort is not compiled, and one in a loop an exception
@@ -1389,7 +1389,7 @@ fn raising_filters(#[case] code: &str, #[case] expected: i64) {
                 raise 100 + x
             x > 1
     "};
-    check_scalar(&format!("{defs}{code}"), Value::Int(expected));
+    check_scalar(&format!("{defs}{code}"), Value::int(expected));
 }
 
 /// A filtered comprehension a function returns, called twice, whose filter may raise: each call's
@@ -1410,7 +1410,7 @@ fn a_raising_filter_in_a_returned_comprehension() {
                     e
             y
         "},
-        Value::Int(103),
+        Value::int(103),
     );
 }
 
@@ -1446,7 +1446,7 @@ fn an_exception_through_a_function_parameter(
                 x
             {call}
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1515,5 +1515,5 @@ fn each_nested_specialization_has_one_exception_per_use() {
     };
     assert_eq!(keys("relay").len(), 2);
     assert_eq!(keys("relay"), keys("fail"), "{instances:?}");
-    check_scalar(code, Value::Int(1));
+    check_scalar(code, Value::int(1));
 }

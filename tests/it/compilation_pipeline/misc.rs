@@ -188,16 +188,16 @@ fn a_definiens_fuses_where_its_body_does_not() {
 #[timeout(Duration::from_secs(10))]
 #[case(indoc::indoc! {r#"
     inc = \x -> x + 1
-    inc(4)"#}, Value::Int(5))]
+    inc(4)"#}, Value::int(5))]
 #[case(indoc::indoc! {r#"
     double = \x -> x * 2
-    double(7)"#}, Value::Int(14))]
+    double(7)"#}, Value::int(14))]
 #[case(indoc::indoc! {r#"
     neg = \x -> -x
-    neg(3)"#}, Value::Int(-3))]
+    neg(3)"#}, Value::int(-3))]
 #[case(indoc::indoc! {r#"
     identity = \x -> x
-    identity(42)"#}, Value::Int(42))]
+    identity(42)"#}, Value::int(42))]
 fn test_scalar_udf(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -219,7 +219,7 @@ fn test_udf_bool_codomain(#[case] code: &str, #[case] expected: Value) {
 // UDF called twice: body is duplicated at each call site (acceptable trade-off).
 #[case(indoc::indoc! {r#"
     f = \x -> x + 1
-    f(3) + f(4)"#}, Value::Int(9))]
+    f(3) + f(4)"#}, Value::int(9))]
 fn test_udf_called_multiple_times(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -229,7 +229,7 @@ fn test_udf_called_multiple_times(#[case] code: &str, #[case] expected: Value) {
 // Nested call: f(f(3)) → f(6) → 12
 #[case(indoc::indoc! {r#"
     f = \x -> x * 2
-    f(f(3))"#}, Value::Int(12))]
+    f(f(3))"#}, Value::int(12))]
 fn test_udf_nested_calls(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -240,7 +240,7 @@ fn test_udf_nested_calls(#[case] code: &str, #[case] expected: Value) {
 #[timeout(Duration::from_secs(10))]
 #[case(indoc::indoc! {r#"
     x = 4
-    x + 1"#}, Value::Int(5))]
+    x + 1"#}, Value::int(5))]
 fn test_scalar_let_unaffected(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -266,16 +266,16 @@ fn test_collection_let_unaffected(#[case] code: &str, #[case] expected: Tile) {
 #[timeout(Duration::from_secs(10))]
 #[case(indoc::indoc! {r#"
     add = \x, y -> x + y
-    add(3, 4)"#}, Value::Int(7))]
+    add(3, 4)"#}, Value::int(7))]
 #[case(indoc::indoc! {r#"
     combine = \a, b -> a * b + 1
-    combine(3, 4)"#}, Value::Int(13))]
+    combine(3, 4)"#}, Value::int(13))]
 #[case(indoc::indoc! {r#"
     add3 = \x, y, z -> x + y + z
-    add3(1, 2, 3)"#}, Value::Int(6))]
+    add3(1, 2, 3)"#}, Value::int(6))]
 #[case(indoc::indoc! {r#"
     mix = \x, y, z -> x * y - z
-    mix(4, 5, 2)"#}, Value::Int(18))]
+    mix(4, 5, 2)"#}, Value::int(18))]
 fn test_multi_arg_udf(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -292,7 +292,7 @@ fn test_multi_arg_param_in_filter_predicate() {
         data = [1, 2, 30]
         pick = \lo, hi -> sum([x for x in data if x >= lo])
         pick(8, 0)"#};
-    check_scalar(code, Value::Int(30));
+    check_scalar(code, Value::int(30));
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +313,7 @@ fn test_multi_arg_param_in_filter_predicate() {
         pass
         1 + 1
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[case(
     indoc! {r#"
@@ -322,7 +322,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             x + 1
         f(1)
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // A loop body with no accumulator: as a `match` arm that does nothing, which is the
 // case an `if` can express by omitting its `else` and a `match` cannot. The feeding arm
@@ -340,7 +340,7 @@ fn test_multi_arg_param_in_filter_predicate() {
                     pass
         sum(good)
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // The same arm in a loop body that carries an accumulator, which is lowered by the
 // other of the two loop-body grammars.
@@ -355,7 +355,7 @@ fn test_multi_arg_param_in_filter_predicate() {
                     pass
         acc
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // As a loop body's whole content: the loop runs, and its body has no effect.
 #[case(
@@ -364,7 +364,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             pass
         sum([1, 2])
     "#},
-    Value::Int(3)
+    Value::int(3)
 )]
 // Before an accumulator write, so the drop leaves the write as the body.
 #[case(
@@ -375,7 +375,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             acc += i
         acc
     "#},
-    Value::Int(3)
+    Value::int(3)
 )]
 // After a feed, so the drop leaves the feed as the body.
 #[case(
@@ -386,7 +386,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             pass
         sum(g)
     "#},
-    Value::Int(3)
+    Value::int(3)
 )]
 // Inside a `with begin():` block, as the arm of a `match` whose other arm writes.
 #[case(
@@ -401,7 +401,7 @@ fn test_multi_arg_param_in_filter_predicate() {
                         pass
         await_final(b)
     "#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // And as the body of an `if` in one, beside a spine write that commits every iteration.
 #[case(
@@ -414,7 +414,7 @@ fn test_multi_arg_param_in_filter_predicate() {
                     pass
         await_final(b)
     "#},
-    Value::Int(3)
+    Value::int(3)
 )]
 fn pass_contributes_no_statement(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -490,7 +490,7 @@ fn a_transaction_of_nothing_but_pass_has_no_footprint(#[case] code: &str) {
         y ^= x
         y ^+ y
     "#},
-    Value::Int(10)
+    Value::int(10)
 )]
 #[case(
     indoc! {r#"
@@ -498,7 +498,7 @@ fn a_transaction_of_nothing_but_pass_has_no_footprint(#[case] code: &str) {
         v ^= r.a
         v + 1
     "#},
-    Value::Int(8)
+    Value::int(8)
 )]
 fn an_opaque_binding_evaluates_as_a_plain_one(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -514,7 +514,7 @@ fn an_opaque_binding_no_type_names_is_still_inlined() {
             f ^= \x -> x + 1
             f(1)
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 

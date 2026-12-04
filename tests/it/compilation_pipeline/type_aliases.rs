@@ -22,7 +22,7 @@ fn alias_of_a_base_type_annotates_a_binding() {
             x: MyInt = 4
             x + 1
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -37,7 +37,7 @@ fn alias_annotates_def_params_and_output() {
 
             add(4, -1)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -58,7 +58,7 @@ fn alias_and_its_type_are_interchangeable() {
             y: Int = as_base(as_alias(7))
             y
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -77,7 +77,7 @@ fn two_aliases_of_one_type_are_one_type() {
             z: Cents = widen(6)
             z
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -92,7 +92,7 @@ fn alias_of_a_record_type() {
 
             margin((price=10, cost=4))
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -110,7 +110,7 @@ fn alias_of_a_refinement_type_carries_its_predicate() {
 
             itsa_nine("dummy_arg")
         "#},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -131,7 +131,7 @@ fn a_refined_alias_used_twice_shares_one_predicate() {
 
             left("x") + right("y")
         "#},
-        Value::Int(18),
+        Value::int(18),
     );
 }
 
@@ -175,7 +175,7 @@ fn alias_as_a_type_argument() {
             xs: List(Cents) = box([1, 2, 3])
             sum(xs)
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -194,7 +194,7 @@ fn alias_built_from_another_alias() {
 
             price_of((price=9,))
         "#},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -207,7 +207,7 @@ fn alias_of_a_function_type() {
             f: Unary = \x -> x * 3
             f(5)
         "#},
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -226,7 +226,7 @@ fn alias_of_a_variant_type() {
 
             unwrap_or_zero(`some(8))
         "#},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -264,7 +264,7 @@ fn inner_alias_shadows_an_outer_one() {
             d: T = tagged(5)
             d
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -300,7 +300,7 @@ fn a_use_above_an_inner_redeclaration_sees_the_outer_alias() {
 
             f(0)
         "#},
-        Value::Int(55),
+        Value::int(55),
     );
 }
 
@@ -319,7 +319,7 @@ fn a_parameter_does_not_capture_an_aliass_predicate() {
 
             f(10)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -339,7 +339,7 @@ fn every_use_of_an_alias_resolves_where_it_is_declared() {
             y: Pos = 1
             f(-10) + y
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -361,7 +361,7 @@ fn an_alias_in_a_def_body_resolves_in_that_body() {
 
             f(1)
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -382,7 +382,7 @@ fn a_binding_below_an_alias_in_a_loop_body_does_not_capture_it() {
 
             total
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -587,7 +587,7 @@ fn alias_declared_in_a_loop_body() {
 
             total
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -626,7 +626,7 @@ fn alias_is_the_value_type_of_a_transactional_variable() {
 
             await_final(balance)
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -649,7 +649,7 @@ fn alias_is_the_value_type_of_a_mut_parameter() {
 
             acc
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -689,7 +689,7 @@ fn alias_declared_in_a_transaction_body() {
 
             await_final(pool)
         "#},
-        Value::Int(40),
+        Value::int(40),
     );
 }
 

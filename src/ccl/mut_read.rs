@@ -1131,13 +1131,13 @@ mod tests {
             name.clone(),
             Occurrence::mint(),
             Type::mutable(Type::Hole, Type::Base(BaseType::Int)),
-            Expr::lit(Lit::Int(0)),
+            Expr::lit(Lit::int(0)),
             body,
         )
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `x := x + 1; x := x + 2; unit` — a write between two reads.

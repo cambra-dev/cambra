@@ -5499,7 +5499,7 @@ mod tests {
         TypedExpr::var(s)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     /// `l > r`
     fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
@@ -6405,7 +6405,7 @@ mod rewrite_tests {
         TypedExpr::var(s)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
         TypedExpr::binop(l, BinOpKind::Compare(CompareKind::Greater), r)
@@ -6505,7 +6505,7 @@ mod rewrite_tests {
         let TypedExprNode::Apply { function, argument } = &e.node else {
             panic!("apply preserved");
         };
-        assert_eq!(argument.node, TypedExprNode::Lit(Lit::Int(3)));
+        assert_eq!(argument.node, TypedExprNode::Lit(Lit::int(3)));
         let TypedExprNode::Lambda { body, .. } = &function.node else {
             panic!("outer lambda preserved");
         };
@@ -6976,7 +6976,7 @@ mod locally_nameless_tests {
             TypedExpr::var(Name::elem()),
             TypedExpr::var(Name::elem_at(1)),
         ));
-        let out = Subst::discharge(Name::elem(), TypedExpr::lit(Lit::Int(7))).apply_type(&ty);
+        let out = Subst::discharge(Name::elem(), TypedExpr::lit(Lit::int(7))).apply_type(&ty);
         assert_eq!(
             crate::ccl::symbolic::symbolic(predicate_of(&out)),
             "__elem == 7"
@@ -7008,14 +7008,14 @@ mod locally_nameless_tests {
         let subst = Subst::discharging(
             &HashMap::from([
                 (x, TypedExpr::var(&y)),
-                (y.clone(), TypedExpr::lit(Lit::Int(7))),
+                (y.clone(), TypedExpr::lit(Lit::int(7))),
             ]),
             Ids::Fresh,
         );
         let out = subst.apply_type(&ty);
         assert_eq!(
             *predicate_of(&out),
-            TypedExpr::tuple(vec![TypedExpr::var(y), TypedExpr::lit(Lit::Int(7))]),
+            TypedExpr::tuple(vec![TypedExpr::var(y), TypedExpr::lit(Lit::int(7))]),
         );
     }
 
@@ -7153,7 +7153,7 @@ mod locally_nameless_tests {
         ));
         let reads_own = refined(equals(
             TypedExpr::var(Name::elem()),
-            TypedExpr::lit(Lit::Int(0)),
+            TypedExpr::lit(Lit::int(0)),
         ));
         assert!(is_free_in_type(&Name::elem(), &reads_enclosing));
         assert!(!is_free_in_type(&Name::elem(), &reads_own));
@@ -7298,7 +7298,7 @@ mod locally_nameless_tests {
 
         let applied = open_pi_binder_in(
             solver,
-            &Mapping::Discharge(Rc::new(TypedExpr::lit(Lit::Int(5)))),
+            &Mapping::Discharge(Rc::new(TypedExpr::lit(Lit::int(5)))),
             &int(),
             &closed,
             Ids::Fresh,
@@ -7308,7 +7308,7 @@ mod locally_nameless_tests {
         };
         assert_eq!(
             predicate_of(domain).node,
-            TypedExprNode::Lit(Lit::Int(5)),
+            TypedExprNode::Lit(Lit::int(5)),
             "β replaces the reference with the argument term",
         );
     }
@@ -7360,7 +7360,7 @@ mod locally_nameless_tests {
             let shared = Rc::new(TypedExpr::var(k.clone()));
             // A predicate that reaches the binder only through a nested refinement in
             // one of its type slots, sharing the sibling's predicate term.
-            let nested = TypedExpr::lit(Lit::Int(1))
+            let nested = TypedExpr::lit(Lit::int(1))
                 .with_ty(Type::refined_one(int(), Refinement::sharing(&shared)));
             let members = [
                 Refinement::sharing(&shared),
@@ -7395,7 +7395,7 @@ mod locally_nameless_tests {
         let solver = &mut Solver::new();
         let k = Name::fresh("k");
         let shared = Rc::new(TypedExpr::var(k.clone()));
-        let untouched = Rc::new(TypedExpr::lit(Lit::Int(1)));
+        let untouched = Rc::new(TypedExpr::lit(Lit::int(1)));
         let slot = |r: &Rc<TypedExpr>| Type::refined_one(int(), Refinement::sharing(r));
         let ty = Type::Tuple(vec![slot(&shared), slot(&shared), slot(&untouched)]);
         let closed = close_pi_binder(solver, &k, &ty, Ids::Fresh);
@@ -7473,9 +7473,9 @@ mod locally_nameless_tests {
     #[test]
     fn a_kept_substitution_keeps_a_discharged_component_s_id() {
         let k = Name::fresh("k");
-        let seven = TypedExpr::lit(Lit::Int(7));
+        let seven = TypedExpr::lit(Lit::int(7));
         let seven_id = seven.node_id();
-        let pair = TypedExpr::tuple(vec![seven, TypedExpr::lit(Lit::Int(8))]);
+        let pair = TypedExpr::tuple(vec![seven, TypedExpr::lit(Lit::int(8))]);
         let pair_id = pair.node_id();
         let subst = Subst::discharge(k.clone(), pair).copying(Ids::Kept);
 
@@ -7498,7 +7498,7 @@ mod locally_nameless_tests {
             TypedExpr::var(k.clone()),
         );
         let lambda_id = lambda.node_id();
-        let seven = Rc::new(TypedExpr::lit(Lit::Int(7)));
+        let seven = Rc::new(TypedExpr::lit(Lit::int(7)));
         let kept = Subst::discharge(k.clone(), Rc::clone(&seven)).copying(Ids::Kept);
         let fresh = Subst::discharge(k, seven).copying(Ids::Fresh);
         assert_eq!(kept.apply_expr(&lambda).node_id(), lambda_id);

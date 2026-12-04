@@ -585,7 +585,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
                 Tile::from_uints(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                 Predicate::False,
                 bit_set::BitSet::new(),
             )
@@ -695,7 +695,7 @@ mod tests {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             if self.ready.get() {
-                Tile::Scalar(ColumnValue::Ints(vec![42]))
+                Tile::Scalar(ColumnValue::ints(vec![42]))
             } else {
                 self.tiling().empty_tile()
             }
@@ -710,7 +710,7 @@ mod tests {
                 Tiling::cells(Extent::Base(BaseType::Int)),
             ),
             domain: Tile::from_uints(keys),
-            codomain_tile: Tile::Scalar(ColumnValue::Ints(values)),
+            codomain_tile: Tile::Scalar(ColumnValue::ints(values)),
         }
     }
 
@@ -796,7 +796,7 @@ mod tests {
     impl TileProducer for RecordSourceProducer {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            let int = |v: i64| Tile::Scalar(ColumnValue::Ints(vec![v]));
+            let int = |v: i64| Tile::Scalar(ColumnValue::ints(vec![v]));
             Tile::data_function(
                 Tile::from_uints(vec![0]),
                 Box::new(Tile::record(
@@ -825,7 +825,7 @@ mod tests {
             };
             assert_eq!(
                 fields["a"],
-                Tile::Scalar(ColumnValue::Ints(vec![1])),
+                Tile::Scalar(ColumnValue::ints(vec![1])),
                 "{read}"
             );
             assert!(fields["b"].is_empty(), "{read} answers b: {answer:?}");
@@ -848,7 +848,7 @@ mod tests {
             } else {
                 int_source(vec![0], vec![42])
             };
-            let default = Constant::new(Value::Int(42), Extent::Base(BaseType::Int));
+            let default = Constant::new(Value::int(42), Extent::Base(BaseType::Int));
             let op = std::sync::Arc::new(ExtractFinal::new(
                 std::sync::Arc::new(source),
                 std::sync::Arc::new(default),
@@ -921,7 +921,7 @@ mod tests {
             let whole = output.universal_guard();
             assert_eq!(
                 extract.get(whole.clone()),
-                Tile::Scalar(ColumnValue::Ints(vec![0]))
+                Tile::Scalar(ColumnValue::ints(vec![0]))
             );
             extract.release(whole.clone());
             resume.send(()).unwrap();
@@ -944,7 +944,7 @@ mod tests {
         let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar final value");
         };
-        assert_eq!(result.as_single(), Some(Value::Int(20)));
+        assert_eq!(result.as_single(), Some(Value::int(20)));
     }
 
     fn union_value(tag: &str, inner: Value) -> Value {
@@ -981,11 +981,11 @@ mod tests {
                 Tiling::cells(merged.clone()),
             ),
             domain: Tile::from_uints(vec![0]),
-            codomain_tile: Tile::from_values(vec![union_value("pos", Value::Int(5))], &merged),
+            codomain_tile: Tile::from_values(vec![union_value("pos", Value::int(5))], &merged),
         };
         // The default is the *other* arm, so its own extent is width-narrower.
         let default = Constant::new(
-            union_value("neg", Value::Int(0)),
+            union_value("neg", Value::int(0)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -1003,7 +1003,7 @@ mod tests {
             vec![("neg".to_string(), 0), ("pos".to_string(), 1)],
             "both tags present, only the one that occurred inhabited"
         );
-        assert_eq!(cv.as_single(), Some(union_value("pos", Value::Int(5))));
+        assert_eq!(cv.as_single(), Some(union_value("pos", Value::int(5))));
     }
 
     /// The same widening on the **default** path: a terminal-but-empty source
@@ -1023,7 +1023,7 @@ mod tests {
             codomain_tile: Tile::from_values(vec![], &merged),
         };
         let default = Constant::new(
-            union_value("neg", Value::Int(7)),
+            union_value("neg", Value::int(7)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -1040,7 +1040,7 @@ mod tests {
             arm_occupancy(&cv),
             vec![("neg".to_string(), 1), ("pos".to_string(), 0)],
         );
-        assert_eq!(cv.as_single(), Some(union_value("neg", Value::Int(7))));
+        assert_eq!(cv.as_single(), Some(union_value("neg", Value::int(7))));
     }
 
     /// On a consume of a non-terminal source, `ExtractFinal` needs only the highest-domain value,
@@ -1055,7 +1055,7 @@ mod tests {
             tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
             releases: releases.clone(),
         };
-        let default = Constant::new(Value::Int(0), Extent::Base(BaseType::Int));
+        let default = Constant::new(Value::int(0), Extent::Base(BaseType::Int));
         let op = std::sync::Arc::new(ExtractFinal::new(
             std::sync::Arc::new(source),
             std::sync::Arc::new(default),
@@ -1094,14 +1094,14 @@ mod projection_tests {
         let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
         );
         let (stream, pulled, _) = ProjectionSpyOp::new(finished, tiling);
         let op = Arc::new(ExtractFinal::new(
             Arc::new(stream),
-            Arc::new(Constant::new(Value::Int(0), int())),
+            Arc::new(Constant::new(Value::int(0), int())),
         ));
         (op.unplaced_producer(), pulled)
     }
@@ -1115,7 +1115,7 @@ mod projection_tests {
         let whole = last.source.tiling().universal_guard();
         last.consume_in_pipeline(InputId::ONLY, whole);
         let tile = last.read_in_pipeline(last.tiling().universal_guard());
-        assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![30])));
+        assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![30])));
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
             1
@@ -1170,7 +1170,7 @@ mod consuming_tests {
 
     fn default_of(value: i64) -> Option<Box<dyn TileProducer>> {
         Some(Box::new(TestTileProducer::new(
-            Tile::Scalar(ColumnValue::Ints(vec![value])),
+            Tile::Scalar(ColumnValue::ints(vec![value])),
             int(),
         )))
     }
@@ -1185,7 +1185,7 @@ mod consuming_tests {
 
     fn scalar_of(tile: &Tile) -> Option<i64> {
         match tile {
-            Tile::Scalar(ColumnValue::Ints(values)) => values.first().copied(),
+            Tile::Scalar(ColumnValue::Ints(values)) => values.as_small().unwrap().first().copied(),
             other if other.is_empty() => None,
             other => panic!("an integer, got {other:?}"),
         }
@@ -1353,7 +1353,7 @@ mod consuming_tests {
     #[test]
     fn an_unconverged_default_is_read_again_by_the_next_consume() {
         let source = source([]);
-        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let mut extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
@@ -1365,7 +1365,7 @@ mod consuming_tests {
         );
 
         *cell.write().unwrap_or_else(PoisonError::into_inner) =
-            Tile::Scalar(ColumnValue::Ints(vec![7]));
+            Tile::Scalar(ColumnValue::ints(vec![7]));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(7));
         assert_eq!(extract.final_guard(), int().universal_guard());
@@ -1377,7 +1377,7 @@ mod consuming_tests {
     #[should_panic(expected = "finishes after it extracted its value")]
     fn finish_with_an_unconverged_default_panics() {
         let source = source([]);
-        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let mut extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());

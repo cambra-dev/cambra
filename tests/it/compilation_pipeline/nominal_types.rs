@@ -33,7 +33,7 @@ fn a_constructor_builds_a_value_named_by_its_constructor() {
 
             Shape::circle(2)
         "#},
-        ctor("circle", Value::Int(2)),
+        ctor("circle", Value::int(2)),
     );
 }
 
@@ -49,7 +49,7 @@ fn a_constructor_of_several_parameters_takes_their_tuple() {
 
             Shape::rect(3, 4)
         "#},
-        ctor("rect", make_tuple(&[Value::Int(3), Value::Int(4)])),
+        ctor("rect", make_tuple(&[Value::int(3), Value::int(4)])),
     );
 }
 
@@ -76,7 +76,7 @@ fn the_single_constructor_form_declares_new() {
 
             Price::new(250)
         "#},
-        ctor("new", Value::Int(250)),
+        ctor("new", Value::int(250)),
     );
 }
 
@@ -95,7 +95,7 @@ fn an_annotation_names_a_nominal_type() {
             s: Shape = unit_square(1)
             s
         "#},
-        ctor("rect", make_tuple(&[Value::Int(1), Value::Int(1)])),
+        ctor("rect", make_tuple(&[Value::int(1), Value::int(1)])),
     );
 }
 
@@ -163,7 +163,7 @@ fn a_constructor_is_a_function_value() {
             make = Shape::circle
             make(5)
         "#},
-        ctor("circle", Value::Int(5)),
+        ctor("circle", Value::int(5)),
     );
 }
 
@@ -271,7 +271,7 @@ fn a_covariant_parameter_follows_its_argument() {
         "#},
         ctor(
             "boxed",
-            make_record(&[("a", Value::Int(1)), ("b", Value::Int(2))]),
+            make_record(&[("a", Value::int(1)), ("b", Value::int(2))]),
         ),
     );
 }
@@ -313,7 +313,7 @@ fn a_contravariant_parameter_reverses_its_argument() {
 
             take(Handler::on(\r -> r.a))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -352,7 +352,7 @@ fn a_parameter_inside_another_nominal_type_takes_its_variance() {
 
             take(Outer::wrapped(Box::boxed((a=1, b=2))))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -471,7 +471,7 @@ fn values_of_one_nominal_type_join_to_it() {
 
             pick(False)
         "#},
-        ctor("rect", make_tuple(&[Value::Int(2), Value::Int(3)])),
+        ctor("rect", make_tuple(&[Value::int(2), Value::int(3)])),
     );
 }
 
@@ -480,15 +480,15 @@ fn values_of_one_nominal_type_join_to_it() {
 #[rstest_log::rstest]
 #[case::a_tuple_first_arm(
     "(Shape::circle(1), 2) if c else (Shape::dot, 3)",
-    make_tuple(&[ctor("circle", Value::Int(1)), Value::Int(2)])
+    make_tuple(&[ctor("circle", Value::int(1)), Value::int(2)])
 )]
 #[case::a_tuple_second_arm(
     "(Shape::circle(1), 2) if not c else (Shape::dot, 3)",
-    make_tuple(&[ctor("dot", Value::Unit), Value::Int(3)])
+    make_tuple(&[ctor("dot", Value::Unit), Value::int(3)])
 )]
 #[case::a_record(
     "(s=Shape::circle(1), n=2) if c else (s=Shape::dot, n=3)",
-    make_record(&[("s", ctor("circle", Value::Int(1))), ("n", Value::Int(2))])
+    make_record(&[("s", ctor("circle", Value::int(1))), ("n", Value::int(2))])
 )]
 fn a_product_of_nominal_values_joins(#[case] join: &str, #[case] expected: Value) {
     let program = indoc! {"
@@ -517,7 +517,7 @@ fn aliases_and_nominal_types_name_each_other() {
             p: Placed = (Order::placed(5), 5)
             p.0
         "#},
-        ctor("placed", Value::Int(5)),
+        ctor("placed", Value::int(5)),
     );
 }
 
@@ -538,7 +538,7 @@ fn a_constructor_parameter_may_name_a_refined_alias() {
 
             restock(2)
         "#},
-        ctor("held", Value::Int(2)),
+        ctor("held", Value::int(2)),
     );
 }
 
@@ -552,7 +552,7 @@ fn a_constructor_discharges_its_refinement() {
 
             Price::new(3)
         "#},
-        ctor("new", Value::Int(3)),
+        ctor("new", Value::int(3)),
     );
     check_compile_error(
         indoc! {r#"
@@ -820,7 +820,7 @@ fn a_match_dispatches_on_the_constructor() {
 
             area(Shape::rect(3, 4)) + area(Shape::circle(2))
         "#},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -842,7 +842,7 @@ fn a_constructor_arm_determines_the_scrutinee_type() {
 
             lit(Light::on)
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -865,7 +865,7 @@ fn a_default_arm_and_an_ignored_parameter() {
 
             width(Shape::rect(5, 9)) + width(Shape::empty)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -887,7 +887,7 @@ fn a_parameterised_arm_binds_at_the_argument() {
 
             or_zero(Maybe::just(7)) + or_zero(Maybe::empty)
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -906,7 +906,7 @@ fn a_single_constructor_type_destructures_by_assignment() {
             Price::new(c) = p
             half(c)
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -927,7 +927,7 @@ fn a_constructor_of_several_parameters_destructures_by_assignment() {
             Pair::pair(_, z) = Pair::pair(5, 6)
             x * y + z + diff(Pair::pair(9, 4))
         "#},
-        Value::Int(23),
+        Value::int(23),
     );
 }
 
@@ -946,7 +946,7 @@ fn a_destructuring_assignment_in_a_transaction() {
                 c := c + x
             await_final(c)
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -967,7 +967,7 @@ fn a_destructuring_assignment_in_a_loop_that_accumulates() {
                 total := total + c
             total
         "#},
-        Value::Int(14),
+        Value::int(14),
     );
 }
 
@@ -980,7 +980,7 @@ fn a_record_payload_destructures_and_projects() {
             Price::new(r) = Price::new((amount=3))
             r.amount
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1256,7 +1256,7 @@ fn extract_answers_the_single_constructors_argument() {
             get = Price::extract
             Price::extract(p).amount + get(p).amount
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
     check_scalar(
         indoc! {r#"
@@ -1264,7 +1264,7 @@ fn extract_answers_the_single_constructors_argument() {
 
             Wrap::extract(Wrap::new(4)) + 1
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1304,7 +1304,7 @@ fn extract_answers_the_single_constructors_argument() {
     36
 )]
 fn extract_answers_a_collection_of_groups(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A function's annotated result, a collection of groups taken out of a nominal value, is a
@@ -1322,7 +1322,7 @@ fn an_annotated_functions_collection_of_groups_is_a_source() {
             b = Box1::new(groupby([1, 2, 3], \x -> x > 1))
             sum([sum(grp) for grp in ex(b)])
         "#},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -1357,7 +1357,7 @@ fn a_constructor_arms_binder_shadows_an_outer_name() {
 
             radius(Shape::circle(4))
         "#},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -1377,7 +1377,7 @@ fn an_associated_function_is_reached_through_its_type() {
             make = Price::of_cents
             Price::extract(Price::of_cents(250)) + Price::extract(make(5))
         "#},
-        Value::Int(255),
+        Value::int(255),
     );
 }
 
@@ -1398,7 +1398,7 @@ fn a_method_is_called_on_its_receiver() {
             p = Price::new(200)
             p.discounted(10).cents() + Price::cents(p)
         "#},
-        Value::Int(380),
+        Value::int(380),
     );
 }
 
@@ -1443,7 +1443,7 @@ fn a_method_is_called_on_its_receiver() {
     Price::new(4).cents()
 "#})]
 fn a_method_s_self_is_refined(#[case] code: &str) {
-    check_scalar(code, Value::Int(4));
+    check_scalar(code, Value::int(4));
 }
 
 /// A call whose receiver does not meet `self`'s refinement is refused at the call.
@@ -1518,7 +1518,7 @@ fn extract_is_a_method() {
 
             Price::new((amount=3)).extract().amount
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1545,7 +1545,7 @@ fn the_receiver_picks_among_same_named_methods() {
 
             Shape::rect(2, 3).size() + Price::new(10).size()
         "#},
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -1574,7 +1574,7 @@ fn an_impl_block_binds_the_types_parameters() {
             n: Maybe(Int) = Maybe::empty
             m.or_else(0) + n.unwrap_or(5)
         "#},
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -1595,7 +1595,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
                 total := total + p.cents()
             total
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
     check_scalar(
         indoc! {r#"
@@ -1606,7 +1606,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
                 s := Price::new(i)
             s.extract()
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
     check_scalar(
         indoc! {r#"
@@ -1620,7 +1620,7 @@ fn a_receivers_type_comes_from_what_precedes_the_call() {
 
             Box::boxed(5).get()
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1640,7 +1640,7 @@ fn a_comprehensions_clauses_type_its_elements_receiver() {
             b = sum([p.cents() * q.cents() for p in ps for q in [Price::new(10)]])
             a + b
         "#},
-        Value::Int(65),
+        Value::int(65),
     );
 }
 
@@ -1664,7 +1664,7 @@ fn an_unchosen_candidate_declared_later_is_no_error() {
 
             f(A::new(1))
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -2004,7 +2004,7 @@ fn an_impl_blocks_functions_reach_each_other() {
 
             Price::new(21).doubled()
         "#},
-        Value::Int(42),
+        Value::int(42),
     );
 }
 
@@ -2035,7 +2035,7 @@ fn what_states_a_receivers_type_before_its_call() {
             chained = Price::new(0).plus(5000).cents()
             Price::new(100).cents() + p.cents() + cents_of(p) + of(1000).cents() + each + chained
         "#},
-        Value::Int(6132),
+        Value::int(6132),
     );
 }
 
@@ -2077,7 +2077,7 @@ fn a_method_call_waits_for_its_receivers_type() {
 
             apply_to(\p -> p.cents(), Price::new(1)) + twice(Price::new(10)) + held(Price::new(1000)) + later(0)
         "#},
-        Value::Int(2121),
+        Value::int(2121),
     );
 }
 
@@ -2104,7 +2104,7 @@ fn a_waiting_call_instantiates_the_selected_method() {
 
             apply_to(\p -> p.larger(30, 20), Price::new(1)) + pick(Price::new(1))
         "#},
-        Value::Int(40),
+        Value::int(40),
     );
     check_compile_error(
         indoc! {r#"
@@ -2152,7 +2152,7 @@ fn a_receiver_is_found_beside_an_argument_of_unknown_type() {
 
                 "#}
             ),
-            Value::Int(6),
+            Value::int(6),
         );
     }
 }
@@ -2176,7 +2176,7 @@ fn a_waiting_call_reaches_a_later_function_of_its_block() {
 
             Price::new(21).doubled()
         "#},
-        Value::Int(14),
+        Value::int(14),
     );
 }
 
@@ -2221,7 +2221,7 @@ fn a_waiting_call_emits_only_the_function_it_selects() {
             A::new(1).m()
         "#},
     ] {
-        check_scalar(src, Value::Int(2));
+        check_scalar(src, Value::int(2));
     }
 }
 
@@ -2284,7 +2284,7 @@ fn a_waiting_call_leaves_a_definition_not_polymorphic_over_its_receiver() {
             outer(Price::new(5))
         "#},
     ] {
-        check_scalar(src, Value::Int(10));
+        check_scalar(src, Value::int(10));
     }
 }
 
@@ -2621,7 +2621,7 @@ fn a_call_its_receiver_resolves_reaches_a_later_function() {
 
             "#}
         );
-        check_scalar(&src, Value::Int(11));
+        check_scalar(&src, Value::int(11));
     }
 }
 
@@ -2643,7 +2643,7 @@ fn a_blocks_generic_function_is_polymorphic_to_its_siblings() {
 
             Price::new(7).both()
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2670,7 +2670,7 @@ fn same_named_calls_on_another_type_are_no_cycle() {
 
             A::new(1).x(B::new(2)) * 10 + A::new(1).y(B::new(2))
         "#},
-        Value::Int(21),
+        Value::int(21),
     );
 }
 
@@ -2691,7 +2691,7 @@ fn a_method_delegates_to_another_types_same_named_method() {
 
             Order::new(Price::new(4)).size()
         "#},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -2715,7 +2715,7 @@ fn option_is_built_and_matched_by_its_constructors() {
             wrap = Option::some
             or_zero(Option::some(4)) + or_zero(Option::none) + or_zero(wrap(3))
         "#},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -2732,7 +2732,7 @@ fn a_checked_lookup_answers_an_option() {
                 case Option::none:
                     0
         "#},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -2751,13 +2751,13 @@ fn option_declares_is_none() {
 /// `.is_none()` as an `if` condition: the `match` it is puts a value-selecting `Case`'s form in
 /// the gate predicate of each of the `if`'s arms.
 #[rstest_log::rstest]
-#[case::absent("1 if m[2].is_none() else 0", Value::Int(1))]
-#[case::present("1 if m[1].is_none() else 0", Value::Int(0))]
-#[case::elif("5 if m[1].is_none() else (7 if m[4].is_none() else 9)", Value::Int(7))]
-#[case::conjunction("1 if m[2].is_none() and 2 > 1 else 0", Value::Int(1))]
+#[case::absent("1 if m[2].is_none() else 0", Value::int(1))]
+#[case::present("1 if m[1].is_none() else 0", Value::int(0))]
+#[case::elif("5 if m[1].is_none() else (7 if m[4].is_none() else 9)", Value::int(7))]
+#[case::conjunction("1 if m[2].is_none() and 2 > 1 else 0", Value::int(1))]
 #[case::per_element(
     "sum([100 if m[k].is_none() else k for k in [1, 2, 3]])",
-    Value::Int(104)
+    Value::int(104)
 )]
 fn is_none_as_a_condition(#[case] tail: &str, #[case] expected: Value) {
     check_scalar(
@@ -2803,7 +2803,7 @@ fn a_module_s_own_option_shadows_the_prelude_s() {
             m = map([(1, 10)])
             flag(Option::yes) + (10 if m[2].is_none() else 0)
         "#},
-        Value::Int(11),
+        Value::int(11),
     );
 }
 
@@ -2838,7 +2838,7 @@ fn an_unwrap_in_a_module_with_its_own_option_reaches_std_s_through_an_import() {
     "};
     check_program_scalar(
         &program(root, &[("lib", "pub s = Option::some(3)\n")]),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -2860,7 +2860,7 @@ fn an_explicit_import_of_std_names_the_prelude_s_type() {
             m = map([(1, 10)])
             or_zero(m[1]) + or_zero(Option::some(5))
         "#},
-        Value::Int(15),
+        Value::int(15),
     );
 }
 
@@ -2947,7 +2947,7 @@ fn option_errors_name_what_is_wrong() {
 /// sibling of the same type is one: `Opt::none` joined with `Opt::some(1)` is an `Opt(Int)`,
 /// whichever arm it is (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]").
 #[rstest_log::rstest]
-#[case::the_value_arm_first("Opt::some(1) if c else Opt::none", ctor("some", Value::Int(1)))]
+#[case::the_value_arm_first("Opt::some(1) if c else Opt::none", ctor("some", Value::int(1)))]
 #[case::the_nullary_arm_first("Opt::none if c else Opt::some(1)", ctor("none", Value::Unit))]
 fn a_join_determines_a_nullary_constructors_argument(#[case] join: &str, #[case] expected: Value) {
     let program = indoc! {"
@@ -2988,7 +2988,7 @@ fn a_collection_payload_compiles() {
             b = Bag::new(box([1, 2, 3]))
             7
         "},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -3000,7 +3000,7 @@ fn a_boxed_payload_reads_back_as_its_collection() {
             type Bag(T) = List(T)
             sum(Bag::extract(Bag::new(box([1, 2, 3]))))
         "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -3035,7 +3035,7 @@ fn an_instance_function_recursing_through_a_deeply_nested_value() {
             c6 = Two::new((c5, c5))
             summon(Area(_))::area(c6)
         "},
-        Value::Int(64),
+        Value::int(64),
     );
     assert!(
         start.elapsed() < std::time::Duration::from_secs(10),
@@ -3071,7 +3071,7 @@ fn a_chain_of_extracts_on_a_deeply_nested_value() {
             c10 = One::new(c9)
             c10.extract().extract().extract().extract().extract().extract().extract().extract().extract().extract()
         "},
-        Value::Int(1),
+        Value::int(1),
     );
     // A debug build compiles this in a few seconds, and CI's runner in about ten; per path,
     // it took over a minute.

@@ -283,7 +283,7 @@ fn check_compile_error(code: &str, needle: &str) {
     12
 )]
 fn test_transactional_stores(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A binding whose value is a conditional, reading an earlier binding inside an arm. The
@@ -522,7 +522,7 @@ fn a_fed_value_refined_by_the_loop_variable() {
     61403
 )]
 fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +535,7 @@ fn test_multi_variable_transactions(#[case] code: &str, #[case] expected: i64) {
 fn reply_stream(positions: &[u64], values: &[i64]) -> Tile {
     Tile::data_function(
         Tile::Scalar(ColumnValue::UInts(positions.to_vec())),
-        Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+        Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
         Predicate::True,
         BitSet::new(),
     )
@@ -594,7 +594,7 @@ fn final_mut_var_value(code: &str) -> Value {
         with begin():
             p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(70), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(70), Value::int(30)]))]
 // Conditional tuple write with a deny: r=60 commits (100≥60 → (40,60)); r=60 again
 // denies (40≥60 false) → stays (40,60).
 #[case(indoc! {r#"
@@ -604,7 +604,7 @@ fn final_mut_var_value(code: &str) -> Value {
             if p.0 >= r:
                 p := (p.0 - r, p.1 + r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(40), Value::Int(60)]))]
+"#}, make_tuple(&[Value::int(40), Value::int(60)]))]
 // if/else both arms write a tuple: r=3 → r>2 arm → (3, 30).
 #[case(indoc! {r#"
     p: Mut({Int, Int}, Txn) := (0, 0)
@@ -615,7 +615,7 @@ fn final_mut_var_value(code: &str) -> Value {
             else:
                 p := (r, r)
     await_final(p)
-"#}, make_tuple(&[Value::Int(3), Value::Int(30)]))]
+"#}, make_tuple(&[Value::int(3), Value::int(30)]))]
 // Named record mutable variable.
 #[case(indoc::indoc! {r#"
 
@@ -623,7 +623,7 @@ fn final_mut_var_value(code: &str) -> Value {
     for r in [10, 20]:
         with begin():
             p := (x=p.x - r, y=p.y + r)
-    await_final(p)"#}, make_record(&[("x", Value::Int(70)), ("y", Value::Int(30))]))]
+    await_final(p)"#}, make_record(&[("x", Value::int(70)), ("y", Value::int(30))]))]
 // Mixed multi-key store: a scalar key `s` and a tuple key `p`, atomic per commit.
 // s = 10+20 = 30; p = (70, 30); both read at completion.
 #[case(indoc! {r#"
@@ -634,7 +634,7 @@ fn final_mut_var_value(code: &str) -> Value {
             s := s + r
             p := (p.0 - r, p.1 + r)
     (await_final(s), await_final(p))
-"#}, make_tuple(&[Value::Int(30), make_tuple(&[Value::Int(70), Value::Int(30)])]))]
+"#}, make_tuple(&[Value::int(30), make_tuple(&[Value::int(70), Value::int(30)])]))]
 fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
     assert_eq!(final_mut_var_value(code), expected);
 }
@@ -692,7 +692,7 @@ fn test_compound_txn_mut_var(#[case] code: &str, #[case] expected: Value) {
     8
 )]
 fn a_sum_inside_a_product_enters_its_declared_sum(#[case] code: &str, #[case] expected: i64) {
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// The same shape over a **one-key** map. Its key domain keeps the literal's singleton
@@ -711,7 +711,7 @@ fn a_one_key_map_inside_a_product() {
                     s := (a=s.a + 1, b=box(map([("z", 3)])))
             await_final(s).a
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![8])),
+        Tile::Scalar(ColumnValue::ints(vec![8])),
     );
 }
 
@@ -729,7 +729,7 @@ fn a_boxed_write_enters_its_declared_sum() {
         "#}),
         Value::Function(vec![cambra::interpreter::FuncBinding {
             input: Value::String("z".into()),
-            output: Value::Int(3),
+            output: Value::int(3),
         }]),
     );
 }
@@ -745,7 +745,7 @@ fn test_compound_txn_mut_var_field() {
                         p := (p.0 - r, p.1 + r)
                 await_final(p).0
             "#}),
-        Value::Int(70),
+        Value::int(70),
     );
 }
 
@@ -909,13 +909,13 @@ fn two_reply_feeds_one_transaction() {
         Tile::tuple(vec![
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3, 6]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3, 6]))),
                 Predicate::True,
                 BitSet::new(),
             ),
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 5, 14]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 5, 14]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -948,7 +948,7 @@ fn reply_feed_under_one_route_does_not_overfire() {
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -989,7 +989,7 @@ fn both_arms_feed_in_committing_block() {
                     Tile::Scalar(ColumnValue::UInts(vec![0])),
                 ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3, 0]))),
             channel_predicate(&["out<<", "out<<#1"]),
             BitSet::new(),
         ),
@@ -1016,7 +1016,7 @@ fn ryw_of_conditionally_written_key_after_case() {
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 10, 20]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 10, 20]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1042,7 +1042,7 @@ fn conditional_reply_in_readonly_block() {
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 100]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1076,7 +1076,7 @@ fn conditional_if_else_reply_in_readonly_block() {
                     Tile::Scalar(ColumnValue::UInts(vec![0])),
                 ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3, 0]))),
             channel_predicate(&["resp<<", "resp<<#1"]),
             BitSet::new(),
         ),
@@ -1103,7 +1103,7 @@ fn assert_drawdown_replies(tile: &Tile, initial: i64, draws: &[i64]) {
         panic!("expected an Ints reply codomain, got {codomain:?}");
     };
     assert_eq!(vals.len(), draws.len(), "one reply per committed draw");
-    let mut sorted = vals.clone();
+    let mut sorted = vals.as_small().unwrap().to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a)); // descending = running pool in commit order
     let mut decrements = Vec::with_capacity(sorted.len());
     let mut prev = initial;
@@ -1200,6 +1200,7 @@ fn grant_deny_two_writers_single_commit() {
     let Tile::Scalar(ColumnValue::Ints(vals)) = &tile else {
         panic!("expected a scalar final value, got {tile:?}");
     };
+    let vals = vals.as_small().unwrap();
     assert_eq!(vals.len(), 1, "one final value");
     assert!(
         vals[0] == 30 || vals[0] == 50,
@@ -1232,7 +1233,7 @@ fn sustained_contention_conserves_pool() {
                 pool := pool - r
         await_final(pool)
     "};
-    check_tile(&code, Tile::Scalar(ColumnValue::Ints(vec![980])));
+    check_tile(&code, Tile::Scalar(ColumnValue::ints(vec![980])));
 }
 
 /// A writer whose unfired arm carries a key does not overwrite another writer's commit to
@@ -1280,13 +1281,13 @@ fn an_unfired_arm_carries_its_key_past_a_concurrent_write() {
     };
     assert_eq!(
         fields.get("_1"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![10]))),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![10]))),
         "every increment of `b` survives the carrying writers' commits"
     );
     for counter in ["_0", "_2"] {
         assert_eq!(
             fields.get(counter),
-            Some(&Tile::Scalar(ColumnValue::Ints(vec![55])))
+            Some(&Tile::Scalar(ColumnValue::ints(vec![55])))
         );
     }
 }
@@ -1349,7 +1350,7 @@ fn await_final_and_a_snapshot_read_the_same_mut_var() {
     // 100 − 10 − 20 = 70, and it is the *completed* value, not a sample of it.
     assert_eq!(
         fields.get("_1"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![70])))
+        Some(&Tile::Scalar(ColumnValue::ints(vec![70])))
     );
     assert!(
         fields.get("_0").is_some_and(|t| !t.is_empty()),
@@ -1412,7 +1413,7 @@ fn await_final_bound_then_computed_with() {
             final = await_final(pool)
             final * 2
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![80])),
+        Tile::Scalar(ColumnValue::ints(vec![80])),
     );
 }
 
@@ -1430,7 +1431,7 @@ fn refined_op_over_await_final(#[case] tail: &str) {
     "#};
     check_tile(
         &format!("{code}{tail}\n"),
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -1448,7 +1449,7 @@ fn await_final_of_an_all_deny_history_is_the_seed() {
                         pool := pool - r
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![5])),
+        Tile::Scalar(ColumnValue::ints(vec![5])),
     );
 }
 
@@ -1462,7 +1463,7 @@ fn await_final_of_a_writer_free_mut_var_is_the_seed() {
             pool: Mut(Int, Txn) := 100
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
     );
 }
 
@@ -1481,7 +1482,7 @@ fn await_final_mixes_a_writer_free_mut_var_with_a_written_one() {
                     pool := pool - r
             await_final(pool) * 100 + await_final(spare)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9007])),
+        Tile::Scalar(ColumnValue::ints(vec![9007])),
     );
 }
 
@@ -1546,7 +1547,7 @@ fn await_final_permits_a_later_block_on_another_mut_var() {
                     b := b + r
             fa * 100 + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9005])),
+        Tile::Scalar(ColumnValue::ints(vec![9005])),
     );
 }
 
@@ -1568,7 +1569,7 @@ fn await_final_permits_a_later_writer_source_binding() {
                     b := b + r
             fa * 100 + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![9003])),
+        Tile::Scalar(ColumnValue::ints(vec![9003])),
     );
 }
 
@@ -1587,7 +1588,7 @@ fn induction_accumulator_seeded_from_an_await() {
                 x := x + i
             x
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![73])),
+        Tile::Scalar(ColumnValue::ints(vec![73])),
     );
 }
 
@@ -1827,7 +1828,7 @@ fn a_mut_var_seeded_from_another_store_s_final_value() {
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![3])));
 }
 
 /// Phase separation through a writer's **iteration source** rather than a seed: the
@@ -1850,7 +1851,7 @@ fn a_writer_source_computed_from_another_store_s_final_value() {
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![183])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![183])));
 }
 
 /// A refusal, and what reaching one takes: the await must reach a writer of its **own**
@@ -2109,7 +2110,7 @@ fn a_key_written_on_some_paths_and_never_read_is_not_read(
 ) {
     let code = format!("x: Mut(Int, Txn) := 0\ny: Mut(Int, Txn) := 0\n{body}\nawait_final(x)\n");
     assert_eq!(writer_footprints(&code), vec![footprint]);
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// Two mutable variables written by separate blocks, with no block mentioning them
@@ -2134,8 +2135,8 @@ fn unrelated_mut_vars_get_separate_stores() {
     check_tile(
         code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
@@ -2163,7 +2164,7 @@ fn a_block_in_a_polymorphic_definition_takes_each_uses_footprint() {
         await_final(a) * 10 + await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![12])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![12])));
 }
 
 /// A block mentions what its type states, a write a function's clause declares and its body
@@ -2194,8 +2195,8 @@ fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     check_tile(
         &code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
@@ -2215,7 +2216,7 @@ fn registers_written_in_one_block_share_a_store() {
         await_final(a) * 100 + await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![297])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![297])));
 }
 
 /// A block that only reads reads every variable it names at one snapshot, its transaction's,
@@ -2284,7 +2285,7 @@ fn a_mut_var_read_by_a_writing_block_joins_its_store() {
         await_final(total)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[limit,total]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![10])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![10])));
 }
 
 /// A mutable variable a block that only reads it reads at that block's snapshot, as a writing
@@ -2323,7 +2324,7 @@ fn a_defer_fed_inside_a_store_is_consumed_inside_it() {
         t = sum(out)
         t
     "#};
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![4])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![4])));
 }
 
 /// The same, for the feed of a block that only reads. That block is a site of the store
@@ -2373,8 +2374,8 @@ fn a_cross_domain_read_coexists_with_a_second_store() {
     check_tile(
         code,
         Tile::record(std::collections::HashMap::from([
-            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+            ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
         ])),
     );
 }
@@ -2400,7 +2401,7 @@ fn a_cross_domain_read_carries_across_the_positions_that_did_not_write_it() {
         await_final(a)
     "#};
     assert_eq!(commit_stores(code), vec!["0..4[cnt]", "Txn[a]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![3])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![3])));
 }
 
 /// **Phase separation through a writer's iteration source.** The extent of `b`'s block
@@ -2424,7 +2425,7 @@ fn a_writer_source_may_be_computed_from_an_earlier_store_s_await() {
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![183])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![183])));
 }
 
 /// A cross-domain accumulator that itself **depends on an await** does not go
@@ -2454,7 +2455,7 @@ fn a_cross_domain_accumulator_depending_on_an_await_nests_inside_that_store() {
         await_final(b)
     "#};
     assert_eq!(commit_stores(code), vec!["Txn[a]", "0..2[acc]", "Txn[b]"]);
-    check_tile(code, Tile::Scalar(ColumnValue::Ints(vec![92])));
+    check_tile(code, Tile::Scalar(ColumnValue::ints(vec![92])));
 }
 
 /// A finite mutable variable completes even though an unrelated one never does.
@@ -2498,7 +2499,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     // terminal yield predicate — so `b`'s writer never drains.
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
 
     let result = producer.run();
 
@@ -2507,7 +2508,7 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
     };
     assert_eq!(
         fields.get("_0"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![3]))),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![3]))),
         "the finite mutable variable's completion read must settle; got {result:?}"
     );
     assert!(
@@ -2560,7 +2561,7 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
 
     let result = producer.run();
 
@@ -2569,7 +2570,7 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_block_with() {
     };
     assert_eq!(
         fields.get("_0"),
-        Some(&Tile::Scalar(ColumnValue::Ints(vec![3]))),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![3]))),
         "`a`'s writers have all drained, so its completion read must settle even though \
          its store-mate `b` is still committing; got {result:?}"
     );
@@ -2612,7 +2613,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2622,7 +2623,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
         panic!("sink rows")
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].output, Value::Int(3));
+    assert_eq!(rows[0].output, Value::int(3));
     assert!(pair.value().is_err(), "b is still live");
     source
         .write()
@@ -2635,7 +2636,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].output,
-        make_tuple(&[Value::Int(3), Value::Int(103)])
+        make_tuple(&[Value::int(3), Value::int(103)])
     );
 }
 
@@ -2678,12 +2679,12 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(5))]);
+        .add_data(&[(Value::UInt(0), Value::int(5))]);
 
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
         "nothing writes `limit`, so its terminal read is its initializer even though \
          `total`'s live writer keeps the store open; got {result:?}"
     );
@@ -2841,8 +2842,8 @@ fn live_reply_combines_request_and_store() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(5)),
-            (Value::UInt(1), Value::Int(15)),
+            (Value::UInt(0), Value::int(5)),
+            (Value::UInt(1), Value::int(15)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2902,7 +2903,7 @@ fn tx_if_else_routes_across_keys() {
                         b := b + x
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![6])),
+        Tile::Scalar(ColumnValue::ints(vec![6])),
     );
 }
 
@@ -2928,7 +2929,7 @@ fn tx_if_else_absolute_writes_route_across_keys() {
                         b := 6
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![11])),
+        Tile::Scalar(ColumnValue::ints(vec![11])),
     );
 }
 
@@ -2950,7 +2951,7 @@ fn tx_if_elif_first_match() {
                         a := a + 1
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -2971,7 +2972,7 @@ fn tx_if_elif_leading_deny() {
                         a := a + 1
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -2994,7 +2995,7 @@ fn multiple_if_guards_route_independently() {
                         b := b + r
             await_final(a)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![5])),
+        Tile::Scalar(ColumnValue::ints(vec![5])),
     );
 }
 
@@ -3346,7 +3347,7 @@ fn a_function_requiring_a_transaction_runs_in_its_callers_block(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A run's public function requiring `Transaction` runs in the block of the module calling it,
@@ -3372,7 +3373,7 @@ fn a_runs_function_requiring_a_transaction_runs_in_its_callers_block() {
     "#};
     check_program_scalar(
         &super::modules::program(root, &[("inventory", inventory)]),
-        Value::Int(3 + 97 * 1000 + 4 + 93 * 1000),
+        Value::int(3 + 97 * 1000 + 4 + 93 * 1000),
     );
 }
 
@@ -3507,7 +3508,7 @@ fn like_named_comprehension_var_does_not_panic() {
                     store := store - sum([store for store in [1, 2, 3]])
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![94])),
+        Tile::Scalar(ColumnValue::ints(vec![94])),
     );
 }
 
@@ -3571,7 +3572,7 @@ fn mixed_txn_and_induction_store_accumulates() {
                 cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
@@ -3614,7 +3615,7 @@ fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
                     cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
@@ -3640,7 +3641,7 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
                 cnt := cnt + 1
             cnt
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![4])),
+        Tile::Scalar(ColumnValue::ints(vec![4])),
     );
 }
 
@@ -3665,7 +3666,7 @@ fn two_txn_loops_lifting_writes_to_one_accumulator() {
                     cnt := cnt + 1
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![10])),
+        Tile::Scalar(ColumnValue::ints(vec![10])),
     );
 }
 
@@ -3690,7 +3691,7 @@ fn induction_write_reads_a_binding_made_after_the_write() {
                     cnt2 := cnt2 + y
             cnt2
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
     );
 }
 
@@ -3712,7 +3713,7 @@ fn commit_decision_reads_induction_accumulator() {
                     store := store + cnt
             await_final(store)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![6])),
+        Tile::Scalar(ColumnValue::ints(vec![6])),
     );
 }
 
@@ -3812,9 +3813,9 @@ fn broadcast_off_async_source_sibling_loop() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(3)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
         ]);
     // A *complete* finite source: all keys available, no more coming — so the
     // sibling loop terminates and `cnt`'s final (3) is decided.
@@ -3984,7 +3985,7 @@ fn live_read_progresses_past_deny() {
     // Request 0 (req = 100) arrives first and latches whatever the store has then.
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(100))]);
+        .add_data(&[(Value::UInt(0), Value::int(100))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(0u64)));
@@ -3994,7 +3995,7 @@ fn live_read_progresses_past_deny() {
     let _ = producer.run();
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(200))]);
+        .add_data(&[(Value::UInt(1), Value::int(200))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -4016,6 +4017,7 @@ fn live_read_progresses_past_deny() {
     assert_eq!(vals.len(), 2);
     // The observed `total` per request (reply − its req value). Requests carried
     // req = 100 at position 0 and req = 200 at position 1.
+    let vals = vals.as_small().unwrap();
     let observed_total: Vec<i64> = vec![vals[0] - 100, vals[1] - 200];
     // Every observed total is a committed member of {0, 10, 30}.
     for t in &observed_total {
@@ -4058,7 +4060,7 @@ fn cross_function_transfer_conserves_total() {
             transfer(&a, &b, 30)
             await_final(a) + await_final(b)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![100])),
+        Tile::Scalar(ColumnValue::ints(vec![100])),
     );
 }
 
@@ -4119,7 +4121,7 @@ fn txn_off_path_guarded_division_does_not_fault() {
                         d := d - 3
             await_final(acc)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![33])),
+        Tile::Scalar(ColumnValue::ints(vec![33])),
     );
 }
 
@@ -4148,7 +4150,7 @@ fn interleaved_two_writer_commit_abort_through_store() {
                         pool := pool - r
             await_final(pool)
         "#},
-        Tile::Scalar(ColumnValue::Ints(vec![70])),
+        Tile::Scalar(ColumnValue::ints(vec![70])),
     );
 }
 
@@ -4177,7 +4179,7 @@ fn a_variant_match_inside_a_block_releases_per_commit() {
                 n := n + or_zero(Option::some(r))
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
 /// A `Map`-valued transactional mutable variable, read inside a block and never written.
@@ -4197,7 +4199,7 @@ fn a_map_valued_mut_var_reads_inside_a_block() {
                 n := n + 1
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(3));
+    assert_eq!(value, Value::int(3));
 }
 
 /// A keyed write `m[k] := v` reaching a transactional store.
@@ -4292,7 +4294,7 @@ fn a_one_entry_seed_reads_as_a_map() {
             m: Mut(Map(String, Int)) := box(map([("a", 1)]))
             sum(m)
         "#},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -4412,7 +4414,7 @@ fn map_entries(v: &Value) -> Vec<(String, i64)> {
     let mut out: Vec<(String, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::String(k), Value::Int(n)) => (k.to_string(), *n),
+            (Value::String(k), Value::Int(n)) => (k.to_string(), n.to_i64().unwrap()),
             other => panic!("expected String ↦ Int, got {other:?}"),
         })
         .collect();
@@ -4428,7 +4430,7 @@ fn map_entries_int(v: &Value) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::Int(k), Value::Int(n)) => (*k, *n),
+            (Value::Int(k), Value::Int(n)) => (k.to_i64().unwrap(), n.to_i64().unwrap()),
             other => panic!("expected Int ↦ Int, got {other:?}"),
         })
         .collect();
@@ -4458,7 +4460,7 @@ fn a_keyed_write_reads_back_through_a_checked_lookup() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -4483,7 +4485,7 @@ fn a_product_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -4510,7 +4512,7 @@ fn a_shared_key_component_keys_a_mutable_collection() {
                 case Option::none:
                     0
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -4531,7 +4533,7 @@ fn a_checked_lookup_on_a_mut_var_answers_none_for_an_absent_key() {
                 case Option::none:
                     0
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
@@ -4559,7 +4561,7 @@ fn a_keyed_read_at_the_loop_item_reads_the_snapshot() {
                 n := n + or_zero(m[r])
         await_final(n)
     "#});
-    assert_eq!(value, Value::Int(30));
+    assert_eq!(value, Value::int(30));
 }
 
 /// A keyed write whose **key and value are both computed**, on the transactional domain.
@@ -4617,7 +4619,7 @@ fn a_checked_lookup_of_an_absent_key_in_a_read_only_block_answers_none() {
                         case Option::none: 0)
             sum(out)
         "#},
-        Value::Int(20),
+        Value::int(20),
     );
 }
 
@@ -4643,7 +4645,7 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_block() {
                     n := n + or_zero(m[r])
             await_final(n)
         "#},
-        Value::Int(0),
+        Value::int(0),
     );
 }
 
@@ -4678,9 +4680,9 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_block() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(1)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(1)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -4831,7 +4833,7 @@ fn match_dispatch_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             await_final(bal)"},
-        Value::Int(7),
+        Value::int(7),
     );
 }
 
@@ -4853,7 +4855,7 @@ fn match_arm_reply_inside_a_transaction_block() {
                         case `wd(k):
                             bal := bal - k
             sum(resp)"},
-        Value::Int(10),
+        Value::int(10),
     );
 }
 
@@ -4912,7 +4914,7 @@ fn a_transactional_variable_seeds_from_a_long_loops_result(#[case] n: i64, #[cas
             "#},
             items = items,
         ),
-        Tile::Scalar(ColumnValue::Ints(vec![expect])),
+        Tile::Scalar(ColumnValue::ints(vec![expect])),
     );
 }
 
@@ -5007,7 +5009,7 @@ fn a_transaction_loop_holds_a_bounded_store_state_at_any_length(#[case] n: usize
     x * 1000 + await_final(pool)
 "}, 2206)]
 fn a_block_value_outside_a_loop(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A list may read a binding whose value commits a transaction: the elements read the value,
@@ -5025,7 +5027,7 @@ fn a_list_reads_a_binding_that_commits() {
             x = take(1)
             sum([x, x + 1]) * 100 + await_final(stock)
         "},
-        Value::Int(309),
+        Value::int(309),
     );
 }
 
@@ -5369,7 +5371,7 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
 fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -5409,7 +5411,7 @@ fn a_writing_block_in_a_branch(#[case] code: &str, #[case] expected: i64) {
 fn a_block_reads_its_loops_accumulator_where_it_stands(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Mut(Int, Txn) := 100\n{code}\nawait_final(pool)\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -5514,7 +5516,7 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
                     total := total + 1000
             total
         "},
-        Value::Int(1193),
+        Value::int(1193),
     );
 }
 
@@ -5585,7 +5587,7 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
 fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Mut(Int, Txn) := 100\nlog: Mut(Int, Txn) := 0\n{code}\n"),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -5663,8 +5665,8 @@ fn a_block_value_replies_while_its_source_is_open() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(30)),
-            (Value::UInt(1), Value::Int(50)),
+            (Value::UInt(0), Value::int(30)),
+            (Value::UInt(1), Value::int(50)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -5691,14 +5693,14 @@ fn a_block_value_replies_while_its_source_is_open() {
         (*domain, *codomain),
         (
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Tile::Scalar(ColumnValue::Ints(vec![70, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![70, 20]))
         ),
         "each request is answered while the source is open"
     );
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(2), Value::Int(40))]);
+        .add_data(&[(Value::UInt(2), Value::int(40))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -5964,7 +5966,7 @@ fn a_block_value_feeds_an_accumulator() {
                 total := total + left
             total
         "},
-        Value::Int(160),
+        Value::int(160),
     );
 }
 

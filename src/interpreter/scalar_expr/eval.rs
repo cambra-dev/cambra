@@ -40,7 +40,7 @@ fn field<'i>(input: &'i Tile, path: &[SmolStr]) -> &'i Tile {
 /// The values of a closed scalar as a view of the value itself, repeated over `len` rows.
 fn const_view(value: &Value, len: usize) -> ColumnView<'_> {
     match value {
-        Value::Int(n) => ColumnView::Ints(View::repeated(n, len)),
+        Value::Int(n) => ColumnView::repeated_int(n, len),
         Value::UInt(n) => ColumnView::UInts(View::repeated(n, len)),
         Value::String(s) => ColumnView::Strings(View::repeated(s, len)),
         Value::Bool(b) => ColumnView::Bools(View::repeated(b, len)),
@@ -490,7 +490,12 @@ mod tests {
             let Tile::Scalar(ColumnValue::Ints(xs)) = ramp(n) else {
                 unreachable!()
             };
-            let want: Vec<bool> = xs.iter().map(|&x| x > 500 && x < 1500).collect();
+            let want: Vec<bool> = xs
+                .as_small()
+                .unwrap()
+                .iter()
+                .map(|&x| x > 500 && x < 1500)
+                .collect();
             assert_eq!(
                 bools(fused.program.eval(&Tile::Scalar(ColumnValue::Ints(xs)))),
                 want,
@@ -506,7 +511,7 @@ mod tests {
         let tile = Tile::record(
             [(
                 "customer".into(),
-                Tile::record([("key".into(), Tile::from_ints(keys))].into()),
+                Tile::record([("key".into(), Tile::Scalar(ColumnValue::ints(keys)))].into()),
             )]
             .into(),
         );
@@ -515,7 +520,7 @@ mod tests {
         else {
             panic!("expected integer field")
         };
-        assert_eq!(storage, values.as_ptr());
+        assert_eq!(storage, values.as_small().unwrap().as_ptr());
     }
 
     #[test]
@@ -537,16 +542,16 @@ mod tests {
         assert_eq!(fused.program.eval(&record), Tile::from_ints(vec![12, 13]));
         assert_eq!(record.value_at(0), None);
         assert!(
-            matches!(record.value_at(1), Some(Value::Record(fields)) if fields["qty"] == Value::Int(8) && fields["sku"] == Value::Int(12))
+            matches!(record.value_at(1), Some(Value::Record(fields)) if fields["qty"] == Value::int(8) && fields["sku"] == Value::int(12))
         );
         let row = record.select_indices([1].into_iter(), 1);
         assert!(row.is_complete_column());
-        assert_eq!(field(&row, &["qty".into()]).index_at(0), Value::Int(8));
+        assert_eq!(field(&row, &["qty".into()]).index_at(0), Value::int(8));
         let released = record.select_indices([0].into_iter(), 1);
         assert!(!released.is_complete_column());
         assert_eq!(
             field(&released, &["sku".into()]).index_at(0),
-            Value::Int(11)
+            Value::int(11)
         );
     }
 
@@ -563,7 +568,7 @@ mod tests {
         let fused = fuse(&chain, &record).unwrap();
         let n = 2 * BLOCK_ROWS + 5;
         let column =
-            |f: fn(i64) -> i64| Tile::Scalar(ColumnValue::Ints((0..n as i64).map(f).collect()));
+            |f: fn(i64) -> i64| Tile::Scalar(ColumnValue::ints((0..n as i64).map(f).collect()));
         let input = Tile::record(
             [
                 (tuple_field(0), column(|i| i)),
@@ -596,7 +601,7 @@ mod tests {
     fn a_node_reuses_its_buffer_across_blocks() {
         let pointer = |column: &Tile| -> *const u8 {
             match column {
-                Tile::Scalar(ColumnValue::Ints(v)) => v.as_ptr().cast(),
+                Tile::Scalar(ColumnValue::Ints(v)) => v.as_small().unwrap().as_ptr().cast(),
                 Tile::Scalar(ColumnValue::Bools(v)) => v.as_ptr().cast(),
                 other => panic!("a column holds {other:?}"),
             }

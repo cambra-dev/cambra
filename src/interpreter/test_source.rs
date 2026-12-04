@@ -237,7 +237,7 @@ mod tests {
         );
         let triple = |a: i64| {
             Value::Record(HashMap::from(
-                [0, 1, 2].map(|n| (tuple_field(n), Value::Int(a * 10 + n as i64))),
+                [0, 1, 2].map(|n| (tuple_field(n), Value::int(a * 10 + n as i64))),
             ))
         };
         source
@@ -282,7 +282,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), &[at(1)]),
-            Tile::Scalar(ColumnValue::Ints(vec![31, 11]))
+            Tile::Scalar(ColumnValue::ints(vec![31, 11]))
         );
         let paths = [at(2), at(0)];
         let Tile::Record {
@@ -325,12 +325,12 @@ mod tests {
         );
         let row = |a: i64, b: i64, c: i64| {
             Value::Record(HashMap::from([
-                (tuple_field(0), Value::Int(a)),
+                (tuple_field(0), Value::int(a)),
                 (
                     tuple_field(1),
                     Value::Record(HashMap::from([
-                        (tuple_field(0), Value::Int(b)),
-                        (tuple_field(1), Value::Int(c)),
+                        (tuple_field(0), Value::int(b)),
+                        (tuple_field(1), Value::int(c)),
                     ])),
                 ),
             ]))
@@ -349,7 +349,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), std::slice::from_ref(&inner)),
-            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 2]))
         );
         let Tile::Record { fields: both, .. } = source
             .read()
@@ -360,11 +360,11 @@ mod tests {
         };
         assert_eq!(
             both[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![4, 1]))
+            Tile::Scalar(ColumnValue::ints(vec![4, 1]))
         );
         assert_eq!(
             both[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 2]))
         );
 
         // The default, which a source without an override uses, moves the same leaves out of
@@ -422,9 +422,9 @@ mod tests {
             Extent::Base(BaseType::Int),
         );
         source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
+            (Value::UInt(0), Value::int(100)),
+            (Value::UInt(1), Value::int(200)),
+            (Value::UInt(2), Value::int(300)),
         ]
         .into_iter()
         .collect();
@@ -511,10 +511,10 @@ mod tests {
             Extent::Base(BaseType::Int),
         );
         source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
-            (Value::UInt(3), Value::Int(400)),
+            (Value::UInt(0), Value::int(100)),
+            (Value::UInt(1), Value::int(200)),
+            (Value::UInt(2), Value::int(300)),
+            (Value::UInt(3), Value::int(400)),
         ]
         .into_iter()
         .collect();
@@ -584,9 +584,9 @@ mod tests {
             Extent::Base(BaseType::Int),
         );
         source.write().unwrap_or_else(PoisonError::into_inner).data = vec![
-            (Value::UInt(0), Value::Int(100)),
-            (Value::UInt(1), Value::Int(200)),
-            (Value::UInt(2), Value::Int(300)),
+            (Value::UInt(0), Value::int(100)),
+            (Value::UInt(1), Value::int(200)),
+            (Value::UInt(2), Value::int(300)),
         ]
         .into_iter()
         .collect();

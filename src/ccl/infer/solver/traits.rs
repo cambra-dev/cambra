@@ -5505,8 +5505,8 @@ mod tests {
     /// refinement template.
     fn operands() -> Vec<TypedExpr> {
         vec![
-            TypedExpr::lit(crate::ccl::Lit::Int(1)),
-            TypedExpr::lit(crate::ccl::Lit::Int(2)),
+            TypedExpr::lit(crate::ccl::Lit::int(1)),
+            TypedExpr::lit(crate::ccl::Lit::int(2)),
         ]
     }
 

@@ -2365,8 +2365,8 @@ mod tests {
     /// Literal tuple projection: `Apply(Tuple([1, 2]), Proj(.1))  ⟹  2`
     #[test]
     fn simplify_literal_tuple_projection_in_range() {
-        let lit1 = Expr::lit(Lit::Int(1)).with_ty(int_ty());
-        let lit2 = Expr::lit(Lit::Int(2)).with_ty(int_ty());
+        let lit1 = Expr::lit(Lit::int(1)).with_ty(int_ty());
+        let lit2 = Expr::lit(Lit::int(2)).with_ty(int_ty());
         let tup_ty = Type::Tuple(vec![int_ty(), int_ty()]);
         let tuple = Expr::tuple(vec![lit1, lit2.duplicate()]).with_ty(tup_ty.clone());
         let proj = Expr::proj_index(1).with_ty(fun_ty(tup_ty, int_ty()));
@@ -2395,8 +2395,8 @@ mod tests {
     /// arm gets folded just like any other simplifiable subterm.
     #[test]
     fn simplify_literal_tuple_projection_recurses_into_compose() {
-        let lit1 = Expr::lit(Lit::Int(1)).with_ty(int_ty());
-        let lit2 = Expr::lit(Lit::Int(2)).with_ty(int_ty());
+        let lit1 = Expr::lit(Lit::int(1)).with_ty(int_ty());
+        let lit2 = Expr::lit(Lit::int(2)).with_ty(int_ty());
         let tup_ty = Type::Tuple(vec![int_ty(), int_ty()]);
         let tuple = Expr::tuple(vec![lit1.duplicate(), lit2]).with_ty(tup_ty.clone());
         let proj = Expr::proj_index(0).with_ty(fun_ty(tup_ty, int_ty()));
@@ -2734,7 +2734,7 @@ mod tests {
     /// survives.
     #[test]
     fn simplify_preserves_iteration_under_const_reduce() {
-        let const_k = typed_const(Expr::lit(Lit::Int(7)).with_ty(int_ty()), int_ty());
+        let const_k = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
 
         // Sanity: with a plain morphism in the lead, the same shape *does*
         // reduce — so the rule genuinely fires here and the guard below is
@@ -2888,7 +2888,7 @@ mod tests {
             fun_ty(int_ty(), Type::Base(BaseType::Bool)),
         );
         let restricted = make_restrict(pred, make_iterate(trivially_true_predicate(int_ty())));
-        let const_k = typed_const(Expr::lit(Lit::Int(7)).with_ty(int_ty()), int_ty());
+        let const_k = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
 
         let guarded = typed_compose2(restricted, const_k);
         assert_eq!(
@@ -2907,7 +2907,7 @@ mod tests {
         // `narrows_domain_irrecoverably`.
         let vp = Expr::builtin(Builtin::VariantProject(FieldKey::Index(0)))
             .with_ty(fun_ty(int_ty(), int_ty()));
-        let const_k = typed_const(Expr::lit(Lit::Int(7)).with_ty(int_ty()), int_ty());
+        let const_k = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
         let compose = typed_compose2(vp, const_k);
         assert_eq!(
             simplify(compose.duplicate()),
@@ -2937,7 +2937,7 @@ mod tests {
             )),
         )
         .with_ty(fun_ty(int_ty(), int_ty()));
-        let const_k = typed_const(Expr::lit(Lit::Int(7)).with_ty(int_ty()), int_ty());
+        let const_k = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
         let compose = typed_compose2(filter, const_k);
         assert_eq!(
             simplify(compose.duplicate()),
@@ -3220,7 +3220,7 @@ mod tests {
     #[test]
     fn simplify_keeps_a_dependent_const_as_a_step() {
         let f = var("f").with_ty(fun_ty(int_ty(), int_ty()));
-        let mut c = typed_const(Expr::lit(Lit::Int(7)).with_ty(int_ty()), int_ty());
+        let mut c = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
         c.ty = dependent("k");
         // Typed as the dependent chain it is, never as the plain one `typed_compose2` states.
         let mut compose = Expr::compose(vec![f, c]);

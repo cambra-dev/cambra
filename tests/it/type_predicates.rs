@@ -18,7 +18,7 @@ fn a_narrowing_read_inside_a_component_type_orders_the_predicate_after_it() {
         Refinement::born(Rc::new(TypedExpr::binop(
             elem,
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(n)),
+            TypedExpr::lit(Lit::int(n)),
         )))
     };
     let inner = compare(TypedExpr::var(Name::elem()), 2);

@@ -1631,7 +1631,7 @@ mod tests {
     fn a_guard_of_one_tag_in_part_stays_partial() {
         let int = || Extent::Base(BaseType::Int);
         let tiling = keyed_by(TagMap::from_positional(vec![int(), int()]));
-        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
+        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
         let guard = keys(vec![(FieldKey::Index(0), partial.clone())], true);
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1644,7 +1644,7 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &Tile::Scalar(ColumnValue::Ints(vec![1])),
+            &Tile::Scalar(ColumnValue::ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }

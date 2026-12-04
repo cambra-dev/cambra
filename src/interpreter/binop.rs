@@ -7,29 +7,39 @@ use std::collections::HashMap;
 
 pub use crate::scalar_ops::{ArithmeticKind, BinOpKind, CompareKind, LogicKind};
 use crate::scalar_ops::{
-    zip_arithmetic, zip_bool_compare, zip_bool_logic, zip_compare, zip_concat,
+    zip_big_arithmetic, zip_big_uint_difference, zip_bool_compare, zip_bool_logic, zip_compare,
+    zip_concat, zip_int_arithmetic, zip_uint_arithmetic, zip_uint_difference,
 };
+use crate::view::View;
 
-use super::{BaseType, ColumnValue, ColumnView, Extent, Value};
+use super::{BaseType, ColumnValue, ColumnView, Extent, IntColumn, IntView, Value};
 
-/// Output [`Extent`] for a [`BinOpKind`].
-pub fn binop_output_extent(op: &BinOpKind) -> Extent {
-    match op {
-        BinOpKind::Arithmetic(_) => Extent::Base(BaseType::Int),
-        BinOpKind::Compare(_) | BinOpKind::BoolLogic(_) => Extent::Base(BaseType::Bool),
-        BinOpKind::Concat => Extent::Base(BaseType::String),
+/// Output extent for an operation over the left operand's extent.
+pub fn binop_output_extent(op: BinOpKind, left: &Extent) -> Extent {
+    let mut left = left;
+    while let Extent::Restricted { base, .. } = left {
+        left = base;
     }
+    let base = match op {
+        BinOpKind::Arithmetic(ArithmeticKind::Sub) => BaseType::Int,
+        BinOpKind::Arithmetic(_)
+            if matches!(left, Extent::Base(BaseType::UInt) | Extent::UIntRange(_)) =>
+        {
+            BaseType::UInt
+        }
+        BinOpKind::Arithmetic(_) => BaseType::Int,
+        BinOpKind::Compare(_) | BinOpKind::BoolLogic(_) => BaseType::Bool,
+        BinOpKind::Concat => BaseType::String,
+    };
+    Extent::Base(base)
 }
 
-/// The empty column that holds the result of `op` over operands shaped like `left`.
+/// The empty column that holds the operation's result.
 pub fn binop_result_column(op: BinOpKind, left: &ColumnView) -> Tile {
-    match op {
-        BinOpKind::Arithmetic(_) => left.empty_like(),
-        BinOpKind::Concat => Tile::Scalar(ColumnValue::Strings(Vec::new())),
-        BinOpKind::BoolLogic(_) | BinOpKind::Compare(_) => {
-            Tile::Scalar(ColumnValue::Bools(Vec::new()))
-        }
-    }
+    Tile::from_values(
+        Vec::new(),
+        &binop_output_extent(op, &Extent::Base(left.base_type())),
+    )
 }
 
 /// The empty column that holds the result of `op` over operands shaped like `left`, a column of a
@@ -40,6 +50,19 @@ fn binop_result_column_of(op: BinOpKind, left: &Tile) -> Tile {
         // Only the comparison of two products reads a column that is not of a base type.
         None => Tile::Scalar(ColumnValue::Bools(Vec::new())),
     }
+}
+
+/// `$body` with `$l` and `$r` bound to the typed views of `$left` and `$right`, two views of
+/// `Int`s in either form.
+macro_rules! int_views {
+    ($left:expr, $right:expr, |$l:ident, $r:ident| $body:expr) => {
+        match ($left, $right) {
+            (IntView::Small($l), IntView::Small($r)) => $body,
+            (IntView::Small($l), IntView::Exact($r)) => $body,
+            (IntView::Exact($l), IntView::Small($r)) => $body,
+            (IntView::Exact($l), IntView::Exact($r)) => $body,
+        }
+    };
 }
 
 /// Apply a binary operation element-wise on two column views, appending the result to `out`.
@@ -63,14 +86,20 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
             BinOpKind::Arithmetic(op),
             ColumnView::Ints(l),
             ColumnView::Ints(r),
-            Tile::Scalar(ColumnValue::Ints(o)),
-        ) => zip_arithmetic(op, l, r, o),
+            Tile::Scalar(ColumnValue::Ints(out)),
+        ) => int_arithmetic(op, l, r, out),
+        (
+            BinOpKind::Arithmetic(ArithmeticKind::Sub),
+            ColumnView::UInts(l),
+            ColumnView::UInts(r),
+            Tile::Scalar(ColumnValue::Ints(out)),
+        ) => uint_difference(l, r, out),
         (
             BinOpKind::Arithmetic(op),
             ColumnView::UInts(l),
             ColumnView::UInts(r),
             Tile::Scalar(ColumnValue::UInts(o)),
-        ) => zip_arithmetic(op, l, r, o),
+        ) => zip_uint_arithmetic(op, l, r, o),
         (
             BinOpKind::BoolLogic(op),
             ColumnView::Bools(l),
@@ -94,7 +123,7 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
             ColumnView::Ints(l),
             ColumnView::Ints(r),
             Tile::Scalar(ColumnValue::Bools(o)),
-        ) => zip_compare(op, l, r, o),
+        ) => int_views!(l, r, |l, r| zip_compare(op, l, r, o)),
         (
             BinOpKind::Compare(op),
             ColumnView::UInts(l),
@@ -111,6 +140,28 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
             panic!("Unsupported binop: {op:?} on {left:?}, {right:?}, into a column {out:?}")
         }
     }
+}
+
+fn int_arithmetic(op: ArithmeticKind, left: IntView<'_>, right: IntView<'_>, out: &mut IntColumn) {
+    let small = match (left, right) {
+        (IntView::Small(l), IntView::Small(r)) => {
+            Some(move |out: &mut Vec<i64>| zip_int_arithmetic(op, l, r, out))
+        }
+        _ => None,
+    };
+    out.calculate(left.len(), small, |out| {
+        int_views!(left, right, |l, r| zip_big_arithmetic(op, l, r, out));
+    });
+}
+
+fn uint_difference(l: View<'_, u64>, r: View<'_, u64>, out: &mut IntColumn) {
+    out.calculate(
+        l.len(),
+        Some(|o: &mut Vec<i64>| zip_uint_difference(l, r, o)),
+        |o| {
+            zip_big_uint_difference(l, r, o);
+        },
+    );
 }
 
 /// Apply a binary operation element-wise on two `Tile`s, appending the result to `out`,
@@ -292,6 +343,7 @@ mod tests {
     use std::time::Duration;
 
     use super::apply_binop_into;
+    use crate::int::Int;
     use crate::interpreter::*;
     use test_log::test;
 
@@ -365,10 +417,10 @@ mod tests {
         // Arithmetic: `r` longer than `l` → result is the 1-element prefix.
         match apply_binop_column(
             BinOpKind::Arithmetic(ArithmeticKind::Add),
-            &Tile::Scalar(ColumnValue::Ints(vec![10])),
-            &Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            &Tile::Scalar(ColumnValue::ints(vec![10])),
+            &Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
         ) {
-            Tile::Scalar(ColumnValue::Ints(v)) => assert_eq!(v, vec![11]),
+            Tile::Scalar(ColumnValue::Ints(v)) => assert_eq!(v.as_small(), Some(&[11][..])),
             other => panic!("expected Ints, got {other:?}"),
         }
 
@@ -404,8 +456,8 @@ mod tests {
         let len: usize = 1000000;
         let lv: Vec<i64> = (0..(len as i64)).collect();
         let rv: Vec<i64> = (0..(len as i64)).collect();
-        let l = Tile::Scalar(ColumnValue::Ints(lv.clone()));
-        let r = Tile::Scalar(ColumnValue::Ints(rv.clone()));
+        let l = Tile::Scalar(ColumnValue::ints(lv.clone()));
+        let r = Tile::Scalar(ColumnValue::ints(rv.clone()));
 
         let options = microbench::Options::default().time(Duration::new(1, 0));
         microbench::bench(&options, "native_iter", || {
@@ -499,22 +551,22 @@ mod tests {
     #[test]
     fn a_result_is_appended_to_the_callers_column() {
         let add = BinOpKind::Arithmetic(ArithmeticKind::Add);
-        let mut out = Tile::Scalar(ColumnValue::Ints(vec![99; 8]));
+        let mut out = Tile::Scalar(ColumnValue::ints(vec![99; 8]));
         out.clear();
         apply_binop_into(
             add,
-            &Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
-            &Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+            &Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
+            &Tile::Scalar(ColumnValue::ints(vec![10, 20])),
             &mut out,
         );
-        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![11, 22])));
+        assert_eq!(out, Tile::Scalar(ColumnValue::ints(vec![11, 22])));
         apply_binop_into(
             add,
-            &Tile::Scalar(ColumnValue::Ints(vec![1])),
-            &Tile::Scalar(ColumnValue::Ints(vec![10])),
+            &Tile::Scalar(ColumnValue::ints(vec![1])),
+            &Tile::Scalar(ColumnValue::ints(vec![10])),
             &mut out,
         );
-        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![11, 22, 11])));
+        assert_eq!(out, Tile::Scalar(ColumnValue::ints(vec![11, 22, 11])));
     }
 
     /// A comparison reads integers and writes a `Bool` column.
@@ -523,8 +575,8 @@ mod tests {
         let mut out = Tile::Scalar(ColumnValue::Bools(Vec::new()));
         apply_binop_into(
             BinOpKind::Compare(CompareKind::Greater),
-            &Tile::Scalar(ColumnValue::Ints(vec![1, 5, 9])),
-            &Tile::Scalar(ColumnValue::Ints(vec![4, 4, 4])),
+            &Tile::Scalar(ColumnValue::ints(vec![1, 5, 9])),
+            &Tile::Scalar(ColumnValue::ints(vec![4, 4, 4])),
             &mut out,
         );
         assert_eq!(
@@ -539,9 +591,9 @@ mod tests {
     fn a_constant_operand_combines_without_a_column_of_repeats() {
         use crate::view::View;
         let sub = BinOpKind::Arithmetic(ArithmeticKind::Sub);
-        let column = Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]));
+        let column = Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]));
         let five = 5;
-        let constant = ColumnView::Ints(View::repeated(&five, 3));
+        let constant = ColumnView::ints(View::repeated(&five, 3));
         let slice = column.view().unwrap();
         let apply = |l: ColumnView, r: ColumnView| {
             let mut out = binop_result_column(sub, &l);
@@ -550,21 +602,21 @@ mod tests {
         };
         assert_eq!(
             apply(slice, constant),
-            Tile::Scalar(ColumnValue::Ints(vec![5, 15, 25]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 15, 25]))
         );
         assert_eq!(
             apply(constant, slice),
-            Tile::Scalar(ColumnValue::Ints(vec![-5, -15, -25]))
+            Tile::Scalar(ColumnValue::ints(vec![-5, -15, -25]))
         );
         assert_eq!(
             apply(constant, constant),
-            Tile::Scalar(ColumnValue::Ints(vec![0, 0, 0]))
+            Tile::Scalar(ColumnValue::ints(vec![0, 0, 0]))
         );
         // The common prefix applies to a constant as to a slice.
-        let long = ColumnView::Ints(View::repeated(&five, 10));
+        let long = ColumnView::ints(View::repeated(&five, 10));
         assert_eq!(
             apply(slice, long),
-            Tile::Scalar(ColumnValue::Ints(vec![5, 15, 25]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 15, 25]))
         );
     }
 
@@ -576,19 +628,112 @@ mod tests {
         let (one, zero) = (1, 0);
         let floor_div = BinOpKind::Arithmetic(ArithmeticKind::FloorDiv);
         let (l, r) = (
-            ColumnView::Ints(View::repeated(&one, 0)),
-            ColumnView::Ints(View::repeated(&zero, 0)),
+            ColumnView::ints(View::repeated(&one, 0)),
+            ColumnView::ints(View::repeated(&zero, 0)),
         );
         let mut out = binop_result_column(floor_div, &l);
         apply_binop_views(floor_div, &l, &r, &mut out);
-        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(Vec::new())));
+        assert_eq!(out, Tile::Scalar(ColumnValue::ints(Vec::new())));
         let smallest = i64::MIN;
-        let mut out = Tile::Scalar(ColumnValue::Ints(Vec::new()));
+        let mut out = Tile::Scalar(ColumnValue::ints(Vec::new()));
         apply_unaryop_views(
             UnaryOpKind::Neg,
-            &ColumnView::Ints(View::repeated(&smallest, 0)),
+            &ColumnView::ints(View::repeated(&smallest, 0)),
             &mut out,
         );
-        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(Vec::new())));
+        assert_eq!(out, Tile::Scalar(ColumnValue::ints(Vec::new())));
+    }
+
+    /// `2^63`, one past `i64::MAX`.
+    fn past_max() -> Int {
+        Int::from(1_u64 << 63)
+    }
+
+    fn ints(values: &[i64]) -> Tile {
+        Tile::Scalar(ColumnValue::ints(values.to_vec()))
+    }
+
+    #[test]
+    fn large_exponents_keep_unit_powers_in_machine_storage() {
+        let out = apply_binop_column(
+            BinOpKind::Arithmetic(ArithmeticKind::Pow),
+            &ints(&[0, 1, -1]),
+            &ints(&[5_000_000_001; 3]),
+        );
+        assert!(
+            matches!(out, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small() == Some(&[0, 1, -1]))
+        );
+    }
+
+    /// One result outside `i64` makes the whole result column exact; an operation over that
+    /// column whose results all fit writes machine integers again.
+    #[test]
+    fn an_overflowing_column_is_big_ints_and_a_fitting_one_is_not() {
+        let (add, sub) = (
+            BinOpKind::Arithmetic(ArithmeticKind::Add),
+            BinOpKind::Arithmetic(ArithmeticKind::Sub),
+        );
+        let sum = apply_binop_column(add, &ints(&[i64::MAX, 1]), &ints(&[1, 1]));
+        assert!(
+            matches!(&sum, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq([past_max(), Int::small(2)])),
+            "{sum:?}"
+        );
+        let back = apply_binop_column(sub, &sum, &ints(&[1, 1]));
+        assert!(
+            matches!(&back, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small() == Some(&[i64::MAX, 1])),
+            "{back:?}"
+        );
+    }
+
+    /// A promoted column accepts later machine results.
+    #[test]
+    fn a_big_ints_column_takes_later_machine_results() {
+        let add = BinOpKind::Arithmetic(ArithmeticKind::Add);
+        let mut out = ints(&[]);
+        apply_binop_into(add, &ints(&[i64::MAX]), &ints(&[1]), &mut out);
+        apply_binop_into(add, &ints(&[1, 2]), &ints(&[10, 20]), &mut out);
+        let want = vec![past_max(), Int::small(11), Int::small(22)];
+        assert!(
+            matches!(&out, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq(want)),
+            "{out:?}"
+        );
+    }
+
+    /// A exact integer column and a column of machine integers compare by value.
+    #[test]
+    fn integers_compare_across_column_forms() {
+        let big = Tile::Scalar(ColumnValue::from_int_values(vec![
+            past_max(),
+            -past_max() - Int::ONE,
+            Int::small(3),
+        ]));
+        let small = ints(&[i64::MAX, i64::MIN, 3]);
+        let compare = |op, l: &Tile, r: &Tile| apply_binop_column(BinOpKind::Compare(op), l, r);
+        assert_eq!(
+            compare(CompareKind::Greater, &big, &small),
+            Tile::Scalar(ColumnValue::Bools(vec![true, false, false]))
+        );
+        assert_eq!(
+            compare(CompareKind::Equals, &small, &big),
+            Tile::Scalar(ColumnValue::Bools(vec![false, false, true]))
+        );
+    }
+
+    /// `UInt - UInt` is an `Int` column: machine integers while every difference fits.
+    #[test]
+    fn a_uint_difference_outside_i64_is_big_ints() {
+        let sub = BinOpKind::Arithmetic(ArithmeticKind::Sub);
+        let uints = |v: &[u64]| Tile::Scalar(ColumnValue::UInts(v.to_vec()));
+        let diff = apply_binop_column(sub, &uints(&[0, 5]), &uints(&[u64::MAX, 7]));
+        let want = vec![-Int::from(u64::MAX), Int::small(-2)];
+        assert!(
+            matches!(&diff, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq(want)),
+            "{diff:?}"
+        );
+        let diff = apply_binop_column(sub, &uints(&[5]), &uints(&[7]));
+        assert!(
+            matches!(&diff, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small() == Some(&[-2])),
+            "{diff:?}"
+        );
     }
 }

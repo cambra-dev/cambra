@@ -2553,7 +2553,7 @@ fn a_load_does_not_refold_the_positions_its_value_summarizes() {
         m
     "#};
 
-    let values: Vec<Value> = (1..=4).map(Value::Int).collect();
+    let values: Vec<Value> = (1..=4).map(Value::int).collect();
     for cut in 1..=values.len() {
         for (replacement, expected) in [(same, 10), (other, (1..=cut as i64).sum::<i64>() + 30)] {
             let mut ctx = GlobalContext::default();
@@ -3303,7 +3303,7 @@ fn transactions_across_reloads(
     let mut deliver = |batch: &[(usize, i64)]| {
         let rows: Vec<(Value, Value)> = batch
             .iter()
-            .map(|&(at, item)| (Value::uint_from_row(at), Value::Int(item)))
+            .map(|&(at, item)| (Value::uint_from_row(at), Value::int(item)))
             .collect();
         for (at, _) in &rows {
             delivered = delivered.union(&Predicate::point(at.clone()));
@@ -3317,7 +3317,7 @@ fn transactions_across_reloads(
             Ok(Value::Function(entries)) => entries
                 .into_iter()
                 .map(|binding| match binding.output {
-                    Value::Int(value) => value,
+                    Value::Int(value) => value.to_i64().unwrap(),
                     other => panic!("a reply is an integer, got {other:?}"),
                 })
                 .collect(),
@@ -3353,7 +3353,7 @@ fn transactions_across_reloads(
     cuts.push(held());
     let pool = match total.value() {
         Ok(Value::Function(bindings)) if bindings.len() == 1 => match bindings[0].output {
-            Value::Int(pool) => pool,
+            Value::Int(ref pool) => pool.to_i64().unwrap(),
             ref other => panic!("the pool is an integer, got {other:?}"),
         },
         other => panic!("`total` holds the settled pool once the source closes, got {other:?}"),
@@ -3824,7 +3824,7 @@ fn drive_main_int(ctx: &mut GlobalContext, live: &mut LiveProgram) -> i64 {
     let Value::Int(n) = drive_main_to_value(ctx, live) else {
         panic!("an integer fold's value is an integer");
     };
-    n
+    n.to_i64().unwrap()
 }
 
 /// [`drive_main_to_terminal`] for a program whose value is a `Map`, as its
@@ -3836,7 +3836,7 @@ fn drive_main_map(ctx: &mut GlobalContext, live: &mut LiveProgram) -> Vec<(Strin
     let mut out: Vec<(String, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::String(k), Value::Int(n)) => (k.to_string(), *n),
+            (Value::String(k), Value::Int(n)) => (k.to_string(), n.to_i64().unwrap()),
             other => panic!("expected String to Int, got {other:?}"),
         })
         .collect();
@@ -3860,7 +3860,7 @@ fn drive_main_record_map(
                 let mut fields: Vec<(String, i64)> = fields
                     .iter()
                     .map(|(name, value)| match value {
-                        Value::Int(n) => (name.to_string(), *n),
+                        Value::Int(n) => (name.to_string(), n.to_i64().unwrap()),
                         other => panic!("expected an Int field, got {other:?}"),
                     })
                     .collect();
@@ -5180,4 +5180,22 @@ fn a_filter_edit_over_a_live_source_folds_each_row_once() {
         &[1000],
     );
     assert_eq!(value, 1200);
+}
+
+#[test]
+fn a_transactional_reload_keeps_the_exact_sum_of_committed_values() {
+    let program = indoc! {r#"
+        pool: Mut(Int, Txn) := 9223372036854775807
+        for r in [z for z in source1() if z > THRESHOLD]:
+            with begin():
+                pool := pool + r
+        await_final(pool)
+    "#};
+    let value = int_value_across_a_reload_over_a_live_source(
+        &program.replace("THRESHOLD", "0"),
+        &program.replace("THRESHOLD", "1"),
+        &[1],
+        &[2],
+    );
+    assert_eq!(value, cambra::int::Int::from((1_u64 << 63) + 2));
 }

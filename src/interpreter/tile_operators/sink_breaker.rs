@@ -263,7 +263,7 @@ mod tests {
     /// released at what the answer states.
     #[test]
     fn a_package_reaches_the_sink_and_releases_what_it_answered() {
-        let (mut breaker, sink) = sink_over(Tile::Scalar(ColumnValue::Ints(vec![3])));
+        let (mut breaker, sink) = sink_over(Tile::Scalar(ColumnValue::ints(vec![3])));
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
@@ -280,8 +280,8 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::True,
             bit_set::BitSet::new(),
         );
@@ -289,7 +289,7 @@ mod tests {
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
         let mut breaker = SinkBreaker::new(producer, sink.clone());
-        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
+        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
         assert!(
@@ -328,8 +328,8 @@ mod tests {
         let mut deleted = bit_set::BitSet::new();
         deleted.insert(1);
         let answer = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::False,
             deleted,
         );
@@ -351,7 +351,7 @@ mod tests {
         };
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3]))),
             "{handed:?}"
         );
         assert!(deleted.is_empty(), "{handed:?}");
@@ -360,7 +360,7 @@ mod tests {
         else {
             panic!("a collection's release names its keys")
         };
-        assert!(released.contains(&Value::Int(2)), "{released:?}");
+        assert!(released.contains(&Value::int(2)), "{released:?}");
     }
 
     /// A sink that keeps each tile it is handed.
@@ -392,8 +392,8 @@ mod tests {
     fn input(keys: Vec<i64>, complete: Predicate) -> Tile {
         let values = keys.iter().map(|key| key * 10).collect();
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(keys)),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Tile::Scalar(ColumnValue::ints(keys)),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             complete,
             bit_set::BitSet::new(),
         )
@@ -401,12 +401,12 @@ mod tests {
 
     fn keys(keys: Vec<i64>) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &Tile::Scalar(ColumnValue::Ints(keys)),
+            &Tile::Scalar(ColumnValue::ints(keys)),
         )))
     }
 
     fn through(key: i64) -> Predicate {
-        Predicate::at_or_below(Value::Int(key))
+        Predicate::at_or_below(Value::int(key))
     }
 
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
@@ -433,7 +433,7 @@ mod tests {
             .map(|tile| match tile {
                 Tile::DataFunction { domain, .. } => (
                     match domain.as_ref() {
-                        Tile::Scalar(ColumnValue::Ints(keys)) => keys.clone(),
+                        Tile::Scalar(ColumnValue::Ints(keys)) => keys.as_small().unwrap().to_vec(),
                         _ => panic!("expected integer keys"),
                     },
                     tile.is_terminal(),

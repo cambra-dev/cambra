@@ -3718,7 +3718,7 @@ impl Default for TypedExpr {
         // Every default node shares this id, so two defaults compare equal (as
         // they already did — `node_id` is excluded from `PartialEq`).
         TypedExpr {
-            node: TypedExprNode::Lit(Lit::Int(0)),
+            node: TypedExprNode::Lit(Lit::int(0)),
             ty: Type::Hole,
             user_annotation: None,
             capabilities: crate::ccl::capabilities::Capabilities::none(),

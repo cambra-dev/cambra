@@ -617,7 +617,7 @@ fn a_printed_contract_annotates_its_definition() {
             g: forall (E <: Effect) ((Int => Int causes E), Int) => Int causes E = call_with
             g(\\y -> y + 1, 4)
         "},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1023,7 +1023,7 @@ fn a_statement_calling_a_parameter_is_kept() {
             "},
             &[],
         ),
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -1279,7 +1279,7 @@ fn an_inferred_requirement_does_what_each_use_selects(
     );
     let loaded = program(&root, &[("lib", INFERRED_LIB)]);
     match refused {
-        None => super::helpers::check_program_scalar(&loaded, Value::Int(3)),
+        None => super::helpers::check_program_scalar(&loaded, Value::int(3)),
         Some(needle) => {
             let errors = super::modules::compile_errors(&loaded);
             assert!(errors.contains(needle), "{errors}");
@@ -1296,7 +1296,7 @@ fn an_inferred_requirement_does_what_each_use_selects(
 fn a_trait_whose_instance_writes_state_runs(#[case] call: &str) {
     super::helpers::check_program_scalar(
         &program(&format!("{TAKE}\n{call}\n"), &[]),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -1383,7 +1383,7 @@ fn a_module_entry_states_the_runs_own_state() {
             "Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*), RunTransaction",
             "l::use_it(1)",
         ),
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1498,7 +1498,7 @@ fn a_function_handed_to_an_outer_variable_is_refused(#[case] code: &str, #[case]
     f(2)
 "})]
 fn a_returned_closure_over_what_outlives_it_is_kept(#[case] root: &str) {
-    super::helpers::check_program_scalar(&program(root, &[]), Value::Int(3));
+    super::helpers::check_program_scalar(&program(root, &[]), Value::int(3));
 }
 
 /// A program whose `in_txn` calls its parameter inside a block.
@@ -1548,7 +1548,7 @@ fn a_pure_function_through_a_polymorphic_block_runs() {
             &format!("{IN_TXN}\nin_txn(\\x -> x, 1)\nawait_final(stock)\n"),
             &[],
         ),
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -1787,7 +1787,7 @@ fn a_runs_state_bounds_a_clause(#[case] run: &str, #[case] refused: Option<&str>
     .replace("{run}", run);
     let entry = "Int => Int requires ReadTxn(Module::*) causes WriteTxn(Module::*), RunTransaction";
     match refused {
-        None => super::helpers::check_program_scalar(&passing_helper(entry, &root), Value::Int(1)),
+        None => super::helpers::check_program_scalar(&passing_helper(entry, &root), Value::int(1)),
         Some(needle) => super::modules::assert_refused(&passing_helper(entry, &root), needle),
     }
 }

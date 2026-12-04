@@ -551,7 +551,7 @@ mod tests {
                 (tuple_field(0), Tile::from_uints(keys.to_vec())),
                 (
                     tuple_field(1),
-                    Tile::Scalar(ColumnValue::Ints(values.to_vec())),
+                    Tile::Scalar(ColumnValue::ints(values.to_vec())),
                 ),
             ]))),
             complete,
@@ -725,7 +725,7 @@ mod tests {
             panic!("expected a collection")
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
-        assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30])));
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![10, 20, 30])));
         assert_eq!(domain_predicate, Predicate::at_or_below(uint(1)));
     }
 
@@ -752,7 +752,7 @@ mod tests {
         let nested = Tile::grouped(
             vec![0, 1],
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::qualified(Predicate::point(uint(7)), Predicate::point(uint(0))).union(
                 &Predicate::qualified(Predicate::point(uint(9)), Predicate::point(uint(1))),
             ),
@@ -889,7 +889,7 @@ mod tests {
             panic!("expected a collection")
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![1])));
-        assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![20])));
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![20])));
     }
 
     /// A pull of nothing answers the empty tile without pulling the input, and keeps the rows
@@ -1028,7 +1028,7 @@ mod tests {
             panic!("expected a collection")
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2])));
-        assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20])));
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![10, 30, 20])));
         assert_eq!(
             domain_predicate,
             Predicate::point(uint(0)).union(&Predicate::point(uint(2)))

@@ -58,6 +58,17 @@ fn arithmetic() {
 }
 
 #[test]
+fn exact_integers_agree_in_join_keys_and_grouped_sums() {
+    agree(indoc! {r#"
+        xs = [9223372036854775807, 7, -9223372036854775808]
+        ys = [9223372036854775808, 8, -9223372036854775807]
+        out = test_sink()
+        out << sum([y for x in xs for y in ys if x + 1 == y])
+        out << sum([sum(g) for g in groupby(ys, \x -> x)])
+    "#});
+}
+
+#[test]
 fn a_let_binding() {
     agree(indoc! {r#"
         x = 7
@@ -1365,7 +1376,7 @@ fn signed_floor_division_agrees(
     );
     let expected = Value::Collection(Collection::from_entries(vec![(
         Value::Unit,
-        Value::Int(expected),
+        Value::Int(expected.into()),
     )]));
     assert_eq!(compiled(&source), expected);
     assert_eq!(interpreted(&source), expected);

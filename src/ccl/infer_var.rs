@@ -1577,7 +1577,7 @@ mod tests {
         let discharged = Bound::with_subst(
             solver,
             dep("x"),
-            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::Int(7))),
+            Subst::discharge(Name::raw("x"), TypedExpr::lit(Lit::int(7))),
         );
         assert!(bound_scope_gaps(solver, &scope, &discharged).is_empty());
         // Discharged to a term naming a binder the holder cannot name: what lands in the holder

@@ -3,6 +3,7 @@
 //! AST shape choices are specified in `chl-parser/design-chl-parser.md`,
 //! "Stage 3 — AST (`ast.rs`)". Type-expression nodes retain syntax for lowering to interpret.
 
+use chl_int::Int;
 use smol_str::SmolStr;
 
 pub use super::source_map::FileId;
@@ -1376,7 +1377,8 @@ impl Expr {
 /// A literal value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lit {
-    Int(i64),
+    /// An integer literal, of any size.
+    Int(Int),
     /// String literal with escapes already processed.
     String(SmolStr),
     Bool(bool),

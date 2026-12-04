@@ -420,7 +420,7 @@ mod tests {
     #[should_panic(expected = "not a subset of its UInt index extent")]
     fn a_guard_over_the_wrong_value_sort_is_rejected() {
         let mut buf = buffer_with(8);
-        buf.release("p", Predicate::at_or_below(Value::Int(4)));
+        buf.release("p", Predicate::at_or_below(Value::int(4)));
     }
 
     /// A producer registering before any release has been carried reads the

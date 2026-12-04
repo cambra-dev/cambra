@@ -2493,7 +2493,7 @@ mod tests {
                 .into(),
             ),
         );
-        let column = |n| Tile::Scalar(ColumnValue::Ints(vec![n]));
+        let column = |n| Tile::Scalar(ColumnValue::ints(vec![n]));
         let row = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(
@@ -2532,7 +2532,7 @@ mod tests {
             Extent::uint_range(16),
             Tiling::Record([("id".into(), int), ("variant".into(), variant)].into()),
         );
-        let column = |values| Tile::Scalar(ColumnValue::Ints(values));
+        let column = |values| Tile::Scalar(ColumnValue::ints(values));
         let arms = TagMap::from_positional(vec![
             UnionArm {
                 rows: vec![0],
@@ -2606,7 +2606,7 @@ mod tests {
             Tile::Scalar(ColumnValue::UInts(vec![7])),
             Box::new(Tile::record(
                 [
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7]))),
                     ("history".into(), history.empty_tile()),
                 ]
                 .into(),
@@ -2640,8 +2640,8 @@ mod tests {
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(
                 [
-                    ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
-                    ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![20, 21]))),
+                    ("a".into(), Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
+                    ("b".into(), Tile::Scalar(ColumnValue::ints(vec![20, 21]))),
                 ]
                 .into(),
             )),
@@ -2651,7 +2651,7 @@ mod tests {
         let tile = Tile::record(
             [
                 ("items".into(), items),
-                ("total".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                ("total".into(), Tile::Scalar(ColumnValue::ints(vec![30]))),
             ]
             .into(),
         );
@@ -2822,7 +2822,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 3, 4],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12, 20, 30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12, 20, 30]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2849,7 +2849,10 @@ mod tests {
         let Tile::Scalar(ColumnValue::Ints(values)) = live.values_at(CurryLevel::new(2)) else {
             panic!("ints beneath two levels: {live:?}")
         };
-        paths.into_iter().zip(values.iter().copied()).collect()
+        paths
+            .into_iter()
+            .zip(values.as_small().unwrap().iter().copied())
+            .collect()
     }
 
     /// A cut at level 1 keeps the admitted paths and the keys they run through. What a level
@@ -3037,7 +3040,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1, 2],
                     Tile::Scalar(ColumnValue::UInts(vec![0, 0, 0])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 110, 200]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 110, 200]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -3321,11 +3324,11 @@ mod tests {
                       groups_stated: Predicate,
                       outer: Predicate| {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::Ints(keys)),
+                Tile::Scalar(ColumnValue::ints(keys)),
                 Box::new(Tile::grouped(
                     starts,
                     Tile::Scalar(ColumnValue::UInts(members)),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     groups_stated,
                     BitSet::new(),
                 )),
@@ -3341,7 +3344,7 @@ mod tests {
             Predicate::True,
             Predicate::True,
         );
-        let kept = Predicate::point(Value::Int(1)).union(&Predicate::point(Value::Int(3)));
+        let kept = Predicate::point(Value::int(1)).union(&Predicate::point(Value::int(3)));
         tile.restrict_to_keys(&kept);
         assert_eq!(
             tile,
@@ -3445,7 +3448,7 @@ mod tests {
         assert_eq!(released.within(&admitting(0, 1)), Ok(()));
         assert!(released.within(&Projection::Nothing).is_err());
         assert!(released.within(&admitting(5, 6)).is_err());
-        let scalar = Tile::Scalar(ColumnValue::Ints(vec![1]));
+        let scalar = Tile::Scalar(ColumnValue::ints(vec![1]));
         assert!(scalar.within(&admitting(0, 3)).is_err());
     }
 

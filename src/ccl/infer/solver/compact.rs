@@ -5446,7 +5446,7 @@ mod tests {
         let edge = crate::ccl::Bound::edge(
             solver,
             Subst::discharge(x.clone(), TypedExpr::lit(Lit::Bool(true))),
-            crate::ccl::infer::lit_singleton(&Lit::Int(7)),
+            crate::ccl::infer::lit_singleton(&Lit::int(7)),
             Subst::id(),
         );
         variable.bounds_mut(solver).lower_mut().push(edge);
@@ -5752,7 +5752,7 @@ mod tests {
         let mut domain_of = |value: Type, demand: Type| read_at(value, demand, true);
 
         // Refinements: the demand settles the shape and carries none of its own.
-        let refined = domain_of(crate::ccl::infer::lit_singleton(&Lit::Int(1)), int());
+        let refined = domain_of(crate::ccl::infer::lit_singleton(&Lit::int(1)), int());
         assert!(
             refined.atoms.contains(&AtomKey::Prim(BaseType::Int)),
             "the demand still settles the shape"
@@ -5781,7 +5781,7 @@ mod tests {
         // the value's own facts, and a demand is not one. Both slots say so by what a
         // positive merge would have done instead — intersect, erasing the singleton the
         // value establishes and the field the body never reads.
-        let produced = read_at(crate::ccl::infer::lit_singleton(&Lit::Int(1)), int(), false);
+        let produced = read_at(crate::ccl::infer::lit_singleton(&Lit::int(1)), int(), false);
         assert_eq!(
             produced.refinements.as_ref().map(RefinementSet::len),
             Some(1),

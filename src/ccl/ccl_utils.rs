@@ -4151,7 +4151,7 @@ mod tests {
             let filtered = Expr::let_bind(
                 t,
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(bound)).with_ty(int()),
+                Expr::lit(Lit::int(bound)).with_ty(int()),
                 make_cast(xs, target),
             );
             let sum = Expr::aggregate(filtered, AggregateKind::Sum).with_ty(int());
@@ -4308,7 +4308,7 @@ mod tests {
     /// fan-out lambda elimination writes for `{ x > 1 → 10; true → 20 }` over `x`, with
     /// `second_gate` in place of the second leg's first-match predicate.
     fn fan_out(second_gate: Expr) -> Expr {
-        let int = |n| Expr::lit(Lit::Int(n));
+        let int = |n: i64| Expr::lit(Lit::int(n));
         let constant = |e: Expr| Expr::apply(e, Expr::builtin(Builtin::Const));
         let greater = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)));
         let first_gate = Expr::compose(vec![
@@ -4348,12 +4348,12 @@ mod tests {
         let branch = |guard: Expr, value: i64| Branch {
             pattern: None,
             guard,
-            body: Expr::lit(Lit::Int(value)),
+            body: Expr::lit(Lit::int(value)),
         };
         let greater = Expr::binop(
             Expr::var("x"),
             BinOpKind::Compare(CompareKind::Greater),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
         );
         Expr::new(TypedExprNode::Case {
             scrutinee: None,

@@ -56,7 +56,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
     let Tile::Scalar(ColumnValue::Ints(v)) = codomain.as_ref() else {
         panic!("expected an Ints scalar codomain, got {codomain:?}");
     };
-    let mut v = v.clone();
+    let mut v = v.as_small().unwrap().to_vec();
     v.sort_unstable();
     v
 }
@@ -78,14 +78,14 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
 
         c: Bool = True
         1 if c else 2"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         1 if c else 2"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 // Guard is a computed comparison, not a bare variable.
 #[case(
@@ -94,7 +94,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 1
         b: Int = 2
         10 if a < b else 20"#},
-    Value::Int(10)
+    Value::int(10)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -102,7 +102,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 5
         b: Int = 2
         10 if a < b else 20"#},
-    Value::Int(20)
+    Value::int(20)
 )]
 // The selected value is itself a computed expression over outer bindings.
 #[case(
@@ -111,7 +111,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 5
         c: Bool = True
         a * 2 if c else a - 1"#},
-    Value::Int(10)
+    Value::int(10)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -119,7 +119,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 5
         c: Bool = False
         a * 2 if c else a - 1"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // `elif` chain — first matching guard wins.
 #[case(
@@ -127,21 +127,21 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
 
         n: Int = 1
         100 if n == 1 else 200 if n == 2 else 300"#},
-    Value::Int(100)
+    Value::int(100)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 2
         100 if n == 1 else 200 if n == 2 else 300"#},
-    Value::Int(200)
+    Value::int(200)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 9
         100 if n == 1 else 200 if n == 2 else 300"#},
-    Value::Int(300)
+    Value::int(300)
 )]
 // Ternary in an arithmetic context — the whole `Case` is a scalar `V`.
 #[case(
@@ -149,7 +149,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
 
         c: Bool = True
         (1 if c else 2) + 10"#},
-    Value::Int(11)
+    Value::int(11)
 )]
 // Nested ternary in an arm.
 #[case(
@@ -158,7 +158,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 1
         b: Int = 1
         (100 if b == 1 else 101) if a == 1 else 200"#},
-    Value::Int(100)
+    Value::int(100)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -166,7 +166,7 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 1
         b: Int = 9
         (100 if b == 1 else 101) if a == 1 else 200"#},
-    Value::Int(101)
+    Value::int(101)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -174,10 +174,10 @@ fn codomain_ints(tile: &Tile) -> Vec<i64> {
         a: Int = 9
         b: Int = 1
         (100 if b == 1 else 101) if a == 1 else 200"#},
-    Value::Int(200)
+    Value::int(200)
 )]
 // Degenerate constant guard folds to the first arm.
-#[case("7 if True else 8", Value::Int(7))]
+#[case("7 if True else 8", Value::int(7))]
 // String and bool arms — the C-form is value-agnostic.
 #[case(indoc::indoc! {r#"
 
@@ -208,7 +208,7 @@ fn test_value_ternary_scalar(#[case] code: &str, #[case] expected: Value) {
             else:
                 200
         x"},
-    Value::Int(100)
+    Value::int(100)
 )]
 // The `elif` chain is one choice, and the last guard wins nothing the earlier
 // ones already took.
@@ -222,7 +222,7 @@ fn test_value_ternary_scalar(#[case] code: &str, #[case] expected: Value) {
             else:
                 3
         x"},
-    Value::Int(2)
+    Value::int(2)
 )]
 // A branch binds before it yields.
 #[case(
@@ -234,7 +234,7 @@ fn test_value_ternary_scalar(#[case] code: &str, #[case] expected: Value) {
             else:
                 0
         x"},
-    Value::Int(9)
+    Value::int(9)
 )]
 // The value feeds an ordinary expression after the block: the `BlockValueDedent` ends the
 // statement, and `x` is in scope from there.
@@ -246,7 +246,7 @@ fn test_value_ternary_scalar(#[case] code: &str, #[case] expected: Value) {
             else:
                 20
         x + 5"},
-    Value::Int(15)
+    Value::int(15)
 )]
 fn test_block_if_as_an_assigned_value(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -288,7 +288,7 @@ fn test_block_if_chain_aligns_with_the_statement() {
 
         b: Int = 0
         0 if b == 0 else 10 // b"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 // On-path partial arm still evaluates normally.
 #[case(
@@ -296,7 +296,7 @@ fn test_block_if_chain_aligns_with_the_statement() {
 
         b: Int = 2
         10 // b if b != 0 else 0"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 // Guard true selects the safe arm; the partial `else` is skipped.
 #[case(
@@ -304,7 +304,7 @@ fn test_block_if_chain_aligns_with_the_statement() {
 
         b: Int = 0
         99 if b == 0 else 10 // b"#},
-    Value::Int(99)
+    Value::int(99)
 )]
 // The partial arm is the (excluded) `else` of an explicit guard.
 #[case(
@@ -312,7 +312,7 @@ fn test_block_if_chain_aligns_with_the_statement() {
 
         b: Int = 0
         10 // b if b != 0 else 42"#},
-    Value::Int(42)
+    Value::int(42)
 )]
 fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -339,14 +339,14 @@ fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] exp
 
         c: Bool = True
         sum(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 // Same-domain boxed arms are realized; their one-candidate Σ remains on the assertion.
 #[case(
@@ -354,14 +354,14 @@ fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] exp
 
         c: Bool = True
         sum(box([1, 2]) if c else box([3, 4]))"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum(box([1, 2]) if c else box([3, 4]))"#},
-    Value::Int(7)
+    Value::int(7)
 )]
 // Guard is a computed comparison.
 #[case(
@@ -369,7 +369,7 @@ fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] exp
 
         n: Int = 2
         sum(box([10, 20]) if n == 1 else box([1, 2, 3, 4]))"#},
-    Value::Int(10)
+    Value::int(10)
 )]
 // `elif` over collections — first matching arm's collection wins.
 #[case(
@@ -377,14 +377,14 @@ fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] exp
 
         n: Int = 2
         sum(box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3]))"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 3
         sum(box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3]))"#},
-    Value::Int(9)
+    Value::int(9)
 )]
 // **Repeated domain across branches.** `[1]` and `[2]` share domain `0..1`, so
 // the Σ has *two* candidates (`[0..1, 0..2]`) but the fan-out has *three*
@@ -396,21 +396,21 @@ fn test_value_ternary_skips_partial_off_path_arm(#[case] code: &str, #[case] exp
 
         n: Int = 1
         sum(box([1]) if n == 1 else box([2]) if n == 2 else box([3, 3]))"#},
-    Value::Int(1)
+    Value::int(1)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 2
         sum(box([1]) if n == 1 else box([2]) if n == 2 else box([3, 3]))"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 9
         sum(box([1]) if n == 1 else box([2]) if n == 2 else box([3, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 fn test_value_case_collection_sum(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -439,7 +439,7 @@ fn test_value_case_collection_sum(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = True
         sum(box([x for x in [1, 2, 3] if x > 1]) if c else box([1, 2, 3]))"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 // The same program with the arms swapped (`c` true → the unfiltered arm).
 #[case(
@@ -447,7 +447,7 @@ fn test_value_case_collection_sum(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = True
         sum(box([1, 2, 3]) if c else box([x for x in [1, 2, 3] if x > 1]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 // Off-path selection through the shared base: `c` false takes the second arm.
 #[case(
@@ -455,7 +455,7 @@ fn test_value_case_collection_sum(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = False
         sum(box([x for x in [1, 2, 3] if x > 1]) if c else box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 // Both arms filtered, by *different* predicates — two distinct refined
 // candidates over one base, so neither leg subtypes the other's candidate.
@@ -464,7 +464,7 @@ fn test_value_case_collection_sum(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = True
         sum(box([x for x in [1,2,3] if x > 1]) if c else box([y for y in [1,2,3] if y > 2]))"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 fn test_value_case_arms_sharing_a_domain_base(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -538,7 +538,7 @@ fn test_value_case_same_domain_collection_result() {
     y
 "}, 0)]
 fn a_filtered_collection_bound_in_a_closed_arm(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A conditional collection whose condition reads the row: each row takes its own arm. Lambda
@@ -748,7 +748,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             o << k * 10
     sum(o)
-"}, Value::Int(2))]
+"}, Value::int(2))]
 #[case::second_arm(indoc! {"
     o: Feed(_)
     m = `b(3)
@@ -758,7 +758,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             o << k * 10
     sum(o)
-"}, Value::Int(30))]
+"}, Value::int(30))]
 // The arm that does not feed this collection feeds another one.
 #[case::other_collection_in_the_taken_arm(indoc! {"
     o: Feed(_)
@@ -771,7 +771,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             q << k
     sum(o) + 10 * sum(q)
-"}, Value::Int(31))]
+"}, Value::int(31))]
 #[case::scrutinee_computed(indoc! {"
     o: Feed(_)
     def g(x):
@@ -782,7 +782,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             o << k * 10
     sum(o)
-"}, Value::Int(30))]
+"}, Value::int(30))]
 // A `let` inside the arm is copied into the contribution that reads it.
 #[case::arm_local_binding_and_two_feeds(indoc! {"
     o: Feed(_)
@@ -795,7 +795,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case _:
             o << 0
     sum(o)
-"}, Value::Int(303))]
+"}, Value::int(303))]
 #[case::in_a_def_called_twice(indoc! {"
     o: Feed(_)
     def f(m, o: Feed(_)):
@@ -807,7 +807,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
     f(`a(4), &o)
     f(`b(5), &o)
     sum(o)
-"}, Value::Int(54))]
+"}, Value::int(54))]
 #[case::default_arm_taken(indoc! {"
     o: Feed(_)
     m = `c(7)
@@ -817,7 +817,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case _:
             o << 100
     sum(o)
-"}, Value::Int(100))]
+"}, Value::int(100))]
 #[case::default_arm_skipped(indoc! {"
     o: Feed(_)
     m = `a(7)
@@ -827,7 +827,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case _:
             o << 100
     sum(o)
-"}, Value::Int(7))]
+"}, Value::int(7))]
 #[case::match_value_used(indoc! {"
     o: Feed(_)
     m = `b(3)
@@ -839,7 +839,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
             o << k * 10
             k + 1
     r + sum(o)
-"}, Value::Int(34))]
+"}, Value::int(34))]
 #[case::loop_in_an_arm(indoc! {"
     o: Feed(_)
     m = `a(3)
@@ -851,7 +851,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             o << k
     sum(o)
-"}, Value::Int(9))]
+"}, Value::int(9))]
 #[case::two_collections(indoc! {"
     good: Feed(_)
     bad: Feed(_)
@@ -862,7 +862,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `b(k):
             bad << k
     sum(good) * 10 + sum(bad)
-"}, Value::Int(3))]
+"}, Value::int(3))]
 #[case::tag_without_payload(indoc! {"
     o: Feed(_)
     def f(m, o: Feed(_)):
@@ -874,7 +874,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
     f(`none, &o)
     f(`some(5), &o)
     sum(o)
-"}, Value::Int(6))]
+"}, Value::int(6))]
 #[case::default_arm_of_a_nested_match(indoc! {"
     o: Feed(_)
     m = `a(`c(4))
@@ -888,7 +888,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `z(k):
             o << 1000
     sum(o)
-"}, Value::Int(7))]
+"}, Value::int(7))]
 #[case::named_arm_of_a_nested_match(indoc! {"
     o: Feed(_)
     m = `a(`b(4))
@@ -902,7 +902,7 @@ fn test_conditional_feed_skips_partial_off_path_arm(
         case `z(k):
             o << 1000
     sum(o)
-"}, Value::Int(40))]
+"}, Value::int(40))]
 fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -926,14 +926,14 @@ fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = True
         sum([x for x in (box([1, 2]) if c else box([1, 2, 3]))])"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum([x for x in (box([1, 2]) if c else box([1, 2, 3]))])"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 // Mapping comprehension over a conditional collection.
 #[case(
@@ -941,14 +941,14 @@ fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
 
         c: Bool = True
         sum([x * 10 for x in (box([1, 2]) if c else box([1, 2, 3]))])"#},
-    Value::Int(30)
+    Value::int(30)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum([x * 10 for x in (box([1, 2]) if c else box([1, 2, 3]))])"#},
-    Value::Int(60)
+    Value::int(60)
 )]
 // Nested conditional source: an `elif` in the iterable is one N-choice sum.
 #[case(
@@ -956,14 +956,14 @@ fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
 
         n: Int = 2
         sum([x for x in (box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3]))])"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 3
         sum([x for x in (box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3]))])"#},
-    Value::Int(9)
+    Value::int(9)
 )]
 fn test_comprehension_over_conditional(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1027,7 +1027,7 @@ fn a_conditional_between_comprehensions_over_boxes_is_refused(#[case] code: &str
         c: Bool = True
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y for y in x])"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -1035,7 +1035,7 @@ fn a_conditional_between_comprehensions_over_boxes_is_refused(#[case] code: &str
         c: Bool = False
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y * 10 for y in x])"#},
-    Value::Int(60)
+    Value::int(60)
 )]
 // Through a UDF parameter: the sum arrives at the call, not the definition.
 #[case(
@@ -1045,7 +1045,7 @@ fn a_conditional_between_comprehensions_over_boxes_is_refused(#[case] code: &str
             sum([y for y in xs])
         c: Bool = True
         f(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 // **One collection, two consumers.** Both comprehensions range over whichever domain the
 // same conditional took, so they share a witness — the half of witness identity that
@@ -1057,7 +1057,7 @@ fn a_conditional_between_comprehensions_over_boxes_is_refused(#[case] code: &str
         c: Bool = True
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y for y in x]) + sum([z for z in x])"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 fn a_conditional_source_compiles_however_it_reaches_the_generator(
     #[case] code: &str,
@@ -1095,14 +1095,14 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         c: Bool = True
         sum([y for y in (box([1, 2]) if c else box([1, 2, 3])) if y > 1])"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum([y for y in (box([1, 2]) if c else box([1, 2, 3])) if y > 1])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 // How the conditional reaches the generator — the same three routes
 // `a_conditional_source_compiles_however_it_reaches_the_generator` pins unfiltered.
@@ -1113,14 +1113,14 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
             sum([y for y in xs if y > 1])
         c: Bool = False
         f(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum([y for y in (box([x for x in [1, 2]]) if c else box([x for x in [1, 2, 3]])) if y > 1])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 // A **mapping** body. The identity comprehension above simplifies to a bare `cast`, so the
 // `Case` still carries the sum when realization reaches it; composing a map onto the site
@@ -1131,7 +1131,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         c: Bool = False
         sum([y * 10 for y in (box([1, 2]) if c else box([1, 2, 3])) if y > 1])"#},
-    Value::Int(50)
+    Value::int(50)
 )]
 // Three arms: more legs than the two the union shape is usually reasoned about with.
 #[case(
@@ -1139,14 +1139,14 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         n: Int = 2
         sum([y for y in (box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3])) if y > 1])"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case(
     indoc::indoc! {r#"
 
         n: Int = 3
         sum([y for y in (box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3])) if y > 1])"#},
-    Value::Int(9)
+    Value::int(9)
 )]
 // ...including one whose selected arm the filter empties.
 #[case(
@@ -1154,7 +1154,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         n: Int = 1
         sum([y for y in (box([1]) if n == 1 else box([2, 2]) if n == 2 else box([3, 3, 3])) if y > 1])"#},
-    Value::Int(0)
+    Value::int(0)
 )]
 // **Same-domain arms**: two legs, but the sum collapses to *one* candidate, so this sits
 // between the single-`box` shape and the two-candidate one — a filter that must reach two
@@ -1165,14 +1165,14 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         c: Bool = True
         sum([y for y in (box([1, 5]) if c else box([3, 4])) if y > 2])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum([y for y in (box([1, 5]) if c else box([3, 4])) if y > 3])"#},
-    Value::Int(4)
+    Value::int(4)
 )]
 // **Two consumers, each with its own conditional.** Spelled inline, each consumer has its own
 // `Case`. These and the `c: Bool = False` case of the pair that opens this test are the controls
@@ -1182,7 +1182,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         c: Bool = False
         sum([y for y in (box([1, 2]) if c else box([1, 2, 3])) if y > 1]) + sum([z for z in (box([1, 2]) if c else box([1, 2, 3])) if z > 2])"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 // ...including one consumer that restricts nothing.
 #[case(
@@ -1190,7 +1190,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
 
         c: Bool = False
         sum([y for y in (box([1, 2]) if c else box([1, 2, 3]))]) + sum([z for z in (box([1, 2]) if c else box([1, 2, 3])) if z > 1])"#},
-    Value::Int(11)
+    Value::int(11)
 )]
 // **Let-bound**, the same three programs with the conditional shared through a binding.
 // The conditional is realized once, in its binding, and its consumers share it
@@ -1201,7 +1201,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
         c: Bool = False
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y for y in x if y > 1])"#},
-    Value::Int(5)
+    Value::int(5)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -1209,7 +1209,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
         c: Bool = False
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y for y in x if y > 1]) + sum([z for z in x if z > 2])"#},
-    Value::Int(8)
+    Value::int(8)
 )]
 #[case(
     indoc::indoc! {r#"
@@ -1217,7 +1217,7 @@ fn a_conditional_source_compiles_however_it_reaches_the_generator(
         c: Bool = False
         x = box([1, 2]) if c else box([1, 2, 3])
         sum([y for y in x]) + sum([z for z in x if z > 1])"#},
-    Value::Int(11)
+    Value::int(11)
 )]
 fn a_filter_over_a_conditional_source_is_applied(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1236,21 +1236,21 @@ fn a_filter_over_a_conditional_source_is_applied(#[case] code: &str, #[case] exp
 
         c: Bool = True
         sum(box([x for x in [1, 2]]) if c else box([y for y in [1, 2, 3]]))"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = False
         sum(box([x for x in [1, 2]]) if c else box([y for y in [1, 2, 3]]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = True
         sum(box([x * 10 for x in [1, 2]]) if c else box([y for y in [1, 2, 3]]))"#},
-    Value::Int(30)
+    Value::int(30)
 )]
 fn test_conditional_between_comprehensions(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1269,21 +1269,21 @@ fn test_conditional_between_comprehensions(#[case] code: &str, #[case] expected:
 // [1,2,3,4] with `x*10 if x>2 else 0` → [0,0,30,40].
 #[case(
     "sum([(x * 10 if x > 2 else 0) for x in [1, 2, 3, 4]])",
-    Value::Int(70)
+    Value::int(70)
 )]
 // Both arms reference the element.
 #[case(
     "sum([(x * 2 if x > 2 else x + 100) for x in [1, 2, 3, 4]])",
-    Value::Int(217)
+    Value::int(217)
 )]
 // A nested `elif` element: the inner conditional is an arm's value, compiled by the same rule.
 #[case(
     "sum([(100 if x == 1 else 200 if x == 2 else 300) for x in [1, 2, 3]])",
-    Value::Int(600)
+    Value::int(600)
 )]
 // Degenerate gates: always-true / never-true.
-#[case("sum([(x if x > 0 else 0) for x in [1, 2, 3]])", Value::Int(6))]
-#[case("sum([(99 if x > 100 else x) for x in [1, 2, 3]])", Value::Int(6))]
+#[case("sum([(x if x > 0 else 0) for x in [1, 2, 3]])", Value::int(6))]
+#[case("sum([(99 if x > 100 else x) for x in [1, 2, 3]])", Value::int(6))]
 fn test_conditional_element_comprehension(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
@@ -1484,7 +1484,7 @@ fn a_conditional_element_reading_an_enclosing_binder(#[case] source: &str, #[cas
     205
 )]
 fn test_conditional_induction_write(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A binding whose value is a conditional, reading an earlier binding inside an arm. The
@@ -1516,7 +1516,7 @@ fn a_nested_guard_is_evaluated_only_under_its_enclosing_guard() {
                     x += 1
         x
     "#};
-    check_scalar(source, Value::Int(2));
+    check_scalar(source, Value::int(2));
 }
 
 /// A branch's binding, read twice by the paths below it, is evaluated only where the branch
@@ -1533,7 +1533,7 @@ fn a_branch_binding_read_by_nested_guards_is_evaluated_only_in_the_branch() {
                         x += t
         x
     "#};
-    check_scalar(source, Value::Int(3));
+    check_scalar(source, Value::int(3));
 }
 
 /// A branch's binding read by two variables the branch writes. Both leave the branch in
@@ -1572,7 +1572,7 @@ fn test_conditional_induction_two_accumulators() {
                 if i > 1:
                     total := total + i
             cnt * 10 + total"#},
-        Value::Int(35),
+        Value::int(35),
     );
 }
 
@@ -1612,7 +1612,7 @@ fn test_conditional_induction_two_accumulators() {
     60
 )]
 fn test_conditional_induction_if_else_both_write(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 /// A `box`ed conditional collection, end to end.
 ///
@@ -1627,19 +1627,19 @@ fn test_conditional_induction_if_else_both_write(#[case] code: &str, #[case] exp
     indoc::indoc! {r#"
         c: Bool = True
         sum(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(3)
+    Value::int(3)
 )]
 #[case(
     indoc::indoc! {r#"
         c: Bool = False
         sum(box([1, 2]) if c else box([1, 2, 3]))"#},
-    Value::Int(6)
+    Value::int(6)
 )]
 #[case(
     indoc::indoc! {r#"
         n: Int = 2
         sum(box([1]) if n == 1 else box([2]) if n == 2 else box([3, 3]))"#},
-    Value::Int(2)
+    Value::int(2)
 )]
 fn test_boxed_conditional_collection(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1741,7 +1741,7 @@ fn test_boxed_conditional_collection(#[case] code: &str, #[case] expected: Value
     19
 )]
 fn a_collection_boxed_under_the_binder_its_domain_reads(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A boxed conditional chosen once and observed by its keys. Realization unions one gated leg
@@ -1836,7 +1836,7 @@ fn a_conditional_list_as_a_nested_loop_source(
         &formatdoc! {"
             c = {c}
             {body}"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1869,7 +1869,7 @@ fn two_conditional_sources_compile(#[case] c: bool, #[case] d: bool, #[case] exp
         if c { "True" } else { "False" },
         if d { "True" } else { "False" },
     );
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// **A filter over a product of two conditional domains.** With one conditional the site's
@@ -1901,7 +1901,7 @@ fn a_filter_over_two_conditional_sources(#[case] c: bool, #[case] d: bool, #[cas
         if c { "True" } else { "False" },
         if d { "True" } else { "False" },
     );
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// The same product with the restriction on the **second** generator, so the position the
@@ -1929,7 +1929,7 @@ fn a_filter_over_the_second_of_two_conditional_sources(
         if c { "True" } else { "False" },
         if d { "True" } else { "False" },
     );
-    check_scalar(&code, Value::Int(expected));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// **A conditional as one generator among several.** A-normalization binds the conditional
@@ -1945,14 +1945,14 @@ fn a_filter_over_the_second_of_two_conditional_sources(
 
         c: Bool = False
         sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in [10, 20]])"#},
-    Value::Int(3 * 30 + 2 * 6)
+    Value::int(3 * 30 + 2 * 6)
 )]
 #[case(
     indoc::indoc! {r#"
 
         c: Bool = True
         sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in [10, 20]])"#},
-    Value::Int(2 * 30 + 2 * 3)
+    Value::int(2 * 30 + 2 * 3)
 )]
 // The conditional as the *second* generator.
 #[case(
@@ -1960,7 +1960,7 @@ fn a_filter_over_the_second_of_two_conditional_sources(
 
         c: Bool = False
         sum([x + y for x in [10, 20] for y in (box([1, 2]) if c else box([1, 2, 3]))])"#},
-    Value::Int(3 * 30 + 2 * 6)
+    Value::int(3 * 30 + 2 * 6)
 )]
 fn a_conditional_generator_beside_another(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -1980,7 +1980,7 @@ fn a_conditional_generator_beside_another(#[case] code: &str, #[case] expected: 
 
         c: Bool = False
         sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) if x > 1 for y in [10, 20]])"#},
-    Value::Int(70)
+    Value::int(70)
 )]
 // ...and on the *other* generator, which the conditional never touches.
 #[case(
@@ -1988,7 +1988,7 @@ fn a_conditional_generator_beside_another(#[case] code: &str, #[case] expected: 
 
         c: Bool = False
         sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in [10, 20] if y > 10])"#},
-    Value::Int(66)
+    Value::int(66)
 )]
 fn a_filtered_conditional_generator_beside_another(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
@@ -2002,8 +2002,8 @@ fn a_filtered_conditional_generator_beside_another(#[case] code: &str, #[case] e
 /// domain (`(σ ⤇ Int) ⇒ Int` on `sum`), which the post-lambda-elim escape check reports.
 #[rstest]
 #[timeout(Duration::from_secs(30))]
-#[case("False", Value::Int(6))]
-#[case("True", Value::Int(3))]
+#[case("False", Value::int(6))]
+#[case("True", Value::int(3))]
 fn a_feed_from_a_loop_over_a_conditional_collection(#[case] cond: &str, #[case] expected: Value) {
     check_scalar(
         &formatdoc! {r"
@@ -2030,7 +2030,7 @@ fn a_product_of_two_conditional_generators(#[case] c: &str, #[case] expected: i6
         &formatdoc! {r"
             c: Bool = {c}
             sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in (box([10, 20]) if c else box([10, 20, 30]))])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2043,7 +2043,7 @@ fn a_product_of_two_conditional_generators_over_a_computed_condition() {
         indoc! {r"
             c = sum([1, 2]) > 2
             sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in (box([10, 20]) if c else box([10, 20, 30]))])"},
-        Value::Int(66),
+        Value::int(66),
     );
 }
 
@@ -2058,7 +2058,7 @@ fn a_product_of_three_conditional_generators(#[case] c: &str, #[case] expected: 
         &formatdoc! {r"
             c: Bool = {c}
             sum([p + q + r for p in (box([1, 2]) if c else box([1, 2, 3])) for q in (box([10]) if c else box([10, 20])) for r in (box([100]) if c else box([100, 200]))])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2080,7 +2080,7 @@ fn a_predicate_reading_across_two_conditional_generators(
             c: Bool = {c}
             d: Bool = {d}
             sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) for y in (box([10, 20]) if d else box([10, 20, 30])) if x + y > 12])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2101,7 +2101,7 @@ fn two_filters_on_one_conditional_generator_beside_a_filtered_second(
             c: Bool = {c}
             d: Bool = {d}
             sum([x + y for x in (box([1, 2]) if c else box([1, 2, 3])) if x > 1 if x < 3 for y in (box([10, 20]) if d else box([10, 20, 30])) if y > 10])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2124,7 +2124,7 @@ fn a_product_of_two_let_bound_conditional_generators(#[case] c: &str, #[case] ex
             xs = box([1, 2]) if c else box([1, 2, 3])
             ys = box([10, 20]) if c else box([10, 20, 30])
             sum([x + y for x in xs for y in ys])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2141,7 +2141,7 @@ fn one_let_bound_conditional_consumed_by_two_generators(#[case] c: &str, #[case]
             c: Bool = {c}
             xs = box([1, 2]) if c else box([1, 2, 3])
             sum([x + y for x in xs for y in xs])"},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -2156,6 +2156,6 @@ for p in [1, 2, 3]:
         x := x ^+ 1
 x
         "#},
-        Value::Int(5),
+        Value::int(5),
     )
 }

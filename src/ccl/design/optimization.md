@@ -424,8 +424,12 @@ engine during operator conversion. `planning::run` then performs these rewrites 
 9. Prune projections: push the leaves each source's chain reads into the source.
 
 Constant folding evaluates supported operations through the runtime's `src/scalar_ops.rs` kernel
-on one-element columns. `src/ccl/planning/const_fold.rs` defines which expressions are excluded;
-the pass leaves their runtime evaluation unchanged.
+on one-element columns. Compile-time scalar evaluation limits new strings and integer magnitudes
+to 64 KiB (`src/constant_eval.rs`). Multiplication and exponentiation check a lower bound on the
+result before computing it and check its actual size afterward. Primitive evaluation checks repeat
+and replacement lengths before allocating. Planning leaves a declined computation in place.
+A link-time constant requires a value and reports whether the operation is undefined or exceeds
+the result limit.
 
 The second simplification removes identities and nested composition introduced by join
 planning. Structural rules that could discard an iteration source guard themselves against

@@ -27,11 +27,11 @@ fn repeated_instance_parameters_bind_consistently() {
                 2
     "};
     let call = r#"summon(Tag(_))::tag(Duo::new((1, "a")))"#;
-    check_scalar(&format!("{decl}{concrete}{call}"), Value::Int(2));
+    check_scalar(&format!("{decl}{concrete}{call}"), Value::int(2));
     check_compile_error(&format!("{decl}{call}"), "No Tag instance for Tag::tag");
     check_scalar(
         &format!("{decl}summon(Tag(_))::tag(Duo::new((1, 2)))"),
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -85,7 +85,7 @@ const SHAPES: &str = indoc! {"
     7
 )]
 fn a_declared_trait_dispatches_by_type(#[case] call: &str, #[case] expected: i64) {
-    check_scalar(&format!("{SHAPES}\n{call}"), Value::Int(expected));
+    check_scalar(&format!("{SHAPES}\n{call}"), Value::int(expected));
 }
 
 /// A definition generic over a declared trait, with its requirement stated, named or
@@ -110,7 +110,7 @@ fn a_declared_trait_dispatches_by_type(#[case] call: &str, #[case] expected: i64
 fn a_generic_definition_uses_each_instance(#[case] code: &str) {
     check_scalar(
         &format!("{SHAPES}\n{code}"),
-        make_tuple(&[Value::Int(6), Value::Int(8)]),
+        make_tuple(&[Value::int(6), Value::int(8)]),
     );
 }
 
@@ -193,7 +193,7 @@ fn a_module_s_own_name_shadows_a_prelude_trait() {
                 x
             f(1) + Addable::new(2).extract()
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -212,7 +212,7 @@ fn an_operator_requires_std_s_trait_beside_a_module_s_own_of_its_name() {
                     a * b
             1 + 2
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -250,7 +250,7 @@ fn a_trait_with_no_block_is_satisfied_by_its_instances() {
                 1
             radius(Circle::new(3))
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -267,7 +267,7 @@ fn an_instance_in_its_trait_s_module_may_be_for_a_base_type() {
                     s * s
             summon(Area(Int))::area(5)
         "},
-        Value::Int(25),
+        Value::int(25),
     );
 }
 
@@ -295,7 +295,7 @@ fn an_instance_in_its_trait_s_module_may_be_for_a_base_type() {
     &[7, 5]
 )]
 fn an_instance_is_generic_over_its_head(#[case] code: &str, #[case] expected: &[i64]) {
-    let expected: Vec<Value> = expected.iter().map(|v| Value::Int(*v)).collect();
+    let expected: Vec<Value> = expected.iter().map(|v| Value::int(*v)).collect();
     check_scalar(code, make_tuple(&expected));
 }
 
@@ -323,7 +323,7 @@ const PAIRS: &str = indoc! {"
 #[timeout(Duration::from_secs(10))]
 #[case::the_result_is_the_associated_type(
     "summon(Pair(_))::left(Two::new((3, 4))) + 1",
-    Value::Int(4)
+    Value::int(4)
 )]
 #[case::a_closed_associated_type(
     "summon(Pair(_))::left(Named::new((\"a\", 1)))",
@@ -335,7 +335,7 @@ const PAIRS: &str = indoc! {"
             summon(Pair(_))::left(c)
         first_of(Two::new((6, 0))) + 1
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 #[case::a_named_requirement_reads_it(
     indoc! {"
@@ -343,7 +343,7 @@ const PAIRS: &str = indoc! {"
             p::left(c)
         first_of(Two::new((6, 0))) + 1
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
 #[case::inferred_through_it(
     indoc! {"
@@ -351,9 +351,9 @@ const PAIRS: &str = indoc! {"
             summon(Pair(_))::left(c)
         first_of(Two::new((6, 0))) + 1
     "},
-    Value::Int(7)
+    Value::int(7)
 )]
-#[case::a_summon("summon(Pair(_))::left(Two::new((3, 4))) + 1", Value::Int(4))]
+#[case::a_summon("summon(Pair(_))::left(Two::new((3, 4))) + 1", Value::int(4))]
 fn an_associated_type_is_the_instances(#[case] code: &str, #[case] expected: Value) {
     check_scalar(&format!("{PAIRS}\n{code}"), expected);
 }
@@ -395,7 +395,7 @@ fn an_associated_type_is_read_through_the_head_its_operands_match(
     #[case] call: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(&format!("{HEADS}\n{call}"), Value::Int(expected));
+    check_scalar(&format!("{HEADS}\n{call}"), Value::int(expected));
 }
 
 /// A conditional instance answers only where what it requires holds, and its functions may
@@ -476,7 +476,7 @@ fn an_associated_type_is_read_through_the_head_its_operands_match(
     6
 )]
 fn a_conditional_instance_uses_its_condition(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A condition on a trait declared before the instance's may be as deep as the head, and one
@@ -514,7 +514,7 @@ fn a_conditional_instance_uses_its_condition(#[case] code: &str, #[case] expecte
     1
 )]
 fn a_condition_keeps_to_its_head_s_depth(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A condition whose resolution need not end is refused at its instance: one deeper than the
@@ -644,7 +644,7 @@ fn an_instance_s_conditions_end(#[case] code: &str, #[case] needle: &str) {
     42
 )]
 fn a_trait_function_has_its_own_parameters(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// A trait over two types: each argument fixes the operand its parameter's type names.
@@ -684,7 +684,7 @@ fn a_trait_function_has_its_own_parameters(#[case] code: &str, #[case] expected:
     9
 )]
 fn a_trait_over_two_types(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// What a declared trait or instance refuses, and where.
@@ -1062,7 +1062,7 @@ fn the_specs_trait_and_instances() {
                 summon(Area(_))::area(summon(Container(_))::tag(two, \"t\").1)
             )
         "},
-        make_tuple(&[Value::Int(15), Value::Int(60), Value::Int(4), Value::Int(3)]),
+        make_tuple(&[Value::int(15), Value::int(60), Value::int(4), Value::int(3)]),
     );
 }
 
@@ -1088,7 +1088,7 @@ fn a_trait_function_shares_no_namespace() {
             c = Circle::new(0)
             c.area() + summon(Area(_))::area(c) + summon(Surface(_))::area(c)
         "},
-        Value::Int(321),
+        Value::int(321),
     );
 }
 
@@ -1158,7 +1158,7 @@ const CODES: &str = indoc! {"
     109
 )]
 fn an_instance_is_picked_by_its_arguments(#[case] call: &str, #[case] expected: i64) {
-    check_scalar(&format!("{CODES}\n{call}"), Value::Int(expected));
+    check_scalar(&format!("{CODES}\n{call}"), Value::int(expected));
 }
 
 /// What an instance at particular arguments associates is what the call's result is.
@@ -1183,7 +1183,7 @@ fn an_associated_type_differs_by_argument() {
                 summon(Label(_))::label(Two::new((\"a\", \"a\"))) + 1
             )
         "},
-        make_tuple(&[Value::String("int".into()), Value::Int(8)]),
+        make_tuple(&[Value::String("int".into()), Value::int(8)]),
     );
 }
 
@@ -1200,7 +1200,7 @@ fn a_repeated_variable_is_one_type() {
                     c.extract().0 == c.extract().1
             1 if summon(Same(_))::same(Duo::new((3, 3))) else 0
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -1343,7 +1343,7 @@ fn a_variable_operand(#[case] call: &str, #[case] expected: i64) {
                         summon(Scales(_, _))::scale(v, f)
             "}
         ),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1393,7 +1393,7 @@ const RANKED: &str = indoc! {"
     2
 )]
 fn a_trait_requires_traits(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&format!("{RANKED}\n{code}"), Value::Int(expected));
+    check_scalar(&format!("{RANKED}\n{code}"), Value::int(expected));
 }
 
 /// A trait's requirement may name its associated types, and holds at the type each instance
@@ -1423,7 +1423,7 @@ fn a_trait_requirement_reads_an_associated_type(#[case] same: &str, #[case] need
         summon(Boxed(_))::first(Two::new((M::new(4), M::new(5)))).extract()
     "};
     match needle {
-        None => check_scalar(&code, Value::Int(4)),
+        None => check_scalar(&code, Value::int(4)),
         Some(needle) => check_compile_error(&code, needle),
     }
 }
@@ -1486,7 +1486,7 @@ fn two_required_traits_share_a_function_name() {
                 b::sum(a) + f(a)
             twice(M::new(0))
         "},
-        Value::Int(24),
+        Value::int(24),
     );
 }
 
@@ -1532,7 +1532,7 @@ fn a_function_calls_one_declared_after_it(#[case] call: &str, #[case] expected: 
                     summon(Area(_))::twice(s.extract())
             {call}
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1579,7 +1579,7 @@ fn functions_calling_each_other_at_other_types() {
                     Two::new((h::scaled(s.extract().0, k + h::area(s.extract().1)), s.extract().1))
             summon(Shape(_))::area(Two::new((Circle::new(1), Circle::new(2))))
         "},
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -1602,7 +1602,7 @@ fn an_operand_determined_by_the_result() {
             x: Two(Circle) = summon(Make(_))::make(1)
             x.extract().1.extract()
         "},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 
@@ -1628,7 +1628,7 @@ fn a_chain_whose_types_contain_no_earlier_call_s(#[case] label: &str, #[case] ex
                     summon(Tag(_))::tag(s.extract(), {label}) + 1
             summon(Tag(_))::tag(One::new(One::new(Circle::new(5))), 1)
         "},
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -1649,7 +1649,7 @@ fn a_shrinking_chain_of_any_depth() {
                     summon(Area(_))::area(s.extract()) + 1
             summon(Area(_))::area(One::new(One::new(One::new(One::new(Circle::new(1))))))
         "},
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -1730,7 +1730,7 @@ fn with_money(code: &str) -> String {
     26
 )]
 fn an_arithmetic_operator_calls_its_instance(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&with_money(code), Value::Int(expected));
+    check_scalar(&with_money(code), Value::int(expected));
 }
 
 /// The operator's exponent refinement is also the instance's parameter contract.
@@ -1749,7 +1749,7 @@ fn an_arithmetic_instance_over_two_types() {
                     M::new(x.extract() ** other)
             ((M::new(3) + 4) ** 2).extract()
         "},
-        Value::Int(49),
+        Value::int(49),
     );
 }
 
@@ -1816,7 +1816,7 @@ fn an_arithmetic_instance_refuses(#[case] code: &str, #[case] needle: &str) {
     6
 )]
 fn an_operator_trait_function_by_name(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&with_money(code), Value::Int(expected));
+    check_scalar(&with_money(code), Value::int(expected));
 }
 
 /// A comparison on a nominal type compares by value, wherever it stands: an operator, a
@@ -2243,7 +2243,7 @@ const BAG: &str = indoc! {"
     360
 )]
 fn a_loop_walks_its_sources_elements(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&format!("{BAG}\n{code}"), Value::Int(expected));
+    check_scalar(&format!("{BAG}\n{code}"), Value::int(expected));
 }
 
 /// A loop over a type no instance of `Iterable` accepts is refused at its source, as the call of
@@ -2471,7 +2471,7 @@ fn a_nominal_elements_is_refused_at_the_instance() {
     4
 )]
 fn a_requirement_reads_iterables_elements(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&format!("{BAG}\n{code}"), Value::Int(expected));
+    check_scalar(&format!("{BAG}\n{code}"), Value::int(expected));
 }
 
 /// A trait whose associated type is bounded, and an instance of it.
@@ -2508,7 +2508,7 @@ const MEASURED: &str = indoc! {"
     5
 )]
 fn a_bounded_associated_type_is_its_bound_where_unnamed(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(&format!("{MEASURED}\n{code}"), Value::Int(expected));
+    check_scalar(&format!("{MEASURED}\n{code}"), Value::int(expected));
 }
 
 /// What a bounded associated type refuses, and where.
@@ -2663,7 +2663,7 @@ fn a_compute_choice_may_accept_more_than_its_bound() {
             g = summon(Applied(_))::f(Box2::new(1))
             g(2)
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -2709,7 +2709,7 @@ fn a_named_requirement_bounds_its_member_at_the_requirement(
     #[case] code: &str,
     #[case] expected: i64,
 ) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// An unnamed requirement gives a member parameter to an unbounded associated type a sibling's
@@ -2732,7 +2732,7 @@ fn an_unnamed_requirement_reads_a_sibling_its_bound_names() {
                 1
             g(Box2::new(1))
         "},
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -2873,7 +2873,7 @@ fn a_hole_in_a_bound_is_spelled_by_its_member() {
     11
 )]
 fn a_trait_function_takes_a_history_parameter(#[case] code: &str, #[case] expected: i64) {
-    super::helpers::check_program_scalar(&super::modules::program(code, &[]), Value::Int(expected));
+    super::helpers::check_program_scalar(&super::modules::program(code, &[]), Value::int(expected));
 }
 
 /// `Mut` and `Feed` state a parameter, not a type: nested in another type or as a result they
@@ -2932,7 +2932,7 @@ fn an_instance_meets_its_refined_trait_result() {
                     3
             summon(Container(_))::first(Bag::new(1))
         "},
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -2952,7 +2952,7 @@ fn refined_trait_inputs_are_instantiated_for_each_type_and_call() {
             flag = summon(Same(Bool))::same(True)
             first + summon(Same(Int))::same(4) + (1 if flag else 0)
         "#},
-        Value::Int(8),
+        Value::int(8),
     );
 }
 

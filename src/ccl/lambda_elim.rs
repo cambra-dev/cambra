@@ -3317,7 +3317,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `Int` base type, used to give test expressions concrete types for the
@@ -3631,7 +3631,7 @@ mod tests {
         .with_ty(fun_ty(refined_param, int_ty()));
 
         // Substitute "y" with a literal value in the expression
-        let replacement = Expr::lit(Lit::Int(42)).with_ty(int_ty());
+        let replacement = Expr::lit(Lit::int(42)).with_ty(int_ty());
         let result = substitute(expr, &Name::raw("y"), &replacement);
 
         // Extract the refinement predicate from the result's domain type to
@@ -3818,7 +3818,7 @@ mod tests {
 
         // Lit(42) typed with the tuple above — the expression node itself has no
         // free vars, so both answers come entirely from `is_free_in_type`.
-        let expr = Expr::lit(Lit::Int(42)).with_ty(tuple_ty);
+        let expr = Expr::lit(Lit::int(42)).with_ty(tuple_ty);
 
         assert!(
             is_free(&Name::raw("x"), &expr),

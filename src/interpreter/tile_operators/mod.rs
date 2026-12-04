@@ -2718,7 +2718,7 @@ pub(crate) mod test_helpers {
         };
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
             domain_predicate,
             BitSet::new(),
         )
@@ -2745,7 +2745,7 @@ pub(crate) mod test_helpers {
         let mut entries: Vec<(u64, i64)> = keys
             .iter()
             .copied()
-            .zip(values.iter().copied())
+            .zip(values.as_small().unwrap().iter().copied())
             .enumerate()
             .filter(|(row, _)| !deleted.contains(*row))
             .map(|(_, entry)| entry)
@@ -2771,7 +2771,7 @@ pub(crate) mod test_helpers {
             Box::new(Tile::grouped(
                 vec![0, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 10, 11, 12]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3011,7 +3011,7 @@ pub(crate) mod test_helpers {
         let values = keys.iter().map(|&key| key as i64).collect();
         Tile::data_function(
             Tile::from_uints(keys),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             decided,
             BitSet::new(),
         )
@@ -3247,7 +3247,7 @@ pub(crate) mod test_helpers {
         let step = |engine: &mut CommitEngine, p: u64| {
             let writes = HashMap::from([(
                 store_key(&crate::ccl::Label::new("acc")),
-                Value::Int(p as i64),
+                Value::int(p as i64),
             )]);
             engine.step(Position::new(Value::UInt(p)), Some(writes));
             engine.render_full_store_tile(&tiling)
@@ -3315,8 +3315,8 @@ pub(crate) mod test_helpers {
                 keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
             }
         };
-        let last = with_n(Tile::Scalar(ColumnValue::Ints(vec![])));
-        let result = with_n(Tile::Scalar(ColumnValue::Ints(vec![5])));
+        let last = with_n(Tile::Scalar(ColumnValue::ints(vec![])));
+        let result = with_n(Tile::Scalar(ColumnValue::ints(vec![5])));
         let violation = super::completeness_violation(
             "a_record_field",
             &last,
@@ -3342,7 +3342,7 @@ pub(crate) mod test_helpers {
         };
         let tile = Tile::data_function(
             Tile::from_uints((from..=to).collect()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 (from..=to).map(|key| key as i64).collect(),
             ))),
             region(stated.0, stated.1),
@@ -3368,7 +3368,7 @@ pub(crate) mod test_helpers {
             codomain: Box::new(Tile::DataFunction {
                 row_starts: (0..outer.len()).collect(),
                 domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
-                codomain: Box::new(Tile::Scalar(ColumnValue::Ints(
+                codomain: Box::new(Tile::Scalar(ColumnValue::ints(
                     outer.iter().map(|&v| v as i64).collect(),
                 ))),
                 domain_predicate: Predicate::True,
@@ -3696,7 +3696,7 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 let call = self.entered.fetch_add(1, Ordering::SeqCst);
                 self.both.wait();
-                let value = Tile::Scalar(ColumnValue::Ints(vec![if self.disagree {
+                let value = Tile::Scalar(ColumnValue::ints(vec![if self.disagree {
                     call as i64
                 } else {
                     1
@@ -3706,7 +3706,7 @@ mod tests {
                         7,
                         Tile::record(
                             [
-                                ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                                ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7]))),
                                 ("history".into(), row(3, value)),
                             ]
                             .into(),
@@ -3797,7 +3797,7 @@ mod tests {
                             let present = i == tag;
                             crate::interpreter::UnionArm {
                                 rows: if present { vec![0] } else { vec![] },
-                                tile: Tile::Scalar(ColumnValue::Ints(if present {
+                                tile: Tile::Scalar(ColumnValue::ints(if present {
                                     vec![42]
                                 } else {
                                     vec![]
@@ -4169,7 +4169,7 @@ mod tests {
         impl_producer_base!();
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            Tile::Scalar(ColumnValue::Ints(vec![7]))
+            Tile::Scalar(ColumnValue::ints(vec![7]))
         }
 
         fn release_impl(&self, _obsolete_guard: TileGuard) {}

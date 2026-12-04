@@ -5113,7 +5113,7 @@ mod tests {
         let pool = Name::fresh("pool");
         let r = Name::fresh("r");
 
-        let mut ten = Expr::new(TypedExprNode::Lit(Lit::Int(10)));
+        let mut ten = Expr::new(TypedExprNode::Lit(Lit::int(10)));
         ten.ty = int.clone();
         let mut list = Expr::new(TypedExprNode::List(vec![ten]));
         list.ty = list_ty;
@@ -5169,7 +5169,7 @@ mod tests {
         cont.ty = Type::Base(BaseType::Unit);
         let mut stmt = Expr::expr_stmt(for_node, cont);
         stmt.ty = Type::Base(BaseType::Unit);
-        let mut init = Expr::new(TypedExprNode::Lit(Lit::Int(100)));
+        let mut init = Expr::new(TypedExprNode::Lit(Lit::int(100)));
         init.ty = int;
         // The mutable variable introduction is a `MutDecl`, not a `let`: that is what makes
         // it findable as a declaration (`collect_txn_mut_vars`, `collect_key_inits`)
@@ -5239,7 +5239,7 @@ mod tests {
     #[test]
     fn splice_block_unexpected_terminal_keeps_its_node() {
         let int = Type::Base(BaseType::Int);
-        let terminal = Expr::new(TypedExprNode::Lit(Lit::Int(1))).with_ty(int.clone());
+        let terminal = Expr::new(TypedExprNode::Lit(Lit::int(1))).with_ty(int.clone());
         let id = terminal.node_id();
         let out = splice_block(terminal, Expr::new(TypedExprNode::Lit(Lit::Unit)));
         let TypedExprNode::ExprStmt { expr, .. } = out.node else {

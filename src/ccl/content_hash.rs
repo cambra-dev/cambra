@@ -829,7 +829,7 @@ mod tests {
         TypedExpr::var(name)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn lam(param: &str, body: TypedExpr) -> TypedExpr {
         TypedExpr::lambda(param, Occurrence::mint(), Type::Hole, body)
