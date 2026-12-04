@@ -182,13 +182,23 @@ fn emit_node_inner(
             match ctx.scopes.lookup(name) {
                 None => return Err(ctx.raise(InferError::UnboundVariable(name.to_string()))),
                 Some(binding) => {
-                    let instance = binding.scheme.instantiate_with_params(
-                        &mut ctx.solver,
-                        ctx.level,
-                        &ctx.telescope,
-                        node_id,
-                        &ctx.assumptions,
-                    );
+                    let instance = if binding.generalized {
+                        binding.scheme.instantiate_with_params(
+                            &mut ctx.solver,
+                            ctx.level,
+                            &ctx.telescope,
+                            node_id,
+                            &ctx.assumptions,
+                        )
+                    } else {
+                        super::solver::scheme::Instance {
+                            ty: binding.scheme.body.clone(),
+                            bounds: Vec::new(),
+                            requires: Vec::new(),
+                            capability_copies: Default::default(),
+                            obligations: Vec::new(),
+                        }
+                    };
                     // A block's bound copied with the definition is failed by what this use
                     // passes, so it is reported here.
                     for copy in instance.capability_copies.values() {
@@ -829,6 +839,7 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             let mut typed = Ok(());
             for arg in &mut app.args {
                 memo.rebuild_always(arg, |term| {
+                    crate::ccl::scope::freshen_bound_names(term, crate::ccl::Ids::Fresh);
                     if typed.is_ok() {
                         typed = ctx.subexpr(term).map(|_| ());
                     }
@@ -967,6 +978,10 @@ fn emit_bare_predicate<C: Typing>(
     // installed rather than skipping the install.
     let mut typed = Ok(());
     memo.rebuild_always(r, |pred| {
+        // Each occurrence is its own typing problem, so it binds names of its own: every
+        // binder is bound in one place
+        // (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+        crate::ccl::scope::freshen_bound_names(pred, crate::ccl::Ids::Fresh);
         typed = ctx
             .scoped(&Name::elem(), domain, |ctx| ctx.subexpr(pred))
             .and_then(|pred_ty| {
@@ -1256,7 +1271,8 @@ fn emit_under_params<C: Typing>(
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let Some((param, rest)) = params.split_first_mut() else {
-        return emit_value_read(body, ctx);
+        let opaque = crate::ccl::infer_var::body_opaque_binders(body);
+        return ctx.under_opaque_binders(&opaque, |ctx| emit_value_read(body, ctx));
     };
     let ty = match first {
         Some(ty) => ty,
@@ -3164,11 +3180,19 @@ fn emit_let_bound<C: Typing>(
     // the predicates mention the enclosing scope's bindings, not the binder's own
     // name, so this is the scope they belong in.
     let mut annotation_typed = true;
-    if let Some(ann) = &mut binding.user_annotation
-        && let Err(error) = emit_annotation_predicates(&mut ann.ty, ctx)
-    {
-        ctx.recover(error, reads_before)?;
-        annotation_typed = false;
+    if let Some(ann) = &mut binding.user_annotation {
+        // The Poly's parameters are open at the right-hand side's level. A predicate
+        // naming one must mint its operand variables there too; the element binding
+        // is monomorphic and reads the opened parameter, not a new instantiation.
+        let typed = if poly.is_some() {
+            ctx.in_let_rhs(|ctx| emit_annotation_predicates(&mut ann.ty, ctx))
+        } else {
+            emit_annotation_predicates(&mut ann.ty, ctx)
+        };
+        if let Err(error) = typed {
+            ctx.recover(error, reads_before)?;
+            annotation_typed = false;
+        }
     }
     // Whether the variable is bound at a poison rather than at a type the program
     // states.
@@ -4296,8 +4320,21 @@ pub(super) fn bind_selected_instance_function(
                     .is_some_and(|t| ctx.opened_param(p.id).is_some_and(|opened| opened == *t))
             })
         });
-    if at_own_types {
-        emit_group_member_for(binding, ctx)?;
+    if !at_own_types {
+        return Ok(());
+    }
+    // The open group binding the instance's functions binds one copy of them: the module's
+    // own, or a run's or an import's.
+    let copy = ctx.groups.iter().rev().find_map(|group| {
+        group
+            .members
+            .iter()
+            .map(|m| &m.binding.name)
+            .find(|name| ctx.instances.declared_binding(name) == Some(binding))
+            .cloned()
+    });
+    if let Some(copy) = copy {
+        emit_group_member_for(&copy, ctx)?;
     }
     Ok(())
 }
