@@ -1865,7 +1865,7 @@ fn attempt_run(
     // state, so nothing needs to be kept in sync across them.
     // Each coalesce error arrives blamed on the node whose rule raised it, so
     // this pass's (potentially several) errors need no post-hoc attribution.
-    let mut errors = coalesce_pass(
+    let (mut errors, checked_alone) = coalesce_pass(
         &mut sub_ctx.solver,
         expr,
         std::mem::take(&mut sub_ctx.bound_at_annotation),
@@ -1880,8 +1880,8 @@ fn attempt_run(
     sub_ctx.name_varying_binders(&mut errors);
     sub_ctx.name_other_feed_places(&mut errors);
     // The mutability rules on resolved types read the tree coalesce left, which is
-    // whole past a node coalesce failed at.
-    errors.extend(check_places(expr).err().unwrap_or_default());
+    // whole past a node coalesce failed at, and each definition it checked alone.
+    errors.extend(check_places(expr, &checked_alone).err().unwrap_or_default());
     if !errors.is_empty() {
         return Err(failed(errors));
     }

@@ -46,6 +46,87 @@ fn induction_parameter_cannot_be_captured_by_writer() {
     );
 }
 
+/// A function that passes one mutable variable to both of a call's `Mut` parameters is refused
+/// whether or not anything calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("give_to_self(5)\n")]
+#[case::uncalled("")]
+fn borrowing_a_variable_twice_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        def transfer(source: Mut(Int), target: Mut(Int), amount: Int):
+            source -= amount
+            target += amount
+        balance := 10
+        def give_to_self(amount: Int):
+            transfer(&balance, &balance, amount)
+            amount
+    "};
+    check_compile_error(
+        &format!("{program}{call}balance\n"),
+        "`balance` is reached twice in one call",
+    );
+}
+
+/// A function that writes a mutable variable it captures, through a call, is refused whether or
+/// not anything calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("record_visit(1)\n")]
+#[case::uncalled("")]
+fn writing_a_captured_variable_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        def add_one(counter: Mut(Int)):
+            counter += 1
+        visits := 0
+        def record_visit(n: Int):
+            add_one(&visits)
+            n
+    "};
+    check_compile_error(
+        &format!("{program}{call}visits\n"),
+        "a function writes the mutable variable `visits` it captures",
+    );
+}
+
+/// A function that writes a mutable variable it captures is refused whether or not anything
+/// calls it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::called("bump(1)\n")]
+#[case::uncalled("")]
+fn writing_a_captured_variable_directly_is_refused(#[case] call: &str) {
+    let program = indoc! {"
+        counter := 0
+        def bump(value: Int):
+            counter += value
+    "};
+    check_compile_error(
+        &format!("{program}{call}counter\n"),
+        "a function writes the mutable variable `counter` it captures",
+    );
+}
+
+/// A generic definition that nothing calls is held to the place rules: inference checks it alone
+/// (`src/ccl/design/type-inference.md`, "Checking a definition alone"), and the place checks read
+/// it there.
+#[test]
+fn an_uncalled_generic_definition_borrowing_a_variable_twice_is_refused() {
+    check_compile_error(
+        indoc! {"
+            def transfer(source: Mut(Int), target: Mut(Int), amount: Int):
+                source -= amount
+                target += amount
+            balance := 10
+            def give_to_self(amount, f):
+                transfer(&balance, &balance, amount)
+                f(amount)
+            balance
+        "},
+        "`balance` is reached twice in one call",
+    );
+}
+
 #[test]
 fn a_captured_callback_separates_transactional_reads() {
     check_scalar(

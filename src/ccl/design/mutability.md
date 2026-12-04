@@ -473,7 +473,9 @@ Emission preserves explicit borrow arguments and refuses an operand that is not 
 (rule 1, `emit::emit_borrow`). It refuses a write whose target is not a mutable variable (rule 3). Lowering refuses a
 written type with a place type nested in it (`place::visit_places`), and an inferred one needs
 resolved types: `check_places` checks the coalesced tree with the same walk as the last step of
-each run and reports its errors with coalesce's.
+each run and reports its errors with coalesce's. It also checks each definition inference checked
+alone, so a function no use calls is held to the same rules
+([type-inference.md, "Checking a definition alone"](type-inference.md#checking-a-definition-alone)).
 
 The merge law determines the writer restrictions. Feed contributions combine by `++`, and
 transactional writes merge by commit time. Both support multiple statically identified writers.
