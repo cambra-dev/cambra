@@ -11,10 +11,9 @@ use rstest_log::rstest;
 
 use super::helpers::*;
 
-// BUG: the right operand need not be defined once the left fixes the result.
-// These programs must return the given Bool without evaluating division by zero.
-// The current pipeline instead panics in the runtime arithmetic kernel. Remove
-// `should_panic` when selection is preserved through Boolean lowering and evaluation.
+/// The right operand of `and` and `or` need not be defined once the left fixes the result
+/// (`docs/chl-spec.md`, "3.5 Short-circuit `not`, `and`, `or`"): each program answers without
+/// dividing by zero.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::and_literal("False and (1 // 0 > 0)", false)]
@@ -27,8 +26,7 @@ use super::helpers::*;
     n == 0 or (1 // n > 0)"}, true)]
 #[case::and_chain("True and False and (1 // 0 > 0)", false)]
 #[case::or_chain("False or True or (1 // 0 > 0)", true)]
-#[should_panic(expected = "attempt to divide by zero")]
-fn bug_boolean_unselected_operand_definedness(#[case] code: &str, #[case] expected: bool) {
+fn boolean_unselected_operand_definedness(#[case] code: &str, #[case] expected: bool) {
     check_scalar(code, Value::Bool(expected));
 }
 
@@ -2158,4 +2156,598 @@ x
         "#},
         Value::int(5),
     )
+}
+
+// Inside an `if` branch its guard holds and no earlier guard held, which a refinement checked in
+// the branch assumes where a name's value meets it (`docs/chl-spec.md`, "4.5 `if` / `elif` /
+// `else`").
+#[rstest]
+#[case::return_annotation(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            n if n >= 0 else 0
+
+        clamp(-3) + clamp(4)"},
+    4
+)]
+#[case::rejected_guard(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            0 if n < 0 else n
+
+        clamp(5)"},
+    5
+)]
+#[case::literal_guard(
+    indoc! {"
+        def need(v: {Int where _ > 0}) => Int:
+            v
+
+        def f(n: Int) => Int:
+            0 if True else need(n)
+
+        f(-1)"},
+    0
+)]
+#[case::and_operand(
+    indoc! {"
+        def need(v: {Int where _ > 0}) => Int:
+            v
+
+        def f(n: Int) => Int:
+            1 if n > 0 and need(n) > 3 else 0
+
+        f(5) + f(-5)"},
+    1
+)]
+#[case::or_operand(
+    indoc! {"
+        def need(v: {Int where _ > 0}) => Int:
+            v
+
+        def f(n: Int) => Int:
+            0 if n <= 0 or need(n) < 3 else 1
+
+        f(5) + f(-5)"},
+    1
+)]
+#[case::elif_chain(
+    indoc! {"
+        def clamp(n: Int, low: Int, high: {Int where _ >= low}) => {Int where _ >= low and _ <= high}:
+            if n < low:
+                low
+            elif n > high:
+                high
+            else:
+                n
+
+        clamp(15, 0, 10)"},
+    10
+)]
+#[case::conjunctive_guard(
+    indoc! {"
+        def f(n: Int) => {Int where _ >= 0 and _ <= 10}:
+            n if n >= 0 and n <= 10 else 0
+
+        f(5)"},
+    5
+)]
+#[case::nested_conditional(
+    indoc! {"
+        def f(n: Int) => {Int where _ >= 0 and _ <= 10}:
+            (n if n <= 10 else 0) if n >= 0 else 0
+
+        f(12)"},
+    0
+)]
+#[case::postcondition_naming_parameters(
+    indoc! {"
+        def max_of(a: Int, b: Int) => {Int where _ >= a and _ >= b}:
+            a if a >= b else b
+
+        max_of(3, 5)"},
+    5
+)]
+#[case::branch_block(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            if n >= 0:
+                k = n
+                k
+            else:
+                0
+
+        clamp(7)"},
+    7
+)]
+#[case::statement_before_the_chain(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            z = 0
+            n if n >= z else z
+
+        clamp(7)"},
+    7
+)]
+#[case::annotated_binding(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: {Int where _ >= 0} = n if n >= 0 else 0
+            x
+
+        f(-3)"},
+    0
+)]
+#[case::binding_in_the_branch(
+    indoc! {"
+        def f(n: Int) => Int:
+            if n >= 0:
+                x: {Int where _ >= 0} = n
+                x
+            else:
+                0
+
+        f(3)"},
+    3
+)]
+#[case::result_naming_a_parameter(
+    indoc! {"
+        def first(a: Int, b: Int) => {Int where _ >= a}:
+            a
+
+        first(3, 1)"},
+    3
+)]
+#[case::argument(
+    indoc! {"
+        def half(n: Int, d: {Int where _ > 0}) => Int:
+            n // d
+
+        def f(n: Int, d: Int) => Int:
+            half(n, d) if d > 0 else 0
+
+        f(10, 2)"},
+    5
+)]
+#[case::field_argument(
+    indoc! {"
+        def need(v: {Int where _ > 0}) => Int:
+            v
+
+        def f(p: {a: Int, b: Int}) => Int:
+            need(p.a) if p.a > 0 else 0
+
+        f((a=3, b=1))"},
+    3
+)]
+#[case::exponent(
+    indoc! {"
+        def power(b: Int, e: Int) => Int:
+            b ** e if e >= 0 else 1
+
+        power(2, 10)"},
+    1024
+)]
+#[case::method_argument(
+    indoc! {"
+        type Cents = Int
+
+        def Cents::percent_off(self, pct: {Int where 0 <= _ and _ <= 100}) => Cents:
+            Cents::new(self.extract() * (100 - pct) // 100)
+
+        def discounted(price: Cents, pct: Int) => Cents:
+            price.percent_off(pct) if 0 <= pct and pct <= 100 else price
+
+        discounted(Cents::new(200), 25).extract()"},
+    150
+)]
+#[case::conjunct_beside_a_call(
+    indoc! {"
+        def total(n: Int) => Int:
+            sum([k * n for k in [1, 2]])
+
+        def power(b: Int, e: Int) => Int:
+            b ** e if total(e) < 100 and e >= 0 else 1
+
+        power(2, 10)"},
+    1024
+)]
+#[case::and_conjunct_beside_a_call(
+    indoc! {"
+        def total(n: Int) => Int:
+            sum([k * n for k in [1, 2]])
+
+        def big(b: Int, e: Int) => Bool:
+            total(e) < 100 and e >= 0 and b ** e > 1000
+
+        1 if big(2, 10) else 0"},
+    1
+)]
+fn guard_holds_in_its_branch(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+// What a guard does not establish is refused as it would be without the guard.
+#[rstest]
+#[case::guard_too_weak(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            n if n >= -1 else 0
+
+        clamp(5)"},
+    "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int"
+)]
+#[case::guard_on_the_other_branch(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            0 if n >= 0 else n
+
+        clamp(5)"},
+    "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int"
+)]
+#[case::earlier_guard_rejects_too_little(
+    indoc! {"
+        def pick(n: Int) => {Int where _ > 10}:
+            if n > 20:
+                n
+            elif n > 5:
+                n
+            else:
+                11
+
+        pick(15)"},
+    "Annotation mismatch: annotated as {Int where _ > 10}, but inferred as Int"
+)]
+#[case::computed_value(
+    indoc! {"
+        def dec(n: Int) => {Int where _ >= 0}:
+            n - 1 if n >= 1 else 0
+
+        dec(5)"},
+    "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int"
+)]
+#[case::bound_conditional(
+    indoc! {"
+        def clamp(n: Int) => {Int where _ >= 0}:
+            m = n if n >= 0 else 0
+            m
+
+        clamp(5)"},
+    "Annotation mismatch: annotated as {Int where _ >= 0}, but inferred as Int"
+)]
+#[case::left_operand(
+    indoc! {"
+        def need(v: {Int where _ > 0}) => Int:
+            v
+
+        def f(n: Int) => Int:
+            1 if need(n) > 3 and n > 0 else 0
+
+        f(5)"},
+    "Type mismatch for this call: expected {Int where _ > 0}, found Int"
+)]
+#[case::written_in_the_branch(
+    indoc! {"
+        def need(v: {Int where _ >= 0}) => Int:
+            v
+
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            if x >= 0:
+                x := x - 10
+                need(x)
+            else:
+                0
+
+        f(5)"},
+    "Type mismatch for this call: expected {Int where _ >= 0}, found Int"
+)]
+fn guard_does_not_establish(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+/// A function whose parameter demands a positive value, ahead of each program that calls it.
+const NEED: &str = indoc! {"
+    def need(v: {Int where _ > 0}) => Int:
+        v
+
+"};
+
+// A guard holds of a value whose type is still an inference variable where the check runs: an
+// unannotated function's parameter, or a comprehension binder over one. Each call passes a value
+// the demand refuses to an arm the guard rules out.
+#[rstest]
+#[case::parameter(
+    indoc! {"
+        def f(x):
+            need(x) if x > 0 else 0
+
+        f(-2) + f(3)"},
+    3
+)]
+#[case::parameter_other_spelling(
+    indoc! {"
+        def f(x):
+            need(x) if x >= 1 else 0
+
+        f(-2) + f(3)"},
+    3
+)]
+#[case::comprehension_binder(
+    indoc! {"
+        def f(xs):
+            sum([(need(x) if x > 0 else 0) for x in xs])
+
+        f([1, -2, 3])"},
+    4
+)]
+#[case::elif(
+    indoc! {"
+        def f(x):
+            if x <= 0:
+                0
+            elif x < 10:
+                need(x)
+            else:
+                1
+
+        f(-2) + f(3) + f(20)"},
+    4
+)]
+#[case::and_operand(
+    indoc! {"
+        def f(x):
+            1 if x > 0 and need(x) > 1 else 0
+
+        f(-2) + f(3)"},
+    1
+)]
+#[case::and_beside_another_name(
+    indoc! {"
+        def f(x, y):
+            1 if x > 0 and y > 0 and need(x) > 1 else 0
+
+        f(-2, 1) + f(3, 1) + f(3, 0)"},
+    1
+)]
+#[case::or_operand(
+    indoc! {"
+        def f(x):
+            1 if x <= 0 or need(x) > 1 else 0
+
+        f(-2) + f(3)"},
+    2
+)]
+fn a_guard_holds_of_an_unannotated_binder(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(&format!("{NEED}{code}"), Value::int(expected));
+}
+
+// A guard too weak for the demand is refused at the call that passes the value it lets through.
+#[rstest]
+#[case::guard_too_weak(indoc! {"
+    def f(x):
+        need(x) if x > -1 else 0
+
+    f(0)"})]
+#[case::and_operand(indoc! {"
+    def f(x):
+        1 if x > -1 and need(x) > 1 else 0
+
+    f(0)"})]
+fn a_guard_on_an_unannotated_binder_does_not_establish(#[case] code: &str) {
+    check_compile_error(
+        &format!("{NEED}{code}"),
+        "Type mismatch for this call: expected {Int where _ > 0}, found {Int where _ == 0}",
+    );
+}
+
+// BUG: the rule that relates a list's elements to a comprehension binder over it decides a
+// refinement deficit without a query, so an element `1` is refused at `{Int where _ > 0}`. Remove
+// `should_panic` when that edge asks the solver as every other edge does.
+#[rstest]
+#[case::unguarded(indoc! {"
+    def f(xs):
+        sum([need(x) for x in xs])
+
+    f([1, 3])"})]
+#[case::guarded(indoc! {"
+    def f(xs):
+        sum([(need(x) if x >= 1 else 0) for x in xs])
+
+    f([1, 3])"})]
+#[should_panic(
+    expected = "Type mismatch for this use: expected {Int where _ > 0}, found {Int where _ == 1}"
+)]
+fn bug_a_list_element_meets_a_binder_refinement_without_a_query(#[case] code: &str) {
+    check_scalar(&format!("{NEED}{code}"), Value::int(4));
+}
+
+// A guard on a mutable variable holds of the variable's value where nothing written since the
+// guard changes it. Each call passes a value the demand refuses to an arm the guard rules out.
+#[rstest]
+#[case::if_block(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            if x > 0:
+                need(x)
+            else:
+                0
+
+        f(5) + f(-1)"},
+    5
+)]
+#[case::conditional(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            need(x) if x > 0 else 0
+
+        f(5) + f(-1)"},
+    5
+)]
+#[case::elif(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            if x > 100:
+                1
+            elif x > 0:
+                need(x)
+            else:
+                0
+
+        f(5) + f(-1) + f(200)"},
+    6
+)]
+#[case::written_before_the_guard(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            x := x - 1
+            if x > 0:
+                need(x)
+            else:
+                0
+
+        f(5) + f(1)"},
+    4
+)]
+#[case::and_operand(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            1 if x > 0 and need(x) > 2 else 0
+
+        f(5) + f(-1)"},
+    1
+)]
+#[case::or_operand(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            1 if x <= 0 or need(x) > 2 else 0
+
+        f(5) + f(-1) + f(1)"},
+    2
+)]
+#[case::in_a_loop(
+    indoc! {"
+        def f(n: Int) => Int:
+            x: Mut(Int) := n
+            total: Mut(Int) := 0
+            for k in [1, 2]:
+                if x > 0:
+                    total := total + need(x) * k
+            total
+
+        f(5) + f(-1)"},
+    15
+)]
+fn a_guard_holds_of_a_mutable_variable(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(&format!("{NEED}{code}"), Value::int(expected));
+}
+
+/// A fused program computes the right operand of `and` or `or` only at the rows its left operand
+/// leaves undecided. Each program divides by zero, or raises to a negative exponent, at a row the
+/// left operand decides.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::filter("sum([d for d in [0, 1, 2] if d != 0 and 10 // d > 3])", 3)]
+#[case::filter_or("sum([1 for d in [0, 1, 2] if d == 0 or 10 // d > 3])", 3)]
+#[case::element("sum([1 if d != 0 and 10 // d > 3 else 0 for d in [0, 1, 2]])", 2)]
+#[case::field(
+    "sum([1 for r in [(a=0, b=1), (a=2, b=4)] if r.a != 0 and r.b // r.a > 1])",
+    1
+)]
+#[case::loop_guard(indoc! {"
+    t := 0
+    for d in [0, 1, 2]:
+        if d != 0 and 10 // d > 3:
+            t += 1
+    t"}, 2)]
+#[case::outside_value(indoc! {"
+    total = sum([0])
+    sum([x for x in [1, 2] if total != 0 and x // total > 0])"}, 0)]
+#[case::top_level(indoc! {"
+    n: Int = 0
+    1 if n != 0 and 10 // n > 3 else 0"}, 0)]
+#[case::exponent(indoc! {"
+    e: Int = -1
+    1 if e >= 0 and 2 ** e > 3 else 0"}, 0)]
+#[case::call(indoc! {"
+    def need(n: {Int where _ > 0}) => Int:
+        12 // n
+    n: Int = 0
+    1 if n > 0 and need(n) > 3 else 0"}, 0)]
+#[case::aggregate_operand("sum([1 for d in [0, 1, 2] if d != 0 and sum([1, 2]) // d > 1])", 1)]
+// The first arm computes `10 // d` at the rows where `d > 5`. The second arm's `10 // d` is that
+// computation, which it reads only where `d != 0`.
+#[case::sibling_arm(
+    "sum([10 // d if d > 5 else (1 if d != 0 and 10 // d > 1 else 0) for d in [0, 2, 6]])",
+    2
+)]
+fn a_right_operand_is_computed_where_the_left_leaves_the_result_open(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A right operand that does not fuse into the program computing `and` or `or`, a comprehension or
+/// a lookup over the row, is computed only at the rows where the left operand leaves the result
+/// open (`src/ccl/design/optimization.md`, "`and` and `or` outside a program").
+#[rstest]
+#[case::comprehension(indoc! {"
+    def total(n: {Int where _ != 0}) => Int:
+        sum([k // n for k in [10, 20]])
+    sum([1 for d in [0, 1, 2] if d != 0 and total(d) > 1])"}, 2)]
+#[case::lookup(indoc! {"
+    m = map([k: k * 2 for k in [10, 5]])
+    def or_zero(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v):
+                v
+            case Option::none:
+                0
+    sum([1 for d in [0, 1, 2] if d != 0 and or_zero(m[10 // d]) > 0])"}, 2)]
+#[case::or(indoc! {"
+    def total(n: {Int where _ != 0}) => Int:
+        sum([k // n for k in [10, 20]])
+    sum([1 for d in [0, 1, 2] if d == 0 or total(d) > 20])"}, 2)]
+#[case::element(indoc! {"
+    def total(n: {Int where _ != 0}) => Int:
+        sum([k // n for k in [10, 20]])
+    sum([(1 if d != 0 and total(d) > 1 else 0) for d in [0, 1, 2]])"}, 2)]
+#[case::nested(indoc! {"
+    def total(n: {Int where _ != 0}) => Int:
+        sum([k // n for k in [10, 20]])
+    sum([1 for d in [0, 1, 2] if d != 0 and (total(d) > 20 or 10 // d > 3)])"}, 2)]
+#[timeout(Duration::from_secs(10))]
+fn an_unfused_right_operand_is_computed_where_the_left_leaves_the_result_open(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// BUG: a comprehension that reads nothing of the rows an arm of a conditional takes, or the right
+/// operand of `and`, is computed whether or not a row takes it, and divides by zero. Remove
+/// `should_panic` when it is computed only once a row takes the arm.
+#[rstest]
+#[case::conditional(indoc! {"
+    n: Int = 0
+    sum([k // n for k in [10, 20]]) if n != 0 else 0"})]
+#[case::and(indoc! {"
+    n: Int = 0
+    1 if n != 0 and sum([k // n for k in [10, 20]]) > 1 else 0"})]
+#[case::function_parameter(indoc! {"
+    def f(n: Int) => Int:
+        sum([k // n for k in [10, 20]]) if n != 0 else 0
+
+    f(0)"})]
+#[timeout(Duration::from_secs(10))]
+#[should_panic(expected = "attempt to divide by zero")]
+fn bug_a_comprehension_reading_no_row_is_computed_where_no_row_takes_its_arm(#[case] code: &str) {
+    check_scalar(code, Value::int(0));
 }

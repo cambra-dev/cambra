@@ -1050,8 +1050,9 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
     } = expr;
 
     let new_node = match node {
-        // Each arm is walked under its facts about the value it matched, which a call's
-        // discharge inside the arm reads (`src/ccl/design/type-inference.md`, "Arm facts").
+        // Each arm is walked under its facts about the value it matched and its guards, which a
+        // call's discharge inside the arm reads (`src/ccl/design/type-inference.md`, "Arm facts",
+        // "Guard facts").
         TypedExprNode::Case {
             scrutinee,
             branches,
@@ -1066,14 +1067,23 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     .take(branches.len())
                     .collect(),
             };
+            let mut first_match = crate::ccl::ccl_utils::FirstMatch::default();
             let branches = branches
                 .into_iter()
                 .zip(facts)
-                .map(|(b, facts)| {
-                    scope.assuming(facts, |scope| crate::ccl::Branch {
-                        pattern: b.pattern,
-                        guard: inline_impl(b.guard, scope),
-                        body: inline_impl(b.body, scope),
+                .map(|(b, mut facts)| {
+                    facts.extend(first_match.rejected());
+                    scope.assuming(facts, |scope| {
+                        let guard = inline_impl(b.guard, scope);
+                        let holds =
+                            first_match.guard(&mut Closed::default(), b.pattern.as_ref(), &guard);
+                        crate::ccl::Branch {
+                            body: scope.assuming(holds.into_iter().collect(), |scope| {
+                                inline_impl(b.body, scope)
+                            }),
+                            pattern: b.pattern,
+                            guard,
+                        }
                     })
                 })
                 .collect();
@@ -1354,6 +1364,26 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
 
         TypedExprNode::Error => crate::unexpected_error_node!(),
 
+        // The right operand of `and` and `or` is walked under its left operand's fact, as an
+        // arm is under its guard (`ccl_utils::short_circuit_facts`).
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } if crate::ccl::ccl_utils::short_circuits(op) => {
+            let left = inline_impl(*left, scope);
+            let facts =
+                crate::ccl::ccl_utils::short_circuit_facts(&mut Closed::default(), op, &left);
+            let right = scope.assuming(facts, |scope| inline_impl(*right, scope));
+            TypedExprNode::BinOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                obligation,
+            }
+        }
+
         // All remaining variants: pure structural recursion, carrying the input
         // id (a Preserve).  Atoms have no children, so this is a no-op for them.
         node => {
@@ -1578,8 +1608,9 @@ fn inline_and_beta_reduce(
         site,
     } = expr;
     let new_node = match node {
-        // Each arm is walked under its facts about the value it matched, which a call's
-        // discharge inside the arm reads (`src/ccl/design/type-inference.md`, "Arm facts").
+        // Each arm is walked under its facts about the value it matched and its guards, which a
+        // call's discharge inside the arm reads (`src/ccl/design/type-inference.md`, "Arm facts",
+        // "Guard facts").
         TypedExprNode::Case {
             scrutinee,
             branches,
@@ -1595,14 +1626,23 @@ fn inline_and_beta_reduce(
                     .take(branches.len())
                     .collect(),
             };
+            let mut first_match = crate::ccl::ccl_utils::FirstMatch::default();
             let branches = branches
                 .into_iter()
                 .zip(facts)
-                .map(|(b, facts)| {
-                    scope.assuming(facts, |scope| crate::ccl::Branch {
-                        pattern: b.pattern,
-                        guard: inline_and_beta_reduce(b.guard, name, lambda, scope, memo),
-                        body: inline_and_beta_reduce(b.body, name, lambda, scope, memo),
+                .map(|(b, mut facts)| {
+                    facts.extend(first_match.rejected());
+                    scope.assuming(facts, |scope| {
+                        let guard = inline_and_beta_reduce(b.guard, name, lambda, scope, memo);
+                        let holds =
+                            first_match.guard(&mut Closed::default(), b.pattern.as_ref(), &guard);
+                        crate::ccl::Branch {
+                            body: scope.assuming(holds.into_iter().collect(), |scope| {
+                                inline_and_beta_reduce(b.body, name, lambda, scope, memo)
+                            }),
+                            pattern: b.pattern,
+                            guard,
+                        }
                     })
                 })
                 .collect();
@@ -1685,6 +1725,28 @@ fn inline_and_beta_reduce(
                 target,
                 iter,
                 body,
+            }
+        }
+
+        // The right operand of `and` and `or` is walked under its left operand's fact, as an
+        // arm is under its guard (`ccl_utils::short_circuit_facts`).
+        TypedExprNode::BinOp {
+            left,
+            op,
+            right,
+            obligation,
+        } if crate::ccl::ccl_utils::short_circuits(op) => {
+            let left = inline_and_beta_reduce(*left, name, lambda, scope, memo);
+            let facts =
+                crate::ccl::ccl_utils::short_circuit_facts(&mut Closed::default(), op, &left);
+            let right = scope.assuming(facts, |scope| {
+                inline_and_beta_reduce(*right, name, lambda, scope, memo)
+            });
+            TypedExprNode::BinOp {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                obligation,
             }
         }
 
@@ -2082,9 +2144,12 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     if demanded.iter().all(|d| supplied.contains(d)) {
         return true;
     }
-    // An argument that is a path is the value it reads, which is what links the argument to
-    // the facts in scope about that path: `o` inside `case Option::some(v):` of a `match o`.
-    if crate::ccl::infer::solver::smt::is_path(argument) {
+    // An argument is the value it reads, which is what links the argument to the facts in
+    // scope about it: `o` inside `case Option::some(v):` of a `match o`. Inference links a path
+    // only, but inlining writes an argument term where a callee read its parameter, in the
+    // argument and in the facts alike: `p.a` under `if p.a > 0` becomes `(a: 3, b: 1).a` in
+    // both. A term is what a path becomes, so any term is linked here.
+    if crate::ccl::infer::solver::smt::is_term(argument) {
         supplied.push(crate::ccl::infer::solver::smt::equal_to(argument));
     }
     // The base the query runs over is the argument's value, so the `Mut` stamp comes

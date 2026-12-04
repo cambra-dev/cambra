@@ -550,33 +550,30 @@ fn type_refined_input_only_self_equality() {
     )
 }
 
-// This should succeed eventually, but fails for now since refinements
-// are only compared by equality.
+/// A body that is a parameter meets a result refinement stating the parameter's value: a name
+/// is the value it reads, whatever its own type states.
 #[test]
 fn type_refined_input_output() {
-    check_compile_error(
+    check_scalar(
         indoc::indoc! {r#"
-
             def f(x: {Int where _ == _}) => {Int where _ == x}:
                 x
-            ()
+            f(3)
             "#},
-        "Annotation mismatch: annotated as {Int where _ == x}, but inferred as {Int where _ == _}",
+        Value::int(3),
     )
 }
 
-// This should succeed eventually, but fails for now since refinements
-// are only compared by equality.
+/// [`type_refined_input_output`] for a parameter of unrefined type.
 #[test]
 fn type_refined_output() {
-    check_compile_error(
+    check_scalar(
         indoc::indoc! {r#"
-
             def f(x: Int) => {Int where _ == x}:
                 x
-            ()
+            f(3)
             "#},
-        "Annotation mismatch: annotated as {Int where _ == x}, but inferred as Int",
+        Value::int(3),
     )
 }
 
@@ -1195,19 +1192,67 @@ fn a_record_equality_leaves_a_singleton_annotation_undischarged() {
 }
 
 /// The same reading from inside a refinement *predicate*, where a record equality is the
-/// natural way to write "this value". The predicate typechecks, and what remains is the
-/// discharge: the body is the parameter itself, which carries no refinement to match
-/// `__elem == t` against.
+/// natural way to write "this value". The body is the parameter itself, which is the value it
+/// reads, so it meets `__elem == t`. Inlined, the predicate compares the result with the record
+/// literal the call passed, field by field.
 #[test]
-fn a_record_equality_in_a_refinement_predicate_is_not_discharged() {
-    check_compile_error(
+fn a_record_equality_in_a_refinement_predicate_is_discharged() {
+    check_scalar(
         indoc! {r#"
             def foo(t: {a:Int, b:Int}) => {{a:Int, b:Int} where _ == t}:
                 t
 
             foo((a=1, b=2)).a
         "#},
-        "Annotation mismatch: annotated as {{a: Int, b: Int} where _ == t}, but inferred as {a: Int, b: Int}",
+        Value::int(1),
+    )
+}
+
+/// A record literal meets a refinement equating the value with a record literal, field by field.
+#[test]
+fn a_record_literal_meets_a_record_equality() {
+    check_scalar(
+        indoc! {r#"
+            def foo(t: {{a:Int, b:Int} where _ == (a=1, b=2)}) => Int:
+                t.a
+
+            foo((a=1, b=2))
+        "#},
+        Value::int(1),
+    )
+}
+
+/// An arm whose path is still typed by an inference variable meets an annotation held for its
+/// `Case` under the arm's guard: `size` is bound to a call's result.
+#[test]
+fn an_arm_typed_by_a_variable_meets_a_held_annotation() {
+    check_scalar(
+        indoc! {r#"
+            import std::string as string
+            def step(fill: String) => Int:
+                size = string::len(fill)
+                s: {Int where _ > 0} = size if size > 0 else 1
+                s
+            step("ab")
+        "#},
+        Value::int(2),
+    )
+}
+
+/// A guard reading an operand whose annotation check failed states no fact of it, so the
+/// operand's own error is the report: `n - 1` is no exponent, since `n` is any `Int`.
+#[test]
+fn a_guard_on_a_refused_operand_reports_the_operand() {
+    check_compile_error(
+        indoc! {r#"
+            def f(n: Int) => Int:
+                if 2 ** (n - 1) > 3:
+                    1
+                else:
+                    0
+            f(3)
+        "#},
+        "annotated as {Int where _ >= 0}, but inferred as Int",
     )
 }
 
@@ -1564,29 +1609,40 @@ a == b
     )
 }
 
-/// An annotation inside a body demanding something of a parameter or loop variable in terms of
-/// a binder the body introduced panics: a read of the binder is its variable as-is, and that
+/// An annotation inside a body demanding something of an unannotated parameter in terms of a
+/// binder the body introduced panics: a read of the binder is its variable as-is, and that
 /// variable stands where the binder is bound, outside the body. The demand lands on it naming
-/// `y`, which nothing there binds (`src/ccl/design/type-inference.md`, "The invariant"). Both
-/// programs run, `y` being one more than the value annotated, so the panic is a compiler gap.
-#[rstest]
-#[case::a_parameter(indoc! {r#"
-    def f(x):
-        y = x + 1
-        z: {Int where _ < y} = x
-        z
-    f(3)
-"#})]
-#[case::a_loop_variable(indoc! {r#"
-    total := 0
-    for x in [1, 2, 3]:
-        y = x + 1
-        z: {Int where _ < y} = x
-        total += z
-    total
-"#})]
-fn a_demand_naming_a_body_binder_escapes_to_the_binder_variable(#[case] code: &str) {
-    check_compile_error(code, "open bound recorded");
+/// `y`, which nothing there binds (`src/ccl/design/type-inference.md`, "The invariant"). The
+/// program runs, `y` being one more than the value annotated, so the panic is a compiler gap.
+#[test]
+fn a_demand_naming_a_body_binder_escapes_to_the_binder_variable() {
+    check_compile_error(
+        indoc! {r#"
+            def f(x):
+                y = x + 1
+                z: {Int where _ < y} = x
+                z
+            f(3)
+        "#},
+        "open bound recorded",
+    );
+}
+
+/// The same demand of a loop variable, whose type is settled, meets it at its value: the scope
+/// states `y == x + 1`, which entails `x < y`.
+#[test]
+fn a_demand_naming_a_body_binder_meets_a_loop_variable_at_its_value() {
+    check_scalar(
+        indoc! {r#"
+            total := 0
+            for x in [1, 2, 3]:
+                y = x + 1
+                z: {Int where _ < y} = x
+                total += z
+            total
+        "#},
+        Value::int(6),
+    );
 }
 
 /// Reading a mutable variable introduces an opaque binder inside the body, so the

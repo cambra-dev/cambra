@@ -1592,7 +1592,11 @@ A fused conditional is a `Case` instruction applying a `CaseFn` (`interpreter/sc
 to its captures, the values its arms read. A `CaseFn`'s arms are tried in order. Each arm takes,
 among the rows no earlier arm took, the rows its gate selects, and its body, a `ScalarProgram`,
 computes their values. A conditional inside an arm is a `Case` instruction of that arm's body, so
-conditionals nest by recursion.
+conditionals nest by recursion. An `and` or `or` whose right operand may fail is a `Case` too: its
+first arm's gate is the left operand, and the right operand is computed only on the rows the left
+operand leaves open ([`and` and `or` in a program](../ccl/design/optimization.md#and-and-or-in-a-program)).
+Where the operands do not fuse, conversion builds that conditional from `filter_values` and a
+disjoint union instead ([`and` and `or` outside a program](../ccl/design/optimization.md#and-and-or-outside-a-program)).
 
 | Gate | Rows |
 |---|---|

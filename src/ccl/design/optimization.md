@@ -785,10 +785,10 @@ of a variable and a literal. `operator_conversion::fused_root` reads such an exp
 its body reads, and an operation the chain parse reads, applied to a value, that operation. Any
 other subexpression, a variable bound outside it or an aggregate such as `xs ▷ sum`, is an outside
 value, and so is one whose parse fails part way. An expression that computes a base value with at
-least two operations, from at least one outside value, converts to one program over the one-row
-record `{o0: 𝑒₀, …}` of its outside values, `MapResult(MakeRecord{o0: …}, Scalar(program))`. So
-`sum(xs) // c * 2 + 1` is `s0 = _.o0; s1 = _.o1; s2 = //(s0, s1); s3 = 2; s4 = *(s2, s3); …` over
-`{o0: xs ▷ sum, o1: c}`.
+least two operations converts to one program over one row: the record `{o0: 𝑒₀, …}` of its
+outside values, `MapResult(MakeRecord{o0: …}, Scalar(program))`, or the unit value when it reads
+none. So `sum(xs) // c * 2 + 1` is `s0 = _.o0; s1 = _.o1; s2 = //(s0, s1); s3 = 2;
+s4 = *(s2, s3); …` over `{o0: xs ▷ sum, o1: c}`.
 
 #### A conditional in an element-wise chain
 
@@ -858,6 +858,58 @@ is a `Case` inside that arm's body.
 The second gate negates the first one's guard, so the gates have the first-match shape: the first
 arm takes the rows where `x > 0`, and the second takes the rest. The join fuses to one map, and
 `floor_div` runs only on rows where `x > 0`.
+
+#### `and` and `or` in a program
+
+The right operand of `and` and `or` need not be defined where the left operand decides the result
+([3.5 Short-circuit `not`, `and`, `or`](../../../docs/chl-spec.md#35-short-circuit-not-and-or)).
+The operands reach a program as a pair: `(𝑓, 𝑔) ▷ zip ≫ and` in a chain, and `(𝑎, 𝑏) ▷ and` in an
+expression with no input. A program computes the right operand only at the rows the left operand
+leaves open when the right operand computes an instruction that may fail (`join::may_fail`). Every
+instruction may fail except an input, a constant, a record or variant built, a comparison, a
+Boolean operation and `not`. An instruction counts only if a row would not compute it anyway:
+the value the pair is built from, a `let` variable in scope and the left operand are computed at
+every row.
+
+Such an operator is a `Case` (`Parser::short_circuit`). `𝑎 and 𝑏` has the arms
+`[𝑎 → 𝑏; else → false]`, and `𝑎 or 𝑏` has `[𝑎 → true; else → 𝑏]`. The right operand's
+instructions are outlined into its arm and discarded from the enclosing program, as a
+conditional's arms are ([A conditional in an element-wise chain](#a-conditional-in-an-element-wise-chain)).
+Any other `and` or `or` in a program is one operation over both operands.
+
+`[d for d in xs if d != 0 and 10 // d > 3]` filters with the program
+
+```
+s0 = _; s1 = 0; s2 = ≠(s0, s1);
+s3 = case(c0: s2, c1: s0) {
+  [s0 = _.c0; => s0] -> [s0 = 10; s1 = _.c1; s2 = //(s0, s1); s3 = 3; s4 = >(s2, s3); => s4];
+  else -> [s0 = false; => s0];
+};
+=> s3
+```
+
+so `//` runs only on the rows where `d != 0`.
+
+#### `and` and `or` outside a program
+
+A pair `(𝑓, 𝑔) ▷ zip` that does not fuse is converted outside any program: an operand holds a
+comprehension or a lookup over the row, or some other node the parser declines. When such a pair
+feeds `and` or `or` and `𝑔` may fail, conversion compiles the two elements as an `if` inside a
+lambda compiles ([Conditional expressions and filters](#conditional-expressions-and-filters)).
+`(𝑓, 𝑔) ▷ zip ≫ and` becomes
+
+```
+(𝑓 ▷ filter_values ≫ 𝑔) ⊔ ((𝑓 ≫ not_fn) ▷ filter_values ≫ false ▷ const)
+```
+
+and `or` swaps the arms' values to `true ▷ const` and `𝑔`. Each arm filters the rows by its gate, so
+`𝑔` is computed only at the rows where `𝑓` leaves the result open
+(`operator_conversion::short_circuit_as_arms`). `𝑔` may fail when it holds a node other than one that
+routes values (composition, application, a product, a projection, a literal, a `let` and its
+variable, a `DisjointJoin`, `zip`, `const`, `filter_values`, a variant's wrap and projection) or an
+operation that is not total. The total operations are comparisons, Boolean operations and `not`
+(`BinOpKind::is_total`, `UnaryOpKind::is_total`), the operations a program's `join::may_fail` counts
+as unable to fail. Any other unfused `and` or `or` is one operation over both operands.
 
 ### `Let` nodes compile to a shared binding, not `Apply(Lambda)`
 

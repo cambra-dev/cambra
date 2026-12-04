@@ -174,6 +174,13 @@ the binding stands once ahead of the loop rather than once per iteration. No ite
 variable, so the two denote the same value, and a type naming the read, such as the rows of a feed
 in the loop filtered on it, names a binder bound outside the loop.
 
+An `if` or `match` arm's guard and body, and the right operand of `and` and `or`, also read through
+the enclosing block's segment binder, for each variable that nothing evaluated before them writes. A
+guard is evaluated after the scrutinee and the earlier guards, and a body after its own guard. An
+earlier arm's body is not evaluated before a later guard. A guard and the body it admits then read
+one binder, so in `if x >= 0: need(x)` the read in the body is checked under the guard's fact about
+the same value ([Guard facts](type-inference.md#guard-facts)).
+
 A binding of `await_final(x)` is opaque as well, whether A-normalization hoisted it or the source
 wrote it. Its value reads `x` as a sampled read does, so a transparent binder would put `x` back
 into a type lifted out of its scope. It opens no segment: its value is the one the writes settle to,

@@ -2680,9 +2680,17 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         TypedExprNode::Cast { value, .. } => {
             coalesce_node(solver, value, level, ctx);
         }
-        TypedExprNode::BinOp { left, right, .. } => {
+        TypedExprNode::BinOp {
+            left, op, right, ..
+        } => {
             coalesce_node(solver, left, level, ctx);
+            let depth = ctx.binders.facts_len();
+            ctx.binders
+                .extend_facts(crate::ccl::ccl_utils::short_circuit_facts(
+                    solver, *op, left,
+                ));
             coalesce_node(solver, right, level, ctx);
+            ctx.binders.truncate_facts(depth);
         }
         TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Borrow(inner) => {
             coalesce_node(solver, inner, level, ctx)
@@ -2957,21 +2965,30 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 assert_pinned_tags_are_unreachable(solver, scrutinee.as_deref(), &pinned_tags);
             }
             // An arm knows which constructor built the value it matched, and a default arm
-            // which ones did not (`src/ccl/design/type-inference.md`, "Arm facts").
+            // which ones did not. Its guard holds in its body, and no earlier guard held
+            // (`src/ccl/design/type-inference.md`, "Arm facts", "Guard facts").
             let case_facts = match scrutinee.as_deref() {
                 Some(s) => crate::ccl::nominal::typed_case_facts(solver, s, branches),
                 None => std::iter::repeat_with(Vec::new)
                     .take(branches.len())
                     .collect(),
             };
+            let mut first_match = crate::ccl::ccl_utils::FirstMatch::default();
             for (b, facts) in branches.iter_mut().zip(case_facts) {
                 // A pattern's payload binding scopes the branch's guard and
                 // body, shadowing an outer generalized binding of its name.
                 let pattern_name = b.pattern.as_ref().map(|p| p.binding.name.clone());
                 let depth = ctx.binders.facts_len();
                 ctx.binders.extend_facts(facts);
+                ctx.binders.extend_facts(first_match.rejected());
                 with_shadows(ctx, pattern_name.clone(), |ctx| {
                     coalesce_node(solver, &mut b.guard, level, ctx);
+                    ctx.binders.extend_facts(
+                        first_match
+                            .guard(solver, b.pattern.as_ref(), &b.guard)
+                            .into_iter()
+                            .collect(),
+                    );
                     coalesce_node(solver, &mut b.body, level, ctx);
                 });
                 ctx.binders.truncate_facts(depth);

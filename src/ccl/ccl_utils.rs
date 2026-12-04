@@ -13,8 +13,8 @@ use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
     BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_WRITES, FieldKey, HeldTerm,
-    Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet, Type, TypedBinding,
-    TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
+    Lit, LogicKind, Name, Pattern, PredicateId, ProjKey, Refinement, RefinementSet, Type,
+    TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
 use crate::ccl::{Duplicate, Ids};
 
@@ -1259,7 +1259,7 @@ fn read_eliminated_match(
             applied(vars, acc, step.clone_preserving_ids(), Type::Hole, fuel)
         });
         branches.push(Branch {
-            pattern: Some(crate::ccl::Pattern {
+            pattern: Some(Pattern {
                 head: crate::ccl::PatternHead::Tag(tag.clone()),
                 head_occurrence: Occurrence::PLACEHOLDER,
                 binding: TypedBinding {
@@ -1587,7 +1587,7 @@ fn projection_as_match(scrutinee: Expr, tag: &Label, ty: &Type) -> Expr {
     Expr::throwaway(TypedExprNode::Case {
         scrutinee: Some(Box::new(scrutinee)),
         branches: vec![Branch {
-            pattern: Some(crate::ccl::Pattern {
+            pattern: Some(Pattern {
                 head: crate::ccl::PatternHead::Tag(tag.clone()),
                 head_occurrence: Occurrence::PLACEHOLDER,
                 binding: TypedBinding::new_unannotated(payload, Occurrence::PLACEHOLDER),
@@ -1899,6 +1899,14 @@ fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type)
     }
 }
 
+/// Whether `bound_expr` is a definiens inference failed in, which states no value to substitute:
+/// an `Error`, or a node recovery left untyped while it bound `binding` at a poison. A guard
+/// reading one states no fact of it ([`FirstMatch::guard`]).
+fn failed_definiens(binding: &TypedBinding, bound_expr: &Expr) -> bool {
+    matches!(bound_expr.node, TypedExprNode::Error)
+        || (matches!(bound_expr.ty, Type::Hole) && !matches!(binding.ty, Type::Hole))
+}
+
 /// [`discharge_transparent_lets`] on a bare term, bottom-up so a chain of
 /// bindings collapses in one pass.
 fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
@@ -1910,6 +1918,7 @@ fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
         body,
     } = &out.node
         && binding.transparency == BindingTransparency::Transparent
+        && !failed_definiens(binding, bound_expr)
     {
         let mut body = body.as_ref().duplicate();
         Subst::discharge_in_place_in(vars, &mut body, &binding.name, bound_expr);
@@ -2050,6 +2059,134 @@ pub fn synthesize_arm_predicate(guard: &Expr, prior: &[Expr]) -> Expr {
         pred = conj;
     }
     pred
+}
+
+/// The facts a `Case`'s guards state, walked arm by arm in order: arm `𝑖`'s guard is evaluated
+/// only where no earlier guard holds, and its body only where its own guard holds as well
+/// (`docs/chl-spec.md`, "4.5 `if` / `elif` / `else`"; `src/ccl/design/type-inference.md`,
+/// "Guard facts"). A walk takes [`rejected`](Self::rejected) before it enters an arm's guard and
+/// [`guard`](Self::guard) once it has walked the guard, so each fact reads the guard as the walk
+/// left it.
+///
+/// A guard states a fact only where it is a term ([`is_term`]), as a `match` arm's facts state
+/// the scrutinee only where it is one. Leaving out a guard that is no term only weakens what the
+/// arms assume. Where the body is evaluated, each conjunct of the guard holds, so a conjunct that
+/// is a term is a fact there even when the whole guard is no term.
+///
+/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+#[derive(Default)]
+pub struct FirstMatch {
+    /// `not 𝑔ⱼ` for each guard `𝑔ⱼ` of an earlier arm that names no pattern.
+    rejected: Vec<Expr>,
+}
+
+impl FirstMatch {
+    /// What holds where the next arm's guard is evaluated: no earlier guard held.
+    pub fn rejected(&self) -> Vec<Expr> {
+        self.rejected
+            .iter()
+            .map(|fact| fact.clone_preserving_ids())
+            .collect()
+    }
+
+    /// The facts an arm's `guard` states where the arm's body is evaluated: the guard, in the
+    /// spelling a predicate states it in ([`predicate_term`]), or, when the guard is no term, each
+    /// of its `and` conjuncts that is one ([`conjuncts`]). Empty when the guard is the literal
+    /// `true`, which states nothing there.
+    ///
+    /// The arms after it are evaluated only where `guard` does not hold, a literal `true`
+    /// included: the arms after `True if True else 𝑒` assume `false`. That fact negates the whole
+    /// guard, so a guard that is no term states none, whatever its conjuncts. An arm with a
+    /// `pattern` is also passed over where the pattern does not match, so its guard's negation
+    /// does not hold after it; a nominal pattern's facts state what does
+    /// (`nominal::default_arm_facts`).
+    pub fn guard(
+        &mut self,
+        vars: &mut dyn Vars,
+        pattern: Option<&Pattern>,
+        guard: &Expr,
+    ) -> Vec<Expr> {
+        let fact = predicate_term(vars, guard);
+        if !crate::ccl::infer::solver::smt::is_term(&fact) {
+            return match conjuncts(guard).as_slice() {
+                [whole] if std::ptr::eq(*whole, guard) => Vec::new(),
+                parts => parts
+                    .iter()
+                    .map(|conjunct| predicate_term(vars, conjunct))
+                    .filter(crate::ccl::infer::solver::smt::is_term)
+                    .collect(),
+            };
+        }
+        if pattern.is_none() {
+            let _g = crate::ccl::provenance::enter(
+                guard.node_id(),
+                "arm_facts",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            self.rejected.push(
+                Expr::unary(UnaryOpKind::Not, fact.clone_preserving_ids())
+                    .with_ty(Type::Base(BaseType::Bool)),
+            );
+        }
+        if matches!(guard.node, TypedExprNode::Lit(Lit::Bool(true))) {
+            return Vec::new();
+        }
+        vec![fact]
+    }
+}
+
+/// The conjuncts of `e` that hold wherever `e` does: the operands of its `and`s, at every depth,
+/// and those of a `let`'s body that read no name a `let` around them binds. A-normalization binds
+/// a guard's calls in `let`s around the conjunction, so `let 𝑡 = 𝑓(𝑥) in 𝑡 < 9 and 𝑥 >= 0` has the
+/// one conjunct `𝑥 >= 0`.
+pub(crate) fn conjuncts(e: &Expr) -> Vec<&Expr> {
+    fn walk<'a>(e: &'a Expr, bound: &mut Vec<&'a Name>, out: &mut Vec<&'a Expr>) {
+        match &e.node {
+            TypedExprNode::BinOp {
+                left, op, right, ..
+            } if op.unrefined() == BinOpKind::BoolLogic(LogicKind::And) => {
+                walk(left, bound, out);
+                walk(right, bound, out);
+            }
+            TypedExprNode::Let { binding, body, .. } => {
+                bound.push(&binding.name);
+                walk(body, bound, out);
+                bound.pop();
+            }
+            _ if bound.is_empty() || free_names(e).iter().all(|n| !bound.contains(&n)) => {
+                out.push(e)
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(e, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Whether `op` is `and` or `or`, whose right operand is evaluated only where its left operand
+/// decides it is (`docs/chl-spec.md`, "3.5 Short-circuit `not`, `and`, `or`").
+pub fn short_circuits(op: BinOpKind) -> bool {
+    matches!(
+        op.unrefined(),
+        BinOpKind::BoolLogic(LogicKind::And | LogicKind::Or)
+    )
+}
+
+/// The facts the right operand of `op` assumes, given its left operand `left`: `𝑏` in
+/// `𝑎 and 𝑏` is evaluated only where `𝑎` holds, and in `𝑎 or 𝑏` only where `𝑎` does not. The
+/// operators read as the first matches `{𝑎 → 𝑏; true → false}` and `{𝑎 → true; true → 𝑏}`, so
+/// `𝑏` assumes what [`FirstMatch`] gives the arm it stands in. Any other operator states none.
+pub fn short_circuit_facts(vars: &mut dyn Vars, op: BinOpKind, left: &Expr) -> Vec<Expr> {
+    let mut first_match = FirstMatch::default();
+    match op.unrefined() {
+        BinOpKind::BoolLogic(LogicKind::And) => first_match.guard(vars, None, left),
+        BinOpKind::BoolLogic(LogicKind::Or) => {
+            first_match.guard(vars, None, left);
+            first_match.rejected()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Returns `true` if `b` is a trailing `true → Case{…}` arm whose body is itself

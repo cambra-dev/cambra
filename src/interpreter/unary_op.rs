@@ -21,6 +21,12 @@ pub enum UnaryOpKind {
 }
 
 impl UnaryOpKind {
+    /// Whether the operation is defined at every operand of its type: `not`. The others count as
+    /// partial, as [`BinOpKind::is_total`](super::BinOpKind::is_total) says of binary operations.
+    pub fn is_total(self) -> bool {
+        matches!(self, UnaryOpKind::Not)
+    }
+
     /// Return the output [`Extent`] for this operation.
     pub fn output_extent(&self, _operand: &Extent) -> Extent {
         match self {

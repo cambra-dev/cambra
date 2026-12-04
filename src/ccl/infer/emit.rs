@@ -100,6 +100,9 @@ fn emit_node_inner(
     // annotation's own shape and nothing narrower: reading the generator-source stamp
     // off the term instead would make the rule depend on which stamp lowering used.
     let reads = reads || expr.user_annotation.as_ref().is_some_and(|a| !a.is_place());
+    // An annotation held for this node alone ([`Typing::expecting`]): a `let` hands it to its
+    // body and a `Case` to its arms, and any other node's value meets it below.
+    let mut held = ctx.expected.take();
     // Compute the label before the mutable borrow so Case can pass it to emit_case. Only
     // the rule that reads it pays for it: a label spells the node's whole subtree, so one per
     // node is quadratic in the tree.
@@ -338,7 +341,7 @@ fn emit_node_inner(
             binding,
             bound_expr,
             body,
-        } => emit_let(binding, bound_expr, body, reads, ctx)?,
+        } => emit_let(binding, bound_expr, body, reads, held.take(), ctx)?,
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -381,7 +384,14 @@ fn emit_node_inner(
             scrutinee,
             branches,
             refuted,
-        } => emit_case(scrutinee.as_deref_mut(), branches, refuted, &label, ctx)?,
+        } => emit_case(
+            scrutinee.as_deref_mut(),
+            branches,
+            refuted,
+            &label,
+            held.take(),
+            ctx,
+        )?,
 
         TypedExprNode::VariantCtor {
             tag_occurrence: _,
@@ -653,7 +663,16 @@ fn emit_node_inner(
         // node's own type (see `stamp_fun_kind_from`). `bind_annotation` below still
         // reconciles the domain/codomain.
         stamp_fun_kind_from(ctx.solver(), &mut ty, &annotation);
-        ctx.bind_annotation(&ty, &annotation)?;
+        // The node's own type is written below, so the path is read at `ty`.
+        let value_ty = at_own_path(&annotation, &ty, expr, ctx);
+        ctx.bind_annotation(&value_ty, &annotation)?;
+    }
+    // A value an arm or a held definiens ends in meets the annotation held for it, under the
+    // facts in scope there.
+    if let Some(held) = held {
+        let value = ctx.read_value_type(&ty);
+        let value_ty = at_own_path(&held, &value, expr, ctx);
+        ctx.bind_annotation(&value_ty, &held)?;
     }
 
     // Write the emitted type straight into the node. It carries shared
@@ -1609,6 +1628,7 @@ pub(super) fn emit_apply<C: Typing>(
         TypedExprNode::Borrow(place) => &**place,
         _ => argument,
     };
+    let arg_ty = arguments_at_paths(&fn_ty, &arg_ty, argument_term, ctx);
     let applied = ctx.apply(
         &fn_ty,
         &arg_ty,
@@ -2201,7 +2221,8 @@ pub(super) fn emit_binop<C: Typing>(
     ctx: &mut C,
 ) -> Result<(Type, CallObligation), LocatedInferError> {
     let left_ty = emit_value_read(left, ctx)?;
-    let right_ty = emit_value_read(right, ctx)?;
+    let facts = crate::ccl::ccl_utils::short_circuit_facts(ctx.solver(), op, left);
+    let right_ty = ctx.assuming(facts, |ctx| emit_value_read(right, ctx))?;
     let at = || crate::ccl::chl_print::chl_operator(&op);
     match sig {
         OpSignature::Scheme(scheme, refinement) => {
@@ -2679,11 +2700,14 @@ pub(super) fn emit_aggregate<C: Typing>(
 /// [`should_generalize`](super::context::should_generalize).
 ///
 /// A position reading the `let`'s value reads its body, which carries that value.
+///
+/// An annotation held for the `let` ([`Typing::expecting`]) is held for its body.
 pub(super) fn emit_let<C: Typing>(
     binding: &mut TypedBinding,
     bound_expr: &mut Expr,
     body: &mut Expr,
     reads: bool,
+    held: Option<Type>,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let recoveries_before = ctx.recoveries();
@@ -2701,7 +2725,10 @@ pub(super) fn emit_let<C: Typing>(
         if declares_feed {
             ctx.declare_mutable(&binding.name, &binding.ty);
         }
-        ctx.subexpr_reading(body, reads)
+        match held {
+            Some(held) => ctx.expecting(held, |ctx| ctx.subexpr_reading(body, reads)),
+            None => ctx.subexpr_reading(body, reads),
+        }
     })?;
     // Lifting the body type out of the binder's scope must close it over the
     // binding (design §6.2) — see [`Typing::close_let_type`] for the per-mode
@@ -3063,14 +3090,34 @@ fn emit_let_bound<C: Typing>(
         TypedExprNode::Defer | TypedExprNode::Abstract
     ) && !binding.ty.is_place()
         && binding.parameter_mode != crate::ccl::place::ParameterMode::Borrow;
+    // An exact annotation over a value a `Case` produces is held for the definiens
+    // ([`Typing::expecting`]): each arm's value meets it where the arm is taken, as the arm's facts
+    // hold there and not where the arms join. Its predicates are typed and it is normalized before
+    // the definiens is emitted, once for the arms and the binder.
+    let mut annotation_typed = true;
+    let mut held = None;
+    if let Some(ann) = &mut binding.user_annotation
+        && held_for_case(&ann.ty, bound_expr)
+    {
+        match emit_annotation_predicates(&mut ann.ty, ctx) {
+            Ok(()) => held = Some(ctx.normalize(&ann.ty)),
+            Err(error) => {
+                ctx.recover(error, reads_before)?;
+                annotation_typed = false;
+            }
+        }
+    }
     let opening = ctx.in_let_rhs(|ctx| {
         let opened = poly.map(|poly| ctx.open_poly(poly)).transpose()?;
         let assumptions = opened.as_ref().map_or(&[][..], |o| o.requires.as_slice());
         let rhs = if matches!(bound_expr.node, TypedExprNode::Error) {
             Err(None)
         } else {
-            ctx.with_assumptions(assumptions, |ctx| {
-                ctx.subexpr_reading(bound_expr, binds_value)
+            ctx.with_assumptions(assumptions, |ctx| match &held {
+                Some(held) => ctx.expecting(held.clone(), |ctx| {
+                    ctx.subexpr_reading(bound_expr, binds_value)
+                }),
+                None => ctx.subexpr_reading(bound_expr, binds_value),
             })
             .map_err(Some)
         };
@@ -3094,6 +3141,12 @@ fn emit_let_bound<C: Typing>(
         Ok(ty) => ty,
         Err(error) => {
             match error {
+                // An arm whose value does not meet the held annotation is reported at the
+                // annotation, as an initializer that does not meet it is.
+                Some(error) if held.is_some() => {
+                    let annotation = binding.user_annotation.as_ref();
+                    ctx.recover(error.at_annotation(annotation), reads_before)?
+                }
                 Some(error) => ctx.recover(error, reads_before)?,
                 None => ctx.stand_in(),
             }
@@ -3163,8 +3216,9 @@ fn emit_let_bound<C: Typing>(
     // predicates ride `binding.ty` to the post-inference wall. Type them here —
     // the predicates mention the enclosing scope's bindings, not the binder's own
     // name, so this is the scope they belong in.
-    let mut annotation_typed = true;
-    if let Some(ann) = &mut binding.user_annotation
+    if held.is_none()
+        && annotation_typed
+        && let Some(ann) = &mut binding.user_annotation
         && let Err(error) = emit_annotation_predicates(&mut ann.ty, ctx)
     {
         ctx.recover(error, reads_before)?;
@@ -3237,6 +3291,12 @@ fn emit_let_bound<C: Typing>(
                 }
             }
         }
+        // The arms met a held annotation, each where it is taken.
+        Some(_) if held.is_some() => {
+            poisoned = false;
+            at_annotation = true;
+            held.take().expect("the guard saw it held")
+        }
         Some(ann) if !defined => {
             poisoned = false;
             at_annotation = true;
@@ -3281,7 +3341,11 @@ fn emit_let_bound<C: Typing>(
                         }
                     }
                 }
-                _ => ctx.bind_annotation(&bound_ty, &declared),
+                // A path initializer is the value it reads ([`at_path`]).
+                _ => {
+                    let value_ty = at_own_path(&declared, &bound_ty, bound_expr, ctx);
+                    ctx.bind_annotation(&value_ty, &declared)
+                }
             };
             match bound {
                 Ok(ty) => ty,
@@ -3301,6 +3365,144 @@ fn emit_let_bound<C: Typing>(
         defined,
         poisoned,
     })
+}
+
+/// `ty`, the type of `value`, as a check against `target` reads it. A path is the value it reads:
+/// where the scope entails `target`'s refinements of the path (`Typing::refutes`), the check
+/// takes it at `ty` refined by those refinements, which meets them. The facts in scope, such as
+/// the guard of the arm the check stands in, then reach a refinement of the path's value, as they
+/// reach inlining's discharge check (`src/ccl/design/type-inference.md`, "Guard facts").
+///
+/// The refinements are `target`'s own, which the edge matches as written. Nothing records the
+/// strengthened type: `target` is a resolved refined type, with no inference variable to hold it.
+/// Any other `target`, and refinements the scope does not entail, leave `ty` as it is, so a
+/// failing check reports the value's own type.
+///
+/// Where the scope does not entail them, a `ty` whose base is still an inference variable is taken
+/// at `ty` refined by what the facts in scope state of the path (`Typing::facts_about`), and the
+/// edge to `target` holds under those facts (`src/ccl/design/type-inference.md`, "Guard facts").
+fn at_path<C: Typing>(target: &Type, ty: &Type, value: &Expr, ctx: &mut C) -> Type {
+    let Type::Refinement(_, stated) = target else {
+        return ty.clone();
+    };
+    let refinements = stated.as_slice();
+    if target.holds_type(&|t| matches!(t, Type::Infer(_)))
+        || !crate::ccl::infer::solver::smt::is_path(value)
+    {
+        return ty.clone();
+    }
+    let bool_ty = Type::Base(BaseType::Bool);
+    let at_value = crate::ccl::subst::Subst::discharge(Name::elem(), value.clone_preserving_ids());
+    // The query's own terms, which no tree holds. The discharge runs through this run's solver, as
+    // the predicates' own types hold its variables.
+    let demanded = refinements
+        .iter()
+        .map(|r| at_value.apply_expr_in(ctx.solver(), &r.predicate))
+        .reduce(|l, r| {
+            Expr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(l),
+                op: BinOpKind::BoolLogic(crate::ccl::LogicKind::And),
+                right: Box::new(r),
+                obligation: Default::default(),
+            })
+            .with_ty(bool_ty.clone())
+        })
+        .expect("a refined type has a refinement");
+    let violated = Expr::throwaway(TypedExprNode::UnaryOp(
+        UnaryOpKind::Not,
+        Box::new(demanded),
+        Default::default(),
+    ))
+    .with_ty(bool_ty);
+    if ctx.refutes(vec![violated], false) {
+        return Type::refined(ty.clone(), stated.clone());
+    }
+    if !matches!(ty.peel_refinements(), Type::Infer(_)) {
+        return ty.clone();
+    }
+    let about: crate::ccl::ty::RefinementSet = ctx
+        .facts_about(value)
+        .into_iter()
+        .map(|predicate| Refinement::born(std::rc::Rc::new(predicate)))
+        .collect();
+    match about.is_empty() {
+        true => ty.clone(),
+        false => Type::refined(ty.clone(), about),
+    }
+}
+
+/// [`at_path`] for `expr` at the type `ty`: the node under emission, whose type is not yet written
+/// to it, or a value read out of a mutable variable, whose node keeps the place type.
+fn at_own_path<C: Typing>(target: &Type, ty: &Type, expr: &Expr, ctx: &mut C) -> Type {
+    if !crate::ccl::infer::solver::smt::is_path(expr) {
+        return ty.clone();
+    }
+    let mut value = expr.clone_preserving_ids();
+    value.ty = ty.clone();
+    at_path(target, ty, &value, ctx)
+}
+
+/// The type `arg_ty` of a call's `argument` as the call's parameters take it: each argument at
+/// its parameter's type ([`at_path`]), an argument list's arguments each at its own parameter's.
+fn arguments_at_paths<C: Typing>(
+    fn_ty: &Type,
+    arg_ty: &Type,
+    argument: &Expr,
+    ctx: &mut C,
+) -> Type {
+    let Type::Fun { domain, .. } = fn_ty.peel_refinements() else {
+        return arg_ty.clone();
+    };
+    let parameters: Vec<&Type> = match domain.peel_refinements() {
+        Type::DepTuple(parts) => parts.iter().map(|(_, ty)| ty).collect(),
+        Type::Tuple(parts) => parts.iter().collect(),
+        _ => return at_path(domain, arg_ty, argument, ctx),
+    };
+    // An argument list before inference erases it, a tuple after. Under the `let`s naming
+    // compound operands, a component's names are out of scope here, so it is taken whole.
+    let (TypedExprNode::Arguments(arguments) | TypedExprNode::Tuple(arguments)) = &argument.node
+    else {
+        return arg_ty.clone();
+    };
+    match arg_ty {
+        Type::Tuple(types) if parameters.len() == types.len() && types.len() == arguments.len() => {
+            Type::Tuple(
+                parameters
+                    .into_iter()
+                    .zip(types)
+                    .zip(arguments)
+                    .map(|((parameter, ty), argument)| at_path(parameter, ty, argument, ctx))
+                    .collect(),
+            )
+        }
+        _ => arg_ty.clone(),
+    }
+}
+
+/// Whether a `Case` produces `expr`'s value: `expr` is one, or a `let` whose body a `Case`
+/// produces.
+fn produced_by_case(expr: &Expr) -> bool {
+    match &expr.node {
+        TypedExprNode::Case { .. } => true,
+        TypedExprNode::Let { body, .. } => produced_by_case(body),
+        _ => false,
+    }
+}
+
+/// Whether the annotation `ann` of a `let` defining `bound_expr` is held for it
+/// ([`Typing::expecting`]): a `Case` produces `bound_expr`'s value ([`produced_by_case`]), and
+/// `ann` is exact and states every position. An annotation with an unspecified position is
+/// completed from the initializer's type, which needs the arms joined first. A function annotation
+/// adopts the initializer's binder (`InferCtx::reconcile_annotation`), which one held for several
+/// arms has none of.
+fn held_for_case(ann: &Type, bound_expr: &Expr) -> bool {
+    produced_by_case(bound_expr)
+        && !matches!(ann, Type::Poly(_))
+        && !ann.holds_type(&Type::is_unresolved)
+        && !matches!(
+            ann.peel_refinements(),
+            Type::Fun { .. } | Type::History { .. }
+        )
 }
 
 /// The type a binding whose definition failed is bound at: a fresh variable one
@@ -3790,6 +3992,7 @@ pub(super) fn emit_case<C: Typing>(
     branches: &mut [Branch],
     refuted: &mut Vec<Label>,
     label: &str,
+    held: Option<Type>,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     if branches.is_empty() {
@@ -3900,12 +4103,15 @@ pub(super) fn emit_case<C: Typing>(
     let result_ty = ctx.fresh();
     // The constructors the arms so far name, which a default arm knows did not build the value.
     let mut named = Vec::new();
+    // What the arms before each one rejected, and what its guard states
+    // (`docs/chl-spec.md`, "4.5 `if` / `elif` / `else`").
+    let mut first_match = crate::ccl::ccl_utils::FirstMatch::default();
     for b in branches.iter_mut() {
         let scope_info = b
             .pattern
             .as_ref()
             .map(|p| (p.binding.name.clone(), p.binding.ty.clone()));
-        let facts = match (&matched, &b.pattern) {
+        let mut facts = match (&matched, &b.pattern) {
             (Some((scrut, decl, args)), Some(p)) => {
                 let PatternHead::Constructor { ctor, .. } = &p.head else {
                     unreachable!("a `Case` names constructors of one nominal type or tags only")
@@ -3932,12 +4138,16 @@ pub(super) fn emit_case<C: Typing>(
         let narrowing = matched
             .as_ref()
             .and_then(|(scrut, ..)| narrowing_of(ctx.solver(), scrut, &facts));
+        facts.extend(first_match.rejected());
+        let first_match = &mut first_match;
         let emit_arm = |ctx: &mut C| match scope_info {
             Some((name, ty)) => {
-                let body_ty = ctx.scoped(&name, &ty, |ctx| emit_case_branch(b, ctx))?;
+                let body_ty = ctx.scoped(&name, &ty, |ctx| {
+                    emit_case_branch(b, first_match, held.as_ref(), ctx)
+                })?;
                 Ok(ctx.close_pattern_type(&name, body_ty))
             }
-            None => emit_case_branch(b, ctx),
+            None => emit_case_branch(b, first_match, held.as_ref(), ctx),
         };
         let body_ty = ctx.assuming(facts, |ctx| match narrowing {
             Some((root, refinements)) => ctx.narrowing(&root, refinements, emit_arm),
@@ -4690,20 +4900,35 @@ fn nominal_head(solver: &mut Solver, ty: &Type) -> Head {
 
 /// Emit a single Case branch: its guard must be `Bool`; the node takes the
 /// body's type. The pattern binding (if any) is already in scope.
-fn emit_case_branch<C: Typing>(b: &mut Branch, ctx: &mut C) -> Result<Type, LocatedInferError> {
+///
+/// With an `annotation` ([`Typing::expecting`]), the body's value meets it where the guard
+/// holds: the annotation is held for the body.
+fn emit_case_branch<C: Typing>(
+    b: &mut Branch,
+    first_match: &mut crate::ccl::ccl_utils::FirstMatch,
+    annotation: Option<&Type>,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
     let guard_ty = emit_value_read(&mut b.guard, ctx)?;
     // One-way: a guard must *be* a `Bool`, not be exactly `Bool`. A refined boolean
     // is still a boolean, and a refinement drops on the way up.
     ctx.require_sub(&guard_ty, &prim(BaseType::Bool), &|| {
         "Case guard".to_string()
     })?;
+    // The body is evaluated only where the guard holds.
+    let holds = first_match.guard(ctx.solver(), b.pattern.as_ref(), &b.guard);
     // A **value** operand: the arms join, and rule 2 keeps `Mut` out of every
     // composite, so a mutable variable mention in an arm is a read. Letting the place
     // through instead makes the join itself `Mut`-typed — `x if c else y` over two
     // mutable variables would denote a place whose writer the compiler cannot trace, and
     // the position that catches that (`bump(x if c else y)`) reads the argument
     // *node*, not its type, precisely because the type is a value.
-    emit_value_read(&mut b.body, ctx)
+    ctx.assuming(holds.into_iter().collect(), |ctx| match annotation {
+        Some(annotation) => {
+            ctx.expecting(annotation.clone(), |ctx| emit_value_read(&mut b.body, ctx))
+        }
+        None => emit_value_read(&mut b.body, ctx),
+    })
 }
 
 /// Type `raise value` (`docs/chl-spec.md`, "Exceptions"): the value is read, and the

@@ -211,10 +211,9 @@ pub trait ScopeEnv {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type>;
     /// What the scope knows beyond its binders' types: `Bool` terms over the names it binds,
     /// each of which holds wherever the query runs. A `match` arm's facts about the value it
-    /// matched are the case (`src/ccl/design/type-inference.md`, "Arm facts").
-    fn facts(&self) -> Vec<TypedExpr> {
-        Vec::new()
-    }
+    /// matched are the case (`src/ccl/design/type-inference.md`, "Arm facts"). A scope that
+    /// wraps another states the facts of the one it wraps.
+    fn facts(&self) -> Vec<TypedExpr>;
     /// Whether a subtyping comparison carrying this environment decides a
     /// refinement deficit structurally, without raising a query at all.
     ///
@@ -310,8 +309,9 @@ impl BinderScope {
         out
     }
 
-    /// `f` with `facts` holding, in addition to those already in scope: a `match` arm's
-    /// facts about the value it matched ([`crate::ccl::nominal::typed_case_facts`]).
+    /// `f` with `facts` holding, in addition to those already in scope: an arm's facts about the
+    /// value it matched ([`crate::ccl::nominal::typed_case_facts`]) and its guards
+    /// ([`crate::ccl::ccl_utils::FirstMatch`]).
     pub fn assuming<R>(&mut self, facts: Vec<TypedExpr>, f: impl FnOnce(&mut Self) -> R) -> R {
         let depth = self.facts.len();
         self.facts.extend(facts);
@@ -395,6 +395,9 @@ impl ScopeEnv for NoScope {
     fn binder_type(&self, _solver: &mut Solver, _name: &Name) -> Option<Type> {
         None
     }
+    fn facts(&self) -> Vec<TypedExpr> {
+        Vec::new()
+    }
     fn is_skip_smt(&self) -> bool {
         false
     }
@@ -445,7 +448,10 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
 fn in_term_fragment(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Lit(Lit::Int(_) | Lit::Bool(_)) | TypedExprNode::Var(_) => true,
-        TypedExprNode::Apply { .. } => Path::of(e).is_some(),
+        TypedExprNode::Apply { .. } => match literal_read(e) {
+            Some(component) => in_term_fragment(component),
+            None => Path::of(e).is_some(),
+        },
         TypedExprNode::UnaryOp(_, operand, _) => in_term_fragment(operand),
         TypedExprNode::BinOp { left, right, .. } => {
             in_term_fragment(left) && in_term_fragment(right)
@@ -521,16 +527,8 @@ impl Path {
                 // A field or position read is `Apply(Proj(k), r)`, so a chain of them
                 // is a chain of `Apply`s and the keys accumulate innermost-first.
                 TypedExprNode::Apply { function, argument } => {
-                    if let TypedExprNode::Proj(key) = &function.node
-                        && let Some(component) = literal_component(argument, key)
-                    {
+                    if let Some(component) = literal_read(e) {
                         return Path::of(component);
-                    }
-                    if let TypedExprNode::Builtin(Builtin::CtorPayload(c)) = &function.node
-                        && let TypedExprNode::NominalCtor { ctor, payload, .. } = &argument.node
-                        && *ctor == c.ctor
-                    {
-                        return Path::of(payload);
                     }
                     let key = match &function.node {
                         TypedExprNode::Proj(key) => Key::Proj(key.clone()),
@@ -566,10 +564,30 @@ impl std::fmt::Display for Path {
     }
 }
 
-/// The component `key` reads of `product`, where `product` is a tuple or record literal: a read
-/// of `(𝑎, 𝑏).0` is a read of `𝑎`. A path reads through a constructor's payload the same way:
-/// `N::c(𝑎) ▷ ctor_payload(N::c)` is `𝑎` ([`Path::of`]). Inlining writes an argument tuple where the function read its
-/// parameter, so this is what keeps a path a path through a call that was inlined.
+/// What `e` reads when it reads through a literal: `(𝑎, 𝑏).0` reads `𝑎`, and so does
+/// `N::c(𝑎) ▷ ctor_payload(N::c)`. A read of such a read reads on through it: `((𝑎, 𝑏),).0.1`
+/// reads `𝑏`. `None` when `e` reads no literal's component.
+///
+/// Inlining writes an argument term where a callee read its parameter, so a read of a path the
+/// callee's types state facts of becomes a read of the argument: `p.a` becomes
+/// `(a: 3, b: 1).a`, which is `3`.
+fn literal_read(e: &TypedExpr) -> Option<&TypedExpr> {
+    let TypedExprNode::Apply { function, argument } = &e.node else {
+        return None;
+    };
+    let argument = literal_read(argument).unwrap_or(argument);
+    match &function.node {
+        TypedExprNode::Proj(key) => literal_component(argument, key),
+        TypedExprNode::Builtin(Builtin::CtorPayload(c)) => match &argument.node {
+            TypedExprNode::NominalCtor { ctor, payload, .. } if *ctor == c.ctor => Some(payload),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The component `key` reads of `product`, where `product` is a tuple or record literal
+/// ([`literal_read`]).
 fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e TypedExpr> {
     match (&product.node, key) {
         (TypedExprNode::Tuple(elems), ProjKey::Index(i)) => elems.get(*i),
@@ -606,6 +624,96 @@ pub(crate) fn is_term(e: &TypedExpr) -> bool {
         }
         _ => false,
     })
+}
+
+/// What the facts `scope` states say about the value `path` reads, each a predicate over
+/// [`REFINEMENT_BINDER`] alone, so that it refines that value's type. A `path` that is no path has
+/// none.
+///
+/// A fact is read through the definitions of the binders it names other than `path`'s root: a
+/// binder whose type here is refined by `__elem == 𝑑` ([`defined_as`]) reads as `𝑑`.
+/// A-normalization names an `and`'s left operand (`let __anf = x > 0`), so the fact the right
+/// operand assumes is `__anf`, which reads as `x > 0`. Each conjunct of the fact is restated with
+/// [`REFINEMENT_BINDER`] for each read of `path`. A conjunct that still names another binder is
+/// left out, since the refinement would name a binder outside the scope of the type it refines.
+///
+/// [`REFINEMENT_BINDER`]: crate::ccl::REFINEMENT_BINDER
+pub(crate) fn restated_about(
+    solver: &mut Solver,
+    scope: &dyn ScopeEnv,
+    path: &TypedExpr,
+) -> Vec<TypedExpr> {
+    fn written_about(e: TypedExpr, target: &Path) -> TypedExpr {
+        if Path::of(&e).as_ref() == Some(target) {
+            // A throwaway element, as `defined_as` builds its predicate: the refinement is read
+            // by the solver and written into no tree.
+            return TypedExpr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(e.ty);
+        }
+        let mut e = e;
+        e.map_children(|child| written_about(child, target));
+        e
+    }
+    let Some(target) = Path::of(path) else {
+        return Vec::new();
+    };
+    let mut restated = Vec::new();
+    for fact in scope.facts() {
+        let read = through_definitions(solver, scope, fact, &target.root, &mut Vec::new());
+        for conjunct in crate::ccl::ccl_utils::conjuncts(&read) {
+            let about = written_about(conjunct.clone_preserving_ids(), &target);
+            if crate::ccl::ccl_utils::free_names(&about)
+                .iter()
+                .all(|name| *name == Name::elem())
+            {
+                restated.push(about);
+            }
+        }
+    }
+    restated
+}
+
+/// `e` with each binder it names other than `keep` read through the definition `scope` gives it
+/// ([`definition_in`]). `unfolding` holds the binders whose definitions enclose `e`, which are
+/// not read again.
+fn through_definitions(
+    solver: &mut Solver,
+    scope: &dyn ScopeEnv,
+    mut e: TypedExpr,
+    keep: &Name,
+    unfolding: &mut Vec<Name>,
+) -> TypedExpr {
+    if let TypedExprNode::Var(name) = &e.node
+        && name != keep
+        && !unfolding.contains(name)
+        && let Some(definition) = scope
+            .binder_type(solver, name)
+            .and_then(|ty| definition_in(&ty))
+    {
+        unfolding.push(name.clone());
+        let read = through_definitions(solver, scope, definition, keep, unfolding);
+        unfolding.pop();
+        return read;
+    }
+    e.map_children(|child| through_definitions(solver, scope, child, keep, unfolding));
+    e
+}
+
+/// The term `ty` equates its value with: `𝑑` in `{𝑇 | __elem == 𝑑}`, the refinement
+/// [`defined_as`] states, when `𝑑` does not read the element itself.
+fn definition_in(ty: &Type) -> Option<TypedExpr> {
+    ty.refinements()
+        .iter()
+        .find_map(|r| match &r.predicate.node {
+            TypedExprNode::BinOp {
+                left, op, right, ..
+            } if op.unrefined() == BinOpKind::Compare(CompareKind::Equals)
+                && matches!(&left.node, TypedExprNode::Var(name) if *name == Name::elem())
+                && !crate::ccl::ccl_utils::free_names(right).contains(&Name::elem()) =>
+            {
+                Some(right.as_ref().clone_preserving_ids())
+            }
+            _ => None,
+        })
 }
 
 /// Whether `e` addresses a value through a name: the name, read through zero or more fields,
@@ -1279,10 +1387,15 @@ impl<'a> Encode<'a> {
                 // Each addresses a leaf of the value the root denotes, and the path is what names
                 // that leaf. An `Apply` that is not such a chain addresses no leaf and falls
                 // through.
-                TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => match Path::of(e) {
-                    Some(path) => self.leaf(solver, path, &e.ty),
-                    None => Err(unencodable(e)),
-                },
+                TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => {
+                    if let Some(component) = literal_read(e) {
+                        return self.expr(solver, component);
+                    }
+                    match Path::of(e) {
+                        Some(path) => self.leaf(solver, path, &e.ty),
+                        None => Err(unencodable(e)),
+                    }
+                }
                 TypedExprNode::UnaryOp(op, inner, _) => {
                     let operand = self.expr(solver, inner)?;
                     self.settled_operand(e, inner, operand)?;
@@ -1325,8 +1438,10 @@ impl<'a> Encode<'a> {
         })
     }
 
-    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product or a nominal value, which have no
-    /// sort: equal reads at every leaf ([`Encode::paths_equal`]). `None` for any other term.
+    /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two products or nominal values, which have no sort: equal
+    /// reads at every leaf ([`Encode::terms_equal`]). Each side is a path or a tuple or record
+    /// literal: inlining writes an argument where a callee read its parameter, so `__elem == t`
+    /// becomes `__elem == (a: 1, b: 2)`. `None` for any other term.
     fn structural_equality(
         &mut self,
         solver: &mut Solver,
@@ -1343,11 +1458,23 @@ impl<'a> Encode<'a> {
             BinOpKind::Compare(CompareKind::NotEquals) => true,
             _ => return None,
         };
-        let (l, r) = (Path::of(left)?, Path::of(right)?);
-        let (l, r) = (self.reroot(l), self.reroot(r));
-        let ty = self
-            .path_type(solver, &l)
-            .or_else(|| self.path_type(solver, &r))?;
+        let side = |term: &TypedExpr| {
+            Path::of(term).is_some()
+                || matches!(
+                    term.node,
+                    TypedExprNode::Tuple(_) | TypedExprNode::Record(_)
+                )
+        };
+        if !side(left) || !side(right) {
+            return None;
+        }
+        let path_type = |this: &mut Self, solver: &mut Solver, term: &TypedExpr| {
+            let path = this.reroot(Path::of(term)?);
+            this.path_type(solver, &path)
+        };
+        let ty = path_type(self, solver, left)
+            .or_else(|| path_type(self, solver, right))
+            .unwrap_or_else(|| left.ty.clone());
         if !matches!(
             ty.peel_refinements(),
             Type::Record(_) | Type::Tuple(_) | Type::Nominal(..)
@@ -1355,9 +1482,57 @@ impl<'a> Encode<'a> {
             return None;
         }
         Some(
-            self.paths_equal(solver, &l, &r, &ty)
+            self.terms_equal(solver, left, right, &ty)
                 .map(|equal| if negated { self.ctx.not(equal) } else { equal }),
         )
+    }
+
+    /// That the terms `l` and `r`, both of type `ty`, are equal: [`Encode::paths_equal`] where
+    /// both are paths, and otherwise a product's components pairwise, a literal's component read
+    /// as itself ([`literal_component`]) and a path's read through it. A nominal value is
+    /// compared at paths only, and a scalar as its encoding.
+    fn terms_equal(
+        &mut self,
+        solver: &mut Solver,
+        l: &TypedExpr,
+        r: &TypedExpr,
+        ty: &Type,
+    ) -> Result<SExpr, String> {
+        if let (Some(lp), Some(rp)) = (Path::of(l), Path::of(r)) {
+            let (lp, rp) = (self.reroot(lp), self.reroot(rp));
+            return self.paths_equal(solver, &lp, &rp, ty);
+        }
+        let components: Vec<(ProjKey, Type)> = match ty.peel_refinements() {
+            Type::Record(fields) => fields
+                .iter()
+                .map(|(name, ty)| (ProjKey::Field(name.clone()), ty.clone()))
+                .collect(),
+            Type::Tuple(elems) => elems
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (ProjKey::Index(i), ty.clone()))
+                .collect(),
+            Type::Nominal(..) => return Err(unencodable(l)),
+            _ => {
+                let (lv, rv) = (self.expr(solver, l)?, self.expr(solver, r)?);
+                return Ok(self.ctx.eq(lv, rv));
+            }
+        };
+        let component =
+            |term: &TypedExpr, key: &ProjKey, ty: &Type| match literal_component(term, key) {
+                Some(part) => part.clone_preserving_ids(),
+                None => TypedExpr::throwaway(TypedExprNode::Apply {
+                    function: Box::new(TypedExpr::throwaway(TypedExprNode::Proj(key.clone()))),
+                    argument: Box::new(term.clone_preserving_ids()),
+                })
+                .with_ty(ty.clone()),
+            };
+        let mut conjuncts = vec![self.ctx.true_()];
+        for (key, ty) in components {
+            let (lc, rc) = (component(l, &key, &ty), component(r, &key, &ty));
+            conjuncts.push(self.terms_equal(solver, &lc, &rc, &ty)?);
+        }
+        Ok(self.ctx.and_many(conjuncts))
     }
 
     /// That the values at the paths `l` and `r`, both of type `ty`, are equal: a product's
@@ -2098,6 +2273,9 @@ mod tests {
     impl ScopeEnv for One {
         fn binder_type(&self, _solver: &mut Solver, name: &Name) -> Option<Type> {
             (self.0 == *name).then(|| self.1.clone())
+        }
+        fn facts(&self) -> Vec<TypedExpr> {
+            Vec::new()
         }
         fn is_skip_smt(&self) -> bool {
             false

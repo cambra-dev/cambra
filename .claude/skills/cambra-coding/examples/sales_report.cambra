@@ -30,7 +30,9 @@ type Cents = Int
 
 # An associated function whose first parameter is `self` is a method: `c.percent_off(10)`.
 # `=>` states the result type. `pct`'s annotation is a refinement: a caller must pass an `Int`
-# the compiler can prove is in range, or the call is rejected at compile time.
+# the compiler can prove is in range, or the call is rejected at compile time. An `if` guard proves
+# it for a name the guard tests: `price.percent_off(pct) if 0 <= pct and pct <= 100 else price` is
+# accepted.
 def Cents::percent_off(self, pct: {Int where 0 <= _ and _ <= 100}) => Cents:
     Cents::new(self.extract() * (100 - pct) // 100)
 
