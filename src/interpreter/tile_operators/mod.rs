@@ -2383,8 +2383,8 @@ pub trait TileProducer: Send + Sync {
     /// otherwise. Native release callbacks must be idempotent. See
     /// `src/interpreter/design-operators.md`, "The release contract".
     ///
-    /// A producer with its own release record uses [`accumulate_release`]. `VariantIs` and
-    /// `Uncurry` forward releases and read the release record from their input.
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }

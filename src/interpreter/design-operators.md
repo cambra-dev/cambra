@@ -808,6 +808,10 @@ customer. It reports the input's released region in pair coordinates. A read of 
 customer therefore omits the released pair, and the same order key under another customer
 remains available.
 
+`Filter` reports its data input's release. A collection-valued predicate keeps the mask for
+a row until the data releases the row whole. `RecordWrap` reports the same enclosing keys as
+its input and wraps releases beneath those keys in its one field.
+
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
 `Tile::Record::absent` records its absence

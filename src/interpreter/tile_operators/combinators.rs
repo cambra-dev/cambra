@@ -1225,16 +1225,33 @@ impl TileProducer for FilterProducer {
         self.filtered(&projection)
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        if self.predicate_is_a_collection() {
-            // Both predicate and input share the same underlying domain source, so both
-            // must be released together; releasing only one leaves the other's upstream
-            // FanOutProducer release-guard stale, causing it to re-deliver already-consumed
-            // data while the other side returns nothing on the next get().
-            let keys = predicate_release(obsolete_guard.clone(), self.predicate.tiling());
-            self.predicate.release(keys);
+    fn obsolete_guard(&self) -> TileGuard {
+        self.input.obsolete_guard()
+    }
+
+    fn release(&self, guard: TileGuard) {
+        // Our tiling is the data input's, so its release checks and records this guard.
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        if !self.predicate_is_a_collection() {
+            self.input.release(guard);
+            return;
         }
-        self.input.release(obsolete_guard);
+        // A whole outer key has the same meaning on both inputs. Send just the increment.
+        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+            self.input.release(guard.clone());
+            self.predicate.release(guard);
+            return;
+        }
+        // Complementary field releases can finish a row. Its mask is needed until the
+        // data input's accumulated release covers that row, regardless of delivery order.
+        self.input.release(guard);
+        self.predicate.release(predicate_release(
+            self.input.obsolete_guard(),
+            self.predicate.tiling(),
+        ));
     }
 }
 

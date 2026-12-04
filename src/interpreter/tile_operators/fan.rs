@@ -257,20 +257,36 @@ impl TileProducer for RecordWrapProducer {
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
-        let guard = match &obsolete_guard {
-            g if g.is_universal() => self.input.tiling().universal_guard(),
-            g if g.is_empty() => self.input.tiling().empty_guard(),
-            // The standing levels name the same keys of the input; at `level` the input is the
-            // one field of the record and takes that field's part.
-            g => crate::interpreter::tiling::onto_record_field(
-                g.clone(),
+    fn obsolete_guard(&self) -> TileGuard {
+        match self.input.obsolete_guard() {
+            // The outer keys stand above the field and the input has already normalized them.
+            keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys,
+            released => crate::interpreter::tiling::through_standing_levels(
+                released,
+                self.level.index(),
+                self.tiling(),
+                &mut |field| TileGuard::Record(HashMap::from([(self.name.clone(), field)])),
+            ),
+        }
+    }
+
+    fn release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_impl(guard);
+    }
+
+    fn release_impl(&self, guard: TileGuard) {
+        self.input
+            .release(crate::interpreter::tiling::onto_record_field(
+                guard,
                 self.level.index(),
                 &self.name,
                 self.input.tiling(),
-            ),
-        };
-        self.input.release(guard);
+            ));
     }
 }
 
@@ -1949,6 +1965,135 @@ mod tests {
             panic!("the one field holds the input's values, got {fields:?}");
         };
         assert_eq!(values.len(), 2);
+    }
+
+    /// Wrap the records that pass a collection-valued filter. Rows 42 and 43 pass and
+    /// row 44 is rejected; each has two independently releasable scalar fields.
+    fn wrapped_filtered_records() -> Box<dyn TileProducer> {
+        let uint = Extent::Base(BaseType::UInt);
+        let field = Tiling::cells(uint.clone());
+        let data = Tile::record(
+            [
+                ("qty".into(), Tile::from_uints(vec![1, 2, 3])),
+                ("price".into(), Tile::from_uints(vec![10, 20, 30])),
+            ]
+            .into(),
+        );
+        let keyed = |tile, values| {
+            Arc::new(Constant::collection(
+                Tile::data_function(
+                    Tile::from_uints(vec![42, 43, 44]),
+                    Box::new(tile),
+                    Predicate::True,
+                    BitSet::new(),
+                ),
+                Tiling::data_function(uint.clone(), values),
+            ))
+        };
+        let filter = Filter::new_at(
+            keyed(
+                data,
+                Tiling::Record([("qty".into(), field.clone()), ("price".into(), field)].into()),
+            ),
+            keyed(
+                Tile::Scalar(ColumnValue::Bools(vec![true, true, false])),
+                Tiling::cells(Extent::Base(BaseType::Bool)),
+            ),
+            CurryLevel::OUTERMOST,
+        );
+        let wrap = Arc::new(RecordWrap::new_at(
+            "item".into(),
+            Arc::new(filter),
+            CurryLevel::new(1),
+        ));
+        let whole = wrap.tiling().universal_guard();
+        wrap.subscribe(whole, Box::new(|| {}), &mut SubscribeContext::new())
+    }
+
+    fn at_row_42(part: Projection) -> Projection {
+        Projection::within(
+            CurryLevel::OUTERMOST,
+            Predicate::point(Value::UInt(42)),
+            part,
+        )
+    }
+
+    #[test]
+    fn filter_and_record_wrap_derive_an_existing_data_release() {
+        let wrap = wrapped_filtered_records();
+        let qty = Projection::of_field("qty", Projection::Everything);
+        // Model a subscription which already carries a release. Neither wrapper has
+        // received release(), so a separate local release record would still be empty.
+        wrap.visit_input_producers(&mut |_, filter| {
+            let released = at_row_42(qty.clone()).guard(filter.tiling());
+            filter.visit_input_producers(&mut |role, input| {
+                if role == "input" {
+                    input.release(released.clone());
+                }
+            });
+            assert_eq!(
+                filter.obsolete_guard(),
+                TileGuard::flatten_or(vec![released])
+            );
+        });
+        let reported = at_row_42(Projection::of_field("item", qty)).guard(wrap.tiling());
+        assert_eq!(wrap.obsolete_guard(), TileGuard::flatten_or(vec![reported]));
+    }
+
+    #[test]
+    fn wrapped_filter_releases_rows_and_keeps_the_mask_for_a_partly_released_record() {
+        let wrap = wrapped_filtered_records();
+        let part = |name| {
+            at_row_42(Projection::of_field(
+                "item",
+                Projection::of_field(name, Projection::Everything),
+            ))
+            .guard(wrap.tiling())
+        };
+        let row_43 = Projection::admitting(Predicate::point(Value::UInt(43))).guard(wrap.tiling());
+        wrap.release(row_43);
+        wrap.release(part("qty"));
+        let mask_released = |row| {
+            let mut answer = None;
+            wrap.visit_input_producers(&mut |_, filter| {
+                filter.visit_input_producers(&mut |role, input| {
+                    if role == "predicate" {
+                        answer = Some(input.obsolete_guard().covers_path(&[Value::UInt(row)]));
+                    }
+                });
+            });
+            answer.expect("a collection mask")
+        };
+        assert!(mask_released(43));
+        assert!(!mask_released(42));
+        let read = || {
+            crate::interpreter::dispatcher::in_a_run(|| {
+                let mut answer = wrap.get(wrap.tiling().universal_guard());
+                answer.compact();
+                answer
+            })
+        };
+        let answer = read();
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = answer
+        else {
+            panic!("wrapped collection")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![42]));
+        let Tile::Record { fields, .. } = *codomain else {
+            panic!("wrapper record")
+        };
+        let Tile::Record { fields, absent } = &fields["item"] else {
+            panic!("item record")
+        };
+        assert!(absent["qty"].contains(0));
+        assert!(fields["qty"].is_empty());
+        assert_eq!(fields["price"], Tile::from_uints(vec![10]));
+        wrap.release(part("price"));
+        assert!(mask_released(42));
+        assert!(wrap.obsolete_guard().covers_path(&[Value::UInt(42)]));
+        assert!(read().is_empty());
     }
 
     /// The universal release of the record reaches the input whole.
