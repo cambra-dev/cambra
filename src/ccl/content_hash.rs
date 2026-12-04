@@ -260,6 +260,9 @@ fn hash_capabilities(
             }
             hash_name_ref(&region.root, env, free, state);
         }
+        if let Some(realm) = r.transaction_realm() {
+            hash_type(realm, &mut env.to_vec(), &mut Vec::new(), free, state);
+        }
     }
     set.causes.len().hash(state);
     for e in &set.causes {
@@ -347,16 +350,11 @@ fn hash_type<'a>(
         // that differ only in how many holes were minted before this one are
         // the same program here. The discriminant, hashed above, still
         // separates a shared hole from a plain one.
-        T::Txn
-        | T::Hole
-        | T::BarrierHole(_)
-        | T::SharedHole(_)
-        | T::Infer(_)
-        | T::Undetermined(_) => {}
+        T::Hole | T::BarrierHole(_) | T::SharedHole(_) | T::Infer(_) | T::Undetermined(_) => {}
         // A bounded annotation's ceiling is content, not an identity: `x <: Int`
         // and `x <: Str` state different obligations. The discriminant separates
         // it from a plain `Hole`.
-        T::BoundedHole(bound) => hash_type(bound, env, wenv, free, state),
+        T::BoundedHole(bound) | T::Txn(bound) => hash_type(bound, env, wenv, free, state),
         // The kind is content: a data function's domain *is* its data and its
         // joins have to be lossless, so `A ⇒ B` and `A ⤇ B` are not the same
         // computation. A `FunKind::Var`'s `uid` is a per-compilation identity
@@ -635,7 +633,12 @@ fn hash_payload<'a>(
         // two readings at different sites are two calls, unequal as terms, and a pass that
         // merges equal terms compares them with `==`, never by this hash.
         N::Reading(r) => r.kind.hash(h),
-        N::Begin { commits_on, .. } => commits_on.hash(h),
+        N::Begin {
+            domain, commits_on, ..
+        } => {
+            hash_type(domain, env, wenv, free, h);
+            commits_on.hash(h);
+        }
         N::Proj(ProjKey::Index(i)) => i.hash(h),
         N::Proj(ProjKey::Field(f)) => f.hash(h),
 

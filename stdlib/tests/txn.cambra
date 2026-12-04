@@ -1,0 +1,7 @@
+import std::txn
+type Inventory = Int
+instance txn::Realm(Inventory)
+stock: Cell(Int, Inventory) := 0
+with begin(Inventory):
+    stock += 1
+await_final(stock)

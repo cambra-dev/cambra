@@ -48,6 +48,11 @@ implemented, or syntax copied from a program that does not compile.
   runtime picks, and each block reads one snapshot plus its own writes. `await_final(x)` is the only
   read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+- **A cell's realm is the commit order its transactions share.** After `import std::txn`, a nominal
+  type `R` with `instance txn::Realm(R)` is a realm: `Cell(V, R)` places a cell in it, and
+  `with begin(R):` opens a block that supplies `Transaction(R)`. A block touches only cells of its
+  own realm. `Cell(V)`, `begin()` and `Transaction` name the default realm
+  ([Named realms](../../../docs/chl-spec.md#named-realms)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
   so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if the
   block commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).

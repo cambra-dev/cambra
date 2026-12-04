@@ -1259,6 +1259,9 @@ impl<'a> ProgramLowering<'a> {
         if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
             ctx.declare_std_traits();
         }
+        if module.segments() == crate::ccl::nominal::REALM_MODULE && lowered.errors.is_empty() {
+            ctx.declare_std_realms();
+        }
         let sinks = std::mem::take(&mut ctx.declared_sinks);
         let run_checks = std::mem::take(&mut ctx.run_type_checks);
         // A recovery placeholder contains every lowering error (`LoweringError::has_stand_in`),

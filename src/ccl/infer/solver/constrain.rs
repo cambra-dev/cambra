@@ -1920,9 +1920,9 @@ fn constrain_go_impl(
                 Err(mismatch(solver, lhs, rhs, sl, sr))
             }
         }
-        // `Txn` is a nullary leaf: reflexively equal to itself, incomparable
-        // to every other type (the catch-all `Mismatch` below).
-        (Type::Txn, Type::Txn) => Ok(()),
+        // A commit domain is equal to its own realm's alone, and incomparable to every other
+        // type (the catch-all `Mismatch` below). Its realm is concrete, so equality decides.
+        (Type::Txn(a), Type::Txn(b)) if a == b => Ok(()),
 
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
@@ -3567,7 +3567,7 @@ pub fn extrude(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         // A domain is an index type and extrudes as an invariant argument does; the body at

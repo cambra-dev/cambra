@@ -1040,6 +1040,13 @@ fn hist_record(fields: Vec<(Label, Type)>) -> Type {
 /// **tap** per in-block feed. A read of a history / tap binding in the
 /// continuation becomes a history-record projection `__hist.field`.
 fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr {
+    let txn = bindings
+        .iter()
+        .find_map(|(binding, def)| {
+            matches!(classify_txn_binding(def), TxnBinding::History)
+                .then(|| binding.ty.domain().expect("a history has a domain"))
+        })
+        .expect("a transaction store has a key");
     let mut keys: Vec<TransactKey> = Vec::new();
     // Key history-binding name → value type (for the history record + read types).
     let mut key_ty: Vec<(Name, Type)> = Vec::new();
@@ -1157,7 +1164,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     // field order op-conversion\'s `emit_transact`/`build_commit_store` produce.
     let mut hist_field_tys: Vec<(Label, Type)> = key_ty
         .iter()
-        .map(|(n, v)| (n.field_key(), Type::data_fun(Type::Txn, v.clone())))
+        .map(|(n, v)| (n.field_key(), Type::data_fun(txn.clone(), v.clone())))
         .collect();
     for (_, field, stream_ty, _) in &taps {
         hist_field_tys.push((field.clone(), stream_ty.clone()));
@@ -1167,7 +1174,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     let mut transact = Expr::new(TypedExprNode::Transact {
         keys,
         writers,
-        domain: Type::Txn,
+        domain: txn.clone(),
         parameter: None,
     });
     transact.ty = hist_ty.clone();
@@ -1178,7 +1185,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     for (n, v) in &key_ty {
         read_map.insert(
             n.clone(),
-            (n.field_key(), Type::data_fun(Type::Txn, v.clone())),
+            (n.field_key(), Type::data_fun(txn.clone(), v.clone())),
         );
     }
     for (n, field, stream_ty, _) in &taps {
@@ -1393,7 +1400,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     // other, so an induction group over a `Txn` domain (e.g. a loop over an in-block reply
     // channel) would be built as the wrong store.
     assert!(
-        !matches!(domain_ty, Type::Txn),
+        !domain_ty.is_txn(),
         "letrec recognition: an induction recurrence over the `Txn` domain would dispatch \
          to the commit store: {}",
         h.ty
@@ -2057,8 +2064,14 @@ mod tests {
         let dom = Type::UIntRange(3);
         let int = Type::Base(crate::ccl::BaseType::Int);
         let read = crate::ccl::ccl_utils::typed_compose(vec![
-            tvar(&oracle, Type::data_fun(dom.clone(), Type::Txn)),
-            tvar(&history, Type::data_fun(Type::Txn, int.clone())),
+            tvar(
+                &oracle,
+                Type::data_fun(dom.clone(), Type::default_txn_for_tests()),
+            ),
+            tvar(
+                &history,
+                Type::data_fun(Type::default_txn_for_tests(), int.clone()),
+            ),
         ]);
         let a = tvar(&Name::fresh("a"), Type::data_fun(dom.clone(), int.clone()));
         let b = tvar(&Name::fresh("b"), Type::data_fun(dom.clone(), int.clone()));

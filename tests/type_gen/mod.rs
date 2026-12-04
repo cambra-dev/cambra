@@ -161,7 +161,7 @@ pub fn gen_leaf(rng: &mut Rng) -> Type {
         2 => Type::Base(BaseType::String),
         3 => Type::UIntRange(2 + rng.below(3)),
         4 => Type::DataSource(if rng.chance(1, 2) { "s" } else { "t" }.into()),
-        _ => Type::Txn,
+        _ => Type::default_txn_for_tests(),
     }
 }
 
@@ -382,7 +382,10 @@ pub fn edit(rng: &mut Rng, t: &Type, fragment: Fragment) -> Type {
             }
             Type::Variant(tags, openness) => {
                 let mut tags = tags.clone();
-                tags.push((FieldKey::Name("extra".into()), Type::Txn));
+                tags.push((
+                    FieldKey::Name("extra".into()),
+                    Type::default_txn_for_tests(),
+                ));
                 Type::Variant(tags, *openness)
             }
             Type::Tuple(ts) => {

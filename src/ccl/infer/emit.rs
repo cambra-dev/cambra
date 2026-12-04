@@ -479,7 +479,7 @@ fn emit_node_inner(
         // A value known only by its type, which the `let` binding it states.
         TypedExprNode::Abstract => ctx.fresh(),
 
-        TypedExprNode::Begin { body, .. } => emit_begin(body, ctx)?,
+        TypedExprNode::Begin { domain, body, .. } => emit_begin(domain, body, ctx)?,
 
         // The feed/define target lookup is Emit-specific (Check maintains no
         // scope): resolve the feed place's type from the environment exactly
@@ -911,7 +911,7 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
         | Type::WitnessProjection(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::BarrierHole(_)
         | Type::SharedHole(_)
@@ -3582,6 +3582,13 @@ pub(super) fn emit_mut_decl<C: Typing>(
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    if let Some(realm) = binding
+        .ty
+        .history_parts()
+        .and_then(|(domain, _, _)| domain.transaction_realm())
+    {
+        ctx.require_realm(realm, init.node_id())?;
+    }
     let history = ctx.in_statement(init.node_id(), |ctx| {
         // A failed initializer is recovered from: the variable is bound at its
         // declared history all the same, so its writes still constrain one value type,
@@ -3744,12 +3751,17 @@ pub(super) fn emit_for<C: Typing>(
 /// in-block mutable variable reads/writes/feeds are typed by their own `Var`/`MutWrite`/`Feed`
 /// rules. Shared by Emit and Check via [`Typing`], like [`emit_for`].
 pub(super) fn emit_begin<C: Typing>(
+    domain: &Type,
     body: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let realm = domain
+        .transaction_realm()
+        .expect("a block's domain is a commit domain");
+    ctx.require_realm(realm, body.node_id())?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
     let valued = !ends_in_unit(body);
-    ctx.transaction_body(valued, |ctx| {
+    ctx.transaction_body(domain, valued, |ctx| {
         ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
 }
@@ -5295,7 +5307,7 @@ pub(super) fn writer_tap_histories(
         .filter(|(f, _)| f != crate::ccl::F_WRITES)
         .map(|(f, t)| {
             let item_domain;
-            let domain = if matches!(domain, Type::Txn) {
+            let domain = if domain.is_txn() {
                 item_domain = source
                     .ty
                     .domain()
@@ -5853,7 +5865,7 @@ mod review_tests {
             let mut expr = TypedExpr::mut_decl(
                 "x",
                 crate::ccl::Occurrence::mint(),
-                Type::mutable(Type::Txn, Type::Base(BaseType::Int)),
+                Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
                 TypedExpr::lit(Lit::Int(0)),
                 body,
             );

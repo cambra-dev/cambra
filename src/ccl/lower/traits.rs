@@ -2252,6 +2252,43 @@ impl LoweringContext {
             self.instances.declare_std(named, trait_);
         }
     }
+
+    /// Record `std::txn`'s `Realm` trait and its default realm, which a cell, a `with begin():`
+    /// block and a `Transaction` requirement naming no realm are in.
+    pub(super) fn declare_std_realms(&mut self) {
+        let realm = self
+            .traits
+            .iter()
+            .find(|t| {
+                t.module
+                    .iter()
+                    .map(SmolStr::as_str)
+                    .eq(crate::ccl::nominal::REALM_MODULE)
+                    && t.name() == "Realm"
+            })
+            .cloned()
+            .expect("`std::txn` declares `Realm`");
+        let default = self
+            .nominal_types
+            .iter()
+            .find(|decl| decl.is_default_realm())
+            .expect("`std::txn` declares its default realm");
+        let default = Type::Nominal(Rc::clone(default), Vec::new());
+        self.instances.declare_realms(realm, default);
+    }
+
+    /// The realm a cell, a `with begin():` block or a `Transaction` requirement naming none is
+    /// in: `std::txn`'s default realm, which the prelude's import of `std::txn` lowers before
+    /// every module outside the std root.
+    pub(super) fn default_realm(&self, at: Span) -> Result<Type, LoweringError> {
+        self.instances.default_realm().cloned().ok_or_else(|| {
+            LoweringError::internal(
+                at,
+                "a cell, a transaction or a `Transaction` requirement names the default realm \
+                 before `std::txn` declares it",
+            )
+        })
+    }
 }
 
 /// The traits and instances of a program that declares nothing of its own: `std`'s, which

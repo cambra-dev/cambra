@@ -2768,7 +2768,7 @@ mod tests {
     fn refined_outer_param_discharged_by_mut_var_argument() {
         let int = Type::Base(BaseType::Int);
         let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, singleton.clone());
+        let place_ty = Type::mutable(Type::default_txn_for_tests(), singleton.clone());
         let udf_ty = fn_ty(singleton.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2793,7 +2793,10 @@ mod tests {
     fn mut_var_argument_with_other_refinement_still_asserts() {
         let int = Type::Base(BaseType::Int);
         let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, crate::ccl::infer::lit_singleton(&Lit::Int(7)));
+        let place_ty = Type::mutable(
+            Type::default_txn_for_tests(),
+            crate::ccl::infer::lit_singleton(&Lit::Int(7)),
+        );
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(

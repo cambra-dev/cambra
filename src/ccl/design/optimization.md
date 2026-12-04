@@ -455,8 +455,9 @@ source, a decision body, and read and write key sets. For transactions, the reco
 the normalized decision at its snapshot reads and independent source inputs rather than requiring
 the source to occupy a particular zip slot. See
 [Loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
-Operator conversion compiles a concrete iteration domain to the induction store and `Txn` to
-the commit engine. The transaction recognizer retains feed taps alongside writes in the history
+The transaction recognizer takes the commit domain from the guarded history bindings. Operator
+conversion sends a commit domain `Txn(R)` to the commit engine and an induction domain to the
+induction store. The transaction recognizer retains feed taps alongside writes in the history
 record. Guard-free, acyclic
 channel groups emitted by `channelize` instead flatten to dependency-ordered `Let` bindings.
 An unrecognized causal group panics at compile time; there is no fallback recognition strategy.

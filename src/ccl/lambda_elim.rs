@@ -1186,7 +1186,7 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::WitnessRef(_)
         // A key type, not a collection: a domain it stands in is read through
         // `type_free_vars` in the `Fun` arm above.

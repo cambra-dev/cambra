@@ -1804,13 +1804,12 @@ pub enum Type {
     /// shared. Identity-transparent (see [`ChanLevel`]) and inference-only —
     /// dead weight after `channelize` erases the type.
     ChanDom(crate::ccl::Name, ChanLevel),
-    /// The transaction-commit domain: an anonymous total order of commit times
-    /// issued by the runtime (the prototype's `CommitTime`). It is the domain of
-    /// transactional histories (`Txn ⤇ V`), the codomain of the per-site
-    /// `begin_<site>` oracles, and the type of a transaction handle. Like
-    /// `DataSource`, it has no enumerable static domain — its positions exist only
-    /// in the tile. See src/ccl/design/mutability.md.
-    Txn,
+    /// The commit domain of the realm `R`, a concrete nominal type: an anonymous total order of
+    /// commit times issued by the runtime. It is the domain of the histories of `R`'s cells
+    /// (`Txn(R) ⤇ V`) and of the blocks `begin(R)` opens. Like `DataSource`, it has no
+    /// enumerable static domain: its positions exist only in the tile. The default realm's
+    /// renders `Txn`. See `src/ccl/design/mutability.md`, "Named realms".
+    Txn(Box<Type>),
     /// The **place type** of a history: a function `domain ⤇ value` that a
     /// `:=` mutable variable or a `defer`/`<<` channel writes incrementally. One variant
     /// for both — a mutable variable and a feed channel are the same object (an
@@ -3846,7 +3845,8 @@ fn fmt_type(
                 ctx.clauses(requires, &capabilities)
             )
         }
-        Type::Txn => write!(f, "Txn"),
+        Type::Txn(realm) if realm.is_default_realm() => write!(f, "Txn"),
+        Type::Txn(realm) => write!(f, "Txn({})", at(ctx, realm, binders)),
         Type::History {
             function,
             history_kind,
@@ -4908,7 +4908,7 @@ impl Type {
                     .history_parts()
                     .expect("an overwrite history holds a value");
                 Some(PlaceType {
-                    kind: if matches!(domain.peel_refinements(), Type::Txn) {
+                    kind: if domain.is_txn() {
                         PlaceKind::Cell
                     } else {
                         PlaceKind::Mutable
@@ -5356,7 +5356,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => self.clone(),
+            | Type::Txn(_) => self.clone(),
         }
     }
 
@@ -5467,7 +5467,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             // A `Poly`'s bounds are its children as its body is: a pass that rewrites
             // types (uniquify's α-renaming, `subst`) must reach a refinement in a bound.
             Type::Poly(poly) => poly.types().for_each(f),
@@ -5545,7 +5545,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             Type::Poly(poly) => Rc::make_mut(poly).types_mut().for_each(f),
             Type::Nominal(_, args) => args.iter_mut().for_each(f),
             Type::Split { input, output } => {
@@ -5627,6 +5627,39 @@ impl Type {
             }
         });
         found
+    }
+
+    /// The commit domain of the realm `realm`.
+    pub fn txn(realm: Type) -> Self {
+        Type::Txn(Box::new(realm))
+    }
+
+    /// The default realm's commit domain, for a test that builds IR without lowering
+    /// `std::txn` ([`crate::ccl::nominal::default_realm_for_tests`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn default_txn_for_tests() -> Self {
+        Type::txn(Type::Nominal(
+            crate::ccl::nominal::default_realm_for_tests(),
+            Vec::new(),
+        ))
+    }
+
+    /// The realm whose transactions sequence this domain, if it is a commit domain.
+    pub fn transaction_realm(&self) -> Option<&Type> {
+        match self.peel_refinements() {
+            Type::Txn(realm) => Some(realm),
+            _ => None,
+        }
+    }
+
+    /// Whether the domain sequences a transaction store.
+    pub fn is_txn(&self) -> bool {
+        self.transaction_realm().is_some()
+    }
+
+    /// Whether this is `std::txn`'s default realm.
+    pub fn is_default_realm(&self) -> bool {
+        matches!(self, Type::Nominal(decl, _) if decl.is_default_realm())
     }
 
     /// Whether this type, or a type in its own structure, satisfies `hit`: this type, then
@@ -6319,7 +6352,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             Undetermined(_) => 14,
             DataSource(_) => 15,
             ChanDom(..) => 16,
-            Txn => 17,
+            Txn(_) => 17,
             History { .. } => 18,
             WitnessRef(_) => 19,
             WitnessProjection(_) => 20,
@@ -6334,6 +6367,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
     match (a, b) {
         (Base(a), Base(b)) => a.cmp(b),
         (UIntRange(a), UIntRange(b)) => a.cmp(b),
+        (Txn(a), Txn(b)) => cmp_type_for_term(a, b),
         (
             Fun {
                 binder: a,
@@ -6368,7 +6402,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             bp.sort();
             ap.cmp(&bp)
         }),
-        (Hole, Hole) | (Txn, Txn) => Equal,
+        (Hole, Hole) => Equal,
         (SharedHole(a), SharedHole(b)) => a.cmp(b),
         (BoundedHole(a), BoundedHole(b)) => cmp_type_for_term(a, b),
         (BarrierHole(a), BarrierHole(b)) => a.cmp(b),
@@ -7212,13 +7246,15 @@ fn cmp_term_modulo_ty_slots_go(
             N::Begin {
                 body: b1,
                 commits_on: c1,
+                domain: d1,
             },
             N::Begin {
                 body: b2,
                 commits_on: c2,
+                domain: d2,
             },
-        ) => c1
-            .cmp(c2)
+        ) => cmp_type_for_term(d1, d2)
+            .then_with(|| c1.cmp(c2))
             .then_with(|| cmp_term_modulo_ty_slots_go(b1, b2, pairs)),
         (N::List(x), N::List(y))
         | (N::Tuple(x), N::Tuple(y))
@@ -8459,17 +8495,20 @@ mod tests {
                     HistoryKind::Overwrite,
                 ),
                 TypedExpr::lit(Lit::Int(0)),
-                TypedExpr::begin(TypedExpr::for_loop(
-                    item.clone(),
-                    Occurrence::mint(),
-                    TypedExpr::var(Name::raw("xs")),
-                    TypedExpr::mut_write_keyed(
-                        acc,
+                TypedExpr::begin(
+                    Type::default_txn_for_tests(),
+                    TypedExpr::for_loop(
+                        item.clone(),
                         Occurrence::mint(),
-                        TypedExpr::lit(Lit::Int(key)),
-                        TypedExpr::var(item),
+                        TypedExpr::var(Name::raw("xs")),
+                        TypedExpr::mut_write_keyed(
+                            acc,
+                            Occurrence::mint(),
+                            TypedExpr::lit(Lit::Int(key)),
+                            TypedExpr::var(item),
+                        ),
                     ),
-                )),
+                ),
             )
         };
         let (a, b) = (build("total", "x", 1), build("sum__2", "y", 1));
@@ -8934,7 +8973,7 @@ mod tests {
         let refinement = Refinement::born(Rc::new(TypedExpr::lit(Lit::Bool(true))));
         let refine = |t: Type| Type::refined_one(t, refinement.clone());
         let int = Type::Base(BaseType::Int);
-        let mut_var = Type::mutable(Type::Txn, int.clone());
+        let mut_var = Type::mutable(Type::default_txn_for_tests(), int.clone());
         let channel = Type::feed(Type::UIntRange(3), int.clone());
 
         assert_eq!(refine(mut_var.clone()).mut_value_type(), Some(&int));
@@ -8947,7 +8986,10 @@ mod tests {
         // The two kinds are not interchangeable: a channel reads as its whole
         // collection, a mutable variable as one value, so neither accessor answers for the other.
         assert_eq!(channel.mut_value_type(), None);
-        assert_eq!(Type::mutable(Type::Txn, int.clone()).as_feed(), None);
+        assert_eq!(
+            Type::mutable(Type::default_txn_for_tests(), int.clone()).as_feed(),
+            None
+        );
 
         // A refined *non*-place type peels to a non-place type, which is the case every
         // caller of these accessors actually hits (`x = 0; x += 1`).
@@ -8969,14 +9011,25 @@ mod tests {
         assert_eq!(wrapped.peel_refinements(), &inner);
     }
 
-    /// The transaction-commit domain renders by its bare name (mirrors the
-    /// prototype's `CommitTime` Display), including as a function domain.
+    /// The default realm's commit domain renders by its bare name, including as a function
+    /// domain, and another realm's names the realm.
     #[test]
     fn txn_type_display() {
-        assert_eq!(Type::Txn.to_string(), "Txn");
+        let txn = Type::default_txn_for_tests();
+        assert_eq!(txn.to_string(), "Txn");
         assert_eq!(
-            Type::fun(Type::Txn, Type::Base(BaseType::Int)).to_string(),
+            Type::fun(txn, Type::Base(BaseType::Int)).to_string(),
             "(Txn ⇒ Int)"
+        );
+        let inventory = crate::ccl::nominal::NominalDecl::declared(
+            "Inventory".into(),
+            Vec::new(),
+            chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        assert_eq!(
+            Type::txn(Type::Nominal(inventory, Vec::new())).to_string(),
+            "Txn(Inventory)"
         );
     }
 
