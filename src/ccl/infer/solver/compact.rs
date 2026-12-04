@@ -2838,6 +2838,7 @@ fn consulted_in(
             fun_kind,
             domain,
             codomain,
+            capabilities,
             ..
         } => {
             if !fun_kind.binder_ids(solver).is_empty() {
@@ -2851,6 +2852,16 @@ fn consulted_in(
                 barriers,
             )?;
             out.extend(consulted_in(solver, codomain, pol, fresh, barriers)?);
+            // The capability graph is fixed for this compaction. Its captured key names
+            // consult the same substitution as the type's refinement predicates.
+            out.reads.names.extend(
+                capabilities
+                    .set_in(solver)
+                    .key_names()
+                    .iter()
+                    .filter(|n| n.pi_bound_index().is_none())
+                    .map(|n| (*n).clone()),
+            );
             out.reads.witnesses = true;
             Some(out)
         }
@@ -3338,11 +3349,18 @@ fn capabilities_at(
     solver: &mut Solver,
     capabilities: &crate::ccl::capabilities::Capabilities,
     pol: bool,
+    subst: &Subst,
     st: &CompactState,
 ) -> crate::ccl::capabilities::CapabilitySet {
     // Each exception stands at the type its bounds resolve to, whether or not the walk records
     // variables: a monomorphic function's contract states it too.
     let mut set = capabilities.set_in(solver).with_raises_resolved(solver);
+    if !set.key_names().is_empty() {
+        let mut known = crate::ccl::capabilities::Capabilities::known(set)
+            .restate_keys(&|n| subst.footprint_key(n));
+        st.scope.closed_capabilities(&mut known);
+        set = known.set_in(solver);
+    }
     if st.capability_vars
         && let crate::ccl::capabilities::Repr::Var(v) = capabilities.repr()
     {
@@ -4191,7 +4209,7 @@ fn compact_go_inner(
                         KindPin::Sum(_) => KindPin::Data,
                         other => other,
                     },
-                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, st)),
+                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, &cod_acc, st)),
                     binder: binder.clone(),
                     binders,
                     domains_disagree: false,

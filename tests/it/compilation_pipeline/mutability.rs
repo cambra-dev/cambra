@@ -387,6 +387,17 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
         stock[a] += set_b()
     await_final(stock)
 "#})]
+#[case::compound_write_beside_a_write_at_an_equal_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(0)
+    def set_at(k) => Int:
+        stock[k] := 9
+        1
+    with begin():
+        stock[a] += set_at(b)
+    await_final(stock)
+"#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");
 }

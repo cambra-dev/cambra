@@ -5,11 +5,11 @@
 use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::solver::Solver;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ccl::capabilities::{
     Blame, Capabilities, Capability, CapabilitySet, CapabilityVar, CapabilityVarId, Effect, Every,
-    Filter, LocatedCapability, Repr, Requirement, Upper,
+    Filter, KeyTransport, LocatedCapability, Repr, Requirement, Upper,
 };
 use crate::ccl::ccl_utils::TermMemo;
 use crate::ccl::infer::solver::barrier::EdgeReport;
@@ -1904,7 +1904,8 @@ impl InferCtx {
                 let order = r.ordering().unwrap();
                 if matches!(order.capabilities.repr(), Repr::Written(_)) {
                     let positions = self.normalize_annotation(&order.positions);
-                    let capabilities = self.normalize_capabilities(&order.capabilities);
+                    let capabilities =
+                        self.normalize_capabilities(&order.capabilities, &self.telescope.clone());
                     let r = Requirement::orderable_if_required_by(
                         &mut self.solver,
                         positions,
@@ -2262,7 +2263,11 @@ impl InferCtx {
         reason = "an `Item` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    fn normalize_capabilities(&mut self, capabilities: &Capabilities) -> Capabilities {
+    fn normalize_capabilities(
+        &mut self,
+        capabilities: &Capabilities,
+        telescope: &Telescope,
+    ) -> Capabilities {
         let Repr::Written(written) = capabilities.repr() else {
             return capabilities.clone();
         };
@@ -2270,7 +2275,7 @@ impl InferCtx {
             return Capabilities::none();
         }
         let written = self.normalize_written(written);
-        let var = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
+        let var = CapabilityVar::fresh(&mut self.solver, self.level, telescope);
         var.set_open_input(&mut self.solver, written.open_causes);
         // A parameter a clause names relates both ways with the position: what flows in is
         // what the parameter stands for, and the position holds what it stands for. The items
@@ -2315,8 +2320,25 @@ impl InferCtx {
 
     /// The capabilities a call site expects of its callee: a fresh variable whose capabilities flow
     /// into the enclosing function body's, through the body's filter.
-    fn call_capabilities(&mut self) -> Capabilities {
-        let call = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
+    fn call_capabilities(
+        &mut self,
+        binder: &crate::ccl::FunBinder,
+        discharge: &Subst,
+    ) -> Capabilities {
+        let params = binder.parameter_refs();
+        let keys: BTreeMap<_, _> = params
+            .iter()
+            .filter_map(|(name, slot)| {
+                let n = name.as_ref()?;
+                let key = discharge.footprint_key(n).map(|key| match key {
+                    crate::ccl::place::EvaluatedKey::Value(n) => self.access_key(&n),
+                    key => key,
+                });
+                Some((crate::ccl::place::EvaluatedKey::Value(slot.clone()), key))
+            })
+            .collect();
+        let telescope = with_parameter_references(&self.telescope, &params);
+        let call = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
         self.capability_calls.insert(call.uid);
         let at = Some(self.current_node_id);
         let node = self.node_own_capability_var();
@@ -2325,6 +2347,7 @@ impl InferCtx {
             &call,
             Filter {
                 at,
+                keys: (!keys.is_empty()).then(|| Rc::new(KeyTransport::Parameters(keys))),
                 ..Filter::default()
             },
         );
@@ -2977,7 +3000,11 @@ impl InferCtx {
                     fun_kind,
                     domain: Box::new(domain),
                     codomain: Box::new(codomain),
-                    capabilities: self.normalize_capabilities(capabilities),
+                    capabilities: {
+                        let telescope =
+                            with_parameter_references(&self.telescope, &binder.parameter_refs());
+                        self.normalize_capabilities(capabilities, &telescope)
+                    },
                 }
             }
             Type::Tuple(ts) => Type::Tuple(
@@ -4493,9 +4520,21 @@ impl Typing for InferCtx {
     fn function_body<R>(
         &mut self,
         recorded: &Type,
+        binder: &crate::ccl::FunBinder,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, Capabilities) {
-        let var = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
+        let params = binder.parameter_refs();
+        let keys: BTreeMap<_, _> = params
+            .iter()
+            .filter_map(|(name, slot)| {
+                Some((
+                    crate::ccl::place::EvaluatedKey::Value((*name)?.clone()),
+                    Some(crate::ccl::place::EvaluatedKey::Value(slot.clone())),
+                ))
+            })
+            .collect();
+        let telescope = with_parameter_references(&self.telescope, &params);
+        let var = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
         // A `def`'s clauses, which lowering stamps on the lambda whose body is the `def`'s:
         // what they list is the function's whatever its body does, and a clause under `only`
         // bounds what the body may add (`docs/chl-spec.md`, "Writing requirements and
@@ -4572,8 +4611,16 @@ impl Typing for InferCtx {
             .last_mut()
             .expect("a lambda's body is emitted inside its frame");
         let (body, predicates) = (frame.body.take(), std::mem::take(&mut frame.predicates));
+        let keys = (!keys.is_empty()).then(|| Rc::new(KeyTransport::Parameters(keys)));
         for reached in body.into_iter().chain(predicates) {
-            var.flows_from(&mut self.solver, &reached, Filter::default());
+            var.flows_from(
+                &mut self.solver,
+                &reached,
+                Filter {
+                    keys: keys.clone(),
+                    ..Filter::default()
+                },
+            );
         }
         // A `_` in a parameter's type whose capabilities reach a bounded clause of the `def`
         // takes the bound, so a use passing more is refused at the call.
@@ -5511,7 +5558,10 @@ impl Typing for InferCtx {
                 )
             }
         };
-        let capabilities = self.call_capabilities();
+        let Type::Fun { binder, .. } = &expected else {
+            unreachable!("a call demands a function")
+        };
+        let capabilities = self.call_capabilities(binder, &discharge);
         if let Type::Infer(_) = fn_ty.peel_refinements()
             && let Repr::Var(call) = capabilities.repr()
         {
@@ -5588,6 +5638,14 @@ impl Typing for InferCtx {
 /// parameter, `(a: A, b: B(a)) => C`, which its arguments meet one by one, each at its parameter
 /// with the earlier ones at their arguments. A function known only once inference solves it
 /// states none yet.
+/// `telescope` with a function's parameter references entered: a capability variable of the
+/// function's type can name its own parameters' keys, as its body states them.
+fn with_parameter_references(telescope: &Telescope, params: &[(Option<&Name>, Name)]) -> Telescope {
+    params.iter().fold(telescope.clone(), |scope, (_, slot)| {
+        scope.extended(slot.clone())
+    })
+}
+
 fn reads_earlier_parameters(fn_ty: &Type) -> bool {
     let function = match fn_ty.peel_refinements() {
         Type::Poly(poly) => &poly.body,
@@ -5601,12 +5659,23 @@ fn reads_earlier_parameters(fn_ty: &Type) -> bool {
     else {
         return false;
     };
-    let names: Vec<&Name> = components.iter().filter_map(|(n, _)| n.as_ref()).collect();
     components.iter().enumerate().any(|(k, (_, t))| {
-        crate::ccl::subst::references_binder_within(t, k as u32)
+        let earlier: Vec<_> = components[..k]
+            .iter()
+            .filter_map(|(name, _)| name.as_ref())
+            .collect();
+        // A live capability variable may still acquire requirements in its telescope.
+        // It keeps those names until the type settles, unlike a closed written key.
+        let capability_depends = t.holds_type(&|ty| {
+            matches!(ty, Type::Fun { capabilities, .. }
+                if matches!(capabilities.repr(), Repr::Var(v)
+                    if earlier.iter().any(|name| v.telescope().contains_lexical(name))))
+        });
+        capability_depends
+            || crate::ccl::subst::references_binder_within(t, k as u32)
             || crate::ccl::subst::type_free_vars(t)
                 .iter()
-                .any(|v| names[..k.min(names.len())].contains(&v))
+                .any(|v| earlier.contains(&v))
     })
 }
 
