@@ -436,6 +436,28 @@ A check reads the refinement back from the stamp (`Typing::checked_lookup_answer
 reason that it reads the payload back. A transparent `let`'s scope exit substitutes the key
 binder's definition into the tree, and the substituted refinement would hold a different key term.
 
+#### A collection known only by its lower bounds
+
+The rule takes the collection's type apart when it is emitted. A collection reached through a
+mutable variable's read, or through the answer of another lookup's `!`, is an inference variable at
+that point: `xs := [1, 2, 3]; xs[𝑘]!` and `xss[𝑖]![𝑗]!`. Its lower bounds already hold the
+collection's shape, the list the variable was introduced at or the row type of the outer lookup's
+payload.
+
+For such a variable `𝛼`, the rule reads the shape `𝐷 ⤇ 𝑉` off `𝛼`'s lower bounds with
+`solve::value_type`, which coalesces the positive side and records no bound. It then emits
+`𝛼 <: 𝐷 ⤇ 𝑉` without `𝛼`'s own refinements, and types the lookup at `𝐷 ⤇ 𝑉`
+(`emit::collection_at_lookup`). The judgment `𝑘 : 𝐷` and the key's base both read that `𝐷`, so the
+edge is what keeps them true: a later lower bound of `𝛼` outside `𝐷 ⤇ 𝑉` fails that edge instead
+of breaking an assumption the lookup has already made.
+
+The rule reports that it needs the collection's type in three cases:
+
+- `𝛼` has no lower bound when the lookup is emitted, as a parameter's variable has.
+- `𝛼`'s lower bounds have no common type, as a mutable list written at two lengths has.
+- The shape is a sum, or names a witness free. A sum's domain names its witness, and the edge
+  `𝛼 <: 𝐷 ⤇ 𝑉` would name that witness outside the `Σ` that binds it.
+
 #### Runtime readiness and answer shape
 
 `CheckedLookup` accepts either separate collection/key sources or paired rows. It searches

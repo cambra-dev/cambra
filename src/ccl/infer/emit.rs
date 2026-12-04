@@ -1481,6 +1481,7 @@ fn emit_lookup_checked<C: Typing>(
     key_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    let collection = &collection_at_lookup(collection, ctx)?;
     let (keys, binder, codomain) = keyed_access_types(collection)
         .ok_or_else(|| not_a_keyed_access(collection, "checked lookup `c[k]`"))
         .map_err(|e| ctx.raise(e))?;
@@ -1535,6 +1536,45 @@ fn emit_lookup_checked<C: Typing>(
         result.clone(),
     );
     Ok(result)
+}
+
+/// The collection a checked lookup reads, as a type [`keyed_access_types`] can take apart.
+///
+/// A collection reached through a mutable variable's read, or through the answer of another
+/// lookup's `!` (`xss[i]![j]`), is an inference variable when the lookup is emitted, although
+/// its lower bounds already hold the collection's shape. The rule reads that shape off the
+/// lower bounds ([`super::solve::value_type`], which records nothing) and pins the variable
+/// below it, without its refinements: the lookup's typing and its presence judgment assume
+/// that domain and that codomain, so a later lower bound outside them is a type error rather
+/// than an assumption that no longer holds. A collection with no lower bound yet, such as a
+/// parameter's, is returned as it is, and [`not_a_keyed_access`] reports it.
+///
+/// A sum is returned as it is too. Its domain names its witness, which the variable's bound
+/// would name outside the `Σ` that binds it; the bound's scope check refuses that
+/// ([`crate::ccl::infer_var::enforce_bound_scope`]).
+///
+/// A check runs over resolved types, so it never meets a variable here.
+fn collection_at_lookup<C: Typing>(
+    collection: &Type,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    if !matches!(collection.peel_refinements(), Type::Infer(_)) {
+        return Ok(collection.clone());
+    }
+    let Some(shape) = super::solve::value_type(collection)
+        .map(|t| t.peel_refinements().clone())
+        .filter(|t| {
+            t.sum().is_none()
+                && crate::ccl::ty::free_witness_refs(t, &[]).is_empty()
+                && keyed_access_types(t).is_some()
+        })
+    else {
+        return Ok(collection.clone());
+    };
+    ctx.require_sub(collection, &shape, &|| {
+        "the collection a checked lookup reads".to_string()
+    })?;
+    Ok(shape)
 }
 
 /// Type a **keyed write** `m[k] := v`: check `k` against the collection's key type and
