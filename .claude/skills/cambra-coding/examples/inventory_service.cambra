@@ -24,7 +24,7 @@ last_sold: Cell(String) := "(none)"
 type OutOfStock = {sku: String}
 
 # A function may read and write `Txn` variables, and its type states it. The contract inferred for
-# `take` requires `Transaction` and `ReadTxn` of `stock`, and causes `WriteTxn` of `stock` and of
+# `take` requires `Transaction` and `ReadCell` of `stock`, and causes `WriteCell` of `stock` and of
 # `last_sold`, and `Raise(OutOfStock)`. Only a `with begin():` body supplies a `Transaction`, so
 # every call of `take` sits inside a block, and its writes join that block's transaction.
 def take(sku: String):

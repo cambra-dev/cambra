@@ -655,7 +655,7 @@ is carried by the `:=` write and the effecting call, never by the read.
 
 Every other expression form is *pure*: it causes nothing, and its value depends only on its inputs.
 What it requires does not make it impure: a read of an induction variable requires `Read(x)`, a read
-of a transactional one `ReadTxn(x)` and `Transaction`, and a reading requires `ObserveWorld`,
+of a transactional one `ReadCell(x)` and `Transaction`, and a reading requires `ObserveWorld`,
 but each has one value at each position ([6.9 Capabilities](#69-capabilities)). A
 pure expression is safe to evaluate zero, one, or many times, and it is only over pure
 sub-expressions that the freedoms below (unordered collections, unspecified evaluation order) apply.
@@ -700,7 +700,7 @@ A loop is **ordered** when its iterations interact: its body causes `Write(x)` f
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
 `Raise(E)` that escapes the body ([Exceptions](#exceptions)). A body that may cause a top holding
 either, `Effect`, `Write(*)` or `Raise(*)`, is ordered. A comprehension whose element, generator or
-guard may raise is ordered the same way. Appends, reads, commits and `WriteTxn(x)` order
+guard may raise is ordered the same way. Appends, reads, commits and `WriteCell(x)` order
 nothing: appends commute, and a read of an accumulator is sequenced by the writes it reads. A
 `with begin():` block in the body commits by the event that triggers it, and its writes to
 root cells take effect in commit order, which the transaction engine decides at run
@@ -3740,12 +3740,12 @@ the context supplies. An effect is an output.
 | --- | --- | --- |
 | `Transaction` | a `with begin():` block, for its body ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)) | a read or a write of a root cell |
 | `ObserveWorld` | the run, at every position ([Inputs from outside the program](#inputs-from-outside-the-program)) | opening a source, a reading |
-| `ReadTxn(x)` | the run, at every position | a read of the root cell `x` |
+| `ReadCell(x)` | the run, at every position | a read of the root cell `x` |
 | `Read(x)` | the scope binding `x`, to every call inside it | a read of the induction variable `x` |
 
 | Effect | Caused by |
 | --- | --- |
-| `WriteTxn(x)` | a write to the root cell `x`: `x := e` or a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
+| `WriteCell(x)` | a write to the root cell `x`: `x := e` or a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
 | `Write(x)` | a write to the induction variable `x`: `x := e`, a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
 | `Append(f)` | a contribution to the feed `f`: `f << e`, `f <<= e`, passing `&f` to a `Feed` parameter, or a call to a function that appends to `f` |
 | `RunTransaction` | a `with begin():` block ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)) |
@@ -3758,7 +3758,7 @@ the context supplies. An effect is an output.
 **A context requirement and an effect are capabilities.** Each states what a call does
 besides computing its result, and they differ only in direction: a requirement is an input the call
 takes from its context, and an effect an output it gives its context. `Read(x)` and `Write(x)` are
-the two directions of an induction variable, `ReadTxn(x)` and `WriteTxn(x)` the two directions of
+the two directions of an induction variable, `ReadCell(x)` and `WriteCell(x)` the two directions of
 a transactional one, `ObserveWorld` and `AffectWorld` the two directions of
 the world outside the program, and `Transaction` and `RunTransaction` the two directions of a
 transaction. A capability passes from a callee to each of its calls, whichever direction it has,
@@ -3770,13 +3770,13 @@ direction decides, not the clause that lists it.
 
 The capabilities in the tables are every capability there is, and a program declares none of its
 own: `Raise` takes a type, so each type a program raises gives one more effect, such as
-`Raise(Negative)`. `Read`, `Write`, `ReadTxn`, `WriteTxn` and `Append` take a variable.
+`Raise(Negative)`. `Read`, `Write`, `ReadCell`, `WriteCell` and `Append` take a variable.
 
 A trait requirement stands in the same `requires` clause and is not a capability. It is a parameter
 of a polymorphic definition, and each use passes the instance its types pick ([Trait
 requirements](#trait-requirements)), so it is resolved where a function value is made, and no
 construct discharges it. Elsewhere in this section a requirement is a capability: `Transaction`,
-`ObserveWorld`, `ReadTxn(x)` or `Read(x)`.
+`ObserveWorld`, `ReadCell(x)` or `Read(x)`.
 
 **Capabilities form sets.** A `causes` clause states a set of effects. The context requirements of a
 `requires` clause form a set too; its trait requirements state instance obligations separately.
@@ -3790,10 +3790,10 @@ the clause of every effect and `Context` the clause of every requirement, and ea
 is bounded by one of them ([Kinds and bounds](#kinds-and-bounds)). Written in a clause, each stands
 for that clause, so a function of type `Int => Int requires Context causes Effect` may require and
 cause anything. A family's **top** is the clause of every capability of the family: `Write(*)` of
-every write to an induction variable, `WriteTxn(*)` of every write to a transactional one,
-`Append(*)` of every append, `Read(*)` and `ReadTxn(*)` of every read of an induction and a
+every write to an induction variable, `WriteCell(*)` of every write to a transactional one,
+`Append(*)` of every append, `Read(*)` and `ReadCell(*)` of every read of an induction and a
 root cell, and `Raise(*)` of every exception. A **run's top** is the clause of every
-read, `ReadTxn(inv::*)`, or every write, `WriteTxn(inv::*)`, of a root cell of the run
+read, `ReadCell(inv::*)`, or every write, `WriteCell(inv::*)`, of a root cell of the run
 `inv` or of a run it declares ([Transactional state belongs to the
 run](#discharging-requirements-and-effects)). `Effect` and `Context` are tops too, and a top stands
 in a clause as a capability does. A top is written with `*`, since `_` in a clause is a hole that
@@ -3818,9 +3818,9 @@ requires_item   ::= requirement | "(" requirement except_requires ")"
 causes_item     ::= effect | "(" effect except_causes ")"
 except_requires ::= "except" ( requirement | "(" requirement ( "," requirement )* ")" )
 except_causes   ::= "except" ( effect | "(" effect ( "," effect )* ")" )
-requirement     ::= … | [ ident ":" ] "Transaction" | "ObserveWorld" | "ReadTxn" "(" states ")"
+requirement     ::= … | [ ident ":" ] "Transaction" | "ObserveWorld" | "ReadCell" "(" states ")"
                  |  "Read" "(" variables ")" | "Context" | Ident | "_"
-effect          ::= "Write" "(" variables ")" | "WriteTxn" "(" states ")"
+effect          ::= "Write" "(" variables ")" | "WriteCell" "(" states ")"
                  |  "Append" "(" variables ")" | "RunTransaction" | "AffectWorld"
                  |  "Raise" "(" raised ( "," raised )* ")" | "Effect" | Ident | "_"
 variables       ::= ( variable | "*" ) ( "," ( variable | "*" ) )*
@@ -3841,9 +3841,9 @@ clause by `Context` ([Kinds and bounds](#kinds-and-bounds),
 [Effects in traits](#effects-in-traits)). Any other is an error, so a raised type is written
 `Raise(NotFound)`, never `NotFound` alone.
 
-A capability that takes an argument takes a list: `WriteTxn(stock, orders)` is
-`WriteTxn(stock), WriteTxn(orders)`, and `causes Effect except WriteTxn(inv::*, stock)` takes both
-away. A list that names a top beside a capability the top holds, as `WriteTxn(*, stock)` does,
+A capability that takes an argument takes a list: `WriteCell(stock, orders)` is
+`WriteCell(stock), WriteCell(orders)`, and `causes Effect except WriteCell(inv::*, stock)` takes both
+away. A list that names a top beside a capability the top holds, as `WriteCell(*, stock)` does,
 is an error, as an `except` item that takes nothing away is.
 
 - **An omitted clause in a `def` is inferred.** `def total(xs): …` requires and causes what its
@@ -3855,7 +3855,7 @@ is an error, as an `except` item that takes nothing away is.
   they are exact ([9.16 The std root](#916-the-std-root)).
 - **`only` also bounds what the body may add.** The listed capabilities remain in the contract,
   even where the body does not require or cause them. Under
-  `causes only WriteTxn(stock), Raise(NotFound)`,
+  `causes only WriteCell(stock), Raise(NotFound)`,
   an effect the body causes beyond those listed is an error at the line that causes it, with a
   secondary label at the clause. `nothing` is the empty upper bound:
   `def norm(v) requires nothing causes nothing:`.
@@ -3892,8 +3892,8 @@ is an error, as an `except` item that takes nothing away is.
   ([Exceptions](#exceptions)). A clause variable is an item like any other. A top in `E₂` or `R₂`
   holds every capability of its direction or family that its `except` list does not take away, so
   `Write(x)` is below `Write(*)` and `Write(*)` below `Effect`. A run's top holds the family's
-  capabilities for the run's variables and its runs': `WriteTxn(inv::stock)` is below
-  `WriteTxn(inv::*)`, which is below `WriteTxn(*)`. A top in `E₁` or `R₁` is below only
+  capabilities for the run's variables and its runs': `WriteCell(inv::stock)` is below
+  `WriteCell(inv::*)`, which is below `WriteCell(*)`. A top in `E₁` or `R₁` is below only
   a top holding all it holds, and a clause variable is below a top only where its bound takes away
   all the top does: `E <: Effect except RunTransaction` is below `Effect except RunTransaction`,
   and `E <: Effect` is not.
@@ -3912,7 +3912,7 @@ is an error, as an `except` item that takes nothing away is.
   if `E` does, and `causes (E except Raise(Int)), F` raises `Int` only if `F` does.
 - **A monomorphic function type requires only context requirements.** A function value's trait
   requirements are resolved where it is made, so its type's `requires` names only `Transaction`,
-  `ObserveWorld`, `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)`, `ReadTxn(inv::*)` and
+  `ObserveWorld`, `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)`, `ReadCell(inv::*)` and
   `Read(*)`, and clause variables bounded by `Context`. A polymorphic type has one
   clause after its function type's codomain, holding its trait requirements and its context
   requirements together ([Polymorphic type annotations](#polymorphic-type-annotations)).
@@ -3930,7 +3930,7 @@ The three forms relate the body's inferred effects `E` to the stated set `X` as 
 | `causes X` | State `X` and add `E`. |
 | `causes only X` | State `X` and require every effect in `E` to be held by `X`. |
 
-A stated `WriteTxn(stock)` executes no assignment of its own. It counts as a write for transaction
+A stated `WriteCell(stock)` executes no assignment of its own. It counts as a write for transaction
 footprints and `await_final` dependencies even when the body makes no assignment
 ([Discharging requirements and effects](#discharging-requirements-and-effects)).
 
@@ -3949,21 +3949,21 @@ footprints and `await_final` dependencies even when the body makes no assignment
 - **Transactional state belongs to the run.** A root cell is declared at a
   module's top level, and declaring one in a `def` body, a loop or a block is an error. Its history
   grows as transactions commit after the top level has run, so no scope ends it: a read of `x`
-  requires `Transaction` and `ReadTxn(x)`, a write requires `Transaction` and causes `WriteTxn(x)`,
-  and no construct discharges `ReadTxn(x)` or `WriteTxn(x)`.
-- **A block's transactional capabilities are its footprint.** The `ReadTxn(x)` and `WriteTxn(x)`
+  requires `Transaction` and `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`,
+  and no construct discharges `ReadCell(x)` or `WriteCell(x)`.
+- **A block's transactional capabilities are its footprint.** The `ReadCell(x)` and `WriteCell(x)`
   of a `with begin():` block's body name the variables the block reads and writes, which decide
   the blocks it commits in an order with ([8.5 Ordering and
   concurrency](#85-ordering-and-concurrency)) and the blocks an `await_final` waits for
   ([8.6 `await_final`](#86-await_final)). A body holds no `RunTransaction`, so its capabilities are
   one block's, while a function's clause holds those of every block it runs. A written clause
-  counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x` for
+  counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x` for
   these rules whether or not its body does, and one whose clause holds a top writes every variable
   the top holds.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a
-  `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadTxn(a)` and `WriteTxn(a)` for a
+  `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadCell(a)` and `WriteCell(a)` for a
   transactional `a`, and one passing `&a` to a `Feed` parameter causes `Append(a)`, whether or not
   the callee reads or writes it. The callee's reads and writes of its own `Mut` or `Feed` parameter
   are not in its type, since the parameter's type states them.
@@ -3971,7 +3971,7 @@ footprints and `await_final` dependencies even when the body makes no assignment
   capabilities of a variable `x` it binds only where nothing it hands outward names `x`: no function
   in the type of its result, of an exception it raises out of the scope, or of a value it writes or
   appends to a variable bound outside it, requires `Read(x)` or causes `Write(x)` or `Append(x)`. No scope ends a root cell's
-  history, so `ReadTxn(x)` and `WriteTxn(x)` leave any scope. A top holding writes or reads of
+  history, so `ReadCell(x)` and `WriteCell(x)` leave any scope. A top holding writes or reads of
   induction variables, such as `Effect`, `Context` or `Write(*)`, names every one, and one holding
   appends every feed, since it holds their capabilities, so a function whose type holds one leaves
   no scope that binds what it names; one of type
@@ -3986,18 +3986,18 @@ footprints and `await_final` dependencies even when the body makes no assignment
   block, or out of the function whose requirement names `txn`, is an error there, as one that hands
   out a function naming a variable whose history the scope ends is. **[Decided]**
 - **Another module writes a run's state through the run.** A module calling `inv::reserve`, which
-  writes `inv`'s private `stock`, cannot write `WriteTxn(inv::stock)`, though its diagnostics print
-  it. It writes `WriteTxn(inv::*)`, `inv`'s top, which loses only what it cannot name. Place
+  writes `inv`'s private `stock`, cannot write `WriteCell(inv::stock)`, though its diagnostics print
+  it. It writes `WriteCell(inv::*)`, `inv`'s top, which loses only what it cannot name. Place
   declarations stay private ([9.5 Visibility](#95-visibility)). A Module type's entry writes the
   private state of the module it describes as `Module::*`, so
-  `Module{reserve: Int => {} causes WriteTxn(Module::*), RunTransaction}` is met by a run whose
+  `Module{reserve: Int => {} causes WriteCell(Module::*), RunTransaction}` is met by a run whose
   `reserve` commits a write to its own state, and a call through a parameter `counter` of that type
-  causes `WriteTxn(counter::*)`: the state of the run the parameter takes, which stays abstract
+  causes `WriteCell(counter::*)`: the state of the run the parameter takes, which stays abstract
   where the module is checked on its own. The interface `cambra check` prints writes a module's own
   private state as `Module::*` too
   ([9.14 Checking a module on its own](#914-checking-a-module-on-its-own)). `Module::*` stands only
   in a Module type and in that interface, and `inv::*` names a run or a Module-typed parameter.
-- **The run supplies `ObserveWorld` and `ReadTxn(x)`,** at every position. No construct in a module
+- **The run supplies `ObserveWorld` and `ReadCell(x)`,** at every position. No construct in a module
   discharges either, so a top level that requires one is run
   ([9.7 Importing asserts a shareable module](#97-importing-asserts-a-shareable-module)).
 - **`RunTransaction` and `AffectWorld` are never discharged.** A `with begin():` block whose body
@@ -4176,8 +4176,8 @@ and in particular whether the dataflow downstream of the failure pauses, is unde
   own, its body causes nothing beyond what the signature states, and every call of it, through a
   summon or a requirement, sees the signature ([Declaring an instance](#declaring-an-instance)).
 - **A trait's signature names no variable.** An instance may be declared in another module than the
-  trait, so `Write(x)`, `WriteTxn(x)`, `Append(f)`, `Read(x)` and `ReadTxn(x)` in a signature are
-  errors, while the tops, such as `WriteTxn(*)`, which name none, may be stated; what an instance's
+  trait, so `Write(x)`, `WriteCell(x)`, `Append(f)`, `Read(x)` and `ReadCell(x)` in a signature are
+  errors, while the tops, such as `WriteCell(*)`, which name none, may be stated; what an instance's
   functions cause beyond the signature is an associated type's. An instance's function reaches no
   variable of its module
   ([Traits and instances across modules [Decided]](#traits-and-instances-across-modules-decided)),
@@ -4456,7 +4456,7 @@ instance ([Equality and order](#equality-and-order)).
   requirement decides: `x + y` under `T <: Int` and `requires a: Addable(T, T), a::Output <: T` is
   an `a::Output`, which is a `T`.
 - **Context requirements stand in the clause too.** `Transaction`, `ObserveWorld`,
-  `ReadTxn(x)` and `Read(x)`, a written clause as a lower bound, and `only` and `nothing`, are
+  `ReadCell(x)` and `Read(x)`, a written clause as a lower bound, and `only` and `nothing`, are
   specified in [Writing requirements and effects](#writing-requirements-and-effects).
 - **Each call satisfies each requirement at its own instantiation,** and passes the instance that
   satisfies it. A call that does not is rejected at the call. A secondary label at the requirement
@@ -5567,7 +5567,7 @@ for req in withdraw_reqs:
   never the variable, which no function returns (§8.1).
   `def total(xs): s := 0; for x in xs: s += x; s` returns the sum, and
   `def available(): stock` reads `stock`, transactional, so it requires
-  `Transaction` and `ReadTxn(stock)`.
+  `Transaction` and `ReadCell(stock)`.
 - **A cell's content is read only inside a `with begin():` block,** or in a function
   the block calls, which requires `Transaction` for it
   ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)).
@@ -5739,7 +5739,7 @@ Consequences a program may rely on:
 - **Commit order is not global.** Two `with begin():` blocks are ordered
   relative to each other only if they mention a mutable variable in common —
   a shared variable is what makes one block's commit visible to the other. A
-  block mentions what its body's `ReadTxn(x)` and `WriteTxn(x)` name, its
+  block mentions what its body's `ReadCell(x)` and `WriteCell(x)` name, its
   footprint ([Discharging requirements and
   effects](#discharging-requirements-and-effects)).
   Blocks with no variable in common are **unordered**: nothing in the
@@ -5824,7 +5824,7 @@ An **induction** accumulator may likewise be seeded from an await
 
 **The rules hold across modules.** `await_final(x)` requires nothing: its value is one value for the
 whole run, the same wherever it is evaluated ([6.9 Capabilities](#69-capabilities)). A writer of `x`
-is any statement that causes `WriteTxn(x)`, or a top holding it, directly or through a call, a call
+is any statement that causes `WriteCell(x)`, or a top holding it, directly or through a call, a call
 of another module's function included, so the await waits for every writer of `x` in the program.
 A writer that depends on `await_final(x)` through another module's public value is the cycle
 above, and an error at the write.
@@ -6368,7 +6368,7 @@ module: a module that serves a route or holds a run's state is run, whatever els
 - **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that binds
   a sink causes `AffectWorld`. Its module is run.
 - **A root cell makes its module a run.** Its declaration writes it, which
-  causes `WriteTxn(x)`, and no construct discharges that.
+  causes `WriteCell(x)`, and no construct discharges that.
 - **A feed with an exported writer makes its module a run.** A public function appends to the
   private feed, so its `Append` remains beyond the top level's scope.
 - **An induction variable and a private feed do not.** Each one's history ends with the top level,
@@ -6655,7 +6655,7 @@ restrict what a type may mention.
 A module is checked once, alone, with no root and nothing that uses it. `cambra check lib.cambra`
 runs that check and prints the module's interface. No other module names the module's private
 root cells or the state of the runs it declares, so the interface writes their reads
-and writes `ReadTxn(Module::*)` and `WriteTxn(Module::*)`, as a Module type of the module would, and
+and writes `ReadCell(Module::*)` and `WriteCell(Module::*)`, as a Module type of the module would, and
 a public variable by its name. **[Planned]** — the interface writes each type with the alias names
 its module wrote: a member annotated `base: Count` is printed `base: Count`, not with the type
 `Count` names.

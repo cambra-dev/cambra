@@ -516,7 +516,7 @@ fn a_checked_module_prints_its_interface() {
 #[rstest]
 #[case::transactional(
     "stock: Cell(Int) := 0\npub n = 1\n",
-    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteTxn(stock)`\n"
+    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteCell(stock)`\n"
 )]
 #[case::a_sink(
     "out = test_sink()\nout << 1\n",

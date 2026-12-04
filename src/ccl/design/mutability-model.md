@@ -147,7 +147,7 @@ Place variables share these rules:
 - **A place type nests in nothing.** A place holds a value, which may be nested to any depth. No
   type places a `Mut` in a cell, a feed in a `Mut`, or a cell in a record. A function that writes
   or appends to a place carries that place, so no function type in a place's value type causes
-  `Write`, `WriteTxn` or `Append`.
+  `Write`, `WriteCell` or `Append`.
 - **Using a place variable as a value copies its value at the reader's position.** A `Mut` gives its
   value at that point in the program. A cell gives its content at the reading transaction's version.
   A deferred collection gives its final value wherever the read stands. Assignment, return, storing
@@ -1374,7 +1374,7 @@ Places, and Variables](#values-places-and-variables)). A place with no steps nam
 An access's footprint names the place the access names, so `r->f := v` has the effect
 `WriteCell(r->f)`. A place the type checker rejects as an access is rejected in a footprint.
 
-`ReadCell` and `WriteCell` replace the per-variable `ReadTxn(x)` requirement and `WriteTxn(x)`
+`ReadCell` and `WriteCell` replace the per-variable `ReadCell(x)` requirement and `WriteCell(x)`
 effect of the effects stack, which cannot name an allocated cell or a key within a collection, and
 cannot decide whether `xs[i]` and `xs[j]` are disjoint. A written clause follows the effects
 stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower bound that
@@ -1427,7 +1427,7 @@ those bounds keep other modules' plans ([Reloads that widen
 footprints](#reloads-that-widen-footprints)).
 
 A `Ref` that crosses a module boundary has an abstract site kind. Its effects name the run's cells
-as a whole. The effects stack writes this `WriteTxn(inv::*)`, a glob over the run's variables.
+as a whole. The clause `WriteCell(inv::*)` covers the run's cells.
 That is not a place expression, and in this design `*` is the dereference of a `Ref`.
 
 ## Garbage collection
@@ -1562,7 +1562,7 @@ that land with it. Work not listed here is in [Future work](#future-work).
 | `to_mut` inserted wherever a `Mut` is expected and a cell or a `Ref` is given | Inserted for a root cell named directly; a `Ref` is dereferenced with `*` or `->`, never implicitly |
 | `->` separates a lambda's parameters from its body | `->` also accesses a field through a `Ref` |
 | `Mut(_, Txn)` parameters | `Ref(𝑉, 𝑅)` parameters, effects on captured cells, or a cell passed to a `Mut(𝑉)` parameter through `to_mut` |
-| `requires ReadTxn(x)`, `causes WriteTxn(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
+| `requires ReadCell(x)`, `causes WriteCell(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
 | `causes Append(x)` on a feed, from any module | `causes Append(x)` only from the feed's declaring scope ([Which contributions participate](#which-contributions-participate)) |
 | Footprints per variable | Footprints per site and path |
 | `Mut` writes to a whole variable | Writes to paths, with exclusivity checked per part |
