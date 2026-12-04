@@ -1,7 +1,7 @@
 //! Conditionals: value-selecting `Case` compilation via the literal
 //! union-of-restricts forms (the C-form and the data-typed gate fan-out).
 //!
-//! See `src/ccl/design/mutability.md`, "Value-selecting `Case` and conditional induction writes (partially implemented)".
+//! See `src/ccl/design/mutability.md`, "Value-selecting `Case` and conditional induction writes".
 
 use std::time::Duration;
 
@@ -915,7 +915,7 @@ fn feed_from_a_match_arm(#[case] code: &str, #[case] expected: Value) {
 // A-normalization names it. Its type is a Σ over the arms' domains, and the
 // comprehension's result is that sum bound back over the witness it named
 // (`src/ccl/design/mutability.md`, "Value-selecting `Case` and conditional induction
-// writes (partially implemented)").
+// writes").
 // ---------------------------------------------------------------------------
 
 #[rstest]

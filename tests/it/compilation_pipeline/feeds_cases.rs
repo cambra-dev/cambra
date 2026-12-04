@@ -1415,7 +1415,7 @@ fn a_comprehension_reads_a_feed_channel_fed_outside_a_transaction() {
 /// `match`'s arms carry patterns and an `if`'s carry guards. The loop carries no
 /// accumulator, which is what leaves the per-arm channel as the only representation of
 /// this feed (`src/ccl/design/mutability.md`, "Value-selecting `Case` and conditional
-/// induction writes (partially implemented)").
+/// induction writes").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::match_good("good", &[0u64], &[2i64])]

@@ -1868,7 +1868,7 @@ fn lower_loop_body_chain_scoped(
             // `mut_elim::WriterWalk` merges its branches into one writer
             // decision with a per-accumulator value-`Case`. See
             // `src/ccl/design/mutability.md`, "Value-selecting `Case` and
-            // conditional induction writes (partially implemented)".
+            // conditional induction writes".
             ChlStmt::If {
                 branches,
                 else_body,
