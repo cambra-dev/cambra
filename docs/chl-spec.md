@@ -5208,7 +5208,8 @@ is written as `int_to_uint` of an `Int` literal.
 
 `int_eq_uint` appears only in this type; a program cannot write it in a refinement.
 
-A negative `x` has no `UInt` equal to it. Applying `int_to_uint` to one is a runtime error.
+The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
+runtime error.
 
 ### 7.7 Strings
 

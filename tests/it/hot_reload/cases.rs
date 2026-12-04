@@ -5181,3 +5181,21 @@ fn a_filter_edit_over_a_live_source_folds_each_row_once() {
     );
     assert_eq!(value, 1200);
 }
+
+#[test]
+fn a_transactional_reload_keeps_the_exact_sum_of_committed_values() {
+    let program = indoc! {r#"
+        pool: Mut(Int, Txn) := 9223372036854775807
+        for r in [z for z in source1() if z > THRESHOLD]:
+            with begin():
+                pool := pool + r
+        await_final(pool)
+    "#};
+    let value = int_value_across_a_reload_over_a_live_source(
+        &program.replace("THRESHOLD", "0"),
+        &program.replace("THRESHOLD", "1"),
+        &[1],
+        &[2],
+    );
+    assert_eq!(value, cambra::int::Int::from((1_u64 << 63) + 2));
+}

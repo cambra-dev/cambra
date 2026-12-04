@@ -580,7 +580,7 @@ mod tests {
                 &domain,
                 &int
             ),
-            Tile::Scalar(ColumnValue::Ints(vec![3, 1]))
+            Tile::Scalar(ColumnValue::ints(vec![3, 1]))
         );
     }
 
@@ -654,7 +654,7 @@ mod tests {
             panic!("a collection's collection values open to a level")
         };
         assert_eq!(row_starts, vec![0, 2, 3]);
-        assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4])));
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4])));
     }
 
     /// A record holding a collection opens into a record of its fields' tiles, the collection
@@ -669,7 +669,7 @@ mod tests {
             ),
         ]));
         let cells = Tile::record(HashMap::from([
-            ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
+            ("a".into(), Tile::Scalar(ColumnValue::ints(vec![5, 6]))),
             (
                 "b".into(),
                 Tile::Scalar(ColumnValue::Variants(vec![
@@ -684,7 +684,7 @@ mod tests {
         let Tile::Record { fields, .. } = open_checked(&cells, &extent) else {
             panic!("a record holding a collection opens to a record of tiles")
         };
-        assert_eq!(fields["a"], Tile::Scalar(ColumnValue::Ints(vec![5, 6])));
+        assert_eq!(fields["a"], Tile::Scalar(ColumnValue::ints(vec![5, 6])));
         assert!(fields["b"].is_data_function());
     }
 }

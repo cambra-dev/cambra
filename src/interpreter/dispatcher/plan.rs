@@ -3868,7 +3868,7 @@ mod tests {
         let source = PipelineId(0);
         let sink = PipelineId(1);
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let tile = Tile::Scalar(ColumnValue::Ints(vec![42]));
+        let tile = Tile::Scalar(ColumnValue::ints(vec![42]));
         let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
         memo.base_mut().downstream = Some(Arc::new(Entry::new(sink, tiling.clone())));

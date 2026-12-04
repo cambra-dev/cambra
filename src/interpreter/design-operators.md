@@ -1671,25 +1671,28 @@ evaluate the operation, so an empty division by a constant zero does not fault.
 
 #### `Int` columns
 
-CHL's `Int` is unbounded. Its run-time value is an `Int` (`src/int.rs`): an `i64` held inline, or a
-shared heap integer for a value outside `i64` and only for one. A column of `Int`s takes one of two
-forms. `ColumnValue::Ints` holds `i64`s, which machine arithmetic computes. `ColumnValue::BigInts`
-holds `Int`s, and a column takes that form only when a value it must hold lies outside `i64`. The
-two forms of the same values are equal, so which one holds a column is not observable.
+The run-time `Int` holds a machine integer inline or shares a heap integer outside the machine
+range. `IntColumn` owns either a dense `i64` buffer or a buffer of `Int`s. `IntView` borrows
+a slice, a repeated value or selected rows of either representation. Column equality compares the
+values across representations.
 
-The arithmetic kernels compute two `Ints` operands by machine arithmetic, with one overflow flag for
-the whole column (`scalar_ops::flagged`), so the loop has no early exit. Where the flag is set, the
-kernel leaves its output as it was, the result column becomes `BigInts`, and the rows are computed
-again exactly (`zip_big_arithmetic`), straight into it. An exact kernel reads a view of either form
-in place (`IntOperand`), so an operation on a `BigInts` column copies neither operand. Results
-appended through `Tile::extend_ints` keep the column `Ints` while every value fits, so an operation
-whose results all fit writes machine integers again, and a cleared or new result column starts as
-`Ints`. `sum` adds a batch of `i64`s in `i128`, which overflows only past 2⁶⁴ rows, and its
-accumulator becomes `BigInts` only when the total leaves `i64`.
+An empty integer column starts in machine storage. Appending a value outside `i64` promotes the
+buffer. In-place row removal retains the allocation. A fresh selection chooses storage for the
+selected values, and clearing the column returns it to machine storage.
 
-A primitive's `Int` parameter reads either the `Int` itself or, for a `SaturatingInt` parameter, the
-argument clamped to `i64`, which is exact where the answer stops changing at some bound inside
-`i64`: a position clamped to a length, or a code checked against a range (`src/primitive.rs`).
+Arithmetic over machine views appends results with one overflow flag per invocation
+(`scalar_ops::flagged`). On overflow the kernel truncates the tentative results and
+`IntColumn::calculate` runs the exact kernel into the promoted column. An exact kernel borrows its
+operands. Mixed-representation results keep machine storage where all new values fit. Powers with
+base −1, 0 or 1 fit at every nonnegative exponent.
+
+Grouped aggregates borrow each group's range of the shared column. A sum of machine integers
+accumulates that range in `i128` and adds the batch total to the group's accumulator. An integer
+primitive reads the exact argument and checks or clamps it against the bounds of its own operation.
+
+A `UInt` key lies between 0 and 2⁶⁴ − 1. A guard with no upper bound admits keys through
+that maximum. A finite run retains its explicit endpoint so the dispatcher can cut it into
+packages. A tail strictly beyond the maximum holds no keys.
 
 ### Sum compilation
 

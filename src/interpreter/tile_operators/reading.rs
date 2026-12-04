@@ -431,7 +431,7 @@ impl TileProducer for ReadingsProducer {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .at(self.reader, Vec::new(), &[]);
-            let mut output = Tile::Scalar(ColumnValue::Ints(vec![reading]));
+            let mut output = Tile::Scalar(ColumnValue::ints(vec![reading]));
             output.remove_guarded(self.obsolete_guard().clone());
             return output;
         };
@@ -475,7 +475,7 @@ impl TileProducer for ReadingsProducer {
             readings.len(),
             "each value of the input stands at one position"
         );
-        *slot = Tile::Scalar(ColumnValue::Ints(readings));
+        *slot = Tile::Scalar(ColumnValue::ints(readings));
         output.remove_guarded(self.obsolete_guard().clone());
         output
     }

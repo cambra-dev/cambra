@@ -12,12 +12,12 @@ ci_fmt() {
 # targets regardless. That extra target-checking is why `ci_fast` drops
 # `--all-targets` for the local iteration loop (it is kept here so the full gate
 # still lints test code).
-ci_clippy() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --all-targets -- -D warnings; }
+ci_clippy() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --all-targets -- -D warnings; }
 # Same lint, in release. The debug checks never compile the test target in
 # release, so a `#[cfg(debug_assertions)]`-gated item referenced by ungated code
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
-ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
+ci_clippy_release() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
 # The library with `test-helpers` on, and the differential oracle, the one target that turns
 # it on. The passes above compile the library without features, as a consumer builds it, and
 # under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
@@ -42,7 +42,7 @@ ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test
 # `--no-fail-fast` because the suite is many binaries: without it the first failing binary
 # ends the run and the rest never execute, so a red run reports the failure it found plus
 # an unknown number it did not look for.
-ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
+ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
 # The suite with `debug_assertions` off, which no other gate runs: `ci_test`
 # runs it on, and `ci_clippy_release` lints that configuration without running
 # it. A check compiled out here and nowhere else makes two compilers, and the
@@ -51,7 +51,7 @@ ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambr
 # there, and a debug-only path that mints a `NodeId` shifts every id after it.
 # Behavior that depends on *optimization* is out of scope: `profile.no-assertions`
 # keeps `dev`'s `opt-level`, and GitHub raises it for speed alone.
-ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
+ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
 # The formal model (`formal/`): building it is what elaborates every theorem,
 # evaluates every `#guard`, and checks every headline result's axiom list
 # (`CclFormal/Axioms.lean`) in the Lean development, and the differential tests
@@ -184,7 +184,7 @@ ci_vscode() {
 }
 ci_doc() {
   RUSTDOCFLAGS="-A warnings -D rustdoc::broken_intra_doc_links" \
-    cargo doc -p cambra -p chl-parser -p chl-interp -p cambra-lsp --no-deps
+    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --no-deps
 }
 # The frontend's correctness checks: typecheck and vitest. `ci_web` and
 # `ci_fast` both call this, so the fast tier's web coverage is a subset of the
@@ -346,7 +346,7 @@ ci_fast() {
   ci_fmt || failed=1
   # Lib+bins only (no --all-targets) — see the comment on `ci_clippy`.
   # shellcheck disable=SC2310
-  { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
+  { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
   # Before `ci_test`, so a missing solver reads as one line rather than as the
   # suite's failures.
   # shellcheck disable=SC2310

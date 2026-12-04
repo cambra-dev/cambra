@@ -1001,7 +1001,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 9, 2, 10]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 9, 2, 10]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -1016,8 +1016,8 @@ mod tests {
     /// The map `{1: 10, 2: 20}`, with its domain decided or not.
     fn collection(decided: bool) -> (Tile, Tiling) {
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             if decided {
                 Predicate::True
             } else {
@@ -1154,7 +1154,7 @@ mod tests {
     fn an_undecided_key_in_a_flat_stream_leaves_only_its_row_open() {
         let keys = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 9]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 9]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1182,14 +1182,14 @@ mod tests {
             fields: HashMap::from([
                 (
                     tuple_field(0),
-                    Tile::Scalar(ColumnValue::Ints(vec![2, second_key])),
+                    Tile::Scalar(ColumnValue::ints(vec![2, second_key])),
                 ),
                 (
                     tuple_field(1),
                     Tile::grouped(
                         vec![0, 2],
-                        Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1])),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                        Tile::Scalar(ColumnValue::ints(vec![1, 2, 1])),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                         if complete {
                             Predicate::True
                         } else {
@@ -1268,7 +1268,7 @@ mod tests {
             );
             assert_eq!(
                 scalar_tile_to_column_value(out.deepest_values().clone()),
-                Tile::Scalar(ColumnValue::Ints(vec![value])),
+                Tile::Scalar(ColumnValue::ints(vec![value])),
             );
             lookup.release(guard);
         }
@@ -1289,7 +1289,7 @@ mod tests {
         );
         assert_eq!(
             scalar_tile_to_column_value(out.deepest_values().clone()),
-            Tile::Scalar(ColumnValue::Ints(vec![20, 30]))
+            Tile::Scalar(ColumnValue::ints(vec![20, 30]))
         );
     }
 
@@ -1305,7 +1305,7 @@ mod tests {
         );
         assert_eq!(
             scalar_tile_to_column_value(out.deepest_values().clone()),
-            Tile::Scalar(ColumnValue::Ints(vec![20]))
+            Tile::Scalar(ColumnValue::ints(vec![20]))
         );
         let Tile::DataFunction {
             domain_predicate, ..
@@ -1326,7 +1326,7 @@ mod tests {
         );
         assert_eq!(
             scalar_tile_to_column_value(output.deepest_values().clone()),
-            Tile::Scalar(ColumnValue::Ints(vec![20]))
+            Tile::Scalar(ColumnValue::ints(vec![20]))
         );
         assert!(output.is_terminal());
     }
@@ -1336,11 +1336,11 @@ mod tests {
     #[test]
     fn an_outermost_collection_valued_read_is_cut_to_the_projection() {
         let collection = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -1349,7 +1349,7 @@ mod tests {
         );
         let tile = Tile::Record {
             fields: HashMap::from([
-                (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (tuple_field(0), Tile::Scalar(ColumnValue::ints(vec![1]))),
                 (tuple_field(1), collection),
             ]),
             absent: HashMap::new(),
@@ -1375,7 +1375,7 @@ mod tests {
             panic!("the answer is the collection at the key: {out:?}")
         };
         assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![0])));
-        assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![10])));
+        assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![10])));
     }
 
     /// Three rows, each reading a key in its own collection whose values are `(key, group)`
@@ -1390,7 +1390,7 @@ mod tests {
         let groups = Tile::grouped(
             vec![0, 1, 3, 4],
             Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 0, 0])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 7, 8, 9]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6, 7, 8, 9]))),
             Predicate::True.beneath(&[Value::UInt(0), Value::int(2)], 0),
             BitSet::new(),
         );
@@ -1398,7 +1398,7 @@ mod tests {
             fields: HashMap::from([
                 (
                     tuple_field(0),
-                    Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 1])),
+                    Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 1])),
                 ),
                 (tuple_field(1), groups),
             ]),
@@ -1408,13 +1408,13 @@ mod tests {
             fields: HashMap::from([
                 (
                     tuple_field(0),
-                    Tile::Scalar(ColumnValue::Ints(vec![2, 1, 1])),
+                    Tile::Scalar(ColumnValue::ints(vec![2, 1, 1])),
                 ),
                 (
                     tuple_field(1),
                     Tile::grouped(
                         vec![0, 2, 3],
-                        Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 1])),
+                        Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 1])),
                         Box::new(entries),
                         Predicate::exactly(&[Value::UInt(1), Value::int(1)]),
                         BitSet::new(),
@@ -1472,7 +1472,7 @@ mod tests {
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![2, 1, 1]))
+            Tile::Scalar(ColumnValue::ints(vec![2, 1, 1]))
         );
         let group = &fields[&tuple_field(1)];
         let Tile::DataFunction {
@@ -1489,7 +1489,7 @@ mod tests {
         assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 0])));
         assert_eq!(
             **codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![6, 7, 8, 9]))
+            Tile::Scalar(ColumnValue::ints(vec![6, 7, 8, 9]))
         );
         let at = |row: u64, key: u64| {
             domain_predicate.contains_path(&[Value::UInt(row), Value::UInt(key)])
@@ -1610,7 +1610,7 @@ mod projection_tests {
         let (key_stream, key_pulls, _) = ProjectionSpy::new(
             Tile::data_function(
                 Tile::from_uints((0..ROWS).collect()),
-                Box::new(Tile::Scalar(ColumnValue::Ints(keys))),
+                Box::new(Tile::Scalar(ColumnValue::ints(keys))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -1619,8 +1619,8 @@ mod projection_tests {
         let collection_tiling = Tiling::data_function(int(), Tiling::cells(int()));
         let (collection, collection_pulls, _) = ProjectionSpy::new(
             Tile::data_function(
-                Tile::Scalar(ColumnValue::Ints(vec![0, 2, 4, 6])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 102, 104, 106]))),
+                Tile::Scalar(ColumnValue::ints(vec![0, 2, 4, 6])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 102, 104, 106]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -1741,15 +1741,15 @@ mod projection_tests {
             source: ProducerSource::Split {
                 collection: Box::new(TestTileProducer::new(
                     Tile::data_function(
-                        Tile::Scalar(ColumnValue::Ints(vec![1])),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                        Tile::Scalar(ColumnValue::ints(vec![1])),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
                         Predicate::True,
                         BitSet::new(),
                     ),
                     Tiling::data_function(int(), Tiling::cells(int())),
                 )),
                 keys: Box::new(TestTileProducer::new(
-                    Tile::Scalar(ColumnValue::Ints(vec![1])),
+                    Tile::Scalar(ColumnValue::ints(vec![1])),
                     Tiling::cells(int()),
                 )),
             },

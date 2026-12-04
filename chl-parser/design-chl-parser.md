@@ -61,6 +61,10 @@ nest. Tests include `block_right_hand_side_opens_a_level_of_its_own`,
 `the_chain_column_is_fixed_by_its_first_line` and
 `a_match_right_hand_side_closes_its_level_unpinned`.
 
+An integer token holds the exact value in the same `Int` type used by CCL and the runtime
+(`chl-int/src/lib.rs`). A value that fits in `i64` is stored inline. Tokenization, the AST
+and lowering share the heap value for a larger literal.
+
 A string literal ends at its closing quote on the same line. A backtick is immediately followed
 by an identifier. `raw_tokens` runs Logos and these two checks once for both `tokenize` and
 `highlight`.

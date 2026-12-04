@@ -231,11 +231,11 @@ fn test_comp_with_record_body() {
     let tile = sort_function_by_domain(run_pipeline("[(n=x, doubled=x * 2) for x in [1, 2, 3]]"));
     assert_eq!(
         extract_record_field(tile.clone(), "n"),
-        Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+        Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
     );
     assert_eq!(
         extract_record_field(tile, "doubled"),
-        Tile::Scalar(ColumnValue::Ints(vec![2, 4, 6])),
+        Tile::Scalar(ColumnValue::ints(vec![2, 4, 6])),
     );
 }
 
@@ -301,7 +301,13 @@ fn test_join_with_record_body() {
     let Tile::Scalar(ColumnValue::Ints(b_vals)) = extract_record_field(tile, "b") else {
         panic!("expected Ints for field b")
     };
-    let mut pairs: Vec<(i64, i64)> = a_vals.into_iter().zip(b_vals).collect();
+    let mut pairs: Vec<(i64, i64)> = a_vals
+        .as_small()
+        .unwrap()
+        .iter()
+        .copied()
+        .zip(b_vals.as_small().unwrap().iter().copied())
+        .collect();
     pairs.sort();
     let (sorted_a, sorted_b): (Vec<i64>, Vec<i64>) = pairs.into_iter().unzip();
     assert_eq!(sorted_a, vec![1, 2]);
@@ -318,11 +324,11 @@ fn test_hash_join_record_body() {
     // matched pairs: (2,2) and (3,3)
     assert_eq!(
         extract_record_field(tile.clone(), "left"),
-        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+        Tile::Scalar(ColumnValue::ints(vec![2, 3]))
     );
     assert_eq!(
         extract_record_field(tile, "right"),
-        Tile::Scalar(ColumnValue::Ints(vec![2, 3]))
+        Tile::Scalar(ColumnValue::ints(vec![2, 3]))
     );
 }
 
@@ -535,13 +541,13 @@ fn test_list_of_records_holding_collections() {
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::record(
                 [
-                    ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 3]))),
+                    ("a".into(), Tile::Scalar(ColumnValue::ints(vec![1, 3]))),
                     (
                         "b".into(),
                         Tile::grouped(
                             vec![0, 2],
                             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 4, 5]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 4, 5]))),
                             Predicate::False,
                             BitSet::new(),
                         ),
@@ -611,12 +617,12 @@ fn test_a_filtered_component_keeps_the_domain_it_binds() {
         "r = (n=1, xs=[y for y in [1, 2, 3] if y > 2]); r",
         Tile::record(
             [
-                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                ("n".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
                 (
                     "xs".into(),
                     Tile::data_function(
                         Tile::Scalar(ColumnValue::UInts(vec![2])),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![3]))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![3]))),
                         Predicate::True,
                         BitSet::new(),
                     ),
@@ -738,5 +744,5 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
     let Tile::DataFunction { codomain, .. } = tile else {
         panic!("expected request-keyed output")
     };
-    assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(expected)));
+    assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(expected)));
 }

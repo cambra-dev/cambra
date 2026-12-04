@@ -344,10 +344,25 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
                             )
                         }
                         Tile::Scalar(ColumnValue::Ints(v)) => {
-                            converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
-                        }
-                        Tile::Scalar(ColumnValue::BigInts(v)) => {
-                            converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
+                            use crate::interpreter::IntView;
+                            use crate::view::View;
+                            match v.view() {
+                                IntView::Small(View::Slice(values)) => converse_group_by_key(
+                                    values,
+                                    &codomain,
+                                    &domain,
+                                    domain_predicate,
+                                    &deleted,
+                                ),
+                                IntView::Exact(View::Slice(values)) => converse_group_by_key(
+                                    values,
+                                    &codomain,
+                                    &domain,
+                                    domain_predicate,
+                                    &deleted,
+                                ),
+                                _ => unreachable!("an owned integer column lends a slice"),
+                            }
                         }
                         Tile::Scalar(ColumnValue::UInts(v)) => {
                             converse_group_by_key(v, &codomain, &domain, domain_predicate, &deleted)
@@ -2516,7 +2531,7 @@ mod tests {
     fn restrict_states_the_keys_it_rejects_complete() {
         let int = || Extent::Base(BaseType::Int);
         let predicate = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::Scalar(ColumnValue::Bools(vec![true, false]))),
             Predicate::False,
             BitSet::new(),
@@ -3203,8 +3218,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let input_at = |keys: Vec<i64>, values: Vec<i64>| {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::Ints(keys)),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Tile::Scalar(ColumnValue::ints(keys)),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 Predicate::False,
                 BitSet::new(),
             )
@@ -3236,7 +3251,7 @@ mod tests {
         };
         assert_eq!(
             domain.as_ref(),
-            &Tile::Scalar(ColumnValue::Ints(vec![20])),
+            &Tile::Scalar(ColumnValue::ints(vec![20])),
             "{out:?}"
         );
         // A repeated release reclaims row 1 discovered by the later read, leaving group 20 live.
@@ -3253,11 +3268,11 @@ mod tests {
     /// Rows `1 ↦ [0 ↦ 10, 1 ↦ 10, 2 ↦ 20]` and `2 ↦ [0 ↦ 10]`, both complete, over `Int`s.
     fn two_rows() -> (Tile, Tiling) {
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 10, 20, 10]))),
+                Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 0])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 10, 20, 10]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3296,11 +3311,11 @@ mod tests {
     pub(super) fn growing_rows(row_1: &[i64], row_2: &[i64]) -> Tile {
         let keys = (0..row_1.len()).chain(0..row_2.len()).map(|key| key as i64);
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, row_1.len()],
-                Tile::Scalar(ColumnValue::Ints(keys.collect())),
-                Box::new(Tile::Scalar(ColumnValue::Ints(
+                Tile::Scalar(ColumnValue::ints(keys.collect())),
+                Box::new(Tile::Scalar(ColumnValue::ints(
                     row_1.iter().chain(row_2).copied().collect(),
                 ))),
                 Predicate::False,
@@ -3344,7 +3359,7 @@ mod tests {
         };
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2])))
         );
         let Tile::DataFunction {
             row_starts,
@@ -3357,7 +3372,7 @@ mod tests {
         assert_eq!(*row_starts, vec![0, 3]);
         assert_eq!(
             **values,
-            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0])),
+            Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 0])),
             "{out:?}"
         );
     }
@@ -3380,7 +3395,7 @@ mod tests {
         assert_eq!(out.paths_at(CurryLevel::new(1)), vec![path.to_vec()]);
         assert_eq!(
             out.deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![0])),
+            &Tile::Scalar(ColumnValue::ints(vec![0])),
             "{out:?}"
         );
     }
@@ -3529,11 +3544,11 @@ mod tests {
     fn a_nested_converse_inverts_each_row_on_its_own() {
         let input_tiling = Tiling::data_function(Extent::Base(BaseType::Int), one_level_tiling());
         let input_tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 3],
-                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 10, 20, 10]))),
+                Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 0])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 10, 20, 10]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3582,8 +3597,8 @@ mod tests {
     #[test]
     fn converse_producer_basic_grouping() {
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 10]))),
+            Tile::Scalar(ColumnValue::ints(vec![0, 1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 10]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3601,7 +3616,7 @@ mod tests {
         // Two distinct codomain values: 10 and 20.
         assert_eq!(
             domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20])))
         );
         let Tile::DataFunction {
             row_starts,
@@ -3617,7 +3632,7 @@ mod tests {
         // The inner level is sorted by codomain key: [0, 2] for key 10, then [1] for 20.
         assert_eq!(
             *inner_keys,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 2, 1])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 2, 1])))
         );
         assert_eq!(domain_predicate, Predicate::True);
         assert!(
@@ -3630,8 +3645,8 @@ mod tests {
     #[test]
     fn converse_producer_single_entry_no_deleted() {
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![42])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            Tile::Scalar(ColumnValue::ints(vec![42])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3658,8 +3673,8 @@ mod tests {
         let mut input_deleted = BitSet::new();
         input_deleted.insert(0); // row 0 is logically removed
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![0, 1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![20, 10, 20]))),
             Predicate::True,
             input_deleted,
         );
@@ -3680,7 +3695,7 @@ mod tests {
         // Output position 1 holds original row 0, which was deleted.
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 0, 2])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 0, 2])))
         );
         let mut expected = BitSet::new();
         expected.insert(1);
@@ -3698,8 +3713,8 @@ mod tests {
         input_deleted.insert(1);
         input_deleted.insert(3);
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 3])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 10, 20, 10]))),
+            Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![30, 10, 20, 10]))),
             Predicate::True,
             input_deleted,
         );
@@ -3728,7 +3743,7 @@ mod tests {
     fn product_per_row_takes_each_row_s_own_domain() {
         let outer = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 200]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3742,7 +3757,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::from_uints(vec![0, 1, 0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8, 9, 10, 11]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3795,7 +3810,7 @@ mod tests {
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 200, 200, 200])),
+            Tile::Scalar(ColumnValue::ints(vec![100, 100, 200, 200, 200])),
             "each row's value repeats across its own group"
         );
         assert_eq!(
@@ -3812,7 +3827,7 @@ mod tests {
     fn product_per_row_values_pairs_each_row_with_its_own_values() {
         let outer = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 200]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3825,7 +3840,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::from_uints(vec![0, 1, 0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8, 9, 10, 11]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3874,11 +3889,11 @@ mod tests {
         };
         assert_eq!(
             fields[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![100, 100, 200, 200, 200]))
+            Tile::Scalar(ColumnValue::ints(vec![100, 100, 200, 200, 200]))
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9, 10, 11]))
+            Tile::Scalar(ColumnValue::ints(vec![7, 8, 9, 10, 11]))
         );
     }
 
@@ -3891,7 +3906,7 @@ mod tests {
         let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3902,7 +3917,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3960,7 +3975,7 @@ mod tests {
         );
         let outer = single(
             single(
-                single(Tile::Scalar(ColumnValue::Ints(vec![100])), Predicate::True),
+                single(Tile::Scalar(ColumnValue::ints(vec![100])), Predicate::True),
                 Predicate::False,
             ),
             Predicate::True,
@@ -3975,7 +3990,7 @@ mod tests {
         let inner = single(
             single(
                 single(
-                    single(Tile::Scalar(ColumnValue::Ints(vec![7])), Predicate::True),
+                    single(Tile::Scalar(ColumnValue::ints(vec![7])), Predicate::True),
                     Predicate::True,
                 ),
                 Predicate::True,
@@ -4017,7 +4032,7 @@ mod tests {
         let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -4028,7 +4043,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -4079,7 +4094,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1]))),
                 Predicate::point(Value::UInt(0)),
                 BitSet::new(),
             )),
@@ -4098,7 +4113,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(vec![0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -4140,7 +4155,7 @@ mod tests {
         let outer_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
         let outer = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -4151,7 +4166,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                 Predicate::qualified(
                     Predicate::point(Value::UInt(0)),
                     Predicate::point(Value::UInt(0)),
@@ -4724,11 +4739,11 @@ mod map_domain_projection_tests {
     /// are the groups, which the projection names, and the inner values become the inner keys.
     fn members_of_groups() -> (MapDomainProducer, GuardLog) {
         let groups = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 7, 8]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6, 7, 8]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -4772,7 +4787,7 @@ mod map_domain_projection_tests {
         };
         assert_eq!(
             *domain,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3])))
         );
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -4853,7 +4868,7 @@ mod uncurry_projection_tests {
         let leaves = Tile::grouped(
             vec![0, 2],
             Tile::Scalar(ColumnValue::UInts(vec![5, 6, 5, 6])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -5001,11 +5016,11 @@ mod uncurry_projection_tests {
     /// The grouping [`paired_groups`] pairs, with its tiling and the tiling of the pairs.
     fn groups() -> (Tile, Tiling, Tiling) {
         let groups = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20, 40]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 30, 20, 40]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -5225,11 +5240,11 @@ mod uncurry_projection_tests {
         use crate::interpreter::tile_operators::Constant;
         let (spied, _) = paired_groups();
         let groups = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 2, 1, 3])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 30, 20, 40]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 30, 20, 40]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -5318,7 +5333,7 @@ mod product_projection_tests {
             Box::new(Tile::grouped(
                 starts,
                 Tile::Scalar(ColumnValue::UInts(keys)),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -5362,7 +5377,7 @@ mod product_projection_tests {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let outer = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 200]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 200]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -5373,7 +5388,7 @@ mod product_projection_tests {
             Box::new(Tile::grouped(
                 vec![0, 2, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8, 9]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8, 9]))),
                 Predicate::qualified(point(0), Predicate::True)
                     .union(&Predicate::qualified(point(1), point(0)))
                     .union(&Predicate::qualified(point(2), Predicate::True)),
@@ -5418,7 +5433,7 @@ mod product_projection_tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::Scalar(ColumnValue::UInts(vec![0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                 Predicate::qualified(point(0), Predicate::True),
                 BitSet::new(),
             )),
@@ -5432,7 +5447,7 @@ mod product_projection_tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::Scalar(ColumnValue::UInts(vec![0])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -5512,7 +5527,7 @@ mod product_projection_tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -5654,7 +5669,7 @@ mod converse_projection_tests {
                 let end = row_starts.get(group + 1).copied().unwrap_or(members.len());
                 let mut held = members[row_starts[group]..end].to_vec();
                 held.sort_unstable();
-                (*key, held)
+                (key.to_i64().unwrap(), held)
             })
             .collect();
         groups.sort();
@@ -5721,7 +5736,7 @@ mod converse_projection_tests {
             Box::new(Tile::grouped(
                 vec![0, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 5, 7, 7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6, 5, 7, 7]))),
                 Predicate::True,
                 BitSet::new(),
             )),

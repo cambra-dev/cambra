@@ -15,7 +15,6 @@ use crate::ccl::{FieldKey, Label, TagMap, V_NONE, V_SOME};
 use crate::int::Int;
 use crate::primitive::{Primitive, ResultType, ScalarType, row};
 use crate::view::Iter;
-use itertools::Either;
 
 use super::{ColumnValue, ColumnView, Tile, UnionArm, tuple_field};
 
@@ -40,7 +39,7 @@ pub fn primitive_result_column(p: Primitive) -> Tile {
 /// The empty column of the base type `t`.
 fn base_column(t: ScalarType) -> Tile {
     match t {
-        ScalarType::Int => Tile::Scalar(ColumnValue::Ints(Vec::new())),
+        ScalarType::Int => Tile::Scalar(ColumnValue::ints(Vec::new())),
         ScalarType::Bool => Tile::Scalar(ColumnValue::Bools(Vec::new())),
         ScalarType::String => Tile::Scalar(ColumnValue::Strings(Vec::new())),
     }
@@ -55,22 +54,9 @@ fn strings<'a>(operand: &ColumnView<'a>) -> Iter<'a, SmolStr> {
     }
 }
 
-/// The values of an operand of type `Int`, as [`strings`] reads a `String` one: a machine
-/// integer made an [`Int`] without allocating, or a `BigInts` column's value shared.
-fn ints<'a>(operand: &ColumnView<'a>) -> impl Iterator<Item = Int> + 'a {
+fn ints<'a>(operand: &ColumnView<'a>) -> impl Iterator<Item = std::borrow::Cow<'a, Int>> + 'a {
     match operand {
-        ColumnView::Ints(values) => Either::Left(values.iter().map(|&n| Int::small(n))),
-        ColumnView::BigInts(values) => Either::Right(values.iter().cloned()),
-        other => panic!("an `Int` parameter reads a column of `Int`, got {other:?}"),
-    }
-}
-
-/// The values of an operand of the saturating kind, each clamped to `i64`
-/// ([`Int::saturating_i64`]): a machine integer is its own clamp.
-fn saturating_ints<'a>(operand: &ColumnView<'a>) -> impl Iterator<Item = i64> + 'a {
-    match operand {
-        ColumnView::Ints(values) => Either::Left(values.iter().copied()),
-        ColumnView::BigInts(values) => Either::Right(values.iter().map(Int::saturating_i64)),
+        ColumnView::Ints(values) => values.iter_ref(),
         other => panic!("an `Int` parameter reads a column of `Int`, got {other:?}"),
     }
 }
@@ -151,9 +137,6 @@ pub fn apply_primitive_views(p: Primitive, operands: &[ColumnView<'_>], out: &mu
         };
         (Int, $arg:ident) => {
             ints($arg)
-        };
-        (SaturatingInt, $arg:ident) => {
-            saturating_ints($arg)
         };
     }
     // An exact `Int` parameter's row function borrows the value.
@@ -265,7 +248,7 @@ mod tests {
             ),
             (
                 FieldKey::Name(V_SOME),
-                UnionArm::new(present, Tile::Scalar(ColumnValue::Ints(payloads))),
+                UnionArm::new(present, Tile::Scalar(ColumnValue::ints(payloads))),
             ),
         ]))
     }
@@ -326,7 +309,7 @@ mod tests {
     #[test]
     fn one_parameter_reads_its_column() {
         let out = apply_primitive_column(Primitive::StringLen, &strings(&["", "ab", "héllo"]));
-        assert_eq!(out, Tile::Scalar(ColumnValue::Ints(vec![0, 2, 5])));
+        assert_eq!(out, Tile::Scalar(ColumnValue::ints(vec![0, 2, 5])));
     }
 
     /// Several parameters read the fields of the tuple's record column, by position.
@@ -379,7 +362,7 @@ mod tests {
     fn an_option_of_a_string_is_a_union_column() {
         let out = apply_primitive_column(
             Primitive::StringFromCodePoint,
-            &Tile::Scalar(ColumnValue::Ints(vec![-1, 97, 0xd800, 0xe9])),
+            &Tile::Scalar(ColumnValue::ints(vec![-1, 97, 0xd800, 0xe9])),
         );
         let expected = Tile::Union(TagMap::from_arms(vec![
             (

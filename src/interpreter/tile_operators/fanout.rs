@@ -2055,8 +2055,10 @@ mod nested_projection_tests {
             let Tile::Scalar(ColumnValue::Ints(values)) = live.values_at(CurryLevel::new(2)) else {
                 panic!("ints beneath two levels: {live:?}")
             };
-            let mut cells: Vec<(Vec<Value>, i64)> =
-                paths.into_iter().zip(values.iter().copied()).collect();
+            let mut cells: Vec<(Vec<Value>, i64)> = paths
+                .into_iter()
+                .zip(values.as_small().unwrap().iter().copied())
+                .collect();
             cells.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("positions are ordered"));
             cells
         };
@@ -2085,7 +2087,7 @@ mod nested_projection_tests {
         // 0 -> {0 -> {0 -> 7, 1 -> 8}}, 1 -> {}
         let leaves = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
             Predicate::True,
             Default::default(),
         );
@@ -2199,7 +2201,7 @@ mod nested_projection_tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 10, 11]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 10, 11]))),
                 Predicate::qualified(point(1), point(0).union(&point(1))),
                 BitSet::new(),
             )),
@@ -2998,7 +3000,7 @@ mod tests {
         // The input decided positions 0 through 4, which the first reader then released.
         let decided = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts((0..=4).collect())),
-            Box::new(Tile::Scalar(ColumnValue::Ints((0..=4).collect()))),
+            Box::new(Tile::Scalar(ColumnValue::ints((0..=4).collect()))),
             Predicate::at_or_below(Value::UInt(4)),
             BitSet::new(),
         );
@@ -3112,7 +3114,7 @@ mod tests {
         );
         let tile = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -3450,7 +3452,7 @@ mod tests {
     fn one_row(key: u64, value: i64) -> Tile {
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![key])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![value]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![value]))),
             Predicate::at_or_below(Value::UInt(key)),
             BitSet::new(),
         )
@@ -3501,7 +3503,7 @@ mod tests {
     fn memo_holds_one_value_across_repeated_pulls() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (upstream, _released) =
-            QuietSpy::new(Tile::Scalar(ColumnValue::Ints(vec![-5])), tiling.clone());
+            QuietSpy::new(Tile::Scalar(ColumnValue::ints(vec![-5])), tiling.clone());
         let mut memo = MemoProducer::new(
             ProducerBase::unowned(MemoProducer::alloc_id(), &tiling),
             Box::new(upstream),
@@ -3513,7 +3515,7 @@ mod tests {
             let tile = memo.get(tiling.universal_guard());
             assert_eq!(
                 tile,
-                Tile::Scalar(ColumnValue::Ints(vec![-5])),
+                Tile::Scalar(ColumnValue::ints(vec![-5])),
                 "pull {pull}: the cache holds the one drained value, not one copy per pull"
             );
         }
@@ -3994,11 +3996,11 @@ mod projection_tests {
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("a"),
-                    Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+                    Tile::Scalar(ColumnValue::ints(vec![1, 2])),
                 ),
                 (
                     SmolStr::new("b"),
-                    Tile::Scalar(ColumnValue::Ints(vec![3, 4])),
+                    Tile::Scalar(ColumnValue::ints(vec![3, 4])),
                 ),
             ]))),
             Predicate::True,
@@ -4588,7 +4590,7 @@ mod consuming_tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -4644,8 +4646,8 @@ mod consuming_tests {
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Record {
                 fields: HashMap::from([
-                    ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
-                    ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+                    ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+                    ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![3, 4]))),
                 ]),
                 absent: Default::default(),
             }),
@@ -5003,7 +5005,7 @@ mod cycle_tests {
     }
 
     fn int(value: i64) -> Tile {
-        Tile::Scalar(ColumnValue::Ints(vec![value]))
+        Tile::Scalar(ColumnValue::ints(vec![value]))
     }
 
     /// What a test shares with a [`StoreDouble`]: the recurrence slot it reads, the consumer

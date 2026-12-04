@@ -2127,8 +2127,9 @@ The expression encoder accepts integer and boolean literals, scalar variables an
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a
 literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes as
 `𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, and `Bool`; every one of the three
-integer types encodes as SMT `Int`, and unsigned sorts add range constraints. A named string sort
-does not provide string-literal or concatenation encoding. Other function applications, nonlinear
+integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and
+`0 ≤ x < n` for `UIntRange(n)`. A named string sort does not provide string-literal or
+concatenation encoding. Other function applications, nonlinear
 multiplication, floor division, and exponentiation are outside this fragment.
 
 A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks

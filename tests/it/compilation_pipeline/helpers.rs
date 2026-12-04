@@ -292,7 +292,7 @@ pub fn compile_panic(code: &str) -> String {
 pub(crate) fn make_int_list(v: &[i64]) -> Tile {
     Tile::data_function(
         Tile::uints_from_rows(0..v.len()),
-        Box::new(Tile::Scalar(ColumnValue::Ints(v.into()))),
+        Box::new(Tile::Scalar(ColumnValue::ints(v.into()))),
         Predicate::True,
         BitSet::new(),
     )

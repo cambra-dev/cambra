@@ -613,7 +613,7 @@ each level's statement and states a path once, at the outermost level that settl
 (`Tile::merge`). An aggregate and a map-aggregate fold each package under their accumulator's lock,
 an accumulator that holds a collection included. A final-value extraction keeps the row at the
 greatest key whatever order its packages merge in. A sum folds its packages in any order: `Int`
-addition is exact (`src/int.rs`), so a sum is the same in every order. A breaker that requires
+addition is exact (`chl-int/src/lib.rs`), so a sum is the same in every order. A breaker that requires
 ordered input (`requires_ordered_input`), as a store does, and its producing dependencies preserve
 input order: the planner orders every pipeline such a breaker reads
 (`order_inputs_of_ordered_breakers`). So do a loop's store pipeline and every pipeline it reads,

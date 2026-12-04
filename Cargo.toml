@@ -1,5 +1,5 @@
 [workspace]
-# The root package plus the CHL parser and the differential interpreter. The
+# The root package, CHL front end, shared integer type and differential interpreter. The
 # inspector's Rust half is `src/inspector_server`, a module of this crate;
 # `web/` is its TypeScript frontend, a JS project with no Cargo manifest.
 # The root package is edition 2024, whose default resolver is 3, but a workspace
@@ -9,9 +9,9 @@
 # unification arrived in 2 and is unchanged in 3, so no gate depends on this
 # setting.
 resolver = "3"
-members = ["chl-parser", "chl-interp", "cambra-lsp"]
+members = ["chl-int", "chl-parser", "chl-interp", "cambra-lsp"]
 # A bare `cargo test` or `cargo clippy` at the root covers every member.
-default-members = [".", "chl-parser", "chl-interp", "cambra-lsp"]
+default-members = [".", "chl-int", "chl-parser", "chl-interp", "cambra-lsp"]
 
 [package]
 name = "cambra"
@@ -56,6 +56,7 @@ test-log = "0.2.19"
 # CHL parser, its own crate so a consumer can depend on the front end alone.
 # See chl-parser/design-chl-parser.md.
 chl-parser = { path = "chl-parser" }
+chl-int = { path = "chl-int" }
 # The language server `--lsp` runs. See cambra-lsp/design-cambra-lsp.md.
 cambra-lsp = { path = "cambra-lsp" }
 ariadne = "0.4"
@@ -89,9 +90,6 @@ percent-encoding = "2.3"
 # `tungstenite`'s `sha1` already brings in.
 sha2 = "0.11"
 hmac = "0.13"
-num-bigint = "0.5"
-num-integer = "0.1"
-num-traits = "0.2"
 
 # Line tables only: backtraces, profilers and line breakpoints keep `file.rs:line`,
 # and a debugger loses variables, arguments and types. Full debug info is ~80% of

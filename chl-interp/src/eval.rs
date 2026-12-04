@@ -2929,7 +2929,7 @@ impl Interp {
 
     fn eval_expr(&mut self, e: &Spanned<Expr>) -> Result<Value, Error> {
         match &e.node {
-            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(i.clone())),
+            Expr::Lit(Lit::Int(i)) => Ok(Value::Int(BigInt::from(i))),
             Expr::Lit(Lit::String(s)) => Ok(Value::Str(s.to_string())),
             Expr::Lit(Lit::Bool(b)) => Ok(Value::Bool(*b)),
 

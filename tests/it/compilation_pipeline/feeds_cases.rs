@@ -917,7 +917,7 @@ fn borrowed_places_do_not_escape(#[case] code: &str, #[case] message: &str) {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::feed_list("x: Feed(_); x <<= [1,2,3]; x", make_int_list(&[1, 2, 3]))]
-#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(Tile::Scalar(ColumnValue::Units(1)), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))), Predicate::True, BitSet::new()))]
+#[case::a_scalar_feed("x: Feed(_); x << 1; x", Tile::data_function(Tile::Scalar(ColumnValue::Units(1)), Box::new(Tile::Scalar(ColumnValue::ints(vec![1]))), Predicate::True, BitSet::new()))]
 // An accumulator spelled like the tap its own loop's feed rides. The regression
 // these pin: a tap was named `to_<defer>_<n>`, which is a spelling user code can
 // write, and the tap and the accumulator share one decision record — so the
@@ -932,7 +932,7 @@ indoc::indoc! {r#"
     for l in [1, 2, 3]:
         to_o_0 := to_o_0 + l
         o << l * 100
-    to_o_0"#}, Tile::Scalar(ColumnValue::Ints(vec![6])))]
+    to_o_0"#}, Tile::Scalar(ColumnValue::ints(vec![6])))]
 // The same for a tap's `__fire` companion, which shares the record too.
 #[case::accumulator_spelled_like_its_taps_fire_gate(
 indoc::indoc! {r#"
@@ -942,7 +942,7 @@ indoc::indoc! {r#"
         to_o_0__fire := to_o_0__fire + l
         if l > 1:
             o << l * 100
-    to_o_0__fire"#}, Tile::Scalar(ColumnValue::Ints(vec![6])))]
+    to_o_0__fire"#}, Tile::Scalar(ColumnValue::ints(vec![6])))]
 #[case::feed_in_comprehension("x: Feed(_); [x << i for i in [1,2,3]]; x", make_int_list(&[1, 2, 3]))]
 #[case::feed_in_for_loop(
 indoc::indoc! {r#"
@@ -1020,7 +1020,7 @@ indoc::indoc! {r#"
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::Units(1)),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::scalar_and_loop_feeds(
 indoc::indoc! {r#"
     x: Feed(_)
@@ -1031,7 +1031,7 @@ indoc::indoc! {r#"
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1, 1, 1], vec![
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2]))
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 3]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 1, 2, 3]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 // Three feed sites: locks down N-ary union construction beyond N=2.
 #[case::three_feeds(
 indoc::indoc! {r#"
@@ -1044,7 +1044,7 @@ indoc::indoc! {r#"
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::Units(1)),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))), channel_predicate(&["x<<", "x<<#1", "x<<#2"]), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))), channel_predicate(&["x<<", "x<<#1", "x<<#2"]), BitSet::new()))]
 // Identical feed values still produce distinct variant tags.
 #[case::identical_feeds(
 indoc::indoc! {r#"
@@ -1055,7 +1055,7 @@ indoc::indoc! {r#"
     Tile::data_function(channel_union(&["x<<", "x<<#1"], &[0, 1], vec![
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::Units(1)),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 1]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 1]))), channel_predicate(&["x<<", "x<<#1"]), BitSet::new()))]
 #[case::feed_via_alias(
 indoc::indoc! {r#"
 
@@ -1097,7 +1097,7 @@ indoc::indoc! {r#"
     Tile::data_function(channel_union(&["o<<", "o<<#1"], &[0, 0, 0, 1, 1, 1], vec![
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 20, 40, 60]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 20, 40, 60]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
 )]
 // Borrowing writer that *feeds before it writes*: `o << c` precedes
 // `c += 1` in the writer body, inlined per iteration. The Feed-headed spliced
@@ -1261,7 +1261,7 @@ fn multi_arm_if_elif_feeds_fan_out() {
                     Tile::Scalar(ColumnValue::UInts(vec![1])),
                 ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 40]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 40]))),
             channel_predicate(&["d<<", "d<<#1"]),
             BitSet::new(),
         ),
@@ -1296,7 +1296,7 @@ fn if_else_both_feed_fan_out() {
                     Tile::Scalar(ColumnValue::UInts(vec![2, 3])),
                 ],
             ),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 100, 100]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 100, 100]))),
             channel_predicate(&["o<<", "o<<#1"]),
             BitSet::new(),
         ),
@@ -1431,7 +1431,7 @@ fn two_defers_fed_from_complementary_match_arms(
         &code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1465,7 +1465,7 @@ fn two_defers_fed_from_complementary_if_arms(
         &code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1503,7 +1503,7 @@ fn a_default_arm_feeds_its_own_defer(
         &code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(domain.to_vec())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(codomain.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(codomain.to_vec()))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -2167,7 +2167,7 @@ o
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -3626,7 +3626,7 @@ fn refined_read_fed_through_a_feed_parameter(#[case] def: &str) {
         "#}
         .replace("CALL", call),
     );
-    check_tile(&program, Tile::Scalar(ColumnValue::Ints(vec![6])))
+    check_tile(&program, Tile::Scalar(ColumnValue::ints(vec![6])))
 }
 
 #[test]

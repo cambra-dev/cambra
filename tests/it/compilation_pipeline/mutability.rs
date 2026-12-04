@@ -23,7 +23,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
             x += i
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![6]))
+    Tile::Scalar(ColumnValue::ints(vec![6]))
 )]
 // A mutable variable seeded from a **computed** expression rather than a literal.
 //
@@ -41,7 +41,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
             x += i
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![6]))
+    Tile::Scalar(ColumnValue::ints(vec![6]))
 )]
 // The same seed with **no writes at all**. The join has one member, so the mutable variable
 // keeps its seed's refinement — and that is correct, since it really does hold that
@@ -52,7 +52,7 @@ use super::helpers::*;
         r = (a=7, b=9)
         x := r.a
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![7]))
+    Tile::Scalar(ColumnValue::ints(vec![7]))
 )]
 // A mutable variable whose only write goes **through a `Mut` parameter**. The write is not
 // lexically visible at `x`, so the join needs the call itself to contribute: passing a
@@ -73,7 +73,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
           fw(&x)
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![3]))
+    Tile::Scalar(ColumnValue::ints(vec![3]))
 )]
 // The same contribution at an argument position that is **not the first**. A call is
 // curried, and `apply` types each application as a fresh variable, so the type of the
@@ -90,7 +90,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
           fw(2, &x)
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![6]))
+    Tile::Scalar(ColumnValue::ints(vec![6]))
 )]
 // Two mutable variables in one call: every argument position is walked, not just one.
 #[case(
@@ -105,8 +105,8 @@ use super::helpers::*;
           fw(&x, &y)
         (x, y)"#},
     Tile::record(HashMap::from([
-        ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![3]))),
-        ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![6]))),
+        ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![3]))),
+        ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![6]))),
     ]))
 )]
 // A mutable variable reaching its writer through *two* calls. The inner call's contribution is
@@ -123,7 +123,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
           outer(7, &x)
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![3]))
+    Tile::Scalar(ColumnValue::ints(vec![3]))
 )]
 // The `:=` operator marks mutability syntactically — a bare `x := 0` induction
 // accumulator (no `Mut(…)` annotation) written with `x := x + i`.
@@ -134,7 +134,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
             x := x + i
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![6]))
+    Tile::Scalar(ColumnValue::ints(vec![6]))
 )]
 // The accumulator's value type can be spelled concretely: `Mut(Int)`
 // annotates the binding at `Int` (checked against init and updates).
@@ -145,7 +145,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
             x += i
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![6]))
+    Tile::Scalar(ColumnValue::ints(vec![6]))
 )]
 #[case(
     indoc::indoc! {r#"
@@ -154,7 +154,7 @@ use super::helpers::*;
         for i in []:
             x += 1
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![0]))
+    Tile::Scalar(ColumnValue::ints(vec![0]))
 )]
 #[case(
     indoc::indoc! {r#"
@@ -163,7 +163,7 @@ use super::helpers::*;
         for i in [1, 2, 3]:
             x := x + i + 1
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![9]))
+    Tile::Scalar(ColumnValue::ints(vec![9]))
 )]
 #[case(
     indoc::indoc! {r#"
@@ -198,7 +198,7 @@ use super::helpers::*;
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
         ]),
-        Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 3, 6, 10, 15]))),
+        Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 3, 6, 10, 15]))),
         channel_predicate(&["o<<", "o<<#1", "o<<#2"]),
         BitSet::new(),
     ))]
@@ -214,7 +214,7 @@ use super::helpers::*;
             y = x + 1
             x := y * 2
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![14]))
+    Tile::Scalar(ColumnValue::ints(vec![14]))
 )]
 // As above, but `y` depends on `i` so the source list survives.  This
 // gives a Compose `[1,2,3] ≫ (let y = … in (y, 2) ▷ mul)` — the let is
@@ -229,7 +229,7 @@ use super::helpers::*;
             y = x + i
             x := y * 2
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![22]))
+    Tile::Scalar(ColumnValue::ints(vec![22]))
 )]
 #[case(
     indoc::indoc! {r#"
@@ -241,9 +241,9 @@ use super::helpers::*;
             x := x * i
         (x, y, x + y)"#},
     Tile::record(HashMap::from([
-        ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![6]))),
-        ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![6]))),
-        ("_2".into(), Tile::Scalar(ColumnValue::Ints(vec![12]))),
+        ("_0".into(), Tile::Scalar(ColumnValue::ints(vec![6]))),
+        ("_1".into(), Tile::Scalar(ColumnValue::ints(vec![6]))),
+        ("_2".into(), Tile::Scalar(ColumnValue::ints(vec![12]))),
     ]))
 )]
 // Multi-accumulator mutation loop combined with a feed.  Per-iter values:
@@ -302,7 +302,7 @@ use super::helpers::*;
     Tile::data_function(channel_union(&["o<<", "o<<#1"], &[0, 0, 0, 1, 1, 1], vec![
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 3, 6, 101, 103, 106]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 3, 6, 101, 103, 106]))), channel_predicate(&["o<<", "o<<#1"]), BitSet::new())
 )]
 // Feeds in every part of the loop body: a pre-loop feed, an in-loop
 // pre-mutation feed (which sees the previous-iteration accumulator
@@ -326,7 +326,7 @@ use super::helpers::*;
                 Tile::Scalar(ColumnValue::Units(1)),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0, 1, 3, 10, 30, 60]))), channel_predicate(&["o<<", "o<<#1", "o<<#2"]), BitSet::new())
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 0, 1, 3, 10, 30, 60]))), channel_predicate(&["o<<", "o<<#1", "o<<#2"]), BitSet::new())
 )]
 // Borrowed `Mut` param, driven by a loop: `bump(c)` writes its
 // borrowed mutable variable on each iteration. `bump(cnt)` inlines to `MutWrite(cnt,
@@ -341,7 +341,7 @@ use super::helpers::*;
         for x in [1, 2, 3]:
             bump(&cnt)
         cnt"#},
-    Tile::Scalar(ColumnValue::Ints(vec![3]))
+    Tile::Scalar(ColumnValue::ints(vec![3]))
 )]
 // The same borrowing writer applied once, outside any loop: the inlined
 // `MutWrite(cnt, cnt + 1)` normalizes to a shadowing `let`, so `cnt` reads 1.
@@ -353,7 +353,7 @@ use super::helpers::*;
         cnt: Mut(Int) := 0
         bump(&cnt)
         cnt"#},
-    Tile::Scalar(ColumnValue::Ints(vec![1]))
+    Tile::Scalar(ColumnValue::ints(vec![1]))
 )]
 // Two independent mutation loops of *different* domain lengths, both read in
 // one trailing expression. `a` accumulates over [0,1] (→ 2), `b` over [0,2]
@@ -370,7 +370,7 @@ use super::helpers::*;
         for x in [1, 2, 3]:
             b += 1
         a * 1000 + b"#},
-    Tile::Scalar(ColumnValue::Ints(vec![2103]))
+    Tile::Scalar(ColumnValue::ints(vec![2103]))
 )]
 // As above, but the longer loop reads the shorter loop's final mutable-variable value:
 // `b += a` broadcasts `a` (= 2) across [0,2]: 100 → 102 → 104 → 106.
@@ -386,7 +386,7 @@ use super::helpers::*;
         for x in [1, 2, 3]:
             b += a
         a * 1000 + b"#},
-    Tile::Scalar(ColumnValue::Ints(vec![2106]))
+    Tile::Scalar(ColumnValue::ints(vec![2106]))
 )]
 // A borrowing writer whose body is *two* statements, applied once outside a
 // loop. Inlining splices `ExprStmt(ExprStmt(cnt := cnt+1, cnt := cnt+2), cnt)`;
@@ -400,7 +400,7 @@ use super::helpers::*;
         cnt: Mut(Int) := 0
         bump2(&cnt)
         cnt"#},
-    Tile::Scalar(ColumnValue::Ints(vec![3]))
+    Tile::Scalar(ColumnValue::ints(vec![3]))
 )]
 // A borrowing writer applied in *value* position (`y = bump(cnt)`). Inlining
 // binds `y` to a bare `MutWrite`; flat-spine normalization hoists the write onto
@@ -413,7 +413,7 @@ use super::helpers::*;
         cnt: Mut(Int) := 0
         y = bump(&cnt)
         cnt"#},
-    Tile::Scalar(ColumnValue::Ints(vec![1]))
+    Tile::Scalar(ColumnValue::ints(vec![1]))
 )]
 // A top-level mutable write followed by a read: the terminal-write path shadows
 // `cnt` so the read observes the advanced value.
@@ -423,7 +423,7 @@ use super::helpers::*;
         cnt := 0
         cnt += 1
         cnt"#},
-    Tile::Scalar(ColumnValue::Ints(vec![1]))
+    Tile::Scalar(ColumnValue::ints(vec![1]))
 )]
 // I1(b): a non-`Mut` annotated local (`y: Int = …`) inside a mutation-loop
 // body lowers as an ordinary per-iteration annotated `let`, not rejected.
@@ -436,7 +436,7 @@ use super::helpers::*;
             y: Int = i * 2
             acc += y
         acc"#},
-    Tile::Scalar(ColumnValue::Ints(vec![12]))
+    Tile::Scalar(ColumnValue::ints(vec![12]))
 )]
 // A nested loop's accumulator is carried through both levels, so the overwrite reads what
 // the position before it left whichever level that position sat at: 0 →11→32→44→66.
@@ -448,7 +448,7 @@ use super::helpers::*;
             for j in [10, 20]:
                 x := x + i + j
         x"#},
-    Tile::Scalar(ColumnValue::Ints(vec![66]))
+    Tile::Scalar(ColumnValue::ints(vec![66]))
 )]
 // A **conditional feed** riding an accumulator loop: the `o << i` fires only on
 // the guard's route, so the tap stream carries just the fired positions (loop
@@ -466,7 +466,7 @@ use super::helpers::*;
             if i > 15:
                 o << i
         o"#},
-    Tile::data_function(Tile::from_uints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 30]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![1, 2]), Box::new(Tile::Scalar(ColumnValue::ints(vec![20, 30]))), Predicate::True, BitSet::new())
 )]
 // A **conditional write** with an unconditional feed after it: `cnt` increments
 // only when `i > 15`, and `o << cnt` fires every position. The feed after the `if`
@@ -482,7 +482,7 @@ use super::helpers::*;
                 cnt := cnt + 1
             o << cnt
         o"#},
-    Tile::data_function(Tile::from_uints(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![0, 1, 2]), Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 2]))), Predicate::True, BitSet::new())
 )]
 // A full `if/else` write with a trailing feed: each position takes exactly one
 // arm (`i < 2` → `x += i`, else `x += 100`) and feeds the merged `x` on the loop
@@ -499,7 +499,7 @@ use super::helpers::*;
                 x := x + 100
             o << x
         o"#},
-    Tile::data_function(Tile::from_uints(vec![0, 1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 101, 201]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::from_uints(vec![0, 1, 2, 3]), Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 101, 201]))), Predicate::True, BitSet::new())
 )]
 // A `mut` accumulator over a **filtered** source. `restrict` keeps an element at
 // its original position, so `kept`'s domain is the subset `{1, 2}` of the
@@ -514,7 +514,7 @@ use super::helpers::*;
         for l in kept:
             n := n + 1
         n"#},
-    Tile::Scalar(ColumnValue::Ints(vec![2]))
+    Tile::Scalar(ColumnValue::ints(vec![2]))
 )]
 // The same source un-bound, so planning materializes the filter at the loop's own
 // iteration site rather than at a `let`.
@@ -524,7 +524,7 @@ use super::helpers::*;
         for l in [x for x in [1, 2, 3] if x > 1]:
             n := n + 1
         n"#},
-    Tile::Scalar(ColumnValue::Ints(vec![2]))
+    Tile::Scalar(ColumnValue::ints(vec![2]))
 )]
 // A filter with an **interior** gap that keeps position 0: the domain is
 // `{0, 2, 4}`, so the driver's next position is neither its predecessor's
@@ -536,7 +536,7 @@ use super::helpers::*;
         for l in kept:
             n := n + l
         n"#},
-    Tile::Scalar(ColumnValue::Ints(vec![9]))
+    Tile::Scalar(ColumnValue::ints(vec![9]))
 )]
 // A filter that keeps nothing: the loop runs zero iterations over a non-empty
 // extent and the read falls back to the seed. Distinct from an empty extent —
@@ -550,7 +550,7 @@ use super::helpers::*;
         for l in kept:
             n := n + 1
         n"#},
-    Tile::Scalar(ColumnValue::Ints(vec![0]))
+    Tile::Scalar(ColumnValue::ints(vec![0]))
 )]
 // A feed inside a filtered loop: the tap fires once per *iterated* position, so
 // its stream is keyed by the source's positions (2, 3, 4) rather than by a count
@@ -564,7 +564,7 @@ use super::helpers::*;
             n := n + l
             o << n
         o"#},
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 7, 12]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![2, 3, 4])), Box::new(Tile::Scalar(ColumnValue::ints(vec![3, 7, 12]))), Predicate::True, BitSet::new())
 )]
 // The same nest with a feed after the write. A `<<` appends at the site it is written, so
 // the channel is keyed by the **position pair** the nest names — one value per innermost
@@ -584,7 +584,7 @@ use super::helpers::*;
             ("_0".into(), Tile::from_uints(vec![0, 0, 1, 1])),
             ("_1".into(), Tile::from_uints(vec![0, 1, 0, 1])),
         ])),
-        Box::new(Tile::Scalar(ColumnValue::Ints(vec![11, 32, 44, 66]))),
+        Box::new(Tile::Scalar(ColumnValue::ints(vec![11, 32, 44, 66]))),
         Predicate::Record(HashMap::from([
             ("_0".into(), Predicate::True),
             ("_1".into(), Predicate::True),
@@ -1291,7 +1291,7 @@ fn a_refinement_may_depend_on_a_read(#[case] code: &str, #[case] expected: Vec<i
         code,
         Tile::data_function(
             Tile::uints_from_rows(0..expected.len()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(expected))),
+            Box::new(Tile::Scalar(ColumnValue::ints(expected))),
             Predicate::True,
             BitSet::new(),
         ),

@@ -4031,7 +4031,7 @@ mod tests {
             target.node
         );
         assert!(
-            matches!(value.node, Expr::Lit(Lit::Int(ref n)) if *n == 2.into()),
+            matches!(value.node, Expr::Lit(Lit::Int(ref n)) if *n == 2),
             "and the value is what follows `<<`, got {:?}",
             value.node
         );
@@ -5719,7 +5719,7 @@ mod tests {
                 assert_eq!(tag.as_str(), "some");
                 match payload.expect("payload") {
                     VariantPayload::Term(p) => {
-                        assert!(matches!(p.node, Expr::Lit(Lit::Int(ref n)) if *n == 1.into()))
+                        assert!(matches!(p.node, Expr::Lit(Lit::Int(ref n)) if *n == 1))
                     }
                     other => panic!("expected a term payload, got {other:?}"),
                 }

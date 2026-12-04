@@ -2,6 +2,7 @@
 
 pub mod ccl;
 pub mod cli;
+mod constant_eval;
 // The parser is its own crate; re-exported so `cambra::chl_parser` and
 // `crate::chl_parser` name it.
 pub use chl_parser;

@@ -269,7 +269,7 @@ fn an_empty_map_is_a_typed_empty_tile() {
             m"#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::Strings(vec![])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -792,6 +792,14 @@ fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
     diff(int_to_uint(3), int_to_uint(5))
 "}, -2)]
 #[case::per_element("sum([int_to_uint(x) - int_to_uint(10) for x in [1, 2, 3]])", -24)]
+#[case::largest_uint_round_trip(
+    "int_to_uint(18446744073709551615) - int_to_uint(0)",
+    18446744073709551615
+)]
+#[case::addition_retains_uint(
+    "sum([(int_to_uint(x) + int_to_uint(2)) - int_to_uint(3) for x in [4, 5]])",
+    7
+)]
 fn a_uint_difference_is_an_int(#[case] code: &str, #[case] expected: i128) {
     check_scalar(code, Value::Int(Int::from(expected)));
 }
@@ -874,7 +882,7 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
     Tile::data_function(Tile::positional_union(&[0, 0, 0, 1, 1], vec![
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; x ++ x ++ x",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
@@ -882,7 +890,7 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; y = x ++ x ++ x; y",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
@@ -890,11 +898,11 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
 
-            ]), Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
-#[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::Ints(vec![3])))]
-#[case("sum([1 for y in [1] ++ [2]])", Tile::Scalar(ColumnValue::Ints(vec![2])))]
-#[case("sum([1 for y in [1] ++ [2] ++ [3]])", Tile::Scalar(ColumnValue::Ints(vec![3])))]
-#[case("sum([1] ++ [2] ++ [3])", Tile::Scalar(ColumnValue::Ints(vec![6])))]
+            ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
+#[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::ints(vec![3])))]
+#[case("sum([1 for y in [1] ++ [2]])", Tile::Scalar(ColumnValue::ints(vec![2])))]
+#[case("sum([1 for y in [1] ++ [2] ++ [3]])", Tile::Scalar(ColumnValue::ints(vec![3])))]
+#[case("sum([1] ++ [2] ++ [3])", Tile::Scalar(ColumnValue::ints(vec![6])))]
 fn test_unions(#[case] code: &str, #[case] expected: Tile) {
     let result = run_pipeline(code);
     assert_eq!(result, expected);

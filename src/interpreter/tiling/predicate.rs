@@ -775,7 +775,18 @@ impl Predicate {
             (s, _) if s.is_true() => true,
             // `a` covers `b` when `b ∖ a` is empty. `has_difference` stops at the first interval of
             // `b` that `a` does not cover and builds no set.
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => !b.has_difference(a),
+            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
+                !b.has_difference(a)
+                    || (a
+                        .intervals()
+                        .last()
+                        .and_then(|iv| iv.right())
+                        .is_some_and(|end| {
+                            !end.is_open() && matches!(end.value(), Value::UInt(u64::MAX))
+                        })
+                        && b.intervals().last().is_some_and(|iv| iv.right().is_none())
+                        && Predicate::intervals(b.difference(a)).is_false())
+            }
             // self subsumes a union iff it subsumes every arm.
             (_, Predicate::Or(arms)) => arms.iter().all(|a| self.subsumes(a)),
             (Predicate::Or(arms), _) => {
@@ -1399,8 +1410,15 @@ impl Predicate {
                     Predicate::False
                 }
             }
-            Tile::Scalar(ColumnValue::Ints(v)) => Predicate::intervals(single_interval_set(v)),
-            Tile::Scalar(ColumnValue::BigInts(v)) => Predicate::intervals(single_interval_set(v)),
+            Tile::Scalar(ColumnValue::Ints(v)) => Predicate::intervals(match v.view() {
+                crate::interpreter::IntView::Small(crate::view::View::Slice(values)) => {
+                    single_interval_set(values)
+                }
+                crate::interpreter::IntView::Exact(crate::view::View::Slice(values)) => {
+                    single_interval_set(values)
+                }
+                _ => unreachable!("an owned integer column lends a slice"),
+            }),
             Tile::Scalar(ColumnValue::UInts(v)) => Predicate::intervals(single_interval_set(v)),
             Tile::Scalar(ColumnValue::Bools(v)) => {
                 let mut vec = Vec::new();
@@ -1690,6 +1708,11 @@ fn normalize_and_join(set: IntervalSet<Value>) -> (Vec<Interval<Value>>, bool) {
     for next in set {
         let next = match (next.left(), next.right()) {
             (Some(left), None) => {
+                // An open tail beyond the last UInt contains no values. Retain other
+                // open-ended tails: unlike finite runs they need not enumerate positions.
+                if left.is_open() && matches!(left.value(), Value::UInt(u64::MAX)) {
+                    continue;
+                }
                 Interval::new_half_bounded(Side::Left, left.clone().normalized(Side::Left))
             }
             (None, Some(right)) => {
@@ -1754,11 +1777,8 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
             order.iter().map(|&row| values[row].clone()).collect()
         }
         Some(match column {
-            Tile::Scalar(ColumnValue::Ints(values)) => {
-                Tile::Scalar(ColumnValue::Ints(pick(values, order)))
-            }
-            Tile::Scalar(ColumnValue::BigInts(values)) => {
-                Tile::Scalar(ColumnValue::BigInts(pick(values, order)))
+            Tile::Scalar(ColumnValue::Ints(_)) => {
+                column.select_indices(order.iter().copied(), order.len())
             }
             Tile::Scalar(ColumnValue::UInts(values)) => {
                 Tile::Scalar(ColumnValue::UInts(pick(values, order)))
@@ -1812,12 +1832,18 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
         } if row_starts.len() == 1 && !codomain.is_data_function() => {
             let sorted = match (&*codomain, &*domain) {
                 (cod @ Tile::Scalar(_), Tile::Scalar(ColumnValue::Ints(dom))) => {
-                    sort_and_rebuild(dom.clone(), cod, domain_predicate.clone(), Tile::from_ints)
-                }
-                (cod @ Tile::Scalar(_), Tile::Scalar(ColumnValue::BigInts(dom))) => {
-                    sort_and_rebuild(dom.clone(), cod, domain_predicate.clone(), |v| {
-                        Tile::Scalar(ColumnValue::BigInts(v))
-                    })
+                    if let Some(small) = dom.as_small() {
+                        sort_and_rebuild(
+                            small.to_vec(),
+                            cod,
+                            domain_predicate.clone(),
+                            Tile::from_ints,
+                        )
+                    } else {
+                        sort_and_rebuild(dom.iter().collect(), cod, domain_predicate.clone(), |v| {
+                            Tile::Scalar(ColumnValue::from_int_values(v))
+                        })
+                    }
                 }
                 (cod @ Tile::Scalar(_), Tile::Scalar(ColumnValue::UInts(dom))) => {
                     sort_and_rebuild(dom.clone(), cod, domain_predicate.clone(), Tile::from_uints)
@@ -2566,14 +2592,14 @@ mod tests {
     #[test]
     fn from_column_value_empty_ints_is_false() {
         assert_eq!(
-            Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::False
         );
     }
 
     #[test]
     fn from_column_value_single_int() {
-        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![7])));
+        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![7])));
         let Predicate::Intervals(s) = p else {
             panic!("expected Intervals");
         };
@@ -2585,7 +2611,7 @@ mod tests {
 
     #[test]
     fn from_column_value_multiple_ints_contains_all() {
-        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1, 3, 5])));
+        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1, 3, 5])));
         let Predicate::Intervals(s) = p else {
             panic!("expected Intervals");
         };
@@ -3740,7 +3766,7 @@ mod tests {
     }
 
     fn int_intervals(values: &[i64]) -> Predicate {
-        Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(values.to_vec())))
+        Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(values.to_vec())))
     }
 
     fn uint_intervals(values: &[u64]) -> Predicate {
@@ -3767,6 +3793,23 @@ mod tests {
     #[test]
     fn applicable_at_or_below_int_to_int_extent() {
         assert!(Predicate::at_or_below(Value::int(5)).is_applicable_to(&int()));
+    }
+
+    #[test]
+    fn uint_guard_is_bounded_at_both_ends() {
+        let last = Value::UInt(u64::MAX);
+        let full = Predicate::at_or_below(last.clone());
+        assert!(Predicate::True.minus(&full).is_false());
+        assert!(full.subsumes(&Predicate::True));
+        let before_last = Value::UInt(u64::MAX - 1);
+        let rest = Predicate::True.minus(&Predicate::at_or_below(before_last.clone()));
+        assert!(rest.contains(&last));
+        assert!(!rest.contains(&before_last));
+        let point = Predicate::point(last);
+        assert!(rest.minus(&point).is_false());
+        assert!(point.minus(&rest).is_false());
+        assert!(rest.subsumes(&point));
+        assert!(point.subsumes(&rest));
     }
 
     #[test]
@@ -3929,7 +3972,7 @@ mod tests {
         // A column naming one tag and a statement over both combine without a tag-set match.
         let column = Predicate::from_column_value(&Tile::positional_union(
             &[0],
-            vec![Tile::Scalar(ColumnValue::Ints(vec![1]))],
+            vec![Tile::Scalar(ColumnValue::ints(vec![1]))],
         ));
         let statement = union_pred(int_intervals(&[1, 2]), Predicate::True);
         assert!(statement.subsumes(&column));
@@ -3968,7 +4011,7 @@ mod tests {
         let cv = Tile::positional_union(
             &[],
             vec![
-                Tile::Scalar(ColumnValue::Ints(vec![])),
+                Tile::Scalar(ColumnValue::ints(vec![])),
                 Tile::Scalar(ColumnValue::Bools(Vec::new())),
             ],
         );
@@ -3980,8 +4023,8 @@ mod tests {
         let cv = Tile::positional_union(
             &[0, 1, 0],
             vec![
-                Tile::Scalar(ColumnValue::Ints(vec![1, 3])),
-                Tile::Scalar(ColumnValue::Ints(vec![7])),
+                Tile::Scalar(ColumnValue::ints(vec![1, 3])),
+                Tile::Scalar(ColumnValue::ints(vec![7])),
             ],
         );
         let pred = Predicate::from_column_value(&cv);
@@ -4213,7 +4256,7 @@ mod tests {
         };
         let signed = |v: Vec<i64>| {
             assert_eq!(
-                Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(v.clone()))),
+                Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(v.clone()))),
                 vec_to_predicate(&v),
                 "{v:?}"
             );

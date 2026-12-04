@@ -1875,7 +1875,7 @@ mod tests {
             .close_on_reads(&mut compiled.dispatcher, request);
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (input, _, _) =
-            ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
+            ProjectionSpy::new(Tile::Scalar(ColumnValue::ints(vec![1])), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
         memo.base_mut().downstream = Some(Arc::new(OfferRows(
             induction(&compiled.scope).body_mut().offers.clone(),

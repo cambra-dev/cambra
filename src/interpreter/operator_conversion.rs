@@ -5949,7 +5949,7 @@ fn apply_binop(
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let record_extent = value_extent_at(input.tiling(), level);
-    let out_extent = binop_output_extent(&op);
+    let out_extent = binop_output_extent(op, &field_extent_of(&record_extent, &tuple_field(0))?);
     let fn_value = Value::ComputableFunction(FunctionDef::BinOp(op));
     let fn_extent = Extent::Function {
         domain: Box::new(record_extent),
@@ -7028,13 +7028,13 @@ mod variant_ctor_tests {
         let stream_tile = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::record(HashMap::from([
-                ("time".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                ("time".into(), Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
                     Tile::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
-                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                     )])),
                 ),
             ]))),
@@ -7069,9 +7069,9 @@ mod variant_ctor_tests {
         // payload (1, 2), so the outer element and the payload co-iterate by key.
         assert_eq!(
             fields["out_t"],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
-        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::ints(vec![1, 2])));
     }
 
     /// **In-lambda `VariantCtor` composes** — the writer-decision shape. A
@@ -7164,7 +7164,7 @@ mod variant_ctor_tests {
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: Tile::data_function(
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1]))),
                 Predicate::True,
                 BitSet::new(),
             ),

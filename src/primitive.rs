@@ -11,24 +11,14 @@
 //! [`crate::scalar_ops`] does, because the layering forbids `ccl` from depending on the
 //! interpreter.
 
+use crate::constant_eval::{ConstEvalError, MAX_FOLDED_BYTES, MAX_FOLDED_INT_BITS};
 use crate::int::Int;
 
 /// Each row names the compiler primitive, its CHL declaration, and its typed row function.
 /// Both the column kernel and constant evaluator derive their dispatch from this inventory.
 ///
-/// A parameter of CHL type `Int` reaches its row function in one of two ways, which the row
-/// names by the parameter's kind:
-///
-/// - `Int`: the row function reads the [`Int`] itself, at any size. Arithmetic on the integer
-///   reads it this way.
-/// - `SaturatingInt`: the row function reads an `i64`, the argument clamped to `i64`
-///   ([`Int::saturating_i64`]). The clamp is exact only where the row function answers the same
-///   at every value beyond some bound inside `i64`: a position clamped to a length, a code checked
-///   against a range, or a count sizing a result too large to hold either way.
-///   `saturating_parameters_answer_alike_beyond_i64` checks that claim for every such row.
-///
-/// Both kinds are `Int` in the CHL declaration, so lowering checks them alike.
-/// An `Int` result may be any value that converts into an [`Int`].
+/// An integer parameter reads the exact value. The row function owns conversions to a
+/// bounded domain.
 macro_rules! primitives {
     ($consumer:ident) => {
         $consumer! {
@@ -41,10 +31,10 @@ macro_rules! primitives {
             StringContains, "std::string", "contains", contains(s: String, part: String) -> Base(Bool);
             StringStartsWith, "std::string", "starts_with", starts_with(s: String, prefix: String) -> Base(Bool);
             StringEndsWith, "std::string", "ends_with", ends_with(s: String, suffix: String) -> Base(Bool);
-            StringSlice, "std::string", "slice", slice(s: String, start: SaturatingInt, end: SaturatingInt) -> Base(String);
+            StringSlice, "std::string", "slice", slice(s: String, start: Int, end: Int) -> Base(String);
             StringReplace, "std::string", "replace", replace(s: String, part: String, by: String) -> Base(String);
             StringCodePoint, "std::string", "code_point", code_point(s: String) -> Option(Int);
-            StringFromCodePoint, "std::string", "from_code_point", from_code_point(n: SaturatingInt) -> Option(String);
+            StringFromCodePoint, "std::string", "from_code_point", from_code_point(n: Int) -> Option(String);
             StringTrimStart, "std::string", "trim_start", trim_start(s: String) -> Base(String);
             StringTrimEnd, "std::string", "trim_end", trim_end(s: String) -> Base(String);
             StringIsDigit, "std::string", "is_digit", is_digit(s: String) -> Base(Bool);
@@ -52,7 +42,7 @@ macro_rules! primitives {
             StringIsSpace, "std::string", "is_space", is_space(s: String) -> Base(Bool);
             StringFind, "std::string", "find", find(s: String, part: String) -> Option(Int);
             StringCount, "std::string", "count", count(s: String, part: String) -> Base(Int);
-            StringRepeat, "std::string", "repeat", repeat(s: String, n: SaturatingInt) -> Base(String);
+            StringRepeat, "std::string", "repeat", repeat(s: String, n: Int) -> Base(String);
             StringRfind, "std::string", "rfind", rfind(s: String, part: String) -> Option(Int);
             StringIsUpper, "std::string", "is_upper", is_upper(s: String) -> Base(Bool);
             StringIsLower, "std::string", "is_lower", is_lower(s: String) -> Base(Bool);
@@ -119,25 +109,19 @@ pub(crate) enum ScalarResult {
 macro_rules! read_value {
     (String, $arg:ident) => {{
         let ScalarValue::String(s) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
         s.as_str()
     }};
     (Int, $arg:ident) => {{
         let ScalarValue::Int(n) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
         n
     }};
-    (SaturatingInt, $arg:ident) => {{
-        let ScalarValue::Int(n) = $arg else {
-            return None;
-        };
-        n.saturating_i64()
-    }};
     (Bool, $arg:ident) => {{
         let ScalarValue::Bool(b) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
         *b
     }};
@@ -149,27 +133,6 @@ macro_rules! result_value {
     };
     (Option, $ty:ident, $result:expr) => {
         ScalarResult::Option($result.map(|v| ScalarValue::$ty(v.into())))
-    };
-}
-
-/// Whether a parameter of kind `$kind` is clamped to `i64` before its row function reads it.
-#[cfg(test)]
-macro_rules! is_saturating {
-    (SaturatingInt) => {
-        true
-    };
-    ($kind:ident) => {
-        false
-    };
-}
-
-/// The base type of a parameter of kind `$kind`, as the CHL declaration states it.
-macro_rules! param_type {
-    (SaturatingInt) => {
-        ScalarType::Int
-    };
-    ($kind:ident) => {
-        ScalarType::$kind
     };
 }
 
@@ -195,28 +158,31 @@ macro_rules! define_primitives {
             pub fn signature(self) -> Signature {
                 match self {
                     $(Self::$variant => Signature {
-                        params: &[$(param_type!($ty),)*],
+                        params: &[$(ScalarType::$ty,)*],
                         result: ResultType::$kind(ScalarType::$result),
                     },)*
                 }
             }
 
-            /// Whether each parameter, in order, is a `SaturatingInt`.
-            #[cfg(test)]
-            pub(crate) fn saturating_params(self) -> &'static [bool] {
-                match self { $(Self::$variant => &[$(is_saturating!($ty),)*],)* }
-            }
-
-            /// Evaluate at link time, before the argument types are checked. A wrong argument
-            /// shape or an undefined result answers `None`.
-            pub(crate) fn evaluate(self, args: &[ScalarValue]) -> Option<ScalarResult> {
-                if !self.defined_at(args) { return None; }
-                Some(match self {
+            /// Evaluate at link time within the compile-time result cap.
+            pub(crate) fn evaluate(self, args: &[ScalarValue]) -> Result<ScalarResult, ConstEvalError> {
+                self.check_constant_args(args)?;
+                let result = match self {
                     $(Self::$variant => {
-                        let [$($arg),*] = args else { return None };
+                        let [$($arg),*] = args else { return Err(ConstEvalError::Undefined) };
                         result_value!($kind, $result, row::$func($(read_value!($ty, $arg)),*))
                     },)*
-                })
+                };
+                let value = match &result {
+                    ScalarResult::Base(value) => Some(value),
+                    ScalarResult::Option(value) => value.as_ref(),
+                };
+                ConstEvalError::check_size(match value {
+                    Some(ScalarValue::String(value)) => value.len() <= MAX_FOLDED_BYTES,
+                    Some(ScalarValue::Int(value)) => value.bits() <= MAX_FOLDED_INT_BITS,
+                    _ => true,
+                })?;
+                Ok(result)
             }
         }
     };
@@ -244,14 +210,24 @@ impl Primitive {
         self.signature().params.len()
     }
 
-    /// Exclude undefined computations before running a primitive at link time.
-    fn defined_at(self, args: &[ScalarValue]) -> bool {
+    /// Bound result growth before allocating when the output size can exceed the input sizes
+    /// by more than a constant factor.
+    fn check_constant_args(self, args: &[ScalarValue]) -> Result<(), ConstEvalError> {
+        use ScalarValue::{Int, String};
         match (self, args) {
-            (Self::StringRepeat, [ScalarValue::String(s), ScalarValue::Int(n)]) => {
-                row::repeat_fits(s, n.saturating_i64())
+            (Self::StringRepeat, [String(s), Int(n)]) => {
+                let count = row::repeat_count(s, n).ok_or(ConstEvalError::Undefined)?;
+                ConstEvalError::check_size(s.len() * count <= MAX_FOLDED_BYTES)
             }
-            (Self::MathMod, [ScalarValue::Int(_), ScalarValue::Int(b)]) => !b.is_zero(),
-            _ => true,
+            (Self::StringReplace, [String(s), String(part), String(by)]) => {
+                let matches = s.matches(part.as_str()).count();
+                let remaining = s.len() - matches * part.len();
+                ConstEvalError::check_size(
+                    remaining.saturating_add(matches.saturating_mul(by.len())) <= MAX_FOLDED_BYTES,
+                )
+            }
+            (Self::MathMod, [Int(_), Int(b)]) if b.is_zero() => Err(ConstEvalError::Undefined),
+            _ => Ok(()),
         }
     }
 }
@@ -428,28 +404,23 @@ pub mod row {
     ///
     /// Where the result would take more than `isize::MAX` bytes, the most a string holds. A
     /// smaller result that memory cannot hold fails as any other allocation does.
-    pub fn repeat(s: &str, n: i64) -> SmolStr {
-        if n <= 0 || s.is_empty() {
-            return SmolStr::default();
-        }
-        let fits = repeat_fits(s, n);
-        let n = usize::try_from(n).expect("a repeat count fits usize");
-        assert!(
-            fits,
-            "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
-            s.len()
-        );
-        SmolStr::from(s.repeat(n))
+    pub fn repeat(s: &str, n: &Int) -> SmolStr {
+        let count = repeat_count(s, n).unwrap_or_else(|| {
+            panic!(
+                "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
+                s.len()
+            )
+        });
+        SmolStr::from(s.repeat(count))
     }
 
-    /// Whether the repeated string fits the maximum string length.
-    pub(super) fn repeat_fits(s: &str, n: i64) -> bool {
-        n <= 0
-            || s.is_empty()
-            || usize::try_from(n)
-                .ok()
-                .and_then(|n| s.len().checked_mul(n))
-                .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+    /// A repeat count checked against the length of its result.
+    pub(super) fn repeat_count(s: &str, n: &Int) -> Option<usize> {
+        if n.is_zero() || n.is_negative() || s.is_empty() {
+            return Some(0);
+        }
+        let count = usize::try_from(n.to_u64()?).ok()?;
+        (count <= isize::MAX as usize / s.len()).then_some(count)
     }
 
     /// The Unicode scalar value of `s`'s one character, as Python's `ord(s)` answers it; `None`
@@ -466,8 +437,8 @@ pub mod row {
     /// `None` where `n` is no Unicode scalar value: negative, above U+10FFFF, or a surrogate,
     /// U+D800 through U+DFFF. Python's `chr` answers a surrogate too, but a string here holds
     /// scalar values only.
-    pub fn from_code_point(n: i64) -> Option<SmolStr> {
-        let c = char::from_u32(u32::try_from(n).ok()?)?;
+    pub fn from_code_point(n: &Int) -> Option<SmolStr> {
+        let c = char::from_u32(u32::try_from(n.to_u64()?).ok()?)?;
         Some(SmolStr::new(c.encode_utf8(&mut [0; 4])))
     }
 
@@ -504,7 +475,7 @@ pub mod row {
     /// `s[start:end]` takes them. A negative position counts back from the end, so `-1` is the
     /// last character. Each position is then clamped to `0` through the number of characters,
     /// and the result is empty where `end` is at or before `start`.
-    pub fn slice(s: &str, start: i64, end: i64) -> SmolStr {
+    pub fn slice(s: &str, start: &Int, end: &Int) -> SmolStr {
         let len = len(s);
         // A negative `position` plus a non-negative `len` cannot overflow.
         let index = |position: i64| {
@@ -515,7 +486,7 @@ pub mod row {
             };
             usize::try_from(from_start.clamp(0, len)).expect("a clamped position is non-negative")
         };
-        let (start, end) = (index(start), index(end));
+        let (start, end) = (index(start.saturating_i64()), index(end.saturating_i64()));
         if end <= start {
             return SmolStr::default();
         }
@@ -801,17 +772,20 @@ mod tests {
     /// positions into the string, as Python's `s[start:end]` does.
     #[test]
     fn a_slice_takes_positions_as_python_does() {
-        assert_eq!(slice("héllo", 1, 3), "él");
-        assert_eq!(slice("héllo", -2, 5), "lo");
-        assert_eq!(slice("héllo", 1, -1), "éll");
-        assert_eq!(slice("héllo", -4, -2), "él");
-        assert_eq!(slice("héllo", -1, 0), "");
-        assert_eq!(slice("héllo", -99, 2), "hé");
-        assert_eq!(slice("héllo", 3, 99), "lo");
-        assert_eq!(slice("héllo", 3, 3), "");
-        assert_eq!(slice("héllo", 4, 1), "");
-        assert_eq!(slice("héllo", i64::MIN, i64::MAX), "héllo");
-        assert_eq!(slice("", -1, 1), "");
+        assert_eq!(slice("héllo", &Int::from(1), &Int::from(3)), "él");
+        assert_eq!(slice("héllo", &Int::from(-2), &Int::from(5)), "lo");
+        assert_eq!(slice("héllo", &Int::from(1), &Int::from(-1)), "éll");
+        assert_eq!(slice("héllo", &Int::from(-4), &Int::from(-2)), "él");
+        assert_eq!(slice("héllo", &Int::from(-1), &Int::from(0)), "");
+        assert_eq!(slice("héllo", &Int::from(-99), &Int::from(2)), "hé");
+        assert_eq!(slice("héllo", &Int::from(3), &Int::from(99)), "lo");
+        assert_eq!(slice("héllo", &Int::from(3), &Int::from(3)), "");
+        assert_eq!(slice("héllo", &Int::from(4), &Int::from(1)), "");
+        assert_eq!(
+            slice("héllo", &Int::from(i64::MIN), &Int::from(i64::MAX)),
+            "héllo"
+        );
+        assert_eq!(slice("", &Int::from(-1), &Int::from(1)), "");
     }
 
     /// Occurrences are replaced left to right without overlap; the empty string occurs between
@@ -908,17 +882,17 @@ mod tests {
     /// A string repeats `n` times, and not at all for `n` at or below `0`.
     #[test]
     fn a_string_repeats() {
-        assert_eq!(repeat("ab", 3), "ababab");
-        assert_eq!(repeat("ab", 0), "");
-        assert_eq!(repeat("ab", -2), "");
-        assert_eq!(repeat("", i64::MAX), "");
+        assert_eq!(repeat("ab", &Int::from(3)), "ababab");
+        assert_eq!(repeat("ab", &Int::from(0)), "");
+        assert_eq!(repeat("ab", &Int::from(-2)), "");
+        assert_eq!(repeat("", &Int::from(i64::MAX)), "");
     }
 
     /// A result longer than any string refuses rather than wrapping its length.
     #[test]
     #[should_panic(expected = "exceeds the largest string")]
     fn a_repetition_longer_than_any_string_refuses() {
-        repeat("ab", i64::MAX);
+        repeat("ab", &Int::from(i64::MAX));
     }
 
     /// `code_point` reads one character's scalar value, and `from_code_point` writes it back.
@@ -930,11 +904,11 @@ mod tests {
         assert_eq!(code_point(""), None);
         assert_eq!(code_point("ab"), None);
         for n in [0, 65, 0xe9, 0xd7ff, 0xe000, 0x1f600, 0x10ffff] {
-            let s = from_code_point(n).expect("a scalar value");
+            let s = from_code_point(&Int::from(n)).expect("a scalar value");
             assert_eq!(code_point(&s), Some(n));
         }
         for n in [-1, 0xd800, 0xdfff, 0x110000, i64::MAX] {
-            assert_eq!(from_code_point(n), None, "{n:#x}");
+            assert_eq!(from_code_point(&Int::from(n)), None, "{n:#x}");
         }
     }
 
@@ -1042,93 +1016,42 @@ mod tests {
         assert_eq!(sha256_int("héllo"), 4343819824053979717);
     }
 
-    /// A `SaturatingInt` parameter answers alike at every value beyond some bound inside `i64`,
-    /// which is what makes clamping its argument to `i64` exact (the table's doc). Each such
-    /// parameter is evaluated at values from `2^40` out past `i64` on either side, with every
-    /// combination of samples for the other parameters, and answers one value per side.
-    ///
-    /// A positive count repeating a non-empty string is not evaluated: from `2^40` on, the
-    /// result is larger than any memory holds, at every such count alike, and building it is
-    /// what the evaluation would try.
     #[test]
-    fn saturating_parameters_answer_alike_beyond_i64() {
-        let two = Int::from(2);
-        let far_positive: Vec<Int> = [40, 62, 64, 100]
-            .map(|e| two.pow(&Int::from(e)))
-            .into_iter()
-            .chain([Int::from(i64::MAX)])
-            .collect();
-        let far_negative: Vec<Int> = far_positive
-            .iter()
-            .map(|v| -v)
-            .chain([Int::from(i64::MIN)])
-            .collect();
-        let samples = |t: &ScalarType| -> Vec<ScalarValue> {
-            match t {
-                ScalarType::Int => [-5, -1, 0, 1, 3, 50]
-                    .map(|n| ScalarValue::Int(Int::from(n)))
-                    .into(),
-                ScalarType::String => ["", "a", "héllo", "0123456789abcdef"]
-                    .map(|s| ScalarValue::String(s.into()))
-                    .into(),
-                ScalarType::Bool => vec![ScalarValue::Bool(false), ScalarValue::Bool(true)],
-            }
-        };
-        let mut checked = Vec::new();
-        for &p in Primitive::ALL {
-            let params = p.signature().params;
-            for (i, _) in p
-                .saturating_params()
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| **s)
-            {
-                let mut combos: Vec<Vec<ScalarValue>> = vec![Vec::new()];
-                for t in params {
-                    combos = combos
-                        .into_iter()
-                        .flat_map(|c| {
-                            samples(t).into_iter().map(move |v| {
-                                let mut c = c.clone();
-                                c.push(v);
-                                c
-                            })
-                        })
-                        .collect();
-                }
-                for combo in combos {
-                    for side in [&far_positive, &far_negative] {
-                        let unbuildable = p == Primitive::StringRepeat
-                            && side == &far_positive
-                            && combo[0] != ScalarValue::String("".into());
-                        if unbuildable {
-                            continue;
-                        }
-                        let answers: Vec<_> = side
-                            .iter()
-                            .map(|v| {
-                                let mut args = combo.clone();
-                                args[i] = ScalarValue::Int(v.clone());
-                                p.evaluate(&args)
-                            })
-                            .collect();
-                        assert!(
-                            answers.windows(2).all(|w| w[0] == w[1]),
-                            "{p:?} parameter {i} with {combo:?}: {answers:?}"
-                        );
-                    }
-                }
-                checked.push((p, i));
-            }
-        }
+    fn repeat_checks_exact_bounds_before_converting() {
+        let max = Int::from(isize::MAX as usize);
+        let over = &max + &Int::ONE;
+        assert_eq!(repeat_count("x", &max), Some(isize::MAX as usize));
+        assert_eq!(repeat_count("x", &over), None);
+        assert_eq!(repeat_count("", &over), Some(0));
+        assert_eq!(repeat_count("x", &-&over), Some(0));
         assert_eq!(
-            checked,
+            Primitive::StringRepeat
+                .evaluate(&[ScalarValue::String("x".into()), ScalarValue::Int(over),]),
+            Err(ConstEvalError::Undefined),
+        );
+    }
+
+    #[test]
+    fn constant_primitives_decline_results_over_the_size_limit() {
+        let exactly = MAX_FOLDED_BYTES;
+        let args = |n| {
             [
-                (Primitive::StringSlice, 1),
-                (Primitive::StringSlice, 2),
-                (Primitive::StringFromCodePoint, 0),
-                (Primitive::StringRepeat, 1),
+                ScalarValue::String("x".into()),
+                ScalarValue::Int(Int::from(n)),
             ]
+        };
+        assert!(Primitive::StringRepeat.evaluate(&args(exactly)).is_ok());
+        assert_eq!(
+            Primitive::StringRepeat.evaluate(&args(exactly + 1)),
+            Err(ConstEvalError::Budget),
+        );
+        assert_eq!(
+            Primitive::StringReplace.evaluate(&[
+                ScalarValue::String("xx".into()),
+                ScalarValue::String("x".into()),
+                ScalarValue::String("a".repeat(exactly).into()),
+            ]),
+            Err(ConstEvalError::Budget),
         );
     }
 

@@ -282,7 +282,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), &[at(1)]),
-            Tile::Scalar(ColumnValue::Ints(vec![31, 11]))
+            Tile::Scalar(ColumnValue::ints(vec![31, 11]))
         );
         let paths = [at(2), at(0)];
         let Tile::Record {
@@ -349,7 +349,7 @@ mod tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_fields(keys(), std::slice::from_ref(&inner)),
-            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 2]))
         );
         let Tile::Record { fields: both, .. } = source
             .read()
@@ -360,11 +360,11 @@ mod tests {
         };
         assert_eq!(
             both[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![4, 1]))
+            Tile::Scalar(ColumnValue::ints(vec![4, 1]))
         );
         assert_eq!(
             both[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![5, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 2]))
         );
 
         // The default, which a source without an override uses, moves the same leaves out of

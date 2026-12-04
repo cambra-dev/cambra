@@ -1527,7 +1527,7 @@ mod tests {
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
             Tile::from_uints(domain),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             Predicate::True,
             BitSet::new(),
         )
@@ -1554,7 +1554,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(keys),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::qualified(point(0), stated),
                     BitSet::new(),
                 )),
@@ -1613,7 +1613,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 2],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4]))),
                 Predicate::qualified(
                     Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
                     Predicate::True,
@@ -1763,7 +1763,7 @@ mod tests {
         };
         assert_eq!(
             **accumulator,
-            Tile::Scalar(ColumnValue::Ints(vec![(1..=count as i64).sum()]))
+            Tile::Scalar(ColumnValue::ints(vec![(1..=count as i64).sum()]))
         );
     }
 
@@ -1795,7 +1795,7 @@ mod tests {
         };
         assert_eq!(
             *accumulator,
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![30])))
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![30])))
         );
 
         producer.release(tiling.universal_guard());
@@ -1858,11 +1858,11 @@ mod tests {
         );
         // Keys 1 and 2, each with two values: 1 -> [10, 20], 2 -> [30, 40].
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 0, 1])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))),
+                Tile::Scalar(ColumnValue::ints(vec![0, 1, 0, 1])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -1941,11 +1941,11 @@ mod tests {
         );
         // Key 1 holds its whole group; key 2 has delivered the first of its two.
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::Scalar(ColumnValue::Ints(vec![0, 1, 0])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                Tile::Scalar(ColumnValue::ints(vec![0, 1, 0])),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -2008,7 +2008,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0, 2, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![100, 120, 110]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 120, 110]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -2037,7 +2037,7 @@ mod tests {
         };
         assert_eq!(
             **accumulator,
-            Tile::Scalar(ColumnValue::Ints(vec![330])),
+            Tile::Scalar(ColumnValue::ints(vec![330])),
             "each element counted once"
         );
     }
@@ -2121,7 +2121,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2188,7 +2188,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -2257,7 +2257,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::from_uints(vec![0, 1]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -2392,7 +2392,7 @@ mod aggregate_projection_tests {
         let (first, terminal) = total(consume_and_read());
         assert_eq!(
             first,
-            Tile::Scalar(ColumnValue::Ints(vec![1 + 2 + 3 + 4 + 6]))
+            Tile::Scalar(ColumnValue::ints(vec![1 + 2 + 3 + 4 + 6]))
         );
         assert_eq!(terminal, open());
 
@@ -2405,14 +2405,14 @@ mod aggregate_projection_tests {
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
             int_column(vec![1, 3, 5], Predicate::exactly(&[Value::UInt(5)]));
         let (partial, terminal) = total(consume_and_read());
-        assert_eq!(partial, Tile::Scalar(ColumnValue::Ints(vec![16 + 5])));
+        assert_eq!(partial, Tile::Scalar(ColumnValue::ints(vec![16 + 5])));
         assert_eq!(terminal, open());
 
         // Both arms have now decided every position, so the sum is final.
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
             int_column(vec![1, 3, 5, 7], Predicate::True);
         let (last, terminal) = total(consume_and_read());
-        assert_eq!(last, Tile::Scalar(ColumnValue::Ints(vec![(0..8).sum()])));
+        assert_eq!(last, Tile::Scalar(ColumnValue::ints(vec![(0..8).sum()])));
         assert_eq!(terminal, vec![true]);
     }
 
@@ -2432,7 +2432,7 @@ mod aggregate_projection_tests {
         else {
             panic!("an aggregation")
         };
-        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![10])));
+        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![10])));
         assert_eq!(terminal, vec![true]);
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
@@ -2477,7 +2477,7 @@ mod extract_aggregate_projection_tests {
         };
         let finished = Tile::Aggregation {
             kind: AggregateKind::Sum,
-            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
+            accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
             terminal: vec![true],
         };
         let (input, pulled, _) = ProjectionSpy::new(finished, in_tiling);
@@ -2499,7 +2499,7 @@ mod extract_aggregate_projection_tests {
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, whole);
         let tile = extract.get(extract.tiling().universal_guard());
-        assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![10])));
+        assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![10])));
         assert!(pulled.read().unwrap_or_else(PoisonError::into_inner)[0].is_universal());
     }
 
@@ -2556,7 +2556,7 @@ mod map_aggregate_nested_projection_tests {
                 Box::new(Tile::grouped(
                     vec![0, 2, 4, 6, 8, 10],
                     Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -2693,7 +2693,7 @@ mod map_aggregate_nested_projection_tests {
                     Box::new(Tile::grouped(
                         offsets(8),
                         positions(16),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(values.collect()))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(values.collect()))),
                         Predicate::True,
                         BitSet::new(),
                     )),
@@ -2804,7 +2804,7 @@ mod map_aggregate_projection_tests {
             Box::new(Tile::grouped(
                 vec![0, 2, 3, 5],
                 Tile::from_uints(vec![0, 1, 0, 0, 1, 0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4, 5, 6]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4, 5, 6]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2844,7 +2844,7 @@ mod map_aggregate_projection_tests {
             panic!("integer sums, got {accumulator:?}")
         };
         (0..domain.len())
-            .map(|i| (domain.index_at(i), sums[i]))
+            .map(|i| (domain.index_at(i), sums.as_small().unwrap()[i]))
             .collect()
     }
 
@@ -2876,12 +2876,12 @@ mod map_aggregate_projection_tests {
                         "history".into(),
                         Tile::data_function(
                             Tile::Scalar(ColumnValue::UInts(keys)),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(items))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(items))),
                             Predicate::False,
                             BitSet::new(),
                         ),
                     ),
-                    ("code".into(), Tile::Scalar(ColumnValue::Ints(code))),
+                    ("code".into(), Tile::Scalar(ColumnValue::ints(code))),
                 ]
                 .into(),
             );
@@ -2941,6 +2941,57 @@ mod map_aggregate_projection_tests {
             panic!("expected one Sole group")
         };
         assert_eq!(**accumulator, record(vec![0, 1], vec![10, 20], vec![42]));
+    }
+
+    #[test]
+    fn exact_integer_folds_allocate_in_proportion_to_group_count() {
+        use crate::int::Int;
+        use crate::it::alloc_probe::allocated_bytes;
+
+        let fold_bytes = |groups: usize, kind| {
+            let mut values = vec![Int::ONE; groups];
+            values[groups - 1] = Int::from(1_u64 << 63);
+            let input = Tile::data_function(
+                Tile::from_uints((0..groups as u64).collect()),
+                Box::new(Tile::grouped(
+                    (0..groups).collect(),
+                    Tile::from_uints(vec![0; groups]),
+                    Box::new(Tile::Scalar(ColumnValue::from_int_values(values))),
+                    Predicate::True,
+                    BitSet::new(),
+                )),
+                Predicate::True,
+                BitSet::new(),
+            );
+            let output = Tiling::data_function(
+                Extent::uint_range(groups as u64),
+                Tiling::Aggregation {
+                    kind,
+                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
+                },
+            );
+            let obsolete = output.empty_guard();
+            let mut state = MapAggregateState::new(kind);
+            let bytes = allocated_bytes(|| {
+                state.fold(&input, &output, &obsolete);
+            });
+            assert_eq!(state.accumulators.len(), groups);
+            assert_eq!(
+                state.accumulators[&vec![Value::UInt((groups - 1) as u64)]]
+                    .tile()
+                    .index_at(0),
+                Value::Int(Int::from(1_u64 << 63)),
+            );
+            bytes
+        };
+        for kind in [AggregateKind::Sum, AggregateKind::Min, AggregateKind::Max] {
+            let small = fold_bytes(64, kind);
+            let large = fold_bytes(512, kind);
+            assert!(
+                large < small * 16,
+                "{kind:?} allocated {small} and {large} bytes"
+            );
+        }
     }
 
     #[test]
@@ -3067,7 +3118,7 @@ mod map_aggregate_projection_tests {
                     Box::new(Tile::grouped(
                         starts,
                         Tile::Scalar(ColumnValue::UInts(keys)),
-                        Box::new(Tile::Scalar(ColumnValue::Ints(ints))),
+                        Box::new(Tile::Scalar(ColumnValue::ints(ints))),
                         Predicate::False,
                         BitSet::new(),
                     )),
@@ -3116,7 +3167,7 @@ mod map_aggregate_projection_tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::Scalar(ColumnValue::UInts(vec![0])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -3235,7 +3286,7 @@ mod map_extract_aggregate_projection_tests {
                 accumulator: Box::new(Tile::grouped(
                     vec![0, 2],
                     Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3, 4]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4]))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -3294,7 +3345,7 @@ mod map_extract_aggregate_projection_tests {
             Tile::from_uints(vec![0, 1, 2, 3]),
             Box::new(Tile::Aggregation {
                 kind: AggregateKind::Sum,
-                accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![3, 3, 9, 6]))),
+                accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![3, 3, 9, 6]))),
                 terminal: vec![true, true, false, true],
             }),
             // Groups 0 and 1 are stated settled. Group 3 is terminal but not yet stated.
@@ -3324,7 +3375,7 @@ mod map_extract_aggregate_projection_tests {
             panic!("integer sums, got {codomain:?}")
         };
         (0..domain.len())
-            .map(|i| (domain.index_at(i), sums[i]))
+            .map(|i| (domain.index_at(i), sums.as_small().unwrap()[i]))
             .collect()
     }
 
@@ -3447,7 +3498,7 @@ mod aggregate_consuming_tests {
         let Tile::Scalar(ColumnValue::Ints(sum)) = accumulator.as_ref() else {
             panic!("an integer sum, got {accumulator:?}")
         };
-        (sum[0], terminal[0])
+        (sum.as_small().unwrap()[0], terminal[0])
     }
 
     fn sum_of(keys: impl IntoIterator<Item = u64>) -> i64 {
@@ -3925,7 +3976,7 @@ mod aggregate_consuming_tests {
 
     fn scalar_of(tile: &Tile) -> Option<i64> {
         match tile {
-            Tile::Scalar(ColumnValue::Ints(values)) => values.first().copied(),
+            Tile::Scalar(ColumnValue::Ints(values)) => values.as_small().unwrap().first().copied(),
             other if other.is_empty() => None,
             other => panic!("an integer, got {other:?}"),
         }
@@ -4303,7 +4354,7 @@ mod map_aggregate_consuming_tests {
                 let Tile::Scalar(ColumnValue::Ints(sum)) = accumulator.tile() else {
                     panic!("a sum per group, got {:?}", accumulator.tile())
                 };
-                (key, sum[0])
+                (key, sum.as_small().unwrap()[0])
             })
             .collect()
     }
@@ -4336,7 +4387,7 @@ mod map_aggregate_consuming_tests {
                 let Value::UInt(key) = domain.index_at(row) else {
                     panic!("a group key, got {domain:?}")
                 };
-                (key, (sums[row], terminal[row]))
+                (key, (sums.as_small().unwrap()[row], terminal[row]))
             })
             .collect()
     }
