@@ -803,6 +803,11 @@ releases the entire union. In both cases the input owns the release record. A pu
 forwarding can still see the data until the input records the release. A pull started after
 the release returns omits it.
 
+`Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
+customer. It reports the input's released region in pair coordinates. A read of the whole
+customer therefore omits the released pair, and the same order key under another customer
+remains available.
+
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and
 `Tile::Record::absent` records its absence
