@@ -672,8 +672,8 @@ With more than one worker, two kinds of claimant share the dispatcher:
 
 A worker consumes, publishes and acknowledges its own claim, in that order:
 
-1. For a concurrent pipeline, the worker consumes under the shared breaker handle, and a memo
-   pushes the region its own consume newly completes:
+1. The worker calls the shared breaker's consume method. A memo pushes the region its own
+   consume newly completes.
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
    - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
@@ -693,11 +693,12 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    seen those paths in the cache. Two workers' deltas are disjoint because `Tile::append` returns
    only paths the cache had not stated complete; the dispatcher subtracts the region pushed so far
    from each push as well (`Pushes::push_region`).
-2. When another breaker needs a snapshot, the worker takes the breaker handle exclusively to run
-   `Pushes::push_final`. An ordered pipeline holds the handle exclusively through consume and
-   publication. A sink or a breaker that defers publication only consumes here.
-3. After the input release and with no breaker handle held, the worker lands the pushes and
-   acknowledges the package.
+2. A scalar aggregate or final-value extraction publishes when its consume makes the result
+   terminal. A map aggregate records newly complete groups under its state lock. Ordered
+   breakers can read their final guard after consuming because the dispatcher admits one of
+   their packages at a time.
+3. The worker lands the buffered pushes, restores any follower hold, and acknowledges the
+   package. Downstream reads and releases can run while other packages are still in flight.
 
 A finish is claimable only once every package is acknowledged, so no claimant holds the pipeline.
 The claimant releases a concurrently consumed input whole (`Breaker::finish_parallel_input`) and
@@ -749,14 +750,11 @@ first wake until it goes idle, including while it waits for a store unlock. A ba
 
 No two threads wait on each other through these rules:
 
-- A thread holding a breaker handle takes only the handles of pipelines that breaker's chain
-  reads, shared, and takes a store only with `try_write`.
-- No thread waits for a store's blocking `write` or in `Dispatcher::wait` while it holds a breaker
-  handle. Pushes land after the handle is released, in both package consumption and startup replay.
-- A landing reaches every consumer through `notifications::notify_shared`, which takes no lock. A
-  consumer takes only the lock on its own state and releases it before it notifies another, so a
-  landing holds at most one consumer's lock at a time. No consumer takes a breaker handle or a store
-  while it is notified.
+- Readers and workers call the same subscription through an `Arc`. Each operator synchronizes
+  access to its retained state. The worker leaves the breaker call before landing its buffered
+  pushes, including during startup replay.
+- A landing reaches consumers through `notifications::notify_shared`. A consumer releases its
+  own state lock before forwarding a notification.
 - A scope handler takes its schedule lock before its store and releases the store before queuing
   body packages. A writer validates commits under the shared store lock. A readiness check tries the
   schedule and store and reads the body’s dispatcher queues. Any claimant can run a transaction
@@ -764,10 +762,6 @@ No two threads wait on each other through these rules:
   store is busy it tries other pipelines.
   After the seed publishes, scope settlement admits pending writers and closes their request
   pipelines once their reads have finished.
-
-A wait for a handle is therefore a wait on a thread that holds a handle further upstream and waits
-for nothing but handles further upstream still. The pipelines form a DAG, since a loop's cycle runs
-through its store, so these waits end.
 
 ### Failure and pause
 

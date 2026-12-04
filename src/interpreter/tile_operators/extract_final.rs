@@ -151,11 +151,11 @@ pub(crate) fn extract_final_of(
     default: Option<Box<dyn TileProducer>>,
     tiling: &Tiling,
 ) -> crate::interpreter::dispatcher::BreakerHandle {
-    Arc::new(RwLock::new(ExtractFinalProducer::new(
+    Arc::new(ExtractFinalProducer::new(
         ProducerBase::unowned(ExtractFinalProducer::alloc_id(), tiling),
         source,
         default,
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -183,7 +183,7 @@ impl ExtractFinal {
     /// [`unplaced_producer`](Self::unplaced_producer) once it has consumed its source whole.
     fn consumed_whole(&self) -> ExtractFinalProducer {
         use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
-        let mut producer = self.unplaced_producer();
+        let producer = self.unplaced_producer();
         let whole = producer.source.tiling().universal_guard();
         producer.consume_in_pipeline(InputId::ONLY, whole);
         producer
@@ -289,14 +289,7 @@ impl TileProducer for ExtractFinalProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("source", &mut *self.source);
-        if let Some(default) = &mut self.default {
-            visit("default", &mut **default);
-        }
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -364,7 +357,7 @@ impl Breaker for ExtractFinalProducer {
     /// released whole, or the default it fell back to has not converged. A dispatcher issues no
     /// `consume_impl` after the finish, so nothing would read that default again, and pushing
     /// nothing would leave the reader with no value.
-    fn finish(&mut self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -382,42 +375,17 @@ impl Breaker for ExtractFinalProducer {
         Some(self)
     }
 
-    /// Merges the source rows it answers at `guard`, a guard of the source's tiling, keeps the
-    /// row at the greatest key, and releases the source at what the answer stated. Rows merge in
-    /// the order they arrive, so the last row is not the final one: the key says which is. Once
-    /// the source has been released whole the value is extracted, or the default read when the
-    /// source held nothing.
-    ///
-    /// The source is pulled with no lock held, so packages of disjoint keys pull at once. The
-    /// merge, the release and the extraction run under the state's lock, so the consume that
-    /// sees the source released whole has merged every row another consume released.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        debug_assert!(
-            guard.check_from(self.source.tiling()),
-            "{} consumes a guard of its source's tiling: {guard:?}",
-            self.name()
-        );
-        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
-            return;
-        }
-        let mut answered = self.source.get(guard);
-        let upstream_guard = answered.to_guard();
-        answered.compact();
-        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state_guard;
-        // A peer can extract the value and its reader can reclaim it during the pull.
-        // Completion survives that release even though the cached tile is gone.
-        if state.complete || self.obsolete_guard().is_universal() {
-            self.source.release(upstream_guard);
-            return;
-        }
-        state.merged.merge(answered);
-        self.keep_greatest_key(state);
-        self.source.release(upstream_guard);
-        self.extract_once_released(state);
+        self.consume_input(guard);
     }
 
-    fn finish_parallel_input(&mut self) {
+    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        if self.consume_input(guard) {
+            pushes.push_final(self);
+        }
+    }
+
+    fn finish_parallel_input(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if self.obsolete_guard().is_universal() || state.complete {
             return;
@@ -428,6 +396,42 @@ impl Breaker for ExtractFinalProducer {
 }
 
 impl ExtractFinalProducer {
+    /// Merges the source rows it answers at `guard`, a guard of the source's tiling, keeps the
+    /// row at the greatest key, and releases the source at what the answer stated. Rows merge in
+    /// the order they arrive, so the last row is not the final one: the key says which is. Once
+    /// the source has been released whole the value is extracted, or the default read when the
+    /// source held nothing.
+    ///
+    /// The source is pulled with no lock held, so packages of disjoint keys pull at once. The
+    /// merge, the release and the extraction run under the state's lock, so the consume that
+    /// sees the source released whole has merged every row another consume released.
+    fn consume_input(&self, guard: TileGuard) -> bool {
+        debug_assert!(
+            guard.check_from(self.source.tiling()),
+            "{} consumes a guard of its source's tiling: {guard:?}",
+            self.name()
+        );
+        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
+            return false;
+        }
+        let mut answered = self.source.get(guard);
+        let upstream_guard = answered.to_guard();
+        answered.compact();
+        let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state_guard;
+        // A peer can extract the value and its reader can reclaim it during the pull.
+        // Completion survives that release even though the cached tile is gone.
+        if state.complete || self.obsolete_guard().is_universal() {
+            self.source.release(upstream_guard);
+            return false;
+        }
+        state.merged.merge(answered);
+        self.keep_greatest_key(state);
+        self.source.release(upstream_guard);
+        self.extract_once_released(state);
+        state.complete
+    }
+
     /// Whether the value has been extracted.
     fn extracted(&self) -> bool {
         self.state
@@ -1325,7 +1329,7 @@ mod consuming_tests {
     #[test]
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
@@ -1378,7 +1382,7 @@ mod consuming_tests {
     fn finish_with_an_unconverged_default_panics() {
         let source = source([]);
         let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
-        let mut extract = final_over(&source, Some(Box::new(default)));
+        let extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         extract.finish(
@@ -1409,7 +1413,7 @@ mod consuming_tests {
     #[should_panic(expected = "declared total emitted no value")]
     fn an_empty_total_source_fails_loudly() {
         let source = source([]);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
     }
@@ -1485,7 +1489,7 @@ mod consuming_tests {
     #[test]
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
@@ -1514,7 +1518,7 @@ mod consuming_tests {
     #[test]
     fn a_consuming_extraction_pulled_before_its_first_consume_pulls_nothing() {
         let source = growing_source(0..4);
-        let mut extract = final_over(&source, None);
+        let extract = final_over(&source, None);
         extract.begin_run();
         assert_eq!(scalar_of(&extract.get(int().universal_guard())), None);
         assert!(
@@ -1545,7 +1549,7 @@ mod consuming_tests {
             let sut_source = growing_source(initial.iter().copied());
             Self {
                 sut: {
-                    let mut breaker = final_over(&sut_source, default_of(-1));
+                    let breaker = final_over(&sut_source, default_of(-1));
                     breaker.begin_run();
                     breaker
                 },

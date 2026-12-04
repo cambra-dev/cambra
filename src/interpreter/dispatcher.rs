@@ -65,12 +65,7 @@ pub struct WorkPackage {
 }
 
 impl WorkPackage {
-    fn consume<'b>(
-        &self,
-        breaker: &'b dyn Breaker,
-        input: InputId,
-        pushes: &mut Pushes<'_>,
-    ) -> Option<&'b dyn BreakingProducer> {
+    fn consume(&self, breaker: &dyn Breaker, input: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.guard.check_from(&breaker.input_tiling(input)),
             "pipeline {} consumes a guard of the tiling its breaker's input answers: {:?}",
@@ -346,6 +341,9 @@ impl Queue {
 /// What the dispatcher knows of one pipeline: where it sits in the graph and how it consumes.
 /// It is fixed before the dispatcher is shared, since the methods that set it take `&mut self`.
 struct PipelineInfo {
+    /// Subscription edges for a test that builds its plan from a table of shared breakers.
+    #[cfg(test)]
+    test_downstream: Option<SharedConsumer>,
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
     /// The pipelines that read it: the queues its finish closes, and the pipelines its pushes may
@@ -554,6 +552,8 @@ impl Dispatcher {
             .zip(readers)
             .enumerate()
             .map(|(pipeline, (reads, readers))| PipelineInfo {
+                #[cfg(test)]
+                test_downstream: None,
                 reads,
                 readers,
                 ordered: false,
@@ -652,6 +652,8 @@ impl Dispatcher {
         }
         self.states.push(PipelineState::new(reads.len()));
         self.infos.push(PipelineInfo {
+            #[cfg(test)]
+            test_downstream: None,
             reads,
             readers: Vec::new(),
             ordered: false,
@@ -1044,6 +1046,17 @@ impl Dispatcher {
             pipeline: pipeline.0,
             pending: Vec::new(),
             unspelled: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wire_for_test(&mut self, breakers: &[BreakerHandle]) {
+        use crate::interpreter::tile_operators::test_helpers::reader_entries;
+        assert_eq!(breakers.len(), self.infos.len());
+        for (info, breaker) in self.infos.iter_mut().zip(breakers) {
+            if !info.readers.is_empty() {
+                info.test_downstream = Some(reader_entries(breaker.tiling(), &info.readers));
+            }
         }
     }
 
@@ -1941,6 +1954,8 @@ impl Pushes<'_> {
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
         let to = breaker.base().downstream.clone();
+        #[cfg(test)]
+        let to = to.or_else(|| self.dispatcher.infos[self.pipeline].test_downstream.clone());
         self.dispatcher.ensure(to.is_some(), || {
             format!(
                 "{}, which pipeline {} reads, pushes to a consumer",
@@ -2672,11 +2687,8 @@ fn cuts_every(runs: Vec<(u128, u128)>, rows: u128) -> Vec<Value> {
     cuts
 }
 
-/// A shared handle on a pipeline's breaker. A reader's chain reads the breaker through another
-/// handle, so the driver borrows it for one call at a time.
-// shared-state-ok: the driver's handle on a breaker it calls, and in a test the handle a reader's
-// input reads the breaker through; no tile passes between operators through it.
-pub type BreakerHandle = Arc<RwLock<dyn BreakingProducer>>;
+/// One breaker subscription shared by the execution plan and its downstream readers.
+pub type BreakerHandle = Arc<dyn BreakingProducer>;
 
 /// What the workers did.
 #[cfg(test)]
@@ -2704,10 +2716,7 @@ pub(crate) enum Event {
 pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
     in_a_run(|| {
         for breaker in breakers {
-            breaker
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .begin_run();
+            breaker.begin_run();
         }
         assert_eq!(
             breakers.len(),
@@ -2765,7 +2774,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
 /// Evaluate a component query inside one dispatched unit command, for protocol fixtures.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn read_for_test<P: crate::interpreter::tile_operators::TileProducer + ?Sized>(
-    producer: &mut P,
+    producer: &P,
     guard: TileGuard,
 ) -> crate::interpreter::Tile {
     in_pipeline_for_test(|| producer.get(guard))
@@ -2790,20 +2799,18 @@ type Reach<'r> = dyn FnMut(PipelineId, &mut Call<'_>) + 'r;
 
 /// One call on a pipeline's breaker, which a [`Reach`] makes, with the input of the breaker the
 /// pipeline consumes.
-type Call<'c> = dyn FnMut(&mut dyn Breaker, InputId) + 'c;
+type Call<'c> = dyn FnMut(&dyn Breaker, InputId) + 'c;
 
 /// The breakers `breakers` holds, by pipeline, each borrowed for one call.
 fn handles(breakers: &[BreakerHandle]) -> impl FnMut(PipelineId, &mut Call<'_>) {
     move |pipeline, call| {
-        let mut breaker = breakers[pipeline.0]
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let breaker = &*breakers[pipeline.0];
         debug_assert!(
             breaker.as_producer().is_some(),
             "{} answers itself as a producer, so its pushes reach its readers",
             breaker.name()
         );
-        call(&mut *breaker, InputId::ONLY)
+        call(breaker, InputId::ONLY)
     }
 }
 
@@ -2857,9 +2864,7 @@ pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], packa
 fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPackage) {
     let mut pushes = dispatcher.pushes(package.pipeline);
     reach(package.pipeline, &mut |breaker, input| {
-        if let Some(producer) = package.consume(breaker, input, &mut pushes) {
-            pushes.push_final(producer);
-        }
+        package.consume(breaker, input, &mut pushes);
     });
     pushes.acknowledge(package);
 }
@@ -3090,124 +3095,6 @@ mod tests {
                 .flatten()
                 .all(|placement| placement.get().is_none())
         );
-    }
-
-    mod input_walks {
-        use crate::interpreter::tile_operators::test_helpers::{
-            TestTileProducer, two_levels_of_ints,
-        };
-        use crate::interpreter::tile_operators::{
-            ProducerBase, TileGuard, TileProducer, impl_producer_base,
-        };
-        use crate::interpreter::{Tile, Tiling};
-
-        /// How a [`TwoInputs`] walks its inputs mutably.
-        enum Walk {
-            AsListed,
-            Swapped,
-            RolesSwapped,
-            FirstTwice,
-        }
-
-        /// A producer of two inputs, `a` then `b`, whose mutable walk is `walk`.
-        struct TwoInputs {
-            base: ProducerBase,
-            a: Box<dyn TileProducer>,
-            b: Box<dyn TileProducer>,
-            walk: Walk,
-        }
-
-        impl TileProducer for TwoInputs {
-            impl_producer_base!();
-
-            fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-                visit("a", &*self.a);
-                visit("b", &*self.b);
-            }
-
-            fn visit_input_producers_mut(
-                &mut self,
-                visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
-            ) {
-                match self.walk {
-                    Walk::AsListed => {
-                        visit("a", &mut *self.a);
-                        visit("b", &mut *self.b);
-                    }
-                    Walk::Swapped => {
-                        visit("a", &mut *self.b);
-                        visit("b", &mut *self.a);
-                    }
-                    Walk::RolesSwapped => {
-                        visit("b", &mut *self.a);
-                        visit("a", &mut *self.b);
-                    }
-                    Walk::FirstTwice => {
-                        visit("a", &mut *self.a);
-                        visit("b", &mut *self.a);
-                    }
-                }
-            }
-
-            fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-                self.tiling().empty_tile()
-            }
-
-            fn release_impl(&self, _obsolete_guard: TileGuard) {}
-        }
-
-        fn two_inputs(walk: Walk) -> TwoInputs {
-            let (tile, tiling): (Tile, Tiling) = two_levels_of_ints();
-            TwoInputs {
-                base: ProducerBase::unowned(TwoInputs::alloc_id(), &tiling),
-                a: Box::new(TestTileProducer::new(tile.clone(), tiling.clone())),
-                b: Box::new(TestTileProducer::new(tile, tiling)),
-                walk,
-            }
-        }
-
-        /// A mutable walk that visits what the listing does is visited through, input by input.
-        #[test]
-        fn a_walk_as_listed_visits_each_input_once() {
-            let mut roles = Vec::new();
-            let inputs = super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::AsListed),
-                &mut |role, _| roles.push(role.to_owned()),
-            );
-            assert_eq!(inputs, 2);
-            assert_eq!(roles, ["a", "b"]);
-        }
-
-        /// A mutable walk that swaps two inputs keeps the count and panics, naming the input.
-        #[test]
-        #[should_panic(expected = "mutably as its input 0, where it lists")]
-        fn a_walk_that_swaps_two_inputs_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::Swapped),
-                &mut |_, _| {},
-            );
-        }
-
-        /// A mutable walk that visits each input under the other's role keeps the producers and
-        /// the count and panics.
-        #[test]
-        #[should_panic(expected = "under `b` mutably as its input 0, where it lists")]
-        fn a_walk_that_swaps_two_roles_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::RolesSwapped),
-                &mut |_, _| {},
-            );
-        }
-
-        /// A mutable walk that visits one input twice keeps the count and panics.
-        #[test]
-        #[should_panic(expected = "mutably as its input 1, where it lists")]
-        fn a_walk_that_repeats_an_input_panics() {
-            super::super::plan::visit_inputs_checked(
-                &mut two_inputs(Walk::FirstTwice),
-                &mut |_, _| {},
-            );
-        }
     }
 
     use intervalsets::{Interval, IntervalSet};

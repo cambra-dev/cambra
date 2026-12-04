@@ -183,11 +183,7 @@ impl TileProducer for RekeySortedProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -581,7 +577,7 @@ mod tests {
     ) -> (RekeySortedProducer, Tile, Arc<RwLock<Vec<TileGuard>>>) {
         let (spy, released) = ReleaseSpy::new(input, pair_tiling());
         let tiling = rekeyed_tiling(&pair_tiling());
-        let mut producer = RekeySortedProducer {
+        let producer = RekeySortedProducer {
             base: ProducerBase::unowned(RekeySortedProducer::alloc_id(), &tiling),
             input: Box::new(spy),
             state: Mutex::new(RekeyState {
@@ -605,7 +601,7 @@ mod tests {
     fn consumed_unreleased(input: Tile) -> (RekeySortedProducer, Arc<RwLock<Vec<TileGuard>>>) {
         let (spy, released) = ReleaseSpy::new(input, pair_tiling());
         let tiling = rekeyed_tiling(&pair_tiling());
-        let mut producer = RekeySortedProducer {
+        let producer = RekeySortedProducer {
             base: ProducerBase::unowned(RekeySortedProducer::alloc_id(), &tiling),
             input: Box::new(spy),
             state: Mutex::new(RekeyState {
@@ -778,7 +774,7 @@ mod tests {
         );
         let (spy, _) = ReleaseSpy::new(input, input_tiling.clone());
         let tiling = rekeyed_tiling(&input_tiling);
-        let mut producer = RekeySortedProducer {
+        let producer = RekeySortedProducer {
             base: ProducerBase::unowned(RekeySortedProducer::alloc_id(), &tiling),
             input: Box::new(spy),
             state: Mutex::new(RekeyState {
@@ -948,7 +944,7 @@ mod tests {
             pair_tiling(),
         );
         let tiling = rekeyed_tiling(&pair_tiling());
-        let mut producer = RekeySortedProducer {
+        let producer = RekeySortedProducer {
             base: ProducerBase::unowned(RekeySortedProducer::alloc_id(), &tiling),
             input: Box::new(spy),
             state: Mutex::new(RekeyState {

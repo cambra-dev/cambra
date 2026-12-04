@@ -110,7 +110,7 @@ fn dispatched_with(
 /// The pulls of every producer beneath a pipeline breaker in the chains under `roots`: what the
 /// breakers' inputs answered.
 fn pulls_beneath_breakers(roots: &[crate::interpreter::sinks::ProducerSlot]) -> u64 {
-    fn walk(producer: &mut dyn TileProducer, beneath: bool) -> u64 {
+    fn walk(producer: &dyn TileProducer, beneath: bool) -> u64 {
         let own = if beneath {
             producer
                 .base()
@@ -119,9 +119,9 @@ fn pulls_beneath_breakers(roots: &[crate::interpreter::sinks::ProducerSlot]) -> 
         } else {
             0
         };
-        let breaker = beneath || producer.as_breaking_mut().is_some();
+        let breaker = beneath || producer.as_breaking().is_some();
         let mut total = own;
-        producer.visit_input_producers_mut(&mut |_, input| total += walk(input, breaker));
+        producer.visit_chain_inputs(&mut |_, input| total += walk(input, breaker));
         total
     }
     roots
@@ -2293,12 +2293,12 @@ fn a_loop_over_a_let_bound_live_list_steps_before_the_source_ends(
             n := n + x
             out << n
     "};
-    fn decided_by_store(producer: &mut dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
+    fn decided_by_store(producer: &dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
         if producer.name().starts_with("InductionStore") {
-            return producer.as_breaking_mut().map(|store| store.complete());
+            return producer.as_breaking().map(|store| store.complete());
         }
         let mut decided = None;
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             decided = decided.take().or_else(|| decided_by_store(input));
         });
         decided
@@ -3304,15 +3304,15 @@ fn a_cartesian_product_of_two_live_sources(
             feed.set_yield_predicate(decided);
         }
     };
-    fn product_decided(producer: &mut dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
+    fn product_decided(producer: &dyn TileProducer) -> Option<crate::interpreter::TileGuard> {
         if producer.name().starts_with("IterateExtent#")
             && matches!(producer.tiling().domain_extent(), Some(Extent::Record(_)))
         {
-            assert!(producer.as_breaking_mut().is_none());
+            assert!(producer.as_breaking().is_none());
             return Some(producer.get(producer.tiling().universal_guard()).to_guard());
         }
         let mut found = None;
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             if found.is_none() {
                 found = product_decided(input);
             }

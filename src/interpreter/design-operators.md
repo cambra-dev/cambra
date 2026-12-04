@@ -2572,8 +2572,8 @@ and cyclic boundaries.
 Memo caches, aggregate accumulators, and map-aggregate group state use canonical `RwLock`s.
 Their immutable `consume_impl` reads the existing input, integrates the received tile into
 shared state, drops its output lock, and releases consumed input through native `release(&self)`.
-Parallel dispatcher claims call the same method under a shared breaker handle; the coordinator
-publishes completion before acknowledging each claim.
+Each claimant calls the shared breaker directly and lands its buffered publications before
+acknowledging the package.
 
 There is no producer-wide lock around `get` or `release`. Shared caches, accumulated obsolete
 guards, correlations and read validation history synchronize their own state. Reads obtain owned

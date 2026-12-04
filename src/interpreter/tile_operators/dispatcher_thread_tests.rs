@@ -7,15 +7,13 @@
 //! a failing scenario prints its seed and thread count.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::PoisonError;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use super::growing::{Rng, predicate, same_region};
-use super::test_helpers::{keys_between, push_to, wire};
+use super::test_helpers::{keys_between, push_to};
 use super::*;
 use crate::interpreter::dispatcher::{
     BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, run,
@@ -460,17 +458,17 @@ fn single_threaded(script: &Script) -> (Outcome, usize) {
                 true => keys_tiling(script.positions[p]),
                 false => keys_tiling(UNIVERSE),
             };
-            let breaker: BreakerHandle = Arc::new(RwLock::new(ScriptBreaker {
+            let breaker: BreakerHandle = Arc::new(ScriptBreaker {
                 base: ProducerBase::unowned(ScriptBreaker::alloc_id(), &keys_tiling(UNIVERSE)),
                 input,
                 keep: script.keep[p],
                 consumed: AtomicU64::new(0),
-            }));
+            });
             breaker
         })
         .collect();
-    wire(&script.reads, &breakers);
-    let dispatcher = script.dispatcher();
+    let mut dispatcher = script.dispatcher();
+    dispatcher.wire_for_test(&breakers);
     run(&dispatcher, &breakers);
     let events = dispatcher.into_events();
     let mut consumed = vec![Vec::new(); script.count()];
@@ -479,10 +477,7 @@ fn single_threaded(script: &Script) -> (Outcome, usize) {
             consumed[pipeline.0].push(guard.clone());
         }
     }
-    let held = breakers
-        .iter()
-        .map(|b| b.read().unwrap_or_else(PoisonError::into_inner).complete())
-        .collect();
+    let held = breakers.iter().map(|b| b.complete()).collect();
     (Outcome { consumed, held }, events.len())
 }
 

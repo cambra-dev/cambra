@@ -584,11 +584,7 @@ pub(crate) struct ReadsBreaker {
 
 impl ReadsBreaker {
     pub(crate) fn of(breaker: &crate::interpreter::dispatcher::BreakerHandle) -> Self {
-        let tiling = breaker
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tiling()
-            .clone();
+        let tiling = breaker.tiling().clone();
         Self {
             base: ProducerBase::unowned(Self::alloc_id(), &tiling),
             breaker: breaker.clone(),
@@ -604,16 +600,10 @@ impl TileProducer for ReadsBreaker {
     }
 
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.breaker
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.breaker.get(guard)
     }
 
     fn release_impl(&self, guard: TileGuard) {
-        self.breaker
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(guard);
+        self.breaker.release(guard);
     }
 }

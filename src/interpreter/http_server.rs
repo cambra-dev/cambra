@@ -1139,7 +1139,7 @@ mod tests {
         let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
         *slot.write().unwrap() = Some(Box::new(source));
         entry.place(PipelineId(1), tiling);
-        let mut breaker = SinkBreaker::new(slot, sink.clone());
+        let breaker = SinkBreaker::new(slot, sink.clone());
         let package = |keys: Predicate| {
             let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
             let region = Projection::within(

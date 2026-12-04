@@ -16,10 +16,10 @@ pub(super) struct ReservedSeed<'a> {
 }
 
 impl ReservedSeed<'_> {
-    pub(super) fn reach(mut self, call: &mut Call<'_>) {
+    pub(super) fn reach(self, call: &mut Call<'_>) {
         call(
             self.store
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("a transaction seed breaker"),
             self.input,
         );

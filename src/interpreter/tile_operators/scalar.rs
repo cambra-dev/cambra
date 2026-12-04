@@ -340,10 +340,6 @@ impl TileProducer for VariantWrapProducer {
         visit("payload", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("payload", &mut *self.input);
-    }
-
     /// It keeps its input's keys above its level and computes the values beneath it.
     fn restates(&self) -> Restates {
         Restates::Above(self.level)
@@ -775,10 +771,6 @@ impl TileProducer for VariantProjectProducer {
         visit("scrutinee", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("scrutinee", &mut *self.input);
-    }
-
     /// A union stream keeps its keys at the rows carrying the tag, so the scrutinee is pulled at
     /// the projection. A bare union is one value with no keys of its own, so it is read whole,
     /// and the projection and the parts already released are cut from its payload after.
@@ -1035,10 +1027,6 @@ impl TileProducer for VariantIsProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("scrutinee", &*self.input);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("scrutinee", &mut *self.input);
     }
 
     /// A test keeps every level of its scrutinee and changes only the values beneath them, so it
