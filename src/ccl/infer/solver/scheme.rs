@@ -907,8 +907,8 @@ impl Copied for Capabilities {
                         },
                     );
                 }
-                Capability::Requires(r) if r.ordering().is_some() => {
-                    if cache.orderings_building.contains(&r.held_key()) {
+                Capability::Requires(r) => {
+                    if r.ordering().is_some() && cache.orderings_building.contains(&r.held_key()) {
                         cache.waiting_orderings.push(WaitingOrdering {
                             on: r.held_key(),
                             copy: Rc::clone(copy),
@@ -943,6 +943,11 @@ impl Copied for Capabilities {
                     .collect();
                 filter.catches = Some(Rc::new(catch.instantiated(clauses)));
             }
+            filter.discharges = filter
+                .discharges
+                .into_iter()
+                .map(|r| freshen_requirement(solver, lim, &r, target, cache))
+                .collect();
             filter.stated = filter
                 .stated
                 .into_iter()
@@ -972,6 +977,10 @@ impl Copied for Capabilities {
                 .into_iter()
                 .map(|r| freshen_requirement(solver, lim, &r, target, cache))
                 .collect();
+            upper.inferred_realm = upper
+                .inferred_realm
+                .as_ref()
+                .map(|r| freshen_above(solver, lim, r, target, cache));
             for param in std::mem::take(&mut upper.set.params) {
                 if !param.except.is_empty() {
                     let every = crate::ccl::capabilities::Every::of_direction(param.of_causes)
@@ -983,7 +992,7 @@ impl Copied for Capabilities {
                     upper.of_requires = false;
                 }
             }
-            if upper.of_requires || upper.of_causes || !upper.forbidden.is_empty() {
+            if !upper.is_vacuous() {
                 copy.bound_above(solver, upper);
             }
         }
@@ -2438,6 +2447,29 @@ mod tests {
     use super::*;
     use crate::ccl::ty::{FunKind, FunKindVar, KindPin};
     use crate::ccl::{BaseType, InferVar};
+
+    #[test]
+    fn freshening_a_transaction_requirement_shares_its_realm_with_the_type() {
+        use crate::ccl::capabilities::{Capability, LocatedCapability, Requirement};
+        let solver = &mut Solver::new();
+        let realm = Type::Infer(InferVar::fresh(solver, 5));
+        let caps = CapabilityVar::fresh(solver, 5, &Telescope::empty());
+        caps.record(
+            solver,
+            LocatedCapability {
+                item: Capability::Requires(Requirement::transaction_in(&realm)),
+                at: None,
+            },
+        );
+        let mut cache = FreshenCache::new();
+        let fresh = freshen_above(solver, 0, &realm, FreshenLevel::At(1), &mut cache);
+        let copy = freshen_handle(solver, 0, &caps, FreshenLevel::At(1), &mut cache);
+        assert_ne!(fresh, realm);
+        assert_eq!(
+            copy.resolved_set(solver).requires,
+            [Requirement::transaction_in(&fresh)].into()
+        );
+    }
 
     #[test]
     fn freshening_mints_a_distinct_kind_var_per_instantiation() {

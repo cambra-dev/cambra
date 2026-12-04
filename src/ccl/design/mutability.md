@@ -327,7 +327,24 @@ realm's domain renders `Txn`, and any other renders `Txn(R)`.
 
 Each block's domain travels on its `Begin` marker, and each cell's domain travels on its history
 type. Inference requires `std::txn::Realm(R)` of every cell's and block's realm through the trait
-solver, the default realm's included. A block discharges `Transaction(R)` for its own realm `R`.
+solver, the default realm's included.
+
+The `Transaction` requirement carries the realm type `R`, not the commit domain, so a function
+use instantiates an inferred realm with the use's other types. A block discharges a requirement
+whose resolved realm is its own (`Requirement::implied_by`), and reports one whose resolved realm
+is not by the same test (`InferCtx::transaction_realm_errors`).
+
+A written requirement may name a type parameter that the realm marker constrains.
+`Transaction(_)` gives its clause an inferred operand. When a clause has one inferred transaction
+requirement, its realm type is equated with the realm of each transaction requirement that
+reaches its capability variable (`infer_written_realms`). A caller then supplies the resolved
+requirement, not a wildcard realm. These equations are added once emission is done, before
+capability operand types settle, and not inside `Upper::admits`. That is because `admits` is a
+read: on-demand capability resolution asks it again and memoizes the answer. If it constrained
+types, a read would change the type graph, and the answer would depend on the order in which
+resolution asked. Each `try` decides what it catches at the same point, for the same reason
+(`settle_catches`). A specialization clone copies the definition's capability variables, so
+coalescing adds the equations again once it has pinned every clone to its use (`coalesce_pass`).
 
 The transaction phase forms stores from connected cell footprints. Each footprint names cells in
 its block's realm. The cell's domain also types its split record-field histories, commit records
