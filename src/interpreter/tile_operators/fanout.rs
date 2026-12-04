@@ -1197,7 +1197,7 @@ impl TileOperator for FanOutSlot {
             self.clone(),
             cx,
         );
-        base.obsolete_guard = RwLock::new(seed);
+        base.obsolete_guard = RwLock::new(seed).into();
         Box::new(FanOutProducer {
             base,
             // The producer a subscription hands out holds the fan-out the same

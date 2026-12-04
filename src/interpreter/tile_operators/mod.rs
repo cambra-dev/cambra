@@ -1007,9 +1007,9 @@ pub struct ProducerBase {
     /// Output tiling for this producer.
     pub tiling: Tiling,
     /// Obsolete region of the tiling
-    // shared-state-ok: this producer's own release state, which `release` changes through `&self`
-    // on any worker thread; no other operator holds it.
-    pub obsolete_guard: RwLock<TileGuard>,
+    // shared-state-ok: a subscription's release record; a shared breaker's reader observes
+    // this same record without acquiring the dispatcher-owned breaker handle.
+    pub obsolete_guard: Arc<RwLock<TileGuard>>,
     #[cfg(test)]
     pub(crate) reads: Arc<std::sync::atomic::AtomicU64>,
     /// Completed facts remain binding until an ordered answer covers them or a release
@@ -1045,7 +1045,7 @@ impl ProducerBase {
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            obsolete_guard: Arc::new(RwLock::new(tiling.empty_guard())),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1090,7 +1090,7 @@ impl ProducerBase {
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
-            obsolete_guard: RwLock::new(tiling.empty_guard()),
+            obsolete_guard: Arc::new(RwLock::new(tiling.empty_guard())),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),

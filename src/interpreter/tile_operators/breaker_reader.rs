@@ -5,17 +5,15 @@ use std::sync::PoisonError;
 /// Own one breaker subscription in a cell shared by its reader and the execution plan.
 /// The breaker retains only a weak reference to its cell.
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
-    let tiling = producer.tiling().clone();
+    let mut base = ProducerBase::unowned(BreakerReader::alloc_id(), producer.tiling());
+    base.obsolete_guard = producer.base().obsolete_guard.clone();
     let handle: BreakerHandle = Arc::new(RwLock::new(producer));
     handle
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .base_mut()
         .breaker_handle = Some(Arc::downgrade(&handle));
-    Box::new(BreakerReader {
-        base: ProducerBase::unowned(BreakerReader::alloc_id(), &tiling),
-        handle,
-    })
+    Box::new(BreakerReader { base, handle })
 }
 
 /// A downstream reader of a shared breaker. Tile validation and probes belong to the breaker.
@@ -41,6 +39,10 @@ impl TileProducer for BreakerReader {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(guard)
+    }
+    fn release(&self, guard: TileGuard) {
+        // Only the breaker records the release, when it can service it.
+        self.release_impl(guard);
     }
     fn release_impl(&self, guard: TileGuard) {
         self.handle
@@ -136,6 +138,26 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         assert_eq!(reader.get(tiling.universal_guard()), tile);
+        {
+            let breaker = handle.write().unwrap_or_else(PoisonError::into_inner);
+            breaker.release(tiling.universal_guard());
+            // The dispatcher can hold a write claim while a consumer checks readiness.
+            // Keep the handle held until the query returns (or the assertion times out).
+            std::thread::scope(|scope| {
+                let (send, receive) = std::sync::mpsc::channel();
+                let reader = &reader;
+                scope.spawn(move || {
+                    let _ = send.send(reader.obsolete_guard());
+                });
+                let observed = receive.recv_timeout(std::time::Duration::from_secs(5));
+                drop(breaker);
+                assert!(
+                    observed
+                        .expect("release visible while breaker is claimed")
+                        .is_universal()
+                );
+            });
+        }
         reader.release(tiling.universal_guard());
         assert!(
             handle

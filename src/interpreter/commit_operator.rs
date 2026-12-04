@@ -4279,7 +4279,7 @@ impl TileOperator for StoreValueStream {
             cx,
         );
         base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling())).into();
         Box::new(StoreValueStreamProducer {
             base,
             store_producer,
@@ -4780,7 +4780,7 @@ impl TileOperator for StoreDenseRead {
             cx,
         );
         base.obsolete_guard =
-            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling()));
+            std::sync::RwLock::new(inherited_release(&*store_producer, self.tiling())).into();
         Box::new(StoreDenseReadProducer {
             base,
             store_producer,
