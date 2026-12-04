@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
+    Bool,
     Int,
     UInt,
     Text,
@@ -16,6 +17,7 @@ enum Kind {
 /// distinct before and after cut, so no lexicographic successor is required.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Cut {
+    Bool(bool),
     Int(i64),
     UInt(u64),
     // UInt predicates distinguish a finite interval ending at MAX from an
@@ -28,6 +30,7 @@ enum Cut {
 impl Kind {
     fn bounds(self) -> (Cut, Cut) {
         let start = match self {
+            Self::Bool => Cut::Bool(false),
             Self::Int => Cut::Int(i64::MIN),
             Self::UInt => Cut::UInt(0),
             Self::Text => Cut::Text(SmolStr::default(), false),
@@ -37,6 +40,10 @@ impl Kind {
 
     fn cut(self, value: &Value, after: bool) -> Option<Cut> {
         Some(match (self, value) {
+            (Self::Bool, Value::Bool(v)) => match (*v, after) {
+                (true, true) => Cut::End,
+                _ => Cut::Bool(*v || after),
+            },
             (Self::Int, Value::Int(v)) if after => v.checked_add(1).map_or(Cut::End, Cut::Int),
             (Self::Int, Value::Int(v)) => Cut::Int(*v),
             (Self::UInt, Value::UInt(v)) if after => {
@@ -50,6 +57,7 @@ impl Kind {
 
     fn sample(self) -> Value {
         match self {
+            Self::Bool => Value::Bool(false),
             Self::Int => Value::Int(0),
             Self::UInt => Value::UInt(0),
             Self::Text => Value::String(SmolStr::default()),
@@ -79,6 +87,10 @@ impl Kind {
             };
         }
         match (lo, end) {
+            (Cut::Bool(false), Cut::Bool(true)) => {
+                Interval::closed(Value::Bool(false), Value::Bool(false))
+            }
+            (Cut::Bool(lo), Cut::End) => Interval::closed(Value::Bool(*lo), Value::Bool(true)),
             (Cut::Int(lo), Cut::Int(end)) => Interval::closed(Value::Int(*lo), Value::Int(end - 1)),
             (Cut::Int(lo), Cut::End) => Interval::closed(Value::Int(*lo), Value::Int(i64::MAX)),
             (Cut::UInt(lo), Cut::UInt(end)) => {
@@ -247,6 +259,7 @@ impl RecordTrie {
                         return None;
                     };
                     match sample(set)? {
+                        Value::Bool(_) => Some(Kind::Bool),
                         Value::UInt(_) => Some(Kind::UInt),
                         Value::Int(_) => Some(Kind::Int),
                         Value::String(_) => Some(Kind::Text),
@@ -307,6 +320,7 @@ impl RecordTrie {
             .iter()
             .map(|&name| {
                 let kind = match &fields[name] {
+                    Tile::Scalar(ColumnValue::Bools(v)) if v.len() == n => Kind::Bool,
                     Tile::Scalar(ColumnValue::Ints(v)) if v.len() == n => Kind::Int,
                     Tile::Scalar(ColumnValue::UInts(v)) if v.len() == n => Kind::UInt,
                     Tile::Scalar(ColumnValue::Strings(v)) if v.len() == n => Kind::Text,
@@ -318,6 +332,7 @@ impl RecordTrie {
         let columns: Vec<_> = names.into_iter().map(|name| &fields[name]).collect();
         fn compare(col: &Tile, a: usize, b: usize) -> Ordering {
             match col {
+                Tile::Scalar(ColumnValue::Bools(v)) => v[a].cmp(&v[b]),
                 Tile::Scalar(ColumnValue::Ints(v)) => v[a].cmp(&v[b]),
                 Tile::Scalar(ColumnValue::UInts(v)) => v[a].cmp(&v[b]),
                 Tile::Scalar(ColumnValue::Strings(v)) => v[a].cmp(&v[b]),
@@ -521,6 +536,71 @@ mod tests {
             ("x".into(), span(lo, hi)),
             ("y".into(), span(a, b)),
         ]))
+    }
+
+    #[test]
+    fn boolean_record_sets_agree_with_their_truth_tables() {
+        let keys: Vec<_> = [false, true]
+            .into_iter()
+            .flat_map(|x| {
+                [false, true].into_iter().map(move |y| {
+                    Value::Record(HashMap::from([
+                        ("x".into(), Value::Bool(x)),
+                        ("y".into(), Value::Bool(y)),
+                    ]))
+                })
+            })
+            .collect();
+        let extent = Extent::Record(
+            ["x", "y"]
+                .map(|k| (k.into(), Extent::Base(BaseType::Bool)))
+                .into(),
+        );
+        let sets: Vec<_> = (0u8..16)
+            .map(|mask| {
+                let values: Vec<_> = keys
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                let tile = Tile::from_values(values.clone(), &extent);
+                let from_tile = Predicate::from_column_value(&tile);
+                let from_points =
+                    Predicate::union_all(values.into_iter().map(Predicate::point).collect());
+                assert!(from_tile.is_applicable_to(&extent));
+                for (i, key) in keys.iter().enumerate() {
+                    assert_eq!(from_tile.contains(key), mask & (1 << i) != 0);
+                    assert_eq!(from_points.contains(key), from_tile.contains(key));
+                }
+                if matches!(mask, 0b0110 | 0b1001) {
+                    assert!(matches!(
+                        from_tile,
+                        Predicate::Record(RecordPredicate::Indexed(_))
+                    ));
+                    assert_eq!(from_points, from_tile);
+                }
+                from_tile
+            })
+            .collect();
+        for (i, a) in sets.iter().enumerate() {
+            for (j, b) in sets.iter().enumerate() {
+                for (result, mask) in [
+                    (a.union(b), i | j),
+                    (a.intersect(b), i & j),
+                    (a.minus(b), i & !j),
+                ] {
+                    for (k, key) in keys.iter().enumerate() {
+                        assert_eq!(
+                            result.contains(key),
+                            mask & (1 << k) != 0,
+                            "inputs {i} and {j}, key {key:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
