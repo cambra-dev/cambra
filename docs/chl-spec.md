@@ -4797,15 +4797,19 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
 
 - **Two values are equal when they are the same value.** `Equatable` and `Orderable` declare no
   function, and an instance defines none: `==` compares a nominal value's constructor and its
-  constructor's argument, as it compares a product's components. No instance redefines equality,
+  constructor's argument, a variant's tag and payload, or a product's components. No instance
+  redefines equality,
   so a key of a `Set`, a `Map` or a `groupby` and the equality a join or a refinement states mean
   one thing everywhere. A grouping or a comparison by something coarser names it at the use, as
   `groupby(names, lower)` does.
 - **A nominal type opts in.** An instance names one nominal type twice, and every constructor's
   argument must compare by value where the instance's `requires` clause holds: a base type the
-  compiler compares, a product of such types, or a nominal type with its own instance, declared
-  above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
+  compiler compares, a product or equatable variant of such types, or a nominal type with its own
+  instance, declared above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
   for `type F = Int => Int` is an error at the `instance`, since no function is `Equatable`.
+- **A structural variant compares by tag and payload.** Every possible tag must have an equatable
+  payload, and a tag shared by both operand types must have a common equatable payload type.
+  Values with different tags compare unequal. Tags have no order.
 - **What orders by value is equal by value.** `Orderable(A, B)` requires `Equatable(A, B)`
   ([Declaring a trait](#declaring-a-trait)), so an instance of `Orderable` needs one of `Equatable`
   at its types. A requirement is not transitive: a definition that compares `T`'s values with `==`
