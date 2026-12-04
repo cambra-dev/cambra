@@ -1463,52 +1463,55 @@ fn first_reached<'a>(
     through: &mut Vec<String>,
     reach: &mut AssociatedReach,
 ) -> Option<(String, Forbidden<'a>)> {
-    let read = match &expr.node {
-        TypedExprNode::Source(name, _) => return Some((name.clone(), Forbidden::Source)),
-        TypedExprNode::Var(name)
-        | TypedExprNode::MutWrite {
-            place: crate::ccl::place::Place { root: name, .. },
-            ..
+    use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+    if let TypedExprNode::Source(name, _) = &expr.node {
+        return Some((name.clone(), Forbidden::Source));
+    }
+    let mut found = None;
+    // Uniquification has removed lexical shadowing. Scope analysis enumerates the
+    // declaration references, including a borrowed path's root.
+    for_each_scoped_item(expr, &mut |item| {
+        if found.is_some() {
+            return;
         }
-        | TypedExprNode::Feed { name, .. }
-        | TypedExprNode::Define { name, .. } => Some(name),
-        _ => None,
-    };
-    if let Some(name) = read {
+        let name = match item {
+            ScopedItem::Child { expr: child, .. } => {
+                found = first_reached(child, top, runs, ctx, seen, through, reach);
+                return;
+            }
+            ScopedItem::VarRef(name) => name,
+            _ => return,
+        };
         if name.is_raw()
             && let Some((qualifier, _)) = name.base().split_once("::")
         {
-            // A function of another module's type reaches what the type's identity takes
-            // where the import or run gives it, and reads nothing of a run's.
+            // A function of another module's type reaches what the type's identity takes.
             match ctx.qualified_type(name.base()) {
                 Some(decl) => reach.other_type(decl),
                 None => {
                     if let Some(run) = runs.get(qualifier) {
-                        return Some((name.base().to_string(), Forbidden::Run(run)));
+                        found = Some((name.base().to_string(), Forbidden::Run(run)));
+                        return;
                     }
                 }
             }
         }
         match top.get(name) {
-            Some(TopLevel::Is(reached)) => return Some((name.base().to_string(), *reached)),
+            Some(TopLevel::Is(reached)) => {
+                found = Some((name.base().to_string(), *reached));
+            }
             Some(TopLevel::Const(id)) => {
                 reach.consts.insert(*id);
             }
             Some(TopLevel::Defined(binding, def)) if seen.insert(name.clone()) => {
                 through.push(name.base().to_string());
                 reach.definition(binding, def);
-                if let Some(found) = first_reached(def, top, runs, ctx, seen, through, reach) {
-                    return Some(found);
+                found = first_reached(def, top, runs, ctx, seen, through, reach);
+                if found.is_none() {
+                    through.pop();
                 }
-                through.pop();
             }
             _ => {}
-        }
-    }
-    let mut found = None;
-    expr.walk_children(|child| {
-        if found.is_none() {
-            found = first_reached(child, top, runs, ctx, seen, through, reach);
         }
     });
     found
@@ -2748,19 +2751,6 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
         )
         .with_related(first, "first declared here"));
     }
-    if let Some(p) = params
-        .iter()
-        .find(|p| p.annotation.as_ref().is_some_and(is_mut_annotation))
-    {
-        return Err(LoweringError::unsupported(
-            p.name_span,
-            format!(
-                "`{}::{name}` takes a `Mut` parameter `{}`; an associated function with a \
-                 borrowed parameter is not supported yet",
-                decl.name, p.name
-            ),
-        ));
-    }
     if let Some(p) = params.iter().skip(1).find(|p| p.name == "self") {
         return Err(LoweringError::unsupported(
             p.name_span,
@@ -2804,8 +2794,8 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
 /// functions and methods"). `self` is the declaration at type parameters: in an `impl` block the
 /// block's, outside one the function's own, each named once, and for a type without parameters
 /// the type itself. Outside a block a parameterised type's `self` is annotated with that type.
-/// Elsewhere the type is already fixed, so an annotation may only refine it. A refinement's base
-/// is the type `self` has without it, so the refinement is the annotation's whole content.
+/// The receiver's value type may be refined. A `Mut` annotation states a borrowed receiver
+/// and is checked at its content type against the same declaring type.
 fn check_self_annotation(
     decl: &NominalDecl,
     name: &str,
@@ -2813,9 +2803,22 @@ fn check_self_annotation(
     def: &AssociatedDef,
 ) -> Result<(), LoweringError> {
     let qualified = format!("{}::{name}", decl.name);
-    let (base, refined) = match &annotation.ty.node {
+    let borrowed = is_mut_annotation(annotation);
+    let content = if borrowed {
+        let ChlExpr::Call { args, .. } = &annotation.ty.node else {
+            unreachable!("a Mut annotation is an application");
+        };
+        let Some(content) = args.first() else {
+            // The ordinary parameter annotation checker diagnoses a malformed Mut.
+            return Ok(());
+        };
+        content
+    } else {
+        &annotation.ty
+    };
+    let (base, refined) = match &content.node {
         ChlExpr::BraceRefinement { base, .. } => (&**base, true),
-        _ => (&annotation.ty, false),
+        _ => (content, false),
     };
     let exact = annotation.mode == AnnotationMode::Exact;
     // The parameter names `base` applies the declaration to, `Some([])` for the bare name.
@@ -2840,7 +2843,10 @@ fn check_self_annotation(
         } else {
             format!("{}({})", decl.name, params.join(", "))
         };
-        if refined && exact && applied_to(decl, base).is_some_and(|names| names == params) {
+        if (refined || borrowed)
+            && exact
+            && applied_to(decl, base).is_some_and(|names| names == params)
+        {
             return Ok(());
         }
         let what = if def.block.is_some() {
@@ -2848,13 +2854,15 @@ fn check_self_annotation(
         } else {
             format!("a `{ty}`")
         };
-        return Err(LoweringError::unsupported(
-            annotation.ty.span,
+        let message = if borrowed {
+            format!("`self` of `{qualified}` borrows {what}; write `self: Mut({ty})`")
+        } else {
             format!(
                 "`self` of `{qualified}` is {what}, and an annotation only refines it: \
                  `self: {{{ty} where …}}`"
-            ),
-        ));
+            )
+        };
+        return Err(LoweringError::unsupported(annotation.ty.span, message));
     }
     let own: Vec<&str> = def.type_params.iter().map(|p| p.name.as_str()).collect();
     let at_own_params = applied_to(decl, base).is_some_and(|names| {
@@ -2884,8 +2892,9 @@ fn check_self_annotation(
 
 /// Lower the associated function `def N::name(params)` of `decl` to its binding's name and
 /// value, as a `def` with type parameters is lowered: an `impl` block's parameters come
-/// first, and a method's `self` without an annotation is annotated with the declaration
-/// at those parameters (`docs/chl-spec.md`, "Associated functions and methods").
+/// first. An unannotated `self` takes the declaring type at those parameters as its value
+/// type; ordinary parameter lowering determines its borrow mode
+/// (`docs/chl-spec.md`, "Associated functions and methods").
 pub(super) fn lower_associated_def(
     decl: &Rc<NominalDecl>,
     def: &AssociatedDef,
@@ -2914,10 +2923,9 @@ pub(super) fn lower_associated_def(
         })
         .collect();
     all_type_params.extend(type_params.iter().cloned());
-    let mut params = params.to_vec();
-    if let Some(first) = params.first_mut()
-        && first.name == "self"
-        && first.annotation.is_none()
+    let implicit_receiver = if params
+        .first()
+        .is_some_and(|first| first.name == "self" && first.annotation.is_none())
     {
         let head = Spanned::new(def.owner.span, ChlExpr::Name(decl.name.clone()));
         let ty = if impl_params.is_empty() {
@@ -2935,15 +2943,17 @@ pub(super) fn lower_associated_def(
                 },
             )
         };
-        first.annotation = Some(TypeAnnotation {
-            mode: AnnotationMode::Exact,
-            ty,
-        });
-    }
+        Some(ty)
+    } else {
+        None
+    };
     let (func, annotation) = super::functions::lower_def(
         span,
         &all_type_params,
-        &params,
+        super::functions::ParameterList {
+            written: params,
+            implicit_receiver: implicit_receiver.as_ref(),
+        },
         output,
         requires,
         causes,
@@ -3005,15 +3015,6 @@ pub(super) fn lower_method_call(
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    if let Some(argument) = std::iter::once(receiver)
-        .chain(args)
-        .find(|argument| super::exprs::borrowed_place(argument).is_some())
-    {
-        return Err(LoweringError::unsupported(
-            argument.span,
-            "borrowed method parameters are not implemented; use a function with a borrowed parameter",
-        ));
-    }
     // A position is spelled as digits, which no method's name is.
     if method.node.bytes().all(|b| b.is_ascii_digit()) {
         return Err(LoweringError::unsupported(
@@ -3027,7 +3028,7 @@ pub(super) fn lower_method_call(
     }
     // The receiver lowers first, so an error in it is reported rather than a method no type
     // in reach declares.
-    let receiver = super::lower_expr(receiver, ctx)?;
+    let receiver = super::exprs::lower_call_arg(receiver, ctx)?;
     // A receiver read from a module with errors of its own lowers to an error, which those
     // errors account for, so the call reports nothing more.
     if matches!(receiver.node, TypedExprNode::Error) {
@@ -3104,7 +3105,7 @@ pub(super) fn lower_method_call(
             }
         })
         .collect();
-    let placeholder = ctx.tag_image(
+    let mut placeholder = ctx.tag_image(
         Expr::new(TypedExprNode::Method {
             name: method.node.to_string(),
             args: args.len(),
@@ -3113,12 +3114,13 @@ pub(super) fn lower_method_call(
         }),
         method.span,
     );
+    placeholder.site = Some(ctx.places.site(method.span));
     let argument = if args.is_empty() {
         receiver
     } else {
         let mut parts = vec![receiver];
         for a in args {
-            parts.push(super::lower_expr(a, ctx)?);
+            parts.push(super::exprs::lower_call_arg(a, ctx)?);
         }
         ctx.tag_machinery(Expr::arguments(parts), span, "lower.call_tuple")
     };

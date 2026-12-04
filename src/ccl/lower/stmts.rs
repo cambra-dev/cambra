@@ -1168,7 +1168,7 @@ pub(super) fn lower_middle_stmt(
             let (mut func_expr, annotation) = lower_def(
                 stmt.span,
                 type_params,
-                params,
+                ParameterList::new(params),
                 output.as_ref(),
                 requires,
                 causes,
@@ -1532,7 +1532,7 @@ fn stand_in_for_failed(
             if let Ok((function, annotation)) = lower_def(
                 stmt.span,
                 type_params,
-                params,
+                ParameterList::new(params),
                 output.as_ref(),
                 requires,
                 causes,
