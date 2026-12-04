@@ -1103,6 +1103,19 @@ impl Dispatcher {
     /// difference of the input and `released` ([`guard_minus`]).
     pub fn start_source(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
         let _publisher = self.publisher();
+        self.queue_whole(pipeline, input, released);
+        self.close(pipeline);
+    }
+
+    /// Queue a source pipeline's input as [`start_source`](Self::start_source) does, and leave
+    /// the source open: a scope's pipeline, a loop's or a transaction writer's, closes once no
+    /// position waits for inputs ([`Body::queue_offered`](loop_scope::Body::queue_offered)).
+    ///
+    /// # Panics
+    ///
+    /// As [`start_source`](Self::start_source).
+    fn queue_whole(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
+        let _publisher = self.publisher();
         self.ensure(self.infos[pipeline.0].reads.is_empty(), || {
             format!(
                 "pipeline {} starts whole only as a source, which reads no pipeline",
@@ -1120,7 +1133,6 @@ impl Dispatcher {
             partition_gap(&left, &morsels).unwrap_or_default()
         );
         self.append_to_source(pipeline, &morsels);
-        self.close(pipeline);
     }
 
     /// Queue `guard`, a region of a source pipeline's input that has arrived, as one package per
