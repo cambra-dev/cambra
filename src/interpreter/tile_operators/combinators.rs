@@ -158,16 +158,6 @@ impl ConverseProducer {
         }
     }
 
-    /// The input paths of the input rows of `rows` that `guard` covers. An input row stands at exactly
-    /// one output path, under its own value, so it is released where that path is: under a
-    /// released group, or named beneath one.
-    fn held_rows_covered(rows: &[HeldRow], guard: &TileGuard) -> Vec<Vec<Value>> {
-        rows.iter()
-            .filter(|(out, _)| guard.covers_path(out))
-            .map(|(_, input)| input.clone())
-            .collect()
-    }
-
     /// The input guard naming exactly the input rows at `paths`, each a path through the
     /// standing levels to a key of the inverted level.
     fn input_rows(&self, paths: Vec<Vec<Value>>) -> TileGuard {
@@ -177,9 +167,8 @@ impl ConverseProducer {
                 .all(|path| path.len() == self.level.index() + 1),
             "an input row's path runs through the standing levels to its key: {paths:?}"
         );
-        let rows = paths.iter().fold(Predicate::False, |all, path| {
-            all.union(&Predicate::exactly(path))
-        });
+        let rows =
+            Predicate::union_all(paths.iter().map(|path| Predicate::exactly(path)).collect());
         beneath_standing(self.level, TileGuard::Function(FunctionGuard::Domain(rows)))
     }
 
@@ -555,12 +544,13 @@ impl TileProducer for ConverseProducer {
         );
         // The rows released are the rows taken out, under one lock, so a row a concurrent pull
         // adds is either released here or kept for the next release.
-        let held = {
+        let covered = {
             let mut rows = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-            let covered = Self::held_rows_covered(&rows, &obsolete_guard);
-            rows.retain(|(output, _)| !obsolete_guard.covers_path(output));
-            self.input_rows(covered)
+            rows.extract_if(.., |(output, _)| obsolete_guard.covers_path(output))
+                .map(|(_, input)| input)
+                .collect()
         };
+        let held = self.input_rows(covered);
         self.input
             .release(TileGuard::flatten_or(vec![standing, held]));
     }
