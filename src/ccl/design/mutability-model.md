@@ -264,7 +264,8 @@ This design adds:
 - **Paths as write targets.** `m[k].f := v` writes a part, and a path can be passed to a `Mut`
   parameter. The history records the write at that path.
 - **Exclusivity at the granularity of parts.** Two `Mut` arguments must be disjoint paths.
-  Disjointness of computed indices (`i != j`) is a refinement obligation discharged by z3.
+  Disjointness of computed indices (`i != j`) is a refinement obligation discharged by the SMT
+  solver.
 
 ```python
 def tally(counts: Mut(Map(Sku, Int)), order: Order):
@@ -604,8 +605,8 @@ let users₁ = users₀ ∖ {j}
 … a use of k against users₁ requires k ∈ users₁, that is, k ≠ j
 ```
 
-A refinement over a version is therefore an ordinary refinement, and z3 discharges its
-obligations. What remains to design is how a type names the version it is checked against.
+A refinement over a version is therefore an ordinary refinement, and the SMT solver discharges
+its obligations. What remains to design is how a type names the version it is checked against.
 
 ### Types that require a transaction
 
@@ -1146,8 +1147,8 @@ type CartKey requires Transaction = {Int where _ in carts.keys()}
 2. **Elsewhere, a refinement holds at the current version of the transaction.** A guard
    `if k in items.keys():` refines `k` to `ItemKey`, as any guard refines.
 3. **A write to a key set re-checks later uses.** An insert preserves every key. A remove of `𝑗`
-   requires `𝑘 ≠ 𝑗` at each later use of a key `𝑘`. z3 decides each obligation from the version
-   chain.
+   requires `𝑘 ≠ 𝑗` at each later use of a key `𝑘`. The SMT solver decides each obligation from
+   the version chain.
 4. **A key leaves the transaction only through an explicit cast to its base type**, as in
    [Leaving a transaction](#leaving-a-transaction).
 5. **A refinement may mention only cells of its own module.** Every dependent of a key set is then
@@ -1271,9 +1272,10 @@ dependent's content type, and on whether the write narrows or widens `𝑇`:
 
 Whether a write narrows or widens `𝑇` is a comparison of two instances, `𝑇@𝜏′ ⊆ 𝑇@𝜏` or `𝑇@𝜏 ⊆
 𝑇@𝜏′`. Membership in a key set is monotone in the set, so an insert widens and a remove narrows with
-no solver query. Other predicates go to z3 ([Classifying writes](#classifying-writes)). A write
-the compiler cannot classify creates an obligation for every occurrence. A write that changes no
-instance, such as overwriting the value under an existing key, creates none.
+no solver query. Other predicates go to the SMT solver
+([Classifying writes](#classifying-writes)). A write the compiler cannot classify creates an
+obligation for every occurrence. A write that changes no instance, such as overwriting the value
+under an existing key, creates none.
 
 ### Examples
 
@@ -1529,7 +1531,7 @@ that land with it. Work not listed here is in [Future work](#future-work).
       `docs/modules.md`. Only whole place variables are lent.
    2. **Borrows of substructure.** A path is a write target, `m[k].f := v`, and a borrow lends a
       path, `swap(&xs[i], &xs[j])` ([Mutable Value Semantics](#mutable-value-semantics)).
-      Exclusivity is checked per part, and the disjointness of computed indices is a z3
+      Exclusivity is checked per part, and the disjointness of computed indices is an SMT
       obligation.
 3. **`Mut(_, Txn)` becomes `Cell`.** A root cell is declared `x: Cell(𝑉) := init` and is read and
    written by name inside a transaction ([Cells](#cells)). `to_mut` is inserted only for a root
@@ -1724,7 +1726,7 @@ keys are formed, and what a reload that adds or removes such a call does to them
 Membership in a key set is the one predicate the compiler classifies as monotone in its read set
 without a solver query ([Which writes create an obligation](#which-writes-create-an-obligation)).
 Built-in rules for further shapes, such as negated membership or a comparison against a numeric
-cell, would replace z3 queries with checks of predictable cost.
+cell, would replace SMT queries with checks of predictable cost.
 
 ### Declared invariants
 

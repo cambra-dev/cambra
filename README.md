@@ -95,11 +95,15 @@ Ordered for a newcomer; each layer is precise about what is implemented versus d
 
 ## Building from source
 
-Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)) and
-[z3](https://github.com/Z3Prover/z3/releases) on `PATH`. The type checker decides a refinement
-subtyping question structural matching leaves open by running a query against z3 as a subprocess,
-so without it the test suite fails. `./ci.sh solver` reports whether it is there; CI installs the
-release pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+Requires a recent Rust toolchain (pinned in [rust-toolchain.toml](rust-toolchain.toml)). The type
+checker decides refinement subtyping queries with `rz3`, an SMT solver linked into the compiler, so
+building and running need no external solver.
+
+[z3](https://github.com/Z3Prover/z3/releases) is needed only for the solver cross-check, which
+sends every query to `z3` as well and fails a test when the answers differ:
+`CAMBRA_Z3_CROSS_CHECK=1 ./ci.sh test`, or `cargo test --features cambra/z3-cross-check`.
+`./ci.sh solver` reports whether `z3` is on `PATH`; CI installs the release pinned in
+[.github/actions/rust/action.yml](.github/actions/rust/action.yml).
 
 ```bash
 cargo build          # build

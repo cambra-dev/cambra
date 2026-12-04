@@ -18,12 +18,13 @@ ci_clippy() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
 ci_clippy_release() { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
-# The library with `test-helpers` on, and the differential oracle, the one target that turns
-# it on. The passes above compile the library without features, as a consumer builds it, and
-# under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
-# `test = false`, which `--all-targets` leaves out. `ci_formal` builds this configuration
-# but lints nothing. A configuration nothing compiles is a configuration that rots.
-ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test differential_oracle -- -D warnings; }
+# The library with `test-helpers` and `z3-cross-check` on, and the differential oracle, the one
+# target that turns `test-helpers` on. The passes above compile the library without features,
+# as a consumer builds it, and under `cfg(test)`, as the suite does; neither turns a feature
+# on, and the oracle is `test = false`, which `--all-targets` leaves out. `ci_formal` builds
+# the oracle's configuration and `ci_test` with `CAMBRA_Z3_CROSS_CHECK` set builds the
+# cross-check's, and neither lints. A configuration nothing compiles is a configuration that rots.
+ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers,z3-cross-check --lib --test differential_oracle -- -D warnings; }
 # `CAMBRA_REFINEMENT_ORDER` (read at runtime, in debug and test builds) sets the physical
 # order refinement sets are built in: `forward` (unset), `reverse`, or `random:<seed>`, which
 # draws one order per compiled program from the seed (`src/ccl/ty.rs`, `refinement_order`).
@@ -42,7 +43,23 @@ ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test
 # `--no-fail-fast` because the suite is many binaries: without it the first failing binary
 # ends the run and the rest never execute, so a red run reports the failure it found plus
 # an unknown number it did not look for.
-ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
+#
+# `CAMBRA_Z3_CROSS_CHECK=1` turns on `z3-cross-check` (`Cargo.toml`): every
+# refinement-entailment query also goes to `z3`, and an answer differing from `rz3`'s fails
+# the test that raised it. CI's `test` job sets it. `ci_solver` runs first, so a missing `z3`
+# reads as one line rather than as the suite's failures.
+ci_test() {
+  # The positional parameters carry the feature flag: an empty array is an unbound
+  # variable under `set -u` in bash 3.2, macOS's `/bin/bash`.
+  set --
+  if [[ -n "${CAMBRA_Z3_CROSS_CHECK:-}" ]]; then
+    # shellcheck disable=SC2310
+    # intentional: || returns the failure without exiting
+    ci_solver || return 1
+    set -- --features cambra/z3-cross-check
+  fi
+  .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast "$@"
+}
 # The suite with `debug_assertions` off, which no other gate runs: `ci_test`
 # runs it on, and `ci_clippy_release` lints that configuration without running
 # it. A check compiled out here and nowhere else makes two compilers, and the
@@ -81,19 +98,17 @@ ci_formal() {
   # everything: the test line reports neither.
   cargo test -q --features test-helpers --test differential_oracle -- --nocapture
 }
-# Refinement subtyping decides a structural deficit by asking `z3`
-# (`src/ccl/infer/solver/smt.rs`), spawned as a subprocess. Without the binary
-# every query fails and the thread's solver slot poisons, which shows up as
-# dozens of unrelated test failures reporting an OS error that never names z3 —
-# so this gate says it once, up front, instead. The `lake` precedent skips;
-# this one cannot, because a missing solver does not make a gate a no-op, it
-# makes the suite red.
+# The `z3` the cross-check runs (`ci_test`). Without the binary every
+# refinement-entailment query panics, which shows up as dozens of unrelated test
+# failures, so this gate says it once, up front, instead. The `lake` precedent
+# skips; this one cannot, because a cross-check without `z3` makes the suite red
+# rather than a no-op.
 ci_solver() {
   if ! command -v z3 >/dev/null 2>&1; then
-    echo "ci_solver: no \`z3\` on PATH — refinement subtyping runs queries against it," >&2
-    echo "  so the test suite fails with Process { message: \"No such file or directory\" }." >&2
+    echo "ci_solver: no \`z3\` on PATH — CAMBRA_Z3_CROSS_CHECK sends every" >&2
+    echo "  refinement-entailment query to it, so the test suite fails without it." >&2
     echo "  Install it from https://github.com/Z3Prover/z3/releases and put it on PATH;" >&2
-    echo "  .github/workflows/ci.yml pins the release CI installs." >&2
+    echo "  .github/actions/rust/action.yml pins the release CI installs." >&2
     return 1
   fi
 }
@@ -347,10 +362,6 @@ ci_fast() {
   # Lib+bins only (no --all-targets) — see the comment on `ci_clippy`.
   # shellcheck disable=SC2310
   { cargo clippy -p cambra -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
-  # Before `ci_test`, so a missing solver reads as one line rather than as the
-  # suite's failures.
-  # shellcheck disable=SC2310
-  ci_solver || failed=1
   # shellcheck disable=SC2310
   ci_test || failed=1
   # After `ci_test`: the frontend's tests dump the gallery programs through the
@@ -390,10 +401,6 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_doc || failed="${failed} doc"
-  # Before `ci_test`, for the reason `ci_solver`'s own comment gives.
-  # shellcheck disable=SC2310
-  # intentional: || captures failure without exiting
-  ci_solver || failed="${failed} solver"
   # Before `ci_test`, so the oracle binary exists by the time the suite runs:
   # the differential tests skip themselves without it, and a skip in the middle
   # of the gate is the failure mode this step exists to remove.

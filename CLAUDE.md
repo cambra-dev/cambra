@@ -11,10 +11,10 @@ cargo fmt        # Run formatter
 cargo build      # Build the project
 cargo clippy --all-targets -- -D warnings            # Lint (debug) — fast inner-loop check, NOT the full gate
 cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI runs this too; catches debug-only (cfg(debug_assertions)) breakage the debug pass misses
-./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + the `z3` check + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
+./ci.sh fast     # Inner-loop gate: fmt + debug clippy (lib/bins) + tests over every workspace member, plus the frontend's typecheck and vitest. Skips the release clippy pass, doc, shellcheck, doc-refs, formal, the editor grammars, and the vendored-bundle freshness check. ~1/3 the time of the full gate — use this while iterating.
 ./ci.sh formal   # The Lean model (formal/): `lake build` — which elaborates every theorem and evaluates every #guard — then the differential oracles. Skips loudly with no `lake` on PATH; fails instead under CI.
 ./ci.sh compiler_scaling  # Release compiler peak RSS budgets; see tools/compiler-scaling/README.md.
-./ci.sh solver   # Checks for `z3` on PATH. Refinement subtyping runs queries against it, so without it the suite is red; this reports it once instead of as dozens of unrelated failures. Runs inside `fast` and the full gate.
+./ci.sh solver   # Checks for `z3` on PATH. Refinement subtyping decides queries with the linked-in `rz3`; `z3` is needed only for the cross-check (`CAMBRA_Z3_CROSS_CHECK=1`, the `z3-cross-check` feature), which sends every query to both and fails on a disagreement. `ci_test` runs this check first when the cross-check is on; CI's `test` job turns it on.
 ./ci.sh editors  # The editor grammars (`editors/`) against the lexer: the TextMate grammar under Node, the Vim syntax file under headless Neovim, and the inspector's source-pane highlighting (`web/src/cambraSyntax.ts`) under Node, over every `.cambra` file, each editor's indentation against `editors/indent-cases.json`, and the language server through Neovim's client. Skips loudly per editor with no `node` or `nvim` on PATH; fails instead under CI. Part of the full gate, not of `fast`.
 ./ci.sh vscode   # The language server through VS Code's client and the extension in `editors/vscode/`, in a headless VS Code that the first run downloads (about 1 GB). Runs in CI's `editors` job, not in the local full gate. Pins the VS Code version (`CAMBRA_VSCODE_VERSION`, default in `ci_vscode`).
 ./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
@@ -28,7 +28,8 @@ GitHub's `test` job runs `./ci.sh test` with debug assertions on, and `test_no_a
 the suite with them off; both build at `opt-level=1` with `lto = "off"`. A debug test build checks
 the provenance gate on every compile. Both jobs set `CAMBRA_REFINEMENT_ORDER=random:<seed>` from
 the commit, so each draws a refinement order per compiled program; on a failure, `ci.sh` reruns
-each failing test forward and reversed and reports which order it fails in.
+each failing test forward and reversed and reports which order it fails in. The `test` job also
+sets `CAMBRA_Z3_CROSS_CHECK=1`, which compares every SMT query's `rz3` answer with `z3`'s.
 
 CI lints in **three configurations**, because each one compiles code the others do not. Passing the plain debug `cargo clippy` is **not** sufficient; the full `./ci.sh` and GitHub CI run all three.
 
@@ -36,7 +37,7 @@ CI lints in **three configurations**, because each one compiles code the others 
 |---|---|
 | `ci_clippy` | debug, all targets — the baseline |
 | `ci_clippy_release` | release: `#[cfg(debug_assertions)]`-gated items referenced by ungated code |
-| `ci_clippy_oracle` | the library with `test-helpers` on, and the differential oracle that requires it: `--all-targets` leaves out the oracle (`test = false`), and nothing else turns the feature on |
+| `ci_clippy_oracle` | the library with `test-helpers` and `z3-cross-check` on, and the differential oracle that requires `test-helpers`: `--all-targets` leaves out the oracle (`test = false`), and no other pass turns either feature on |
 
 The pattern is the same in each case: a configuration that nothing compiles is a configuration that rots, and the failure is silent rather than loud — a default-off feature hides a gated impl from every pass that leaves it off.
 
