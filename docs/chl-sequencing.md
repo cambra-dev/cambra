@@ -91,14 +91,15 @@ Ordering and `Temporal` are independent:
 - **Statements written one after another in a block are juxtaposed.** The iterations of a loop and
   the elements of a comprehension are juxtaposed as if they were adjacent statements, one for each
   position of the source.
-- **In a sequential context, juxtaposed statements run as `𝑠₁ ; 𝑠₂`.** The program behaves as if
-  `𝑠₁` ran to its end before `𝑠₂` started. The table below gives the end of each kind of statement.
+- **In a sequential context, juxtaposed statements run in written order.** The program behaves as
+  if `𝑠₁` ran to its end before `𝑠₂` started. This document writes that composition `𝑠₁ ; 𝑠₂`. The
+  table below gives the end of each kind of statement.
 - **In a sequential context, a loop's iterations are juxtaposed in its source's position order.**
   [Ordered loops](chl-spec.md#ordered-loops) defines that order for each kind of source: ascending
   index for a list, the key type's order for a set or a map, and arrival order for a source. A
   comprehension's elements follow the same order.
-- **In a concurrent context, juxtaposed statements run as `𝑠₁ | 𝑠₂`.** `𝑠₁` and `𝑠₂` are
-  unordered: they run in either order, interleaved, or in parallel.
+- **In a concurrent context, juxtaposed statements are unordered.** `𝑠₁` and `𝑠₂` run in either
+  order, interleaved, or in parallel. This document writes that composition `𝑠₁ | 𝑠₂`.
 - **Data dependencies order effects in both contexts.** An effect whose inputs depend on the
   outputs of another effect runs after that effect.
 - **`sequential` and `concurrent` define semantics.** The compiler need not keep them at run time.
