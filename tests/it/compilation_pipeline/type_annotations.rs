@@ -1686,7 +1686,7 @@ ys
                 ),
             ])),
             Box::new(Tile::Scalar(ColumnValue::Ints(vec![9, 10, 10, 11]))),
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("_0".into(), Predicate::True),
                 ("_1".into(), Predicate::True),
             ])),

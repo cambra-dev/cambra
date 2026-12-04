@@ -298,7 +298,7 @@ impl CartesianIteration {
                 (side.name.clone(), domain_predicate.clone())
             })
             .collect();
-        Predicate::Record(decided)
+        Predicate::record(decided)
     }
 
     fn offer(&self, guard: TileGuard, tiling: &Tiling, obsolete: &TileGuard) -> Tile {
@@ -326,6 +326,7 @@ impl CartesianIteration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::{ccl::Type, interpreter::TestDataSource};
 
     fn source(name: &str) -> crate::ccl::SourceDefinition<TestDataSource> {
@@ -354,7 +355,7 @@ mod tests {
         Predicate::at_or_below(Value::UInt(last))
     }
     fn product(a: Predicate, b: Predicate) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
             ("a".into(), a),
             ("b".into(), b),
         ]))))
@@ -530,11 +531,14 @@ mod tests {
         let arms = vec![batch(vec![0, 1]), batch(vec![2, 3])];
         assert!(
             arms.iter()
-                .all(|arm| matches!(arm, Predicate::RecordTrie(_)))
+                .all(|arm| matches!(arm, Predicate::Record(RecordPredicate::Indexed(_))))
         );
         let keys = if normalize {
             let keys = Predicate::union_all(arms);
-            assert!(matches!(keys, Predicate::RecordTrie(_)));
+            assert!(matches!(
+                keys,
+                Predicate::Record(RecordPredicate::Indexed(_))
+            ));
             keys
         } else {
             Predicate::Or(arms)
@@ -588,7 +592,7 @@ mod tests {
         );
         assert_eq!(rows(&mut *p), 8);
         p.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("a".into(), prefix(0)),
                 ("b".into(), Predicate::True),
                 ("c".into(), Predicate::True),
@@ -627,7 +631,7 @@ mod tests {
         let mut p = head(nested, Extent::uint_range(2));
         assert_eq!(rows(&mut *p), 8);
         p.release(product(
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 ("x".into(), prefix(0)),
                 ("y".into(), Predicate::True),
             ])),

@@ -810,7 +810,7 @@ impl TileOperator for Uncurry {
 /// is the pair of the two, and each key deeper stands one level higher, under its pair.
 fn paired(region: &Projection, pairs: CurryLevel) -> Projection {
     fn record(outer: Predicate, inner: Predicate) -> Predicate {
-        Predicate::Record(HashMap::from([
+        Predicate::record(HashMap::from([
             (tuple_field(0), outer),
             (tuple_field(1), inner),
         ]))
@@ -1018,7 +1018,7 @@ fn pair_two_levels(tile: Tile) -> Tile {
     ]));
     // A pair is complete where its outer key is — complete beneath, by the closure — or
     // where the inner level called it complete under its outer key.
-    let pair_statement = Predicate::record(HashMap::from([
+    let pair_statement = Predicate::normalized_record(HashMap::from([
         (tuple_field(0), domain_predicate),
         (tuple_field(1), Predicate::True),
     ]))
@@ -2938,7 +2938,7 @@ mod tests {
                 // Verify domain_predicate is transformed appropriately
                 assert_eq!(
                     domain_predicate,
-                    Predicate::Record(HashMap::from([
+                    Predicate::record(HashMap::from([
                         (tuple_field(0), Predicate::True),
                         (tuple_field(1), Predicate::True),
                     ])),
@@ -3097,7 +3097,7 @@ mod tests {
                 // Verify domain_predicate is transformed into a Record with both fields True
                 assert_eq!(
                     domain_predicate,
-                    Predicate::Record(HashMap::from([
+                    Predicate::record(HashMap::from([
                         (tuple_field(0), Predicate::True),
                         (tuple_field(1), Predicate::True),
                     ])),
@@ -4826,7 +4826,7 @@ mod uncurry_projection_tests {
 
     /// The pairs whose first component `first` admits and whose second `second` admits.
     fn pairs(first: Predicate, second: Predicate) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(
             [(tuple_field(0), first), (tuple_field(1), second)]
                 .into_iter()
                 .collect(),
@@ -4895,7 +4895,7 @@ mod uncurry_projection_tests {
     #[test]
     fn a_projection_beneath_the_pairs_pulls_the_path_of_each_pair() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
-        let pair = Predicate::Record(HashMap::from([
+        let pair = Predicate::record(HashMap::from([
             (tuple_field(0), point(2)),
             (tuple_field(1), point(1)),
         ]));
@@ -4968,7 +4968,7 @@ mod uncurry_projection_tests {
         };
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let pair = |outer: u64, inner: u64| {
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 (tuple_field(0), point(outer)),
                 (tuple_field(1), point(inner)),
             ]))
@@ -5155,7 +5155,7 @@ mod uncurry_projection_tests {
     fn a_region_beneath_a_standing_level_climbs_as_the_pairs_it_names() {
         let point = |k: u64| Predicate::point(Value::UInt(k));
         let record = |outer: Predicate, inner: Predicate| {
-            Predicate::Record(HashMap::from([
+            Predicate::record(HashMap::from([
                 (tuple_field(0), outer),
                 (tuple_field(1), inner),
             ]))

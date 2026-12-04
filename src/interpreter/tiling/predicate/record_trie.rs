@@ -320,7 +320,7 @@ impl RecordTrie {
     // type of an unrestricted field, so infer its type from a peer box.
     fn schema(arms: &[Predicate]) -> Option<Arc<[Field]>> {
         let mut indexed = arms.iter().filter_map(|arm| match arm {
-            Predicate::RecordTrie(t) => Some(t),
+            Predicate::Record(RecordPredicate::Indexed(t)) => Some(t),
             _ => None,
         });
         if let Some(first) = indexed.next() {
@@ -330,7 +330,7 @@ impl RecordTrie {
             }
             return Some(fields);
         }
-        let Predicate::Record(first) = &arms[0] else {
+        let Predicate::Record(RecordPredicate::Product(first)) = &arms[0] else {
             return None;
         };
         let names = crate::interpreter::fields_in_order(first.keys());
@@ -338,7 +338,7 @@ impl RecordTrie {
             .into_iter()
             .map(|name| {
                 let kind = arms.iter().find_map(|arm| {
-                    let Predicate::Record(fields) = arm else {
+                    let Predicate::Record(RecordPredicate::Product(fields)) = arm else {
                         return None;
                     };
                     let Predicate::Intervals(set) = fields.get(name)? else {
@@ -482,7 +482,7 @@ impl RecordTrie {
             out: &mut Vec<Predicate>,
         ) {
             let Node::Branch(edges) = node else {
-                out.push(Predicate::Record(path.clone()));
+                out.push(Predicate::record(path.clone()));
                 return;
             };
             let (field, rest) = fields.split_first().unwrap();
@@ -570,9 +570,13 @@ impl RecordTrie {
         )
     }
 
+    fn finish(self) -> Predicate {
+        Predicate::Record(RecordPredicate::from_index(self))
+    }
+
     // Keep an ordinary product when the decision at every level is independent
     // of the chosen edge. Existing consumers can still split that product.
-    fn finish(self) -> Predicate {
+    pub(super) fn independent_fields(&self) -> Option<HashMap<SmolStr, Predicate>> {
         let mut node = &self.root;
         let mut product = Vec::new();
         for field in self.fields.iter() {
@@ -580,12 +584,12 @@ impl RecordTrie {
                 unreachable!()
             };
             if edges[1..].iter().any(|e| e.child != edges[0].child) {
-                return Predicate::RecordTrie(self);
+                return None;
             }
             product.push((field, edges));
             node = &edges[0].child;
         }
-        Predicate::record(
+        Some(
             product
                 .into_iter()
                 .map(|(field, edges)| (field.name.clone(), field.region(edges)))
@@ -594,7 +598,7 @@ impl RecordTrie {
     }
 
     fn encode(&self, pred: &Predicate) -> Option<Option<Node>> {
-        if let Predicate::RecordTrie(other) = pred {
+        if let Predicate::Record(RecordPredicate::Indexed(other)) = pred {
             return self.reindex(other).map(Some);
         }
         if pred == &Predicate::False {
@@ -614,7 +618,11 @@ impl RecordTrie {
         }
         let record = match pred {
             Predicate::True => None,
-            Predicate::Record(fields) if fields.len() == self.fields.len() => Some(fields),
+            Predicate::Record(RecordPredicate::Product(fields))
+                if fields.len() == self.fields.len() =>
+            {
+                Some(fields)
+            }
             _ => return None,
         };
         let mut child = Node::Accept;
@@ -661,7 +669,10 @@ impl RecordTrie {
 
     pub(super) fn apply(&self, left: &Predicate, right: &Predicate, op: Op) -> Predicate {
         let mut fields = self.fields.clone();
-        if let (Predicate::RecordTrie(a), Predicate::RecordTrie(b)) = (left, right)
+        if let (
+            Predicate::Record(RecordPredicate::Indexed(a)),
+            Predicate::Record(RecordPredicate::Indexed(b)),
+        ) = (left, right)
             && a.fields != b.fields
         {
             // Only reuse a merged coordinate system if every dimension is compatible.
@@ -761,7 +772,7 @@ mod tests {
                 Value::UInt(y),
             )]))
         };
-        Predicate::record(HashMap::from([
+        Predicate::normalized_record(HashMap::from([
             ("x".into(), span(lo, hi)),
             ("y".into(), span(a, b)),
         ]))
@@ -804,7 +815,10 @@ mod tests {
                     assert_eq!(from_points.contains(key), from_tile.contains(key));
                 }
                 if matches!(mask, 0b0110 | 0b1001) {
-                    assert!(matches!(from_tile, Predicate::RecordTrie(_)));
+                    assert!(matches!(
+                        from_tile,
+                        Predicate::Record(RecordPredicate::Indexed(_))
+                    ));
                     assert_eq!(from_points, from_tile);
                 }
                 from_tile
@@ -860,10 +874,13 @@ mod tests {
         };
         let a = batch(&[0, 1, 2, 0], &[0, 1, 2, 0]);
         let b = batch(&[2, 1, 3], &[2, 0, 3]);
-        assert!(matches!(a, Predicate::RecordTrie(_)) && matches!(b, Predicate::RecordTrie(_)));
+        assert!(
+            matches!(a, Predicate::Record(RecordPredicate::Indexed(_)))
+                && matches!(b, Predicate::Record(RecordPredicate::Indexed(_)))
+        );
         assert_eq!(Predicate::True.intersect(&a), a);
         let joined = Predicate::union_all(vec![a.clone(), b.clone()]);
-        let Predicate::RecordTrie(joint) = &joined else {
+        let Predicate::Record(RecordPredicate::Indexed(joint)) = &joined else {
             panic!("batches of the same key type must share one index");
         };
         let products = joint.products();
@@ -903,7 +920,10 @@ mod tests {
             ),
             ("order".into(), site),
         ]));
-        assert!(matches!(tag_zero, Predicate::RecordTrie(_)));
+        assert!(matches!(
+            tag_zero,
+            Predicate::Record(RecordPredicate::Indexed(_))
+        ));
         assert!(tag_zero.is_applicable_to(&narrowed));
         assert!(!a.is_applicable_to(&narrowed));
     }
@@ -917,7 +937,7 @@ mod tests {
             ("item".into(), items),
         ]));
         let p = Predicate::from_column_value(&table);
-        assert!(matches!(p, Predicate::RecordTrie(_)));
+        assert!(matches!(p, Predicate::Record(RecordPredicate::Indexed(_))));
         let v = |s: &str| Value::String(s.into());
         let keys = |c: &str, i: &str| {
             Value::Record(HashMap::from([
@@ -929,7 +949,7 @@ mod tests {
             v("a"),
             v("é"),
         )]));
-        let cut = Predicate::record(HashMap::from([
+        let cut = Predicate::normalized_record(HashMap::from([
             ("customer".into(), span),
             ("item".into(), Predicate::True),
         ]));
@@ -957,7 +977,7 @@ mod tests {
         ]));
         let p = Predicate::from_column_value(&table);
         let clipped = p.minus(&Predicate::point(table.index_at(0)));
-        assert!(matches!(p, Predicate::RecordTrie(_)));
+        assert!(matches!(p, Predicate::Record(RecordPredicate::Indexed(_))));
         assert!(!clipped.contains(&table.index_at(0)));
         assert!(clipped.contains(&table.index_at(1)));
         assert!(clipped.contains(&table.index_at(2)));
@@ -998,7 +1018,10 @@ mod tests {
     fn overlapping_boxes_and_their_points_have_one_spelling() {
         let boxes = [rect(0, 4, 0, 2), rect(1, 3, 2, 4), rect(2, 5, 1, 1)];
         let union = Predicate::union_all(boxes.to_vec());
-        assert!(matches!(union, Predicate::RecordTrie(_)));
+        assert!(matches!(
+            union,
+            Predicate::Record(RecordPredicate::Indexed(_))
+        ));
         assert_eq!(
             union,
             Predicate::union_all(boxes.iter().rev().cloned().collect())
@@ -1039,7 +1062,8 @@ mod tests {
         // all of those points coexist, which is the unfavorable interval order.
         for n in [8, 16, 32, 64] {
             let boxes = (0..n).map(|i| rect(i, i + n - 1, 2 * i, 2 * i)).collect();
-            let Predicate::RecordTrie(trie) = Predicate::union_all(boxes) else {
+            let Predicate::Record(RecordPredicate::Indexed(trie)) = Predicate::union_all(boxes)
+            else {
                 panic!("staggered boxes are correlated");
             };
             fn entries(node: &Node) -> usize {

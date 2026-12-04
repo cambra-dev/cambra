@@ -417,6 +417,7 @@ impl TileProducer for IterateExtentProducer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::RecordPredicate;
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
     use intervalsets::MaybeEmpty;
     use intervalsets::ops::Contains;
@@ -658,7 +659,7 @@ mod tests {
         let predicate = extent.complete_region();
 
         match predicate {
-            Predicate::Record(fields) => {
+            Predicate::Record(RecordPredicate::Product(fields)) => {
                 assert_eq!(fields.len(), 2, "Record should have 2 fields");
                 assert_eq!(
                     fields.get(&tuple_field(0)),
@@ -679,7 +680,7 @@ mod tests {
                 assert!(!preds.is_empty(), "OR predicate should have terms");
                 for pred in &preds {
                     match pred {
-                        Predicate::Record(fields) => {
+                        Predicate::Record(RecordPredicate::Product(fields)) => {
                             assert_eq!(fields.len(), 2, "Record predicate should have all fields");
                         }
                         _ => panic!("Expected Record predicates in OR, got {pred:?}"),
@@ -843,7 +844,7 @@ mod projection_tests {
             .collect(),
         );
         let mut head = head(extent);
-        let first_a = Predicate::Record(
+        let first_a = Predicate::record(
             [
                 (SmolStr::new("a"), Predicate::point(Value::UInt(0))),
                 (SmolStr::new("b"), Predicate::True),

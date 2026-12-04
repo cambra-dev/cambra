@@ -2,6 +2,7 @@
 //! the program's producer chains, plans each edge between two of them, and drives the run on
 //! the calling thread. See `src/interpreter/design-dispatcher.md`, "Running a compiled program".
 
+use crate::interpreter::RecordPredicate;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::{PoisonError, RwLock};
@@ -2213,7 +2214,7 @@ impl LiveLeaf {
     fn probe_region(&self) -> Projection {
         fn probe(extent: &Extent) -> Predicate {
             match extent {
-                Extent::Record(fields) => Predicate::Record(
+                Extent::Record(fields) => Predicate::record(
                     fields
                         .iter()
                         .map(|(name, extent)| (name.clone(), probe(extent)))
@@ -2238,9 +2239,11 @@ fn yields_a_prefix(path: &[SmolStr], yielded: &Predicate) -> bool {
     let mut at = yielded;
     for field in path {
         at = match at {
-            Predicate::Record(fields) => fields.get(field).unwrap_or_else(|| {
-                panic!("a record range's yield names its field {field}: {yielded:?}")
-            }),
+            Predicate::Record(RecordPredicate::Product(fields)) => {
+                fields.get(field).unwrap_or_else(|| {
+                    panic!("a record range's yield names its field {field}: {yielded:?}")
+                })
+            }
             Predicate::True | Predicate::False => break,
             other => panic!(
                 "a record range's yield is a record of its fields' yields, not {other:?}, so the \
@@ -3784,7 +3787,7 @@ mod tests {
         assert_eq!(path, Some(vec![SmolStr::new("a")]));
         let path = path.expect("ordered by `a`");
         let yielded = |a: Predicate| {
-            Predicate::Record(
+            Predicate::record(
                 [(SmolStr::new("a"), a), (SmolStr::new("b"), Predicate::True)]
                     .into_iter()
                     .collect(),

@@ -210,7 +210,7 @@ impl Extensions {
                     spelled.insert(name.clone(), value);
                 }
                 match partial {
-                    true => (Value::Unit, Some(Predicate::record(parts))),
+                    true => (Value::Unit, Some(Predicate::normalized_record(parts))),
                     false => (Value::Record(spelled), None),
                 }
             }
@@ -554,7 +554,7 @@ mod tests {
         let first = source.at(reader, outer.to_vec(), &[pair(0, 0)]);
         assert_eq!(source.at(reader, outer.to_vec(), &[pair(0, 1)]), first);
         let row = |outer: u64, inner| {
-            Predicate::record(HashMap::from([
+            Predicate::normalized_record(HashMap::from([
                 (
                     crate::interpreter::tuple_field(0),
                     Predicate::point(Value::UInt(outer)),

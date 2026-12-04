@@ -1,7 +1,9 @@
 //! The [`Predicate`] type: subset-of-an-extent descriptions used by guards, plus
 //! the column-value conversions and the function domain-sort helper.
 
+mod record;
 mod record_trie;
+pub use record::RecordPredicate;
 use record_trie::{Op, RecordTrie};
 use smol_str::SmolStr;
 use std::cmp::Ordering;
@@ -47,7 +49,10 @@ impl<'a> Componentwise<'a> {
                 let (q, y) = b.split_qualification();
                 Some(Self::Qualified([(p, q), (x, y)]))
             }
-            (Predicate::Record(left), Predicate::Record(right)) => {
+            (
+                Predicate::Record(RecordPredicate::Product(left)),
+                Predicate::Record(RecordPredicate::Product(right)),
+            ) => {
                 assert!(
                     left.len() == right.len() && left.keys().all(|k| right.contains_key(k)),
                     "records over one domain have one schema: {a:?} and {b:?}"
@@ -70,7 +75,7 @@ impl<'a> Componentwise<'a> {
     /// Build in the same component order as `pairs`, without sorting or copying the inputs.
     fn map(&self, mut f: impl FnMut(usize, &Predicate, &Predicate) -> Predicate) -> Predicate {
         match self {
-            Self::Record(left, right) => Predicate::record(
+            Self::Record(left, right) => Predicate::normalized_record(
                 left.iter()
                     .enumerate()
                     .map(|(i, (k, p))| (k.clone(), f(i, p, &right[k])))
@@ -128,7 +133,9 @@ impl<'a> Componentwise<'a> {
                 let fields = crate::interpreter::fields_in_order(left.keys());
                 let pairs: Vec<_> = fields.iter().map(|&k| (&left[k], &right[k])).collect();
                 staircase(&pairs, |parts| {
-                    Predicate::record(fields.iter().map(|&k| k.clone()).zip(parts).collect())
+                    Predicate::normalized_record(
+                        fields.iter().map(|&k| k.clone()).zip(parts).collect(),
+                    )
                 })
             }
             Self::Qualified(pairs) => staircase(pairs, |parts| {
@@ -231,10 +238,8 @@ pub enum Predicate {
     /// An ordered scalar key's admitted values. Never built over records: a record key is
     /// described field by field, as a [`Record`](Self::Record) or a union of them.
     Intervals(IntervalSet<Value>),
-    /// A componentwise predicate over a record key: the AND of each field's predicate.
-    Record(HashMap<SmolStr, Predicate>),
-    /// A union of products over indexed, ordered record fields.
-    RecordTrie(RecordTrie),
+    /// A record key, stored as independent field regions or a correlated index.
+    Record(RecordPredicate),
     /// The union of multiple predicates — admits any value accepted by any arm.
     ///
     /// A union of componentwise predicates as [`Predicate::flatten_or`] leaves it: no two arms join
@@ -336,17 +341,27 @@ impl Predicate {
             // caller wants a watermark over a flat domain, so there is nothing to answer.
             Predicate::Qualified { .. } => None,
             // A record key is not a position, and `True` and `False` bound nothing.
-            Predicate::RecordTrie(_)
-            | Predicate::Record(_)
-            | Predicate::True
-            | Predicate::False => None,
+            Predicate::Record(_) | Predicate::True | Predicate::False => None,
         }
     }
 
     pub(crate) fn expanded_record(&self) -> std::borrow::Cow<'_, Self> {
         match self {
-            Self::RecordTrie(t) => std::borrow::Cow::Owned(Self::Or(t.products())),
+            Self::Record(RecordPredicate::Indexed(t)) => {
+                std::borrow::Cow::Owned(Self::Or(t.products()))
+            }
             _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// Alternatives to visit when an operator acts on one product at a time.
+    pub(crate) fn alternatives(&self) -> Option<std::borrow::Cow<'_, [Predicate]>> {
+        match self {
+            Self::Or(arms) => Some(std::borrow::Cow::Borrowed(arms)),
+            Self::Record(RecordPredicate::Indexed(index)) => {
+                Some(std::borrow::Cow::Owned(index.products()))
+            }
+            _ => None,
         }
     }
 
@@ -404,13 +419,19 @@ impl Predicate {
         })
     }
 
-    /// A [`Record`](Self::Record) componentwise predicate over `fields`, in canonical form: a field
-    /// admitting nothing makes the componentwise predicate admit nothing ([`Componentwise`]).
-    pub(crate) fn record(fields: HashMap<SmolStr, Predicate>) -> Predicate {
+    /// Keep a predicate per named field, including empty fields. Structural
+    /// operations such as permutation and reshape read these components individually.
+    pub fn record(fields: HashMap<SmolStr, Predicate>) -> Self {
+        Self::Record(RecordPredicate::Product(fields))
+    }
+
+    /// The canonical region for a product. In set algebra one empty field
+    /// makes the whole product empty.
+    pub(crate) fn normalized_record(fields: HashMap<SmolStr, Predicate>) -> Self {
         if fields.values().any(Predicate::is_false) {
-            Predicate::False
+            Self::False
         } else {
-            Predicate::Record(fields)
+            Self::record(fields)
         }
     }
 
@@ -563,12 +584,20 @@ impl Predicate {
         match self {
             Predicate::False => Some(false),
             Predicate::True => Some(true),
-            Predicate::Record(m) if m.iter().all(|(_, p)| p.is_true()) => Some(true),
+            Predicate::Record(RecordPredicate::Product(m))
+                if m.iter().all(|(_, p)| p.is_true()) =>
+            {
+                Some(true)
+            }
             // A record's fields are an AND, so one empty field admits nothing however
             // much the others admit. Reading only an all-empty record as empty leaves a
             // predicate admitting nothing looking like one that admits something, and
             // every simplification that tests for emptiness then declines to make itself.
-            Predicate::Record(m) if m.iter().any(|(_, p)| p.is_false()) => Some(false),
+            Predicate::Record(RecordPredicate::Product(m))
+                if m.iter().any(|(_, p)| p.is_false()) =>
+            {
+                Some(false)
+            }
             Predicate::Intervals(i) if i.is_empty() => Some(false),
             Predicate::Intervals(i) if is_whole(i, sample(i).and_then(type_range).as_ref()) => {
                 Some(true)
@@ -624,7 +653,7 @@ impl Predicate {
                     )
                 })
                 .collect(),
-            Predicate::Record(m) => {
+            Predicate::Record(RecordPredicate::Product(m)) => {
                 assert!(fields.len() == m.len() && fields.keys().all(|f| m.contains_key(f)));
                 m.clone()
             }
@@ -643,7 +672,8 @@ impl Predicate {
             (Predicate::True, p) | (p, Predicate::True) => p.clone(),
             // False is the empty predicate: annihilator under intersection.
             (Predicate::False, _) | (_, Predicate::False) => Predicate::False,
-            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+            (Predicate::Record(RecordPredicate::Indexed(trie)), _)
+            | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Meet)
             }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
@@ -675,7 +705,8 @@ impl Predicate {
             (_, o) if o.is_true() => Predicate::False,
             // ∅ ∖ p = ∅
             (s, _) if s.is_false() => Predicate::False,
-            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+            (Predicate::Record(RecordPredicate::Indexed(trie)), _)
+            | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Minus)
             }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
@@ -704,9 +735,9 @@ impl Predicate {
             (Predicate::True, Predicate::Union { tags, rest }) => {
                 Predicate::tagged(tags.map(|_, q| Predicate::True.minus(q)), !rest)
             }
-            (Predicate::True, Predicate::Record(m)) => {
+            (Predicate::True, Predicate::Record(RecordPredicate::Product(m))) => {
                 let whole = m.keys().map(|k| (k.clone(), Predicate::True)).collect();
-                Predicate::Record(whole).minus(other)
+                Predicate::record(whole).minus(other)
             }
             (a, b) => match Componentwise::of(a, b) {
                 Some(shape) => shape.minus(),
@@ -722,7 +753,8 @@ impl Predicate {
             (Predicate::True, _) | (_, Predicate::True) => Predicate::True,
             // False is the empty predicate: identity under union.
             (Predicate::False, p) | (p, Predicate::False) => p.clone(),
-            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+            (Predicate::Record(RecordPredicate::Indexed(trie)), _)
+            | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Join)
             }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => Predicate::intervals(a.union(b)),
@@ -801,14 +833,7 @@ impl Predicate {
             Predicate::True => true,
             Predicate::False => false,
             Predicate::Intervals(s) => holds(s, value),
-            Predicate::RecordTrie(trie) => trie.contains(value),
-            Predicate::Record(m) => match value {
-                Value::Record(fields) => m
-                    .iter()
-                    .all(|(k, p)| fields.get(k).map(|v| p.contains(v)).unwrap_or(false)),
-                _ => false,
-            },
-            // Or: value is admitted if any arm admits it.
+            Predicate::Record(record) => record.contains(value),
             Predicate::Or(arms) => arms.iter().any(|a| a.contains(value)),
             // Union: value is admitted if the per-variant predicate for its tag admits its inner value.
             Predicate::Union { tags, rest } => match value {
@@ -874,7 +899,7 @@ impl Predicate {
                 TagMap::from_arms(vec![(tag, Predicate::point(*inner))]),
                 false,
             ),
-            Value::Record(fields) => Predicate::Record(
+            Value::Record(fields) => Predicate::record(
                 fields
                     .into_iter()
                     .map(|(name, field)| (name, Predicate::point(field)))
@@ -1063,7 +1088,7 @@ impl Predicate {
                 let (above, outer) = enclosing.split_qualification();
                 Predicate::qualified(
                     above.clone(),
-                    Predicate::record(HashMap::from([
+                    Predicate::normalized_record(HashMap::from([
                         (SmolStr::from(fields.0), outer.clone()),
                         (SmolStr::from(fields.1), here.clone()),
                     ])),
@@ -1103,11 +1128,9 @@ impl Predicate {
                 let (enclosing, here) = self.split_qualification();
                 let halves =
                     HashMap::from([(SmolStr::from(fields.0), ()), (SmolStr::from(fields.1), ())]);
-                let arms = match here {
-                    Predicate::Or(arms) => arms.clone(),
-                    Predicate::RecordTrie(t) => t.products(),
-                    one => vec![one.clone()],
-                };
+                let arms = here
+                    .alternatives()
+                    .unwrap_or_else(|| std::borrow::Cow::Borrowed(std::slice::from_ref(here)));
                 arms.iter()
                     .map(|pair| {
                         let mut split = pair.split_record(&halves);
@@ -1421,7 +1444,7 @@ impl Predicate {
         let steps: Vec<Predicate> = (0..names.len())
             .map(|i| {
                 let last = i + 1 == names.len();
-                Predicate::Record(
+                Predicate::record(
                     names
                         .iter()
                         .enumerate()
@@ -1578,16 +1601,7 @@ impl Predicate {
                 };
                 value_is_of_extent(sample, &extent)
             }
-            Predicate::RecordTrie(trie) => trie.applicable(&extent),
-            Predicate::Record(pred_fields) => match &extent {
-                Extent::Record(ext_fields) => {
-                    pred_fields.len() == ext_fields.len()
-                        && pred_fields
-                            .iter()
-                            .all(|(k, p)| ext_fields.get(k).is_some_and(|e| p.is_applicable_to(e)))
-                }
-                _ => false,
-            },
+            Predicate::Record(record) => record.applicable(&extent),
             // Handled by `is_applicable_over`, which carries the levels these two need.
             Predicate::Qualified { .. } | Predicate::Or(_) => {
                 unreachable!("a path-shaped predicate is checked over its levels")
@@ -1992,7 +2006,7 @@ mod tests {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     fn record_pred(fields: &[(&str, Predicate)]) -> Predicate {
-        Predicate::Record(
+        Predicate::record(
             fields
                 .iter()
                 .map(|(k, v)| (SmolStr::from(*k), v.clone()))
@@ -2912,7 +2926,7 @@ mod tests {
             let per_row = Predicate::union_all(
                 (0..3)
                     .map(|row| {
-                        Predicate::Record(HashMap::from([
+                        Predicate::record(HashMap::from([
                             (
                                 "_0".into(),
                                 Predicate::from_column_value(&prefix.slice(row..row + 1)),
@@ -2961,7 +2975,7 @@ mod tests {
             ),
         ]));
         let p = Predicate::from_column_value(&keys);
-        assert!(matches!(p, Predicate::RecordTrie(_)));
+        assert!(matches!(p, Predicate::Record(RecordPredicate::Indexed(_))));
         for row in 0..keys.len() {
             assert!(p.contains(&keys.index_at(row)));
         }
@@ -3067,7 +3081,7 @@ mod tests {
     fn subtracting_record_rows_preserves_sparse_keys_and_joins_clipped_arms() {
         let keys = |xs: &[u64], ys: &[u64]| Predicate::from_column_value(&pairs(xs, ys));
         let customer = |x| {
-            Predicate::record(HashMap::from([
+            Predicate::normalized_record(HashMap::from([
                 ("_0".into(), Predicate::point(Value::UInt(x))),
                 ("_1".into(), Predicate::True),
             ]))
@@ -3087,7 +3101,7 @@ mod tests {
     fn arm_count(p: &Predicate) -> usize {
         match p {
             Predicate::Or(arms) => arms.len(),
-            Predicate::RecordTrie(t) => t.products().len(),
+            Predicate::Record(RecordPredicate::Indexed(t)) => t.products().len(),
             _ => 1,
         }
     }
@@ -3494,7 +3508,7 @@ mod tests {
         let result = r1.union(&r2);
         // The extra y values hold for only some x values.
         assert!(
-            matches!(result, Predicate::RecordTrie(_)),
+            matches!(result, Predicate::Record(RecordPredicate::Indexed(_))),
             "expected a correlated key set, got {result:?}"
         );
         assert_eq!(result.as_bool(), None); // non-trivial
@@ -4099,7 +4113,7 @@ mod tests {
 
     #[test]
     fn applicable_record_predicate_to_matching_record_extent() {
-        let pred = Predicate::Record(
+        let pred = Predicate::record(
             [
                 ("x".into(), Predicate::True),
                 ("y".into(), Predicate::False),
@@ -4111,13 +4125,13 @@ mod tests {
 
     #[test]
     fn applicable_record_predicate_with_typed_fields() {
-        let pred = Predicate::Record([("n".into(), int_intervals(&[1, 2]))].into());
+        let pred = Predicate::record([("n".into(), int_intervals(&[1, 2]))].into());
         assert!(pred.is_applicable_to(&record_ext(&[("n", int())])));
     }
 
     #[test]
     fn applicable_record_predicate_rejects_missing_key() {
-        let pred = Predicate::Record([("x".into(), Predicate::True)].into());
+        let pred = Predicate::record([("x".into(), Predicate::True)].into());
         // Record extent has "x" and "y" but the predicate only covers "x".
         assert!(!pred.is_applicable_to(&record_ext(&[("x", int()), ("y", int())])));
     }
@@ -4125,13 +4139,13 @@ mod tests {
     #[test]
     fn applicable_record_predicate_rejects_wrong_field_type() {
         // "x" field predicate is an Int interval but the extent says Bool.
-        let pred = Predicate::Record([("x".into(), int_intervals(&[1]))].into());
+        let pred = Predicate::record([("x".into(), int_intervals(&[1]))].into());
         assert!(!pred.is_applicable_to(&record_ext(&[("x", bool_ext())])));
     }
 
     #[test]
     fn applicable_record_predicate_rejects_scalar_extent() {
-        let pred = Predicate::Record([("x".into(), Predicate::True)].into());
+        let pred = Predicate::record([("x".into(), Predicate::True)].into());
         assert!(!pred.is_applicable_to(&int()));
     }
 
