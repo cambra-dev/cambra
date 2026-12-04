@@ -181,7 +181,7 @@ use crate::ccl::RecordEntry;
 use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::is_free,
-    mut_scope::{self, Muts, is_mut_var, under_params, with},
+    mut_scope::{self, Muts, is_mut_var, under_params, with_storage},
     opaque_output::is_annotated_result,
     provenance::{self, Nature},
     subst::Subst,
@@ -881,12 +881,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
-            let inner = with(muts, &binding);
+            let inner = with_storage(muts, &binding, storage);
             rebuild(TypedExprNode::MutDecl {
+                storage,
                 init: Box::new(normalize(*init, muts)),
                 body: Box::new(normalize(*body, &inner)),
                 binding,

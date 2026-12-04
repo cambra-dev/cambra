@@ -387,11 +387,11 @@ fn a_re_keying_constructor_takes_an_empty_literal(#[case] code: &str) {
     sum([1 for _ in s])
 "#}, 1)]
 #[case::a_mutable_set(indoc! {r#"
-    seen: Mut(Set(String), Txn) := box(set([]))
+    seen: Cell(Set(String)) := box(set([]))
     0
 "#}, 0)]
 #[case::a_mutable_map(indoc! {r#"
-    seen: Mut(Map(String, Int), Txn) := box(map([]))
+    seen: Cell(Map(String, Int)) := box(map([]))
     0
 "#}, 0)]
 fn an_empty_re_keyed_literal_takes_its_key_from_its_uses(#[case] code: &str, #[case] count: i64) {
@@ -1315,7 +1315,7 @@ fn list_element_errors(body: &str) -> Option<String> {
         out << [acc]
 "}, None)]
 #[case::transactional_variable_written_in_the_block(indoc! {"
-    q: Mut(Int, Txn) := 0
+    q: Cell(Int) := 0
     with begin():
         q := q + 1
         out << [q, 1]

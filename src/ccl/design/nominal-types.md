@@ -74,7 +74,7 @@ An invariant parameter is one of two `Variance`s, which a join treats differentl
   occurrence reads (`nominal::sides`).
 
 This is the polar treatment of an invariant constructor in subtyping inference with lazy joins: a
-join of `Cell(Int@1)` and `Cell(Int@2)` is the application whose output side is their join, `Int`,
+join of `Transform(Int@1)` and `Transform(Int@2)` is the application whose output side is their join, `Int`,
 and whose input side is their meet, which both arms are subtypes of. Equating the two arms'
 arguments instead would need a join computed when the bounds are recorded, which the solver does
 not do.

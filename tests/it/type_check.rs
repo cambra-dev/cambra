@@ -4388,8 +4388,7 @@ mod binder_slot_records_the_bound_at_type {
     }
 
     /// A mutable variable introduction binds at the **history**, though its initializer
-    /// is a plain value. Reading the initializer's type here is what used to make
-    /// `collect_txn_mut_vars` fall back to the annotation.
+    /// is a plain value.
     #[test]
     fn mut_var_introduction_binds_at_the_history() {
         let b = binder_of(
@@ -6548,7 +6547,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
     0
 "#})]
 #[case::transactional(indoc! {r#"
-    m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+    m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
     for r in [1, 2, 3]:
         with begin():
             m["c"] := 3
@@ -6567,7 +6566,7 @@ fn a_keyed_write_types_against_the_collection(#[case] code: &str) {
 fn a_keyed_write_checks_key_and_value_separately(#[case] write: &str, #[case] expected: &str) {
     let code = indoc::formatdoc!(
         r#"
-            m: Mut(Map(String, Int), Txn) := box(map([("a", 1), ("b", 2)]))
+            m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
             for r in [1, 2, 3]:
                 with begin():
                     {write}

@@ -529,7 +529,7 @@ fn moving_a_program_to_another_port_keeps_its_state() {
     assert_port_released(old_port);
 }
 
-/// A transactional variable survives an edit to the writer that commits it.
+/// A root cell survives an edit to the writer that commits it.
 ///
 /// The commit store is rebuilt, because the edit is inside its recurrence, and
 /// resumes `latest` from the value the retired version had committed. The read
@@ -1773,7 +1773,7 @@ fn a_version_loading_state_is_not_a_cold_start() {
     );
 }
 
-/// An induction accumulator carries the same way a transactional variable does,
+/// An induction accumulator carries the same way a root cell does,
 /// and the value reaches the arithmetic that migrates it.
 ///
 /// Built here rather than named because it has no `{PORT}` to substitute: the
@@ -1822,7 +1822,7 @@ fn an_induction_accumulator_carries_into_its_replacement() {
 #[test]
 fn a_map_valued_variable_carries_whole() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for r in [1]:
             with begin():
                 qty["sol"] := 5
@@ -1831,7 +1831,7 @@ fn a_map_valued_variable_carries_whole() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := held
+        qty_units: Cell(Map(String, Int)) := held
         for r in [1]:
             with begin():
                 qty_units["sol"] := 9
@@ -1869,7 +1869,7 @@ fn a_map_valued_variable_carries_whole() {
 const SCALED_QTY: &str = indoc! {r#"
     @LoadFrom(qty)
     held <: Map(String, Int)
-    qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+    qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
     for c in [1]:
         with begin():
             qty_units["xrp"] := 70000
@@ -1919,7 +1919,7 @@ fn refused_reload_left_v1<T: PartialEq + std::fmt::Debug>(
 fn a_loaded_collection_is_transformed_into_its_replacement() {
     // Whole units.
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -1963,7 +1963,7 @@ fn a_loaded_collection_is_transformed_into_its_replacement() {
 #[test]
 fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -1974,7 +1974,7 @@ fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := [q for q in held]
+        qty_units: Cell(Map(String, Int)) := [q for q in held]
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2009,7 +2009,7 @@ fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
 fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
     // A quantity and the lot it was booked under.
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, {units: Int, lot: Int}), Txn) := box(map([("btc", (units=2, lot=7)), ("eth", (units=1, lot=8))]))
+        qty: Cell(Map(String, {units: Int, lot: Int})) := box(map([("btc", (units=2, lot=7)), ("eth", (units=1, lot=8))]))
         for c in [1]:
             with begin():
                 qty["sol"] := (units=3, lot=9)
@@ -2019,7 +2019,7 @@ fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held <: Map(String, {units: Int, lot: Int})
-        qty_units: Mut(Map(String, {units: Int, lot: Int}), Txn) := box([(units=q.units * 10000, lot=q.lot) for q in held])
+        qty_units: Cell(Map(String, {units: Int, lot: Int})) := box([(units=q.units * 10000, lot=q.lot) for q in held])
         for c in [1]:
             with begin():
                 qty_units["xrp"] := (units=70000, lot=1)
@@ -2066,7 +2066,7 @@ fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
 #[test]
 fn a_collection_load_naming_nothing_is_refused() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -2077,7 +2077,7 @@ fn a_collection_load_naming_nothing_is_refused() {
     let v2 = indoc! {r#"
         @LoadFrom(nonesuch)
         held <: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+        qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2125,7 +2125,7 @@ fn a_collection_load_naming_nothing_is_refused() {
 #[test]
 fn a_bounded_annotation_does_not_weaken_a_collections_shape_check() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -2134,7 +2134,7 @@ fn a_bounded_annotation_does_not_weaken_a_collections_shape_check() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held <: Map(String, String)
-        labels: Mut(Map(String, String), Txn) := box([q + "!" for q in held])
+        labels: Cell(Map(String, String)) := box([q + "!" for q in held])
         await_final(labels)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2220,19 +2220,19 @@ fn a_load_chains_across_successive_versions() {
             name = name,
         )
     };
-    let v1 = fold("a: Mut(Int, Txn) := 6", "a");
+    let v1 = fold("a: Cell(Int) := 6", "a");
     let v2 = fold(
         indoc::indoc! {r#"
             @LoadFrom(a)
             held: Int
-            b: Mut(Int, Txn) := held * 10"#},
+            b: Cell(Int) := held * 10"#},
         "b",
     );
     let v3 = fold(
         indoc::indoc! {r#"
             @LoadFrom(b)
             held: Int
-            c: Mut(Int, Txn) := held * 100"#},
+            c: Cell(Int) := held * 100"#},
         "c",
     );
 
@@ -2256,8 +2256,8 @@ fn a_load_chains_across_successive_versions() {
 #[test]
 fn a_version_may_load_more_than_one_variable() {
     let v1 = indoc! {r#"
-        p: Mut(Int, Txn) := 0
-        q: Mut(Int, Txn) := 0
+        p: Cell(Int) := 0
+        q: Cell(Int) := 0
         for c in [1]:
             with begin():
                 p := p + 3
@@ -2269,7 +2269,7 @@ fn a_version_may_load_more_than_one_variable() {
         hp: Int
         @LoadFrom(q)
         hq: Int
-        r: Mut(Int, Txn) := hp * 100 + hq
+        r: Cell(Int) := hp * 100 + hq
         for c in [1]:
             with begin():
                 r := r + 1
@@ -2291,7 +2291,7 @@ fn a_version_may_load_more_than_one_variable() {
 #[test]
 fn both_directions_of_refusal_are_reported_together() {
     let v1 = indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for c in [1]:
             with begin():
                 a := a + 7
@@ -2301,7 +2301,7 @@ fn both_directions_of_refusal_are_reported_together() {
     let v2 = indoc! {r#"
         @LoadFrom(nonesuch)
         held: Int
-        b: Mut(Int, Txn) := held
+        b: Cell(Int) := held
         for c in [1]:
             with begin():
                 b := b + 1
@@ -2337,8 +2337,8 @@ fn an_undriven_store_has_no_value_to_load() {
     let v1 = |read: &str| {
         format!(
             indoc! {r#"
-                x: Mut(Int, Txn) := 41
-                y: Mut(Int, Txn) := 0
+                x: Cell(Int) := 41
+                y: Cell(Int) := 0
                 for c in [1]:
                     with begin():
                         x := x + 1
@@ -2353,7 +2353,7 @@ fn an_undriven_store_has_no_value_to_load() {
     let v2 = indoc! {r#"
         @LoadFrom(x)
         held: Int
-        y: Mut(Int, Txn) := 0
+        y: Cell(Int) := 0
         for c in [1]:
             with begin():
                 y := y + held
@@ -3213,7 +3213,7 @@ fn a_finished_transaction_over_a_fixed_collection_does_not_replay() {
     let program = |step: &str| {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                log: Cell(String) := ""
                 for m in ["a", "b", "c", "d"]:
                     with begin():
                         {step}
@@ -3276,7 +3276,7 @@ fn transactions_across_reloads(
                 out = test_sink()
                 pools = test_sink()
                 total = test_sink()
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 for x in {source}:
                     with begin():
                         pool := pool - ({step}) + {mark}
@@ -4187,7 +4187,7 @@ fn a_filtered_fold_resumes_at_a_position_of_the_collection_it_filters() {
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "rs!t!");
 }
 
-/// Two writers to one transactional variable each keep their own place across a reload taken at a
+/// Two writers to one root cell each keep their own place across a reload taken at a
 /// drained boundary partway through their source.
 ///
 /// Each writer's site has its own iteration, so each rebuilt drive starts where its own
@@ -4203,7 +4203,7 @@ fn two_writers_to_one_variable_each_keep_their_place() {
     let program = |step: &str| {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                log: Cell(String) := ""
                 for m in source1():
                     with begin():
                         log := log + m
@@ -4575,7 +4575,7 @@ fn boundary_pair(transactional: bool, items: &str, mark: &str) -> String {
     if transactional {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                log: Cell(String) := ""
                 for m in {items}:
                     with begin():
                         log := log + m + "{mark}"
@@ -4715,11 +4715,11 @@ fn await_final_on_an_induction_accumulator_is_refused() {
         await_final(log)
     "#};
     let rendered = match LiveProgram::start_text(&mut ctx, program, &no_main) {
-        Ok(_) => panic!("`await_final` applies to a transactional variable"),
+        Ok(_) => panic!("`await_final` applies to a root cell"),
         Err(errors) => format!("{errors:?}"),
     };
     assert!(
-        rendered.contains("not a transactional mutable variable"),
+        rendered.contains("is not declared as a root cell"),
         "the error names what `await_final` applies to, got {rendered}",
     );
 }
@@ -5099,7 +5099,7 @@ fn a_reload_does_not_seed_an_accumulator_from_a_released_in_full_binding() {
 #[test]
 fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -5110,7 +5110,7 @@ fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+        qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -5144,7 +5144,7 @@ fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     x
 "#}, 1000)]
 #[case::transaction(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     for r in [z for z in source1() if z > THRESHOLD]:
         with begin():
             pool := pool + r

@@ -6,8 +6,8 @@
 //! [`crate::ccl::comprehension`]'s, which runs after A-normalization. What
 //! lowering settles is what only the surface AST can answer: a target that
 //! names no value, a guard before any generator, and which names a body or
-//! guard reads as a comprehension local rather than as a transactional mutable
-//! variable.
+//! guard reads as a comprehension local rather than as a root
+//! cell.
 
 use super::*;
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 /// [`Comprehension`](TypedExprNode::Comprehension) node.
 ///
 /// Generators stay in source order. Each generator's target shadows a like-spelled
-/// transactional mutable variable over the clauses to its right and over the
+/// root cell over the clauses to its right and over the
 /// element, which is the scope [`crate::ccl::scope`] gives it: `[x for x in
 /// xs]` reads `x` in the element as the comprehension local.
 pub(super) fn lower_list_comp(

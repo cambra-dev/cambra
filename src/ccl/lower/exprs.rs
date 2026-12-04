@@ -219,7 +219,7 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
-        // `await_final(x)` — the terminal read of a transactional mutable variable: `x`'s
+        // `await_final(x)` — the terminal read of a root cell: `x`'s
         // final committed value once its whole commit history completes (CHL spec,
         // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the
         // reducing builtin; `transact_phase` replaces it with `final_or_default`
@@ -246,7 +246,7 @@ pub(super) fn lower_call(
                 ));
             };
             // Another module's public mutable variable is named through its qualifier, and its
-            // type, `Mut(V, Txn)`, is checked where the await's scheme is instantiated.
+            // history type is checked where the await's scheme is instantiated.
             if let ChlExpr::Qualified(q) = &arg.node {
                 if ctx.in_tx_body {
                     return Err(LoweringError::unsupported(
@@ -265,19 +265,19 @@ pub(super) fn lower_call(
             let ChlExpr::Name(id) = &arg.node else {
                 return Err(LoweringError::unsupported(
                     arg.span,
-                    "await_final takes a transactional mutable variable by name",
+                    "await_final takes a root cell by name",
                 ));
             };
             let name = id.as_str();
-            if ctx.unreadable.contains(name) && !ctx.is_transactional_mut_var(name) {
+            if ctx.unreadable.contains(name) && !ctx.root_cells.contains(name) {
                 return Err(LoweringError::parse_hole(arg.span));
             }
-            if !ctx.is_transactional_mut_var(name) || ctx.is_shadowed(name) {
+            if !ctx.is_root_cell(name) {
                 return Err(LoweringError::unsupported(
                     arg.span,
                     format!(
-                        "`{name}` is not a transactional mutable variable, so it has no commit history to \
-                         await. `await_final` applies to a `{name}: Mut(V, Txn) := …` mutable variable; an \
+                        "`{name}` is not declared as a root cell, so it has no commit history to \
+                         await. `await_final` applies to a `{name}: Cell(V) := …` declaration; an \
                          induction accumulator's final value is read by naming it after its loop"
                     ),
                 ));

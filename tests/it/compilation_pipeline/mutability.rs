@@ -99,9 +99,9 @@ fn nested_whole_borrowed_writes_reach_the_continuation() {
     calls * 100 + r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
 "#}, 175)]
 #[case::transaction(indoc! {r#"
-    def bump(x: Mut(Int, Txn)):
+    def bump(x: Mut(Int)):
         x += 1
-    r: Mut({a: Int, b: Int}, Txn) := (a=2, b=5)
+    r: Cell({a: Int, b: Int}) := (a=2, b=5)
     with begin():
         bump(&r.a)
     result = await_final(r)
@@ -217,7 +217,7 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
     r[int_to_uint(0)]!.x * 10 + r[int_to_uint(0)]!.y
 "#}, 72)]
 #[case::transaction(indoc! {r#"
-    r: Mut({a: {x: Int, y: Int}, b: Int}, Txn) := (a=(x=1, y=2), b=3)
+    r: Cell({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
     for i in [1, 2, 3]:
         with begin():
             r.a.x += i
@@ -225,7 +225,7 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
     result.a.x * 100 + result.a.y * 10 + result.b
 "#}, 723)]
 #[case::map_field(indoc! {r#"
-    r: Mut({a: Int, b: Map(String, Int)}, Txn) := (a=5, b=box(map([("x", 1)])))
+    r: Cell({a: Int, b: Map(String, Int)}) := (a=5, b=box(map([("x", 1)])))
     with begin():
         r.b["y"] := 7
     result = await_final(r)
@@ -1076,7 +1076,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
     x
 "}, Value::Int(30))]
 #[case::transactional(indoc! {"
-    st: Mut(_, Txn) := `ok(0)
+    st: Cell(_) := `ok(0)
     for r in [10, 20]:
         with begin():
             if r == 20:
@@ -1089,7 +1089,7 @@ fn test_mutability(#[case] code: &str, #[case] expected: Tile) {
 "}, Value::Int(20))]
 #[case::transactional_unread(indoc! {"
     o: Feed(_)
-    st: Mut(_, Txn) := `ok(0)
+    st: Cell(_) := `ok(0)
     for r in [10, 20]:
         with begin():
             o << r
@@ -1208,28 +1208,25 @@ fn write_of_the_wrong_type_is_rejected_against_the_mut_vars_value_type() {
     );
 }
 
-/// `Mut(…)` takes one or two type arguments (`Mut(V)` or `Mut(V, Txn)`); three
-/// is rejected at lowering.
+/// A `Mut(V)` annotation takes one type argument.
 #[test]
 fn mut_annotation_with_too_many_arguments_rejected() {
     expect_compile_error(
         indoc::indoc! {r#"
-            x: Mut(Int, Txn, Int) := 0
+            x: Mut(Int, Int, Int) := 0
             x"#},
-        "takes one or two arguments",
+        "takes one type argument",
     );
 }
 
-/// The only explicit `Mut` sequencing domain is `Txn`; any other second argument
-/// (`Mut(V, Foo)`) is rejected — omit it (`Mut(V)`) to infer a loop's induction
-/// domain.
+/// A commit domain cannot be written on a `Mut` declaration.
 #[test]
-fn mut_annotation_with_non_txn_domain_rejected() {
+fn mut_annotation_with_commit_domain_rejected() {
     expect_compile_error(
         indoc::indoc! {r#"
-            x: Mut(Int, Foo) := 0
+            x: Mut(Int, Txn) := 0
             x"#},
-        "only explicit `Mut` sequencing domain is `Txn`",
+        "takes one type argument",
     );
 }
 
@@ -1351,20 +1348,18 @@ fn a_mut_annotation_with_the_immutable_operator_points_at_the_operator() {
     );
 }
 
-/// A **transactional** mutable variable introduced inside a for-loop body is rejected: it
-/// is sequenced by commit time rather than by the loop around it, so the introduction
-/// names no domain the nest can carry.
+/// A root cell belongs to the run rather than to the loop around a declaration.
 #[test]
 fn a_transactional_mutable_variable_introduced_inside_a_loop_is_rejected() {
     expect_compile_error(
         indoc! {r#"
             t := 0
             for i in [1, 2, 3]:
-                y: Mut(Int, Txn) := i
+                y: Cell(Int) := i
                 t += y
             t
         "#},
-        "introduced inside a for-loop body",
+        "a Cell belongs to the run and must be declared at a module's top level",
     );
 }
 
@@ -1374,7 +1369,7 @@ fn a_transactional_mutable_variable_introduced_inside_a_loop_is_rejected() {
 fn an_introduction_in_a_loop_carrying_only_transactional_writes_is_rejected() {
     expect_compile_error(
         indoc! {r#"
-            bal: Mut(Int, Txn) := 0
+            bal: Cell(Int) := 0
             for r in [1, 2]:
                 amt := r
                 amt += 10
@@ -1432,9 +1427,6 @@ fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(#[case] code
     y"#})]
 #[case::mut_bounded(indoc::indoc! {r#"
     y <: Mut(Int) := 0
-    y"#})]
-#[case::mut_txn_bounded(indoc::indoc! {r#"
-    y <: Mut(Int, Txn) := 0
     y"#})]
 fn mut_decl_annotation_is_exact_and_is_a_mut(#[case] code: &str) {
     expect_compile_error(code, "is not a valid mutable-variable annotation");
@@ -2771,7 +2763,7 @@ fn test_block_right_hand_side_write_accumulates(#[case] code: &str, #[case] expe
 fn test_transactional_write_inside_a_block_right_hand_side() {
     check_scalar(
         indoc! {"
-            pool: Mut(Int, Txn) := 100
+            pool: Cell(Int) := 100
             for r in [10, 20, 30]:
                 with begin():
                     step = if r > 15:
@@ -3209,7 +3201,7 @@ fn a_plain_collection_initializing_a_sum_is_told_to_box() {
     check_compile_error(
         indoc! {r#"
             held = box(map([("btc", 2), ("eth", 1)]))
-            qty: Mut(Map(String, Int), Txn) := [q * 10000 for q in held]
+            qty: Cell(Map(String, Int)) := [q * 10000 for q in held]
             await_final(qty)
         "#},
         "a plain collection reached a sum",
@@ -3319,12 +3311,12 @@ fn write_typechecks_against_the_solver_scope_built_from_the_program() {
 }
 
 /// The transactional sibling of the case above: each write answers to the declared
-/// restriction of a `Mut(_, Txn)` variable.
+/// restriction of a cell.
 #[test]
 fn transactional_write_answers_to_the_declared_restriction() {
     check_scalar(
         indoc! {r#"
-            x: Mut({Int where _ >= 0}, Txn) := 0
+            x: Cell({Int where _ >= 0}) := 0
             for p in [1,2,3]:
                 with begin():
                     x0 ^= x

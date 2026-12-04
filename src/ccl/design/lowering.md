@@ -25,8 +25,8 @@ binder it mints itself, so later passes read a lambda's result through one binde
 (`opaque_output::output_body`).
 
 A parameter the body writes, feeds or passes on with `&` borrows a place, which a `Mut(…)` or
-`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`); a transactional
-`Mut(…, Txn)` parameter fixes its domain to `Txn`. A mutable write and a feed keep the parameter
+`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`). A mutable write
+and a feed keep the parameter
 name as their target, and inlining substitutes the place the caller lent for it from the call's
 argument list. A call lowers each argument as a value, except one written `&x`, which lowers to a
 `Borrow` of the place and bypasses the out-of-block read gate a value read takes
@@ -376,9 +376,7 @@ declared"](ir.md#type-aliases-resolve-where-they-are-declared)).
 
 `with_block_type_aliases` snapshots and restores the alias map around nested blocks. Top-level
 recovery declares aliases directly and collects their errors so other statements can still be
-checked; nested block lowering stops at the first alias error. The declaration scan precedes any
-block-entry pass that lowers an annotation, including `pre_register_txn_decls`. This order lets a
-transactional `Mut(Cents, Txn)` declaration resolve `Cents` before transaction registration.
+checked. Nested block lowering stops at the first alias error.
 
 ## Names lowering resolves
 

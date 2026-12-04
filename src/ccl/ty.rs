@@ -1935,7 +1935,7 @@ pub enum Type {
     ///
     /// Stands only there. An argument that is any other type is both sides at once, which
     /// is every argument a program writes and every value a constructor builds; a join of
-    /// two values is what makes the sides differ, `Cell(Int@1)` and `Cell(Int@2)` joining
+    /// two values is what makes the sides differ, `Transform(Int@1)` and `Transform(Int@2)` joining
     /// to the input both accept and the output `Int`.
     Split { input: Box<Type>, output: Box<Type> },
     // Planned:
@@ -4873,7 +4873,7 @@ impl Type {
                     .expect("an overwrite history holds a value");
                 Some(PlaceType {
                     kind: if matches!(domain.peel_refinements(), Type::Txn) {
-                        PlaceKind::Transactional
+                        PlaceKind::Cell
                     } else {
                         PlaceKind::Mutable
                     },
@@ -7126,19 +7126,24 @@ fn cmp_term_modulo_ty_slots_go(
                 bound_expr: e2,
                 body: b2,
             },
-        )
-        | (
+        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+            .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
+        (
             N::MutDecl {
+                storage: s1,
                 binding: bd1,
                 init: e1,
                 body: b1,
             },
             N::MutDecl {
+                storage: s2,
                 binding: bd2,
                 init: e2,
                 body: b2,
             },
-        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+        ) => s1
+            .cmp(s2)
+            .then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, pairs))
             .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
         (
             N::For {
@@ -7452,10 +7457,12 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
         // hashes by name where `eq` matched it by position, so two terms `eq` equates
         // hash apart — the direction that breaks the `Eq`/`Hash` contract.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
+            storage.hash(state);
             hash_term_modulo_ty_slots(init, state, scope);
             hash_under_binder(state, scope, &binding.name, &[body]);
         }

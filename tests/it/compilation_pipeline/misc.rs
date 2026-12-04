@@ -391,7 +391,7 @@ fn test_multi_arg_param_in_filter_predicate() {
 // Inside a `with begin():` block, as the arm of a `match` whose other arm writes.
 #[case(
     indoc! {r#"
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for m in [`a(2), `b(3)]:
             with begin():
                 match m:
@@ -406,7 +406,7 @@ fn test_multi_arg_param_in_filter_predicate() {
 // And as the body of an `if` in one, beside a spine write that commits every iteration.
 #[case(
     indoc! {r#"
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for i in [1, 2]:
             with begin():
                 b := b + i
@@ -458,7 +458,7 @@ fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
 #[timeout(Duration::from_secs(10))]
 #[case(
     indoc! {r#"
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         for i in [1, 2]:
             with begin():
                 pass
@@ -467,7 +467,7 @@ fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
 )]
 #[case(
     indoc! {r#"
-        b: Mut(Int, Txn) := 0
+        b: Cell(Int) := 0
         with begin():
             pass
         await_final(b)

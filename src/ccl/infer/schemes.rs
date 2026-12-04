@@ -153,7 +153,7 @@ pub struct OperatorSchemes {
     /// concrete commit-time `Txn`. `ν` is shared across the `write` field, the
     /// default, and the result, so this is inline-built like `get_prev_seq`.
     get_prev_txn: PolyScheme,
-    /// `∀ν. Mut(ν, Txn) → ν` — the terminal read of a transactional mutable variable
+    /// `∀ν. Mut(ν, Txn) → ν` — the terminal read of a root cell
     /// ([`Builtin::AwaitFinal`]). Inline-built for two reasons the generic
     /// `Hole → fresh_var` conversion cannot express: `ν` is shared between the
     /// mutable variable's value slot and the result, and the sequencing domain is the

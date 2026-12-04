@@ -31,7 +31,7 @@ a second version running beside the first
   ```python
   @LoadFrom(qty)
   held: String
-  items: Mut(String, Txn) := "[" + held + "]"
+  items: Cell(String) := "[" + held + "]"
   ```
 
   `held`'s annotation is the value type, not `Mut(…)`. `@LoadFrom`'s argument is a name, never a

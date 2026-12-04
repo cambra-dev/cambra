@@ -574,7 +574,7 @@ impl Trait {
     pub fn observe_world() -> Trait {
         CONTEXT_TRAITS.with(|c| c.observe_world.clone())
     }
-    /// The history of a transactional variable, which a read of it reads and the run
+    /// The history of a root cell, which a read of it reads and the run
     /// supplies.
     pub fn read_txn() -> Trait {
         CONTEXT_TRAITS.with(|c| c.read_txn.clone())

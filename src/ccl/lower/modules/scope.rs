@@ -184,7 +184,7 @@ impl LoweringContext {
             }
         }
         self.module = scope;
-        self.transactional_vars.clear();
+        self.root_cells.clear();
         self.unreadable.clear();
         self.unreadable_module = false;
         self.in_tx_body = false;

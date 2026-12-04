@@ -707,7 +707,7 @@ mod tests {
             "pub events: Feed(Int)",
             "pub events: Feed(_)",
             "pub stock: Mut(Int) := 0",
-            "pub stock: Mut(Int, Txn) := 0",
+            "pub stock: Cell(Int) := 0",
         ] {
             let refused = refusals(source);
             assert_eq!(refused.len(), 1, "{source}: {refused:#?}");

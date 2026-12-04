@@ -1796,7 +1796,7 @@ the store to completion. A drained live writer waits for its source to gain item
 
 ### Every fed-out mutable variable read is an as-of sample
 
-### Every read of a transactional variable is a transaction's
+### Every read of a root cell is a transaction's
 
 A `with begin():` block that reads or writes a `Txn` mutable variable is a site of its store, a block that only reads included, so every read of one is a snapshot read at the tick the `CommitEngine` places that transaction at, and a reply the block feeds is a tap keyed by the item it answers ([mutability.md](../ccl/design/mutability.md#every-transaction-takes-a-tick), "Every transaction takes a tick"). A bare read *outside* a block never reaches here: lowering rejects it (`lower_expr`'s read gate). The **terminal** read, `await_final(x)` (see `src/ccl/design/mutability.md`, "`await_final`"), is a `StoreFinalRead`, which samples the key once its own writers have drained.
 
@@ -2451,7 +2451,7 @@ materializes and `column_value_to_tile` opens a value into a declared tiling. Th
 the seed decode (`seed_value`, reading a tile's row as the one value a store holds), the
 conditional-write decision merge (`flat_merge`), and the trailing read. A compound accumulator
 therefore folds, reads its own writes, carries and writes conditionally as a scalar one does. The
-commit store shares all three, so a `Mut((Int, Int), Txn)` or `Mut({x: Int}, Txn)` threads
+commit store shares all three, so a `Cell({Int, Int})` or `Cell({x: Int})` threads
 through the same seed decode and decision merge.
 
 ### Reclaiming the changelog

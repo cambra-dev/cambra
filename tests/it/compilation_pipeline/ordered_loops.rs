@@ -143,7 +143,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
     total
 "}, "the positions of a concatenation, which puts neither part first")]
 #[case::a_counter_beside_a_block(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def f(a, b):
         n := 0
         for x in a ++ b:
@@ -162,12 +162,12 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
 }
 
 /// A transactional write orders no loop: a block's writes commit in commit order, not in the
-/// source's position order, so a loop whose iterations only run blocks over transactional
-/// variables needs no order of its positions, whether the block writes directly or through a
+/// source's position order, so a loop whose iterations only run blocks over root
+/// cells needs no order of its positions, whether the block writes directly or through a
 /// call (`docs/chl-spec.md`, "Ordered loops").
 #[rstest]
 #[case::over_a_concatenation(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(a: List(Int), b: List(Int)):
         for x in a ++ b:
             with begin():
@@ -175,7 +175,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::over_a_set_of_records(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(s: Set({a: Int})):
         for r in s:
             with begin():
@@ -183,7 +183,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::through_a_call(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def bump(x):
         hits := hits + x
         x
@@ -203,7 +203,7 @@ fn transactional_writes_order_no_loop(#[case] code: &str) {
 fn a_loop_of_blocks_over_a_concatenation_runs() {
     check_scalar(
         indoc! {"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10] ++ [20]:
                 with begin():
                     t := t + y
@@ -218,7 +218,7 @@ fn a_loop_of_blocks_over_a_concatenation_runs() {
 fn an_escaping_raise_orders_a_loop_of_blocks() {
     check_compile_error(
         indoc! {"
-            hits: Mut(Int, Txn) := 0
+            hits: Cell(Int) := 0
             def f(a, b):
                 for x in a ++ b:
                     with begin():

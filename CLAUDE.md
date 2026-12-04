@@ -265,7 +265,7 @@ Types (from `Display for Type` in `src/ccl/mod.rs`):
 - **Dependent tuple**: `(i : A) × (j : B(i)) × C(i, j)` — `Type::DepTuple`, a telescope whose component reads the components before it by name; born after inference (see `src/ccl/design/type-inference.md`, "4.8 Dependent tuples"). One whose components read no earlier one is the plain tuple `(A, B)`, and a component that is itself a dependent tuple renders in parentheses.
 - **Feed**: `Feed(T)` — a transient deferred-output type inference threads and `channelize` erases.
 - **Mut**: `Mut(value, domain)` — a transient mutable-variable type inference threads and the mutability-elimination phases (`mut_elim`) erase; the domain is an induction extent or `Txn`. Its `HistoryKind` is `Overwrite` (the last-write-wins merge law); the append-law sibling is `Feed`'s `Append` kind.
-- **Txn**: `Txn` — the (nullary) transaction-commit sequencing domain, the second slot of a `Mut(V, Txn)` mutable variable.
+- **Txn**: `Txn` — the internal commit domain of default-realm cell histories.
 
 Do **not** write `Apply { function: ..., argument: ... }`, `Apply(f, x)`, `Compose([f, g])`, or other constructor-style forms — those are AST node names, not the rendering. Do **not** fall back to source syntax when the point is what the *AST* looks like. Only deviate if explicitly asked (e.g. "show me the Debug form", "give me the source").
 

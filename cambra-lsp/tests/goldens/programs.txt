@@ -162,7 +162,7 @@ symbols:
   module http_get_resps 28:1-28:81 (name 28:67-28:81)
   variable http_get_resps_replies 29:1-29:49 (name 29:1-29:23)
   variable get_reqs 30:1-30:68 (name 30:1-30:9)
-  variable latest 32:1-32:37 (name 32:1-32:7)
+  variable latest 32:1-32:33 (name 32:1-32:7)
 folds:
   2-23 comment
   34-37
@@ -240,7 +240,7 @@ diagnostics:
     11:5-11:19 while parsing statement
     11:5-11:11 while parsing expression
 symbols:
-  variable inventory 8:1-8:67 (name 8:1-8:10)
+  variable inventory 8:1-8:63 (name 8:1-8:10)
   function reserve 10:1-19:26 (name 10:5-10:12)
   variable requests 23:1-23:72 (name 23:1-23:9)
 folds:
@@ -423,33 +423,33 @@ folds:
 diagnostics:
 symbols:
   module http_api 1:1-1:29 (name 1:21-1:29)
-  module get_route 17:1-17:74 (name 17:65-17:74)
-  variable get_route_replies 18:1-18:44 (name 18:1-18:18)
-  module set_route 19:1-19:75 (name 19:66-19:75)
-  variable set_route_replies 20:1-20:44 (name 20:1-20:18)
-  module stats_route 21:1-21:78 (name 21:67-21:78)
-  variable stats_route_replies 22:1-22:46 (name 22:1-22:20)
-  variable store 24:1-24:43 (name 24:1-24:6)
-  function put 26:1-27:24 (name 26:5-26:8)
+  module get_route 16:1-16:74 (name 16:65-16:74)
+  variable get_route_replies 17:1-17:44 (name 17:1-17:18)
+  module set_route 18:1-18:75 (name 18:66-18:75)
+  variable set_route_replies 19:1-19:44 (name 19:1-19:18)
+  module stats_route 20:1-20:78 (name 20:67-20:78)
+  variable stats_route_replies 21:1-21:46 (name 21:1-21:20)
+  variable store 23:1-23:39 (name 23:1-23:6)
+  function put 25:1-26:24 (name 25:5-25:8)
 folds:
-  2-15 comment
-  26-27
-  29-38
-  30-37
-  31-33 comment
-  34-37
-  35-36
-  40-45
-  41-42
-  43-45
-  47-49 comment
-  50-53
-  51-53
+  2-14 comment
+  25-26
+  28-37
+  29-36
+  30-32 comment
+  33-36
+  34-35
+  39-44
+  40-41
+  42-44
+  46-48 comment
+  49-52
+  50-52
 == tests/programs/txn_multi_read/program.cambra
 diagnostics:
 symbols:
   variable out 1:1-1:13 (name 1:1-1:4)
-  variable pool 2:1-2:27 (name 2:1-2:5)
+  variable pool 2:1-2:23 (name 2:1-2:5)
 folds:
   3-6
   4-6
@@ -497,29 +497,30 @@ symbols:
   variable first 16:1-16:46 (name 16:1-16:6)
   variable reqs 18:1-18:43 (name 18:1-18:5)
   variable resps 18:1-18:43 (name 18:7-18:12)
-  variable total 20:1-21:21 (name 21:1-21:6)
-  variable events 23:1-23:16 (name 23:1-23:7)
-  function bump 27:1-37:29 (name 27:5-27:9)
-  function evens 39:1-41:16 (name 39:5-39:10)
-  variable opaque 56:1-56:16 (name 56:1-56:7)
-  variable pairs 57:1-57:57 (name 57:1-57:6)
-  variable escapes 58:1-58:29 (name 58:1-58:8)
-  variable totals 59:1-59:46 (name 59:1-59:7)
-  variable inc 60:1-60:18 (name 60:1-60:4)
-  variable held 61:1-61:28 (name 61:1-61:5)
-  variable apply 62:1-62:22 (name 62:1-62:6)
-  variable evens 63:1-63:43 (name 63:1-63:6)
-  variable n 78:1-78:42 (name 78:1-78:2)
+  variable initial_total 20:1-21:19 (name 21:1-21:14)
+  variable total 22:1-22:34 (name 22:1-22:6)
+  variable events 24:1-24:16 (name 24:1-24:7)
+  function bump 28:1-38:29 (name 28:5-28:9)
+  function evens 40:1-42:16 (name 40:5-40:10)
+  variable opaque 57:1-57:16 (name 57:1-57:7)
+  variable pairs 58:1-58:57 (name 58:1-58:6)
+  variable escapes 59:1-59:29 (name 59:1-59:8)
+  variable totals 60:1-60:46 (name 60:1-60:7)
+  variable inc 61:1-61:18 (name 61:1-61:4)
+  variable held 62:1-62:28 (name 62:1-62:5)
+  variable apply 63:1-63:22 (name 63:1-63:6)
+  variable evens 64:1-64:43 (name 64:1-64:6)
+  variable n 79:1-79:42 (name 79:1-79:2)
 folds:
   1-5 comment
   12-13
-  27-37
-  28-29
-  30-31
-  32-33
-  39-41
-  40-41
-  43-49
-  44-48
-  45-46
-  47-48
+  28-38
+  29-30
+  31-32
+  33-34
+  40-42
+  41-42
+  44-50
+  45-49
+  46-47
+  48-49

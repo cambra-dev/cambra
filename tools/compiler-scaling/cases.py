@@ -73,11 +73,13 @@ def family(depth):
 
 
 def higher_order(depth, effect, fanout=2):
-    lines = ["stock: Mut(Int, Txn) := 0", "def work(n: Int):"]
+    lines = ["stock: Cell(Int) := 0", "def work(n: Int):"]
     lines += ["    with begin():", "        stock := stock + n"] if effect else ["    ()"]
     lines += ["def a0(f, x):", "    f(x)"]
     for i in range(1, depth + 1):
-        lines += [f"def a{i}(f, x):"] + [f"    a{i - 1}(f, x)"] * fanout
+        # Each call but the last is a discarded statement, which `_ =` states.
+        lines += [f"def a{i}(f, x):"] + [f"    _ = a{i - 1}(f, x)"] * (fanout - 1)
+        lines += [f"    a{i - 1}(f, x)"]
     lines.append(f"a{depth}(work, 1)")
     return "\n".join(lines)
 
@@ -168,7 +170,7 @@ def generate(repo: Path, directory: Path) -> list[Case]:
                 higher_order(1, effect, fanout), tier=tier(fanout == 3), limit=20)
 
     # Isolate the transactional write from higher-order inference.
-    add("transaction_control", "direct", 1, """stock: Mut(Int, Txn) := 0
+    add("transaction_control", "direct", 1, """stock: Cell(Int) := 0
 def work(n: Int):
     with begin():
         stock := stock + n
@@ -179,7 +181,7 @@ work(1)""")
         ("function_write", "def work(n: Int):\n    with begin():\n        stock := n\nwork(1)"),
         ("declaration_only", "await_final(stock)"),
     ):
-        add("transaction_control", label, 1, "stock: Mut(Int, Txn) := 0\n" + code, limit=15)
+        add("transaction_control", label, 1, "stock: Cell(Int) := 0\n" + code, limit=15)
 
     for depth in (1, 3, 6):
         add("raise_depth", "generic_chain", depth, raises(depth), tier=tier(depth == 6))

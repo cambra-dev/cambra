@@ -8,7 +8,7 @@ use super::modules::{assert_refused, program};
 #[rstest]
 #[case::unannotated_mut("pub stock := 10")]
 #[case::induction_mut("pub stock: Mut(Int) := 10")]
-#[case::transactional_mut("pub stock: Mut(Int, Txn) := 10")]
+#[case::transactional_mut("pub stock: Cell(Int) := 10")]
 #[case::feed("pub events: Feed(Int)")]
 #[case::inferred_feed("pub events: Feed(_)")]
 fn a_place_declaration_cannot_be_exported(#[case] declaration: &str) {
@@ -19,8 +19,8 @@ fn a_place_declaration_cannot_be_exported(#[case] declaration: &str) {
 }
 
 const INVENTORY: &str = indoc! {"
-    stock: Mut(Int, Txn) := 10
-    hidden: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 10
+    hidden: Cell(Int) := 0
     pub last = await_final(stock)
 "};
 
@@ -43,7 +43,7 @@ const INVENTORY: &str = indoc! {"
     "`inv::last` is a member of another module, which `=` cannot rebind"
 )]
 #[case::an_annotated_declaration_at_the_top_level(
-    "inv::stock: Mut(Int, Txn) := 5",
+    "inv::stock: Cell(Int) := 5",
     "`inv::stock` is a member of another module, which an annotated `:=` cannot declare"
 )]
 #[case::an_annotated_declaration_in_a_function(indoc! {"
@@ -71,7 +71,6 @@ fn a_module_keeps_its_places_private(#[case] root: &str, #[case] needle: &str) {
 
 #[rstest]
 #[case::induction("Mut(Int)")]
-#[case::transactional("Mut(Int, Txn)")]
 #[case::deferred("Feed(Int)")]
 fn a_module_type_cannot_store_a_place_entry(#[case] entry: &str) {
     let library = format!("param p: Module{{stock: {entry}}}\npub value = 0");
