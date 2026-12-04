@@ -565,7 +565,7 @@ fn ctor_observer_scheme(
     }
     let args: Vec<Type> = ctor
         .decl
-        .params
+        .params()
         .iter()
         .map(|_| fresh_var(solver, BODY_LEVEL))
         .collect();

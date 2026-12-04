@@ -561,6 +561,7 @@ impl Printer<'_, '_> {
                 } else {
                     decl.spelled()
                 };
+                let args = &args[..args.len().min(decl.written_params().len())];
                 if args.is_empty() {
                     return name;
                 }

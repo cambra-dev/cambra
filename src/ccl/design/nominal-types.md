@@ -60,12 +60,14 @@ parameter's type for one, and the tuple of them for several (`NominalCtor::paylo
 function's domain, and composes through another nominal type's parameter by that parameter's
 variance. A data function's domain, a history's children and a listed kind candidate are
 **equality** positions, and a `SubtypesOf` bound keeps the variance of the function that carries
-it. A parameter seen at none makes `define` fail, and lowering reports it at the declaration.
+it. A parameter absent from an abstract declaration's constructors is invariant. Lowering reports
+an absent parameter on any other declaration.
 
 An invariant parameter is one of two `Variance`s, which a join treats differently:
 
-- **`Invariant`**: seen at an equality position. Both sides of a relation are one type there, so
-  two applications whose arguments differ have no join.
+- **`Invariant`**: seen at an equality position or absent from an abstract declaration's
+  constructors. Both sides of a relation are one type there, so two applications whose arguments
+  differ have no join.
 - **`Bipolar`**: seen at both polarities and at no equality position, as `T` in
   `cell(T, T => T)`. Its argument has an **input** side, which the parameter's negative
   occurrences read, and an **output** side, which its positive ones read. An argument that any
@@ -146,7 +148,34 @@ refused where `lower_middle_stmt` meets it. At the top level it binds no value a
 nothing.
 
 A type name resolves after the base types and the aliases in scope. `N` and `N(𝐴…)` lower to
-`Type::Nominal`, and the number of arguments must match the declaration's parameters.
+`Type::Nominal`, and their written arguments match the declaration's surface parameters.
+
+### Anonymous parameters
+
+An omitted argument of a nominal application in a constructor type introduces an ordinary
+anonymous type parameter of the containing declaration. Each occurrence of an omission binds
+a different parameter, even when the occurrence comes through a type alias. Neither inference
+nor variance has a separate rule for anonymous parameters.
+
+`NominalDecl::declared_params` holds the parameters from the declaration head.
+`NominalDecl::params` adds the anonymous suffix. It settles no later than the declaration's
+definition (`NominalDecl::define_in`), and reading it earlier panics. Lowering reads the declared
+parameters before that: the surface arity (`written_params`), the arguments a written application
+supplies, and family index types, which name only declared parameters.
+
+An application lowered while the declarations are being defined carries only its supplied
+arguments. After the dependencies of a declaration are defined, `complete_omitted_arguments`
+fills the missing arguments in its constructors with fresh `TypeParam::anonymous` parameters,
+then `define` computes their variances. This also handles an application of a nominal declaration
+that itself gained anonymous parameters. Type aliases retain the omitted suffix for use at
+another declaration. In ordinary type annotations the missing arguments become inference holes.
+The declaration does not generalize explicit holes. Family index types have no omitted nominal
+arguments; an index type can instead be a named parameter of the declaration.
+
+An instance head fills omitted nominal arguments with anonymous instance variables. A comparison
+head names one type twice and shares its variables between the two operands. The comparison
+checker collects the conditions on these variables as it checks constructor payloads
+(`compares_by_value_given`). Named variables require written conditions.
 
 ### Constructors
 

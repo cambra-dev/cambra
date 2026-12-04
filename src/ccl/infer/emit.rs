@@ -4983,7 +4983,7 @@ fn fresh_nominal_args<C: Typing>(
         }
     }
     let mut args: Vec<Type> = decl
-        .params
+        .params()
         .iter()
         .map(|p| {
             if p.arity == 0 {
@@ -4993,7 +4993,7 @@ fn fresh_nominal_args<C: Typing>(
             }
         })
         .collect();
-    for (i, p) in decl.params.iter().enumerate() {
+    for (i, p) in decl.params().iter().enumerate() {
         if p.arity == 0 {
             continue;
         }

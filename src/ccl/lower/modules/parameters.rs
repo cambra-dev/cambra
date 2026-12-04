@@ -6,6 +6,54 @@ use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
 
 impl LoweringContext {
+    /// Module parameters and run arguments lower before constructor dependencies
+    /// settle. Finish their type applications at the same boundary as the nominal
+    /// definitions. Type aliases keep omissions for each use to elaborate.
+    pub(in crate::ccl::lower) fn complete_omitted_parameter_types(&mut self) {
+        let mut complete = |ty: &mut Type| {
+            crate::ccl::lower::nominal::complete_omitted_arguments(ty, &mut |_| Type::Hole)
+        };
+        for parameter in &mut self.parameters {
+            match &mut parameter.kind {
+                ParameterKind::Value { ty, .. } => {
+                    if let Some(ty) = ty {
+                        complete(ty);
+                    }
+                }
+                ParameterKind::Type { bound, default, .. } => {
+                    bound
+                        .iter_mut()
+                        .chain(default.iter_mut())
+                        .for_each(&complete);
+                }
+                ParameterKind::Module {
+                    ty, default_types, ..
+                } => {
+                    let mut alias = AliasType::Module(Rc::clone(ty));
+                    alias.walk_types_mut(&mut complete);
+                    let AliasType::Module(completed) = alias else {
+                        unreachable!()
+                    };
+                    *ty = completed;
+                    default_types.values_mut().for_each(&complete);
+                }
+            }
+        }
+        for (_, _, ty) in self.run_type_arguments.values_mut().flatten() {
+            complete(ty);
+        }
+        for check in self.run_type_checks.values_mut().flatten() {
+            complete(&mut check.argument);
+            complete(&mut check.against);
+        }
+        for qualifier in self.module.qualifiers.values_mut() {
+            Rc::make_mut(&mut qualifier.types)
+                .types
+                .values_mut()
+                .for_each(&complete);
+        }
+    }
+
     /// Declare the Module-typed parameter `stmt` declares, if it declares one,
     /// once the type aliases above it are declared (`docs/modules.md`, "A Module
     /// type is not a `Type`").
