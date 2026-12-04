@@ -198,8 +198,6 @@ pub(super) struct InferCtx {
     /// it generalized at, the trait requirements it writes, where its clauses are written,
     /// and its node ([`InferCtx::requirements_beyond_clauses`]).
     bounded_requires: Vec<BoundedRequires>,
-    /// The variable of every call site ([`InferCtx::call_capabilities`]).
-    capability_calls: HashSet<CapabilityVarId>,
     /// Lexical scope: name → [`Binding`] for in-scope variables and let-bound
     /// names. Lambda params and `Case`/`Loop` binders bind monomorphically; a
     /// polymorphic `let` additionally stashes its typed definition subtree so
@@ -1010,7 +1008,6 @@ impl InferCtx {
             effect_raises: Vec::new(),
             capability_calls_of_variables: Vec::new(),
             marks: HashMap::new(),
-            capability_calls: HashSet::new(),
             capability_public: Vec::new(),
             bounded_requires: Vec::new(),
         }
@@ -1079,12 +1076,8 @@ impl InferCtx {
         let mut errors = Vec::new();
         for t in &self.capability_tries {
             if reaches_any(&self.solver, &t.var, &open)
-                || t.var.reaches(&self.solver, &|solver, v| {
-                    v.open_input(solver)
-                        && v.incoming(solver).is_empty()
-                        && v.own(solver).is_empty()
-                        && !v.closed(solver).1
-                })
+                || t.var
+                    .reaches(&self.solver, &|solver, v| v.effects_undetermined(solver))
             {
                 continue;
             }
@@ -1787,19 +1780,16 @@ impl InferCtx {
     /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position is its value,
     /// so [`Typing::transaction_body`] does not record one.
     ///
-    /// A statement in a polymorphic definition can call a function that only each use of the
-    /// definition determines: a parameter's. That call's variable has nothing flowing into it
-    /// at the definition, where each use fills a copy of its own, so a statement or a block
-    /// reaching one may do something and is not reported.
+    /// A statement in a polymorphic definition can cause what only each use of the definition
+    /// determines: a parameter's function, called there or passed on to another definition's
+    /// call, which calls it. The capability variable standing for that function's effects has
+    /// nothing flowing into it at the definition, where each use fills a copy of its own, so a
+    /// statement or a block reaching one may do something and is not reported
+    /// ([`CapabilityVar::effects_undetermined`]).
     pub(super) fn does_nothing(&mut self) -> Vec<(NodeId, InferError)> {
-        let undetermined = |solver: &Solver, v: &CapabilityVar| {
-            self.capability_calls.contains(&v.uid)
-                && v.incoming(solver).is_empty()
-                && v.own(solver).is_empty()
-        };
         let mut idle = |var: &CapabilityVar| {
             var.resolved_set(&mut self.solver).causes_nothing()
-                && !var.reaches(&self.solver, &undetermined)
+                && !var.reaches(&self.solver, &|solver, v| v.effects_undetermined(solver))
         };
         let empty: Vec<&(NodeId, Rc<CapabilityVar>)> = self
             .capability_transactions
@@ -2268,7 +2258,6 @@ impl InferCtx {
     /// into the enclosing function body's, through the body's filter.
     fn call_capabilities(&mut self) -> Capabilities {
         let call = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
-        self.capability_calls.insert(call.uid);
         let at = Some(self.current_node_id);
         let node = self.node_own_capability_var();
         node.flows_from(
