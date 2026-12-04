@@ -511,7 +511,7 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
 
     match &path[0] {
         TilePathStep::Record(f) => {
-            if let Predicate::Record(RecordPredicate::Product(fields)) = pred {
+            if let Predicate::Record(RecordPredicate::Factorized(fields)) = pred {
                 // If we see a Record predicate with our field where all other fields are false, then
                 // return our field.  Correlated predicates don't give us any information about the
                 // requested field in isolation, so return false.

@@ -222,7 +222,7 @@ fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
     match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         // A field the record does not name is unconstrained.
-        Predicate::Record(RecordPredicate::Product(fields)) => Predicate::record(
+        Predicate::Record(RecordPredicate::Factorized(fields)) => Predicate::record(
             permutation
                 .iter()
                 .enumerate()
@@ -280,7 +280,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
         Predicate::True | Predicate::False => pred.clone(),
         // A flattened field named by a union of componentwise predicates splices each, so the
         // record is the union of the records with that field taking each arm.
-        Predicate::Record(RecordPredicate::Product(fields))
+        Predicate::Record(RecordPredicate::Factorized(fields))
             if let Some((name, arms)) = field_map
                 .iter()
                 .filter(|(_, inner)| inner.is_some())
@@ -297,7 +297,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
             )
         }
         // A field the record does not name is unconstrained.
-        Predicate::Record(RecordPredicate::Product(outer_preds)) => Predicate::record(
+        Predicate::Record(RecordPredicate::Factorized(outer_preds)) => Predicate::record(
             field_map
                 .iter()
                 .enumerate()
@@ -308,7 +308,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
                         Some(inner_k) => match outer_pred {
                             Predicate::True => Predicate::True,
                             Predicate::False => Predicate::False,
-                            Predicate::Record(RecordPredicate::Product(inner_preds)) => {
+                            Predicate::Record(RecordPredicate::Factorized(inner_preds)) => {
                                 inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
                             }
                             p => unreachable!(
@@ -338,7 +338,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
 fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
     match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
-        Predicate::Record(RecordPredicate::Product(flat_preds)) => {
+        Predicate::Record(RecordPredicate::Factorized(flat_preds)) => {
             let mut outer_groups: HashMap<SmolStr, HashMap<SmolStr, Predicate>> = HashMap::new();
             let mut pass_through: HashMap<SmolStr, Predicate> = HashMap::new();
             for (out_idx, (outer_k, inner_k_opt)) in field_map.iter().enumerate() {
@@ -893,7 +893,7 @@ mod tests {
             (tuple_field(1), Predicate::True),
         ]));
         let flat = flatten_predicate(&pred, &field_map);
-        let Predicate::Record(RecordPredicate::Product(fields)) = flat else {
+        let Predicate::Record(RecordPredicate::Factorized(fields)) = flat else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True);
@@ -996,15 +996,15 @@ mod tests {
             (tuple_field(2), Predicate::True),
         ]));
         let nested = unflatten_predicate(&flat, &field_map);
-        let Predicate::Record(RecordPredicate::Product(outer)) = nested else {
+        let Predicate::Record(RecordPredicate::Factorized(outer)) = nested else {
             panic!("expected Record predicate");
         };
-        let Predicate::Record(RecordPredicate::Product(inner0)) = &outer[&tuple_field(0)] else {
+        let Predicate::Record(RecordPredicate::Factorized(inner0)) = &outer[&tuple_field(0)] else {
             panic!("expected inner Record for _0");
         };
         assert_eq!(inner0[&tuple_field(0)], Predicate::True);
         assert_eq!(inner0[&tuple_field(1)], Predicate::False);
-        let Predicate::Record(RecordPredicate::Product(inner1)) = &outer[&tuple_field(1)] else {
+        let Predicate::Record(RecordPredicate::Factorized(inner1)) = &outer[&tuple_field(1)] else {
             panic!("expected inner Record for _1");
         };
         assert_eq!(inner1[&tuple_field(0)], Predicate::True);
@@ -1461,7 +1461,7 @@ mod tests {
         else {
             panic!("expected Function");
         };
-        let Predicate::Record(RecordPredicate::Product(fields)) = domain_predicate else {
+        let Predicate::Record(RecordPredicate::Factorized(fields)) = domain_predicate else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True); // in_2 = True
@@ -1525,7 +1525,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("release_impl did not send upstream guard");
         let TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
-            RecordPredicate::Product(fields),
+            RecordPredicate::Factorized(fields),
         ))) = upstream
         else {
             panic!("expected Function/Domain/Record guard, got {upstream:?}");
