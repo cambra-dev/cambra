@@ -10,11 +10,24 @@
 // those makes every graph acyclic, so they are withheld from the layout and
 // drawn as back edges rather than broken by the engine's heuristic.
 //
+// Data flows left to right. An edge enters its consumer at a port of its own, in
+// the order the consumer holds its inputs, top first. Where a consumer draws two
+// or more inputs, each is labelled with its role (`input`, `fn`, `0`), which is
+// what says which operand an edge is. A consumer with one drawn input needs no
+// label to tell its edges apart, and its role is on the edge's tooltip.
+//
 // Two operator kinds are suppressed rather than drawn; see `./graph/model`. A
 // suppressed node keeps its id on whatever replaced it, because every id in the
 // pane is a cross-pane selection target.
 
-import type { GraphLayout, Placed, PlacedNode, Point } from "./graph/layout";
+import type {
+  GraphLayout,
+  LayoutEdge,
+  LayoutRequest,
+  Placed,
+  PlacedNode,
+  Point,
+} from "./graph/layout";
 import { type DrawEdge, type DrawGraph, type DrawNode, drawGraphOf, isBackEdge } from "./graph/model";
 import type { Resolved, Store } from "./store";
 import type { OperatorEdge, OperatorNode, OperatorPane } from "./types";
@@ -24,17 +37,22 @@ import { el } from "./dom";
 const INDENT = "    ";
 const NODE_HEIGHT = 22;
 const NODE_GAP = 14;
-const LAYER_GAP = 28;
+const LAYER_GAP = 36;
 const PAD = 12;
+/** Height of a role label, in px. */
+const LABEL_HEIGHT = 12;
+/** A role label's font size against the box's, which `measure` is set at. */
+const LABEL_SCALE = 9.5 / 11;
 /** Width a node's tiling may take before it is cut with an ellipsis, in px. */
 const MAX_TILING = 110;
 /**
- * How far a back edge bows out past the widest node in the layers it spans.
+ * How far a back edge bows out below the lowest node in the layers it spans.
  *
- * Reserved in the canvas's width as well as used to route the bow. The SVG
+ * Reserved in the canvas's height as well as used to route the bow. The SVG
  * paints outside its box (`overflow: visible`), but painted overflow is ink
  * only — it does not extend the scrollable region of the pane, so a bow drawn
- * past the reserved width is unreachable once the graph is wider than the pane.
+ * past the reserved height is unreachable once the graph is taller than the
+ * pane.
  */
 const BOW = 26;
 const MIN_WIDTH = 66;
@@ -91,6 +109,8 @@ export class OperatorView {
   private readonly layout: GraphLayout;
   private readonly canvas: HTMLElement;
   private readonly handles = new Map<number, Handle>();
+  /** The edges drawn with their role beside them: every edge into a consumer drawing two or more. */
+  private readonly labelled: Set<string>;
   private marked: HTMLElement[] = [];
   private pending: Resolved | null = null;
   private drawn = false;
@@ -106,6 +126,7 @@ export class OperatorView {
     this.paneId = pane.id;
     this.graph = drawGraphOf(pane);
     this.layout = layout;
+    this.labelled = labelledEdges(this.graph);
 
     this.canvas = el("div", "graph-canvas");
     parent.appendChild(this.canvas);
@@ -127,28 +148,7 @@ export class OperatorView {
   /** Lay the graph out and draw it. Resolves when the pane is on screen. */
   async draw(): Promise<void> {
     const generation = ++this.generation;
-    const sized = this.graph.nodes.map((n) => ({
-      id: String(n.id),
-      width: Math.min(
-        MAX_WIDTH,
-        Math.max(
-          MIN_WIDTH,
-          measure(n.label) +
-            (n.tiling === null ? 0 : Math.min(MAX_TILING, measure(n.tiling)) + 5) +
-            measure(`#${n.id}`) +
-            n.chips.reduce((a, c) => a + Math.min(64, measure(c.text)) + 9, 0) +
-            26,
-        ),
-      ),
-      height: NODE_HEIGHT,
-    }));
-    const forward = this.graph.edges.filter((e) => !isBackEdge(e));
-    const placed = await this.layout.run({
-      nodes: sized,
-      edges: forward.map((e) => ({ id: e.id, source: String(e.from), target: String(e.to) })),
-      nodeGap: NODE_GAP,
-      layerGap: LAYER_GAP,
-    });
+    const placed = await this.layout.run(layoutRequestOf(this.graph, this.labelled));
     if (generation !== this.generation) return;
     this.paint(placed);
     this.finish();
@@ -209,11 +209,11 @@ export class OperatorView {
     this.canvas.textContent = "";
     this.handles.clear();
     this.canvas.classList.remove("graph-listed");
-    // A back edge bows `BOW` past the widest node it joins, so the canvas
+    // A back edge bows `BOW` below the lowest node it passes, so the canvas
     // reserves it; without a cycle there is none to reserve.
     const bowed = this.graph.edges.some(isBackEdge) ? BOW : 0;
-    this.canvas.style.width = `${placed.width + PAD * 2 + bowed}px`;
-    this.canvas.style.height = `${placed.height + PAD * 2}px`;
+    this.canvas.style.width = `${placed.width + PAD * 2}px`;
+    this.canvas.style.height = `${placed.height + PAD * 2 + bowed}px`;
 
     const at = new Map(placed.nodes.map((n) => [n.id, n]));
     const wires = svg("g", { class: "graph-wires" });
@@ -225,20 +225,40 @@ export class OperatorView {
     sheet.appendChild(wires);
     this.canvas.appendChild(sheet);
 
-    const routed = new Map(placed.edges.map((e) => [e.id, e.points]));
+    const routed = new Map(placed.edges.map((e) => [e.id, e]));
     const route = new Map<string, Point[]>();
+    const labels = svg("g", { class: "graph-roles" });
     for (const edge of this.graph.edges) {
-      const points = isBackEdge(edge) ? backEdge(edge, at) : routed.get(edge.id);
+      const back = isBackEdge(edge);
+      const points = back ? backEdge(edge, at) : routed.get(edge.id)?.points;
       if (!points || points.length < 2) continue;
       route.set(edge.id, points);
       wires.appendChild(this.wire(edge, points));
+      if (!this.labelled.has(edge.id)) continue;
+      // A back edge never reaches the layout, so its label goes where it ends:
+      // under the consumer, beside the bow's last leg.
+      const end = points[points.length - 1];
+      const label = back
+        ? { x: end.x + 3, y: end.y + 1, height: LABEL_HEIGHT }
+        : routed.get(edge.id)?.label;
+      if (!label) continue;
+      const text = svg("text", {
+        x: String(label.x + PAD + 2),
+        y: String(label.y + PAD + label.height / 2),
+        class: "graph-role",
+        "dominant-baseline": "central",
+      });
+      text.textContent = edge.role;
+      labels.appendChild(text);
     }
+    // Over the wires, so an edge that passes behind a label does not cut it.
+    sheet.appendChild(labels);
 
-    // Reading order is layout order: down first, then across. It decides which
+    // Reading order is layout order: across first, then down. It decides which
     // of several highlights a selection scrolls to.
     const order = new Map<string, number>();
     [...placed.nodes]
-      .sort((a, b) => a.y - b.y || a.x - b.x)
+      .sort((a, b) => a.x - b.x || a.y - b.y)
       .forEach((n, i) => order.set(n.id, i));
 
     for (const node of this.graph.nodes) {
@@ -307,6 +327,10 @@ export class OperatorView {
     const path = svg("path", { d, class: cls, "marker-end": `url(#${arrowId(this.paneId, head)})` });
     (path as SVGElement & { dataset: DOMStringMap }).dataset.edgeId = edge.id;
     (path as SVGElement & { dataset: DOMStringMap }).dataset.from = String(edge.from);
+    (path as SVGElement & { dataset: DOMStringMap }).dataset.role = edge.role;
+    const title = svg("title", {});
+    title.textContent = `${edge.role}${back ? " (late)" : ""}: #${edge.from} → #${edge.to}`;
+    path.appendChild(title);
     return path;
   }
 
@@ -394,30 +418,87 @@ function midpoint(points: Point[]): Point {
 }
 
 /**
- * A back edge, bowed out to the right so it reads as a return.
+ * A back edge, bowed out below so it reads as a return.
  *
- * It leaves the producer's right side and enters the consumer's, so the
- * arrowhead lands on a border rather than under a box. The bow clears every
- * node whose box overlaps the vertical span it crosses, not only its two ends:
- * nodes paint over the edge sheet, so a bow through a wider node between them
- * would be hidden. A self-loop — a store whose body is a branch of its own fan
- * — leaves and enters the one box a third of its height apart.
+ * It leaves the producer's bottom and enters the consumer's, so the arrowhead
+ * lands on a border rather than under a box. The bow clears every node whose
+ * box overlaps the horizontal span it crosses, not only its two ends: nodes
+ * paint over the edge sheet, so a bow through a taller node between them would
+ * be hidden. A self-loop — a store whose body is a branch of its own fan —
+ * leaves and enters the one box a third of its width apart.
  */
 function backEdge(edge: DrawEdge, at: Map<string, PlacedNode>): Point[] | undefined {
   const a = at.get(String(edge.from));
   const b = at.get(String(edge.to));
   if (!a || !b) return undefined;
   const self = a === b;
-  const from = { x: a.x + a.width, y: a.y + a.height * (self ? 2 / 3 : 1 / 2) };
-  const to = { x: b.x + b.width, y: b.y + b.height * (self ? 1 / 3 : 1 / 2) };
-  const top = Math.min(a.y, b.y);
-  const bottom = Math.max(a.y + a.height, b.y + b.height);
-  let right = Math.max(from.x, to.x);
+  const from = { x: a.x + a.width * (self ? 2 / 3 : 1 / 2), y: a.y + a.height };
+  const to = { x: b.x + b.width * (self ? 1 / 3 : 1 / 2), y: b.y + b.height };
+  const left = Math.min(a.x, b.x);
+  const right = Math.max(a.x + a.width, b.x + b.width);
+  let bottom = Math.max(from.y, to.y);
   for (const n of at.values()) {
-    if (n.y < bottom && n.y + n.height > top) right = Math.max(right, n.x + n.width);
+    if (n.x < right && n.x + n.width > left) bottom = Math.max(bottom, n.y + n.height);
   }
-  const bow = right + BOW;
-  return [from, { x: bow, y: from.y }, { x: bow, y: to.y }, to];
+  const bow = bottom + BOW;
+  return [from, { x: from.x, y: bow }, { x: to.x, y: bow }, to];
+}
+
+/**
+ * What the pane asks the layout to place: every drawn box, measured, and every
+ * edge but the back edges.
+ *
+ * A consumer's edges take ports `0..n` in the order the graph lists them, which
+ * is the order the consumer holds its inputs on the wire.
+ */
+export function layoutRequestOf(graph: DrawGraph, labelled: Set<string>): LayoutRequest {
+  const nodes = graph.nodes.map((n) => ({
+    id: String(n.id),
+    width: Math.min(
+      MAX_WIDTH,
+      Math.max(
+        MIN_WIDTH,
+        measure(n.label) +
+          (n.tiling === null ? 0 : Math.min(MAX_TILING, measure(n.tiling)) + 5) +
+          measure(`#${n.id}`) +
+          n.chips.reduce((a, c) => a + Math.min(64, measure(c.text)) + 9, 0) +
+          26,
+      ),
+    ),
+    height: NODE_HEIGHT,
+  }));
+  const ports = new Map<number, number>();
+  const edges = graph.edges
+    .filter((e) => !isBackEdge(e))
+    .map((e): LayoutEdge => {
+      const port = ports.get(e.to) ?? 0;
+      ports.set(e.to, port + 1);
+      return {
+        id: e.id,
+        source: String(e.from),
+        target: String(e.to),
+        port,
+        label: labelled.has(e.id)
+          ? { text: e.role, width: measure(e.role) * LABEL_SCALE + 4, height: LABEL_HEIGHT }
+          : undefined,
+      };
+    });
+  return { nodes, edges, nodeGap: NODE_GAP, layerGap: LAYER_GAP };
+}
+
+/**
+ * The edges drawn with their role: every edge into a consumer that draws two or
+ * more inputs, back edges included.
+ */
+export function labelledEdges(graph: DrawGraph): Set<string> {
+  const into = new Map<number, DrawEdge[]>();
+  for (const e of graph.edges) (into.get(e.to) ?? into.set(e.to, []).get(e.to)!).push(e);
+  const labelled = new Set<string>();
+  for (const edges of into.values()) {
+    if (edges.length < 2) continue;
+    for (const e of edges) labelled.add(e.id);
+  }
+  return labelled;
 }
 
 // Marker ids are document-global, so each pane names its own rather than

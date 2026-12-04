@@ -16,40 +16,115 @@
 // marks `deferred`. Given them as ordinary edges, ELK's cycle breaker reverses
 // whichever edge its heuristic picks, and the wire already names the one that
 // closes each cycle. The caller draws them as back edges.
+//
+// Every node gets one output port on its right side and one input port per edge
+// into it on its left, in the request's port order. ELK's `FIXED_ORDER` reads
+// `port.index` clockwise from the top-left corner, so the right side's port
+// comes first and the left side's run from the bottom up: input port `k` of `n`
+// takes index `n - k`. A port's label is the edge's, set outside the box, and
+// ELK reserves the room it takes between the layers.
 
 import ELK from "elkjs/lib/elk.bundled.js";
-import type { ElkExtendedEdge, ElkNode } from "elkjs/lib/elk-api";
+import type { ElkExtendedEdge, ElkNode, ElkPort } from "elkjs/lib/elk-api";
 
-import type { GraphLayout, LayoutRequest, Placed } from "./layout";
+import type { GraphLayout, LayoutEdge, LayoutRequest, Placed, PlacedLabel } from "./layout";
 
 const OPTIONS = {
   "elk.algorithm": "layered",
-  "elk.direction": "DOWN",
+  "elk.direction": "RIGHT",
   "elk.edgeRouting": "ORTHOGONAL",
   // The reader follows one edge at a time, so crossings cost more than area.
   "elk.layered.thoroughness": "10",
   "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
+  "elk.portLabels.placement": "OUTSIDE",
 };
+
+/**
+ * Vertical room per input port, in px.
+ *
+ * A port's label sits above its edge, so ports closer than a label's height
+ * would stack one label onto the next port's edge.
+ */
+const PORT_GAP = 14;
+
+const outPort = (node: string) => `${node}:out`;
+const inPort = (edge: LayoutEdge) => `${edge.target}:in:${edge.port}`;
 
 export class ElkLayout implements GraphLayout {
   private readonly elk = new ELK();
 
   async run(request: LayoutRequest): Promise<Placed> {
+    const inputs = new Map<string, LayoutEdge[]>();
+    for (const e of request.edges) {
+      (inputs.get(e.target) ?? inputs.set(e.target, []).get(e.target)!).push(e);
+    }
     const graph: ElkNode = {
       id: "root",
       layoutOptions: {
         ...OPTIONS,
         "elk.spacing.nodeNode": String(request.nodeGap),
         "elk.layered.spacing.nodeNodeBetweenLayers": String(request.layerGap),
+        "elk.spacing.portPort": String(PORT_GAP),
       },
-      children: request.nodes.map((n) => ({ id: n.id, width: n.width, height: n.height })),
+      children: request.nodes.map((n) => {
+        const into = (inputs.get(n.id) ?? []).sort((a, b) => a.port - b.port);
+        const ports: ElkPort[] = [
+          {
+            id: outPort(n.id),
+            width: 0,
+            height: 0,
+            layoutOptions: { "elk.port.side": "EAST", "elk.port.index": "0" },
+          },
+          ...into.map(
+            (e): ElkPort => ({
+              id: inPort(e),
+              width: 0,
+              height: 0,
+              layoutOptions: {
+                "elk.port.side": "WEST",
+                "elk.port.index": String(into.length - e.port),
+              },
+              labels: e.label ? [{ ...e.label, id: `${inPort(e)}:label` }] : [],
+            }),
+          ),
+        ];
+        return {
+          id: n.id,
+          width: n.width,
+          height: n.height,
+          ports,
+          layoutOptions: {
+            "elk.portConstraints": "FIXED_ORDER",
+            // The node keeps the size asked for unless its ports need more.
+            "elk.nodeSize.constraints": "PORTS MINIMUM_SIZE",
+            "elk.nodeSize.minimum": `(${n.width}, ${n.height})`,
+          },
+        };
+      }),
       edges: request.edges.map((e) => ({
         id: e.id,
-        sources: [e.source],
-        targets: [e.target],
+        sources: [outPort(e.source)],
+        targets: [inPort(e)],
       })),
     };
     const laid = await this.elk.layout(graph);
+
+    // A port's label is relative to its port, and the port to its node.
+    const labels = new Map<string, PlacedLabel>();
+    for (const c of laid.children ?? []) {
+      for (const p of c.ports ?? []) {
+        const l = p.labels?.[0];
+        if (!l) continue;
+        labels.set(p.id, {
+          text: l.text ?? "",
+          x: (c.x ?? 0) + (p.x ?? 0) + (l.x ?? 0),
+          y: (c.y ?? 0) + (p.y ?? 0) + (l.y ?? 0),
+          width: l.width ?? 0,
+          height: l.height ?? 0,
+        });
+      }
+    }
+    const byId = new Map(request.edges.map((e) => [e.id, e]));
     return {
       width: laid.width ?? 0,
       height: laid.height ?? 0,
@@ -65,7 +140,9 @@ export class ElkLayout implements GraphLayout {
         const points = section
           ? [section.startPoint, ...(section.bendPoints ?? []), section.endPoint]
           : [];
-        return { id: e.id, points: points.map((p) => ({ x: p.x, y: p.y })) };
+        const asked = byId.get(e.id);
+        const label = asked ? labels.get(inPort(asked)) : undefined;
+        return { id: e.id, points: points.map((p) => ({ x: p.x, y: p.y })), label };
       }),
     };
   }

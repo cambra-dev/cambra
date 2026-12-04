@@ -187,9 +187,11 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
 - `treeView.ts` — one collapsible IR tree pane, parameterized by `paneId`,
   rendered by walking the pane's node table from `root`, cross-linked to every
   other pane.
-- `operatorView.ts` — the operator pane, drawing the subscription graph. Nodes
-  are boxes, edges run producer to consumer, and the feedback edges are withheld
-  from the layout and bowed out as back edges.
+- `operatorView.ts` — the operator pane, drawing the subscription graph left to
+  right. Nodes are boxes, edges run producer to consumer, and the feedback edges
+  are withheld from the layout and bowed out below as back edges. An edge enters
+  its consumer at a port of its own, in the order the consumer holds its
+  inputs, and carries its role where the consumer draws two or more inputs.
 - `graph/model.ts` — what that pane draws, derived from the wire. A
   `FanOutSlot` and a single-consumer `Constant` are suppressed, the first onto
   the edge that replaced it and the second into the operator that reads it.

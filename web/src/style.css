@@ -403,6 +403,19 @@ body {
 .graph-node .node-id {
   flex: 0 0 auto;
 }
+/* An input's role, beside the edge where it enters a consumer that draws two
+   or more. Haloed in the pane's background, so a wire passing behind it does
+   not cut the text. */
+.graph-role {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  fill: var(--fg-muted);
+  paint-order: stroke;
+  stroke: var(--bg-panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
 /* Arrowheads take the colour of the stroke they end. */
 .graph-arrow-value path {
   fill: var(--edge);

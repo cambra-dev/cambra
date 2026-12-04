@@ -14,13 +14,19 @@
 
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
-import { OperatorView, serializeOperatorGraph } from "./operatorView";
+import {
+  OperatorView,
+  labelledEdges,
+  layoutRequestOf,
+  serializeOperatorGraph,
+} from "./operatorView";
 import { drawGraphOf, isBackEdge } from "./graph/model";
 import { Store } from "./store";
 import { TreeView } from "./treeView";
-import type { GraphLayout, LayoutRequest, Placed } from "./graph/layout";
+import type { GraphLayout, LayoutEdge, LayoutRequest, Placed } from "./graph/layout";
 import type { Selection } from "./store";
 import type { OperatorPane, Snapshot } from "./types";
+import { roleLabel } from "./types";
 
 import {
   allDumped,
@@ -81,6 +87,7 @@ class RowLayout implements GraphLayout {
             { x: a ? a.x + a.width / 2 : 0, y: a ? a.y + a.height : 0 },
             { x: b ? b.x + b.width / 2 : 0, y: b ? b.y : 0 },
           ],
+          label: e.label && { ...e.label, x: b ? b.x - e.label.width : 0, y: b ? b.y : 0 },
         };
       }),
     };
@@ -106,6 +113,11 @@ class RecordingLayout extends RowLayout {
     this.requests.push(request);
     return super.run(request);
   }
+}
+
+/** A laid-out edge's role, which the model writes after the `|` in its id. */
+function roleOf(edge: LayoutEdge): string {
+  return edge.id.slice(edge.id.indexOf("|") + 1);
 }
 
 /** Let the draw the constructor started settle, success or failure. */
@@ -314,6 +326,57 @@ describe("every gallery program", () => {
   });
 });
 
+describe("an operator's inputs", () => {
+  // Which operand an edge is: the port it enters at and the role beside it.
+  it.each(withOperators)("%s: enter at ports in the order the consumer holds them", (_, snap) => {
+    const pane = operatorPaneById(snap, "post-conversion");
+    const graph = drawGraphOf(pane);
+    const request = layoutRequestOf(graph, labelledEdges(graph));
+    const wire = new Map(pane.nodes.map((n) => [String(n.nodeId), n]));
+    const into = new Map<string, LayoutEdge[]>();
+    for (const e of request.edges) into.set(e.target, [...(into.get(e.target) ?? []), e]);
+    for (const [target, edges] of into) {
+      const ports = edges.map((e) => e.port).sort((a, b) => a - b);
+      expect(ports).toEqual(edges.map((_, i) => i));
+      // A drawn edge carries its wire input's role, so the role finds the
+      // input's position among the consumer's inputs.
+      const held = wire.get(target)!.inputs.map((i) => roleLabel(i.role));
+      const order = [...edges].sort((a, b) => a.port - b.port).map((e) => held.indexOf(roleOf(e)));
+      expect(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]))).toBe(true);
+    }
+  });
+
+  it.each(withOperators)("%s: carry their role where the consumer draws two or more", (_, snap) => {
+    const graph = drawGraphOf(operatorPaneById(snap, "post-conversion"));
+    const labelled = labelledEdges(graph);
+    const drawn = new Map<number, number>();
+    for (const e of graph.edges) drawn.set(e.to, (drawn.get(e.to) ?? 0) + 1);
+    for (const e of graph.edges) expect(labelled.has(e.id)).toBe(drawn.get(e.to)! >= 2);
+    const request = layoutRequestOf(graph, labelled);
+    for (const e of request.edges) {
+      expect(e.label?.text).toBe(labelled.has(e.id) ? roleOf(e) : undefined);
+    }
+  });
+
+  // A back edge never reaches the layout, so the pane places its label itself.
+  // The program is the first whose graph labels one: a transaction's commit
+  // operator reads its decisions back through one.
+  it("draws every label, a back edge's included", async () => {
+    const [name, snap] = withOperators.find(([, snap]) => {
+      const graph = drawGraphOf(operatorPaneById(snap, "post-conversion"));
+      const labelled = labelledEdges(graph);
+      return graph.edges.some((e) => isBackEdge(e) && labelled.has(e.id));
+    }) ?? ["none", null];
+    expect(name).not.toBe("none");
+    const { body, pane } = await mountGraph(snap!, "post-conversion");
+    const graph = drawGraphOf(pane);
+    const labelled = labelledEdges(graph);
+    const drawn = [...body.querySelectorAll(".graph-role")].map((t) => t.textContent).sort();
+    const expected = graph.edges.filter((e) => labelled.has(e.id)).map((e) => e.role).sort();
+    expect(drawn).toEqual(expected);
+  });
+});
+
 describe("the copy text", () => {
   // A share edge serializes as a reference row naming its role and target.
   it("names a reference row by its role", () => {
@@ -479,18 +542,18 @@ describe("a back edge and a late one", () => {
   });
 
   // The SVG paints outside its box, but painted overflow is ink only: it does
-  // not extend the scrollable region, so a bow past the reserved width is
-  // unreachable once the graph is wider than the pane.
-  it("reserves the width its back edge bows into", async () => {
+  // not extend the scrollable region, so a bow past the reserved height is
+  // unreachable once the graph is taller than the pane.
+  it("reserves the height its back edge bows into", async () => {
     const { body } = await mountPane(store);
     const canvas = body.querySelector<HTMLElement>(".graph-canvas")!;
-    const reserved = Number.parseFloat(canvas.style.width);
+    const reserved = Number.parseFloat(canvas.style.height);
     const reach = [...body.querySelectorAll<SVGPathElement>(".graph-edge-back")].flatMap((path) =>
       (path.getAttribute("d") ?? "")
         .split(/[ ,LM]+/)
         .filter((n) => n !== "")
         .map(Number)
-        .filter((_, i) => i % 2 === 0),
+        .filter((_, i) => i % 2 === 1),
     );
     expect(reach.length).toBeGreaterThan(0);
     expect(Math.max(...reach)).toBeLessThanOrEqual(reserved);
