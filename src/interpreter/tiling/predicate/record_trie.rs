@@ -387,7 +387,7 @@ impl RecordTrie {
             }
             return Some(fields);
         }
-        let Predicate::Record(RecordPredicate::Product(first)) = &arms[0] else {
+        let Predicate::Record(RecordPredicate::Factorized(first)) = &arms[0] else {
             return None;
         };
         let names = crate::interpreter::fields_in_order(first.keys());
@@ -395,7 +395,7 @@ impl RecordTrie {
             .into_iter()
             .map(|name| {
                 let kind = arms.iter().find_map(|arm| {
-                    let Predicate::Record(RecordPredicate::Product(fields)) = arm else {
+                    let Predicate::Record(RecordPredicate::Factorized(fields)) = arm else {
                         return None;
                     };
                     let Predicate::Intervals(set) = fields.get(name)? else {
@@ -767,7 +767,7 @@ impl RecordTrie {
         }
         let record = match pred {
             Predicate::True => None,
-            Predicate::Record(RecordPredicate::Product(fields))
+            Predicate::Record(RecordPredicate::Factorized(fields))
                 if fields.len() == self.fields.len() =>
             {
                 Some(fields)

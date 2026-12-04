@@ -2211,7 +2211,7 @@ fn yields_a_prefix(path: &[SmolStr], yielded: &Predicate) -> bool {
     let mut at = yielded;
     for field in path {
         at = match at {
-            Predicate::Record(RecordPredicate::Product(fields)) => {
+            Predicate::Record(RecordPredicate::Factorized(fields)) => {
                 fields.get(field).unwrap_or_else(|| {
                     panic!("a record range's yield names its field {field}: {yielded:?}")
                 })

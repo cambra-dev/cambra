@@ -51,8 +51,8 @@ impl<'a> Componentwise<'a> {
                 Some(Self::Qualified([(p, q), (x, y)]))
             }
             (
-                Predicate::Record(RecordPredicate::Product(left)),
-                Predicate::Record(RecordPredicate::Product(right)),
+                Predicate::Record(RecordPredicate::Factorized(left)),
+                Predicate::Record(RecordPredicate::Factorized(right)),
             ) => {
                 assert!(
                     left.len() == right.len() && left.keys().all(|k| right.contains_key(k)),
@@ -424,7 +424,7 @@ impl Predicate {
     /// Keep a predicate per named field, including empty fields. Structural
     /// operations such as permutation and reshape read these components individually.
     pub fn record(fields: HashMap<SmolStr, Predicate>) -> Self {
-        Self::Record(RecordPredicate::Product(fields))
+        Self::Record(RecordPredicate::Factorized(fields))
     }
 
     /// The canonical region for a product. In set algebra one empty field
@@ -586,7 +586,7 @@ impl Predicate {
         match self {
             Predicate::False => Some(false),
             Predicate::True => Some(true),
-            Predicate::Record(RecordPredicate::Product(m))
+            Predicate::Record(RecordPredicate::Factorized(m))
                 if m.iter().all(|(_, p)| p.is_true()) =>
             {
                 Some(true)
@@ -595,7 +595,7 @@ impl Predicate {
             // much the others admit. Reading only an all-empty record as empty leaves a
             // predicate admitting nothing looking like one that admits something, and
             // every simplification that tests for emptiness then declines to make itself.
-            Predicate::Record(RecordPredicate::Product(m))
+            Predicate::Record(RecordPredicate::Factorized(m))
                 if m.iter().any(|(_, p)| p.is_false()) =>
             {
                 Some(false)
@@ -651,7 +651,7 @@ impl Predicate {
                 .collect();
         }
         let components = match self {
-            Self::Record(RecordPredicate::Product(m)) => m.clone(),
+            Self::Record(RecordPredicate::Factorized(m)) => m.clone(),
             Self::Record(RecordPredicate::Indexed(index)) => index
                 .independent_fields()
                 .expect("correlated record keys cannot be split into independent fields"),
@@ -737,7 +737,7 @@ impl Predicate {
             (Predicate::True, Predicate::Union { tags, rest }) => {
                 Predicate::tagged(tags.map(|_, q| Predicate::True.minus(q)), !rest)
             }
-            (Predicate::True, Predicate::Record(RecordPredicate::Product(m))) => {
+            (Predicate::True, Predicate::Record(RecordPredicate::Factorized(m))) => {
                 let whole = m.keys().map(|k| (k.clone(), Predicate::True)).collect();
                 Predicate::record(whole).minus(other)
             }
