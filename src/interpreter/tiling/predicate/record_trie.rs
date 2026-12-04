@@ -16,28 +16,36 @@ enum Kind {
 /// distinct before and after cut, so no lexicographic successor is required.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum Cut {
-    Number(i128),
+    Int(i64),
+    UInt(u64),
+    // UInt predicates distinguish a finite interval ending at MAX from an
+    // open-ended one. This boundary comes after every materializable UInt.
+    AfterUIntMax,
     Text(SmolStr, bool),
     End,
 }
 
 impl Kind {
     fn bounds(self) -> (Cut, Cut) {
-        use Cut::*;
-        match self {
-            Self::Int => (Number(i64::MIN.into()), Number(i128::from(i64::MAX) + 1)),
-            Self::UInt => (Number(0), Number(i128::from(u64::MAX) + 2)),
-            Self::Text => (Text(SmolStr::default(), false), End),
-        }
+        let start = match self {
+            Self::Int => Cut::Int(i64::MIN),
+            Self::UInt => Cut::UInt(0),
+            Self::Text => Cut::Text(SmolStr::default(), false),
+        };
+        (start, Cut::End)
     }
 
     fn cut(self, value: &Value, after: bool) -> Option<Cut> {
-        match (self, value) {
-            (Self::Int, Value::Int(v)) => Some(Cut::Number(i128::from(*v) + i128::from(after))),
-            (Self::UInt, Value::UInt(v)) => Some(Cut::Number(i128::from(*v) + i128::from(after))),
-            (Self::Text, Value::String(s)) => Some(Cut::Text(s.clone(), after)),
-            _ => None,
-        }
+        Some(match (self, value) {
+            (Self::Int, Value::Int(v)) if after => v.checked_add(1).map_or(Cut::End, Cut::Int),
+            (Self::Int, Value::Int(v)) => Cut::Int(*v),
+            (Self::UInt, Value::UInt(v)) if after => {
+                v.checked_add(1).map_or(Cut::AfterUIntMax, Cut::UInt)
+            }
+            (Self::UInt, Value::UInt(v)) => Cut::UInt(*v),
+            (Self::Text, Value::String(s)) => Cut::Text(s.clone(), after),
+            _ => return None,
+        })
     }
 
     fn sample(self) -> Value {
@@ -70,21 +78,19 @@ impl Kind {
                 _ => unreachable!(),
             };
         }
-        let (Cut::Number(lo), Cut::Number(end)) = (lo, end) else {
-            unreachable!()
-        };
-        if self == Self::UInt && *end == i128::from(u64::MAX) + 2 {
-            if *lo > i128::from(u64::MAX) {
-                return Interval::open_unbound(Value::UInt(u64::MAX));
+        match (lo, end) {
+            (Cut::Int(lo), Cut::Int(end)) => Interval::closed(Value::Int(*lo), Value::Int(end - 1)),
+            (Cut::Int(lo), Cut::End) => Interval::closed(Value::Int(*lo), Value::Int(i64::MAX)),
+            (Cut::UInt(lo), Cut::UInt(end)) => {
+                Interval::closed(Value::UInt(*lo), Value::UInt(end - 1))
             }
-            return Interval::closed_unbound(Value::UInt((*lo).try_into().unwrap()));
+            (Cut::UInt(lo), Cut::AfterUIntMax) => {
+                Interval::closed(Value::UInt(*lo), Value::UInt(u64::MAX))
+            }
+            (Cut::UInt(lo), Cut::End) => Interval::closed_unbound(Value::UInt(*lo)),
+            (Cut::AfterUIntMax, Cut::End) => Interval::open_unbound(Value::UInt(u64::MAX)),
+            _ => unreachable!("both boundaries belong to one nonempty field interval"),
         }
-        let value = |n: i128| match self {
-            Self::Int => Value::Int(n.try_into().unwrap()),
-            Self::UInt => Value::UInt(n.try_into().unwrap()),
-            Self::Text => unreachable!(),
-        };
-        Interval::closed(value(*lo), value(*end - 1))
     }
 
     fn predicate(self, lo: &Cut, end: &Cut) -> Predicate {
@@ -566,23 +572,32 @@ mod tests {
     }
 
     #[test]
-    fn expanding_uint_edges_preserves_finite_and_open_upper_bounds() {
-        let kind = Kind::UInt;
-        let max = i128::from(u64::MAX);
+    fn native_integer_cuts_round_trip_at_the_domain_edges() {
+        let uint = Kind::UInt;
+        let max = Value::UInt(u64::MAX);
+        assert_eq!(uint.cut(&max, true), Some(Cut::AfterUIntMax));
         for (lo, end, interval) in [
             (
-                3,
-                max + 1,
-                Interval::closed(Value::UInt(3), Value::UInt(u64::MAX)),
+                Cut::UInt(3),
+                Cut::AfterUIntMax,
+                Interval::closed(Value::UInt(3), max.clone()),
             ),
-            (3, max + 2, Interval::closed_unbound(Value::UInt(3))),
             (
-                max + 1,
-                max + 2,
-                Interval::open_unbound(Value::UInt(u64::MAX)),
+                Cut::UInt(3),
+                Cut::End,
+                Interval::closed_unbound(Value::UInt(3)),
             ),
+            (Cut::AfterUIntMax, Cut::End, Interval::open_unbound(max)),
         ] {
-            assert_eq!(kind.interval(&Cut::Number(lo), &Cut::Number(end)), interval);
+            assert_eq!(uint.interval(&lo, &end), interval);
+        }
+        let signed = Kind::Int;
+        assert_eq!(signed.cut(&Value::Int(i64::MAX), true), Some(Cut::End));
+        for n in [i64::MIN, -1, 0, i64::MAX] {
+            let v = Value::Int(n);
+            let lo = signed.cut(&v, false).unwrap();
+            let end = signed.cut(&v, true).unwrap();
+            assert_eq!(signed.interval(&lo, &end), Interval::closed(v.clone(), v));
         }
     }
 
