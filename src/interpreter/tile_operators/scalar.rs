@@ -2449,6 +2449,147 @@ mod variant_projection_tests {
     }
 
     #[test]
+    fn variant_is_read_while_a_key_release_is_being_forwarded() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        // Pause at the input's release entry, before the input records the forwarded
+        // guard. Its get still answers precisely what its own reader has released.
+        struct PausedRelease {
+            spy: ProjectionSpy,
+            entered: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+        impl TileProducer for PausedRelease {
+            fn base(&self) -> &ProducerBase {
+                self.spy.base()
+            }
+            fn base_mut(&mut self) -> &mut ProducerBase {
+                self.spy.base_mut()
+            }
+            fn get_impl(&self, guard: TileGuard) -> Tile {
+                self.spy.get_impl(guard)
+            }
+            fn release(&self, guard: TileGuard) {
+                self.entered.send(()).unwrap();
+                // A failed assertion in the reader drops its sender and also unblocks us.
+                let _ = self
+                    .resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+                self.spy.release(guard);
+            }
+            fn release_impl(&self, _: TileGuard) {
+                unreachable!("release forwards to the spy")
+            }
+        }
+        let (entered, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let (spy, _, _) = ProjectionSpy::new(decisions(), decisions_tiling());
+        let (mut tag, _) = is_commit();
+        tag.input = Box::new(PausedRelease {
+            spy,
+            entered,
+            resume: Mutex::new(paused),
+        });
+        let tag = &tag;
+        std::thread::scope(move |scope| {
+            let release = scope.spawn(|| tag.release(keys_between(7, 7)));
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let guard = keys_between(7, 7);
+            assert!(tag.obsolete_guard().subsumes(&guard));
+            assert!(tag.input.obsolete_guard().is_empty());
+            let mut answer = crate::interpreter::dispatcher::in_pipeline_for_test(|| {
+                tag.get(keys_between(6, 7))
+            });
+            answer.compact();
+            resume.send(()).unwrap();
+            release.join().unwrap();
+            assert_eq!(
+                answer.paths_at(CurryLevel::OUTERMOST),
+                [vec![Value::UInt(6)]]
+            );
+        });
+    }
+
+    #[test]
+    fn variant_is_a_repeated_notification_for_a_released_key_returns_no_rows() {
+        use crate::interpreter::dispatcher::{Dispatcher, Entry, Landing, PipelineId};
+        let (mut tag, _) = is_commit();
+        let producer = PipelineId(0);
+        let reader = PipelineId(1);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let entry = Entry::new(reader, tag.tiling().clone());
+        let notify = || {
+            let mut landing = Landing::push(&dispatcher, producer);
+            entry.notify(
+                &Projection::keys_at(CurryLevel::OUTERMOST, Predicate::point(Value::UInt(7))),
+                &mut landing,
+            );
+        };
+        notify();
+        let first = dispatcher.claim_of(reader).unwrap();
+        assert_eq!(
+            tag.read_in_pipeline(first.guard.clone())
+                .paths_at(CurryLevel::OUTERMOST),
+            [vec![Value::UInt(7)]]
+        );
+        notify();
+        assert!(dispatcher.claim_of(reader).is_none());
+        tag.release(first.guard.clone());
+        dispatcher.acknowledge(first);
+        let second = dispatcher.claim_of(reader).unwrap();
+        let mut answer = tag.read_in_pipeline(second.guard.clone());
+        answer.compact();
+        assert!(answer.paths_at(CurryLevel::OUTERMOST).is_empty());
+        dispatcher.acknowledge(second);
+    }
+
+    #[test]
+    fn variant_is_a_nested_release_only_retires_the_key_under_its_parent() {
+        let tiling = Tiling::data_function(Extent::uint_range(2), decisions_tiling());
+        let nested = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 2],
+                Tile::from_uints(vec![6, 7, 6, 7]),
+                Box::new(Tile::Union(TagMap::from_arms(vec![
+                    (
+                        commit(),
+                        UnionArm::new(vec![0, 3], Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                    ),
+                    (
+                        abort(),
+                        UnionArm::new(vec![1, 2], Tile::Scalar(ColumnValue::Units(2))),
+                    ),
+                ]))),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let output = change_tiling_result(&tiling, |_| Tiling::cells(Extent::Base(BaseType::Bool)));
+        let (spy, _, _) = ProjectionSpy::new(nested, tiling);
+        let mut tag = VariantIsProducer {
+            base: ProducerBase::unowned(VariantIsProducer::alloc_id(), &output),
+            input: Box::new(spy),
+            tag: commit(),
+        };
+        let level = CurryLevel::new(1);
+        let path = |parent, key| vec![Value::UInt(parent), Value::UInt(key)];
+        tag.release(Projection::keys_at(level, Predicate::exactly(&path(0, 7))).guard(&output));
+        let mut answer = tag.read_in_pipeline(output.universal_guard());
+        answer.compact();
+        assert_eq!(answer.paths_at(level), [path(0, 6), path(1, 6), path(1, 7)]);
+        assert_eq!(
+            *answer.deepest_values(),
+            Tile::Scalar(ColumnValue::Bools(vec![true, false, true]))
+        );
+    }
+
+    #[test]
     fn a_tag_test_reads_the_decisions_of_the_morsel() {
         let (mut is_commit, pulled) = is_commit();
         let morsel = is_commit.read_in_pipeline(keys_between(2, 5));
