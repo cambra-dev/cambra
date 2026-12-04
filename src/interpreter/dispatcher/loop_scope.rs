@@ -695,6 +695,15 @@ impl Body {
             .map(|retry| retry.guard)
     }
 
+    /// Whether positions wait for inputs (`Offered::retry`), ready or not.
+    pub(super) fn waits_for_inputs(&self) -> bool {
+        self.offers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retry
+            .is_some()
+    }
+
     /// A peer changed the transaction store. Retry any parked positions. An attempt already
     /// in progress checks the store epoch when it settles.
     pub(super) fn offer_waiting(&self) {
@@ -831,6 +840,15 @@ impl InductionStoreProducer {
 
     /// Begin the loop's finish: close the body's sources and the step's arrivals, so the step
     /// finishes once every inner pipeline has.
+    ///
+    /// # Panics
+    ///
+    /// Where a request is open, or a position waits for inputs: a round left undecided
+    /// (`LoopSchedule::BetweenRounds::rerun`) or a parked retry (`Offered::retry`). A root loop's
+    /// pipeline stays open while one of its positions waits ([`Body::queue_offered`]). A
+    /// nested loop's pipeline closes in the drain of the loop around it. A row the nested loop
+    /// leaves waiting leaves a position of that loop waiting, so that drain has not begun
+    /// (`src/interpreter/design-dispatcher.md`, "A loop in rounds").
     pub(super) fn begin_shared_finish(
         &mut self,
         schedule: &mut LoopSchedule,
@@ -839,9 +857,14 @@ impl InductionStoreProducer {
         assert!(
             matches!(
                 schedule,
-                LoopSchedule::New | LoopSchedule::BetweenRounds { .. }
+                LoopSchedule::New | LoopSchedule::BetweenRounds { rerun: None }
             ),
-            "a scope finishes after completing its requests"
+            "a loop finishes after completing its requests, with no round left undecided"
+        );
+        assert!(
+            !self.run().body.waits_for_inputs(),
+            "a loop finishes with no position waiting for inputs: its pipeline stays open while \
+             one waits"
         );
         *schedule = LoopSchedule::Draining;
         self.run().body.begin_drain(dispatcher);
@@ -1577,6 +1600,52 @@ mod tests {
         assert_eq!(active.covers, fresh.union(&waiting));
         assert_eq!(compiled.dispatcher.outstanding(PipelineId(0)), 1);
         assert!(scope.body_mut().take_waited().is_none());
+    }
+
+    /// A loop's pipeline over a source started whole stays open while a position waits, so the
+    /// wake queues the retry there and the pipeline closes only after it.
+    #[test]
+    fn a_loop_started_whole_stays_open_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let dispatcher = &compiled.dispatcher;
+        let request = PipelineId(0);
+        let input = induction(&compiled.scope).input_tiling(InputId::ONLY);
+        compiled
+            .execution
+            .start_whole(dispatcher, request, &input, &input.empty_guard());
+        let package = dispatcher.claim_of(request).expect("the whole input");
+        let mut scope = induction(&compiled.scope);
+        let (entry, placement) = Entry::unplaced(input);
+        let body = scope.body_mut();
+        let waiting = keys_between(0, 0);
+        body.set_waiting(Some(waiting.clone()), Some(&placement));
+        dispatcher.acknowledge(package);
+        assert!(!body.queue_offered(dispatcher, true));
+        assert!(
+            !dispatcher.ready_to_finish(request.0),
+            "a loop's pipeline stays open while a position waits"
+        );
+        entry.wake(&Projection::Everything);
+        assert!(body.queue_offered(dispatcher, true));
+        let retry = dispatcher.claim_of(request).expect("the woken retry");
+        assert_eq!(retry.guard, waiting);
+        assert_eq!(body.take_waited(), Some(waiting));
+        body.set_waiting(None, None);
+        dispatcher.acknowledge(retry);
+        assert!(body.queue_offered(dispatcher, true), "the scope closes it");
+        assert!(dispatcher.ready_to_finish(request.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "a loop finishes with no position waiting for inputs")]
+    fn a_loop_does_not_begin_its_finish_while_a_position_waits() {
+        let compiled = Compiled::of(SUM);
+        let mut scope = induction(&compiled.scope);
+        scope.body_mut().set_waiting(Some(keys_between(0, 0)), None);
+        scope.begin_shared_finish(
+            &mut LoopSchedule::BetweenRounds { rerun: None },
+            &compiled.dispatcher,
+        );
     }
 
     /// `total` summed over `[1, 2, 3]` and written to `out`: 6.
