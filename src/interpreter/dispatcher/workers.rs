@@ -1794,21 +1794,27 @@ mod tests {
             .map(|x| x.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        // Each repeat is past the largest string, which `string::repeat` asserts against before
+        // it allocates.
         let failed = std::panic::catch_unwind(|| {
             evaluate(
-                &formatdoc! {"
+                &formatdoc! {r#"
+                    import std::string as string
                     xs = [{values}]
-                    ys = [x // (x - x) for x in xs]
+                    ys = [string::len(string::repeat("ab", x + 4611686018427387904)) for x in xs]
                     [y + 1 for y in ys]
-                "},
+                "#},
                 4,
             )
         })
         .err()
-        .expect("a division by zero in a worker's claim fails the run");
-        assert_eq!(
-            failed.downcast_ref::<&str>().copied(),
-            Some("attempt to divide by zero")
+        .expect("a repeat past the largest string in a worker's claim fails the run");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the assertion's message is formatted");
+        assert!(
+            message.starts_with("`string::repeat` of 2 bytes"),
+            "{message}"
         );
         let run = evaluate(
             &formatdoc! {"

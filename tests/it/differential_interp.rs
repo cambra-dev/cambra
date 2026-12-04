@@ -659,7 +659,7 @@ fn rows_filtered_on_a_mutable_variable_the_loop_does_not_write(#[case] source: &
 #[case::the_group_count_varies(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
-        out << sum([1 for g in groupby([1, 2, 3], \e -> e // i)])
+        out << sum([1 for g in groupby([1, 2, 3], \e -> e * i // 2)])
 "#})]
 #[case::each_group_aggregated(indoc! {r#"
     out = test_sink()
@@ -669,7 +669,7 @@ fn rows_filtered_on_a_mutable_variable_the_loop_does_not_write(#[case] source: &
 #[case::the_group_and_the_binder_both_read(indoc! {r#"
     out = test_sink()
     for i in [1, 2, 3]:
-        out << sum([max(g) * i for g in groupby([1, 2, 3, 4], \e -> e // i)])
+        out << sum([max(g) * i for g in groupby([1, 2, 3, 4], \e -> e * i // 2)])
 "#})]
 fn a_group_by_whose_key_reads_the_loop_binder(#[case] source: &str) {
     agree(source);
@@ -1360,7 +1360,7 @@ fn a_seeded_mutable_collection_aggregates() {
 #[case("6", "-2", -3)]
 #[case("0", "-2", 0)]
 #[case("-9223372036854775807 - 1", "3", -3_074_457_345_618_258_603)]
-#[case("1", "-9223372036854775807 - 1", -1)]
+#[case("1", "-9223372036854775808", -1)]
 fn signed_floor_division_agrees(
     #[case] dividend: &str,
     #[case] divisor: &str,

@@ -47,12 +47,12 @@ pub type Instant = Int
 #
 # Durations compare, add and subtract. `Duration * Int` is a `Duration`, and
 # `Duration // Duration` is the `Int` count of whole divisor lengths in the dividend, rounded toward
-# negative infinity as `Int` division is. Division by a zero `Duration` is undefined, as `Int`
-# division by zero is (docs/chl-spec.md, "Partiality is not yet defined [Open]").
+# negative infinity as `Int` division is. The divisor is nonzero, as an `Int` divisor is.
 #
 # [proposed] as `Instant`, with the instances `Addable(Duration, Duration, Output=Duration)`,
 # `Subtractable(Duration, Duration, Output=Duration)`, `Multipliable(Duration, Int,
-# Output=Duration)` and `Divisible(Duration, Duration, Output=Int)`.
+# Output=Duration)` and `Divisible(Duration, Int, Output=Duration)`. A `//`'s divisor is an `Int`
+# whichever instance answers it, so the count of whole lengths becomes a function.
 pub type Duration = Int
 
 # The runtime's clock, in nanoseconds since the Unix epoch: a reading, whose value the compiler

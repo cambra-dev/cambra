@@ -785,21 +785,22 @@ fn a_refinement_reading_a_tuple_constant_is_refused(#[case] pairs: &str) {
 
 /// A constant with no value is reported once, where it is computed: a refinement, a `const`
 /// parameter's default or a route's address that reads it, in its module or another,
-/// reports nothing more.
+/// reports nothing more. The constant repeats a string past the largest string: its operands
+/// meet their types, so evaluating it is what reports it.
 #[rstest]
 #[case::refinement(indoc! {"
-    limit = 1 // 0
+    limit = NO_VALUE
     type T = {Int where _ <= limit}
     T::new(0).extract()
 "})]
 #[case::default(indoc! {"
-    limit = 1 // 0
+    limit = NO_VALUE
     const param p: Int = limit
     p
 "})]
 #[case::route(indoc! {r#"
     import std::http as http_api
-    port = 1 // 0
+    port = NO_VALUE
     run std::http::serve(port=port, method="GET", path="/x") as http_resps
     http_resps_replies: Feed(http_api::Response)
     reqs = [request.body() for request in http_resps::requests]
@@ -819,9 +820,20 @@ fn a_refinement_reading_a_tuple_constant_is_refused(#[case] pairs: &str) {
 "})]
 #[timeout(Duration::from_secs(10))]
 fn a_constant_with_no_value_is_reported_once(#[case] code: &str) {
-    let errors = compile_errors(&program(code, &[("cfg", "pub rate = 1 // 0\n")]));
+    let no_value = |code: &str| {
+        let term = r#"string::len(string::repeat("ab", 9223372036854775807))"#;
+        format!(
+            "import std::string as string\n{}",
+            code.replace("NO_VALUE", term)
+        )
+    };
+    let cfg = no_value("pub rate = NO_VALUE\n");
+    let errors = compile_errors(&program(&no_value(code), &[("cfg", cfg.as_str())]));
     assert_eq!(report_count(&errors), 1, "{errors}");
-    assert!(errors.contains("`1 // 0` has no value"), "{errors}");
+    assert!(
+        errors.contains("`string::repeat` has no value at these arguments"),
+        "{errors}"
+    );
 }
 
 /// A module whose `Order` reaches `max_order` through `Amount`, the type its constructor

@@ -2932,8 +2932,8 @@ fn a_target_fed_from_two_places_names_the_other() {
 #[case::grouped_by_the_loop_variable(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
-        out << [sum(g) for g in groupby([1, 2, 3, 4], \e -> e // i)]
-"#}, "[[1: 1, 2: 2, 3: 3, 4: 4], [1, 5, 4]]")]
+        out << [sum(g) for g in groupby([1, 2, 3, 4], \e -> e * i // 2)]
+"#}, "[[1, 5, 4], [1: 1, 2: 2, 3: 3, 4: 4]]")]
 #[case::through_a_let_of_the_loop_variable(indoc! {r#"
     out = test_sink()
     for r in [1, 2]:
@@ -3085,9 +3085,9 @@ fn rows_keyed_by_the_loops_around_the_feed(#[case] source: &str, #[case] expecte
 #[case::keyed_by_an_enclosing_loop(indoc! {r#"
     out = test_sink()
     for i in [1, 2]:
-        for g in groupby([1, 2, 3, 4], \e -> e // i):
+        for g in groupby([1, 2, 3, 4], \e -> e * i // 2):
             out << max(g)
-"#}, "[(_0: 0, _1: 1): 1, (_0: 0, _1: 2): 2, (_0: 0, _1: 3): 3, (_0: 0, _1: 4): 4, (_0: 1, _1: 0): 1, (_0: 1, _1: 1): 3, (_0: 1, _1: 2): 4]")]
+"#}, "[(_0: 0, _1: 0): 1, (_0: 0, _1: 1): 3, (_0: 0, _1: 2): 4, (_0: 1, _1: 1): 1, (_0: 1, _1: 2): 2, (_0: 1, _1: 3): 3, (_0: 1, _1: 4): 4]")]
 fn a_loop_over_a_group_by_feeds_a_row_per_group(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }

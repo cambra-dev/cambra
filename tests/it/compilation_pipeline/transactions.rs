@@ -4092,22 +4092,17 @@ fn heterogeneous_multi_key_store_reads_string_key() {
 // ---------------------------------------------------------------------------
 
 /// **An off-path partial op does not fault.** A guarded `//` in a
-/// conditional transaction write: `if d != 0: acc := acc // d`. The divisor `d`
-/// starts at 3 and is zeroed on the first commit, so the second request's guard
-/// (`d != 0`, read on the snapshot) is false — an `` `abort ``. The write value `acc
-/// // d` rides the lazy `⧺ filter_values(d != 0) ≫ (acc // d)` arm the value-`Case`
-/// compiles to, so the division is evaluated only where its guard holds — never at
-/// the `d == 0` position. Were the partial op evaluated off-path it would panic on
-/// divide-by-zero. First commit: `acc := 100 // 3 = 33` (and `d := 0`); the second
-/// aborts, so `acc` stays 33.
+/// conditional transaction write: `if k != 0: acc := acc // k`, where `k` binds the snapshot's
+/// `d`. The divisor starts at 3 and is zeroed on the first commit, so the second request's
+/// guard is false — an `` `abort ``. The write value `acc // k` rides the lazy
+/// `⧺ filter_values(k != 0) ≫ (acc // k)` arm the value-`Case` compiles to, so the division
+/// is evaluated only where its guard holds — never at the `d == 0` position. Were it
+/// evaluated off-path it would panic on divide-by-zero. First commit: `acc := 100 // 3 = 33`
+/// (and `d := 0`); the second aborts, so `acc` stays 33.
 ///
-/// Off-path safety depends on the guard reading the value it protects. Because
-/// the lazy `filter_values` union never evaluates the off-path arm, a guard that
-/// reads the protected mutable variable (`d != 0`) suppresses the fault. An item-only
-/// guard (`if r != 0`) that does *not* read the divisor offers no protection and
-/// correctly still faults — that is sound semantics (a guard that doesn't guard
-/// the dangerous term), not a limitation; item-only guards otherwise commit and
-/// deny normally.
+/// The guard is what proves the divisor nonzero. It reads `k` because a guard on the mutable
+/// variable itself does not reach the variable's read in the branch
+/// (`conditionals.rs`'s `bug_guard_on_a_mutable_variable`).
 #[test]
 fn txn_off_path_guarded_division_does_not_fault() {
     check_tile(
@@ -4116,8 +4111,9 @@ fn txn_off_path_guarded_division_does_not_fault() {
             acc: Mut(Int, Txn) := 100
             for r in [1, 2]:
                 with begin():
-                    if d != 0:
-                        acc := acc // d
+                    k = d
+                    if k != 0:
+                        acc := acc // k
                         d := d - 3
             await_final(acc)
         "#},
