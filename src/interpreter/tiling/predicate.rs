@@ -345,23 +345,14 @@ impl Predicate {
         }
     }
 
+    /// Expose an index as a union of disjoint products. Explicit predicates,
+    /// including an existing union and its arms, are borrowed unchanged.
     pub(crate) fn expanded_record(&self) -> std::borrow::Cow<'_, Self> {
         match self {
             Self::Record(RecordPredicate::Indexed(t)) => {
                 std::borrow::Cow::Owned(Self::Or(t.products()))
             }
             _ => std::borrow::Cow::Borrowed(self),
-        }
-    }
-
-    /// Alternatives to visit when an operator acts on one product at a time.
-    pub(crate) fn alternatives(&self) -> Option<std::borrow::Cow<'_, [Predicate]>> {
-        match self {
-            Self::Or(arms) => Some(std::borrow::Cow::Borrowed(arms)),
-            Self::Record(RecordPredicate::Indexed(index)) => {
-                Some(std::borrow::Cow::Owned(index.products()))
-            }
-            _ => None,
         }
     }
 
@@ -1128,9 +1119,11 @@ impl Predicate {
                 let (enclosing, here) = self.split_qualification();
                 let halves =
                     HashMap::from([(SmolStr::from(fields.0), ()), (SmolStr::from(fields.1), ())]);
-                let arms = here
-                    .alternatives()
-                    .unwrap_or_else(|| std::borrow::Cow::Borrowed(std::slice::from_ref(here)));
+                let expanded = here.expanded_record();
+                let arms = match expanded.as_ref() {
+                    Self::Or(arms) => arms.as_slice(),
+                    one => std::slice::from_ref(one),
+                };
                 arms.iter()
                     .map(|pair| {
                         let mut split = pair.split_record(&halves);
