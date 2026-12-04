@@ -1889,11 +1889,39 @@ the compilation declined outlives it here"
             // `SubtypesOf(𝐾)`'s members are key types refined by membership, so `𝐾` bounds
             // every one of them — the description a store already gives its own map cell
             // (`map_extent`).
-            crate::ccl::TypeKind::SubtypesOf(key) => self.extent_of(key),
+            crate::ccl::TypeKind::SubtypesOf(key) | crate::ccl::TypeKind::RefinementsOf(key) => {
+                self.extent_of(key)
+            }
             // Every member is a dense prefix of the naturals, so a key is a `UInt` and the
             // length is the value's. `Type::Txn` converts the same way for the same reason:
             // its positions are minted at runtime.
             crate::ccl::TypeKind::UIntRanges => Ok(Extent::Base(BaseType::UInt)),
+            crate::ccl::TypeKind::Compound(compound) => {
+                use crate::ccl::KindConnective;
+                let operands = compound.operands();
+                let mut extents = operands.iter().map(|arm| match arm {
+                    crate::ccl::TypeKind::SubtypesOf(bound)
+                    | crate::ccl::TypeKind::RefinementsOf(bound) => {
+                        self.candidate_key_extent(bound)
+                    }
+                    arm => self.witness_domain_extent(arm, ty),
+                });
+                if compound.connective() == KindConnective::Intersection {
+                    return extents.find_map(Result::ok).ok_or_else(|| {
+                        ConversionError::Unsupported(format!("no key extent for {ty}"))
+                    });
+                }
+                let first = extents.next().expect("a union has operands")?;
+                for extent in extents {
+                    let extent = extent?;
+                    if first != extent {
+                        return Err(ConversionError::Unsupported(format!(
+                            "a sum over keys of different extents ({first} and {extent}) has no domain bound: {ty}"
+                        )));
+                    }
+                }
+                Ok(first)
+            }
             crate::ccl::TypeKind::Family { .. } => unreachable!(
                 "a family's kind is a family parameter's, and no witness ranges over it"
             ),

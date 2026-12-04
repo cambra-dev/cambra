@@ -8,7 +8,7 @@ per case, or `error: …` when a line does not decode. An empty line (or EOF) te
 
 - `"sub"`: `true` / `false`, the model's `subtypeCheck` on a concrete type pair.
 - `"merge"`: `ok`, or `mismatch: <CompactTy>` carrying the model's own merged bound.
-- `"mergeKind"`: the same, for a Σ binder's kind.
+- `"mergeKind"`: `ok` or a witness whose membership differs from the union or intersection.
 - `"admits"`: `ok`, or `mismatch: <Bool>` carrying the model's own verdict.
 - `"coalesce"`: `ok`, or `mismatch: <outcome>` carrying the model's own.
 
@@ -37,30 +37,39 @@ def mergeVerdict (j : Lean.Json) : Except String String := do
   let want := CompactTy.merge pol lhs rhs
   pure (if CompactTy.equiv want got then "ok" else s!"mismatch: {(CompactTy.toJson want).compress}")
 
-/-- `{"op":"mergeKind","pol":<Bool>,"lhs":<CompactTypeKind>,"rhs":<CompactTypeKind>,
-"got":<CompactTypeKind>}` — whether the Rust's merged kind is the model's, judged by
-`equivTypeKind`, the equality every law in `CclFormal/TypeKindMerge.lean` is stated up to.
+partial def witnessKindFromJson (j : Lean.Json) : Except String WitnessKind := do
+  let tag ← (← j.getObjVal? "k").getStr?
+  match tag with
+  | "refinementsOf" => return .refinementsOf (← Ty.fromJson? (← j.getObjVal? "param"))
+  | "union" | "intersection" =>
+    let arms ← (← (← j.getObjVal? "arms").getArr?).toList.mapM witnessKindFromJson
+    if tag == "union" then
+      return arms.foldr WitnessKind.union (.leaf (.candidates []))
+    else
+      return arms.foldr WitnessKind.intersection (.leaf .everyType)
+  | _ => return .leaf (← TypeKind.fromJson? j)
 
-This is the operation nothing else compares. The polar merge oracle cannot reach it: the
-model's `CompactTy` has no Σ binder slot, so `cty_json` refuses a bound carrying binders and
-every case that would exercise a kind is filtered out before the wire. -/
+/-- Check the materialized result at each probe against the semantic union or intersection. -/
 def mergeKindVerdict (j : Lean.Json) : Except String String := do
-  let pol ← Lean.fromJson? (← j.getObjVal? "pol")
-  let lhs ← CompactTypeKind.fromJson? (← j.getObjVal? "lhs")
-  let rhs ← CompactTypeKind.fromJson? (← j.getObjVal? "rhs")
-  let got ← CompactTypeKind.fromJson? (← j.getObjVal? "got")
-  let want := CompactTypeKind.mergeTypeKind pol lhs rhs
-  pure (if CompactTypeKind.equivTypeKind want got then "ok"
-        else s!"mismatch: {(CompactTypeKind.toJson want).compress}")
+  let pol : Bool ← Lean.fromJson? (← j.getObjVal? "pol")
+  let lhs ← witnessKindFromJson (← j.getObjVal? "lhs")
+  let rhs ← witnessKindFromJson (← j.getObjVal? "rhs")
+  let got ← witnessKindFromJson (← j.getObjVal? "got")
+  let probes ← (← (← j.getObjVal? "probes").getArr?).toList.mapM Ty.fromJson?
+  let want := if pol then WitnessKind.union lhs rhs else WitnessKind.intersection lhs rhs
+  match probes.find? (fun t => want.admitsBool t != got.admitsBool t) with
+  | none => pure "ok"
+  | some t => pure s!"mismatch: probe {(Ty.toJson t).compress} expects {want.admitsBool t}"
 
 /-- `{"op":"admits","kind":<TypeKind>,"ty":<Ty>,"got":<Bool>}` — whether the solver's
 membership verdict at materialization is the model's. `admitsCheck_iff_admits` proves the model's
 verdict is `Admits`, so a disagreement here is a program refused or an error missed. -/
 def admitsVerdict (j : Lean.Json) : Except String String := do
-  let kind ← TypeKind.fromJson? (← j.getObjVal? "kind")
+  let json ← j.getObjVal? "kind"
   let ty ← Ty.fromJson? (← j.getObjVal? "ty")
   let got : Bool ← Lean.fromJson? (← j.getObjVal? "got")
-  let want := admitsCheck kind ty
+  let kind ← witnessKindFromJson json
+  let want := kind.admitsBool ty
   pure (if want == got then "ok" else s!"mismatch: {want}")
 
 /-- `{"op":"coalesce","pol":<Bool>,"ct":<CompactTy>,"got":<outcome>}` — whether the

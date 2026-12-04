@@ -1443,7 +1443,7 @@ fn normalize_bare_write(
 ///
 /// Runs after inference, so it stamps the types it builds and the CHECK-mode `typecheck`
 /// behind it validates them: the reconcile there is `derived <: recorded`, and the derived
-/// `Σ (σ : [𝑋]). σ ⤇ 𝑉` sits below the stated `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉` by kind
+/// `Σ (σ : [𝑋]). σ ⤇ 𝑉` sits below the stated `Σ (𝐷 : RefinementsOf(𝐾)). 𝐷 ⤇ 𝑉` by kind
 /// containment.
 ///
 /// A sum inside a product is restated where it sits. A record or tuple value type holding a

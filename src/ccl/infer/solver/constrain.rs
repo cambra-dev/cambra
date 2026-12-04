@@ -24,7 +24,7 @@ use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::normal_refinement_in;
 use crate::ccl::infer_var::{GuardedBound, Origin};
 use crate::ccl::subst::Subst;
-use crate::ccl::ty::{FunBinder, FunKind, KindPin, TypeKind};
+use crate::ccl::ty::{FunBinder, FunKind, KindConnective, KindPin, TypeKind};
 use crate::ccl::{
     BarrierUpper, BaseType, Bound, HistoryKind, InferVar, InferVarId, Level, Name, Refinement,
     RefinementSet, Type,
@@ -1324,8 +1324,32 @@ fn colliding_domains(err: &ConstrainError) -> Option<Vec<Type>> {
 pub(super) enum Membership {
     /// Record the requirement on the variable, for materialization to decide.
     Solve,
-    /// Abstain: a resolved position is being checked, and a part still open says nothing.
+    /// Abstain where a materialization still has an open part.
     Check,
+    /// A branch establishes a proof only when its constraints can be decided.
+    Prove,
+}
+
+fn kind_probe_cache(cache: &ConstrainCache) -> ConstrainCache {
+    let mut probe = ConstrainCache::for_derivation(cache.derivation);
+    probe.codomain_binders = cache.codomain_binders.clone();
+    probe.lctx = cache.lctx.clone();
+    probe.rctx = cache.rctx.clone();
+    probe.in_data_domains = cache.in_data_domains;
+    probe.relates_capabilities = false;
+    probe
+}
+
+fn kind_is_open(kind: &TypeKind) -> bool {
+    kind.children()
+        .iter()
+        .any(crate::ccl::subst::type_contains_infer)
+}
+
+fn kind_open_at(solver: &mut Solver, kind: &TypeKind, subst: &Subst) -> bool {
+    kind.children()
+        .iter()
+        .any(|ty| crate::ccl::subst::type_contains_infer(&subst.apply_type_in(solver, ty)))
 }
 
 /// Check containment of two stated witness kinds: every member of `sub` is admitted by `sup`
@@ -1347,7 +1371,9 @@ fn constrain_type_kinds(
     scope: &dyn ScopeEnv,
     mode: Membership,
 ) -> Result<(), ConstrainError> {
-    let mut mismatch = || mismatch(solver, lhs, rhs, sl, sr);
+    if matches!(sub, TypeKind::Compound(_)) && sub == sup && sl == sr {
+        return Ok(());
+    }
     match (sub, sup) {
         (TypeKind::Family { .. }, _) | (_, TypeKind::Family { .. }) => {
             unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
@@ -1361,10 +1387,92 @@ fn constrain_type_kinds(
             }
             Ok(())
         }
+        (TypeKind::Compound(kind), _) if kind.connective() == KindConnective::Union => {
+            for arm in kind.operands() {
+                constrain_type_kinds(solver, &arm, sup, sl, sr, lhs, rhs, cache, scope, mode)?;
+            }
+            Ok(())
+        }
+        (_, TypeKind::Compound(kind)) if kind.connective() == KindConnective::Intersection => {
+            for arm in kind.operands() {
+                constrain_type_kinds(solver, sub, &arm, sl, sr, lhs, rhs, cache, scope, mode)?;
+            }
+            Ok(())
+        }
+        (_, TypeKind::Compound(kind)) => {
+            let established = kind.operands().iter().any(|arm| {
+                !kind_is_open(sub)
+                    && !kind_is_open(arm)
+                    && constrain_type_kinds(
+                        solver,
+                        sub,
+                        arm,
+                        sl,
+                        sr,
+                        lhs,
+                        rhs,
+                        &mut kind_probe_cache(cache),
+                        scope,
+                        Membership::Prove,
+                    )
+                    .is_ok()
+            });
+            if established || mode == Membership::Check && (kind_is_open(sub) || kind_is_open(sup))
+            {
+                Ok(())
+            } else {
+                Err(mismatch(solver, lhs, rhs, sl, sr))
+            }
+        }
+        (TypeKind::Compound(kind), _) => {
+            let operands = kind.operands();
+            let established = operands.iter().any(|arm| {
+                !kind_is_open(arm)
+                    && !kind_is_open(sup)
+                    && constrain_type_kinds(
+                        solver,
+                        arm,
+                        sup,
+                        sl,
+                        sr,
+                        lhs,
+                        rhs,
+                        &mut kind_probe_cache(cache),
+                        scope,
+                        Membership::Prove,
+                    )
+                    .is_ok()
+            });
+            if established || mode == Membership::Check && (kind_is_open(sub) || kind_is_open(sup))
+            {
+                Ok(())
+            } else {
+                Err(mismatch(solver, lhs, rhs, sl, sr))
+            }
+        }
         // **Two bounds are ordered by their bounds.** Every domain below `a` is below `b`
         // exactly when `a <: b`, which is one ordinary covariant edge — and the edge is
         // what determines an unannotated `b`.
-        (TypeKind::SubtypesOf(a), TypeKind::SubtypesOf(b)) => {
+        (TypeKind::RefinementsOf(a), TypeKind::RefinementsOf(b)) => {
+            refinement_edge(solver, a, b, sl, sr, cache, scope, mode)
+        }
+        (TypeKind::UIntRanges, TypeKind::RefinementsOf(b)) => refinement_edge(
+            solver,
+            &Type::Base(BaseType::UInt),
+            b,
+            sl,
+            sr,
+            cache,
+            scope,
+            mode,
+        ),
+        (TypeKind::RefinementsOf(a), TypeKind::SubtypesOf(b))
+        | (TypeKind::SubtypesOf(a), TypeKind::SubtypesOf(b)) => {
+            if mode == Membership::Prove
+                && (kind_open_at(solver, sub, sl) || kind_open_at(solver, sup, sr))
+            {
+                return Err(mismatch(solver, lhs, rhs, sl, sr));
+            }
             if mode == Membership::Check
                 && (crate::ccl::subst::type_contains_infer(a)
                     || crate::ccl::subst::type_contains_infer(b))
@@ -1373,12 +1481,23 @@ fn constrain_type_kinds(
             }
             constrain_go(solver, a, b, sl, sr, cache, scope)
         }
+        (TypeKind::UIntRanges, TypeKind::SubtypesOf(b)) => {
+            if mode == Membership::Prove && kind_open_at(solver, sup, sr) {
+                return Err(mismatch(solver, lhs, rhs, sl, sr));
+            }
+            if mode == Membership::Check && crate::ccl::subst::type_contains_infer(b) {
+                return Ok(());
+            }
+            constrain_go(solver, &Type::Base(BaseType::UInt), b, sl, sr, cache, scope)
+        }
         (TypeKind::UIntRanges, TypeKind::UIntRanges) => Ok(()),
-        // A kind that names no members offers none to place in the kind above it, so nothing
-        // relates it upward: the universe, every `UIntRange`, and every type below a key
-        // type name three incomparable sets, and none of them sits inside a set of named
-        // candidates.
-        (TypeKind::Type | TypeKind::UIntRanges | TypeKind::SubtypesOf(_), _) => Err(mismatch()),
+        (
+            TypeKind::Type
+            | TypeKind::UIntRanges
+            | TypeKind::SubtypesOf(_)
+            | TypeKind::RefinementsOf(_),
+            _,
+        ) => Err(mismatch(solver, lhs, rhs, sl, sr)),
     }
 }
 
@@ -1418,6 +1537,41 @@ fn admits(
     };
     // Each side is read in its own frame, through the edge's substitutions: two candidates
     // spelling a binder each side names differently are one candidate.
+    if let TypeKind::Compound(kind) = k
+        && kind.connective() == KindConnective::Intersection
+    {
+        for arm in kind.operands() {
+            admits(solver, d, &arm, sl, sr, lhs, rhs, cache, scope, mode)?;
+        }
+        return Ok(());
+    }
+    if let TypeKind::Compound(kind) = k
+        && !matches!(d.peel_refinements(), Type::Infer(_))
+    {
+        let open_candidate = crate::ccl::subst::type_contains_infer(&sl.apply_type_in(solver, d));
+        let found = !open_candidate
+            && kind.operands().iter().any(|arm| {
+                !kind_is_open(arm)
+                    && admits(
+                        solver,
+                        d,
+                        arm,
+                        sl,
+                        sr,
+                        lhs,
+                        rhs,
+                        &mut kind_probe_cache(cache),
+                        scope,
+                        Membership::Prove,
+                    )
+                    .is_ok()
+            });
+        return if found || mode == Membership::Check && (open_candidate || kind_is_open(k)) {
+            Ok(())
+        } else {
+            Err(not_of_kind())
+        };
+    }
     let mut listed = |k: &TypeKind| match k {
         TypeKind::Enumerated(sups) => {
             let d = sl.apply_type_in(solver, d);
@@ -1428,6 +1582,9 @@ fn admits(
     let filtered = !d.refinements().is_empty();
     let range = match d.peel_refinements() {
         Type::Infer(v) => {
+            if mode == Membership::Prove {
+                return Err(not_of_kind());
+            }
             if mode == Membership::Check {
                 return Ok(());
             }
@@ -1468,6 +1625,7 @@ fn admits(
         _ if listed(k) => return Ok(()),
         Type::WitnessProjection(p) => match p.witness() {
             Some(w) => Some(w.type_kind()),
+            None if mode == Membership::Prove => return Err(not_of_kind()),
             None if mode == Membership::Check => {
                 return if filtered && matches!(k, TypeKind::UIntRanges) {
                     Err(not_of_kind())
@@ -1501,16 +1659,116 @@ fn admits(
         TypeKind::Family { .. } => {
             unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
         }
+        TypeKind::Compound(_) => unreachable!("compound kinds have been checked"),
         TypeKind::Type => Ok(()),
         // A barrier variable is a head nothing has resolved yet, so it abstains.
         TypeKind::UIntRanges => match d {
-            Type::UIntRange(_) | Type::Hole | Type::SharedHole(_) | Type::BarrierHole(_) => Ok(()),
+            Type::UIntRange(_) => Ok(()),
+            Type::Hole | Type::SharedHole(_) | Type::BarrierHole(_)
+                if mode != Membership::Prove =>
+            {
+                Ok(())
+            }
             _ => Err(not_of_kind()),
         },
+        TypeKind::RefinementsOf(b) => {
+            refinement_edge(solver, d, b, sl, sr, cache, scope, mode)?;
+            Ok(())
+        }
         TypeKind::SubtypesOf(_) | TypeKind::Enumerated(_) if open => Ok(()),
+        TypeKind::SubtypesOf(_)
+            if mode == Membership::Prove
+                && (kind_open_at(solver, k, sr)
+                    || crate::ccl::subst::type_contains_infer(&sl.apply_type_in(solver, d))) =>
+        {
+            Err(not_of_kind())
+        }
         TypeKind::SubtypesOf(b) => constrain_go(solver, d, b, sl, sr, cache, scope),
         TypeKind::Enumerated(_) => Err(mismatch(solver, lhs, rhs, sl, sr)),
     }
+}
+
+/// The type with its refinements erased, reading each range as UInt.
+pub(crate) fn refinement_carrier(solver: &mut Solver, ty: &Type) -> Type {
+    fn ranges(ty: &mut Type) {
+        match ty {
+            Type::UIntRange(_) => *ty = Type::Base(BaseType::UInt),
+            Type::Fun {
+                domain, codomain, ..
+            } => {
+                ranges(domain);
+                ranges(codomain);
+            }
+            _ => ty.walk_children_mut(ranges),
+        }
+    }
+    let mut ty = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
+    ranges(&mut ty);
+    ty.canonical().without_pi_names()
+}
+
+/// Carrier equality with unresolved positions left to materialization.
+pub(crate) fn compatible_refinement_carriers(solver: &mut Solver, d: &Type, b: &Type) -> bool {
+    fn compatible(a: &Type, b: &Type) -> bool {
+        if a == b || a.is_unresolved_variable() || b.is_unresolved_variable() {
+            return true;
+        }
+        let mut head_a = a.clone();
+        let mut head_b = b.clone();
+        head_a.walk_children_mut(|t| *t = Type::Hole);
+        head_b.walk_children_mut(|t| *t = Type::Hole);
+        if head_a != head_b {
+            return false;
+        }
+        let mut ac = Vec::new();
+        let mut bc = Vec::new();
+        a.walk_children(|t| ac.push(t));
+        b.walk_children(|t| bc.push(t));
+        ac.len() == bc.len() && ac.iter().zip(bc).all(|(a, b)| compatible(a, b))
+    }
+    compatible(
+        &refinement_carrier(solver, d),
+        &refinement_carrier(solver, b),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refinement_edge(
+    solver: &mut Solver,
+    d: &Type,
+    b: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+    mode: Membership,
+) -> Result<(), ConstrainError> {
+    let d_at = sl.apply_type_in(solver, d);
+    let b_at = sr.apply_type_in(solver, b);
+    let open = crate::ccl::subst::type_contains_infer(&d_at)
+        || crate::ccl::subst::type_contains_infer(&b_at);
+    if !compatible_refinement_carriers(solver, &d_at, &b_at) {
+        return Err(ConstrainError::NotOfKind {
+            found: d_at,
+            type_kind: TypeKind::RefinementsOf(Box::new(b_at)),
+        });
+    }
+    if open {
+        if mode == Membership::Prove {
+            return Err(ConstrainError::NotOfKind {
+                found: d_at,
+                type_kind: TypeKind::RefinementsOf(Box::new(b_at)),
+            });
+        }
+        if mode == Membership::Check {
+            return Ok(());
+        }
+        let check = (d_at, b_at, cache.origins.0);
+        if !solver.refinement_shape_checks.contains(&check) {
+            solver.refinement_shape_checks.push(check);
+        }
+    }
+    constrain_go(solver, d, b, sl, sr, cache, scope)
 }
 
 /// [`admits`] for a resolved position at materialization, run as a check: nothing is recorded

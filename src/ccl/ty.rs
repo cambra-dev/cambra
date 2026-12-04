@@ -2753,7 +2753,7 @@ impl PolyParam {
     pub fn bound(&self) -> Option<&Type> {
         match &self.kind {
             TypeKind::Type | TypeKind::Family { .. } => None,
-            TypeKind::SubtypesOf(bound) => Some(bound),
+            TypeKind::SubtypesOf(bound) | TypeKind::RefinementsOf(bound) => Some(bound),
             other => panic!(
                 "type parameter `{}` has kind {other}, which lowering refuses: a type \
                  parameter's kind is `Type`, `SubtypesOf` or a family's",
@@ -2922,9 +2922,12 @@ pub enum TypeKind {
     /// *filtered* range `{0..k | p}` (a `Refinement`, not a `UIntRange`) passing
     /// as a `List`, which would supply a length witness for a domain that has holes.
     UIntRanges,
-    /// Every type **below** a given one — the kind a `Map(K, V)`'s witness is summed
-    /// over, written `SubtypesOf(K)`.
+    /// Every type below a given one, including structural subtypes.
     SubtypesOf(Box<Type>),
+    /// Subtypes of the bound with the same type after erasing refinements and reading
+    /// ranges as UInt. A map's key witness preserves this shape.
+    RefinementsOf(Box<Type>),
+    Compound(CompoundKind),
     /// **Every** type — the kind a `Collection(T)`'s witness is summed over. It names no
     /// candidates, so nothing reads an extent off it. Named for the standard
     /// dependent-type-theory reading (the type of types) rather than for a subtyping ⊤:
@@ -2935,7 +2938,102 @@ pub enum TypeKind {
     /// `types` are the `indices` index types, then the bound on the family's values where it
     /// states one, `requires forall (k: K) V(k) <: U` ([`TypeKind::family_bound`]). All are children, as
     /// `SubtypesOf`'s key is.
-    Family { types: Vec<Type>, indices: usize },
+    Family {
+        types: Vec<Type>,
+        indices: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KindConnective {
+    Union,
+    Intersection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum KindForm {
+    Enumerated(usize),
+    SubtypesOf,
+    RefinementsOf,
+    UIntRanges,
+    Type,
+    Compound(KindConnective, Vec<Self>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompoundKind {
+    // The form consumes the types in order, so existing type traversals can visit one slice.
+    connective: KindConnective,
+    forms: Vec<KindForm>,
+    types: Vec<Type>,
+}
+
+impl KindForm {
+    fn encode(kind: TypeKind, types: &mut Vec<Type>) -> Self {
+        match kind {
+            TypeKind::Enumerated(candidates) => {
+                let count = candidates.len();
+                types.extend(candidates);
+                Self::Enumerated(count)
+            }
+            TypeKind::SubtypesOf(bound) => {
+                types.push(*bound);
+                Self::SubtypesOf
+            }
+            TypeKind::RefinementsOf(bound) => {
+                types.push(*bound);
+                Self::RefinementsOf
+            }
+            TypeKind::UIntRanges => Self::UIntRanges,
+            TypeKind::Type => Self::Type,
+            TypeKind::Compound(compound) => {
+                types.extend(compound.types);
+                Self::Compound(compound.connective, compound.forms)
+            }
+            TypeKind::Family { .. } => unreachable!("a witness kind cannot contain a family"),
+        }
+    }
+
+    fn decode(&self, types: &mut std::slice::Iter<'_, Type>) -> TypeKind {
+        match self {
+            Self::Enumerated(count) => TypeKind::Enumerated(types.take(*count).cloned().collect()),
+            Self::SubtypesOf => TypeKind::SubtypesOf(Box::new(types.next().unwrap().clone())),
+            Self::RefinementsOf => TypeKind::RefinementsOf(Box::new(types.next().unwrap().clone())),
+            Self::UIntRanges => TypeKind::UIntRanges,
+            Self::Type => TypeKind::Type,
+            Self::Compound(connective, forms) => TypeKind::Compound(CompoundKind {
+                connective: *connective,
+                forms: forms.clone(),
+                types: types
+                    .take(forms.iter().map(Self::type_count).sum())
+                    .cloned()
+                    .collect(),
+            }),
+        }
+    }
+
+    fn type_count(&self) -> usize {
+        match self {
+            Self::Enumerated(count) => *count,
+            Self::SubtypesOf | Self::RefinementsOf => 1,
+            Self::UIntRanges | Self::Type => 0,
+            Self::Compound(_, forms) => forms.iter().map(Self::type_count).sum(),
+        }
+    }
+}
+
+impl CompoundKind {
+    pub fn connective(&self) -> KindConnective {
+        self.connective
+    }
+
+    pub fn operands(&self) -> Vec<TypeKind> {
+        let mut types = self.types.iter();
+        self.forms
+            .iter()
+            .map(|form| form.decode(&mut types))
+            .collect()
+    }
 }
 
 /// The name of `Option`'s constructor of a present value, `Option::some`.
@@ -2958,6 +3056,15 @@ impl fmt::Display for TypeKind {
                 write!(f, "[{}]", cs.join(", "))
             }
             TypeKind::SubtypesOf(k) => write!(f, "SubtypesOf({k})"),
+            TypeKind::RefinementsOf(k) => write!(f, "RefinementsOf({k})"),
+            TypeKind::Compound(kind) => {
+                let separator = match kind.connective() {
+                    KindConnective::Union => " ∨ ",
+                    KindConnective::Intersection => " ∧ ",
+                };
+                let operands: Vec<_> = kind.operands().iter().map(ToString::to_string).collect();
+                write!(f, "({})", operands.join(separator))
+            }
             TypeKind::UIntRanges => write!(f, "UIntRanges"),
             TypeKind::Type => write!(f, "Type"),
             TypeKind::Family { .. } => {
@@ -2999,8 +3106,9 @@ impl TypeKind {
             TypeKind::Enumerated(domains) => domains,
             // The **parameter**, not a domain: traversals must reach it, and the domain
             // lattice must never match against it.
-            TypeKind::SubtypesOf(k) => std::slice::from_ref(k),
+            TypeKind::SubtypesOf(k) | TypeKind::RefinementsOf(k) => std::slice::from_ref(k),
             TypeKind::Family { types, .. } => types,
+            TypeKind::Compound(kind) => &kind.types,
             TypeKind::UIntRanges | TypeKind::Type => &[],
         }
     }
@@ -3009,8 +3117,9 @@ impl TypeKind {
     pub fn children_mut(&mut self) -> &mut [Type] {
         match self {
             TypeKind::Enumerated(domains) => domains,
-            TypeKind::SubtypesOf(k) => std::slice::from_mut(k),
+            TypeKind::SubtypesOf(k) | TypeKind::RefinementsOf(k) => std::slice::from_mut(k),
             TypeKind::Family { types, .. } => types,
+            TypeKind::Compound(kind) => &mut kind.types,
             TypeKind::UIntRanges | TypeKind::Type => &mut [],
         }
     }
@@ -3024,11 +3133,71 @@ impl TypeKind {
                 TypeKind::Enumerated(domains.iter().map(&mut f).collect())
             }
             TypeKind::SubtypesOf(k) => TypeKind::SubtypesOf(Box::new(f(k))),
+            TypeKind::RefinementsOf(k) => TypeKind::RefinementsOf(Box::new(f(k))),
+            TypeKind::Compound(kind) => TypeKind::Compound(CompoundKind {
+                connective: kind.connective,
+                forms: kind.forms.clone(),
+                types: kind.types.iter().map(&mut f).collect(),
+            }),
             TypeKind::Family { types, indices } => TypeKind::Family {
                 types: types.iter().map(&mut f).collect(),
                 indices: *indices,
             },
             TypeKind::UIntRanges | TypeKind::Type => self.clone(),
+        }
+    }
+
+    pub fn combine(connective: KindConnective, arms: Vec<Self>) -> Self {
+        let mut terms = Vec::new();
+        for arm in arms {
+            match arm {
+                Self::Compound(kind) if kind.connective() == connective => {
+                    terms.extend(kind.operands());
+                }
+                arm => terms.push(arm),
+            }
+        }
+        let empty = |arm: &Self| matches!(arm, Self::Enumerated(ds) if ds.is_empty());
+        let universal = |arm: &Self| matches!(arm, Self::Type);
+        match connective {
+            KindConnective::Union if terms.iter().any(universal) => return Self::Type,
+            KindConnective::Intersection if terms.iter().any(empty) => {
+                return Self::Enumerated(Vec::new());
+            }
+            KindConnective::Union => terms.retain(|arm| !empty(arm)),
+            KindConnective::Intersection => terms.retain(|arm| !universal(arm)),
+        }
+        if connective == KindConnective::Intersection
+            && terms.iter().all(|arm| matches!(arm, Self::Enumerated(ds) if ds.iter().all(|d| {
+                !crate::ccl::subst::type_contains_infer(d)
+                    && !matches!(d.peel_refinements(), Type::WitnessRef(_) | Type::WitnessProjection(_))
+            })))
+            && let Some(Self::Enumerated(first)) = terms.first()
+        {
+            return Self::Enumerated(first.iter().filter(|candidate| terms.iter().all(|k| {
+                matches!(k, Self::Enumerated(ds) if ds.contains(candidate))
+            })).cloned().collect());
+        }
+        terms.sort_by(cmp_kind_for_term);
+        terms.dedup();
+        match terms.len() {
+            0 => match connective {
+                KindConnective::Union => Self::Enumerated(Vec::new()),
+                KindConnective::Intersection => Self::Type,
+            },
+            1 => terms.pop().unwrap(),
+            _ => {
+                let mut types = Vec::new();
+                let forms = terms
+                    .into_iter()
+                    .map(|arm| KindForm::encode(arm, &mut types))
+                    .collect();
+                Self::Compound(CompoundKind {
+                    connective,
+                    forms,
+                    types,
+                })
+            }
         }
     }
 
@@ -4943,12 +5112,12 @@ impl Type {
         Type::sum_over(TypeKind::UIntRanges, None, elem)
     }
 
-    /// The type of a **map**: the dependent sum `Σ (𝜎 : SubtypesOf(key)). 𝜎 ⤇ value`.
+    /// The type of a **map**: the dependent sum `Σ (𝜎 : RefinementsOf(key)). 𝜎 ⤇ value`.
     ///
     /// Its domain is whichever set of keys the map turned out to hold, and the kind bounds
     /// that set by a type rather than naming its members — so a map keyed by a refined `Int`
     /// satisfies a demand for one keyed by `Int`, and not conversely
-    /// ([`TypeKind::SubtypesOf`]). Contrast [`list_of`](Self::list_of), whose
+    /// ([`TypeKind::RefinementsOf`]). Contrast [`list_of`](Self::list_of), whose
     /// [`UIntRanges`](TypeKind::UIntRanges) takes no parameter, and a conditional collection,
     /// whose candidates are named.
     ///
@@ -4963,7 +5132,7 @@ impl Type {
     /// `𝜎 ⤇ 𝑉` either way.
     pub fn map_of(key: Type, value: Type) -> Self {
         Type::sum_over(
-            TypeKind::SubtypesOf(Box::new(key)),
+            TypeKind::RefinementsOf(Box::new(key)),
             Some(crate::ccl::Name::fresh("__map_k")),
             value,
         )
@@ -6420,13 +6589,22 @@ fn cmp_kind_for_term(a: &TypeKind, b: &TypeKind) -> std::cmp::Ordering {
         Enumerated(_) => 0,
         UIntRanges => 1,
         SubtypesOf(_) => 2,
-        Type => 3,
-        Family { .. } => 4,
+        RefinementsOf(_) => 3,
+        Type => 4,
+        Family { .. } => 5,
+        Compound(_) => 6,
     };
     match (a, b) {
         (Enumerated(a), Enumerated(b)) => cmp_type_lists_for_term(a, b),
         (UIntRanges, UIntRanges) | (Type, Type) => Equal,
-        (SubtypesOf(a), SubtypesOf(b)) => cmp_type_for_term(a, b),
+        (Compound(a), Compound(b)) => a
+            .connective
+            .cmp(&b.connective)
+            .then_with(|| a.forms.cmp(&b.forms))
+            .then_with(|| cmp_type_lists_for_term(&a.types, &b.types)),
+        (SubtypesOf(a), SubtypesOf(b)) | (RefinementsOf(a), RefinementsOf(b)) => {
+            cmp_type_for_term(a, b)
+        }
         (
             Family {
                 types: a,

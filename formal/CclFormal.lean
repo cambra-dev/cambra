@@ -10,6 +10,7 @@ import CclFormal.Term
 import CclFormal.WellTypedTermsAreSafe
 -- What a Σ's witness ranges over, and the order the kind premise draws on it.
 import CclFormal.TypeKind
+import CclFormal.KeyRefinementKind
 import CclFormal.TypeKindIsALattice
 import CclFormal.SigmaIsTheElementwiseReading
 import CclFormal.TypeKindMerge

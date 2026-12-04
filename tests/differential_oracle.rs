@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 mod type_gen;
 
-use cambra::ccl::infer::solver::coalesce::coalesce_position;
+use cambra::ccl::infer::solver::coalesce::{coalesce_position, coalesce_witness_kind};
 use cambra::ccl::infer::solver::compact::{
     AtomKey, CompactType, CompactTypeKind, KindPin, TupleWidth, compact_type,
 };
@@ -843,27 +843,75 @@ fn tk_json(k: &TypeKind) -> Option<String> {
         TypeKind::Type => r#"{"k":"everyType"}"#.to_string(),
         TypeKind::UIntRanges => r#"{"k":"uintRanges"}"#.to_string(),
         TypeKind::SubtypesOf(p) => format!(r#"{{"k":"subtypesOf","param":{}}}"#, ty_json(p)?),
+        TypeKind::RefinementsOf(p) => format!(r#"{{"k":"refinementsOf","param":{}}}"#, ty_json(p)?),
         TypeKind::Enumerated(ds) => {
             let each = ds.iter().map(ty_json).collect::<Option<Vec<_>>>()?;
             format!(r#"{{"k":"candidates","ds":[{}]}}"#, each.join(","))
         }
         // A family parameter's kind, which no Σ binder has: the model has no spelling for it.
+        TypeKind::Compound(kind) => {
+            let connective = match kind.connective() {
+                cambra::ccl::KindConnective::Union => "union",
+                cambra::ccl::KindConnective::Intersection => "intersection",
+            };
+            let arms = kind
+                .operands()
+                .iter()
+                .map(tk_json)
+                .collect::<Option<Vec<_>>>()?;
+            format!(r#"{{"k":"{connective}","arms":[{}]}}"#, arms.join(","))
+        }
         TypeKind::Family { .. } => return None,
     })
 }
 
 /// A kind over generated types, weighted toward the arms whose answer reads the type: the
 /// universe admits everything, so generating it checks only that both sides know it.
-fn gen_type_kind(rng: &mut Rng) -> TypeKind {
+fn gen_leaf_kind(rng: &mut Rng) -> TypeKind {
     match rng.below(10) {
         0 => TypeKind::Type,
-        1..=3 => TypeKind::UIntRanges,
-        4..=5 => TypeKind::SubtypesOf(Box::new(gen_ty(rng, 2, Fragment::Modelled))),
+        1..=2 => TypeKind::UIntRanges,
+        3..=4 => TypeKind::SubtypesOf(Box::new(gen_ty(rng, 2, Fragment::Modelled))),
+        5..=6 => TypeKind::RefinementsOf(Box::new(gen_ty(rng, 2, Fragment::Modelled))),
         _ => TypeKind::Enumerated(
             (0..rng.below(3))
                 .map(|_| gen_ty(rng, 2, Fragment::Modelled))
                 .collect(),
         ),
+    }
+}
+
+fn gen_type_kind(rng: &mut Rng) -> TypeKind {
+    use cambra::ccl::KindConnective;
+    if rng.chance(1, 3) {
+        let connective = if rng.chance(1, 2) {
+            KindConnective::Union
+        } else {
+            KindConnective::Intersection
+        };
+        TypeKind::combine(connective, vec![gen_leaf_kind(rng), gen_leaf_kind(rng)])
+    } else {
+        gen_leaf_kind(rng)
+    }
+}
+
+// Membership in a subtype-bound kind invokes the SMT refinement check in Rust. The
+// structural Lean relation does not decide tautologies; keep literal true predicates
+// out of that generated fragment. Enumerated membership still compares them by identity.
+fn without_literal_true(ty: &Type) -> Type {
+    let mut ty = ty.clone();
+    ty.walk_children_mut(|child| *child = without_literal_true(child));
+    if let Type::Refinement(base, refinements) = ty {
+        Type::refined(
+            *base,
+            refinements
+                .iter()
+                .filter(|r| !matches!(r.predicate.node, TypedExprNode::Lit(Lit::Bool(true))))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        ty
     }
 }
 
@@ -879,13 +927,27 @@ fn admits_cases(seed: u64, n: usize) -> (Vec<String>, usize) {
             TypeKind::Enumerated(ds) if named && !ds.is_empty() => {
                 ds[rng.below(ds.len() as u64) as usize].clone()
             }
-            TypeKind::SubtypesOf(p) if named => (**p).clone(),
+            TypeKind::SubtypesOf(p) | TypeKind::RefinementsOf(p) if named => (**p).clone(),
+            TypeKind::RefinementsOf(p) if rng.chance(1, 2) => edit(&mut rng, p, Fragment::Modelled),
             _ => gen_ty(&mut rng, 2, Fragment::Modelled),
         };
         // Enter the model's concrete fragment, which is closed, as the subtyping differential
         // does.
-        let kind = kind.map_children(|t| close_all(solver, t));
+        let bound_kind = matches!(kind, TypeKind::SubtypesOf(_) | TypeKind::RefinementsOf(_));
+        let kind = kind.map_children(|t| {
+            let t = close_all(solver, t);
+            if bound_kind {
+                without_literal_true(&t)
+            } else {
+                t
+            }
+        });
         let ty = close_all(solver, &ty);
+        let ty = if bound_kind {
+            without_literal_true(&ty)
+        } else {
+            ty
+        };
         let (Some(k), Some(t)) = (tk_json(&kind), ty_json(&ty)) else {
             panic!(
                 "generator produced a membership case outside the wire schema \
@@ -952,33 +1014,21 @@ fn differential_admits_vs_lean_model() {
     );
 }
 
-/// A Σ binder's kind on the wire. Reuses [`cty_json`] for the positions it carries, so a
-/// parameter or candidate outside the wire schema takes the whole kind out with it.
-fn ctk_json(k: &CompactTypeKind) -> Option<String> {
-    Some(match k {
-        CompactTypeKind::Type => r#"{"k":"everyType"}"#.to_string(),
-        CompactTypeKind::UIntRanges => r#"{"k":"uintRanges"}"#.to_string(),
-        CompactTypeKind::SubtypesOf(p) => {
-            format!(r#"{{"k":"subtypesOf","param":{}}}"#, cty_json(p)?)
+fn compact_witness_kind(solver: &mut Solver, kind: &TypeKind) -> CompactTypeKind {
+    match kind {
+        TypeKind::Enumerated(ds) => {
+            CompactTypeKind::Enumerated(ds.iter().map(|d| compact_type(solver, d).term).collect())
         }
-        CompactTypeKind::Enumerated(ds) => {
-            let each = ds.iter().map(cty_json).collect::<Option<Vec<_>>>()?;
-            format!(r#"{{"k":"candidates","ds":[{}]}}"#, each.join(","))
+        TypeKind::UIntRanges => CompactTypeKind::UIntRanges,
+        TypeKind::SubtypesOf(d) => {
+            CompactTypeKind::SubtypesOf(Box::new(compact_type(solver, d).term))
         }
-    })
-}
-
-/// A Σ binder's kind: the two that name members carry generated positions, the two that state a
-/// property carry nothing. Weighted toward the member-naming pair, which is where the rows that
-/// can disagree live — and a candidate list of length zero is generated, since the empty kind is
-/// what both degenerate parameters answer.
-fn gen_kind(solver: &mut Solver, rng: &mut Rng) -> CompactTypeKind {
-    match rng.below(10) {
-        0 => CompactTypeKind::Type,
-        1 => CompactTypeKind::UIntRanges,
-        2..=5 => CompactTypeKind::SubtypesOf(Box::new(gen_bound(solver, rng))),
-        _ => {
-            CompactTypeKind::Enumerated((0..rng.below(3)).map(|_| gen_bound(solver, rng)).collect())
+        TypeKind::RefinementsOf(d) => {
+            CompactTypeKind::RefinementsOf(Box::new(compact_type(solver, d).term))
+        }
+        TypeKind::Type => CompactTypeKind::Type,
+        TypeKind::Compound(_) | TypeKind::Family { .. } => {
+            unreachable!("the generated kind is a leaf")
         }
     }
 }
@@ -986,39 +1036,77 @@ fn gen_kind(solver: &mut Solver, rng: &mut Rng) -> CompactTypeKind {
 fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
     let solver = &mut Solver::new();
     let mut rng = Rng::new(seed);
+    let uint = Type::Base(BaseType::UInt);
+    let r3 = Type::UIntRange(3);
+    let mut probes: Vec<Type> = (0..7).map(Type::UIntRange).collect();
+    probes.extend([
+        uint.clone(),
+        Type::Base(BaseType::Int),
+        Type::Base(BaseType::Bool),
+        Type::Record(vec![("key".into(), uint.clone())]),
+        Type::Record(vec![
+            ("key".into(), uint.clone()),
+            ("value".into(), Type::Base(BaseType::Int)),
+        ]),
+    ]);
+    let cases_json = probes
+        .iter()
+        .map(|p| ty_json(p).expect("probe is representable"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sample = |rng: &mut Rng| {
+        let width = probes.len() as u64;
+        match rng.below(12) {
+            0 => TypeKind::Type,
+            1..=2 => TypeKind::UIntRanges,
+            3..=5 => TypeKind::SubtypesOf(Box::new(probes[rng.below(width) as usize].clone())),
+            6..=8 => TypeKind::RefinementsOf(Box::new(probes[rng.below(width) as usize].clone())),
+            _ => TypeKind::Enumerated(
+                (0..rng.below(4))
+                    .map(|_| probes[rng.below(width) as usize].clone())
+                    .collect(),
+            ),
+        }
+    };
     let mut cases = Vec::new();
-    while cases.len() < n {
+    let mut record = |pol, lhs: &CompactTypeKind, rhs: &CompactTypeKind| {
+        let got = CompactTypeKind::merge_kinds(solver, pol, lhs.clone(), rhs.clone());
+        let mut encode = |kind| {
+            let ty = coalesce_witness_kind(solver, kind, pol).expect("closed witness kind");
+            tk_json(&ty).expect("all witness classifiers are representable")
+        };
+        let (l, r, g) = (encode(lhs), encode(rhs), encode(&got));
+        cases.push(format!(
+            r#"{{"op":"mergeKind","pol":{pol},"lhs":{l},"rhs":{r},"got":{g},"probes":[{cases_json}]}}"#
+        ));
+        got
+    };
+    let ranges = CompactTypeKind::UIntRanges;
+    let compact = |t| compact_witness_kind(&mut Solver::new(), &t);
+    record(
+        false,
+        &ranges,
+        &compact(TypeKind::RefinementsOf(Box::new(r3.clone()))),
+    );
+    record(false, &ranges, &compact(TypeKind::SubtypesOf(Box::new(r3))));
+    let singleton = compact(TypeKind::Enumerated(vec![uint.clone()]));
+    let all_uint = compact(TypeKind::RefinementsOf(Box::new(uint)));
+    let left = record(true, &ranges, &singleton);
+    record(true, &left, &all_uint);
+    let right = record(true, &singleton, &all_uint);
+    record(true, &ranges, &right);
+    for _ in 0..n.div_ceil(3) {
         let pol = rng.chance(1, 2);
-        let kinds: Vec<CompactTypeKind> = (0..2 + rng.below(3))
-            .map(|_| gen_kind(solver, &mut rng))
-            .collect();
-        let mut acc = kinds[0].clone();
-        for k in &kinds[1..] {
-            let merged = CompactTypeKind::merge_kinds(solver, pol, acc.clone(), k.clone());
-            let (Some(l), Some(r), Some(g)) = (ctk_json(&acc), ctk_json(k), ctk_json(&merged))
-            else {
-                panic!(
-                    "generator produced a kind merge outside the wire schema \
-                     (seed {seed}, case {}): {acc:?} / {k:?} -> {merged:?}",
-                    cases.len()
-                );
-            };
-            cases.push(format!(
-                r#"{{"op":"mergeKind","pol":{pol},"lhs":{l},"rhs":{r},"got":{g}}}"#
-            ));
-            acc = merged;
+        let mut acc = compact(sample(&mut rng));
+        for _ in 0..3 {
+            acc = record(pol, &acc, &compact(sample(&mut rng)));
         }
     }
+    cases.truncate(n.max(6));
     cases
 }
 
-/// The kind merge, folded, against the model's `mergeTypeKind`.
-///
-/// A **fold** rather than a pair, because the parameters worth testing are ones the merge itself
-/// builds: two incomparable bounds meet to a parameter naming two shapes, which no single
-/// generated type is, and which is exactly the state the rows that read a parameter must refuse.
-/// The generator reaches the other degenerate parameter directly — `gen_bound` returns a
-/// position compacted from a `Hole`, which names no shape.
+/// Compare each operation against independently evaluated witness membership.
 #[test]
 fn differential_type_kind_merge_vs_lean_model() {
     let Some(oracle) = oracle_or_skip("differential_type_kind_merge_vs_lean_model") else {
