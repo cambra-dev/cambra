@@ -681,7 +681,7 @@ group and its filtered copy, which each arm projects:
 
 The rewrite reads each arm through its component, so the inner filter and the outer one are two
 filter steps of one arm (`ArmZip`). A zip whose arms read the group itself is the case whose pair
-is `id`, so both shapes fuse by one rule. A pair whose arms do not all fuse stays as it is.
+is `id`, so both shapes fuse by one rule.
 
 A run of adjacent `let`s fuses where each binding folds an element-wise map of one let-bound
 collection `𝑋`. ANF names each aggregation of a record's fields this way:
@@ -703,13 +703,29 @@ at each kept key: `𝑋` itself, `𝑋 ≫ 𝑔`, or a constant `𝑐 ▷ const`
 cast run unfused only at kept keys and fused at every key, so they must fault nowhere, as a map
 after a filter step must. A binding whose map or predicate reads an earlier binding of the run
 ends the run. The rewrite reads a run from its first binding, before it rewrites the bindings
-inside the run.
+inside the run. A run ends at its first binding that does not fuse, and the bindings after it
+start a run of their own.
 
-The rewrite fuses all arms of a `zip` or none. It does not fuse these:
+The rewrite does not fuse these:
 
 - `sole`, the partial kind, which is a list's only component, or an `aggregates` already fused;
 - an arm with a map or a filter after its first filter that can fault;
 - an arm that is not an aggregation, such as `sum / count`.
+
+A zip with at least two arms that fuse and other arms that do not fuses the arms that fuse into
+one `aggregates` beside the others, and reads each field back into the zip's own shape
+(`fused_arms`):
+
+```text
+pair ≫ (𝑎: 𝑟₁, 𝑏: 𝑟₂, 𝑐: 𝑠, 𝑑: 𝑡) ▷ zip
+    ⟹  (fused?: fused(𝑎: 𝑟₁, 𝑏: 𝑟₂), rest?: pair ≫ (𝑐: 𝑠, 𝑑: 𝑡) ▷ zip) ▷ zip
+         ≫ (𝑎: .fused? ≫ .𝑎, 𝑏: .fused? ≫ .𝑏, 𝑐: .rest? ≫ .𝑐, 𝑑: .rest? ≫ .𝑑) ▷ zip
+```
+
+The fused arms read the group through their components, so a component a fused arm reads becomes
+steps of the row. The arms left unfused read one copy of the pair together, so the pair is built
+once for all of them. Over the group itself the pair is `id` and is left out. A lone unfused arm
+is `rest?` itself. Like a keep field, `fused?` and `rest?` are no arm's field.
 
 The phase runs after the last `simplify`, so it reads each arm in the shape `simplify` leaves.
 Projection pruning follows it. Operator conversion compiles `aggregates(…)` composed after a

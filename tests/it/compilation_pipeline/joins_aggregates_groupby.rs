@@ -2216,6 +2216,84 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     "#},
     "[(): (m: 4, s: 4)]"
 )]
+// `d` divides after its filter, so it stays unfused; `t` and `n` fuse beside it.
+#[case::a_subset_of_a_record_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), n=sum([1 for x in g]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(d: 0, n: 1, t: 0), (d: 8, n: 2, t: 5), (d: 2, n: 1, t: 4)]]"
+)]
+// The unfused position comes first; the tuple keeps its order.
+#[case::a_subset_of_a_tuple_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(sum([10 // x for x in g if x != 0]), sum([x for x in g]), max([x for x in g])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(_0: 0, _1: 0, _2: 0), (_0: 8, _1: 5, _2: 3), (_0: 2, _1: 4, _2: 4)]]"
+)]
+// `ys` is a collection, no aggregation; `t` and `n` fuse beside it.
+#[case::a_subset_beside_a_collection_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), n=sum([1 for x in g]), ys=[x * 2 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(n: 1, t: 0, ys: [0]), (n: 2, t: 5, ys: [1: 4, 2: 6]), (n: 1, t: 4, ys: [3: 8])]]"
+)]
+// `b` keeps its filter as a keep field, and `d` stays unfused beside the two fused arms.
+#[case::a_subset_with_a_kept_arm_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), b=sum([x for x in g if x > 2]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(b: 0, d: 0, t: 0), (b: 3, d: 8, t: 5), (b: 4, d: 2, t: 4)]]"
+)]
+#[case::a_subset_beside_two_unfused_arms_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), n=sum([1 for x in g]), d=sum([10 // x for x in g if x != 0]), ys=[x * 2 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(d: 0, n: 1, t: 0, ys: [0]), (d: 8, n: 2, t: 5, ys: [1: 4, 2: 6]), (d: 2, n: 1, t: 4, ys: [3: 8])]]"
+)]
+// Through a pair: `b` keeps reading the pair, and `a` and `n` fuse beside it.
+#[case::a_subset_through_a_pair_fuses(
+    indoc! {r#"
+        out = test_sink()
+        out << [(a=sum([x for x in g]), n=sum([1 for x in g]), b=sum([y for y in [x for x in g if x != 0] if 10 // y > 1])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(a: 0, b: 0, n: 1), (a: 5, b: 5, n: 2), (a: 4, b: 4, n: 1)]]"
+)]
+// Two arms stay on the pair: `b` over its filtered copy and `c` over the group itself.
+#[case::a_subset_through_a_pair_beside_two_unfused_arms(
+    indoc! {r#"
+        out = test_sink()
+        out << [(a=sum([x for x in g]), n=sum([1 for x in g]), b=sum([y for y in [x for x in g if x != 0] if 10 // y > 1]), c=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(a: 0, b: 0, c: 0, n: 1), (a: 5, b: 5, c: 8, n: 2), (a: 4, b: 4, c: 2, n: 1)]]"
+)]
+#[case::a_subset_beside_two_collections(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), n=sum([1 for x in g]), ys=[x * 2 for x in g], zs=[x + 1 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(n: 1, t: 0, ys: [0], zs: [1]), (n: 2, t: 5, ys: [1: 4, 2: 6], zs: [1: 3, 2: 4]), (n: 1, t: 4, ys: [3: 8], zs: [3: 5])]]"
+)]
+// One arm fuses, so nothing is rewritten.
+#[case::one_fusing_arm(
+    indoc! {r#"
+        out = test_sink()
+        out << [(t=sum([x for x in g]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(d: 0, t: 0), (d: 8, t: 5), (d: 2, t: 4)]]"
+)]
+// `b` and `c` read one filtered copy of the group.
+#[case::arms_of_one_filtered_copy(
+    indoc! {r#"
+        out = test_sink()
+        out << [(b=sum([y for y in [x for x in g if x != 0]]), c=sum([y for y in [x for x in g if x != 0] if 10 // y > 1]), n=sum([1 for x in g])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]
+    "#},
+    "[(): [(b: 0, c: 0, n: 1), (b: 5, c: 5, n: 2), (b: 4, c: 4, n: 1)]]"
+)]
 fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
@@ -2307,6 +2385,60 @@ fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: 
     "#},
     "Aggregate",
     2
+)]
+#[case::a_subset_of_a_record(
+    r"[(t=sum([x for x in g]), n=sum([1 for x in g]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::a_subset_beside_a_collection(
+    r"[(t=sum([x for x in g]), n=sum([1 for x in g]), ys=[x * 2 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    1
+)]
+#[case::a_subset_of_a_tuple(
+    r"[(sum([10 // x for x in g if x != 0]), sum([x for x in g]), max([x for x in g])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::a_subset_with_a_kept_arm(
+    r"[(t=sum([x for x in g]), b=sum([x for x in g if x > 2]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::a_subset_beside_two_unfused_arms(
+    r"[(t=sum([x for x in g]), n=sum([1 for x in g]), d=sum([10 // x for x in g if x != 0]), ys=[x * 2 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+// `b` divides after its filters and keeps reading the pair; `a` and `n` fuse beside it.
+#[case::a_subset_through_a_pair(
+    r"[(a=sum([x for x in g]), n=sum([1 for x in g]), b=sum([y for y in [x for x in g if x != 0] if 10 // y > 1])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::a_subset_through_a_pair_beside_two_unfused_arms(
+    r"[(a=sum([x for x in g]), n=sum([1 for x in g]), b=sum([y for y in [x for x in g if x != 0] if 10 // y > 1]), c=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    3
+)]
+#[case::a_subset_beside_two_collections(
+    r"[(t=sum([x for x in g]), n=sum([1 for x in g]), ys=[x * 2 for x in g], zs=[x + 1 for x in g]) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    1
+)]
+#[case::one_fusing_arm(
+    r"[(t=sum([x for x in g]), d=sum([10 // x for x in g if x != 0])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+// `b` reaches the phase as a `curry_over` read of the group, and `n` as a count whose head is no
+// projection of the pair. `arm_fold` reads neither through the pair, so fewer than two arms fuse
+// and the zip stays as it is.
+#[case::arms_of_one_filtered_copy_read_as_curry_over_are_not_fused(
+    r"[(b=sum([y for y in [x for x in g if x != 0]]), c=sum([y for y in [x for x in g if x != 0] if 10 // y > 1]), n=sum([1 for x in g])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    3
 )]
 fn several_aggregations_fold_once(#[case] code: &str, #[case] kind: &str, #[case] count: usize) {
     let kinds = operator_kinds_over_source1(code);
