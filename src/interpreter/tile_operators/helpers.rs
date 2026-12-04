@@ -444,6 +444,8 @@ pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Pred
         return pred.clone();
     };
 
+    let expanded = pred.expanded_record();
+    let pred = expanded.as_ref();
     if let Predicate::Or(arms) = pred {
         return Predicate::flatten_or(
             arms.iter()

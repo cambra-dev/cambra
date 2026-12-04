@@ -195,6 +195,7 @@ impl CartesianIteration {
             .map(|side| (side.name.clone(), side.extent.clone()))
             .collect();
         let mut arms = Vec::new();
+        let region = region.expanded_record();
         terms(&region, &mut arms);
         let mut seen = std::collections::HashSet::new();
         let mut keys = Vec::new();
@@ -240,7 +241,8 @@ impl CartesianIteration {
             .map(|s| (s.name.clone(), s.extent.clone()))
             .collect();
         let mut freed: Vec<Predicate> = self.sides.iter().map(|_| Predicate::False).collect();
-        let arms = match &released {
+        let released = released.expanded_record();
+        let arms = match released.as_ref() {
             Predicate::Or(arms) => arms.as_slice(),
             one => std::slice::from_ref(one),
         };

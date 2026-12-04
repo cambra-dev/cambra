@@ -222,7 +222,7 @@ fn inverse_permutation(permutation: &[usize]) -> Vec<usize> {
 /// (`src/interpreter/design-operators.md`, "Componentwise predicates and prefixes"), so it permutes
 /// one componentwise predicate at a time.
 fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         // A field the record does not name is unconstrained.
         Predicate::Record(fields) => Predicate::Record(
@@ -279,10 +279,31 @@ fn tuple_field_index(field: &str) -> usize {
 /// A predicate `{a: {x: P1, y: P2}, b: P3}` on the nested domain becomes
 /// `{_0: P1, _1: P2, _2: P3}` on the flat domain.
 fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         // A flattened field named by a union of componentwise predicates splices each, so the
         // record is the union of the records with that field taking each arm.
+        Predicate::Record(fields)
+            if let Some((name, Predicate::RecordTrie(trie))) = field_map
+                .iter()
+                .filter(|(_, inner)| inner.is_some())
+                .find_map(|(name, _)| {
+                    fields
+                        .get_key_value(name)
+                        .filter(|(_, p)| matches!(p, Predicate::RecordTrie(_)))
+                }) =>
+        {
+            Predicate::union_all(
+                trie.products()
+                    .into_iter()
+                    .map(|product| {
+                        let mut fields = fields.clone();
+                        fields.insert(name.clone(), product);
+                        flatten_predicate(&Predicate::Record(fields), field_map)
+                    })
+                    .collect(),
+            )
+        }
         Predicate::Record(outer_preds)
             if let Some((outer_k, Predicate::Or(arms))) = field_map
                 .iter()
@@ -343,7 +364,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
 ///
 /// Inverse of [`flatten_predicate`]; used when propagating release guards upstream.
 fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         Predicate::Record(flat_preds) => {
             let mut outer_groups: HashMap<SmolStr, HashMap<SmolStr, Predicate>> = HashMap::new();
