@@ -175,7 +175,7 @@ impl ConverseProducer {
     /// The input rows of `input` inverted at [`Self::level`], with the rows read: each
     /// enclosing row's group is inverted on its own, as it is for `Uncurry`.
     fn invert(&self, input: Tile) -> (Tile, Vec<HeldRow>) {
-        let Some(enclosing) = self.level.enclosing() else {
+        if self.level == CurryLevel::OUTERMOST {
             debug_assert!(
                 matches!(&input, Tile::DataFunction { row_starts, .. } if row_starts.len() == 1),
                 "converse inverts one mapping, so its input is one collection: {input:?}"
@@ -186,32 +186,19 @@ impl ConverseProducer {
                 .map(|(value, key)| (vec![value, key.clone()], vec![key]))
                 .collect();
             return (out, held);
-        };
-        let paths = input.paths_at(enclosing);
+        }
         let mut held = Vec::new();
-        let out =
-            input.regroup_beneath(self.level, self.empty_level.clone(), &mut |row| match input
-                .group_at(self.level, row)
-            {
-                Some(group) => {
-                    debug_assert!(
-                        row < paths.len(),
-                        "`regroup_beneath` numbers the enclosing rows as `paths_at` lists them: \
-                         row {row} of {}",
-                        paths.len()
-                    );
-                    let (out, rows) = converse_collection(group.into_owned());
-                    held.extend(rows.into_iter().map(|(value, key)| {
-                        let mut out = paths[row].clone();
-                        out.extend([value, key.clone()]);
-                        let mut input = paths[row].clone();
-                        input.push(key);
-                        (out, input)
-                    }));
-                    out
-                }
-                None => self.empty_level.clone(),
-            });
+        let out = input.map_groups(self.level, self.empty_level.clone(), &mut |path, group| {
+            let (out, rows) = converse_collection(group.into_owned());
+            held.extend(rows.into_iter().map(|(value, key)| {
+                let mut out = path.to_vec();
+                out.extend([value, key.clone()]);
+                let mut input = path.to_vec();
+                input.push(key);
+                (out, input)
+            }));
+            out
+        });
         (out, held)
     }
 
@@ -923,11 +910,8 @@ impl TileProducer for UncurryProducer {
         // curried collection in its own right, so the pairing below is the same one a
         // depth-zero `Uncurry` does to the whole tile.
         let mut result =
-            input_tile.regroup_beneath(self.level, self.empty_pair.clone(), &mut |row| {
-                match input_tile.group_at(self.level, row) {
-                    Some(group) => pair_two_levels(group.into_owned()),
-                    None => self.empty_pair.clone(),
-                }
+            input_tile.map_groups(self.level, self.empty_pair.clone(), &mut |_, group| {
+                pair_two_levels(group.into_owned())
             });
         result.remove_guarded(self.obsolete_guard());
         result.restrict_to(&projection, self.tiling());

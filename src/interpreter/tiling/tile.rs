@@ -1981,32 +1981,49 @@ impl Tile {
         empty_level: Tile,
         group: &mut dyn FnMut(usize) -> Tile,
     ) -> Tile {
+        self.regroup_paths(level, empty_level, &mut |row, _| group(row))
+    }
+
+    /// Transform each input group in its own coordinates. The callback also receives its
+    /// enclosing path, empty for the single, borrowed outermost group. A nested group
+    /// inherits completion from its ancestors before the callback sees it.
+    pub(crate) fn map_groups(
+        &self,
+        level: CurryLevel,
+        empty_level: Tile,
+        map: &mut dyn FnMut(&[Value], Cow<'_, Tile>) -> Tile,
+    ) -> Tile {
         let Some(enclosing) = level.enclosing() else {
-            return group(0);
+            return map(&[], Cow::Borrowed(self));
         };
-        let Tile::DataFunction { domain, .. } = self.values_at(enclosing) else {
-            panic!("{level} of {self:?} has no level above it to take rows from")
+        let groups = self.values_at(level);
+        let complete = self.completion_at(enclosing);
+        self.regroup_paths(level, empty_level, &mut |row, path| {
+            let group = groups.group_under(row, path, complete.contains_path(path));
+            map(path, Cow::Owned(group))
+        })
+    }
+
+    fn regroup_paths(
+        &self,
+        level: CurryLevel,
+        empty_level: Tile,
+        group: &mut dyn FnMut(usize, &[Value]) -> Tile,
+    ) -> Tile {
+        let Some(enclosing) = level.enclosing() else {
+            return group(0, &[]);
         };
-        // Each group states its completeness over its own paths, and the rebuilt level is the
-        // whole tile's, so each is qualified by its row's path ([`Predicate::beneath`])
-        // before they are run together.
         let paths = self.paths_at(enclosing);
-        let mut group = |row: usize| {
-            let mut built = group(row);
-            built.map_level_predicates(&mut |depth, pred| pred.beneath(&paths[row], depth));
-            built
-        };
-        let mut starts: Vec<usize> = Vec::with_capacity(domain.len());
+        let mut starts = Vec::with_capacity(paths.len());
         let mut merged: Option<Tile> = None;
-        for row in 0..domain.len() {
+        for (row, path) in paths.iter().enumerate() {
             starts.push(merged.as_ref().map_or(0, Tile::level_width));
+            let mut built = group(row, path);
+            built.map_level_predicates(&mut |depth, pred| pred.beneath(path, depth));
+            // Each group is one row of the rebuilt level; sibling groups can reuse keys.
             match &mut merged {
-                None => merged = Some(group(row)),
-                // Each group is one row of the rebuilt level, so they follow one another
-                // rather than describing one row between them: two enclosing rows key
-                // their groups independently, and running them together makes one row
-                // whose keys descend where the second row restarts.
-                Some(acc) => acc.merge_rows(group(row)),
+                None => merged = Some(built),
+                Some(acc) => acc.merge_rows(built),
             }
         }
         let Tile::DataFunction {
@@ -4999,6 +5016,60 @@ mod tests {
                 assert_eq!(&tile.path_to(level, index), path, "key {index} of {level}");
             }
         }
+    }
+
+    #[test]
+    fn mapping_groups_uses_the_full_parent_path_for_inherited_and_local_completion() {
+        let level = CurryLevel::new(2);
+        let mut tile = three_levels(
+            &[(10, &[(1, &[])]), (20, &[(1, &[(7, 42)])])],
+            Predicate::point(Value::UInt(10)),
+        );
+        let here = [Value::UInt(20), Value::UInt(1), Value::UInt(7)];
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = tile.values_at_mut(level)
+        else {
+            unreachable!()
+        };
+        *domain_predicate = Predicate::exactly(&here);
+        let empty = three_levels(&[], Predicate::False).values_at(level).clone();
+        let mut visited = Vec::new();
+        let rebuilt = tile.map_groups(level, empty, &mut |path, group| {
+            visited.push((path.to_vec(), group.level_statement()));
+            group.into_owned()
+        });
+        assert_eq!(
+            visited,
+            vec![
+                (vec![Value::UInt(10), Value::UInt(1)], Predicate::True),
+                (
+                    vec![Value::UInt(20), Value::UInt(1)],
+                    Predicate::point(Value::UInt(7))
+                ),
+            ]
+        );
+        assert_eq!(rebuilt.paths_at(level), vec![here.to_vec()]);
+        let stated = rebuilt.values_at(level).level_statement();
+        assert!(stated.contains_path(&[Value::UInt(10), Value::UInt(1), Value::UInt(8)]));
+        assert!(stated.contains_path(&here));
+        assert!(!stated.contains_path(&[Value::UInt(20), Value::UInt(1), Value::UInt(8)]));
+    }
+
+    #[test]
+    fn mapping_groups_borrows_the_root_and_keeps_the_empty_level_without_parents() {
+        let tile = three_levels(&[], Predicate::False);
+        let level = CurryLevel::new(2);
+        let mut empty = tile.values_at(level).clone();
+        empty.map_level_predicates(&mut |_, _| Predicate::True);
+        let rebuilt = tile.map_groups(level, empty.clone(), &mut |_, _| unreachable!());
+        assert_eq!(rebuilt.values_at(level), &empty);
+        let root = tile.map_groups(CurryLevel::OUTERMOST, empty.clone(), &mut |path, group| {
+            assert!(path.is_empty());
+            assert!(matches!(group, Cow::Borrowed(input) if std::ptr::eq(input, &tile)));
+            empty.clone()
+        });
+        assert_eq!(root, empty);
     }
 
     /// At the outermost level the whole tile is the one group, so the rebuild is the group.

@@ -756,11 +756,8 @@ impl VariantProjectProducer {
         if let (Some(level), Some(empty)) = (self.level, self.empty_level.as_ref())
             && level != CurryLevel::OUTERMOST
         {
-            return tile.regroup_beneath(level, empty.clone(), &mut |row| match tile
-                .group_at(level, row)
-            {
-                Some(group) => self.project_level(group.into_owned()),
-                None => empty.clone(),
+            return tile.map_groups(level, empty.clone(), &mut |_, group| {
+                self.project_level(group.into_owned())
             });
         }
         self.project_level(tile)
