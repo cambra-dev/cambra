@@ -29,10 +29,10 @@ impl ReservedSeed<'_> {
 #[cfg(test)]
 thread_local! {
     /// The requests on this thread that ended with positions waiting for inputs
-    /// ([`CommitProducer::finish_request`]'s stall), for a test that has to see that path taken.
+    /// ([`CommitProducer::finish_request`] parks them), for a test that has to see that path taken.
     /// A run's worker threads add their counts to the thread that runs it once they join
     /// (`WorkerPool::hand_over_counters`).
-    pub(crate) static STALLS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static PARKS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct TransactionRun {
@@ -307,7 +307,7 @@ impl CommitProducer {
         // or progress by a peer, reoffers its undecided positions.
         if caught_up {
             #[cfg(test)]
-            STALLS.with(|stalls| stalls.set(stalls.get() + 1));
+            PARKS.with(|parks| parks.set(parks.get() + 1));
             // A stale decision's item stays among the positions waiting for inputs. The store
             // releases an item of the drive's source only at its decision's commit
             // (`commit_ready`), and the request's guard holds every item its attempts decided. A

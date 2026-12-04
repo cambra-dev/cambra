@@ -1,5 +1,6 @@
 //! Finite mutation-loop programs converge under the CLI's dispatcher driver. Each test is bounded
-//! by a timeout, so a dispatcher that stalls fails the test rather than hanging the run.
+//! by a timeout, so a dispatcher that stops making progress fails the test rather than hanging the
+//! run.
 
 use cambra::ccl::context::{GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
@@ -59,7 +60,7 @@ fn loop_carried_sum_converges() {
 }
 
 /// An empty iteration source: the loop runs no round, and the run answers the initial value without
-/// stalling.
+/// hanging.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn empty_loop_returns_init() {
@@ -97,7 +98,7 @@ fn drive_single_int(code: &str) -> i64 {
 
 /// A commit store whose writer stream **leads with a deny** converges. A denied transaction
 /// advances the writer without growing the commit frontier, so it is invisible in the store tile,
-/// and the run must still step the store past it; a run that stalls there fails at the timeout.
+/// and the run must still step the store past it; a run that stops there fails at the timeout.
 /// The trailing block is a transaction unordered against the loop's, so `out << q` replies the seed
 /// `0` or a committed `q`: membership is the guarantee.
 #[rstest]

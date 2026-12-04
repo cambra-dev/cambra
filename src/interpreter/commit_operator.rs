@@ -10125,7 +10125,7 @@ mod tests {
     }
 
     /// Convergence bound for the test cycles here — far above any test's
-    /// iteration count, so exceeding it means the cycle stalled.
+    /// iteration count, so exceeding it means the cycle stopped converging.
     const MAX_CYCLE_PULLS: usize = 64;
 
     /// Drive an `InductionStore` for a single-accumulator loop end-to-end through
@@ -11476,9 +11476,9 @@ mod tests {
         let sink = ctx.register_test_sink("out");
         let mut program =
             compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
-        use crate::interpreter::dispatcher::transaction_scope::STALLS;
+        use crate::interpreter::dispatcher::transaction_scope::PARKS;
         RETRIES.with(|retries| retries.set(0));
-        STALLS.with(|stalls| stalls.set(0));
+        PARKS.with(|parks| parks.set(0));
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers)
             .expect("contending writers dispatch");
         assert!(
@@ -11486,7 +11486,7 @@ mod tests {
             "the run retried no draw, so it never contended and the window bound held vacuously"
         );
         assert_eq!(
-            STALLS.with(std::cell::Cell::get),
+            PARKS.with(std::cell::Cell::get),
             0,
             "a request ended with its item waiting for inputs"
         );

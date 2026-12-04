@@ -4327,8 +4327,8 @@ fn a_loop_over_a_pulled_live_source_runs_what_arrives_after_its_first_request(
 fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
     #[values(1, usize::MAX)] rows: usize,
 ) {
-    use crate::interpreter::dispatcher::transaction_scope::STALLS;
-    STALLS.with(|stalls| stalls.set(0));
+    use crate::interpreter::dispatcher::transaction_scope::PARKS;
+    PARKS.with(|parks| parks.set(0));
     let (value, _) = dispatched_live(
         indoc! {"
             out = test_sink()
@@ -4343,7 +4343,7 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
     );
     assert_eq!(value, Value::int(100 - 5 * 15));
     assert!(
-        STALLS.with(std::cell::Cell::get) >= 1,
+        PARKS.with(std::cell::Cell::get) >= 1,
         "no request ended with its items waiting for the source"
     );
 }
@@ -4354,7 +4354,7 @@ fn a_writer_reading_a_sum_of_its_live_source_waits_for_the_source(
 fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
     #[values(1, usize::MAX)] rows: usize,
 ) {
-    use crate::interpreter::dispatcher::transaction_scope::STALLS;
+    use crate::interpreter::dispatcher::transaction_scope::PARKS;
     use crate::interpreter::{Predicate, SinkReadError};
     let mut ctx = GlobalContext::default();
     let feeds = live_int_sources(&mut ctx, &["source1", "source2"]);
@@ -4374,12 +4374,12 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
         .expect("two independent sinks compile");
     let _operators = ctx.take_operator_map();
     deliver_one(&feeds[0], 0, 7);
-    STALLS.with(|stalls| stalls.set(0));
+    PARKS.with(|parks| parks.set(0));
     let mut boundaries = 0;
     crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut || {
         match boundaries {
             0 => {
-                assert!(STALLS.with(std::cell::Cell::get) > 0, "the writer parked");
+                assert!(PARKS.with(std::cell::Cell::get) > 0, "the writer parked");
                 assert_eq!(settled.written_so_far(), Err(SinkReadError::NothingWritten));
             }
             1 => assert_eq!(
@@ -4476,8 +4476,8 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
 #[rstest_log::rstest]
 fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] rows: usize) {
     use crate::interpreter::commit_operator::RETRIES;
-    use crate::interpreter::dispatcher::transaction_scope::STALLS;
-    STALLS.with(|stalls| stalls.set(0));
+    use crate::interpreter::dispatcher::transaction_scope::PARKS;
+    PARKS.with(|parks| parks.set(0));
     RETRIES.with(|retries| retries.set(0));
     // The finite writer can park before the first live item. Later deliveries advance the
     // competing writer while the sum still needs EOF.
@@ -4498,7 +4498,7 @@ fn a_waiting_attempt_reads_the_store_at_its_snapshot(#[values(1, usize::MAX)] ro
     );
     assert_eq!(value, Value::int(100 - 5 * 15 - 15));
     assert!(
-        STALLS.with(std::cell::Cell::get) >= 1,
+        PARKS.with(std::cell::Cell::get) >= 1,
         "no attempt waited for its input"
     );
     assert!(
@@ -4527,7 +4527,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     #[values(false, true)] paused: bool,
 ) {
     use crate::interpreter::commit_operator::RETRIES;
-    use crate::interpreter::dispatcher::transaction_scope::STALLS;
+    use crate::interpreter::dispatcher::transaction_scope::PARKS;
     use crate::interpreter::dispatcher::{Ended, Targets};
     use crate::interpreter::{Predicate, SinkReadError};
     let mut ctx = GlobalContext::default();
@@ -4553,7 +4553,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
     let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
         .expect("two conditional writers compile");
     let _operators = ctx.take_operator_map();
-    STALLS.with(|stalls| stalls.set(0));
+    PARKS.with(|parks| parks.set(0));
     RETRIES.with(|retries| retries.set(0));
     let mut boundaries = 0;
     let mut boundary = || {
@@ -4565,7 +4565,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
                     "a decision went stale before the sum's source delivered anything"
                 );
                 assert!(
-                    STALLS.with(std::cell::Cell::get) >= 1,
+                    PARKS.with(std::cell::Cell::get) >= 1,
                     "the stale decision's retry waited for the sum"
                 );
                 deliver_one(&feeds[0], 0, 7);
