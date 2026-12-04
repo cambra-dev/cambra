@@ -388,6 +388,10 @@ impl TileProducer for ConverseProducer {
 
     impl_producer_base!();
 
+    fn rebuilds_released_output(&self) -> bool {
+        true
+    }
+
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
     }
@@ -443,15 +447,6 @@ impl TileProducer for ConverseProducer {
         let input_tile = self.input.get(input_guard);
         let (mut out, read) = self.invert(input_tile);
         self.remember(read);
-        // `release_impl` frees the rows held, the standing keys named, and the input keys
-        // named under every group, so a group can be released while the input still grows. A
-        // row arriving later with a released value would put the group back into a region the
-        // consumer has let go; it is released upstream on the pull that first holds it, since
-        // the release reached `release_impl` before the row arrived.
-        if !self.obsolete_guard().is_empty() {
-            let released = self.obsolete_guard();
-            out.remove_guarded(released);
-        }
         out.restrict_to(&projection, self.tiling());
         // A group is the input rows whose value is its key, and each input key stands beneath
         // one value, so the groups' keys follow the input keys beneath them: once a reader holds

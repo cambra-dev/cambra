@@ -197,10 +197,9 @@ pub struct Reading {
     /// (`True` once the store is terminal). An aggregation reports whether it
     /// is terminal. `None` for a shape carrying no such region.
     pub completeness: Option<String>,
-    /// The producer's obsolete guard when the call returned, in its `Debug`
-    /// form: the region its consumer has released, which the producer never
-    /// returns again. `completeness` says how much of the output is final; this
-    /// says how much of it the consumer is done with.
+    /// The obsolete guard sampled for this answer, in its `Debug` form. It names
+    /// the region the consumer had released when the producer filtered the tile.
+    /// A concurrent release can advance that region before the call returns.
     ///
     /// `None` when the guard is empty: the consumer has released nothing, which
     /// is the common case and not worth a rendering.

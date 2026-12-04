@@ -2153,6 +2153,12 @@ pub trait TileProducer: Send + Sync {
             .clone()
     }
 
+    /// Whether `get_impl` can return a released row or payload rebuilt from retained inputs.
+    /// These producers must remove their full release from the answer.
+    fn rebuilds_released_output(&self) -> bool {
+        false
+    }
+
     /// The region [`get`](Self::get) answers nothing in: the
     /// [`obsolete_guard`](Self::obsolete_guard), and what the producer's shared state has released
     /// for its consumer without a call of [`release`](Self::release). The debug checks in `get`
@@ -2229,10 +2235,16 @@ pub trait TileProducer: Send + Sync {
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
         let mut result = read(projection_guard);
-        // Released record fields are removed while their enclosing rows remain open;
-        // see `src/interpreter/design-operators.md`, "The release contract".
-        if let Some(cells) = self.obsolete_guard().released_fields(self.tiling()) {
-            result.remove_guarded(cells);
+        let obsolete = self.obsolete_guard();
+        let base = self.base();
+        let probe_release = base.probes.is_enabled().then(|| obsolete.clone());
+        if !obsolete.is_empty() {
+            if self.rebuilds_released_output() {
+                result.remove_guarded(obsolete);
+            } else if let Some(fields) = obsolete.released_fields(self.tiling()) {
+                // A field may have been released while its enclosing row remains open.
+                result.remove_guarded(fields);
+            }
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
         // positions. Check every released region here, not just universal releases.
@@ -2335,14 +2347,10 @@ pub trait TileProducer: Send + Sync {
         // After `get_impl` rather than around it: `get_impl` pulls this
         // producer's inputs, whose own `get` borrows the same probe table, and a
         // read held across that call overlaps the inner one.
-        let base = self.base();
-        base.probes.observe_named(
-            base.node_id,
-            base.id,
-            || self.name(),
-            &result,
-            &self.obsolete_guard(),
-        );
+        if let Some(obsolete) = probe_release {
+            base.probes
+                .observe_named(base.node_id, base.id, || self.name(), &result, &obsolete);
+        }
 
         result
     }

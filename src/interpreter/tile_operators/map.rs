@@ -840,6 +840,10 @@ impl MapResultProducer {
 impl TileProducer for MapResultProducer {
     impl_producer_base!();
 
+    fn rebuilds_released_output(&self) -> bool {
+        true
+    }
+
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("fn", &*self.function);
         visit("input", &*self.input);
@@ -874,12 +878,6 @@ impl TileProducer for MapResultProducer {
             return self.tiling().empty_tile();
         }
         let mut out = self.apply(&projection);
-        // Part of an output value released names no part of the input, so the input keeps
-        // the row and the value is recomputed on the next pull (`release_impl`); what the
-        // consumer let go is taken back out here.
-        if !self.obsolete_guard().is_empty() {
-            out.remove_guarded(self.obsolete_guard());
-        }
         // Mapping keeps the input's keys, so the input already answered the projection; the
         // cut states it for an input that answered more.
         out.restrict_to(&projection, self.tiling());
