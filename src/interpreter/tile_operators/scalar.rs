@@ -1079,12 +1079,6 @@ impl TileProducer for VariantIsProducer {
         *values = Tile::Scalar(ColumnValue::Bools(
             (0..rows).map(|p| carried.contains(p)).collect(),
         ));
-        // A tag test over a bare union is a column with no keys of its own, which a consumer
-        // releases whole; over a stream the cut repeats the input's.
-        let released = self.obsolete_guard();
-        if !released.is_empty() {
-            tile.remove_guarded(released);
-        }
         tile.restrict_to(&projection, self.tiling());
         tile
     }
