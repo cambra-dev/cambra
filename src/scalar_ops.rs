@@ -10,7 +10,7 @@ use std::iter::repeat_n;
 
 use smol_str::{SmolStr, SmolStrBuilder};
 
-use crate::int::{Int, checked_floor_div};
+use crate::int::{Int, checked_floor_div, checked_pow};
 use crate::view::View;
 
 /// Kinds of binary operations.
@@ -159,17 +159,16 @@ pub(crate) fn zip_int_arithmetic(
         ArithmeticKind::FloorDiv => {
             zip_flagged(l, r, out, |a, b| overflowing(checked_floor_div(*a, *b)))
         }
-        // An exponent past `u32` is a power outside `i64` for every base but `0`, `1` and `-1`,
-        // which the slow path answers too.
-        ArithmeticKind::Pow => zip_flagged(l, r, out, |a, b| {
-            overflowing(u32::try_from(*b).ok().and_then(|e| a.checked_pow(e)))
+        ArithmeticKind::Pow => zip_flagged(l, r, out, |&a, &b| {
+            let exponent = u64::try_from(b).expect("an integer exponent is non-negative");
+            overflowing(checked_pow(a, exponent))
         }),
     }
 }
 
 /// An operand of an exact `Int` kernel: a machine integer, read as an [`Int`] without allocating,
-/// or an [`Int`]. The kernels read a view of either column form in place, so a `BigInts` column
-/// is not copied before it is computed on.
+/// or an [`Int`]. The kernels read a view of either column form in place, including a column
+/// whose buffer holds exact integers.
 pub(crate) trait IntOperand {
     fn with_int<R>(&self, f: impl FnOnce(&Int) -> R) -> R;
 }

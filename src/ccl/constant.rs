@@ -113,7 +113,10 @@ impl ConstPrimitive {
         self.operation
     }
 
-    fn evaluate(&self, values: &[ScalarValue]) -> Option<ConstTerm> {
+    fn evaluate(
+        &self,
+        values: &[ScalarValue],
+    ) -> Result<ConstTerm, crate::constant_eval::ConstEvalError> {
         let literal = |value| {
             ConstTerm::Lit(match value {
                 ScalarValue::Int(n) => Lit::Int(n),
@@ -121,7 +124,7 @@ impl ConstPrimitive {
                 ScalarValue::String(s) => Lit::String(s),
             })
         };
-        Some(match self.operation.evaluate(values)? {
+        Ok(match self.operation.evaluate(values)? {
             ScalarResult::Base(value) => literal(value),
             ScalarResult::Option(value) => {
                 let (none, some) = self
@@ -462,11 +465,13 @@ impl ConstTerm {
                     })
                     .collect::<Option<Vec<_>>>();
                 values
+                    .ok_or(crate::constant_eval::ConstEvalError::Undefined)
                     .and_then(|values| p.evaluate(&values))
-                    .ok_or_else(|| {
+                    .map_err(|reason| {
                         NoValue(format!(
-                            "`{}` has no value at these arguments",
-                            p.operation().spelling()
+                            "`{}` {} at these arguments",
+                            p.operation().spelling(),
+                            reason.explanation(),
                         ))
                     })
             }
@@ -486,10 +491,16 @@ fn is_equality(op: BinOpKind) -> bool {
     )
 }
 
-/// `a op b` as the runtime's operator computes it, or `None` when it has no result.
-/// `+` lowers to `Arithmetic(Add)` for every operand type, and the runtime picks the
-/// operation by the operands: on strings it concatenates.
+/// An optional fold for callers that can leave the computation in place.
 pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
+    evaluate_binop(op, a, b).ok()
+}
+
+fn evaluate_binop(
+    op: BinOpKind,
+    a: &Lit,
+    b: &Lit,
+) -> Result<Lit, crate::constant_eval::ConstEvalError> {
     let op = match (op.unrefined(), a, b) {
         (BinOpKind::Arithmetic(ArithmeticKind::Add), Lit::String(_), Lit::String(_)) => {
             BinOpKind::Concat
@@ -499,32 +510,15 @@ pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
     crate::ccl::planning::eval_binop(op, a, b)
 }
 
-/// `a op b` ([`fold_binop`]), or the reason it has no result.
-///
-/// `Int` arithmetic always has a result except a division by zero, but the compiler builds an
-/// `Int` only up to a size (`MAX_FOLDED_INT_BITS` in `src/ccl/planning/const_fold.rs`), as it
-/// does a string, so a larger result is one this evaluator declines.
 fn binop(op: BinOpKind, a: &Lit, b: &Lit) -> Result<Lit, NoValue> {
-    fold_binop(op, a, b).ok_or_else(|| {
-        let term = format!(
-            "`{} {} {}`",
+    evaluate_binop(op, a, b).map_err(|reason| {
+        NoValue(format!(
+            "`{} {} {}` {}",
             ConstTerm::Lit(a.clone()),
             op.chl_sym(),
-            ConstTerm::Lit(b.clone())
-        );
-        let no_result = match (op.unrefined(), a, b) {
-            (BinOpKind::Arithmetic(ArithmeticKind::FloorDiv), _, Lit::Int(d)) if d.is_zero() => {
-                true
-            }
-            (BinOpKind::Arithmetic(ArithmeticKind::Pow), _, Lit::Int(e)) if e.is_negative() => true,
-            (BinOpKind::Arithmetic(_), Lit::Int(_), Lit::Int(_)) => false,
-            _ => true,
-        };
-        NoValue(if no_result {
-            format!("{term} has no value")
-        } else {
-            format!("{term} is too large to compute at compile time")
-        })
+            ConstTerm::Lit(b.clone()),
+            reason.explanation(),
+        ))
     })
 }
 

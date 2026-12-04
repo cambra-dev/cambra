@@ -5305,7 +5305,8 @@ is written as `int_to_uint` of an `Int` literal.
 
 `int_eq_uint` appears only in this type; a program cannot write it in a refinement.
 
-A negative `x` has no `UInt` equal to it. Applying `int_to_uint` to one is a runtime error.
+The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
+runtime error.
 
 ### 7.7 Strings
 
@@ -5473,7 +5474,7 @@ function qualified: `hash::sha256_hex(s)`.
 - **A hash is fixed by its algorithm.** It is the same in every run of every program, so a value
   computed from one can be stored and compared later.
 - **Every function is total.**
-- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int64` answer text
+- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int` answer text
   and an `Int`, so a program cannot compute a base64-encoded digest. An HMAC tag is the exception:
   an `HmacSha256` holds 32 bytes, and `hash::hmac_tag_to_base64` writes them as base64.
 - **An HMAC key and tag are nominal types, not strings.** `hash::HmacKey` and `hash::HmacSha256`
@@ -5494,12 +5495,12 @@ function qualified: `hash::sha256_hex(s)`.
 | `hash::hmac_tag_from_base64(s: String) => Option(HmacSha256)` | `Option::some` of the tag that `s` writes as the base64 of its 32 bytes, and `Option::none` where `s` is not that encoding of 32 bytes. |
 | `hash::hmac_tag_to_hex(tag: HmacSha256) => String` | `tag` in lowercase hexadecimal, 64 digits. |
 | `hash::hmac_tag_to_base64(tag: HmacSha256) => String` | `tag` as the base64 of its 32 bytes, with the standard alphabet and `=` padding. |
-| `hash::sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}` | The first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its highest bit cleared. |
+| `hash::sha256_int(s: String) => {Int where _ >= 0 and _ <= 115792089237316195423570985008687907853269984665640564039457584007913129639935}` | The SHA-256 digest of `s`, read as one big-endian integer: `hash::sha256_hex(s)` read as a number. |
 
 Each hexadecimal result holds 64 digits: `hash::sha256_hex("abc")` is
-`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int64(s)` is
-from `0` through `9223372036854775807`. Distinct strings can share a `hash::sha256_int64`: among
-_n_ strings, the probability that two share one is at most _n_²/2⁶⁴.
+`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int(s)` is
+that text read as a hexadecimal number, from `0` through 2²⁵⁶ − 1. Two strings share a
+`hash::sha256_int` only where SHA-256 collides.
 
 A webhook body signed with a base64 tag is checked by reading the tag and the key, each by its
 encoding:
@@ -5513,14 +5514,14 @@ def authentic(secret: String, body: String, header: String) => Bool:
         case _: false
 ```
 
-Dividing by 2⁶⁰ keeps the top three bits of a `hash::sha256_int64`, so `partition` answers `0`
-through `7`:
+Dividing by 2²⁵² keeps the top four bits of a `hash::sha256_int`, so `partition` answers `0`
+through `15`:
 
 ```python
 import std::hash
 
 def partition(key: String) => Int:
-    hash::sha256_int64(key) // 2 ** 60
+    hash::sha256_int(key) // 2 ** 252
 ```
 
 ### 7.10 Math

@@ -24,7 +24,7 @@ use crate::{
 
 pub(super) fn lower_constant(constant: &ChlLit) -> Result<Expr, LoweringError> {
     let lit = match constant {
-        ChlLit::Int(n) => Lit::Int(n.clone().into()),
+        ChlLit::Int(n) => Lit::Int(n.clone()),
         ChlLit::String(s) => Lit::String(s.clone()),
         ChlLit::Bool(b) => Lit::Bool(*b),
     };

@@ -76,7 +76,14 @@ fn check(expr: &str, expected: Value) {
         "ba195d2f23a7663e26d840eb8cd7ac549113d9f6a2cbaf3f8298303aedaa6138"
     ))
 )]
-#[case::sha256_int64(r#"hash::sha256_int64("héllo")"#, Value::int(4343819824053979717))]
+#[case::sha256_int(
+    r#"hash::sha256_int("héllo")"#,
+    Value::Int(
+        "27266598955776302384162412470401681156362214092355812932576774604444209152377"
+            .parse()
+            .expect("decimal digits")
+    )
+)]
 #[case::hmac_per_element(
     indoc! {r#"
         k = hash::hmac_key_utf8("k")
@@ -85,8 +92,8 @@ fn check(expr: &str, expected: Value) {
     Value::int(2)
 )]
 #[case::per_element(
-    r#"sum([hash::sha256_int64(s) // 4611686018427387904 for s in ["", "abc", "héllo"]])"#,
-    Value::int(1)
+    r#"sum([hash::sha256_int(s) // 2 ** 252 for s in ["", "abc", "héllo"]])"#,
+    Value::int(28)
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_hash_function_answers(#[case] expr: &str, #[case] expected: Value) {

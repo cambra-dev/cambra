@@ -585,7 +585,7 @@ impl LoweringContext {
         let no_value = |e: crate::ccl::constant::NoValue| Refused::from(refused(span, e.0));
         match &expr.node {
             ChlExpr::Lit(lit) => Ok(ConstTerm::Lit(match lit {
-                ChlLit::Int(n) => Lit::Int(n.clone().into()),
+                ChlLit::Int(n) => Lit::Int(n.clone()),
                 ChlLit::String(s) => Lit::String(s.clone()),
                 ChlLit::Bool(b) => Lit::Bool(*b),
             })),

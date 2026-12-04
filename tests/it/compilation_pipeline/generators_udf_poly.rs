@@ -473,7 +473,7 @@ fn test_polymorphic_udf_calls_differing_only_in_a_literal(
                 if x > n:
                     yield x
         positives([-1, 2, -3, 4])"#},
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 3])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 4]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![1, 3])), Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 4]))), Predicate::True, BitSet::new())
 )]
 fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -827,7 +827,7 @@ fn test_filter_udf_through_poly_wrapper() {
         code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -849,7 +849,7 @@ fn test_predicate_udf_used_inside_poly_wrapper_filter() {
         code,
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -907,7 +907,7 @@ fn test_unexercised_generic_definition_is_an_error_not_a_panic() {
             for x in xs:
                 yield x * 2
         doubles(add_one([1, 2, 3]))"#},
-    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
+    Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])), Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 6, 8]))), Predicate::True, BitSet::new())
 )]
 // sum(doubles(add_one([1,2,3]))) == 18
 #[case(
@@ -919,7 +919,7 @@ fn test_unexercised_generic_definition_is_an_error_not_a_panic() {
             for x in xs:
                 yield x * 2
         sum(doubles(add_one([1, 2, 3])))"#},
-    Tile::Scalar(ColumnValue::Ints(vec![18]))
+    Tile::Scalar(ColumnValue::ints(vec![18]))
 )]
 fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
@@ -981,7 +981,7 @@ fn a_parameter_iterated_as_a_collection_resolves_data() {
             f([1, 2, 3])"#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1002,7 +1002,7 @@ fn destructuring_a_collection_does_not_demand_a_compute_function() {
         "[x for x in [1, 2, 3] if x > 1]",
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),

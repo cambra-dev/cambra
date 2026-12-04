@@ -3,7 +3,6 @@
 use smol_str::SmolStr;
 
 use crate::ccl::BaseType;
-use crate::int::Int;
 use crate::interpreter::{ColumnValue, Extent, Tile, Tiling};
 
 /// Types of aggregations.
@@ -141,7 +140,7 @@ impl AggregateKind {
     fn identity(&self, accumulator_extent: &Extent) -> Option<Tile> {
         Some(match (self, accumulator_extent) {
             (AggregateKind::Sum, Extent::Base(BaseType::Int)) => {
-                Tile::Scalar(ColumnValue::Ints(vec![0]))
+                Tile::Scalar(ColumnValue::ints(vec![0]))
             }
             (AggregateKind::Max, Extent::Base(BaseType::UInt)) => {
                 Tile::Scalar(ColumnValue::UInts(vec![0]))
@@ -217,38 +216,16 @@ impl AggregateKind {
             start += 1;
         }
         match (self, &mut *accumulator, values) {
-            // Workers fold disjoint packages into one accumulator in any order. `Int` addition
-            // is exact, so the sum is independent of that order. Over machine integers it adds
-            // in `i128`, which no slice of `i64`s overflows, and the accumulator becomes a
-            // `BigInts` column only when the total leaves `i64`.
             (
                 AggregateKind::Sum,
                 Tile::Scalar(ColumnValue::Ints(acc)),
-                Tile::Scalar(ColumnValue::Ints(vs)),
-            ) => {
-                let total = i128::from(acc[0])
-                    + vs[start..end].iter().map(|&v| i128::from(v)).sum::<i128>();
-                match i64::try_from(total) {
-                    Ok(total) => acc[0] = total,
-                    Err(_) => *accumulator = Tile::Scalar(ColumnValue::BigInts(vec![total.into()])),
-                }
-            }
+                Tile::Scalar(ColumnValue::Ints(values)),
+            ) => acc.sum_range_into(values, start..end),
             (
-                AggregateKind::Sum,
-                acc @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-                vs @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-            ) => {
-                let held = acc.int_values().pop().expect("a sum holds one value");
-                let total = held + vs.int_values()[start..end].iter().cloned().sum::<Int>();
-                *acc = Tile::Scalar(ColumnValue::from_int_values(vec![total]));
-            }
-            (
-                AggregateKind::Max,
+                kind @ (AggregateKind::Max | AggregateKind::Min),
                 Tile::Scalar(ColumnValue::Ints(acc)),
-                Tile::Scalar(ColumnValue::Ints(vs)),
-            ) => {
-                accumulate_max(acc, &vs[start..end]);
-            }
+                Tile::Scalar(ColumnValue::Ints(values)),
+            ) => acc.extreme_range_into(values, start..end, *kind == AggregateKind::Max),
             (
                 AggregateKind::Max,
                 Tile::Scalar(ColumnValue::UInts(acc)),
@@ -272,28 +249,6 @@ impl AggregateKind {
                 if (start..end).any(|i| vs[i]) {
                     acc[0] = true;
                 }
-            }
-            (
-                AggregateKind::Min,
-                Tile::Scalar(ColumnValue::Ints(acc)),
-                Tile::Scalar(ColumnValue::Ints(vs)),
-            ) => {
-                accumulate_min(acc, &vs[start..end]);
-            }
-            // An extreme over a column holding an integer beyond `i64`.
-            (
-                kind @ (AggregateKind::Max | AggregateKind::Min),
-                acc @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-                vs @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-            ) => {
-                let mut held = acc.int_values();
-                let values = &vs.int_values()[start..end];
-                if *kind == AggregateKind::Max {
-                    accumulate_max(&mut held, values);
-                } else {
-                    accumulate_min(&mut held, values);
-                }
-                *acc = Tile::Scalar(ColumnValue::from_int_values(held));
             }
             (
                 AggregateKind::Min,
@@ -375,7 +330,7 @@ impl AggregateKind {
         match (self, &accumulator) {
             (
                 AggregateKind::Sum | AggregateKind::Max | AggregateKind::Min,
-                Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
+                Tile::Scalar(ColumnValue::Ints(_)),
             )
             | (AggregateKind::Max, Tile::Scalar(ColumnValue::UInts(_)))
             | (AggregateKind::Max, Tile::Scalar(ColumnValue::Strings(_)))
@@ -410,12 +365,13 @@ fn accumulate_min<T: Ord + Clone>(acc: &mut [T], values: &[T]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::int::Int;
 
     fn ints(values: &[i64]) -> Tile {
-        Tile::Scalar(ColumnValue::Ints(values.to_vec()))
+        Tile::Scalar(ColumnValue::ints(values.to_vec()))
     }
 
-    /// A sum leaving `i64` makes the accumulator a `BigInts` column, and further batches of
+    /// A sum leaving `i64` makes the accumulator a exact integer column, and further batches of
     /// machine integers fold into it exactly, whatever their order.
     #[test]
     fn a_sum_past_i64_is_exact() {
@@ -423,7 +379,7 @@ mod tests {
         let mut acc = ints(&[0]);
         AggregateKind::Sum.accumulate(&mut acc, &ints(&[i64::MAX, 1]), 0, 2);
         assert!(
-            matches!(&acc, Tile::Scalar(ColumnValue::BigInts(v)) if *v == [past_max.clone()]),
+            matches!(&acc, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq([past_max.clone()])),
             "{acc:?}"
         );
         AggregateKind::Sum.accumulate(&mut acc, &ints(&[i64::MIN, 5]), 0, 1);
@@ -431,27 +387,30 @@ mod tests {
         let mut acc = ints(&[i64::MIN]);
         AggregateKind::Sum.accumulate(
             &mut acc,
-            &Tile::Scalar(ColumnValue::BigInts(vec![past_max.clone()])),
+            &Tile::Scalar(ColumnValue::from_int_values(vec![past_max.clone()])),
             0,
             1,
         );
         assert!(
-            matches!(&acc, Tile::Scalar(ColumnValue::Ints(v)) if *v == [0]),
+            matches!(&acc, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small() == Some(&[0])),
             "{acc:?}"
         );
         assert_eq!(AggregateKind::Sum.extract(acc), ints(&[0]));
     }
 
-    /// An extreme over a `BigInts` column compares by value with the machine integers held.
+    /// An extreme over a exact integer column compares by value with the machine integers held.
     #[test]
     fn an_extreme_reads_both_int_forms() {
         let past_max = Int::from(1_u64 << 63);
-        let big = Tile::Scalar(ColumnValue::BigInts(vec![Int::small(-4), past_max.clone()]));
+        let big = Tile::Scalar(ColumnValue::from_int_values(vec![
+            Int::small(-4),
+            past_max.clone(),
+        ]));
         let mut max = ints(&[i64::MAX]);
         AggregateKind::Max.accumulate(&mut max, &big, 0, 2);
         assert_eq!(
             max,
-            Tile::Scalar(ColumnValue::BigInts(vec![past_max.clone()]))
+            Tile::Scalar(ColumnValue::from_int_values(vec![past_max.clone()]))
         );
         let mut min = ints(&[3]);
         AggregateKind::Min.accumulate(&mut min, &big, 0, 2);

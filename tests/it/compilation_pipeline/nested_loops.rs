@@ -1774,7 +1774,7 @@ fn a_long_inner_loop_holds_the_same_store_state_at_any_length() {
         let expected = 15 * (n * (n + 1) / 2) as i64;
         assert_eq!(
             result,
-            Tile::Scalar(ColumnValue::Ints(vec![expected])),
+            Tile::Scalar(ColumnValue::ints(vec![expected])),
             "the total over {n} inner positions"
         );
         let of = |kind: &str| peak.get(kind).copied().unwrap_or_default();

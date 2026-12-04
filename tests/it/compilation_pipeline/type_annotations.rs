@@ -1688,7 +1688,7 @@ ys
     "#},
     Tile::data_function(
         Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
+        Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6]))),
         Predicate::True,
         BitSet::new(),
     ),
@@ -1703,7 +1703,7 @@ ys
         Tile::Scalar(ColumnValue::UInts(vec![1])),
         Box::new(Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![4, 5]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 5]))),
             Predicate::True,
             BitSet::new(),
         )),
@@ -1729,7 +1729,7 @@ ys
         "#},
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
         ),
@@ -1757,7 +1757,7 @@ ys
                     Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
                 ),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![9, 10, 10, 11]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![9, 10, 10, 11]))),
             Predicate::record(HashMap::from([
                 ("_0".into(), Predicate::True),
                 ("_1".into(), Predicate::True),

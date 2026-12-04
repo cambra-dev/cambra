@@ -84,7 +84,7 @@ fn aggregate_converges() {
 fn drive_single_int(code: &str) -> i64 {
     let values: Vec<i64> = match drive_main_output(code) {
         Tile::DataFunction { codomain, .. } => match *codomain {
-            Tile::Scalar(ColumnValue::Ints(v)) => v,
+            Tile::Scalar(ColumnValue::Ints(v)) => v.as_small().unwrap().to_vec(),
             other => panic!("expected an Ints stream, got {other:?}"),
         },
         other => panic!("expected a Function stream, got {other:?}"),

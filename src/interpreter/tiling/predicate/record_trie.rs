@@ -704,7 +704,7 @@ impl RecordTrie {
         fn compare(col: &Tile, a: usize, b: usize) -> Ordering {
             match col {
                 Tile::Scalar(ColumnValue::Bools(v)) => v[a].cmp(&v[b]),
-                Tile::Scalar(ColumnValue::Ints(v)) => v[a].cmp(&v[b]),
+                Tile::Scalar(ColumnValue::Ints(v)) => v.get(a).cmp(&v.get(b)),
                 Tile::Scalar(ColumnValue::UInts(v)) => v[a].cmp(&v[b]),
                 Tile::Scalar(ColumnValue::Strings(v)) => v[a].cmp(&v[b]),
                 _ => unreachable!(),

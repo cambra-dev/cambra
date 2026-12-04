@@ -814,11 +814,11 @@ mod tests {
                 Tile::record(HashMap::from([
                     (
                         tuple_field(0),
-                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        Tile::Scalar(ColumnValue::ints(vec![10, 20])),
                     ),
                     (
                         tuple_field(1),
-                        Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                        Tile::Scalar(ColumnValue::ints(vec![30, 40])),
                     ),
                 ])),
             ),
@@ -826,7 +826,7 @@ mod tests {
                 tuple_field(1),
                 Tile::record(HashMap::from([(
                     tuple_field(0),
-                    Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
+                    Tile::Scalar(ColumnValue::ints(vec![50, 60])),
                 )])),
             ),
         ]);
@@ -846,15 +846,15 @@ mod tests {
             .collect();
         assert_eq!(
             flat_domain[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
         assert_eq!(
             flat_domain[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![30, 40]))
         );
         assert_eq!(
             flat_domain[&tuple_field(2)],
-            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+            Tile::Scalar(ColumnValue::ints(vec![50, 60]))
         );
 
         assert_eq!(
@@ -1064,11 +1064,11 @@ mod tests {
                     Tile::record(HashMap::from([
                         (
                             tuple_field(0),
-                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                            Tile::Scalar(ColumnValue::ints(vec![10, 20])),
                         ),
                         (
                             tuple_field(1),
-                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                            Tile::Scalar(ColumnValue::ints(vec![30, 40])),
                         ),
                     ])),
                 ),
@@ -1076,11 +1076,11 @@ mod tests {
                     tuple_field(1),
                     Tile::record(HashMap::from([(
                         tuple_field(0),
-                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
+                        Tile::Scalar(ColumnValue::ints(vec![50, 60])),
                     )])),
                 ),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 0]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1106,15 +1106,15 @@ mod tests {
         };
         assert_eq!(
             cols[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
         assert_eq!(
             cols[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![30, 40]))
         );
         assert_eq!(
             cols[&tuple_field(2)],
-            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+            Tile::Scalar(ColumnValue::ints(vec![50, 60]))
         );
         assert_eq!(domain_predicate, Predicate::True);
     }
@@ -1134,11 +1134,11 @@ mod tests {
                     Tile::record(HashMap::from([
                         (
                             tuple_field(0),
-                            Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                            Tile::Scalar(ColumnValue::ints(vec![10, 20])),
                         ),
                         (
                             tuple_field(1),
-                            Tile::Scalar(ColumnValue::Ints(vec![30, 40])),
+                            Tile::Scalar(ColumnValue::ints(vec![30, 40])),
                         ),
                     ])),
                 ),
@@ -1146,11 +1146,11 @@ mod tests {
                     tuple_field(1),
                     Tile::record(HashMap::from([(
                         tuple_field(0),
-                        Tile::Scalar(ColumnValue::Ints(vec![50, 60])),
+                        Tile::Scalar(ColumnValue::ints(vec![50, 60])),
                     )])),
                 ),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1201,15 +1201,15 @@ mod tests {
         };
         assert_eq!(
             cols[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
         assert_eq!(
             cols[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![30, 40]))
         );
         assert_eq!(
             cols[&tuple_field(2)],
-            Tile::Scalar(ColumnValue::Ints(vec![50, 60]))
+            Tile::Scalar(ColumnValue::ints(vec![50, 60]))
         );
     }
 
@@ -1282,15 +1282,15 @@ mod tests {
                     tuple_field(0),
                     Tile::record(HashMap::from([(
                         tuple_field(0),
-                        Tile::Scalar(ColumnValue::Ints(vec![10, 20])),
+                        Tile::Scalar(ColumnValue::ints(vec![10, 20])),
                     )])),
                 ),
                 (
                     tuple_field(1),
-                    Tile::Scalar(ColumnValue::Ints(vec![99, 88])),
+                    Tile::Scalar(ColumnValue::ints(vec![99, 88])),
                 ),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 0]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1317,11 +1317,11 @@ mod tests {
         };
         assert_eq!(
             cols[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
         assert_eq!(
             cols[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![99, 88]))
+            Tile::Scalar(ColumnValue::ints(vec![99, 88]))
         );
     }
 
@@ -1339,11 +1339,11 @@ mod tests {
         );
         let tile = Tile::data_function(
             Tile::record(HashMap::from([
-                (tuple_field(0), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
-                (tuple_field(1), Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
-                (tuple_field(2), Tile::Scalar(ColumnValue::Ints(vec![5, 6]))),
+                (tuple_field(0), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+                (tuple_field(1), Tile::Scalar(ColumnValue::ints(vec![3, 4]))),
+                (tuple_field(2), Tile::Scalar(ColumnValue::ints(vec![5, 6]))),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 0]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 0]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1374,15 +1374,15 @@ mod tests {
         };
         assert_eq!(
             cols[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 6]))
         );
         assert_eq!(
             cols[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![1, 2]))
         );
         assert_eq!(
             cols[&tuple_field(2)],
-            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+            Tile::Scalar(ColumnValue::ints(vec![3, 4]))
         );
     }
 
@@ -1408,15 +1408,15 @@ mod tests {
         };
         assert_eq!(
             cols[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2]))
+            Tile::Scalar(ColumnValue::ints(vec![1, 2]))
         );
         assert_eq!(
             cols[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![3, 4]))
+            Tile::Scalar(ColumnValue::ints(vec![3, 4]))
         );
         assert_eq!(
             cols[&tuple_field(2)],
-            Tile::Scalar(ColumnValue::Ints(vec![5, 6]))
+            Tile::Scalar(ColumnValue::ints(vec![5, 6]))
         );
     }
 
@@ -1787,7 +1787,7 @@ mod projection_tests {
         let Tile::Scalar(ColumnValue::Ints(values)) = &**codomain else {
             panic!("integer values, got {codomain:?}")
         };
-        (keys, values.clone())
+        (keys, values.as_small().unwrap().to_vec())
     }
 
     /// `join` keys a collection by the pair `(x, y)`, and a consumer wants it keyed by
@@ -1800,7 +1800,7 @@ mod projection_tests {
         let (input, pulled, _) = ProjectionSpy::new(
             Tile::data_function(
                 Tile::record(record_of(vec![uints(&[0, 0, 1, 1]), uints(&[0, 1, 0, 1])])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12, 13]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12, 13]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -1882,7 +1882,7 @@ mod projection_tests {
                     Tile::record(record_of(vec![uints(&[0, 0, 1]), uints(&[0, 1, 0])])),
                     Tile::record(record_of(vec![uints(&[0, 1, 0])])),
                 ])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
             ),

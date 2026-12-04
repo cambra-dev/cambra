@@ -1,6 +1,7 @@
 //! Columnar storage for vectorized execution: [`Tile`] and the
 //! [`FuncBinding`] pairs that make up function-valued columns.
 
+use super::IntColumn;
 use crate::int::Int;
 use std::collections::HashMap;
 use std::iter;
@@ -60,44 +61,15 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
 
 /// Columnar data for vectorized execution.
 /// Each variant holds a typed batch of values produced during interpretation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnValue {
     Units(usize),
-    /// `Int`s every one of which is an `i64`, which machine arithmetic computes. A column
-    /// leaves this form only when a value does not fit ([`ColumnValue::BigInts`]).
-    Ints(Vec<i64>),
-    /// `Int`s of any size ([`crate::int`]): the form a column of `Int`s takes when a value it
-    /// holds lies outside `i64`. Its other values need not, and it equals the `Ints` column of
-    /// the same values.
-    BigInts(Vec<Int>),
+    Ints(IntColumn),
     UInts(Vec<u64>),
     Strings(Vec<SmolStr>),
     Bools(Vec<bool>),
     Variants(Vec<Value>),
 }
-
-/// Equality by value: an `Ints` column equals the `BigInts` column of the same values, since
-/// which of the two holds a column of `Int`s is a representation choice.
-impl PartialEq for ColumnValue {
-    fn eq(&self, other: &Self) -> bool {
-        use ColumnValue::*;
-        match (self, other) {
-            (Units(a), Units(b)) => a == b,
-            (Ints(a), Ints(b)) => a == b,
-            (BigInts(a), BigInts(b)) => a == b,
-            (Ints(small), BigInts(big)) | (BigInts(big), Ints(small)) => {
-                small.len() == big.len() && small.iter().zip(big).all(|(s, b)| *b == *s)
-            }
-            (UInts(a), UInts(b)) => a == b,
-            (Strings(a), Strings(b)) => a == b,
-            (Bools(a), Bools(b)) => a == b,
-            (Variants(a), Variants(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for ColumnValue {}
 
 use crate::interpreter::UnionArm;
 
@@ -235,13 +207,12 @@ impl UnionArm {
 }
 
 impl ColumnValue {
-    /// The column of `values`: `Ints` where every one is an `i64`, `BigInts` otherwise.
+    pub fn ints(values: Vec<i64>) -> Self {
+        Self::Ints(IntColumn::small(values))
+    }
+
     pub fn from_int_values(values: Vec<Int>) -> Self {
-        if values.iter().all(|v| v.to_i64().is_some()) {
-            ColumnValue::Ints(values.iter().filter_map(Int::to_i64).collect())
-        } else {
-            ColumnValue::BigInts(values)
-        }
+        Self::Ints(IntColumn::from_values(values))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -251,7 +222,6 @@ impl ColumnValue {
     pub fn len(&self) -> usize {
         match self {
             Self::Ints(v) => v.len(),
-            Self::BigInts(v) => v.len(),
             Self::UInts(v) => v.len(),
             Self::Units(n) => *n,
             Self::Bools(v) => v.len(),
@@ -338,8 +308,7 @@ impl Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(n)) => (i < *n).then_some(Value::Unit),
             Tile::Scalar(ColumnValue::Bools(v)) => v.get(i).copied().map(Value::Bool),
-            Tile::Scalar(ColumnValue::Ints(v)) => v.get(i).copied().map(Value::from),
-            Tile::Scalar(ColumnValue::BigInts(v)) => v.get(i).cloned().map(Value::Int),
+            Tile::Scalar(ColumnValue::Ints(v)) => v.get(i).map(Value::Int),
             Tile::Scalar(ColumnValue::UInts(v)) => v.get(i).copied().map(Value::UInt),
             Tile::Scalar(ColumnValue::Strings(v)) => v.get(i).cloned().map(Value::String),
             Tile::Scalar(ColumnValue::Variants(v)) => v.get(i).cloned(),
@@ -375,9 +344,10 @@ impl Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(n)),
             Tile::Scalar(ColumnValue::Bools(v)) => Tile::Scalar(ColumnValue::Bools(vec![v[0]; n])),
-            Tile::Scalar(ColumnValue::Ints(v)) => Tile::Scalar(ColumnValue::Ints(vec![v[0]; n])),
-            Tile::Scalar(ColumnValue::BigInts(v)) => {
-                Tile::Scalar(ColumnValue::BigInts(vec![v[0].clone(); n]))
+            Tile::Scalar(ColumnValue::Ints(v)) => {
+                let mut out = IntColumn::default();
+                out.extend_view(super::IntView::repeated(&v.view().get(0), n));
+                Tile::Scalar(ColumnValue::Ints(out))
             }
             Tile::Scalar(ColumnValue::UInts(v)) => Tile::Scalar(ColumnValue::UInts(vec![v[0]; n])),
             Tile::Scalar(ColumnValue::Strings(v)) => {
@@ -412,10 +382,9 @@ impl Tile {
     pub fn slice(&self, range: Range<usize>) -> Tile {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => {
-                Tile::Scalar(ColumnValue::Ints(v[range].to_vec()))
-            }
-            Tile::Scalar(ColumnValue::BigInts(v)) => {
-                Tile::Scalar(ColumnValue::BigInts(v[range].to_vec()))
+                let mut out = IntColumn::default();
+                out.extend_view(v.view().range(range));
+                Tile::Scalar(ColumnValue::Ints(out))
             }
             Tile::Scalar(ColumnValue::UInts(v)) => {
                 Tile::Scalar(ColumnValue::UInts(v[range].to_vec()))
@@ -447,10 +416,7 @@ impl Tile {
     pub fn extend_from(&mut self, other: &Tile) {
         match (self, other) {
             (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(o))) => {
-                s.extend_from_slice(o)
-            }
-            (Tile::Scalar(ColumnValue::BigInts(s)), Tile::Scalar(ColumnValue::BigInts(o))) => {
-                s.extend_from_slice(o)
+                s.extend_view(o.view())
             }
             (Tile::Scalar(ColumnValue::UInts(s)), Tile::Scalar(ColumnValue::UInts(o))) => {
                 s.extend_from_slice(o)
@@ -470,8 +436,7 @@ impl Tile {
     /// A hint: a union grows its arms independently.
     pub fn reserve(&mut self, additional: usize) {
         match self {
-            Tile::Scalar(ColumnValue::Ints(v)) => v.reserve_exact(additional),
-            Tile::Scalar(ColumnValue::BigInts(v)) => v.reserve_exact(additional),
+            Tile::Scalar(ColumnValue::Ints(v)) => v.reserve(additional),
             Tile::Scalar(ColumnValue::UInts(v)) => v.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Strings(v)) => v.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Variants(v)) => v.reserve_exact(additional),
@@ -571,11 +536,11 @@ impl Tile {
                 Tile::Scalar(ColumnValue::Bools(indices.map(|i| v[i]).collect()))
             }
             Tile::Scalar(ColumnValue::Ints(v)) => {
-                Tile::Scalar(ColumnValue::Ints(indices.map(|i| v[i]).collect()))
+                let mut out = IntColumn::default();
+                out.reserve(indices_len);
+                out.gather(v.view(), indices);
+                Tile::Scalar(ColumnValue::Ints(out))
             }
-            Tile::Scalar(ColumnValue::BigInts(v)) => Tile::Scalar(ColumnValue::BigInts(
-                indices.map(|i| v[i].clone()).collect(),
-            )),
             Tile::Scalar(ColumnValue::UInts(v)) => {
                 Tile::Scalar(ColumnValue::UInts(indices.map(|i| v[i]).collect()))
             }
@@ -628,10 +593,7 @@ impl Tile {
         match (self, extent) {
             (Tile::Scalar(ColumnValue::Units(_)), Extent::Base(BaseType::Unit)) => true,
             (Tile::Scalar(ColumnValue::Bools(_)), Extent::Base(BaseType::Bool)) => true,
-            (
-                Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-                Extent::Base(BaseType::Int),
-            ) => true,
+            (Tile::Scalar(ColumnValue::Ints(_)), Extent::Base(BaseType::Int)) => true,
             (Tile::Scalar(ColumnValue::UInts(_)), Extent::Base(BaseType::UInt)) => true,
             (Tile::Scalar(ColumnValue::UInts(_)), Extent::UIntRange(..)) => true,
             (Tile::Scalar(ColumnValue::Strings(_)), Extent::Base(BaseType::String)) => true,
@@ -715,8 +677,7 @@ impl Tile {
                 // `mem::take` moves the elements out so the iterator can be 'static.
                 Box::new(take(v).into_iter().map(Value::Bool))
             }
-            Tile::Scalar(ColumnValue::Ints(v)) => Box::new(take(v).into_iter().map(Value::from)),
-            Tile::Scalar(ColumnValue::BigInts(v)) => Box::new(take(v).into_iter().map(Value::Int)),
+            Tile::Scalar(ColumnValue::Ints(v)) => Box::new(take(v).into_values().map(Value::Int)),
             Tile::Scalar(ColumnValue::UInts(v)) => Box::new(take(v).into_iter().map(Value::UInt)),
             Tile::Scalar(ColumnValue::Strings(v)) => {
                 Box::new(take(v).into_iter().map(Value::String))
@@ -754,68 +715,17 @@ impl Tile {
         }
     }
 
-    /// The values of a column of `Int`s as a `BigInts` column's, so that values outside `i64`
-    /// can be appended: an `Ints` column is first converted to the `BigInts` column of the same
-    /// values.
-    ///
-    /// # Panics
-    ///
-    /// If `self` is not a column of `Int`s.
-    pub fn big_ints_mut(&mut self) -> &mut Vec<Int> {
-        if let Tile::Scalar(ColumnValue::Ints(v)) = self {
-            let values = take(v).into_iter().map(Int::small).collect();
-            *self = Tile::Scalar(ColumnValue::BigInts(values));
-        }
-        match self {
-            Tile::Scalar(ColumnValue::BigInts(v)) => v,
-            other => panic!("a column of `Int`s, got {other:?}"),
-        }
-    }
-
-    /// Append `values` to a column of `Int`s, which stays `Ints` where every value appended is
-    /// an `i64` and is converted to `BigInts` otherwise.
-    ///
-    /// # Panics
-    ///
-    /// If `self` is not a column of `Int`s.
+    /// Append values to an integer column, promoting its storage when a value exceeds `i64`.
     pub fn extend_ints(&mut self, values: impl IntoIterator<Item = Int>) {
         match self {
-            Tile::Scalar(ColumnValue::BigInts(v)) => v.extend(values),
-            Tile::Scalar(ColumnValue::Ints(v)) => {
-                let mut values = values.into_iter();
-                for value in values.by_ref() {
-                    match value.to_i64() {
-                        Some(small) => v.push(small),
-                        None => {
-                            let v = self.big_ints_mut();
-                            v.push(value);
-                            v.extend(values);
-                            return;
-                        }
-                    }
-                }
-            }
-            other => panic!("`Int` values are appended to a column of `Int`s, got {other:?}"),
-        }
-    }
-
-    /// The values of a column of `Int`s, each as an [`Int`]: the slow path, for a column some of
-    /// whose values may lie outside `i64`.
-    ///
-    /// # Panics
-    ///
-    /// If `self` is not a column of `Int`s.
-    pub fn int_values(&self) -> Vec<Int> {
-        match self {
-            Tile::Scalar(ColumnValue::Ints(v)) => v.iter().copied().map(Int::small).collect(),
-            Tile::Scalar(ColumnValue::BigInts(v)) => v.clone(),
-            other => panic!("a column of `Int`s, got {other:?}"),
+            Tile::Scalar(ColumnValue::Ints(v)) => v.extend(values),
+            other => panic!("expected an integer column, got {other:?}"),
         }
     }
 
     /// Create a `Tile` from a `Vec<i64>`.
     pub fn from_ints(values: Vec<i64>) -> Self {
-        Tile::Scalar(ColumnValue::Ints(values))
+        Tile::Scalar(ColumnValue::ints(values))
     }
 
     /// Create a `Tile` from a `Vec<u64>`.
@@ -914,9 +824,7 @@ impl Tile {
     pub fn empty_like(&self) -> Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(0)),
-            Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)) => {
-                Tile::Scalar(ColumnValue::Ints(Vec::new()))
-            }
+            Tile::Scalar(ColumnValue::Ints(_)) => Tile::Scalar(ColumnValue::ints(Vec::new())),
             Tile::Scalar(ColumnValue::UInts(_)) => Tile::Scalar(ColumnValue::UInts(Vec::new())),
             Tile::Scalar(ColumnValue::Strings(_)) => Tile::Scalar(ColumnValue::Strings(Vec::new())),
             Tile::Scalar(ColumnValue::Bools(_)) => Tile::Scalar(ColumnValue::Bools(Vec::new())),
@@ -934,9 +842,6 @@ impl Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(n)) => *n = 0,
             Tile::Scalar(ColumnValue::Ints(v)) => v.clear(),
-            Tile::Scalar(ColumnValue::BigInts(_)) => {
-                *self = Tile::Scalar(ColumnValue::Ints(Vec::new()))
-            }
             Tile::Scalar(ColumnValue::UInts(v)) => v.clear(),
             Tile::Scalar(ColumnValue::Strings(v)) => v.clear(),
             Tile::Scalar(ColumnValue::Bools(v)) => v.clear(),
@@ -1007,8 +912,7 @@ impl Tile {
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => {}
             Tile::Scalar(ColumnValue::Bools(v)) => v[at..].rotate_right(added),
-            Tile::Scalar(ColumnValue::Ints(v)) => v[at..].rotate_right(added),
-            Tile::Scalar(ColumnValue::BigInts(v)) => v[at..].rotate_right(added),
+            Tile::Scalar(ColumnValue::Ints(v)) => v.rotate_suffix(at, added),
             Tile::Scalar(ColumnValue::UInts(v)) => v[at..].rotate_right(added),
             Tile::Scalar(ColumnValue::Strings(v)) => v[at..].rotate_right(added),
             Tile::Scalar(ColumnValue::Variants(v)) => v[at..].rotate_right(added),
@@ -1022,18 +926,7 @@ impl Tile {
     pub fn append_column(&mut self, other: Tile) {
         match (self, other) {
             (Tile::Scalar(ColumnValue::Units(s)), Tile::Scalar(ColumnValue::Units(o))) => *s += o,
-            (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(mut o))) => {
-                s.append(&mut o)
-            }
-            (Tile::Scalar(ColumnValue::BigInts(s)), Tile::Scalar(ColumnValue::BigInts(mut o))) => {
-                s.append(&mut o)
-            }
-            (Tile::Scalar(ColumnValue::BigInts(s)), Tile::Scalar(ColumnValue::Ints(o))) => {
-                s.extend(o.into_iter().map(Int::small))
-            }
-            (this @ Tile::Scalar(ColumnValue::Ints(_)), Tile::Scalar(ColumnValue::BigInts(o))) => {
-                this.big_ints_mut().extend(o)
-            }
+            (Tile::Scalar(ColumnValue::Ints(s)), Tile::Scalar(ColumnValue::Ints(o))) => s.append(o),
             (Tile::Scalar(ColumnValue::UInts(s)), Tile::Scalar(ColumnValue::UInts(mut o))) => {
                 s.append(&mut o)
             }
@@ -1092,8 +985,7 @@ impl Tile {
                     mask.iter().filter(|&&keep| keep).count(),
                 ));
             }
-            Tile::Scalar(ColumnValue::Ints(v)) => retain_vec(v, mask),
-            Tile::Scalar(ColumnValue::BigInts(v)) => retain_vec(v, mask),
+            Tile::Scalar(ColumnValue::Ints(v)) => v.retain(mask),
             Tile::Scalar(ColumnValue::UInts(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Strings(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Variants(v)) => retain_vec(v, mask),
@@ -1144,23 +1036,15 @@ impl Tile {
                 take(v).into_iter().map(|k| pos[&k]).collect()
             }
             (Tile::Scalar(ColumnValue::Ints(v)), Tile::Scalar(ColumnValue::Ints(mk))) => {
-                let pos: HashMap<i64, usize> =
-                    mk.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
-                take(v).into_iter().map(|k| pos[&k]).collect()
-            }
-            (
-                this @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-                mk @ Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::BigInts(_)),
-            ) => {
-                let pos: HashMap<Int, usize> = mk
-                    .int_values()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, k)| (k, i))
-                    .collect();
-                let keys = this.int_values();
-                this.clear();
-                keys.into_iter().map(|k| pos[&k]).collect()
+                let keys = take(v);
+                if let (Some(keys), Some(mk)) = (keys.as_small(), mk.as_small()) {
+                    let pos: HashMap<_, _> = mk.iter().enumerate().map(|(i, k)| (k, i)).collect();
+                    keys.iter().map(|k| pos[k]).collect()
+                } else {
+                    let pos: HashMap<_, _> =
+                        mk.into_values().enumerate().map(|(i, k)| (k, i)).collect();
+                    keys.into_values().map(|k| pos[&k]).collect()
+                }
             }
             (Tile::Scalar(ColumnValue::Strings(v)), Tile::Scalar(ColumnValue::Strings(mk))) => {
                 let pos: HashMap<SmolStr, usize> =
@@ -1334,7 +1218,7 @@ mod tests {
                 tag("a"),
                 UnionArm::new(
                     vec![0, 2, 4],
-                    Tile::Scalar(ColumnValue::Ints(vec![10, 12, 14])),
+                    Tile::Scalar(ColumnValue::ints(vec![10, 12, 14])),
                 ),
             ),
             (
@@ -1343,7 +1227,7 @@ mod tests {
             ),
             (
                 tag("c"),
-                UnionArm::new(Vec::new(), Tile::Scalar(ColumnValue::Ints(Vec::new()))),
+                UnionArm::new(Vec::new(), Tile::Scalar(ColumnValue::ints(Vec::new()))),
             ),
         ]));
         let Tile::Union(arms) = column.slice(2..5) else {
@@ -1351,14 +1235,14 @@ mod tests {
         };
         let a = arms.get(&tag("a")).expect("the a arm");
         assert_eq!(a.rows(), [0, 2]);
-        assert_eq!(a.values(), &Tile::Scalar(ColumnValue::Ints(vec![12, 14])));
+        assert_eq!(a.values(), &Tile::Scalar(ColumnValue::ints(vec![12, 14])));
         let b = arms.get(&tag("b")).expect("the b arm");
         assert_eq!(b.rows(), [1]);
         assert_eq!(b.values(), &Tile::Scalar(ColumnValue::Units(1)));
         assert!(arms.get(&tag("c")).expect("the c arm").is_empty());
         let edge = Tile::Union(TagMap::from_arms(vec![(
             tag("c"),
-            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::ints(vec![7]))),
         )]));
         let Tile::Union(arms) = edge.slice(1..1) else {
             panic!("a slice of a union column is a union column")
@@ -1396,7 +1280,7 @@ mod tests {
         let one = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
-                UnionArm::new(vec![], Tile::Scalar(ColumnValue::Ints(vec![]))),
+                UnionArm::new(vec![], Tile::Scalar(ColumnValue::ints(vec![]))),
             ),
             (
                 abort.clone(),
@@ -1423,7 +1307,7 @@ mod tests {
         );
         assert_eq!(
             commit_arm.values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![]))
+            &Tile::Scalar(ColumnValue::ints(vec![]))
         );
 
         // Every row really does read back as the broadcast value.
@@ -1448,7 +1332,7 @@ mod tests {
             ),
             (
                 FieldKey::Name("commit".into()),
-                UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::Ints(vec![10, 30]))),
+                UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::ints(vec![10, 30]))),
             ),
         ]))
     }
@@ -1515,8 +1399,8 @@ mod tests {
         // Row 0: a[0]=1, b[0]=3 | Row 1: a[0]=1, b[1]=4
         // Row 2: a[1]=2, b[0]=3 | Row 3: a[1]=2, b[1]=4
         let data = HashMap::from([
-            ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
-            ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![3, 4]))),
+            ("a".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+            ("b".into(), Tile::Scalar(ColumnValue::ints(vec![3, 4]))),
         ]);
         let result = Tile::cartesian_product(data);
         assert_eq!(
@@ -1524,11 +1408,11 @@ mod tests {
             Tile::record(HashMap::from([
                 (
                     "a".into(),
-                    Tile::Scalar(ColumnValue::Ints(vec![1, 1, 2, 2]))
+                    Tile::Scalar(ColumnValue::ints(vec![1, 1, 2, 2]))
                 ),
                 (
                     "b".into(),
-                    Tile::Scalar(ColumnValue::Ints(vec![3, 4, 3, 4]))
+                    Tile::Scalar(ColumnValue::ints(vec![3, 4, 3, 4]))
                 ),
             ]))
         );
@@ -1614,7 +1498,7 @@ mod tests {
                 }
                 (
                     FieldKey::Index(t),
-                    UnionArm::new(arm_rows, Tile::Scalar(ColumnValue::Ints(values))),
+                    UnionArm::new(arm_rows, Tile::Scalar(ColumnValue::ints(values))),
                 )
             })
             .collect();
@@ -1637,7 +1521,7 @@ mod tests {
                 panic!("expected Ints payloads");
             };
             for (row, slot) in arm.row_slots() {
-                out.push((row, *t, vs[slot]));
+                out.push((row, *t, vs.as_small().unwrap()[slot]));
             }
         }
         out.sort_by_key(|(row, _, _)| *row);
@@ -1723,7 +1607,7 @@ mod tests {
         let mut a = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
-                UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                UnionArm::new(vec![0, 2], Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
             ),
             (
                 abort.clone(),
@@ -1734,7 +1618,7 @@ mod tests {
         let b = Tile::Union(TagMap::from_arms(vec![
             (
                 commit.clone(),
-                UnionArm::new(vec![1], Tile::Scalar(ColumnValue::Ints(vec![3]))),
+                UnionArm::new(vec![1], Tile::Scalar(ColumnValue::ints(vec![3]))),
             ),
             (
                 abort.clone(),
@@ -1752,7 +1636,7 @@ mod tests {
         assert_eq!(arms.get(&abort).unwrap().rows(), [1, 3]);
         assert_eq!(
             *arms.get(&commit).unwrap().values(),
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))
         );
         assert_eq!(
             *arms.get(&abort).unwrap().values(),
@@ -1792,11 +1676,11 @@ mod tests {
         let b_tag = FieldKey::Name("b".into());
         let mut a = Tile::Union(TagMap::from_arms(vec![(
             a_tag.clone(),
-            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::ints(vec![1]))),
         )]));
         let b = Tile::Union(TagMap::from_arms(vec![(
             b_tag.clone(),
-            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![2]))),
+            UnionArm::new(vec![0], Tile::Scalar(ColumnValue::ints(vec![2]))),
         )]));
         a.append_column(b);
         a.debug_assert_union_invariants();
@@ -1839,24 +1723,46 @@ mod tests {
     /// a like-for-like column concatenation rather than a mismatched-variant panic.
     #[test]
     fn union_arm_empty_like_keeps_payload_shape() {
-        let arm = UnionArm::new(vec![0], Tile::Scalar(ColumnValue::Ints(vec![7])));
+        let arm = UnionArm::new(vec![0], Tile::Scalar(ColumnValue::ints(vec![7])));
         let empty = arm.empty_like();
         assert!(empty.is_empty());
-        assert_eq!(*empty.values(), Tile::Scalar(ColumnValue::Ints(Vec::new())));
+        assert_eq!(*empty.values(), Tile::Scalar(ColumnValue::ints(Vec::new())));
         // The shape matching is the point: appending into it must not panic.
         let mut acc = empty.values().clone();
-        acc.append_column(Tile::Scalar(ColumnValue::Ints(vec![7])));
-        assert_eq!(acc, Tile::Scalar(ColumnValue::Ints(vec![7])));
+        acc.append_column(Tile::Scalar(ColumnValue::ints(vec![7])));
+        assert_eq!(acc, Tile::Scalar(ColumnValue::ints(vec![7])));
     }
 
-    /// A `BigInts` column equals the column of machine integers holding the same values, so
-    /// which form holds a column is not observable.
+    #[test]
+    fn integer_map_transform_hashes_keys_by_value_across_representations() {
+        let big = Int::from(1_u64 << 63);
+        let mut small_keys = Tile::from_ints(vec![7, 7]);
+        let mixed_keys = Tile::Scalar(ColumnValue::from_int_values(vec![
+            big.clone(),
+            Int::from(7),
+        ]));
+        assert_eq!(
+            small_keys.transform_by_map(mixed_keys, Tile::from_ints(vec![100, 20])),
+            Tile::from_ints(vec![20, 20]),
+        );
+        assert!(small_keys.is_empty());
+
+        let mut exact_keys = Tile::Scalar(ColumnValue::from_int_values(vec![Int::from(7), big]));
+        exact_keys.retain(&[true, false]);
+        assert_eq!(
+            exact_keys.transform_by_map(Tile::from_ints(vec![7]), Tile::from_ints(vec![20])),
+            Tile::from_ints(vec![20]),
+        );
+    }
+
+    /// Equal integer columns can use different storage.
     #[test]
     fn an_int_column_equals_its_big_ints_form() {
         let small = Tile::from_ints(vec![1, -2, i64::MAX]);
         let mut big = small.clone();
-        big.big_ints_mut();
-        assert!(matches!(big, Tile::Scalar(ColumnValue::BigInts(_))));
+        big.extend_ints([Int::from(1_u64 << 63)]);
+        big.retain(&[true, true, true, false]);
+        assert!(matches!(&big, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none()));
         assert_eq!(small, big);
         assert_eq!(big, small);
         assert_ne!(small, Tile::from_ints(vec![1, -2, i64::MIN]));
@@ -1865,14 +1771,16 @@ mod tests {
         assert_ne!(small, longer);
     }
 
-    /// `extend_ints` keeps machine integers while they fit, and converts the column to `BigInts`
-    /// at the first that does not; appending a `BigInts` column converts the column appended to.
+    /// `extend_ints` keeps machine integers while they fit, and converts the column to exact storage
+    /// at the first that does not; appending a exact integer column converts the column appended to.
     #[test]
     fn int_columns_hold_big_ints_from_the_first_integer_outside_i64() {
         let past_max = Int::from(1_u64 << 63);
         let mut column = Tile::from_ints(vec![]);
         column.extend_ints([Int::small(4), Int::small(5)]);
-        assert!(matches!(&column, Tile::Scalar(ColumnValue::Ints(v)) if *v == [4, 5]));
+        assert!(
+            matches!(&column, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small() == Some(&[4, 5]))
+        );
         column.extend_ints([past_max.clone(), Int::small(6)]);
         let want = vec![
             Int::small(4),
@@ -1880,11 +1788,15 @@ mod tests {
             past_max.clone(),
             Int::small(6),
         ];
-        assert!(matches!(&column, Tile::Scalar(ColumnValue::BigInts(v)) if *v == want));
-        let mut appended = Tile::from_ints(vec![1]);
-        appended.append_column(Tile::Scalar(ColumnValue::BigInts(vec![past_max.clone()])));
         assert!(
-            matches!(&appended, Tile::Scalar(ColumnValue::BigInts(v)) if *v == [Int::ONE, past_max.clone()]),
+            matches!(&column, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq(want))
+        );
+        let mut appended = Tile::from_ints(vec![1]);
+        appended.append_column(Tile::Scalar(ColumnValue::from_int_values(vec![
+            past_max.clone(),
+        ])));
+        assert!(
+            matches!(&appended, Tile::Scalar(ColumnValue::Ints(v)) if v.as_small().is_none() && v.iter().eq([Int::ONE, past_max.clone()])),
             "{appended:?}"
         );
         assert_eq!(appended.index_at(1), Value::Int(past_max));

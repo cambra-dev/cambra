@@ -9214,7 +9214,7 @@ mod tests {
         assert!(name_ticks.is_empty(), "nothing wrote `name` after its seed");
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
         assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
-        assert_eq!(*count_values, Tile::Scalar(ColumnValue::Ints(vec![1])));
+        assert_eq!(*count_values, Tile::Scalar(ColumnValue::ints(vec![1])));
         let Tile::Store { seed, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
         };
@@ -9225,7 +9225,7 @@ mod tests {
             seeds["name"],
             Tile::Scalar(ColumnValue::Strings(vec!["a".into()]))
         );
-        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::Ints(vec![0])));
+        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::ints(vec![0])));
     }
 
     /// Position-driven induction: `x := 0; for i in [1,2,3,4]: if i > 2: x += i`.
@@ -12650,7 +12650,7 @@ mod tests {
             None
         );
         assert_eq!(
-            store_frontier(&Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            store_frontier(&Tile::Scalar(ColumnValue::ints(vec![1]))),
             None
         );
     }
@@ -13693,7 +13693,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -13729,7 +13729,7 @@ mod tests {
                         Tile::grouped(
                             vec![0, 1],
                             Tile::from_uints(vec![0, 0]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                             Predicate::True,
                             BitSet::new(),
                         ),

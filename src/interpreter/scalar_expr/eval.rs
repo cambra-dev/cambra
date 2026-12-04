@@ -490,7 +490,12 @@ mod tests {
             let Tile::Scalar(ColumnValue::Ints(xs)) = ramp(n) else {
                 unreachable!()
             };
-            let want: Vec<bool> = xs.iter().map(|x| *x > 500 && *x < 1500).collect();
+            let want: Vec<bool> = xs
+                .as_small()
+                .unwrap()
+                .iter()
+                .map(|&x| x > 500 && x < 1500)
+                .collect();
             assert_eq!(
                 bools(fused.program.eval(&Tile::Scalar(ColumnValue::Ints(xs)))),
                 want,
@@ -506,7 +511,7 @@ mod tests {
         let tile = Tile::record(
             [(
                 "customer".into(),
-                Tile::record([("key".into(), Tile::Scalar(ColumnValue::Ints(keys)))].into()),
+                Tile::record([("key".into(), Tile::Scalar(ColumnValue::ints(keys)))].into()),
             )]
             .into(),
         );
@@ -515,7 +520,7 @@ mod tests {
         else {
             panic!("expected integer field")
         };
-        assert_eq!(storage, values.as_ptr());
+        assert_eq!(storage, values.as_small().unwrap().as_ptr());
     }
 
     #[test]
@@ -563,7 +568,7 @@ mod tests {
         let fused = fuse(&chain, &record).unwrap();
         let n = 2 * BLOCK_ROWS + 5;
         let column =
-            |f: fn(i64) -> i64| Tile::Scalar(ColumnValue::Ints((0..n as i64).map(f).collect()));
+            |f: fn(i64) -> i64| Tile::Scalar(ColumnValue::ints((0..n as i64).map(f).collect()));
         let input = Tile::record(
             [
                 (tuple_field(0), column(|i| i)),
@@ -596,7 +601,7 @@ mod tests {
     fn a_node_reuses_its_buffer_across_blocks() {
         let pointer = |column: &Tile| -> *const u8 {
             match column {
-                Tile::Scalar(ColumnValue::Ints(v)) => v.as_ptr().cast(),
+                Tile::Scalar(ColumnValue::Ints(v)) => v.as_small().unwrap().as_ptr().cast(),
                 Tile::Scalar(ColumnValue::Bools(v)) => v.as_ptr().cast(),
                 other => panic!("a column holds {other:?}"),
             }

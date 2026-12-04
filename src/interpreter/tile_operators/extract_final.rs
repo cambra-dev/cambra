@@ -574,7 +574,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
                 Tile::from_uints(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                 Predicate::False,
                 bit_set::BitSet::new(),
             )
@@ -684,7 +684,7 @@ mod tests {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             if self.ready.get() {
-                Tile::Scalar(ColumnValue::Ints(vec![42]))
+                Tile::Scalar(ColumnValue::ints(vec![42]))
             } else {
                 self.tiling().empty_tile()
             }
@@ -699,7 +699,7 @@ mod tests {
                 Tiling::cells(Extent::Base(BaseType::Int)),
             ),
             domain: Tile::from_uints(keys),
-            codomain_tile: Tile::Scalar(ColumnValue::Ints(values)),
+            codomain_tile: Tile::Scalar(ColumnValue::ints(values)),
         }
     }
 
@@ -785,7 +785,7 @@ mod tests {
     impl TileProducer for RecordSourceProducer {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            let int = |v: i64| Tile::Scalar(ColumnValue::Ints(vec![v]));
+            let int = |v: i64| Tile::Scalar(ColumnValue::ints(vec![v]));
             Tile::data_function(
                 Tile::from_uints(vec![0]),
                 Box::new(Tile::record(
@@ -814,7 +814,7 @@ mod tests {
             };
             assert_eq!(
                 fields["a"],
-                Tile::Scalar(ColumnValue::Ints(vec![1])),
+                Tile::Scalar(ColumnValue::ints(vec![1])),
                 "{read}"
             );
             assert!(fields["b"].is_empty(), "{read} answers b: {answer:?}");
@@ -910,7 +910,7 @@ mod tests {
             let whole = output.universal_guard();
             assert_eq!(
                 extract.get(whole.clone()),
-                Tile::Scalar(ColumnValue::Ints(vec![0]))
+                Tile::Scalar(ColumnValue::ints(vec![0]))
             );
             extract.release(whole.clone());
             resume.send(()).unwrap();
@@ -1083,7 +1083,7 @@ mod projection_tests {
         let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
         );
@@ -1104,7 +1104,7 @@ mod projection_tests {
         let whole = last.source.tiling().universal_guard();
         last.consume_in_pipeline(InputId::ONLY, whole);
         let tile = last.read_in_pipeline(last.tiling().universal_guard());
-        assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![30])));
+        assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![30])));
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
             1
@@ -1159,7 +1159,7 @@ mod consuming_tests {
 
     fn default_of(value: i64) -> Option<Box<dyn TileProducer>> {
         Some(Box::new(TestTileProducer::new(
-            Tile::Scalar(ColumnValue::Ints(vec![value])),
+            Tile::Scalar(ColumnValue::ints(vec![value])),
             int(),
         )))
     }
@@ -1174,7 +1174,7 @@ mod consuming_tests {
 
     fn scalar_of(tile: &Tile) -> Option<i64> {
         match tile {
-            Tile::Scalar(ColumnValue::Ints(values)) => values.first().copied(),
+            Tile::Scalar(ColumnValue::Ints(values)) => values.as_small().unwrap().first().copied(),
             other if other.is_empty() => None,
             other => panic!("an integer, got {other:?}"),
         }
@@ -1342,7 +1342,7 @@ mod consuming_tests {
     #[test]
     fn an_unconverged_default_is_read_again_by_the_next_consume() {
         let source = source([]);
-        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let mut extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
@@ -1354,7 +1354,7 @@ mod consuming_tests {
         );
 
         *cell.write().unwrap_or_else(PoisonError::into_inner) =
-            Tile::Scalar(ColumnValue::Ints(vec![7]));
+            Tile::Scalar(ColumnValue::ints(vec![7]));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(7));
         assert_eq!(extract.final_guard(), int().universal_guard());
@@ -1366,7 +1366,7 @@ mod consuming_tests {
     #[should_panic(expected = "finishes after it extracted its value")]
     fn finish_with_an_unconverged_default_panics() {
         let source = source([]);
-        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let extract = final_over(&source, Some(Box::new(default)));
         extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
