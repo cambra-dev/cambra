@@ -215,16 +215,16 @@ pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<Strin
         use crate::ccl::capabilities::{Capability, Effect};
         use crate::ccl::infer::solver::traits::Trait;
         match item {
-            Capability::Causes(e) => matches!(e, Effect::WriteTxn(_) | Effect::RunTransaction),
+            Capability::Causes(e) => matches!(e, Effect::WriteCell(_) | Effect::RunTransaction),
             Capability::Requires(r) => {
                 let t = &r.requirement().trait_;
-                *t == Trait::transaction() || *t == Trait::read_txn()
+                *t == Trait::transaction() || *t == Trait::read_cell()
             }
             Capability::Every(top) => matches!(
                 top.family,
                 Some(
-                    crate::ccl::capabilities::Family::WriteTxn
-                        | crate::ccl::capabilities::Family::ReadTxn
+                    crate::ccl::capabilities::Family::WriteCell
+                        | crate::ccl::capabilities::Family::ReadCell
                 )
             ),
             Capability::Param(_) => false,
@@ -3584,7 +3584,7 @@ fn declaration_order(expr: &Expr, root_cells: &HashSet<Name>) -> Vec<Name> {
 /// The keys a block reads and writes: each of `root_cells` whose read or write `footprint`,
 /// the block's capabilities, states (`docs/chl-spec.md`, "Discharging requirements and effects"),
 /// each in name order until `run` orders them as declared. A top in it holds every key it holds
-/// of its family, `WriteTxn(*)` every key and `WriteTxn(inv::*)` each of `inv`'s.
+/// of its family, `WriteCell(*)` every key and `WriteCell(inv::*)` each of `inv`'s.
 ///
 /// A key the block writes joins the read set where the block reads it, which its type may not
 /// state: a read after its own write within the block, or a keyed write `m[k] := v`, desugared
@@ -3612,7 +3612,7 @@ fn block_keys(
         .filter(|k| {
             set.states(
                 &mut Closed::default(),
-                &Capability::Causes(Effect::WriteTxn((**k).clone())),
+                &Capability::Causes(Effect::WriteCell((**k).clone())),
             )
         })
         .map(|k| (*k).clone())
@@ -3623,7 +3623,7 @@ fn block_keys(
         .filter(|k| {
             set.states(
                 &mut Closed::default(),
-                &Capability::Requires(Requirement::read_txn((**k).clone())),
+                &Capability::Requires(Requirement::read_cell((**k).clone())),
             ) || (writes.contains(k) && read_by_block.contains(**k))
         })
         .map(|k| (*k).clone())
@@ -5092,7 +5092,7 @@ mod tests {
         };
         let read = tvar(&pool, int.clone()).doing_of_its_own(&own(
             crate::ccl::capabilities::CapabilitySet {
-                requires: [crate::ccl::capabilities::Requirement::read_txn(
+                requires: [crate::ccl::capabilities::Requirement::read_cell(
                     pool.clone(),
                 )]
                 .into(),
@@ -5108,7 +5108,7 @@ mod tests {
         sub.ty = int.clone();
         let mut write = Expr::mut_write(pool.clone(), Occurrence::mint(), sub).doing_of_its_own(
             &own(crate::ccl::capabilities::CapabilitySet {
-                causes: [crate::ccl::capabilities::Effect::WriteTxn(pool.clone())].into(),
+                causes: [crate::ccl::capabilities::Effect::WriteCell(pool.clone())].into(),
                 ..Default::default()
             }),
         );

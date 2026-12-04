@@ -400,8 +400,8 @@ impl Requirement {
 
     /// The history of the root cell `x` binds, which the run supplies and a read
     /// of it reads.
-    pub fn read_txn(x: Name) -> Requirement {
-        Requirement::of(Trait::read_txn(), vec![x])
+    pub fn read_cell(x: Name) -> Requirement {
+        Requirement::of(Trait::read_cell(), vec![x])
     }
 
     /// A position in the history of the induction variable `x` binds, which a read of it stands
@@ -459,7 +459,7 @@ pub enum Effect {
     Write(Name),
     /// A write to the root cell the name binds, which belongs to the run, so no
     /// scope discharges it (`docs/chl-spec.md`, "Discharging requirements and effects").
-    WriteTxn(Name),
+    WriteCell(Name),
     /// A contribution to the feed the name binds.
     Append(Name),
     /// A `with begin():` block's commit.
@@ -712,11 +712,11 @@ impl Hash for Raised {
 
 impl Effect {
     /// The variable this names, if it names one.
-    /// The variable this names: `x` in `Write(x)`, `WriteTxn(x)`, `Append(x)`, `Read(x)` and
-    /// `ReadTxn(x)`.
+    /// The variable this names: `x` in `Write(x)`, `WriteCell(x)`, `Append(x)`, `Read(x)` and
+    /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
-            Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) | Effect::Append(x) => Some(x),
             Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => None,
         }
     }
@@ -725,7 +725,7 @@ impl Effect {
     fn naming(&self, to: Name) -> Effect {
         match self {
             Effect::Write(_) => Effect::Write(to),
-            Effect::WriteTxn(_) => Effect::WriteTxn(to),
+            Effect::WriteCell(_) => Effect::WriteCell(to),
             Effect::Append(_) => Effect::Append(to),
             Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => {
                 unreachable!("an effect naming no variable is not renamed")
@@ -796,7 +796,7 @@ pub fn assert_monotone_in(vars: &mut dyn Vars, expr: &crate::ccl::Expr, after: &
             ..
         } => {
             own.causes.contains(&Effect::Write(name.clone()))
-                || own.causes.contains(&Effect::WriteTxn(name.clone()))
+                || own.causes.contains(&Effect::WriteCell(name.clone()))
         }
         N::Feed { name, .. } | N::Define { name, .. } => {
             own.causes.contains(&Effect::Append(name.clone()))
@@ -1390,10 +1390,10 @@ pub enum Family {
     Read,
     /// `Write(x)` for every induction variable `x`.
     Write,
-    /// `ReadTxn(x)` for every root cell `x`.
-    ReadTxn,
-    /// `WriteTxn(x)` for every root cell `x`.
-    WriteTxn,
+    /// `ReadCell(x)` for every root cell `x`.
+    ReadCell,
+    /// `WriteCell(x)` for every root cell `x`.
+    WriteCell,
     /// `Append(f)` for every feed `f`.
     Append,
     /// `Raise(T)` for every type `T`.
@@ -1403,7 +1403,7 @@ pub enum Family {
 impl Family {
     /// Whether this family's capabilities are effects rather than requirements.
     pub fn of_causes(self) -> bool {
-        !matches!(self, Family::Read | Family::ReadTxn)
+        !matches!(self, Family::Read | Family::ReadCell)
     }
 
     /// This family's top, `Write(*)`.
@@ -1416,10 +1416,10 @@ impl Family {
         }
     }
 
-    /// This family's top over the state of one run, `WriteTxn(inv::*)`.
+    /// This family's top over the state of one run, `WriteCell(inv::*)`.
     pub fn owned_top(self, owner: Owner) -> Every {
         debug_assert!(
-            matches!(self, Family::ReadTxn | Family::WriteTxn),
+            matches!(self, Family::ReadCell | Family::WriteCell),
             "only a transactional family's top is a run's"
         );
         Every {
@@ -1432,11 +1432,11 @@ impl Family {
     fn has(self, item: &Capability) -> bool {
         match (self, item) {
             (Family::Read, Capability::Requires(r)) => r.requirement().trait_ == Trait::read(),
-            (Family::ReadTxn, Capability::Requires(r)) => {
-                r.requirement().trait_ == Trait::read_txn()
+            (Family::ReadCell, Capability::Requires(r)) => {
+                r.requirement().trait_ == Trait::read_cell()
             }
             (Family::Write, Capability::Causes(Effect::Write(_)))
-            | (Family::WriteTxn, Capability::Causes(Effect::WriteTxn(_)))
+            | (Family::WriteCell, Capability::Causes(Effect::WriteCell(_)))
             | (Family::Append, Capability::Causes(Effect::Append(_)))
             | (Family::Raise, Capability::Causes(Effect::Raise(_))) => true,
             _ => false,
@@ -1450,8 +1450,8 @@ impl Family {
         match self {
             Family::Read => "Read",
             Family::Write => "Write",
-            Family::ReadTxn => "ReadTxn",
-            Family::WriteTxn => "WriteTxn",
+            Family::ReadCell => "ReadCell",
+            Family::WriteCell => "WriteCell",
             Family::Append => "Append",
             Family::Raise => "Raise",
         }
@@ -1464,8 +1464,8 @@ impl fmt::Display for Family {
     }
 }
 
-/// The run whose transactional state a top of `ReadTxn` or `WriteTxn` holds, `inv` in
-/// `WriteTxn(inv::*)`: every root cell of the run and of the runs it declares
+/// The run whose transactional state a top of `ReadCell` or `WriteCell` holds, `inv` in
+/// `WriteCell(inv::*)`: every root cell of the run and of the runs it declares
 /// (`docs/chl-spec.md`, "Writing requirements and effects").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
@@ -1520,7 +1520,7 @@ pub struct Every {
     pub of_causes: bool,
     /// The family it holds, or `None` for every capability of its direction.
     pub family: Option<Family>,
-    /// The run whose variables it holds, `inv` in `WriteTxn(inv::*)`, or `None` for every
+    /// The run whose variables it holds, `inv` in `WriteCell(inv::*)`, or `None` for every
     /// variable's.
     pub owner: Option<Owner>,
     /// What it holds less: each a capability of its own, or a top of a family within it.
@@ -1538,7 +1538,7 @@ impl Every {
         }
     }
 
-    /// How a clause writes this, less its `except`: `Effect`, `Write(*)` or `WriteTxn(inv::*)`.
+    /// How a clause writes this, less its `except`: `Effect`, `Write(*)` or `WriteCell(inv::*)`.
     fn head(&self) -> String {
         match (self.family, &self.owner) {
             (Some(family), Some(owner)) => format!("{}({owner}::*)", family.name()),
@@ -2012,7 +2012,7 @@ impl Capability {
 
     /// Whether this may write a mutable variable or contribute to a feed.
     pub fn may_act_on_a_place(&self, vars: &mut dyn Vars) -> bool {
-        [Family::Write, Family::WriteTxn, Family::Append]
+        [Family::Write, Family::WriteCell, Family::Append]
             .into_iter()
             .any(|family| self.may_include(vars, &Capability::Every(family.top())))
     }
@@ -3375,7 +3375,7 @@ impl Effect {
     pub(crate) fn rendered(&self, vars: &mut dyn Vars) -> String {
         match self {
             Effect::Write(x) => format!("Write({x})"),
-            Effect::WriteTxn(x) => format!("WriteTxn({x})"),
+            Effect::WriteCell(x) => format!("WriteCell({x})"),
             Effect::Append(x) => format!("Append({x})"),
             Effect::RunTransaction => "RunTransaction".to_string(),
             Effect::AffectWorld => "AffectWorld".to_string(),
@@ -3411,12 +3411,12 @@ impl Capability {
         }
     }
 
-    /// The variable this names: `x` in `Write(x)`, `WriteTxn(x)`, `Append(x)`, `Read(x)` and
-    /// `ReadTxn(x)`.
+    /// The variable this names: `x` in `Write(x)`, `WriteCell(x)`, `Append(x)`, `Read(x)` and
+    /// `ReadCell(x)`.
     pub fn variable(&self) -> Option<&Name> {
         match self {
             Capability::Requires(r) => r.requirement().terms.first(),
-            Capability::Causes(Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x)) => {
+            Capability::Causes(Effect::Write(x) | Effect::WriteCell(x) | Effect::Append(x)) => {
                 Some(x)
             }
             Capability::Causes(Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_))
@@ -3447,7 +3447,7 @@ impl CapabilitySet {
             .iter()
             .filter_map(|r| r.requirement().terms.first())
             .chain(self.causes.iter().filter_map(|e| match e {
-                Effect::Write(x) | Effect::WriteTxn(x) | Effect::Append(x) => Some(x),
+                Effect::Write(x) | Effect::WriteCell(x) | Effect::Append(x) => Some(x),
                 Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => None,
             }))
     }
@@ -3490,7 +3490,7 @@ impl Written {
             .iter()
             .map(|e| match e {
                 Effect::Write(x) => Effect::Write(f(x)),
-                Effect::WriteTxn(x) => Effect::WriteTxn(f(x)),
+                Effect::WriteCell(x) => Effect::WriteCell(f(x)),
                 Effect::Append(x) => Effect::Append(f(x)),
                 Effect::RunTransaction | Effect::AffectWorld | Effect::Raise(_) => e.clone(),
             })
@@ -3515,7 +3515,7 @@ impl Written {
     fn map_except_names(mut self, mut f: impl FnMut(&Name) -> Name) -> Written {
         let mut item = |item: &Capability| match item {
             Capability::Causes(Effect::Write(x)) => Capability::Causes(Effect::Write(f(x))),
-            Capability::Causes(Effect::WriteTxn(x)) => Capability::Causes(Effect::WriteTxn(f(x))),
+            Capability::Causes(Effect::WriteCell(x)) => Capability::Causes(Effect::WriteCell(f(x))),
             Capability::Causes(Effect::Append(x)) => Capability::Causes(Effect::Append(f(x))),
             Capability::Requires(r) => Capability::Requires(r.map_terms(&mut f)),
             item => item.clone(),
@@ -3679,7 +3679,7 @@ pub fn clauses(
     out
 }
 
-/// `ty` with each owner of a top its written clauses hold, `inv` in `WriteTxn(inv::*)`,
+/// `ty` with each owner of a top its written clauses hold, `inv` in `WriteCell(inv::*)`,
 /// replaced by what `f` gives for it, where it gives one: a Module type's `Module::*` by the
 /// parameter it types, and a qualifier by the run it reaches once a run of its module is
 /// created.
@@ -3719,8 +3719,8 @@ pub fn replace_owners(ty: &mut crate::ccl::Type, f: &impl Fn(&Owner) -> Option<O
     ty.walk_children_mut(|child| replace_owners(child, f));
 }
 
-/// `ty` as a module's interface writes it, with its own state as `Module::*`: each `ReadTxn(x)`
-/// and `WriteTxn(x)` whose `x` is `own`, a variable no other module can name, and each top over
+/// `ty` as a module's interface writes it, with its own state as `Module::*`: each `ReadCell(x)`
+/// and `WriteCell(x)` whose `x` is `own`, a variable no other module can name, and each top over
 /// a run the module declares, which no other module can name either
 /// (`docs/chl-spec.md`, "9.14 Checking a module on its own").
 pub fn own_state_as_module(
@@ -3731,8 +3731,8 @@ pub fn own_state_as_module(
     if let crate::ccl::Type::Fun { capabilities, .. } = ty {
         let set = capabilities.set_in(vars);
         let hidden = |item: &Capability| match item {
-            Capability::Causes(Effect::WriteTxn(x)) => own(x),
-            Capability::Requires(r) if r.requirement().trait_ == Trait::read_txn() => {
+            Capability::Causes(Effect::WriteCell(x)) => own(x),
+            Capability::Requires(r) if r.requirement().trait_ == Trait::read_cell() => {
                 r.requirement().terms.first().is_some_and(own)
             }
             Capability::Every(top) => matches!(top.owner, Some(Owner::Home(Home::Run(_)))),
@@ -3758,9 +3758,9 @@ pub fn own_state_as_module(
                     }
                     item if hidden(&item) => {
                         let family = if item.of_causes() {
-                            Family::WriteTxn
+                            Family::WriteCell
                         } else {
-                            Family::ReadTxn
+                            Family::ReadCell
                         };
                         out.add_every_in(vars, family.owned_top(Owner::Module));
                     }
@@ -4485,7 +4485,7 @@ mod tests {
         assert!(!context.holds(solver, &write("x")));
     }
 
-    /// A run's top, `WriteTxn(h::*)`, holds a write to each root cell of the run
+    /// A run's top, `WriteCell(h::*)`, holds a write to each root cell of the run
     /// and of the runs it declares, and no other: the global top holds it, and two runs' tops
     /// meet only where one run is within the other.
     #[test]
@@ -4498,31 +4498,31 @@ mod tests {
         let var = |path: &[&str]| {
             Name::fresh_in("stock", Some(std::sync::Arc::new(Home::Run(run(path)))))
         };
-        let write = |x: Name| Capability::Causes(Effect::WriteTxn(x));
-        let of = |path: &[&str]| Family::WriteTxn.owned_top(Owner::Home(Home::Run(run(path))));
+        let write = |x: Name| Capability::Causes(Effect::WriteCell(x));
+        let of = |path: &[&str]| Family::WriteCell.owned_top(Owner::Home(Home::Run(run(path))));
         assert!(of(&["h"]).holds(solver, &write(var(&["h"]))));
         assert!(of(&["h"]).holds(solver, &write(var(&["h", "inv"]))));
         assert!(!of(&["h"]).holds(solver, &write(var(&["l"]))));
         assert!(!of(&["h", "inv"]).holds(solver, &write(var(&["h"]))));
         assert!(!of(&["h"]).holds(solver, &write(Name::from("stock"))));
         assert!(
-            Family::WriteTxn
+            Family::WriteCell
                 .top()
                 .holds(solver, &Capability::Every(of(&["h"])))
         );
-        assert!(!of(&["h"]).holds(solver, &top(Family::WriteTxn)));
+        assert!(!of(&["h"]).holds(solver, &top(Family::WriteCell)));
         assert!(of(&["h"]).holds(solver, &Capability::Every(of(&["h", "inv"]))));
         assert_eq!(
             of(&["h"]).meet(solver, &of(&["h", "inv"])),
             Some(of(&["h", "inv"]))
         );
         assert_eq!(of(&["h"]).meet(solver, &of(&["l"])), None);
-        let abstract_ = Family::WriteTxn.owned_top(Owner::Qualifier("p".into()));
+        let abstract_ = Family::WriteCell.owned_top(Owner::Qualifier("p".into()));
         assert!(!abstract_.holds(solver, &write(var(&["h"]))));
         assert!(abstract_.holds(solver, &Capability::Every(abstract_.clone())));
         assert_eq!(
             Capability::Every(of(&["h", "inv"])).to_string(),
-            "WriteTxn(h::inv::*)"
+            "WriteCell(h::inv::*)"
         );
     }
 

@@ -1636,7 +1636,7 @@ impl std::fmt::Debug for InferError {
             InferError::ClauseNamesNoVariable { item, .. } => write!(
                 f,
                 "`{item}` names no variable in scope of the kind it takes: `Write` and `Read` \
-                 take an induction variable, `WriteTxn` and `ReadTxn` a transactional one, and \
+                 take an induction variable, `WriteCell` and `ReadCell` a transactional one, and \
                  `Append` a feed"
             ),
             InferError::EmptyTransaction => write!(
@@ -4358,7 +4358,7 @@ fn written(accesses: &[&crate::ccl::capabilities::Capabilities]) -> Vec<Name> {
         .iter()
         .flat_map(|c| c.set().causes)
         .filter_map(|effect| match effect {
-            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) => Some(x),
             _ => None,
         })
         .collect()
@@ -4393,7 +4393,7 @@ mod tests {
         let unit = || Expr::lit(Lit::Unit).with_ty(Type::Base(BaseType::Unit));
         let history = Type::history(Type::Txn, int.clone(), HistoryKind::Overwrite);
         let mut effects = CapabilitySet::default();
-        effects.causes.insert(Effect::WriteTxn(counter.clone()));
+        effects.causes.insert(Effect::WriteCell(counter.clone()));
         let mut callback = Expr::lambda(
             Name::fresh("amount"),
             Occurrence::mint(),

@@ -21,7 +21,7 @@ for amount in [100, 250]:
 # writes `balance`, so it requires `Transaction` and runs inside its caller's block. The interface
 # `cambra check ledger.cambra` prints states its contract, with the module's private state written
 # `Module::*`:
-#   pub refund: Int => Int requires Transaction, ReadTxn(Module::*) causes WriteTxn(Module::*)
+#   pub refund: Int => Int requires Transaction, ReadCell(Module::*) causes WriteCell(Module::*)
 pub def refund(n: Int):
     balance -= n
     n

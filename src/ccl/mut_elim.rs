@@ -226,7 +226,7 @@ fn writes(e: &Expr) -> bool {
         matches!(
             c,
             crate::ccl::capabilities::Effect::Write(_)
-                | crate::ccl::capabilities::Effect::WriteTxn(_)
+                | crate::ccl::capabilities::Effect::WriteCell(_)
         )
     })
 }

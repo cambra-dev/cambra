@@ -3359,7 +3359,7 @@ where
 }
 
 /// A clause item's argument: an expression, or a top's `*`, alone, `Write(*)`, or after the
-/// path of a run, `WriteTxn(inv::*)` (`docs/chl-spec.md`, "Writing requirements and effects").
+/// path of a run, `WriteCell(inv::*)` (`docs/chl-spec.md`, "Writing requirements and effects").
 /// The `*` is a name, `Expr::Name("*")` or an `Expr::Qualified` one, which lowering reads.
 fn clause_arg<'src, I, E>(expr: E) -> BoxedParser<'src, I, Spanned<Expr>>
 where
