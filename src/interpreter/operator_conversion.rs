@@ -2188,6 +2188,11 @@ fn convert_impl_inner(
     // `provenance::converting`.
     let _scope = crate::ccl::provenance::converting(expr.node_id());
     trace!("Converting {}", symbolic(expr));
+    if input.is_none()
+        && let Some(fused) = fused_root(expr, ctx)?
+    {
+        return Ok(fused);
+    }
     // A nested store's read, `__hist ≫ .k`: a morphism of the enclosing position, one inner
     // history per row, which is the shape the store's read produces. Its steps take that
     // history's values, as the steps after a top-level store's read do.
@@ -5982,6 +5987,8 @@ fn convert_chain(
             // The map replaces the chain up to its last element, whose result it
             // yields, so that element is the expression it belongs to.
             let last = &rest[fused.consumed - 1];
+            let _scope = crate::ccl::provenance::converting(last.node_id());
+            let input = with_outside_values(input, &fused.outside, ctx)?;
             debug_assert!(
                 last.ty
                     .codomain()
@@ -5992,7 +5999,6 @@ fn convert_chain(
                 symbolic(last),
                 last.ty
             );
-            let _scope = crate::ccl::provenance::converting(last.node_id());
             result = Some(apply_scalar_expr(
                 input,
                 fused.program,
@@ -6012,6 +6018,60 @@ fn convert_chain(
     }
     ctx.narrowed -= narrowed_here;
     Ok(result.expect("a chain with no input has an element"))
+}
+
+/// `input` with each row paired with the values computed outside a fused chain that its program
+/// reads, as the record `{_0: row, _1: {o0: 𝑒₀, …}}` ([`scalar_expr::Fused::outside`]). Each
+/// value is converted as a `const`'s argument is, with no input, and the pairing repeats it at
+/// every row, as `(𝑓, 𝑒 ▷ const) ▷ zip` does. A program that reads none keeps `input`.
+fn with_outside_values(
+    input: Arc<dyn TileOperator>,
+    outside: &[Expr],
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    if outside.is_empty() {
+        return Ok(input);
+    }
+    Ok(Arc::new(MapResultToConst::new_at(
+        input,
+        outside_values(outside, ctx)?,
+        MapResultToConstMode::ZipRight,
+        ctx.level(),
+    )))
+}
+
+/// The record `{o0: 𝑒₀, …}` of the values computed outside a fused program that it reads, each
+/// converted with no input, as a `const`'s argument is.
+fn outside_values(
+    outside: &[Expr],
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let values = outside
+        .iter()
+        .enumerate()
+        .map(|(k, e)| Ok((SmolStr::new(format!("o{k}")), convert_impl(e, None, ctx)?)))
+        .collect::<Result<Vec<_>, ConversionError>>()?;
+    Ok(Arc::new(MakeRecord::new_named(values)))
+}
+
+/// `expr`, converted with no input, as one [`ScalarProgram`] over the values computed outside it
+/// ([`scalar_expr::fuse_root`]), when it computes a scalar with two or more operations. The
+/// program maps the one row of the record of those values.
+fn fused_root(
+    expr: &Expr,
+    ctx: &mut OpConversionContext,
+) -> Result<Option<Arc<dyn TileOperator>>, ConversionError> {
+    let Some(fused) = scalar_expr::fuse_root(expr, &|ty| ctx.extent_of(ty).ok()) else {
+        return Ok(None);
+    };
+    let input = outside_values(&fused.outside, ctx)?;
+    Ok(Some(apply_scalar_expr(
+        input,
+        fused.program,
+        fused.domain,
+        fused.codomain,
+        ctx.level(),
+    )))
 }
 
 /// The pointwise prefix of `chain` that fuses into one [`ScalarProgram`] map over `input`, when

@@ -176,6 +176,42 @@ fn a_definiens_fuses_where_its_body_does_not() {
     assert_eq!(run_pipeline(code), make_int_list(&[2, 21, 31]));
 }
 
+/// A chain that reads values computed outside it, a variable bound outside the loop or an
+/// aggregate, fuses into one program that reads them as inputs; so does an expression with no
+/// input, such as a top-level value, over the values it reads. No operation is left as a map of
+/// its own.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::outside_variable(indoc! {"
+    total = sum([1, 2, 3])
+    sum([x * 100 - total for x in [1, 2, 3]])"}, 582)]
+#[case::outside_variable_in_a_filter(indoc! {"
+    total = sum([1, 2, 3])
+    sum([x for x in [1, 2, 3] if x * 10 > total])"}, 6)]
+#[case::outside_aggregate("sum([1 for d in [1, 2, 3] if sum([1, 2]) * d > 4])", 2)]
+#[case::two_outside_values(indoc! {"
+    a = sum([1, 2])
+    b = sum([3, 4])
+    sum([x * a + b for x in [1, 2]])"}, 23)]
+#[case::top_level(indoc! {"
+    xs = [x for x in [1, 2, 3] if x > 1]
+    c = sum([1 for x in xs])
+    sum(xs) - c * 2 + 1"}, 2)]
+#[case::top_level_condition(indoc! {"
+    e: Int = 3
+    1 if e >= 0 and e * 2 > 3 else 0"}, 1)]
+fn outside_values_fuse(#[case] code: &str, #[case] expected: i64) {
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {}))
+        .unwrap_or_render(&loaded);
+    let op_str = pretty_tile_operator(compiled.main().unwrap().op.as_ref());
+    assert!(
+        op_str.contains("Scalar(") && !op_str.contains("BinOp("),
+        "expected every operation in a fused program, got {op_str}"
+    );
+    check_scalar(code, Value::int(expected));
+}
+
 // ---------------------------------------------------------------------------
 // User-defined functions (scalar UDFs via lambda)
 //
