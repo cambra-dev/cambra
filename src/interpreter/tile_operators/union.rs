@@ -669,9 +669,15 @@ impl UnionProducer {
                 *domain_predicate = met;
             }
         }
-        let rows: Vec<_> = tiles
+        let arms: Vec<_> = tiles
             .iter()
-            .map(|tile| tile.rows_by_path(enclosing))
+            .map(|tile| {
+                (
+                    tile.values_at(self.level),
+                    tile.rows_by_path(enclosing),
+                    tile.completion_at(enclosing),
+                )
+            })
             .collect();
         let paths = standing.paths_at(enclosing);
         standing.per_group(self.tiling(), self.level, &mut |row| {
@@ -680,26 +686,23 @@ impl UnionProducer {
             // otherwise. The arms are disjoint slices of one collection, so its keys are an
             // absence the merge takes as none, and its statement is one the merged row's
             // has to meet.
-            let per_arm: Vec<Tile> = tiles
+            let path = &paths[row];
+            let per_arm: Vec<Tile> = arms
                 .iter()
-                .zip(&rows)
-                .map(|(tile, rows)| {
-                    if let Some(group) = rows
-                        .get(&paths[row])
-                        .and_then(|&at| tile.group_at(self.level, at))
-                    {
-                        return group.into_owned();
+                .map(|(groups, rows, complete)| {
+                    let parent_complete = complete.contains_path(path);
+                    if let Some(&at) = rows.get(path) {
+                        return groups.group_under(at, path, parent_complete);
                     }
                     let mut group = empty_group.clone();
                     if let Tile::DataFunction {
                         domain_predicate, ..
                     } = &mut group
                     {
-                        *domain_predicate =
-                            match tile.completion_at(enclosing).contains_path(&paths[row]) {
-                                true => Predicate::True,
-                                false => Predicate::False,
-                            };
+                        *domain_predicate = match parent_complete {
+                            true => Predicate::True,
+                            false => Predicate::False,
+                        };
                     }
                     group
                 })
@@ -2306,31 +2309,34 @@ mod tests {
         assert!(output.is_terminal());
     }
 
-    /// Beneath a standing level, a row one arm has not reached stays open: that arm may
-    /// still deliver keys under it, whatever the arm that holds the row says.
     #[test]
-    fn a_flat_union_keeps_a_row_open_that_one_arm_has_not_reached() {
+    fn a_missing_union_group_is_complete_only_where_its_arm_closes_the_parent() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
         let uint = || Extent::Base(BaseType::UInt);
         let tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
         );
-        // Arm 0 holds row 0 whole (key 0 under it) and calls every row complete.
+        // Arm 0 holds key 0 under each parent and calls both parents complete.
         let arm0 = Tile::data_function(
-            Tile::from_uints(vec![0]),
+            Tile::from_uints(vec![0, 1]),
             Box::new(Tile::grouped(
-                vec![0],
-                Tile::from_uints(vec![0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                vec![0, 1],
+                Tile::from_uints(vec![0, 0]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
                 Predicate::True,
                 BitSet::new(),
             )),
             Predicate::True,
             BitSet::new(),
         );
-        // Arm 1 has reached no row yet and calls nothing complete.
-        let arm1 = tiling.empty_tile();
+        // Arm 1 holds neither parent. It has closed parent 1 and can still add to parent 0.
+        let arm1 = Tile::data_function(
+            Tile::from_uints(vec![]),
+            Box::new(tiling.values_at(CurryLevel::new(1)).empty_at_no_rows()),
+            Predicate::point(Value::UInt(1)),
+            BitSet::new(),
+        );
         let mut producer = UnionProducer {
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &tiling),
             level: CurryLevel::new(1),
@@ -2364,6 +2370,18 @@ mod tests {
         assert!(
             !keys.contains_path(&[Value::UInt(0), Value::UInt(5)]),
             "arm 1 may still deliver key 5 under row 0, so (0, 5) is not complete: {keys:?}"
+        );
+        assert!(rows.contains(&Value::UInt(1)));
+        assert!(
+            keys.contains_path(&[Value::UInt(1), Value::UInt(5)]),
+            "arm 1 closed parent 1 without an item, so key 5 is decided there"
+        );
+        assert_eq!(
+            out.paths_at(CurryLevel::new(1)),
+            vec![
+                vec![Value::UInt(0), Value::UInt(0)],
+                vec![Value::UInt(1), Value::UInt(0)]
+            ]
         );
     }
 }
