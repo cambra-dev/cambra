@@ -621,11 +621,8 @@ impl TileProducer for FlattenTupleDomainProducer {
         } else {
             // Flatten beneath the standing levels, which stand unchanged: a row's group is a
             // collection in its own right, flattened as a whole tile is.
-            input_tile.regroup_beneath(self.level, self.empty_level.clone(), &mut |row| {
-                match input_tile.group_at(self.level, row) {
-                    Some(group) => flatten_level(group.into_owned(), &self.field_map),
-                    None => self.empty_level.clone(),
-                }
+            input_tile.map_groups(self.level, self.empty_level.clone(), &mut |_, group| {
+                flatten_level(group.into_owned(), &self.field_map)
             })
         };
         flat.restrict_to(&projection, self.tiling());
