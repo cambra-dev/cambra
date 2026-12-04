@@ -2,6 +2,7 @@
 //! [`validate_tile`] for dev-build structural checks.
 
 mod memo;
+mod part;
 
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
