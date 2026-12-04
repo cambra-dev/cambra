@@ -554,8 +554,10 @@ and may move ahead of a loop (`mut_read`), so the check counts a read at each us
 operands of the part it is an operand of, or within the part whose branch or body holds it.
 It compares regions in the same SMT scope as `exclusive_borrows`, with the statement's parts bound,
 so indices at keys the scope proves distinct do not conflict.
-A compute function's latent capabilities state its captured access; its own parameters and local
-places are bound in its body. `find_latent_capability` checks the functions in a value's type,
+A compute function's latent capabilities state its captured access. A captured region's key can
+name a value parameter of that function; its latent contract binds the parameter's reference,
+and the call restates it at the actual argument before checking overlap. Its own place parameters
+and local places do not enter the latent clause. `find_latent_capability` checks the functions in a value's type,
 including nominal payloads, both for overlapping access and for effects forbidden inside a place's
 content type. A collection's capabilities record its construction and do not represent a later
 access through that value.

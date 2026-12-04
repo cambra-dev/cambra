@@ -221,7 +221,12 @@ fn hash_footprint_path(
             FootprintStep::Field(key) => key.hash(state),
             FootprintStep::Index(Some(EvaluatedKey::Value(name))) => {
                 1u8.hash(state);
-                hash_name_ref(name, env, free, state);
+                if name.pi_bound_index().is_some() {
+                    2u8.hash(state);
+                    name.hash(state);
+                } else {
+                    hash_name_ref(name, env, free, state);
+                }
             }
             FootprintStep::Index(Some(EvaluatedKey::Literal(lit))) => {
                 2u8.hash(state);

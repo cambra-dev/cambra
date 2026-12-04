@@ -1702,7 +1702,7 @@ fn footprint_inference_preserves_writes_and_loans() {
 }
 
 #[test]
-fn footprint_inference_preserves_keys_and_weakens_outside_the_binder() {
+fn footprint_inference_preserves_keys_and_discharges_formals() {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::{Expr, TypedExprNode};
     let code = indoc! {r#"
@@ -1735,7 +1735,11 @@ fn footprint_inference_preserves_keys_and_weakens_outside_the_binder() {
         "{clauses:?}"
     );
     assert!(
-        clauses.iter().any(|c| c.contains("WriteCell(store[*])")),
+        clauses.iter().any(|c| c.contains("WriteCell(store[2])")),
+        "{clauses:?}"
+    );
+    assert!(
+        clauses.iter().all(|c| !c.contains("WriteCell(store[*])")),
         "{clauses:?}"
     );
 }
@@ -2036,6 +2040,15 @@ fn a_runs_state_is_written_where_it_has_one(#[case] code: &str, #[case] needle: 
 #[case::every_effect(
     "pub def apply(f: (Int => Int causes Effect), x: Int) => Int causes Effect:\n    f(x)\n",
     "pub apply: ((Int => Int causes Effect), Int) => Int causes Effect"
+)]
+#[case::inferred_after_a_value(
+    "pub def apply(x: Int, f):\n    f(x)\n",
+    "pub apply: forall (A, R <: Context, E <: Effect) (Int, (Int => A requires R causes E)) => A \
+     requires R causes E"
+)]
+#[case::every_effect_after_a_value(
+    "pub def apply(x: Int, f: (Int => Int causes Effect)) => Int causes Effect:\n    f(x)\n",
+    "pub apply: (Int, (Int => Int causes Effect)) => Int causes Effect"
 )]
 #[case::every_write(
     "pub def apply(f: (Int => Int causes Write(*)), x: Int) => Int:\n    f(x)\n",

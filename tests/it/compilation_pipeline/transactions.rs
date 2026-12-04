@@ -3764,8 +3764,104 @@ fn footprint_overlapping_capture_is_rejected() {
         stock[a] += set_b()
     await_final(stock)
 "#})]
+#[case::formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::forwarded_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k):
+        stock[k] := 7
+    def update(k, other: Mut(Int)):
+        set_at(k)
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::second_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def update(other: Mut(Int), k):
+        stock[k] += 6
+        other := 9
+    with begin():
+        update(&stock[b], a)
+    await_final(stock)
+"#})]
+#[case::formal_key_through_callback(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k):
+        stock[k] := 7
+    def invoke(f, k):
+        f(k)
+    def update(k, other: Mut(Int)):
+        invoke(set_at, k)
+        other := 9
+    with begin():
+        update(a, &stock[b])
+    await_final(stock)
+"#})]
+#[case::factory_parameter(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def factory(k):
+        def update(other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        update
+    update = factory(a)
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::factory_parameter_list(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def factory(n: Int, k):
+        def update(other: Mut(Int)):
+            stock[k] += n
+            other := 9
+        update
+    update = factory(6, a)
+    with begin():
+        update(&stock[b])
+    await_final(stock)
+"#})]
+#[case::compound_write_beside_a_write_at_a_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [6, 2]
+    a = int_to_uint(0)
+    b = int_to_uint(1)
+    def set_at(k) => Int:
+        stock[k] := 9
+        1
+    with begin():
+        stock[a] += set_at(b)
+    await_final(stock)
+"#})]
 fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
-    let value = final_mut_var_value(code);
+    assert_eq!(
+        uint_int_entries(final_mut_var_value(code)),
+        [(0, 7), (1, 9)]
+    );
+}
+
+/// An `Array(_, Int)` value's entries, in key order.
+fn uint_int_entries(value: Value) -> Vec<(u64, i64)> {
     let Value::Function(bindings) = value else {
         panic!("expected a collection, got {value:?}")
     };
@@ -3777,7 +3873,37 @@ fn footprint_symbolic_disjoint_capture(#[case] code: &str) {
         })
         .collect();
     entries.sort();
-    assert_eq!(entries, [(0, 7), (1, 9)]);
+    entries
+}
+
+/// A function parameter has one type for all its calls, so the callbacks passed at both calls
+/// reach each call's footprint: each call is refused for the entry the other call's callback
+/// writes, though its own does not. The refusal over-approximates; no access is missed. An
+/// unannotated parameter's binder is not named, so its keys are not restated at its formals,
+/// and CHL has no written function type with a loan parameter to name one.
+#[test]
+fn footprint_callbacks_through_one_parameter_share_its_effects() {
+    check_compile_error(
+        indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        b = int_to_uint(1)
+        def set_a():
+            stock[a] := 7
+        def set_b():
+            stock[b] := 8
+        def apply(k, cb, other: Mut(Int)):
+            cb()
+            other := 9
+        def twice(f):
+            f(a, set_a, &stock[b])
+            f(b, set_b, &stock[a])
+        with begin():
+            twice(apply)
+        await_final(stock)
+    "#},
+        "reached twice",
+    );
 }
 
 const SYMBOLIC_COMPOUND_CAPTURE: &str = indoc! {r#"
@@ -3826,6 +3952,62 @@ fn footprint_symbolic_compound_capture_commits() {
 /// `edit`, as a parameter key widens when it leaves its function here, so `update` captures them
 /// as a closure; the planner does not yet order a write reached through a function value, so
 /// this checks inference only.
+#[test]
+fn footprint_formal_key_reaches_the_transaction_at_its_actual() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        a = int_to_uint(0)
+        def set_at(k):
+            stock[k] += 6
+        def forward(i):
+            set_at(i)
+        with begin():
+            forward(a)
+        await_final(stock)
+    "#};
+    assert_eq!(
+        uint_int_entries(final_mut_var_value(code)),
+        [(0, 7), (1, 2)]
+    );
+    let inferred = compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("the parameter key discharges at the call");
+    fn check(e: &cambra::ccl::Expr) -> bool {
+        if matches!(e.node, cambra::ccl::TypedExprNode::Begin { .. }) {
+            let clauses = e.capabilities.to_string();
+            assert!(clauses.contains("ReadCell(stock[a])"), "{clauses}");
+            assert!(clauses.contains("WriteCell(stock[a])"), "{clauses}");
+            return true;
+        }
+        e.any_child(check)
+    }
+    assert!(check(&inferred), "a transaction block");
+}
+
+/// A guard proves a formal's actual key distinct from a lent one. The planner does not yet order
+/// a write reached through a call under the guard, so this checks inference only.
+#[test]
+fn footprint_symbolic_guarded_formal_key() {
+    use cambra::ccl::context::{Phase, compile_to};
+    let code = indoc! {r#"
+        stock: Cell(Array(2, Int)) := [1, 2]
+        def update(k, other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+            a = int_to_uint(i)
+            b = int_to_uint(j)
+            if a != b:
+                update(a, &stock[b])
+            0
+        with begin():
+            edit(0, 1)
+        await_final(stock)
+    "#};
+    compile_to(&LoadedProgram::test(code), Phase::Infer)
+        .expect("guard proves the actual keys disjoint");
+}
+
 #[test]
 fn footprint_symbolic_guarded_capture() {
     use cambra::ccl::context::{Phase, compile_to};
@@ -3881,6 +4063,56 @@ fn footprint_symbolic_guarded_capture() {
     b = int_to_uint(1)
     with begin():
         update(0, &stock[b])
+    await_final(stock)
+"#})]
+#[case::same_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    with begin():
+        update(a, &stock[a])
+    await_final(stock)
+"#})]
+#[case::unknown_formal_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    def update(k, other: Mut(Int)):
+        stock[k] := 7
+        other := 9
+    def edit(i: {Int where 0 <= _ and _ < 2}, j: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(i)
+        b = int_to_uint(j)
+        update(a, &stock[b])
+    with begin():
+        edit(0, 1)
+    await_final(stock)
+"#})]
+#[case::same_factory_parameter(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    a = int_to_uint(0)
+    def factory(k):
+        def update(other: Mut(Int)):
+            stock[k] := 7
+            other := 9
+        update
+    update = factory(a)
+    with begin():
+        update(&stock[a])
+    await_final(stock)
+"#})]
+#[case::factory_local_key(indoc! {r#"
+    stock: Cell(Array(2, Int)) := [1, 2]
+    b = int_to_uint(1)
+    def factory(k: {Int where 0 <= _ and _ < 2}):
+        a = int_to_uint(k)
+        def update(other: Mut(Int)):
+            stock[a] := 7
+            other := 9
+        update
+    update = factory(0)
+    with begin():
+        update(&stock[b])
     await_final(stock)
 "#})]
 fn footprint_symbolic_overlap_is_refused(#[case] code: &str) {

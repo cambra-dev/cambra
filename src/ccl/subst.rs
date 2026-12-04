@@ -2451,6 +2451,41 @@ impl Subst {
         self.retarget(name).unwrap_or_else(|| name.clone())
     }
 
+    pub(crate) fn footprint_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match self.binders.get(name) {
+            None => Some(EvaluatedKey::Value(name.clone())),
+            Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
+            Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+            Some(Mapping::Join(..)) => None,
+        }
+    }
+
+    /// `key`, stated in the common frame of an edge whose receiving end this substitution
+    /// reads, as that end states it: the formal whose actual `key` is, or `key` itself where this
+    /// substitution leaves its names alone, and otherwise `None`. A value read or a literal may
+    /// be a formal's actual. Two formals with one actual name no single formal, so the key is
+    /// read as itself. Reading an argument's key back as its parameter is sound for capabilities
+    /// only (`src/ccl/design/type-inference.md`, "Block footprints").
+    pub(crate) fn read_key_back(
+        &self,
+        key: &crate::ccl::place::EvaluatedKey,
+    ) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        let mut formals = self.binders.keys().filter(|formal| {
+            self.footprint_key(formal).as_ref() == Some(key)
+                && *key != EvaluatedKey::Value((*formal).clone())
+        });
+        if let (Some(formal), None) = (formals.next(), formals.next()) {
+            return Some(EvaluatedKey::Value(formal.clone()));
+        }
+        // A name this side substitutes no longer denotes the common-frame value of that name.
+        key.mapped_names(&|name| {
+            let unchanged = EvaluatedKey::Value(name.clone());
+            (self.footprint_key(name).as_ref() == Some(&unchanged)).then_some(unchanged)
+        })
+    }
+
     /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
     /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
     /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
@@ -2462,7 +2497,6 @@ impl Subst {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
-        use crate::ccl::place::EvaluatedKey;
         capabilities.mapped(
             &|name: &Name| match self.binders.get(name) {
                 None => Some(name.clone().into()),
@@ -2474,12 +2508,7 @@ impl Subst {
                 }
                 Some(mapping) => mapping.var_target().map(Into::into),
             },
-            &|name: &Name| match self.binders.get(name) {
-                None => Some(EvaluatedKey::Value(name.clone())),
-                Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
-                Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
-                Some(Mapping::Join(..)) => None,
-            },
+            &|name| self.footprint_key(name),
         )
     }
 
@@ -4749,6 +4778,75 @@ impl<'a> PiWalk<'a> {
         self
     }
 
+    // A key is an atom, so opening a reference to a computation or an unnameable
+    // projection widens it. The reference coordinates are the same as a predicate's.
+    fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match &self.mode {
+            PiMode::Close(enclosing) if !self.shadowed.contains(name) => {
+                if let Some(reference) = enclosing
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find_map(|(d, binder)| binder.reference(name, d as u32 + depth))
+                {
+                    return Some(EvaluatedKey::Value(reference));
+                }
+            }
+            PiMode::Shift(by) => {
+                if let Name::PiBound(r) = name
+                    && r.index >= depth
+                {
+                    let index = r
+                        .index
+                        .checked_add_signed(*by)
+                        .filter(|i| *i >= depth)
+                        .expect("shifting a key reference neither captures nor removes its binder");
+                    return Some(EvaluatedKey::Value(Name::PiBound(
+                        crate::ccl::names::PiRef {
+                            index,
+                            component: r.component,
+                            hint: r.hint.clone(),
+                        },
+                    )));
+                }
+            }
+            PiMode::OpenComponents(names) if name.pi_bound_index() == Some(depth) => {
+                return name
+                    .pi_bound_component()
+                    .and_then(|j| names.get(j as usize))
+                    .map(|n| EvaluatedKey::Value(n.clone()));
+            }
+            PiMode::Open(target) if name.pi_bound_index() == Some(depth) => {
+                return match (target, name.pi_bound_component()) {
+                    (Mapping::Rename(n), None) => Some(EvaluatedKey::Value(n.clone())),
+                    (Mapping::Discharge(term), None) => EvaluatedKey::of(term),
+                    (Mapping::Discharge(term), Some(j)) => match &term.node {
+                        TypedExprNode::Tuple(parts) => {
+                            parts.get(j as usize).and_then(EvaluatedKey::of)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        Some(EvaluatedKey::Value(name.clone()))
+    }
+
+    fn capability_keys(
+        &mut self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+        depth: u32,
+    ) {
+        let mapped = capabilities.restate_keys(&|n| self.key(n, depth));
+        if mapped != *capabilities {
+            *capabilities = mapped;
+            self.changed += 1;
+        }
+    }
+
     // `ty` and `expr` recurse into each other through refinement predicates, one frame
     // per nesting level of the type and of every term inside it; grow on demand, as
     // the other pass-level walks do.
@@ -4781,7 +4879,7 @@ impl<'a> PiWalk<'a> {
                 fun_kind,
                 domain,
                 codomain,
-                ..
+                capabilities,
             } => {
                 // A binder scopes over its codomain only: the domain stays at
                 // the enclosing depth, the codomain is one crossing deeper. A name
@@ -4796,6 +4894,7 @@ impl<'a> PiWalk<'a> {
                 self.ty(vars, domain, depth);
                 let base = self.shadowed.len();
                 self.shadowed.extend(binder.names().cloned());
+                self.capability_keys(capabilities, depth + 1);
                 self.ty(vars, codomain, depth + 1);
                 self.shadowed.truncate(base);
             }
@@ -5015,16 +5114,11 @@ impl<'a> PiWalk<'a> {
                     // hint: a diagnostic that blames this refinement detached from
                     // its function has none to read a name off.
                     let index = dist as u32 + depth;
-                    e.node = TypedExprNode::Var(match &enclosing[enclosing.len() - 1 - dist] {
-                        FunBinder::Parameters(names) => {
-                            let j = names
-                                .iter()
-                                .position(|c| c.as_ref() == Some(n))
-                                .expect("found as a component's name");
-                            Name::pi_component(index, j as u32, n)
-                        }
-                        _ => Name::pi_bound(index, n),
-                    });
+                    e.node = TypedExprNode::Var(
+                        enclosing[enclosing.len() - 1 - dist]
+                            .reference(n, index)
+                            .expect("the enclosing binder names this parameter"),
+                    );
                     self.changed += 1;
                     // Fall through: the occurrence's type slot may itself
                     // carry references to convert.
@@ -5245,6 +5339,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                 fun_kind,
                 domain,
                 codomain,
+                capabilities,
                 ..
             } => {
                 // A sum's candidates stand where its domain does ([`PiWalk`]).
@@ -5253,6 +5348,12 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                     .iter()
                     .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
+                    || capabilities.known_set().is_some_and(|set| {
+                        set.key_names().iter().any(|n| {
+                            n.pi_bound_index()
+                                .is_some_and(|i| i > depth && i - depth - 1 < within)
+                        })
+                    })
                     || ty_scan(codomain, depth + 1, within, visited)
             }
             // Keyed by depth as well as by predicate: the answer depends on
@@ -5456,6 +5557,13 @@ impl RefinementScope {
             },
         );
         out
+    }
+
+    pub(crate) fn closed_capabilities(
+        &self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+    ) {
+        PiWalk::new(PiMode::Close(&self.enclosing), Ids::Fresh).capability_keys(capabilities, 1);
     }
 
     /// `ty`, a type the walk puts at its position whole, closed against the functions entered so
