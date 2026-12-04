@@ -3331,6 +3331,40 @@ impl TypedExpr {
         self.walk_occurrences(|occurrence, _| f(occurrence.id()));
     }
 
+    /// A duplicate of a term built in part from throwaways, for a place that reaches a tree. A
+    /// duplicate of a throwaway node or occurrence takes a fresh id and records nothing of it
+    /// ([`Duplicate`]); here each such id is recorded as a birth in the recording open around the
+    /// call, and every other id as a copy of its origin.
+    pub(crate) fn duplicate_recording_throwaways(&self) -> Self {
+        fn record_throwaways(original: &TypedExpr, copy: &TypedExpr) {
+            let mut own = Vec::new();
+            original.for_each_own_id(|id| own.push(id));
+            let mut own_copies = Vec::new();
+            copy.for_each_own_id(|id| own_copies.push(id));
+            debug_assert_eq!(
+                own.len(),
+                own_copies.len(),
+                "a duplicate holds its occurrences"
+            );
+            for (origin, id) in own.into_iter().zip(own_copies) {
+                if origin == NodeId::PLACEHOLDER {
+                    crate::ccl::provenance::on_mint(id);
+                }
+            }
+            let mut originals = Vec::new();
+            original.walk_children(|c| originals.push(c));
+            let mut copies = Vec::new();
+            copy.walk_children(|c| copies.push(c));
+            debug_assert_eq!(originals.len(), copies.len(), "a duplicate keeps its shape");
+            for (o, c) in originals.into_iter().zip(copies) {
+                crate::util::ensure_sufficient_stack(|| record_throwaways(o, c));
+            }
+        }
+        let copy = self.duplicate();
+        record_throwaways(self, &copy);
+        copy
+    }
+
     /// Mutable analog of [`walk_binders`](Self::walk_binders) — same
     /// declaration set, same deliberate exhaustiveness.
     pub fn walk_binders_mut(&mut self, mut f: impl FnMut(&mut TypedBinding)) {
