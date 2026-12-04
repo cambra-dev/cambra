@@ -191,6 +191,23 @@ pub(super) fn feed_annotation_type(
     Some(place_value_type(value, ctx).map(|t| Type::feed(Type::Hole, t)))
 }
 
+/// The written parameters and the nominal value type imposed on an unannotated receiver.
+/// The latter does not prescribe its borrow mode.
+#[derive(Clone, Copy)]
+pub(super) struct ParameterList<'a> {
+    pub written: &'a [Param],
+    pub implicit_receiver: Option<&'a Spanned<ChlExpr>>,
+}
+
+impl<'a> ParameterList<'a> {
+    pub fn new(written: &'a [Param]) -> Self {
+        Self {
+            written,
+            implicit_receiver: None,
+        }
+    }
+}
+
 /// Wrap `body_expr` in one lambda over `params`, each a named binder: `(x, y): body` →
 /// `λ (x, y) → body`.
 ///
@@ -202,12 +219,12 @@ pub(super) fn feed_annotation_type(
 /// parameter's annotation may read the earlier parameters, as a dependent tuple's component
 /// reads the components before it.
 pub(super) fn lower_params(
-    params: &[Param],
+    params: ParameterList<'_>,
     body_expr: Expr,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let mut names = HashSet::new();
-    for param in params {
+    for param in params.written {
         if !names.insert(&param.name) {
             return Err(LoweringError::unsupported(
                 param.name_span,
@@ -215,16 +232,16 @@ pub(super) fn lower_params(
             ));
         }
     }
-    let mut bindings = Vec::with_capacity(params.len());
-    for param in params {
+    let mut bindings = Vec::with_capacity(params.written.len());
+    for param in params.written {
         let mut binding = crate::ccl::TypedBinding::new_unannotated(
             param.name.as_str(),
             ctx.occurrence_at(param.name_span),
         );
         // A `Mut(…)` parameter is a borrowed mutable variable: bound at `Mut(V, D)`
         // so body references carry `Mut` (reads deref, writes lower to `MutWrite`), and
-        // inference fills an induction domain from each call's argument; `Mut(V)` given a
-        // transactional variable is refused there. A `Feed(…)` parameter is bound at its
+        // inference fills the sequencing domain from each call's argument. An explicit
+        // `Mut(V, Txn)` annotation constrains that domain. A `Feed(…)` parameter is bound at its
         // feed type the same way. A `Mut(…)`/`Feed(…)` annotation names a history carrier
         // rather than an ordinary type, so it lowers here and not through
         // `lower_type_annotation`.
@@ -233,7 +250,29 @@ pub(super) fn lower_params(
         // makes it a `Mut`, a feed a `Feed`, and a forwarded borrow leaves the kind to
         // inference (`docs/chl-spec.md`, "Places and values").
         let uses = parameter_uses(&body_expr, &Name::raw(param.name.as_str()));
-        let stated = history_param_type(param, ctx).transpose()?;
+        let implicit_receiver = params.implicit_receiver.filter(|_| param.name == "self");
+        let receiver_content = implicit_receiver
+            .map(|ty| lower_type_expr(ty, ctx))
+            .transpose()?;
+        let mut stated = history_param_type(param, ctx).transpose()?;
+        if let Some(content) = &receiver_content {
+            if uses.deferred {
+                return Err(LoweringError::unsupported(
+                    param.name_span,
+                    "a method's receiver holds a nominal value, not a feed",
+                ));
+            }
+            if uses.mutable || uses.borrow {
+                stated = Some(Type::mutable(
+                    if uses.transactional {
+                        Type::Txn
+                    } else {
+                        Type::Hole
+                    },
+                    content.clone(),
+                ));
+            }
+        }
         let place = stated.clone().or_else(|| {
             if uses.deferred {
                 Some(Type::feed(Type::Hole, Type::Hole))
@@ -262,8 +301,14 @@ pub(super) fn lower_params(
             let occurrence = param
                 .annotation
                 .as_ref()
-                .map_or_else(Occurrence::mint, |ann| ctx.occurrence_at(ann.ty.span));
+                .map(|ann| &ann.ty)
+                .or(implicit_receiver)
+                .map_or_else(Occurrence::mint, |ty| ctx.occurrence_at(ty.span));
             binding.declare(Annotation::new(history_ty, occurrence));
+        } else if let Some(content) = receiver_content {
+            let receiver =
+                implicit_receiver.expect("the implicit receiver supplies its content type");
+            binding.declare(Annotation::new(content, ctx.occurrence_at(receiver.span)));
         } else if let Some(ann) = &param.annotation {
             // Any *other* annotation (`int`, `List[T]`, …) is a **checking-mode**
             // declaration: attach it so `emit_lambda` binds the param at its declared type
@@ -313,7 +358,7 @@ pub(super) fn lower_lambda(
     // meaning. The shadow set is keyed by pre-uniquify base name.
     let param_names: Vec<String> = params.iter().map(|p| p.name.as_str().to_string()).collect();
     let body_expr = ctx.with_shadowed(param_names, |ctx| lower_expr(body, ctx));
-    let lambda = lower_params(params, body_expr?, ctx)?;
+    let lambda = lower_params(ParameterList::new(params), body_expr?, ctx)?;
     Ok(ctx.tag_image(lambda, lambda_span))
 }
 
@@ -437,14 +482,14 @@ pub(super) enum DefBody<'a> {
 pub(super) fn lower_def(
     fn_span: Span,
     type_params: &[TypeParam],
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     requires: &Clause<Requirement>,
     causes: &Clause<TraitType>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
 ) -> Result<(Expr, Option<Type>), LoweringError> {
-    refuse_kind_on_value_params(params)?;
+    refuse_kind_on_value_params(params.written)?;
     let requires_clause = requires;
     // A clause names the `def`'s type parameters, so its items are classified and lowered
     // with them in scope.
@@ -509,7 +554,7 @@ pub(super) fn lower_def_declared(
     fn_span: Span,
     declared: Vec<crate::ccl::ty::PolyParam>,
     spans: &[Option<Span>],
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     clauses: Option<crate::ccl::capabilities::Written>,
     requires: Vec<Rc<crate::ccl::ty::TraitRequirement>>,
@@ -764,14 +809,17 @@ fn parameter_annotation_params(func: &Expr) -> HashSet<crate::ccl::ty::TypeParam
 /// generator; otherwise it's a regular function body.
 pub(super) fn lower_function_body(
     fn_span: Span,
-    params: &[Param],
+    params: ParameterList<'_>,
     output: Option<&Spanned<ChlExpr>>,
     clauses: Option<crate::ccl::capabilities::Written>,
     body: DefBody<'_>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let outer_bindings: HashSet<String> =
-        params.iter().map(|p| p.name.as_str().to_string()).collect();
+    let outer_bindings: HashSet<String> = params
+        .written
+        .iter()
+        .map(|p| p.name.as_str().to_string())
+        .collect();
 
     // Scope every parameter's transactional registration to the body (restored
     // on exit), keyed on the pre-uniquify name a sibling function or outer
@@ -788,7 +836,7 @@ pub(super) fn lower_function_body(
     //    its error eagerly (before the body lowers).
     let snapshot = ctx.snapshot_transactional();
     let mut mut_param_names: HashSet<String> = HashSet::new();
-    for param in params {
+    for param in params.written {
         if let Some(res) = mut_param_history_type(param, ctx) {
             let (_, is_txn) = match res {
                 Ok(v) => v,
@@ -820,7 +868,7 @@ pub(super) fn lower_function_body(
     let parameter_scope = ctx.unannotated_parameters.clone();
     let body_result = match body {
         DefBody::Written(body) => ctx.with_shadowed(shadowed_params, |ctx| {
-            for param in params.iter().filter(|p| p.annotation.is_none()) {
+            for param in params.written.iter().filter(|p| p.annotation.is_none()) {
                 let name = param.name.to_string();
                 let depth = ctx.shadow_depth[&name];
                 ctx.unannotated_parameters.insert(name, depth);
