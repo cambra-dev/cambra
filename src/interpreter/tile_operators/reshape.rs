@@ -1,3 +1,4 @@
+use crate::interpreter::RecordPredicate;
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
@@ -222,10 +223,10 @@ fn inverse_permutation(permutation: &[usize]) -> Vec<usize> {
 /// (`src/interpreter/design-operators.md`, "Componentwise predicates and prefixes"), so it permutes
 /// one componentwise predicate at a time.
 fn permute_componentwise(pred: &Predicate, permutation: &[usize]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         // A field the record does not name is unconstrained.
-        Predicate::Record(fields) => Predicate::Record(
+        Predicate::Record(RecordPredicate::Product(fields)) => Predicate::record(
             permutation
                 .iter()
                 .enumerate()
@@ -279,32 +280,28 @@ fn tuple_field_index(field: &str) -> usize {
 /// A predicate `{a: {x: P1, y: P2}, b: P3}` on the nested domain becomes
 /// `{_0: P1, _1: P2, _2: P3}` on the flat domain.
 fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
         // A flattened field named by a union of componentwise predicates splices each, so the
         // record is the union of the records with that field taking each arm.
-        Predicate::Record(outer_preds)
-            if let Some((outer_k, Predicate::Or(arms))) = field_map
+        Predicate::Record(RecordPredicate::Product(fields))
+            if let Some((name, arms)) = field_map
                 .iter()
                 .filter(|(_, inner)| inner.is_some())
-                .find_map(|(outer_k, _)| {
-                    outer_preds
-                        .get_key_value(outer_k)
-                        .filter(|(_, pred)| matches!(pred, Predicate::Or(_)))
-                }) =>
+                .find_map(|(name, _)| Some((name, fields.get(name)?.alternatives()?))) =>
         {
-            Predicate::flatten_or(
+            Predicate::union_all(
                 arms.iter()
                     .map(|arm| {
-                        let mut taking = outer_preds.clone();
-                        taking.insert(outer_k.clone(), arm.clone());
-                        flatten_predicate(&Predicate::Record(taking), field_map)
+                        let mut taking = fields.clone();
+                        taking.insert(name.clone(), arm.clone());
+                        flatten_predicate(&Predicate::record(taking), field_map)
                     })
                     .collect(),
             )
         }
         // A field the record does not name is unconstrained.
-        Predicate::Record(outer_preds) => Predicate::Record(
+        Predicate::Record(RecordPredicate::Product(outer_preds)) => Predicate::record(
             field_map
                 .iter()
                 .enumerate()
@@ -315,7 +312,7 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
                         Some(inner_k) => match outer_pred {
                             Predicate::True => Predicate::True,
                             Predicate::False => Predicate::False,
-                            Predicate::Record(inner_preds) => {
+                            Predicate::Record(RecordPredicate::Product(inner_preds)) => {
                                 inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
                             }
                             p => unreachable!(
@@ -343,9 +340,9 @@ fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)])
 ///
 /// Inverse of [`flatten_predicate`]; used when propagating release guards upstream.
 fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
-    match pred {
+    match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
-        Predicate::Record(flat_preds) => {
+        Predicate::Record(RecordPredicate::Product(flat_preds)) => {
             let mut outer_groups: HashMap<SmolStr, HashMap<SmolStr, Predicate>> = HashMap::new();
             let mut pass_through: HashMap<SmolStr, Predicate> = HashMap::new();
             for (out_idx, (outer_k, inner_k_opt)) in field_map.iter().enumerate() {
@@ -367,9 +364,9 @@ fn unflatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)
             }
             let mut result: HashMap<SmolStr, Predicate> = pass_through;
             for (outer_k, inner_preds) in outer_groups {
-                result.insert(outer_k, Predicate::Record(inner_preds));
+                result.insert(outer_k, Predicate::record(inner_preds));
             }
-            Predicate::Record(result)
+            Predicate::record(result)
         }
         Predicate::Or(preds) => Predicate::flatten_or(
             preds
@@ -893,10 +890,10 @@ mod tests {
             (tuple_field(0), Some(tuple_field(1))),
             (tuple_field(1), Some(tuple_field(0))),
         ];
-        let pred = Predicate::Record(HashMap::from([
+        let pred = Predicate::record(HashMap::from([
             (
                 tuple_field(0),
-                Predicate::Record(HashMap::from([
+                Predicate::record(HashMap::from([
                     (tuple_field(0), Predicate::True),
                     (tuple_field(1), Predicate::False),
                 ])),
@@ -904,7 +901,7 @@ mod tests {
             (tuple_field(1), Predicate::True),
         ]));
         let flat = flatten_predicate(&pred, &field_map);
-        let Predicate::Record(fields) = flat else {
+        let Predicate::Record(RecordPredicate::Product(fields)) = flat else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True);
@@ -917,7 +914,7 @@ mod tests {
     }
 
     fn tuple(fields: Vec<Predicate>) -> Predicate {
-        Predicate::Record(
+        Predicate::record(
             fields
                 .into_iter()
                 .enumerate()
@@ -930,7 +927,7 @@ mod tests {
     /// `(_1: 2)` permuted by `[1, 0]` is `(_0: 2, _1: anything)`.
     #[test]
     fn permute_componentwise_reads_a_missing_field_as_any_key() {
-        let pred = Predicate::Record(HashMap::from([(tuple_field(1), point(2))]));
+        let pred = Predicate::record(HashMap::from([(tuple_field(1), point(2))]));
         assert_eq!(
             permute_componentwise(&pred, &[1, 0]),
             tuple(vec![point(2), Predicate::True])
@@ -953,7 +950,7 @@ mod tests {
             flatten_predicate(&tuple(vec![either.clone(), point(5)]), &field_map),
             tuple(vec![point(1), point(2), point(5)])
         );
-        let unnamed = Predicate::Record(HashMap::from([(tuple_field(0), either)]));
+        let unnamed = Predicate::record(HashMap::from([(tuple_field(0), either)]));
         assert_eq!(
             flatten_predicate(&unnamed, &field_map),
             tuple(vec![point(1), point(2), Predicate::True])
@@ -1001,21 +998,21 @@ mod tests {
             (tuple_field(0), Some(tuple_field(1))),
             (tuple_field(1), Some(tuple_field(0))),
         ];
-        let flat = Predicate::Record(HashMap::from([
+        let flat = Predicate::record(HashMap::from([
             (tuple_field(0), Predicate::True),
             (tuple_field(1), Predicate::False),
             (tuple_field(2), Predicate::True),
         ]));
         let nested = unflatten_predicate(&flat, &field_map);
-        let Predicate::Record(outer) = nested else {
+        let Predicate::Record(RecordPredicate::Product(outer)) = nested else {
             panic!("expected Record predicate");
         };
-        let Predicate::Record(inner0) = &outer[&tuple_field(0)] else {
+        let Predicate::Record(RecordPredicate::Product(inner0)) = &outer[&tuple_field(0)] else {
             panic!("expected inner Record for _0");
         };
         assert_eq!(inner0[&tuple_field(0)], Predicate::True);
         assert_eq!(inner0[&tuple_field(1)], Predicate::False);
-        let Predicate::Record(inner1) = &outer[&tuple_field(1)] else {
+        let Predicate::Record(RecordPredicate::Product(inner1)) = &outer[&tuple_field(1)] else {
             panic!("expected inner Record for _1");
         };
         assert_eq!(inner1[&tuple_field(0)], Predicate::True);
@@ -1241,22 +1238,22 @@ mod tests {
     fn flatten_release_beneath_a_standing_level_unflattens_under_the_row() {
         let producer = flatten_beneath_a_standing_level();
         let p = |n: i64| Predicate::point(Value::Int(n));
-        let flat = Predicate::Record(HashMap::from([
+        let flat = Predicate::record(HashMap::from([
             (tuple_field(0), p(10)),
             (tuple_field(1), p(30)),
             (tuple_field(2), p(50)),
         ]));
-        let nested = Predicate::Record(HashMap::from([
+        let nested = Predicate::record(HashMap::from([
             (
                 tuple_field(0),
-                Predicate::Record(HashMap::from([
+                Predicate::record(HashMap::from([
                     (tuple_field(0), p(10)),
                     (tuple_field(1), p(30)),
                 ])),
             ),
             (
                 tuple_field(1),
-                Predicate::Record(HashMap::from([(tuple_field(0), p(50))])),
+                Predicate::record(HashMap::from([(tuple_field(0), p(50))])),
             ),
         ]));
         let under_row = |keys: Predicate| {
@@ -1450,7 +1447,7 @@ mod tests {
             ..
         } = input_tile
         {
-            *domain_predicate = Predicate::Record(HashMap::from([
+            *domain_predicate = Predicate::record(HashMap::from([
                 (tuple_field(0), Predicate::True),
                 (tuple_field(1), Predicate::False),
                 (tuple_field(2), Predicate::True),
@@ -1472,7 +1469,7 @@ mod tests {
         else {
             panic!("expected Function");
         };
-        let Predicate::Record(fields) = domain_predicate else {
+        let Predicate::Record(RecordPredicate::Product(fields)) = domain_predicate else {
             panic!("expected Record predicate");
         };
         assert_eq!(fields[&tuple_field(0)], Predicate::True); // in_2 = True
@@ -1524,7 +1521,7 @@ mod tests {
         // empty release rather than forwarding it — which tests the short-circuit
         // instead of the permutation this case is about.
         let obsolete =
-            TileGuard::Function(FunctionGuard::Domain(Predicate::Record(HashMap::from([
+            TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
                 (tuple_field(0), Predicate::True),
                 (tuple_field(1), Predicate::at_or_below(Value::Int(1))),
                 (tuple_field(2), Predicate::True),
@@ -1535,7 +1532,10 @@ mod tests {
         let upstream = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("release_impl did not send upstream guard");
-        let TileGuard::Function(FunctionGuard::Domain(Predicate::Record(fields))) = upstream else {
+        let TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
+            RecordPredicate::Product(fields),
+        ))) = upstream
+        else {
             panic!("expected Function/Domain/Record guard, got {upstream:?}");
         };
         assert_eq!(
@@ -1675,7 +1675,7 @@ mod tests {
     #[test]
     fn permuting_a_record_domain_permutes_a_staircase_statement() {
         let (mut input_tile, input_tiling) = make_three_field_records_tile_and_tiling();
-        let whole = Predicate::Record(HashMap::from([
+        let whole = Predicate::record(HashMap::from([
             (tuple_field(0), Predicate::at_or_below(Value::Int(3))),
             (tuple_field(1), Predicate::True),
             (tuple_field(2), Predicate::True),
@@ -1757,7 +1757,7 @@ mod projection_tests {
             Value::UInt(position),
             Value::UInt(position),
         )));
-        TileGuard::Function(FunctionGuard::Domain(Predicate::Record(
+        TileGuard::Function(FunctionGuard::Domain(Predicate::record(
             (0..fields)
                 .map(|i| {
                     let admitted = if i == field {
