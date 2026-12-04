@@ -61,6 +61,34 @@ mod tests {
     }
 
     #[test]
+    fn expanding_an_index_produces_disjoint_arms_and_reuses_an_explicit_union() {
+        let tile = Tile::record(HashMap::from([
+            ("customer".into(), Tile::from_uints(vec![7, 9])),
+            ("order".into(), Tile::from_uints(vec![3, 4])),
+        ]));
+        let indexed = Predicate::from_column_value(&tile);
+        let std::borrow::Cow::Owned(explicit @ Predicate::Or(_)) = indexed.expanded_record() else {
+            panic!("correlated keys expand into a union");
+        };
+        let std::borrow::Cow::Borrowed(Predicate::Or(arms)) = explicit.expanded_record() else {
+            panic!("an explicit union is already expanded");
+        };
+        for customer in [7, 9] {
+            for order in [3, 4] {
+                let key = Value::Record(HashMap::from([
+                    ("customer".into(), Value::UInt(customer)),
+                    ("order".into(), Value::UInt(order)),
+                ]));
+                let present = matches!((customer, order), (7, 3) | (9, 4));
+                assert_eq!(
+                    arms.iter().filter(|arm| arm.contains(&key)).count(),
+                    usize::from(present)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn filling_the_missing_corner_keeps_the_index_and_allows_a_field_split() {
         let keys = |customers, orders| {
             Predicate::from_column_value(&Tile::record(HashMap::from([

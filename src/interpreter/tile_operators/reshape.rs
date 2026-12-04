@@ -278,49 +278,50 @@ fn tuple_field_index(field: &str) -> usize {
 fn flatten_predicate(pred: &Predicate, field_map: &[(SmolStr, Option<SmolStr>)]) -> Predicate {
     match pred.expanded_record().as_ref() {
         Predicate::True | Predicate::False => pred.clone(),
-        // A flattened field named by a union of componentwise predicates splices each, so the
-        // record is the union of the records with that field taking each arm.
-        Predicate::Record(RecordPredicate::Factorized(fields))
-            if let Some((name, arms)) = field_map
-                .iter()
-                .filter(|(_, inner)| inner.is_some())
-                .find_map(|(name, _)| Some((name, fields.get(name)?.alternatives()?))) =>
-        {
-            Predicate::union_all(
-                arms.iter()
-                    .map(|arm| {
-                        let mut taking = fields.clone();
-                        taking.insert(name.clone(), arm.clone());
-                        flatten_predicate(&Predicate::record(taking), field_map)
+        Predicate::Record(RecordPredicate::Factorized(outer_preds)) => {
+            // Distribute a flattened field's alternatives, keeping sibling fields fixed.
+            for (name, inner) in field_map {
+                if inner.is_some()
+                    && let Some(field) = outer_preds.get(name)
+                    && let Predicate::Or(arms) = field.expanded_record().as_ref()
+                {
+                    return Predicate::union_all(
+                        arms.iter()
+                            .map(|arm| {
+                                let mut taking = outer_preds.clone();
+                                taking.insert(name.clone(), arm.clone());
+                                flatten_predicate(&Predicate::record(taking), field_map)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            // A field the record does not name is unconstrained.
+            Predicate::record(
+                field_map
+                    .iter()
+                    .enumerate()
+                    .map(|(out_idx, (outer_k, inner_k_opt))| {
+                        let outer_pred = outer_preds.get(outer_k).unwrap_or(&Predicate::True);
+                        let out_pred = match inner_k_opt {
+                            None => outer_pred.clone(),
+                            Some(inner_k) => match outer_pred {
+                                Predicate::True => Predicate::True,
+                                Predicate::False => Predicate::False,
+                                Predicate::Record(RecordPredicate::Factorized(inner_preds)) => {
+                                    inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
+                                }
+                                p => unreachable!(
+                                    "a flattened field of a tuple domain is named field by field, \
+                                 got {p:?} for {outer_k}"
+                                ),
+                            },
+                        };
+                        (tuple_field(out_idx), out_pred)
                     })
                     .collect(),
             )
         }
-        // A field the record does not name is unconstrained.
-        Predicate::Record(RecordPredicate::Factorized(outer_preds)) => Predicate::record(
-            field_map
-                .iter()
-                .enumerate()
-                .map(|(out_idx, (outer_k, inner_k_opt))| {
-                    let outer_pred = outer_preds.get(outer_k).unwrap_or(&Predicate::True);
-                    let out_pred = match inner_k_opt {
-                        None => outer_pred.clone(),
-                        Some(inner_k) => match outer_pred {
-                            Predicate::True => Predicate::True,
-                            Predicate::False => Predicate::False,
-                            Predicate::Record(RecordPredicate::Factorized(inner_preds)) => {
-                                inner_preds.get(inner_k).cloned().unwrap_or(Predicate::True)
-                            }
-                            p => unreachable!(
-                                "a flattened field of a tuple domain is named field by field, \
-                                 got {p:?} for {outer_k}"
-                            ),
-                        },
-                    };
-                    (tuple_field(out_idx), out_pred)
-                })
-                .collect(),
-        ),
         // A region of records is a union of componentwise predicates, and flattening acts one
         // componentwise predicate at a time.
         Predicate::Or(arms) => Predicate::flatten_or(
