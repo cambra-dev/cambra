@@ -85,7 +85,7 @@ Lists do carry an integer *addressing* structure (`xs[i]` is well-defined), but 
 > [chl-sequencing.md](chl-sequencing.md#sequential-and-concurrent-contexts), a write to a `Mut` no
 > longer orders a loop by itself. The context decides whether statements and loop iterations
 > written one after another run in written order or concurrently. A module's top level is a
-> concurrent context, and a function body is a sequential one. `with concurrency::one():` and
+> concurrent context, and a function body is a sequential one. `with concurrency::sequential():` and
 > `with concurrency::unlimited():` change the context of their bodies. A loop that writes a `Mut`
 > declared outside it is an error in a concurrent context.
 

@@ -54,8 +54,8 @@ The proposal adds four mechanisms:
   ([Sequential and concurrent contexts](#sequential-and-concurrent-contexts)).
 - **`Seq`** is a capability that marks a function as meant to be called from a sequential context. A
   function requires it when its callers must order its calls with their other such calls.
-  `with concurrency::one():` creates one, and `with concurrency::unlimited():` removes it, so a
-  concurrent context holds none ([Which functions require `Seq`](#which-functions-require-seq)).
+  `with concurrency::sequential():` creates one, and `with concurrency::unlimited():` removes it, so
+  a concurrent context holds none ([Which functions require `Seq`](#which-functions-require-seq)).
 - **External transactions** run a block of external calls to completion across crashes and reloads,
   and acquire the locks that their calls require. They are deferred to the next reload redesign
   ([External transactions](#external-transactions)).
@@ -88,9 +88,14 @@ Ordering and `Temporal` are independent:
   context's concurrency configuration. A context is **sequential** where it holds `seq`, and
   **concurrent** where it holds `concurrent`.
 - **Statements written one after another in a block are juxtaposed.** The iterations of a loop and
-  the elements of a comprehension are juxtaposed as if they were adjacent statements.
+  the elements of a comprehension are juxtaposed as if they were adjacent statements, one for each
+  position of the source.
 - **In a sequential context, juxtaposed statements run as `𝑠₁ ; 𝑠₂`.** The program behaves as if
   `𝑠₁` ran to its end before `𝑠₂` started. The table below gives the end of each kind of statement.
+- **In a sequential context, a loop's iterations are juxtaposed in its source's position order.**
+  [Ordered loops](chl-spec.md#ordered-loops) defines that order for each kind of source: ascending
+  index for a list, the key type's order for a set or a map, and arrival order for a source. A
+  comprehension's elements follow the same order.
 - **In a concurrent context, juxtaposed statements run as `𝑠₁ | 𝑠₂`.** `𝑠₁` and `𝑠₂` are
   unordered: they run in either order, interleaved, or in parallel.
 - **Data dependencies order effects in both contexts.** An effect whose inputs depend on the
@@ -108,6 +113,15 @@ Ordering and `Temporal` are independent:
 | A call to a function | every effect it causes is done |
 | A loop | every iteration is done; a loop over an unbounded source may never finish |
 
+**[Tentative]** **Only a source whose positions are orderable has a position order.** A
+concatenation `a ++ b` has none, and neither does a map whose key type is not `Orderable`. In a
+sequential context, a loop over such a source is an error where its body writes a `Mut` declared
+outside it or calls the world, because nothing fixes the order of those effects. Where the body does
+neither, every order gives the same result, and the loop needs no order. A loop that should run one
+iteration at a time in any order is written inside `with concurrency::limit(1):`.
+[Ordered loops](chl-spec.md#ordered-loops) already requires `Orderable` where the body writes a
+`Mut` declared outside the loop. This rule adds calls to the world.
+
 #### Where `Concurrency` comes from
 
 **[Decided]**
@@ -122,7 +136,7 @@ Ordering and `Temporal` are independent:
 
 | Block | `Concurrency` in its body | Supplies to its body | Removes from its body |
 | --- | --- | --- | --- |
-| `with concurrency::one():` | `seq` | a new `Seq` | nothing |
+| `with concurrency::sequential():` | `seq` | a new `Seq` | nothing |
 | `with concurrency::unlimited():` | `concurrent` | nothing | `Seq`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
 | `with txn::begin():` | `seq` | `Transaction` | `RunTransaction` |
 | `with external::begin():` | `seq` | a new `Seq`, and the locks its body requires | nothing |
@@ -136,8 +150,8 @@ Ordering and `Temporal` are independent:
 
 **[Decided]**
 
-- **`Seq` is a capability.** `with concurrency::one():` and `with external::begin():` supply a new
-  one to their bodies. `with concurrency::unlimited():` removes it from its body, and the run
+- **`Seq` is a capability.** `with concurrency::sequential():` and `with external::begin():` supply
+  a new one to their bodies. `with concurrency::unlimited():` removes it from its body, and the run
   supplies none to a module's top level.
 - **`requires Seq` marks a function as meant to be called from a sequential context.** It is part
   of the function's contract, chosen by its author. Neither `AffectWorld` nor `ObserveWorld`
@@ -192,15 +206,15 @@ threads would be parallelism, which the run chooses.
 
 ```python
 for req in server::requests:
-    with concurrency::one():
+    with concurrency::sequential():
         urls = parse_urls(http::get(req.index_url))
         with concurrency::limit(8):
             pages = [http::get(u) for u in urls]   # at most 8 gets at once
         archive::store(pages)                      # after every get is done
 ```
 
-`with concurrency::limit(1):` is not `with concurrency::one():`. It runs one statement at a time in
-any order, holds no `Seq`, and refuses writes to `Mut`s declared outside it.
+`with concurrency::limit(1):` is not `with concurrency::sequential():`. It runs one statement at a
+time in any order, holds no `Seq`, and refuses writes to `Mut`s declared outside it.
 
 **[Open]** — whether a concurrent context nested in another draws from the enclosing limit. A limit
 on calls to an external API needs it to. With a fixed number of slots, every slot can be held by a
@@ -247,7 +261,7 @@ The opening example orders its calls with a block in the loop body:
 
 ```python
 for order in shop::orders:
-    with concurrency::one():
+    with concurrency::sequential():
         financial_client::authorize(order)
         fulfill(order)
         financial_client::charge(order)
@@ -275,8 +289,8 @@ function, such as `handle(order)`, needs no block, because a function body start
   body takes the `Concurrency` of the block around it.
 - **A `Mut` in scope can be read in a concurrent block.** The whole block runs at one point in the
   enclosing sequence, so the `Mut` has one value throughout the block.
-- **A `with concurrency::one():` inside a concurrent block starts a new sequence.** Its steps are
-  ordered with each other and with no step outside it. It restores nothing that
+- **A `with concurrency::sequential():` inside a concurrent block starts a new sequence.** Its steps
+  are ordered with each other and with no step outside it. It restores nothing that
   `with concurrency::unlimited():` removed.
 
 #### What `Seq` guarantees
@@ -285,9 +299,9 @@ function, such as `handle(order)`, needs no block, because a function body start
 ([Which functions require `Seq`](#which-functions-require-seq)).
 
 - **A call to a function that requires `Seq` is ordered with every other call that holds the same
-  `Seq`.** Every context between the `with concurrency::one():` that creates a `Seq` and a call that
-  holds it is sequential, because a concurrent context holds none. So each juxtaposition between
-  them runs as `;`. Nesting inside some `with concurrency::one():` is not enough: a
+  `Seq`.** Every context between the `with concurrency::sequential():` that creates a `Seq` and a
+  call that holds it is sequential, because a concurrent context holds none. So each juxtaposition
+  between them runs as `;`. Nesting inside some `with concurrency::sequential():` is not enough: a
   `with concurrency::unlimited():` in between removes the `Seq`.
 - **A requirement for `Seq` that reaches a concurrent context is an error.**
 - **Where a `Seq` holds, `Concurrency` is `seq`.** Only the top level,
@@ -307,8 +321,8 @@ function's signature records whether its callers have to order it:
 - **A step requires `Seq`.** Its caller calls it where a `Seq` holds, and the call is ordered with
   the other calls that hold the same `Seq`.
 - **An operation does not require `Seq`.** Where its body calls steps, it calls them inside
-  `with concurrency::one():`, which creates a new `Seq` for them. Its author declares that callers
-  need not order it against their other effects.
+  `with concurrency::sequential():`, which creates a new `Seq` for them. Its author declares that
+  callers need not order it against their other effects.
 
 ```python
 def pay(o: Order):             # a step: requires Seq, inferred from bank::debit
@@ -316,13 +330,13 @@ def pay(o: Order):             # a step: requires Seq, inferred from bank::debit
     bank::debit(o)
 
 def purchase(o: Order):        # an operation
-    with concurrency::one():
+    with concurrency::sequential():
         pay(o)
         ship(o)
 ```
 
-Both bodies run in written order. The `with concurrency::one():` block decides the contract, not the
-order.
+Both bodies run in written order. The `with concurrency::sequential():` block decides the contract,
+not the order.
 
 In a sequential context, every call to the world is ordered, including a call to an operation. In a
 concurrent context, calls to operations run concurrently. Two operations that interact only through
@@ -354,7 +368,7 @@ sequential context juxtaposes them.
 
 ```python
 for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
-    with concurrency::one():
+    with concurrency::sequential():
         for r in reqs:                                 # in order within one SKU
             reserve(r)
 ```
@@ -515,7 +529,7 @@ def post(url: String, body: String) -> String requires Seq, Temporal, ObserveWor
 
 def notify_all(D, events: D |=> Event) requires Temporal(D):
     for e in events:           # the position is extended by D, so the body is temporal
-        with concurrency::one():
+        with concurrency::sequential():
             notify(e)
 ```
 
@@ -611,7 +625,7 @@ calls:
 ```python
 purchase(fixed_order)          # error: purchase requires Temporal; position () is not temporal
 for u in ["a", "b"]:           # position 0..2: not temporal
-    with concurrency::one():
+    with concurrency::sequential():
         http::post(u, "")      # error
 ```
 
@@ -718,7 +732,7 @@ when both loops receive the same requests. This is a case of the effect rule und
 unbounded source.
 
 ```python
-with concurrency::one():
+with concurrency::sequential():
     total := 0
     for req in requests:
         total += req.credit
@@ -841,9 +855,9 @@ Two requests run their read and write of the configuration one at a time, so no 
 - [Exceptions](chl-spec.md#exceptions): a call that can raise is written with `try`.
 - [8.2 Transactions](chl-spec.md#82-transactions-with-begin): `with begin():` is spelled
   `with txn::begin():`, sets `seq` for its body and requires `Temporal`. Its body may hold
-  `with concurrency::one():` and `with concurrency::unlimited():` blocks, which the rule against a
-  nested `with` does not cover. Every `with begin():` in the spec, the design docs and the programs
-  becomes `with txn::begin():`.
+  `with concurrency::sequential():` and `with concurrency::unlimited():` blocks, which the rule
+  against a nested `with` does not cover. Every `with begin():` in the spec, the design docs and the
+  programs becomes `with txn::begin():`.
 - [Surface language](../src/ccl/design/mutability.md#surface-language) in the mutability design,
   whose design commitment says that transactional mutability is unordered: two transactions
   juxtaposed in a sequential context commit in written order.
