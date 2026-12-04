@@ -7,6 +7,10 @@ markers have the meanings in
 [Changes to other documents](#changes-to-other-documents) lists the sections that the rules
 replace.
 
+Each topic states its model first and its consequences after it. The model is the set of rules
+that define the constructs. A consequence is behavior that follows from those rules, and it names
+the rules that it follows from.
+
 ## The problem
 
 ```python
@@ -73,60 +77,25 @@ Ordering and `Temporal` are independent:
 
 ## Sequential and parallel contexts
 
-### Juxtaposition
+### The context model
+
+#### Juxtaposition
 
 **[Decided]**
 
 - **The context holds a value of `IsSeq`, which is `seq` or `par`.** A context is **sequential**
   where it holds `seq`, and **parallel** where it holds `par`.
-- **Juxtaposed statements run as `𝑠₁ ; 𝑠₂` in a sequential context, and as `𝑠₁ | 𝑠₂` in a
-  parallel one.** Statements written one after another in a block are juxtaposed. The iterations of
-  a loop and the elements of a comprehension are juxtaposed in the same way, under the context in
-  which the loop or comprehension is written.
-- **`IsSeq` describes meaning.** The compiler need not keep it at run time, and need not run a
-  juxtaposition as written ([A sequential context](#a-sequential-context)).
-
-### Where `IsSeq` comes from
-
-**[Decided]**
-
-- **The run gives a module's top level `par`.**
-- **A function body starts with `seq`, unless the function requires `IsSeq`.** A body that starts
-  with `seq` does not take its caller's `IsSeq`, so the function's meaning does not depend on its
-  caller.
-- **A function that requires `IsSeq` takes its caller's.** The requirement is always written and
-  never inferred, as a trait requirement on a type parameter is
-  ([Writing requirements and effects](chl-spec.md#writing-requirements-and-effects)). A std function
-  that applies a function to each element of a collection can require it. It then orders its calls
-  where its caller is sequential, as a loop does.
-- **A `with` block sets `IsSeq` for its body:**
-
-| Block | `IsSeq` in its body | Supplies to its body | Removes from its body |
-| --- | --- | --- | --- |
-| `with seq::begin():` | `seq` | a new `Seq` | nothing |
-| `with par::begin():` | `par` | nothing | `Seq`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
-| `with txn::begin():` | `seq` | `Transaction` | `RunTransaction` |
-| `with external::begin():` | `seq` | a new `Seq`, and the locks its body requires | nothing |
-
-- **Any other block takes the `IsSeq` of the block around it.** A loop body and the branches of an
-  `if` or a `match` take it. In a parallel context, nested loops all run their iterations
-  concurrently.
-
-**[Open]** — whether a run can give a module's top level `seq`, as a script may need.
-
-### A sequential context
-
-**[Decided]**
-
-- **`𝑠₁ ; 𝑠₂` behaves as if `𝑠₁` ran to its end before `𝑠₂` started.** The compiler may run two
-  statements in another order, or concurrently, where it proves the result the same. A loop runs its
-  iterations in its source's position order ([Ordered loops](chl-spec.md#ordered-loops)), and a
-  comprehension evaluates its elements in that order, under the same proof.
-- **Calls to the world run in written order.** In a sequential context, a call that causes
-  `AffectWorld` or requires `ObserveWorld` starts after its preceding statement finishes. This holds
-  regardless of whether the function requires `Seq`.
-- **Pure statements can be unobservably reordered.** The compiler is free to use dataflow analysis
-  to prove which reorderings don't change the result, and apply any such reordering.
+- **Statements written one after another in a block are juxtaposed.** The iterations of a loop and
+  the elements of a comprehension are juxtaposed in the same way, in the source's position order
+  ([Ordered loops](chl-spec.md#ordered-loops)). They are juxtaposed under the context in which the
+  loop or comprehension is written.
+- **In a sequential context, juxtaposed statements run as `𝑠₁ ; 𝑠₂`.** The program behaves as if
+  `𝑠₁` ran to its end before `𝑠₂` started. The table below gives the end of each kind of statement.
+- **In a parallel context, juxtaposed statements run as `𝑠₁ | 𝑠₂`.** `𝑠₁` and `𝑠₂` run in any
+  order, or concurrently.
+- **Data dependencies order effects in both contexts.** An effect whose inputs depend on the
+  outputs of another effect runs after that effect.
+- **`IsSeq` describes meaning.** The compiler need not keep it at run time.
 
 | Statement | Done when |
 | --- | --- |
@@ -136,45 +105,80 @@ Ordering and `Temporal` are independent:
 | A call to a function | every effect it causes is done |
 | A loop | every iteration is done; a loop over an unbounded source may never finish |
 
-The opening example orders its calls with a block in the loop body:
-
-```python
-for order in shop::orders:
-    with seq::begin():
-        financial_client::authorize(order)
-        fulfill(order)
-        financial_client::charge(order)
-```
-
-The loop is at the top level, so orders run concurrently. The block makes each order's three calls
-run in written order, and makes each order a sequence of its own
-([Steps and operations](#steps-and-operations)). Without the block, the loop body takes `par` from
-the top level. If `authorize` and `charge` require `Seq`, that is an error, since a parallel context
-holds no `Seq`. If they do not, the three calls run concurrently. A loop body that calls one
-function, such as `handle(order)`, needs no block, because a function body starts with `seq`.
-
-### A parallel context
+#### Where `IsSeq` comes from
 
 **[Decided]**
 
-- **`𝑠₁ | 𝑠₂` runs `𝑠₁` and `𝑠₂` in any order, or concurrently,** subject to data dependencies.
-  The statements in a block in a parallel context run this way, and so do the iterations of a loop.
-  A call to a function is one statement, whatever its body holds.
-- **A parallel context holds no `Seq`.** The run supplies none to a module's top level, and
-  `with par::begin():` removes it from its body, because the holders of a `Seq` run in one total
-  order. For the same reason, `with par::begin():` removes `WriteLock(𝑙)` and keeps `ReadLock(𝑙)`
-  ([External transactions](#external-transactions)). It keeps every other capability, such as
-  `Transaction` and `Temporal`.
-- **`Mut`s cannot be declared or written to in a parallel context.** If a `Mut` is in scope in a
-  parallel block, it can be read because the whole block runs at one point in the enclosing
-  sequence, so the `Mut` has one value throughout the block. Note that nested sequential blocks in a
+- **The run gives a module's top level `par`.**
+- **A function body starts with `seq`, unless the function requires `IsSeq`.**
+- **A function that requires `IsSeq` takes its caller's.** The requirement is always written and
+  never inferred, as a trait requirement on a type parameter is
+  ([Writing requirements and effects](chl-spec.md#writing-requirements-and-effects)).
+- **A `with` block sets `IsSeq` for its body, and supplies and removes capabilities.** It changes
+  nothing else in the context.
+
+| Block | `IsSeq` in its body | Supplies to its body | Removes from its body |
+| --- | --- | --- | --- |
+| `with seq::begin():` | `seq` | a new `Seq` | nothing |
+| `with par::begin():` | `par` | nothing | `Seq`, `WriteLock(*)`, and writes to `Mut`s declared outside it |
+| `with txn::begin():` | `seq` | `Transaction` | `RunTransaction` |
+| `with external::begin():` | `seq` | a new `Seq`, and the locks its body requires | nothing |
+
+- **Any other block takes the `IsSeq` of the block around it.** A loop body and the branches of an
+  `if` or a `match` take it.
+
+**[Open]** — whether a run can give a module's top level `seq`, as a script may need.
+
+#### Which functions require `Seq`
+
+**[Decided]**
+
+- **`Seq` is a capability.** `with seq::begin():` and `with external::begin():` supply a new one to
+  their bodies. `with par::begin():` removes it from its body, and the run supplies none to a
+  module's top level.
+- **`requires Seq` is part of a function's contract, chosen by its author.** Neither `AffectWorld`
+  nor `ObserveWorld` implies it.
+- **`Seq` is inferred as every requirement is.** A function that calls a function that requires
+  `Seq` requires it too, unless the call is inside a block that supplies one.
+
+**[Open]** — which std APIs require `Seq`. A proposed policy:
+
+| API | `Seq` | `Temporal` | Reason |
+| --- | --- | --- | --- |
+| A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
+| A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
+| An unordered log | No | Yes | Its lines need no order. |
+| A clock reading | No | Yes | It observes the world and affects nothing. |
+| A random value from the world | No | Yes | Its entropy comes from outside the program. |
+| A pseudo-random value from a seed | No | No | It is a function of its seed and does not require `ObserveWorld`. |
+| A cell read or write | No; it requires `Transaction` | Through the transaction | A transaction's body is sequential. |
+| A feed contribution | No | No | Contributions commute. |
+
+#### `Mut`s in a parallel context
+
+**[Decided]**
+
+- **`Mut`s cannot be declared or written to in a parallel context.** Nested sequential blocks in a
   parallel block still count as being in a parallel block, so `Mut`s declared outside of the
   parallel block cannot be written from par-nested sequential blocks either.
-- **A `with seq::begin():` inside a parallel block starts a new sequence.** Its steps are ordered
-  with each other and with no step outside it. It restores nothing that `with par::begin():`
-  removed.
-- **Data dependencies order effects even in a parallel context.** An effect whose inputs depend on
-  the outputs of another effect is still guaranteed to run after that effect.
+- **A `Mut` parameter requires nothing.** Passing `&x` writes `x` at the call
+  ([Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects)), so
+  the rule above applies at the call.
+- **`Read(x)` and `Write(x)` stay in signatures.** They say which `Mut`s a function reads and
+  writes. Order does not depend on them.
+
+#### Transactions
+
+**[Decided]**
+
+- **`with txn::begin():` is the spelling of `with begin():`.** `txn` names the module that supplies
+  `Transaction`, as `seq` and `par` name theirs.
+- **A transaction's body starts with `seq`.** The cells that a transaction reads and writes behave
+  as `Mut`s in its body.
+- **A transaction requires `Temporal`.** A cell never supplies it.
+- **A transaction does not supply `Seq`.**
+
+#### Limits on a parallel context
 
 **[Tentative]** `par` carries a limit on the statements, loop iterations and comprehension
 elements that run at once. A function that requires `IsSeq` can read it.
@@ -197,46 +201,91 @@ its slot.
 a value computed from it differs between runs. Reading it would observe the world, and require
 `ObserveWorld` and `Temporal` as a clock reading does.
 
-### Which functions require `Seq`
+#### Two effects in one statement
 
-**[Decided]**
+**[Tentative]** In a sequential context, a statement contains at most one sub-expression that writes
+a `Mut` or calls a function that causes `AffectWorld` or requires `ObserveWorld`. If `f` and `g`
+both write `&total`, or both call out, `h(f(x), g(x))` is an error, and the two calls are written
+as separate statements.
 
-- **`requires Seq` is part of a function's contract, chosen by its author.** A call to such a
-  function is ordered with every other call that holds the same `Seq`. Neither `AffectWorld` nor
-  `ObserveWorld` implies it.
-- **The order holds because a parallel context holds no `Seq`.** Every context between the
-  `with seq::begin():` that creates a `Seq` and a call that holds it is sequential, so each
-  juxtaposition between them runs as `;`. Nesting inside some `with seq::begin():` is not enough:
-  a `with par::begin():` in between removes the `Seq`.
-- **`Seq` is inferred as every requirement is.** A function that calls a function that requires
-  `Seq` requires it too, unless the call is inside a block that creates one. `with seq::begin():`
-  and `with external::begin():` create one. A requirement that reaches a parallel context is an
-  error there, since a parallel context holds none.
+Within a statement, only short-circuit `and` and `or` and conditional expressions order
+sub-expressions that have effects. In `k in m.keys() and m[k]! > 0`, the guard establishes that the
+lookup is valid.
+
+**[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
+[Exceptions](chl-spec.md#exceptions) lets the first one written escape.
+
+### Consequences of the context model
+
+#### A sequential context
+
+**[Decided]** These follow from `;` and from the places that give `seq`
+([The context model](#the-context-model)).
+
+- **Pure statements can be unobservably reordered.** The compiler is free to use dataflow analysis
+  to prove which reorderings don't change the result, and apply any such reordering.
+- **Calls to the world run in written order.** In a sequential context, a call that causes
+  `AffectWorld` or requires `ObserveWorld` starts after its preceding statement finishes. This holds
+  regardless of whether the function requires `Seq`. The compiler cannot prove that another order
+  leaves the world in the same state.
+- **A function's meaning does not depend on its caller,** unless the function requires `IsSeq`.
+  Its body starts with `seq` wherever it is called.
+
+The opening example orders its calls with a block in the loop body:
+
+```python
+for order in shop::orders:
+    with seq::begin():
+        financial_client::authorize(order)
+        fulfill(order)
+        financial_client::charge(order)
+```
+
+The loop is at the top level, so orders run concurrently. The block makes each order's three calls
+run in written order, and makes each order a sequence of its own
+([Steps and operations](#steps-and-operations)). Without the block, the loop body takes `par` from
+the top level. If `authorize` and `charge` require `Seq`, that is an error, since a parallel context
+holds no `Seq`. If they do not, the three calls run concurrently. A loop body that calls one
+function, such as `handle(order)`, needs no block, because a function body starts with `seq`.
+
+#### A parallel context
+
+**[Decided]** These follow from `|`, from the places that give `par`, and from what
+`with par::begin():` removes ([The context model](#the-context-model)).
+
+- **A parallel context holds no `Seq`.** The run supplies none to a module's top level, and
+  `with par::begin():` removes it from its body.
+- **`with par::begin():` keeps every capability that it does not remove,** such as `Transaction`,
+  `Temporal` and `ReadLock(𝑙)`.
+- **A call to a function is one statement, whatever its body holds.** The body has a context of its
+  own.
+- **In a parallel context, nested loops all run their iterations concurrently,** because a loop
+  body takes the `IsSeq` of the block around it.
+- **A `Mut` in scope can be read in a parallel block.** The whole block runs at one point in the
+  enclosing sequence, so the `Mut` has one value throughout the block.
+- **A `with seq::begin():` inside a parallel block starts a new sequence.** Its steps are ordered
+  with each other and with no step outside it. It restores nothing that `with par::begin():`
+  removed.
+
+#### What `Seq` guarantees
+
+**[Decided]** These follow from the places that supply and remove `Seq`
+([Which functions require `Seq`](#which-functions-require-seq)).
+
+- **A call to a function that requires `Seq` is ordered with every other call that holds the same
+  `Seq`.** Every context between the `with seq::begin():` that creates a `Seq` and a call that
+  holds it is sequential, because a parallel context holds none. So each juxtaposition between
+  them runs as `;`. Nesting inside some `with seq::begin():` is not enough: a `with par::begin():`
+  in between removes the `Seq`.
+- **A requirement for `Seq` that reaches a parallel context is an error.**
 - **`Seq` does not set the order of statements.** A function body is sequential whether or not the
   function requires `Seq`. An inferred `Seq` can cause an error at a parallel context, and changes
   nothing else.
-- **A `Mut` parameter requires nothing.** Passing `&x` writes `x` at the call
-  ([Discharging requirements and effects](chl-spec.md#discharging-requirements-and-effects)), so
-  the rule for `Mut`s in a parallel context applies at the call.
-- **`Read(x)` and `Write(x)` stay in signatures.** They say which `Mut`s a function reads and
-  writes. Order does not depend on them.
 
-**[Open]** — which std APIs require `Seq`. A proposed policy:
+#### Steps and operations
 
-| API | `Seq` | `Temporal` | Reason |
-| --- | --- | --- | --- |
-| A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
-| A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
-| An unordered log | No | Yes | Its lines need no order. |
-| A clock reading | No | Yes | It observes the world and affects nothing. |
-| A random value from the world | No | Yes | Its entropy comes from outside the program. |
-| A pseudo-random value from a seed | No | No | It is a function of its seed and does not require `ObserveWorld`. |
-| A cell read or write | No; it requires `Transaction` | Through the transaction | A transaction's body is sequential. |
-| A feed contribution | No | No | Contributions commute. |
-
-### Steps and operations
-
-**[Decided]** A function's signature records whether its callers have to order it:
+**[Decided]** These follow from [Which functions require `Seq`](#which-functions-require-seq). A
+function's signature records whether its callers have to order it:
 
 - **A step requires `Seq`.** Its caller calls it where a `Seq` holds, and the call is ordered with
   the other calls that hold the same `Seq`.
@@ -263,25 +312,26 @@ a parallel context, calls to operations run concurrently. Two operations that in
 the world, such as `purchase` and a `send_receipt` written the same way, are ordered only where a
 sequential context juxtaposes them.
 
-### Loops
+#### Loops
 
-**[Decided]**
+**[Decided]** These follow from the juxtaposition of a loop's iterations
+([Juxtaposition](#juxtaposition)).
 
-- **A loop's iterations are juxtaposed under the context in which the loop is written.** They run
-  in its source's position order in a sequential context, and concurrently in a parallel one. Apart
+- **A loop's iterations run in its source's position order in a sequential context, and
+  concurrently in a parallel one.** A comprehension evaluates its elements in the same way. Apart
   from a loop whose body lets an exception escape
   ([Exceptions and loop order](#exceptions-and-loop-order)), a loop is ordered only in a sequential
   context.
 - **A loop in a parallel context writes no `Mut` declared outside it, and its body does not require
-  `Seq`.** Its body takes `par` ([A parallel context](#a-parallel-context)).
+  `Seq`.** Its body takes `par`.
 - **A sequential context does not change a loop's result.** The compiler may run the iterations of
   `total += x` concurrently where it proves the result the same.
-
-**[Decided]** A loop has no header that sets its order. The contexts take that role:
-
-- **`with par::begin():` around a loop asserts that its iterations need no order.** The compiler
-  checks the assertion, since a parallel context refuses writes to `Mut`s declared outside it.
-- **A sequential context runs a loop's iterations in order.**
+- **No loop needs a header that sets its order.** `with par::begin():` around a loop asserts that
+  its iterations need no order, and the compiler checks the assertion, since a parallel context
+  refuses writes to `Mut`s declared outside it. A sequential context runs a loop's iterations in
+  order.
+- **A std function that requires `IsSeq` and applies a function to each element of a collection
+  orders its calls where its caller is sequential,** as a loop does.
 
 **[Tentative]** A group-by gives order within each group of equal keys and none across groups:
 
@@ -292,39 +342,23 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
             reserve(r)
 ```
 
-### Transactions
+#### Transactions in sequential and parallel contexts
 
-**[Decided]**
+**[Decided]** These follow from the rules under [Transactions](#transactions).
 
-- **`with txn::begin():` is the spelling of `with begin():`.** `txn` names the module that supplies
-  `Transaction`, as `seq` and `par` name theirs.
-- **A transaction's body starts with `seq`.** Two transactions juxtaposed in a sequential context
-  commit in written order, and two juxtaposed in a parallel context stay unordered. The cells that a
-  transaction reads and writes behave as `Mut`s in its body.
-- **A transaction requires `Temporal`.** A cell never supplies it. A configuration lookup reads a
-  cell inside a transaction that some event triggered.
-- **A transaction does not supply `Seq`.** A step called inside a transaction takes `Seq` from the
-  context around the transaction.
-- **A parallel context inside a transaction writes no cell.** Concurrent writers of shared state
-  each run their own transaction inside a parallel context.
+- **Two transactions juxtaposed in a sequential context commit in written order, and two
+  juxtaposed in a parallel context stay unordered.**
+- **A step called inside a transaction takes `Seq` from the context around the transaction.**
+- **A parallel context inside a transaction writes no cell,** since the transaction's cells behave
+  as `Mut`s. Concurrent writers of shared state each run their own transaction inside a parallel
+  context.
+- **A configuration lookup reads a cell inside a transaction that some event triggered,** since a
+  cell never supplies `Temporal`.
 
-### Two effects in one statement
+#### Moving code into and out of functions
 
-**[Tentative]** In a sequential context, a statement contains at most one sub-expression that writes
-a `Mut` or calls a function that causes `AffectWorld` or requires `ObserveWorld`. If `f` and `g`
-both write `&total`, or both call out, `h(f(x), g(x))` is an error, and the two calls are written
-as separate statements.
-
-Within a statement, only short-circuit `and` and `or` and conditional expressions order
-sub-expressions that have effects. In `k in m.keys() and m[k]! > 0`, the guard establishes that the
-lookup is valid.
-
-**[Open]** — whether a statement may hold two calls that can raise and cause nothing else.
-[Exceptions](chl-spec.md#exceptions) lets the first one written escape.
-
-### Moving code into and out of functions
-
-**[Decided]**
+**[Decided]** These follow from the places that give `seq` and `par`
+([Where `IsSeq` comes from](#where-isseq-comes-from)).
 
 - **Moving statements from a parallel context into a function body orders them.** The body starts
   with `seq`, so their juxtaposition changes from `𝑠₁ | 𝑠₂` to `𝑠₁ ; 𝑠₂`. Each run of `𝑠₁ ; 𝑠₂`
@@ -335,9 +369,7 @@ lookup is valid.
   a call that may not return is written with `await`
   ([Calls that may not return](#calls-that-may-not-return)).
 - **A function that requires `IsSeq` keeps the meaning of the statements moved into it.** Its body
-  takes its caller's `IsSeq`, so statements moved out of a parallel context stay concurrent. The
-  language server's action that extracts a function writes `requires IsSeq` when the selected
-  statements are in a parallel context.
+  takes its caller's `IsSeq`, so statements moved out of a parallel context stay concurrent.
 - **A parallel context shows the change.** Statements moved out of a block in a parallel context
   into one function become one call, which is one statement of the block
   ([A parallel context](#a-parallel-context)).
@@ -345,9 +377,14 @@ lookup is valid.
   a step is then an error, since a parallel context holds no `Seq`. Calls to operations run
   concurrently, which their contracts allow ([Steps and operations](#steps-and-operations)).
 
+**[Decided]** The language server's action that extracts a function writes `requires IsSeq` when
+the selected statements are in a parallel context.
+
 ## Exceptions
 
-### Marking a call that can raise
+### The exception model
+
+#### Marking a call that can raise
 
 **[Decided]** A call to a function that can raise is written with `try`, as in Swift:
 
@@ -359,16 +396,25 @@ if enabled and try validate(req):
 - **A call that can raise and is written without `try` is an error.** The rule covers a call made
   through a callback.
 - **`try` is required where the compiler could infer it,** as `&` is required at a borrow.
-- **In `enabled and try validate(req)`, `validate` can raise only where `enabled` is true.** The
-  exception propagates to the nearest enclosing `except` that matches it.
 
 **[Open]** — `try:` already opens a handler block ([Exceptions](chl-spec.md#exceptions)). One of
 the two needs another spelling.
 
-### Exceptions and loop order
+#### Exceptions and loop order
 
-**[Decided]** An exception that leaves a loop body orders the loop. A handler around the loop sees
-every iteration before the one that raised, and none after it.
+**[Decided]** An exception that leaves a loop body orders the loop.
+
+**[Open]** — whether the order an escaping exception imposes needs a sequential context. If it
+does, a loop in a parallel context whose body lets an exception escape is an error, as a loop that
+writes a `Mut` declared outside it is. If it does not, the visible `try` is the only mark.
+
+### Consequences of the exception model
+
+**[Decided]** These follow from the rules under [The exception model](#the-exception-model).
+
+- **In `enabled and try validate(req)`, `validate` can raise only where `enabled` is true.** The
+  exception propagates to the nearest enclosing `except` that matches it.
+- **A handler around a loop sees every iteration before the one that raised, and none after it.**
 
 A program that wants every iteration to run and every failure kept calls a std function instead,
 here named `try_each` as a placeholder. It applies a function that can raise to each element. It
@@ -380,13 +426,11 @@ outcomes = try_each(orders, charge)    # one result or exception per order
 
 Each failure is held at its element's position. Over an unbounded source, the collection is live.
 
-**[Open]** — whether the order an escaping exception imposes needs a sequential context. If it
-does, a loop in a parallel context whose body lets an exception escape is an error, as a loop that
-writes a `Mut` declared outside it is. If it does not, the visible `try` is the only mark.
-
 ## Temporal positions
 
-### Anchors
+### The temporal model
+
+#### Anchors
 
 **[Decided]**
 
@@ -394,61 +438,24 @@ writes a `Mut` declared outside it is. If it does not, the visible `try` is the 
   event, and so is a startup event. An event happens before every computation that it anchors. A
   computation is anchored by zero or more events.
 - **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
-  least one event anchors the computation. An effect that requires it runs after every event that
-  anchors it, and once at each position at which it is evaluated
-  ([Positions are domains](#positions-are-domains)).
+  least one event anchors the computation.
 - **Consuming a temporal value discharges `Temporal`.** A temporal value is a collection whose
   keys carry events, such as a source's stream. A `for` loop over one discharges `Temporal` for its
   body, and a comprehension over one does the same for its element.
 - **`Temporal` is separate from `AffectWorld` and from `Seq`.** No construct discharges
   `AffectWorld` ([Output outside the program](chl-spec.md#output-outside-the-program)).
-- **Pure code needs no anchor.** It gives the same result whenever it runs, so the compiler may run
-  it early, late or more than once. Time matters only where a value reaches an effect.
 - **A collection carries events, and a function requires `Temporal`.** These are two properties.
   [The `Temporal` trait and capability](#the-temporal-trait-and-capability) gives the mechanism for
   each.
-- **The top level is not temporal.** No event anchors it. A program that acts at startup iterates a
-  source of startup events, such as `sys::started()` for each start of the run or
-  `sys::version_started()` for each deployed version. Both names are placeholders.
-
-```python
-for _ in sys::started():
-    log::info("started")
-```
+- **No event anchors the top level.** std provides sources of startup events, such as
+  `sys::started()` for each start of the run or `sys::version_started()` for each deployed
+  version. Both names are placeholders.
 
 **[Tentative]** A module may require `Temporal` at its top level, and running it then has to supply
 the capability. A command that runs a script once, such as `cambra exec` (a placeholder), supplies
 it. `cambra run`, which starts a program that keeps running, does not.
 
-### How an anchor travels
-
-**[Tentative]** An anchor travels two ways:
-
-- **Through control.** `for r in server::requests:` anchors everything in its body to the event
-  that produced `r`, including calls whose arguments do not mention `r`.
-- **Through data.** A feed fed in that body and iterated elsewhere anchors its consumer's body too,
-  although the consumer has its own control flow.
-
-```python
-run std::http(port="8080", method="POST", path="/buy") as server
-out: Feed(_)
-for r in server::requests:    # anchored by r's event
-    purchase(parse(r))
-    out << tag(r)             # out holds this contribution at r's position
-for x in out:                 # anchored: every key of out carries an r's event
-    notify(x)                 # once per x, so once per r
-```
-
-A literal collection carries no events. Iterating one in an anchored body multiplies the positions
-without adding events, and iterating one at the top level anchors nothing:
-
-```python
-for r in server::requests:
-    for u in urls:
-        http::get(u)          # once per (r, u), after r's event
-```
-
-### Positions are domains
+#### Positions are domains
 
 **[Tentative]** [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program)
 defines the position of an evaluation as the run's start at the top level, extended by one
@@ -465,7 +472,7 @@ Two operations convert between control and data:
 - **`<<` and comprehension results turn control into data.** They store a value at the current
   position, and that position becomes a key of the collection's domain.
 
-### The `Temporal` trait and capability
+#### The `Temporal` trait and capability
 
 **[Tentative]**
 
@@ -505,7 +512,83 @@ The compiler derives the instances from the structure of a domain:
 | A group-by's domain, the group keys present in its input | No: it refines the key type, not the input's domain |
 | `()`, a literal range, a base type such as `String` | No |
 
-The errors these rules give:
+**[Open]** — whether the property is a trait. Instances on literal ranges and nominal types may be
+hard to keep out, and the compiler can track the property itself instead. The capability, which
+signatures show, is the same either way.
+
+#### Declaring a source or a sink
+
+**[Tentative]** Opening a source and binding a sink are allowed at the top level, because neither
+happens at a point in time:
+
+- **Opening a source declares a stream.** Each of its elements carries the event that produced it.
+- **Binding a sink sends each element of a feed at that element's position.** Each send is anchored
+  through data, so the feed's domain must be temporal. A sink bound to a feed fed at the top level
+  is an error.
+
+The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`
+([7.3 Sources](chl-spec.md#73-sources)), the same effects as a reading and a call. **[Open]** —
+whether `AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or the
+declarations get a requirement of their own.
+
+#### Stable values
+
+**[Open]** A temporal domain does not give a stable value at each key. In
+`[(r, len(reqs)) for r in reqs]` the domain is temporal, but `len(reqs)` changes as requests
+arrive. An external call's arguments have to be fixed by the events that anchor it. Either a
+transaction pins them, or a rule limits an external call's arguments to values those events fix.
+
+### Consequences of the temporal model
+
+#### When an anchored effect runs
+
+**[Decided]** These follow from the rules under [Anchors](#anchors).
+
+- **An effect runs after every event that anchors it, and once at each position at which it is
+  evaluated** ([Positions are domains](#positions-are-domains)).
+- **Pure code needs no anchor.** It gives the same result whenever it runs, so the compiler may run
+  it early, late or more than once. Time matters only where a value reaches an effect.
+- **The top level is not temporal.** A program that acts at startup iterates a source of startup
+  events:
+
+```python
+for _ in sys::started():
+    log::info("started")
+```
+
+#### How an anchor travels
+
+**[Tentative]** An anchor travels two ways:
+
+- **Through control.** `for r in server::requests:` anchors everything in its body to the event
+  that produced `r`, including calls whose arguments do not mention `r`.
+- **Through data.** A feed fed in that body and iterated elsewhere anchors its consumer's body too,
+  although the consumer has its own control flow.
+
+```python
+run std::http(port="8080", method="POST", path="/buy") as server
+out: Feed(_)
+for r in server::requests:    # anchored by r's event
+    purchase(parse(r))
+    out << tag(r)             # out holds this contribution at r's position
+for x in out:                 # anchored: every key of out carries an r's event
+    notify(x)                 # once per x, so once per r
+```
+
+A literal collection carries no events. Iterating one in an anchored body multiplies the positions
+without adding events, and iterating one at the top level anchors nothing:
+
+```python
+for r in server::requests:
+    for u in urls:
+        http::get(u)          # once per (r, u), after r's event
+```
+
+#### What the `Temporal` instances give
+
+**[Tentative]** These follow from the instances under
+[The `Temporal` trait and capability](#the-temporal-trait-and-capability). The rules reject these
+calls:
 
 ```python
 purchase(fixed_order)          # error: purchase requires Temporal; position () is not temporal
@@ -528,33 +611,9 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 `tagged(server::requests)` returns a collection over the source's domain, so iterating the result
 is anchored. A function that aggregates returns a new domain, so its result is not temporal.
 
-**[Open]** — whether the property is a trait. Instances on literal ranges and nominal types may be
-hard to keep out, and the compiler can track the property itself instead. The capability, which
-signatures show, is the same either way.
-
-### Declaring a source or a sink
-
-**[Tentative]** Opening a source and binding a sink are allowed at the top level, because neither
-happens at a point in time:
-
-- **Opening a source declares a stream.** Each of its elements carries the event that produced it.
-- **Binding a sink sends each element of a feed at that element's position.** Each send is anchored
-  through data, so the feed's domain must be temporal. A sink bound to a feed fed at the top level
-  is an error.
-
-The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`
-([7.3 Sources](chl-spec.md#73-sources)), the same effects as a reading and a call. **[Open]** —
-whether `AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or the
-declarations get a requirement of their own.
-
-### Stable values
-
-**[Open]** A temporal domain does not give a stable value at each key. In
-`[(r, len(reqs)) for r in reqs]` the domain is temporal, but `len(reqs)` changes as requests
-arrive. An external call's arguments have to be fixed by the events that anchor it. Either a
-transaction pins them, or a rule limits an external call's arguments to values those events fix.
-
 ## Completion
+
+### The completion model
 
 **[Tentative]** Track whether a collection is bounded and what input a result needs to become
 available. A collection is **bounded** when the compiler knows that it ends, and **unbounded** when
@@ -562,58 +621,7 @@ it may stay open for as long as the program runs. An input limited to one elemen
 forever. Membership can establish presence on the first match in an unbounded collection. Absence
 is known once every position that could contain a match is final.
 
-### Two loops writing the same variable
-
-**[Tentative]** Reject a second loop that continues the history of a `Mut` written by a first loop
-over an unbounded source. All writes in the first loop precede the first write in the second, even
-when both loops receive the same requests.
-
-```python
-with seq::begin():
-    total := 0
-    for req in requests:
-        total += req.credit
-    for req in requests:
-        total -= req.debit
-```
-
-At `total -= req.debit`, report "This update needs the final value of `total` from the first loop
-over `requests`, which can stay open." Point to that loop. A helper that writes `&total` has the
-same dependency. A completed first batch can seed a live second loop. Two live loops with
-independent accumulators can both advance.
-
-A cell (`Mut(Int, Txn)`) admits both writers when each update is inside `with txn::begin():`. Each
-transaction reads the value at its commit position. Either loop can commit while the other is still
-receiving requests. To require each credit followed by its own debit in request order, put both
-updates in one loop.
-
-### Completing a group in an unbounded collection
-
-**[Tentative]** Infer from filters which inputs can contribute to a requested group, including
-filters inside a helper. A ledger importer assigns each finite batch a receipt day at intake and
-preserves that day on retry. The ledger accepts a posting until two days after its posting day,
-inclusive.
-
-```python
-def admitted(batches):
-    [p for b in batches for p in b.postings if b.received_day <= p.day + 2]
-
-def daily_total(batches, account, day):
-    sum([p.amount for p in admitted(batches) if p.account == account and p.day == day])
-```
-
-For day 4, the filter gives `b.received_day <= 6`. Batches can run in any order, so a day-6 batch
-can contribute after a day-7 batch has been processed. The sum settles once two conditions hold:
-every importer that can supply the account has finished supplying batches through day 6, and the
-sum includes every qualifying posting from those batches. At that point an empty group sums to
-zero. Grouping by `(account, day)` gives each present group the same completion condition while new
-groups can still appear.
-
-An importer can leave receipt day 6 open indefinitely. A caller may require a guaranteed reply
-where the checker cannot establish progress from the adjustments importer. The checker then reports
-"This day-4 total waits for adjustments to finish supplying batches through receipt day 6."
-
-### Which waits are errors
+#### Which waits are errors
 
 **[Tentative]**
 
@@ -647,7 +655,7 @@ establish that `xs` reaches completion under its input assumptions. A limit on t
 elements alone would not discharge it. The requirement could first be inferred, and gain a spelling
 if callers need to state it in a public contract.
 
-### Calls that may not return
+#### Calls that may not return
 
 **[Tentative]**
 
@@ -681,16 +689,73 @@ depends on whether every external call takes a deadline ([Open questions](#open-
 **[Open]** — whether an effect written after `await` on a call whose body loops over an unbounded
 source is an error, as an effect written after the loop itself is.
 
+### Consequences of the completion model
+
+#### Two loops writing the same variable
+
+**[Tentative]** Reject a second loop that continues the history of a `Mut` written by a first loop
+over an unbounded source. All writes in the first loop precede the first write in the second, even
+when both loops receive the same requests. This is a case of the effect rule under
+[Which waits are errors](#which-waits-are-errors): the second loop's writes follow a loop over an
+unbounded source.
+
+```python
+with seq::begin():
+    total := 0
+    for req in requests:
+        total += req.credit
+    for req in requests:
+        total -= req.debit
+```
+
+At `total -= req.debit`, report "This update needs the final value of `total` from the first loop
+over `requests`, which can stay open." Point to that loop. A helper that writes `&total` has the
+same dependency. A completed first batch can seed a live second loop. Two live loops with
+independent accumulators can both advance.
+
+A cell (`Mut(Int, Txn)`) admits both writers when each update is inside `with txn::begin():`. Each
+transaction reads the value at its commit position. Either loop can commit while the other is still
+receiving requests. To require each credit followed by its own debit in request order, put both
+updates in one loop.
+
+#### Completing a group in an unbounded collection
+
+**[Tentative]** Infer from filters which inputs can contribute to a requested group, including
+filters inside a helper. This applies the rule for absence under
+[The completion model](#the-completion-model) to a group. A ledger importer assigns each finite
+batch a receipt day at intake and preserves that day on retry. The ledger accepts a posting until
+two days after its posting day, inclusive.
+
+```python
+def admitted(batches):
+    [p for b in batches for p in b.postings if b.received_day <= p.day + 2]
+
+def daily_total(batches, account, day):
+    sum([p.amount for p in admitted(batches) if p.account == account and p.day == day])
+```
+
+For day 4, the filter gives `b.received_day <= 6`. Batches can run in any order, so a day-6 batch
+can contribute after a day-7 batch has been processed. The sum settles once two conditions hold:
+every importer that can supply the account has finished supplying batches through day 6, and the
+sum includes every qualifying posting from those batches. At that point an empty group sums to
+zero. Grouping by `(account, day)` gives each present group the same completion condition while new
+groups can still appear.
+
+An importer can leave receipt day 6 open indefinitely. A caller may require a guaranteed reply
+where the checker cannot establish progress from the adjustments importer. The checker then reports
+"This day-4 total waits for adjustments to finish supplying batches through receipt day 6."
+
 ## External transactions
 
 **[Decided]** The direction below. Its design in detail and its implementation are deferred until
 reloads need it.
 
+### The external transaction model
+
 - **An external transaction is a block of external calls that runs to its end.** It is neither
-  retried nor rolled back, so it is not a `with txn::begin():` transaction. After a crash, the run
-  continues it. During a reload, the old version finishes the blocks it has started, and
-  computations that new events anchor run on the new version. It is the unit a reload does not
-  split.
+  retried nor rolled back. After a crash, the run continues it. During a reload, the old version
+  finishes the blocks it has started, and computations that new events anchor run on the new
+  version.
 - **It sets `seq` for its body and supplies a new `Seq`.**
 - **Locks are capabilities.** `WriteLock(𝑙)` gives exclusive use of the lock `𝑙`, and the
   dedicated capability `ReadLock(𝑙)` gives shared use. A function that needs exclusion requires
@@ -702,12 +767,27 @@ reloads need it.
 - **A lock is not a parameter of `AffectWorld` or `ObserveWorld`.**
 - **`with external::begin():` acquires its locks automatically.** It infers the locks that its
   body requires, as a transaction infers its footprint. It acquires all of them, in a fixed order,
-  before the block starts, and holds them until the block ends. Acquiring every lock first is
-  conservative two-phase locking, which cannot deadlock.
+  before the block starts, and holds them until the block ends.
 - **Readers share and writers exclude.** Blocks that hold `ReadLock(𝑙)` run at the same time. A
   block that holds `WriteLock(𝑙)` excludes every other block that holds either capability for `𝑙`.
   For the same reason, `with par::begin():` keeps `ReadLock(𝑙)` in its body and removes
-  `WriteLock(𝑙)` ([A parallel context](#a-parallel-context)).
+  `WriteLock(𝑙)` ([Where `IsSeq` comes from](#where-isseq-comes-from)).
+
+The working name is external transaction, and the working spelling is `with external::begin():`.
+"Critical section" means a mutex to some readers and uninterruptible code to others.
+
+**[Open]** — how a program declares a lock, and whether a resource outside the program, such as a
+lock file that another tool reads, can back one.
+
+### Consequences of the external transaction model
+
+These follow from the rules under [The external transaction model](#the-external-transaction-model).
+
+- **An external transaction is not a `with txn::begin():` transaction,** since it is neither
+  retried nor rolled back.
+- **It is the unit that a reload does not split.**
+- **Acquiring its locks cannot deadlock.** Acquiring every lock first, in a fixed order, is
+  conservative two-phase locking.
 - **A block whose body requires no lock excludes no other block,** so parallelism is unchanged.
   Each iteration of a loop runs its own block.
 
@@ -723,12 +803,6 @@ for req in server::requests:
 ```
 
 Two requests run their read and write of the configuration one at a time, so no update is lost.
-
-The working name is external transaction, and the working spelling is `with external::begin():`.
-"Critical section" means a mutex to some readers and uninterruptible code to others.
-
-**[Open]** — how a program declares a lock, and whether a resource outside the program, such as a
-lock file that another tool reads, can back one.
 
 ## Changes to other documents
 
@@ -784,7 +858,7 @@ lock file that another tool reads, can back one.
     that started it, open without limit. Whether every external call takes a deadline is open.
 11. **Limits on parallel contexts.** Whether a nested parallel context draws from the enclosing
     limit, and whether a program can read the available parallelism
-    ([A parallel context](#a-parallel-context)).
+    ([Limits on a parallel context](#limits-on-a-parallel-context)).
 12. **Calls that may not return.** How a signature states the property, and whether the keyword
     is `await`. `await_final(x)` is a call that may not return where a writer of `x` stays live, so
     the two spellings overlap ([Calls that may not return](#calls-that-may-not-return)).
