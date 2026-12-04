@@ -2201,6 +2201,37 @@ fn a_declared_capability_puts_a_block_in_its_store(#[case] clause: &str) {
     );
 }
 
+/// A block calling a callback whose clauses are the tops `requires Context` and `causes
+/// Effect` (less a nested commit and a raise) cannot know which cells the callback reaches, so it plans every cell as read and written: it joins the
+/// store of a variable only another block writes, and both commits still land.
+#[test]
+fn a_block_calling_an_effect_callback_reaches_every_cell() {
+    let code = indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        def atomically(f: (Int => Int requires Context causes Effect except (RunTransaction, Raise(*)))):
+            with begin():
+                _ = f(1)
+        def bump_a(n: Int) => Int:
+            a := a + n
+            n
+        atomically(bump_a)
+        for y in [10, 20]:
+            with begin():
+                b := b + y
+        (await_final(a), await_final(b))
+    "#};
+    assert_eq!(writer_footprints(code)[0], "[a,b]⇒[a,b]");
+    assert_eq!(commit_stores(code), vec!["Txn[a,b]"]);
+    check_tile(
+        code,
+        Tile::record(std::collections::HashMap::from([
+            ("_0".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            ("_1".into(), Tile::Scalar(ColumnValue::Ints(vec![30]))),
+        ])),
+    );
+}
+
 /// **Atomicity holds the store together.** One block writing both keys means they
 /// advance at one commit tick, so they stay one store however the program is
 /// otherwise shaped.
@@ -3593,6 +3624,165 @@ fn a_cell_loan_has_no_commit_domain_of_its_own() {
 "#}, "default realm")]
 fn root_cell_diagnostics(#[case] code: &str, #[case] expected: &str) {
     check_compile_error(code, expected);
+}
+
+/// A transaction's disjoint captured write and explicit loan share one root
+/// but reach distinct fields. Whole-cell storage still commits both writes.
+#[rstest]
+#[case::direct(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a := 7
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::forwarded(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int)):
+        set_a(7)
+        other := 9
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::callback(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def set_a(n: Int):
+        stock.a := n
+    def update(other: Mut(Int), callback):
+        callback(7)
+        other := 9
+    with begin():
+        update(&stock.b, set_a)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::declared_root_bound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(n: Int) causes only WriteCell(stock):
+        stock.a := n
+    with begin():
+        update(7)
+        stock.b := 9
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#})]
+#[case::nested_lent_region(indoc! {r#"
+    stock: Cell({a: Int, pair: {b: Int, c: Int}}) := (a=1, pair=(b=2, c=3))
+    def update(other: Mut({b: Int, c: Int})):
+        stock.a := 7
+        other.b := 9
+    with begin():
+        update(&stock.pair)
+    final = await_final(stock)
+    final.a * 10 + final.pair.b
+"#})]
+fn footprint_disjoint_capture(#[case] code: &str) {
+    check_scalar(code, Value::Int(79));
+}
+
+#[test]
+fn footprint_overlapping_capture_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        def update(other: Mut(Int)):
+            stock.a := 7
+            other := 9
+        with begin():
+            update(&stock.a)
+        await_final(stock)
+    "#},
+        "reached twice",
+    );
+}
+
+/// A captured read-modify-write reads as well as writes its field. It does
+/// not reach a disjoint lent field.
+#[rstest]
+#[case::compound(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        stock.a += 6
+        other += 7
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::read_only_capture(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=7, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 2
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 79)]
+#[case::before_and_after_a_write(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def advance(p: Mut(Int)) => Int:
+        p := 7
+        0
+    out: Feed(Int)
+    with begin():
+        before = stock.a
+        moved = advance(&stock.a)
+        out << before * 100 + moved + stock.a
+    sum(out)
+"#}, 107)]
+/// A copy of a read selects from it as the read would: `update` reads only `stock.a`.
+#[case::copy_selecting_another_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        snapshot = stock
+        other := snapshot.a + 1
+    with begin():
+        update(&stock.b)
+    final = await_final(stock)
+    final.a * 10 + final.b
+"#}, 12)]
+fn footprint_projected_read_and_write(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::Int(expected));
+}
+
+#[rstest]
+#[case::same_field(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        other := stock.a + 1
+    with begin():
+        update(&stock.a)
+    await_final(stock)
+"#})]
+#[case::copy_used_whole(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def total(p: {a: Int, b: Int}) => Int:
+        p.a + p.b
+    def update(other: Mut(Int)):
+        snapshot = stock
+        other := total(snapshot)
+    with begin():
+        update(&stock.b)
+    await_final(stock)
+"#})]
+#[case::place_declared_from_a_read(indoc! {r#"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def update(other: Mut(Int)):
+        local: Mut({a: Int, b: Int}) := stock
+        other := local.a + 1
+    with begin():
+        update(&stock.b)
+    await_final(stock)
+"#})]
+fn footprint_projected_read_overlap_is_rejected(#[case] code: &str) {
+    check_compile_error(code, "reached twice");
 }
 
 /// Each run owns a separate cell. A function crossing a module boundary can lend

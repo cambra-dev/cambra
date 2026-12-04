@@ -136,6 +136,8 @@
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
 
+pub(crate) mod selections;
+
 use crate::ccl::Occurrence;
 use crate::ccl::place::Place;
 use std::collections::{HashMap, HashSet};

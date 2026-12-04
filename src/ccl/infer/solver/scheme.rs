@@ -689,7 +689,7 @@ fn freshen_requirement(
     cache: &mut FreshenCache,
 ) -> crate::ccl::capabilities::Requirement {
     if r.ordering().is_none() {
-        return r.map_trait_types(|t| freshen_above(solver, lim, t, target, cache));
+        return r.map_types(|t| freshen_above(solver, lim, t, target, cache));
     }
     freshen_handle(solver, lim, r, target, cache)
 }
@@ -843,11 +843,8 @@ fn capabilities_level(solver: &mut Solver, capabilities: &Capabilities) -> Level
                         .requires
                         .iter()
                         .map(|r| {
-                            let r = r.requirement();
-                            r.args
+                            r.types()
                                 .iter()
-                                .chain(r.assoc.iter().map(|(_, t)| t))
-                                .chain(r.binders.iter().map(|(_, t)| t))
                                 .map(|t| freshen_level(solver, t))
                                 .max()
                                 .unwrap_or(0)

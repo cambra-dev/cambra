@@ -5648,17 +5648,39 @@ below it.
 
 ### Block footprints
 
-A `with begin():` block's footprint is what its capabilities state it reads and writes of the run's
-transactional state: its `ReadCell` and `WriteCell` capabilities, and the tops holding some. Inlining
-gives a call's body what the call's clause states beyond it, and flattening a block's body onto one
-spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), so a block's
-capabilities still hold a write a function's clause declares and its body does not perform.
-`transact_phase` takes each block's keys, store and read set from them
-(`transact_phase::block_keys`), so the stores follow the capabilities `docs/chl-spec.md`,
-"Discharging requirements and effects", states, a top included. A block in a polymorphic definition
-has in each clone what that clone's use brings ([Capabilities on every
-expression](#capabilities-on-every-expression)), which holds no clause variable, and inlining
-renames a `Mut` parameter in it to the argument (`Subst::apply_capabilities`).
+A transaction's footprint is the union of the regions named by its read requirements and write
+effects, including capabilities held by tops. A concrete region is a root and a path.
+`place::Footprint` excludes source occurrences and inference slots so it is stable in an ordered
+capability set. It retains fields and literal keys; an index whose term is not a literal ranges
+over all entries. Steps after a wildcard still describe a part of each entry.
+
+Inference records the written or lent region of a projected write or explicit loan. A value read
+records, on its mention, the regions its uses select as emission reaches them: product
+projections, lookups and applications at a key, through any `let` copying the value
+(`src/ccl/design/mutability.md`, "A read requires the parts its uses select"). Several uses
+contribute the union of their regions. An ordinary value operand, a place declared from the value,
+a type naming a copy and an unused copy take the region reached there whole. An unknown index
+retains a wildcard.
+
+A whole-place clause covers its subregions; two regions overlap if their roots agree and
+their paths may reach the same part. `CapabilitySet::states` checks coverage, and
+`CapabilitySet::normalized` removes covered read and write regions through the same pruning
+operation used for other capabilities. `CapabilitySet::may_include` checks possible overlap,
+including tops and clause parameters. Exclusivity uses the same region relation. A path through
+a borrowed parameter is prefixed by the argument's path when `Subst::apply_capabilities`
+discharges the parameter. Renaming its binder keeps the path.
+
+Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
+onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including
+a write a function's clause declares and its body does not perform. A block in a polymorphic
+definition has in each clone what that clone's use brings
+([Capabilities on every expression](#capabilities-on-every-expression)).
+
+The commit store remains keyed by whole roots. `transact_phase::block_keys` selects every root
+overlapping a read or write region; it also requests a snapshot for the whole-value
+reconstruction of projected writes. This keeps the physical read/write set conservative.
+Written path clauses, symbolic keys and conflict elision remain unimplemented.
+
 
 ## 5. CCL-specific inference rules
 

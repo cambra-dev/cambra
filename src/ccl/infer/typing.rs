@@ -524,9 +524,33 @@ pub(super) trait Typing {
     fn record_cell_access(&mut self, _name: &Name) {}
 
     /// Record what reading the mutable variable `name` as a value requires, on the node under
-    /// emission, the variable's mention: a position in its history, `Read(name)`, and
-    /// `Transaction` too for a transactional one. Check records nothing.
+    /// emission, the variable's mention: `Transaction` for a transactional one, and the region
+    /// of `Read(name)` its uses select, once they are emitted ([`super::selection`]). Check
+    /// records nothing.
     fn record_read(&mut self, _name: &Name) {}
+
+    /// Take the read selection the node with id `operand` yields as it leaves emission, until
+    /// [`Self::taken_selection`] ([`super::selection`]). Check follows no reads.
+    fn take_selection_from(&mut self, _operand: NodeId) {}
+
+    /// The selection taken since the matching [`Self::take_selection_from`].
+    fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        None
+    }
+
+    /// Run `f`, which emits the body of a `let` of `binding`, with `binding` a copy of
+    /// `selection`, the read selection its right-hand side yielded. Check follows no reads.
+    fn with_read_copy<R>(
+        &mut self,
+        _binding: &TypedBinding,
+        _selection: Option<super::selection::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// Record that the `Defer` whose rule is running binds a sink, when lowering marked it
     /// one, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the program"). Check

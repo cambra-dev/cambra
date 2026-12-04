@@ -239,6 +239,14 @@ fn projected_loans_reject_invalid_places(#[case] program: &str, #[case] message:
     r.a := bump(&r.a)
     r.a * 1000 + r.b
 "#}, 1002)]
+#[case::compound_write_beside_a_disjoint_loan(indoc! {r#"
+    def bump(c: Mut(Int)) => Int:
+        c += 10
+        1
+    r: Mut({a: Int, b: Int}) := (a=1, b=2)
+    r.a += bump(&r.b)
+    r.a * 1000 + r.b
+"#}, 2012)]
 fn projected_writes(#[case] program: &str, #[case] expected: i64) {
     check_scalar(program, Value::Int(expected));
 }
@@ -350,24 +358,6 @@ fn projected_writes(#[case] program: &str, #[case] expected: i64) {
 "#})]
 fn unordered_parts_of_a_statement_cannot_share_a_written_place(#[case] program: &str) {
     expect_place_error(program, "nothing orders them");
-}
-
-/// Not compiled yet: a loan of one field beside a read of another in one statement. A call's
-/// capabilities name the whole variable it borrows from, so the call's write overlaps the read.
-/// The statement is legal and evaluates to 2012.
-#[test]
-fn a_compound_write_beside_a_disjoint_loan_is_not_compiled_yet() {
-    check_compile_error(
-        indoc! {r#"
-            def bump(c: Mut(Int)) => Int:
-                c += 10
-                1
-            r: Mut({a: Int, b: Int}) := (a=1, b=2)
-            r.a += bump(&r.b)
-            r.a * 1000 + r.b
-        "#},
-        "nothing orders them",
-    );
 }
 
 /// A part of a statement runs after every part whose value it uses, and the right operand of

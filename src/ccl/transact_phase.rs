@@ -70,7 +70,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ccl::Duplicate;
 use crate::ccl::{
     BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_TIME, F_WRITE, F_WRITE_TARGETS, FieldKey,
-    HistoryKind, Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
+    Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
     ccl_utils::{free_names_in_value, free_reads, is_free, is_free_in_value, refresh_let_binder},
     feed_nest::LoopFeed,
     mut_elim::{
@@ -99,23 +99,11 @@ use crate::ccl::{
 /// refinements any one contribution carries: a mutable variable seeded at `Int@100` binds
 /// `Mut(Int, _)`, and a keyed one seeded at a concrete map binds
 /// `Mut(Σ (σ : SubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
-fn mut_var_value_ty(ty: &Type) -> Type {
-    fn under_mut(ty: &Type) -> Option<&Type> {
-        match ty {
-            // Only a mutable variable peels to its value; a feed history reads as
-            // its whole stream and is never a root cell target.
-            Type::History {
-                history_kind: HistoryKind::Overwrite,
-                ..
-            } => Some(ty.history_parts().expect("a history").1),
-            Type::Refinement(inner, _) => under_mut(inner),
-            _ => None,
-        }
+fn mut_var_value_ty(mut ty: &Type) -> Type {
+    while let Some(value) = ty.mut_value_type() {
+        ty = value;
     }
-    match under_mut(ty) {
-        Some(v) => mut_var_value_ty(v),
-        None => ty.clone(),
-    }
+    ty.clone()
 }
 
 /// A stripped `with begin():` writer site, before its decision body is built.
@@ -217,7 +205,7 @@ pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<Strin
         match item {
             Capability::Causes(e) => matches!(e, Effect::WriteCell(_) | Effect::RunTransaction),
             Capability::Requires(r) => {
-                let t = &r.requirement().trait_;
+                let t = r.trait_();
                 *t == Trait::transaction() || *t == Trait::read_cell()
             }
             Capability::Every(top) => matches!(
@@ -986,7 +974,7 @@ impl Snapshot<'_> {
                 .with_ty(unit_ty.clone())
                 .doing_of_its_own(&crate::ccl::capabilities::Capabilities::known(
                     crate::ccl::capabilities::CapabilitySet {
-                        causes: [crate::ccl::capabilities::Effect::Write(snapshot)].into(),
+                        causes: [crate::ccl::capabilities::Effect::Write(snapshot.into())].into(),
                         ..Default::default()
                     },
                 ));
@@ -3609,22 +3597,15 @@ fn block_keys(
     keys.sort();
     let writes: Vec<Name> = keys
         .iter()
-        .filter(|k| {
-            set.states(
-                &mut Closed::default(),
-                &Capability::Causes(Effect::WriteCell((**k).clone())),
-            )
-        })
+        .filter(|k| set.may_include(&Capability::Causes(Effect::WriteCell((**k).clone().into()))))
         .map(|k| (*k).clone())
         .collect();
     let read_by_block = free_reads(block);
     let reads = keys
         .iter()
         .filter(|k| {
-            set.states(
-                &mut Closed::default(),
-                &Capability::Requires(Requirement::read_cell((**k).clone())),
-            ) || (writes.contains(k) && read_by_block.contains(**k))
+            set.may_include(&Capability::Requires(Requirement::read_cell((**k).clone())))
+                || (writes.contains(k) && read_by_block.contains(**k))
         })
         .map(|k| (*k).clone())
         .collect();
@@ -5108,7 +5089,10 @@ mod tests {
         sub.ty = int.clone();
         let mut write = Expr::mut_write(pool.clone(), Occurrence::mint(), sub).doing_of_its_own(
             &own(crate::ccl::capabilities::CapabilitySet {
-                causes: [crate::ccl::capabilities::Effect::WriteCell(pool.clone())].into(),
+                causes: [crate::ccl::capabilities::Effect::WriteCell(
+                    pool.clone().into(),
+                )]
+                .into(),
                 ..Default::default()
             }),
         );

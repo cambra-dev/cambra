@@ -1,6 +1,6 @@
 //! Places hold values; reading a place and borrowing it are distinct operations.
 
-use crate::ccl::{Duplicate, Expr, Ids, Name, Occurrence, ProjKey, Type, TypedExprNode};
+use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
 /// The binders of the root cells `expr` declares: its declarations whose storage is
 /// [`crate::ccl::StorageKind::Cell`]. A cell's identity is its α-unique binder, so a local
@@ -63,6 +63,124 @@ pub struct PlaceType<'a> {
     pub value: &'a Type,
 }
 
+/// A region of a place named by a capability. Unlike a `Place`, it carries
+/// neither source occurrences nor mutable inference slots.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Footprint {
+    pub root: Name,
+    pub path: Vec<FootprintStep>,
+}
+
+/// One step in an access region. An unknown index ranges over every entry;
+/// subsequent steps still restrict the region within each entry.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintStep {
+    Field(ProjKey),
+    Index(Option<Lit>),
+}
+
+impl From<Name> for Footprint {
+    fn from(root: Name) -> Self {
+        Self {
+            root,
+            path: Vec::new(),
+        }
+    }
+}
+
+impl FootprintStep {
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => same_field(a, b),
+            (Self::Index(None), Self::Index(_)) => true,
+            (Self::Index(Some(a)), Self::Index(Some(b))) => a == b,
+            _ => false,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.covers(other) || other.covers(self)
+    }
+}
+
+impl Footprint {
+    /// Every part of `other` lies within this region.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.path.len() <= other.path.len()
+            && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
+    }
+
+    /// The regions may reach the same part. Prefixes overlap descendants;
+    /// unrecognized key expressions are never evidence of disjointness.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self
+                .path
+                .iter()
+                .zip(&other.path)
+                .all(|(a, b)| a.overlaps(b))
+    }
+
+    /// The common region, including a literal entry selected out of a wildcard.
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        if !self.overlaps(other) {
+            return None;
+        }
+        let path = (0..self.path.len().max(other.path.len()))
+            .map(|i| match (self.path.get(i), other.path.get(i)) {
+                (Some(a), Some(b)) if a.covers(b) => b.clone(),
+                (Some(a), Some(_)) => a.clone(),
+                (Some(a), None) | (None, Some(a)) => a.clone(),
+                (None, None) => unreachable!(),
+            })
+            .collect();
+        Some(Self {
+            root: self.root.clone(),
+            path,
+        })
+    }
+
+    /// A region relative to a parameter, restated at the argument lent to it.
+    pub fn under(&self, prefix: &Self) -> Self {
+        let mut path = prefix.path.clone();
+        path.extend(self.path.iter().cloned());
+        Self {
+            root: prefix.root.clone(),
+            path,
+        }
+    }
+
+    pub fn renamed(&self, root: Name) -> Self {
+        Self {
+            root,
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for Footprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.root)?;
+        for step in &self.path {
+            match step {
+                FootprintStep::Field(key) => write!(f, ".{key}")?,
+                FootprintStep::Index(Some(key)) => {
+                    use crate::ccl::Lit;
+                    match key {
+                        Lit::Int(n) => write!(f, "[{n}]")?,
+                        Lit::String(s) => write!(f, "[{s:?}]")?,
+                        Lit::Bool(b) => write!(f, "[{b}]")?,
+                        Lit::Unit => f.write_str("[unit]")?,
+                    }
+                }
+                FootprintStep::Index(None) => f.write_str("[*]")?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A step from a place to one of its parts.
 #[derive(Debug, PartialEq)]
 pub enum Projection {
@@ -117,30 +235,24 @@ impl Place {
         }
     }
 
-    pub fn is_whole(&self) -> bool {
-        self.path.is_empty()
+    /// The access region known before inference resolves key expressions. Literal
+    /// keys and product fields are exact; another key ranges over the collection.
+    pub fn footprint(&self) -> Footprint {
+        Footprint {
+            root: self.root.clone(),
+            path: self
+                .path
+                .iter()
+                .map(|p| match p {
+                    Projection::Field { key, .. } => FootprintStep::Field(key.clone()),
+                    Projection::Index(key) => FootprintStep::Index(literal_key(key)),
+                })
+                .collect(),
+        }
     }
 
-    /// Equalities between index terms required for the paths to overlap. Distinct roots
-    /// or distinct fields at the same depth rule out overlap structurally. A prefix
-    /// overlaps its descendants when all shared indices coincide.
-    pub(crate) fn overlap_keys<'a>(&'a self, other: &'a Self) -> Option<Vec<(&'a Expr, &'a Expr)>> {
-        if self.root != other.root {
-            return None;
-        }
-        let mut equalities = Vec::new();
-        for (a, b) in self.path.iter().zip(&other.path) {
-            match (a, b) {
-                (Projection::Field { key: a, .. }, Projection::Field { key: b, .. })
-                    if !same_field(a, b) =>
-                {
-                    return None;
-                }
-                (Projection::Index(a), Projection::Index(b)) => equalities.push((&**a, &**b)),
-                _ => {}
-            }
-        }
-        Some(equalities)
+    pub fn is_whole(&self) -> bool {
+        self.path.is_empty()
     }
 
     /// A whole-place loan is a reference to the lent declaration. A projected loan
@@ -198,6 +310,14 @@ impl Place {
             Projection::Index(key) => Some(key.as_mut()),
             Projection::Field { .. } => None,
         })
+    }
+}
+
+/// The entry selected by a literal key; all other terms require a wildcard region.
+pub(crate) fn literal_key(expr: &Expr) -> Option<Lit> {
+    match &expr.node {
+        TypedExprNode::Lit(lit) => Some(lit.clone()),
+        _ => None,
     }
 }
 
@@ -326,13 +446,13 @@ mod tests {
         };
         assert!(
             with(ProjKey::Index(0))
-                .overlap_keys(&with(ProjKey::Field("_0".into())))
-                .is_some()
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
         );
         assert!(
             !with(ProjKey::Index(1))
-                .overlap_keys(&with(ProjKey::Field("_0".into())))
-                .is_some()
+                .footprint()
+                .overlaps(&with(ProjKey::Field("_0".into())).footprint())
         );
     }
 
@@ -356,11 +476,11 @@ mod tests {
             ..whole.duplicate()
         };
         let other = Place::whole("other", Occurrence::mint());
-        assert!(whole.overlap_keys(&nested).is_some());
-        assert!(left.overlap_keys(&nested).is_some());
-        assert!(nested.overlap_keys(&left).is_some());
-        assert!(!left.overlap_keys(&right).is_some());
-        assert!(!left.overlap_keys(&other).is_some());
+        assert!(whole.footprint().overlaps(&nested.footprint()));
+        assert!(left.footprint().overlaps(&nested.footprint()));
+        assert!(nested.footprint().overlaps(&left.footprint()));
+        assert!(!left.footprint().overlaps(&right.footprint()));
+        assert!(!left.footprint().overlaps(&other.footprint()));
     }
 
     #[test]
