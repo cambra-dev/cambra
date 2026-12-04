@@ -70,9 +70,22 @@ pub(super) fn emit_node_reading(
 ) -> Result<Type, LocatedInferError> {
     let prev = ctx.enter_node(expr.node_id());
     ctx.enter_node_capabilities(&expr.node);
+    // A read's region is what its uses select (`super::selection`): a type naming a copy of one
+    // takes it whole, and a node selecting from an operand takes the operand's selection.
+    ctx.demand_copies_in_types(expr);
+    let operand = crate::ccl::mut_read::selections::selects(expr).map(|(o, _)| o.node_id());
+    if let Some(operand) = operand {
+        ctx.taking.take_from(operand);
+    }
+    let outer = ctx.selection.take();
     // One stack frame per node over the whole tree; grow on demand, as the other
     // pass-level walks do.
     let result = crate::util::ensure_sufficient_stack(|| emit_node_inner(expr, reads, ctx));
+    let taken = operand.and_then(|_| ctx.taking.taken());
+    let began = std::mem::replace(&mut ctx.selection, outer);
+    if result.is_ok() {
+        ctx.yield_selection(expr, began, taken);
+    }
     // The node's capabilities, and what it does of its own, which coalesce resolves in their slots
     // as it resolves `ty` (`src/ccl/design/type-inference.md`, "4.9 Capabilities").
     (expr.capabilities, expr.own_capabilities) = ctx.leave_node_capabilities();
@@ -551,7 +564,7 @@ fn emit_node_inner(
         TypedExprNode::MutWrite { place, value } => {
             let name = &place.root;
             let var_ty = ctx.instantiate_binding(name)?;
-            ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
+            ctx.record_capability(Capability::Causes(Effect::Write(place.footprint())));
             ctx.record_cell_access(name);
             // The written value flows into the mutable variable's *value* type, not
             // the `Mut` place itself — which is what a write means: it updates `V`.
@@ -601,11 +614,12 @@ fn emit_node_inner(
     };
     // A mention of a mutable variable in a position that reads it records the read while it is
     // under emission, on its own variable.
-    if reads
-        && let TypedExprNode::Var(name) = &expr.node
-        && ty.mut_value_type().is_some()
-    {
-        ctx.record_read(name);
+    if let TypedExprNode::Var(name) = &expr.node {
+        if reads && ty.mut_value_type().is_some() {
+            ctx.record_read(name);
+        } else if let Some(copy) = ctx.use_copy(name) {
+            ctx.selection = Some(copy);
+        }
     }
 
     // User-annotation check: constrain_subtype the inferred type to the user's
@@ -1753,10 +1767,12 @@ fn borrowed_arguments<C: Typing>(
                     match borrowed.kind {
                         crate::ccl::place::PlaceKind::Mutable
                         | crate::ccl::place::PlaceKind::Cell => {
-                            ctx.record_capability(Capability::Requires(Requirement::read(
-                                name.clone(),
+                            ctx.record_capability(Capability::Requires(Requirement::read_region(
+                                place.footprint(),
                             )));
-                            ctx.record_capability(Capability::Causes(Effect::Write(name.clone())));
+                            ctx.record_capability(Capability::Causes(Effect::Write(
+                                place.footprint(),
+                            )));
                         }
                         crate::ccl::place::PlaceKind::Deferred => {
                             ctx.record_capability(Capability::Causes(Effect::Append(name.clone())));
@@ -2756,7 +2772,11 @@ pub(super) fn emit_let<C: Typing>(
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let recoveries_before = ctx.recoveries();
-    let (scheme, defined) = emit_let_definition(binding, bound_expr, Some(body), ctx)?;
+    // The binder copies the read selection the right-hand side yields (`super::selection`).
+    ctx.take_selection_from(bound_expr.node_id());
+    let definition = emit_let_definition(binding, bound_expr, Some(body), ctx);
+    let selection = ctx.taken_selection();
+    let (scheme, defined) = definition?;
     ctx.note_binding(&binding.name, &bound_expr.ty, bound_expr.node_id());
     // An annotation states what the binding's type is, which other modules see.
     if binding.user_annotation.is_some() {
@@ -2770,7 +2790,7 @@ pub(super) fn emit_let<C: Typing>(
         if declares_feed {
             ctx.declare_mutable(&binding.name, &binding.ty, None);
         }
-        ctx.subexpr_reading(body, reads)
+        ctx.with_read_copy(binding, selection, |ctx| ctx.subexpr_reading(body, reads))
     })?;
     // Lifting the body type out of the binder's scope must close it over the
     // binding (design §6.2) — see [`Typing::close_let_type`] for the per-mode

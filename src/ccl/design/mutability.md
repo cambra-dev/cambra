@@ -166,6 +166,10 @@ position A-normalization leaves in place, a value-position `match`'s scrutinee. 
 segment references the segment's binder, which is opaque (`^=`), so a type lifted out of its scope
 keeps the binder rather than reading the mutable variable back in its place.
 
+The snapshot binding holds the root's value at its original evaluation position even when its
+read requirement names only a part
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)).
+
 A refinement is what demands the name. Inference refines a computed value by the term that computed
 it, so an operand reading `x` types as `{Int | __elem == x + 1}` — a type naming a mutable
 variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit-operation) and
@@ -247,6 +251,30 @@ its projections where it is not a literal, and a list literal at each element.
 `[z for z in [1, 2, 3, 4] if z > acc]` after a loop writing `acc` is fed as a collection over some
 subset of `0..4`.
 
+### A read requires the parts its uses select
+
+A read takes the variable's whole value where it is performed, and a transaction depends only on
+the parts the program then looks at. A read's region is the union of what its uses select
+(`mut_read::selections`):
+
+- A product projection selects a component and an application at a key selects the entry there,
+  as in `x.a[1]`. A checked lookup selects the entry too, and nothing selects from its `Option`.
+  Applying a stored function selects its result at the key: a function is written only whole,
+  and a whole write overlaps every key. A key other than a literal selects every entry.
+- A `let` copying a selection binds it, whether `mut_read` minted the binder or the source wrote
+  it (`s = x`), and each use of the binder selects from it as the same use of the read would. A
+  copy is never an alias: `s` keeps the value `x` held where the read was performed.
+- Any other use takes the value whole: an operand of a call, a constructor or an operator, a place
+  declared from it (`local: Mut(V) := x`), a type naming a copy, and a copy nothing uses.
+
+Inference applies these rules as it emits each node. The mention begins a selection, each node
+selecting from an operand extends the operand's selection by its step, and a use taking it whole
+records its region on the mention's own capability variable, because the mention performs the read
+([Capabilities on every expression](type-inference.md#capabilities-on-every-expression)). A region
+recorded after the mention left emission reaches every variable the mention's reaches, since a
+capability variable resolves through its edges when it is read. The read segments, the bindings and
+the evaluation order stay as they are.
+
 ## Surface language
 
 The surface syntax and the behaviour a programmer observes — `:=` mutation, `with begin():`
@@ -323,11 +351,14 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   codomains, and projected writes through refined or dependent containers that it cannot
   check. Product shape must be known where the write is emitted.
 
-  `mut_elim::desugar_projected_writes` rebuilds the value from the root and the path. It binds
+  `mut_elim::prepare_mutable_writes` rebuilds the value from the root and the path. It binds
   each containing value once, projects the unaffected fields, and reconstructs the product.
   An index replacement uses `insert`; an intermediate index reads the existing entry first.
-  The history phases receive whole-value writes. A transaction consequently writes the
-  whole root and reads it to preserve the unchanged parts.
+  The write capability names the logical access region: its root and path, as a field or
+  literal entry, with a wildcard for an unrecognized key. The history phases still receive
+  whole-value writes. The commit planner projects the footprint onto its roots and obtains a
+  snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
+  validation set.
 - `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
@@ -508,15 +539,21 @@ place type, with regular mutable loans retaining their binding class even when l
 content.
 It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
 access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-Mut it captures (`captured_mut_writes`). `unordered_accesses` refuses two parts of one statement
-that no rule orders when one writes a place the other uses (`docs/chl-spec.md`, "Ordering within a
-statement"). A statement's parts are the chain of A-normalization's bindings ahead of it, with a
-compound write's indices among them, and a part runs after the parts it names. A read binding is
-shared by the reads of a segment and may move ahead of a loop (`mut_read`), so the check counts a
-read at each use: beside the operands of the part it is an operand of, or within the part whose
-branch or body holds it. A compute function's latent capabilities
-state its captured access; its own parameters and local places are bound in its body. A collection's
-capabilities record its construction and do not represent a later access through that value.
+Mut it captures (`captured_mut_writes`). Loan pairs and capabilities use `Footprint::overlaps` to
+compare regions. For two explicit loans, the resolved index expressions supply an additional SMT
+query: the loans are disjoint if their shared indices cannot all be equal. The call check retains
+each loan separately because a set of capabilities does not record repeated loans.
+`unordered_accesses` refuses two parts of one statement that no rule orders when one writes a region
+the other reads or writes (`docs/chl-spec.md`, "Ordering within a statement"). A statement's parts
+are the chain of A-normalization's bindings ahead of it, with a compound write's indices among
+them, and a part runs after the parts it names. A read binding is shared by the reads of a segment
+and may move ahead of a loop (`mut_read`), so the check counts a read at each use: beside the
+operands of the part it is an operand of, or within the part whose branch or body holds it.
+A compute function's latent capabilities state its captured access; its own parameters and local
+places are bound in its body. `find_latent_capability` checks the functions in a value's type,
+including nominal payloads, both for overlapping access and for effects forbidden inside a place's
+content type. A collection's capabilities record its construction and do not represent a later
+access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and
 contribute when called from another module.
 It may also capture its module's transactional state and write it in a transaction.
