@@ -638,16 +638,14 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
     pub fn intersect(&self, other: &Predicate) -> Predicate {
-        if let (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) = (self, other)
-            && let Some(result) = trie.apply(self, other, Op::Meet)
-        {
-            return result;
-        }
         match (self, other) {
             // True is the universal predicate: identity under intersection.
             (Predicate::True, p) | (p, Predicate::True) => p.clone(),
             // False is the empty predicate: annihilator under intersection.
             (Predicate::False, _) | (_, Predicate::False) => Predicate::False,
+            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+                trie.apply(self, other, Op::Meet)
+            }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
                 Predicate::intervals(a.intersection(b))
             }
@@ -670,11 +668,6 @@ impl Predicate {
     ///
     /// `self ∖ other = { x | x ∈ self ∧ x ∉ other }`
     pub fn minus(&self, other: &Predicate) -> Predicate {
-        if let (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) = (self, other)
-            && let Some(result) = trie.apply(self, other, Op::Minus)
-        {
-            return result;
-        }
         match (self, other) {
             // p ∖ ∅ = p
             (s, o) if o.is_false() => s.clone(),
@@ -682,6 +675,9 @@ impl Predicate {
             (_, o) if o.is_true() => Predicate::False,
             // ∅ ∖ p = ∅
             (s, _) if s.is_false() => Predicate::False,
+            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+                trie.apply(self, other, Op::Minus)
+            }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
                 Predicate::intervals(a.difference(b))
             }
@@ -721,16 +717,14 @@ impl Predicate {
 
     /// Returns the predicate that admits exactly the values accepted by either `self` or `other`.
     pub fn union(&self, other: &Predicate) -> Predicate {
-        if let (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) = (self, other)
-            && let Some(result) = trie.apply(self, other, Op::Join)
-        {
-            return result;
-        }
         match (self, other) {
             // True is the universal predicate: annihilator under union.
             (Predicate::True, _) | (_, Predicate::True) => Predicate::True,
             // False is the empty predicate: identity under union.
             (Predicate::False, p) | (p, Predicate::False) => p.clone(),
+            (Predicate::RecordTrie(trie), _) | (_, Predicate::RecordTrie(trie)) => {
+                trie.apply(self, other, Op::Join)
+            }
             (Predicate::Intervals(a), Predicate::Intervals(b)) => Predicate::intervals(a.union(b)),
             (Predicate::Or(left), Predicate::Or(right)) => {
                 let left_changed = left.len() < right.len();
@@ -1494,53 +1488,8 @@ impl Predicate {
                 if len == 0 {
                     return Predicate::False;
                 }
-                if let Some(indexed) = RecordTrie::column(fields, len) {
-                    return indexed;
-                }
-                // Each group fixes every field except the last. Only that last field
-                // can be unioned independently without introducing absent combinations.
-                let names = crate::interpreter::fields_in_order(fields.keys());
-                let (last_name, prefix) = names.split_last().expect("nonempty record column");
-                let prefix: Vec<_> = prefix.iter().map(|&name| (name, &fields[name])).collect();
-                let last = &fields[*last_name];
-                let group = |first: usize, suffix: &Tile| {
-                    let mut arm: HashMap<_, _> = prefix
-                        .iter()
-                        .map(|&(name, column)| {
-                            let value = column.slice(first..first + 1);
-                            (name.clone(), Predicate::from_column_value(&value))
-                        })
-                        .collect();
-                    arm.insert((*last_name).clone(), Predicate::from_column_value(suffix));
-                    Predicate::Record(arm)
-                };
-                let mut groups = HashMap::<Vec<Value>, Vec<usize>>::new();
-                if !prefix.is_empty() {
-                    for row in 0..len {
-                        let key = prefix
-                            .iter()
-                            .map(|(_, column)| column.index_at(row))
-                            .collect();
-                        groups.entry(key).or_default().push(row);
-                    }
-                }
-                // With a single prefix (including the empty prefix), the entire suffix
-                // column belongs to the first row's group.
-                if groups.len() <= 1 {
-                    return group(0, last);
-                }
-                let mut groups: Vec<_> = groups.into_values().collect();
-                groups.sort_unstable_by_key(|rows| rows[0]);
-                let arms = groups
-                    .into_iter()
-                    .map(|rows| {
-                        group(
-                            rows[0],
-                            &last.select_indices(rows.iter().copied(), rows.len()),
-                        )
-                    })
-                    .collect();
-                Predicate::flatten_or(arms)
+                RecordTrie::column(fields, len)
+                    .expect("a key must be a complete materialized record")
             }
             // Union domains: build one predicate per variant, tracking tags separately.
             Tile::Union(arms) => {

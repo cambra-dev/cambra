@@ -1,6 +1,6 @@
-//! An ordered interval decision tree for flat ordered record keys. An absent edge
+//! An ordered interval decision tree for materialized record keys. An absent edge
 //! rejects the key. An edge at the last field accepts it. Edges are disjoint and
-//! sorted, so lookup and binary operations never scan pairs of record arms.
+//! sorted. Compatible tries combine by sweeping their edges.
 use super::*;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -231,27 +231,108 @@ impl Op {
     }
 }
 
+/// A dense, tile-local coordinate for a field without scalar interval cuts.
+/// The original column keeps the distinction between tagged tiles and boxed variants
+/// when a consumer asks for an ordinary predicate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Dictionary {
+    indices: HashMap<Value, u64>,
+    values: Tile,
+}
+
+impl Dictionary {
+    fn encode(column: &Tile, n: usize) -> (Self, Tile) {
+        let mut indices = HashMap::new();
+        let mut first = Vec::new();
+        let ids = (0..n)
+            .map(|row| {
+                *indices.entry(column.index_at(row)).or_insert_with(|| {
+                    first.push(row);
+                    (first.len() - 1) as u64
+                })
+            })
+            .collect();
+        let values = column.select_indices(first.iter().copied(), first.len());
+        (Self { indices, values }, Tile::from_uints(ids))
+    }
+
+    /// Keep existing slots stable. New distinct values are appended in source order.
+    fn extend(&mut self, other: &Self) {
+        let mut added = Vec::new();
+        for row in 0..other.values.len() {
+            let key = other.values.index_at(row);
+            let next = self.indices.len() as u64;
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.indices.entry(key) {
+                slot.insert(next);
+                added.push(row);
+            }
+        }
+        if !added.is_empty() {
+            self.values.append_column(
+                other
+                    .values
+                    .select_indices(added.iter().copied(), added.len()),
+            );
+        }
+    }
+
+    fn decode(&self, spans: &[Edge]) -> Predicate {
+        let rows = spans.iter().flat_map(|edge| {
+            let (Cut::UInt(lo), Cut::UInt(end)) = (&edge.lo, &edge.end) else {
+                unreachable!("dictionary edges contain only occupied slots");
+            };
+            *lo as usize..*end as usize
+        });
+        let len = rows.clone().count();
+        Predicate::from_column_value(&self.values.select_indices(rows, len))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Field {
+    name: SmolStr,
+    kind: Kind,
+    dictionary: Option<Arc<Dictionary>>,
+}
+
+impl Field {
+    fn region(&self, edges: &[Edge]) -> Predicate {
+        match (&self.dictionary, edges) {
+            (Some(dict), _) => dict.decode(edges),
+            (None, [one]) => self.kind.predicate(&one.lo, &one.end),
+            (None, many) => Predicate::intervals(IntervalSet::new(
+                many.iter()
+                    .map(|edge| self.kind.interval(&edge.lo, &edge.end))
+                    .collect(),
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordTrie {
-    fields: Arc<[(SmolStr, Kind)]>,
+    fields: Arc<[Field]>,
     root: Node,
 }
 
 impl RecordTrie {
     // Prefer the schema of an existing trie. Otherwise a record box can omit the
     // type of an unrestricted field, so infer its type from a peer box.
-    fn schema(arms: &[Predicate]) -> Option<Arc<[(SmolStr, Kind)]>> {
-        let first = match &arms[0] {
-            Predicate::RecordTrie(trie) => return Some(trie.fields.clone()),
-            Predicate::Record(fields) => fields,
-            _ => return None,
-        };
-        if let Some(fields) = arms.iter().find_map(|arm| match arm {
-            Predicate::RecordTrie(trie) => Some(trie.fields.clone()),
+    fn schema(arms: &[Predicate]) -> Option<Arc<[Field]>> {
+        let mut indexed = arms.iter().filter_map(|arm| match arm {
+            Predicate::RecordTrie(t) => Some(t),
             _ => None,
-        }) {
+        });
+        if let Some(first) = indexed.next() {
+            let mut fields = first.fields.clone();
+            for next in indexed {
+                Self::include(&mut fields, &next.fields)?;
+            }
             return Some(fields);
         }
+        let Predicate::Record(first) = &arms[0] else {
+            return None;
+        };
         let names = crate::interpreter::fields_in_order(first.keys());
         names
             .into_iter()
@@ -271,9 +352,101 @@ impl RecordTrie {
                         _ => None,
                     }
                 })?;
-                Some((name.clone(), kind))
+                Some(Field {
+                    name: name.clone(),
+                    kind,
+                    dictionary: None,
+                })
             })
             .collect()
+    }
+
+    fn include(fields: &mut Arc<[Field]>, other: &[Field]) -> Option<()> {
+        if **fields == *other {
+            return Some(());
+        }
+        if fields.len() != other.len() {
+            return None;
+        }
+        for (field, peer) in Arc::make_mut(fields).iter_mut().zip(other) {
+            if field.name != peer.name || field.kind != peer.kind {
+                return None;
+            }
+            match (&mut field.dictionary, &peer.dictionary) {
+                (Some(a), Some(b)) if a != b => Arc::make_mut(a).extend(b),
+                (Some(_), Some(_)) | (None, None) => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Translate occupied dictionary slots before the ordinary interval sweep.
+    /// Two deliveries may give the same number to completely different keys.
+    fn reindex(&self, other: &Self) -> Option<Node> {
+        if self.fields == other.fields {
+            return Some(other.root.clone());
+        }
+        if self.fields.len() != other.fields.len() {
+            return None;
+        }
+        let mut maps = Vec::new();
+        for (field, src) in self.fields.iter().zip(other.fields.iter()) {
+            if field.name != src.name || field.kind != src.kind {
+                return None;
+            }
+            maps.push(match (&field.dictionary, &src.dictionary) {
+                (Some(dst), Some(src)) if dst != src => {
+                    let mut slots = vec![0; src.indices.len()];
+                    for (key, &id) in &src.indices {
+                        slots[id as usize] = *dst.indices.get(key)?;
+                    }
+                    Some(slots)
+                }
+                (Some(_), Some(_)) | (None, None) => None,
+                _ => return None,
+            });
+        }
+        fn translate(node: &Node, maps: &[Option<Vec<u64>>]) -> Node {
+            let Some((map, rest)) = maps.split_first() else {
+                return node.clone();
+            };
+            let Node::Branch(branch) = node else {
+                unreachable!()
+            };
+            let mut edges = Vec::new();
+            for e in branch.iter() {
+                let child = translate(&e.child, rest);
+                if let Some(slots) = map {
+                    let (Cut::UInt(lo), Cut::UInt(end)) = (&e.lo, &e.end) else {
+                        unreachable!()
+                    };
+                    for &slot in &slots[*lo as usize..*end as usize] {
+                        edges.push(Edge {
+                            lo: Cut::UInt(slot),
+                            end: Cut::UInt(slot + 1),
+                            child: child.clone(),
+                        });
+                    }
+                } else {
+                    edges.push(Edge {
+                        lo: e.lo.clone(),
+                        end: e.end.clone(),
+                        child,
+                    });
+                }
+            }
+            if map.is_none() {
+                return Node::Branch(edges.into());
+            }
+            edges.sort_unstable_by(|a, b| a.lo.cmp(&b.lo));
+            let mut joined = Vec::new();
+            for e in edges {
+                add(&mut joined, e.lo, e.end, e.child);
+            }
+            Node::Branch(joined.into())
+        }
+        Some(translate(&other.root, &maps))
     }
 
     pub(super) fn boxes(arms: &[Predicate]) -> Option<Predicate> {
@@ -300,11 +473,10 @@ impl RecordTrie {
         Some(trie.finish())
     }
 
-    /// Enumerate products only for operators which change record field order
-    /// or split the fields into distinct collection levels.
+    /// Materialize disjoint products in the original field domains for structural consumers.
     pub(crate) fn products(&self) -> Vec<Predicate> {
         fn walk(
-            fields: &[(SmolStr, Kind)],
+            fields: &[Field],
             node: &Node,
             path: &mut HashMap<SmolStr, Predicate>,
             out: &mut Vec<Predicate>,
@@ -313,12 +485,12 @@ impl RecordTrie {
                 out.push(Predicate::Record(path.clone()));
                 return;
             };
-            let ((name, kind), rest) = fields.split_first().unwrap();
+            let (field, rest) = fields.split_first().unwrap();
             for e in edges.iter() {
-                path.insert(name.clone(), kind.predicate(&e.lo, &e.end));
+                path.insert(field.name.clone(), field.region(std::slice::from_ref(e)));
                 walk(rest, &e.child, path, out);
             }
-            path.remove(name);
+            path.remove(&field.name);
         }
         let mut out = Vec::new();
         walk(&self.fields, &self.root, &mut HashMap::new(), &mut out);
@@ -327,20 +499,33 @@ impl RecordTrie {
 
     pub(super) fn column(fields: &HashMap<SmolStr, Tile>, n: usize) -> Option<Predicate> {
         let names = crate::interpreter::fields_in_order(fields.keys());
-        let schema = names
-            .iter()
-            .map(|&name| {
-                let kind = match &fields[name] {
-                    Tile::Scalar(ColumnValue::Bools(v)) if v.len() == n => Kind::Bool,
-                    Tile::Scalar(ColumnValue::Ints(v)) if v.len() == n => Kind::Int,
-                    Tile::Scalar(ColumnValue::UInts(v)) if v.len() == n => Kind::UInt,
-                    Tile::Scalar(ColumnValue::Strings(v)) if v.len() == n => Kind::Text,
-                    _ => return None,
-                };
-                Some((name.clone(), kind))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let columns: Vec<_> = names.into_iter().map(|name| &fields[name]).collect();
+        let mut schema = Vec::with_capacity(names.len());
+        use std::borrow::Cow;
+        let mut encoded = Vec::with_capacity(names.len());
+        for name in names {
+            let column = &fields[name];
+            if column.len() != n {
+                return None;
+            }
+            let (kind, dictionary, column) = match column {
+                Tile::Scalar(ColumnValue::Bools(_)) => (Kind::Bool, None, Cow::Borrowed(column)),
+                Tile::Scalar(ColumnValue::Ints(_)) => (Kind::Int, None, Cow::Borrowed(column)),
+                Tile::Scalar(ColumnValue::UInts(_)) => (Kind::UInt, None, Cow::Borrowed(column)),
+                Tile::Scalar(ColumnValue::Strings(_)) => (Kind::Text, None, Cow::Borrowed(column)),
+                Tile::Record { .. } | Tile::Union(_) | Tile::Scalar(_) => {
+                    let (dictionary, ids) = Dictionary::encode(column, n);
+                    (Kind::UInt, Some(Arc::new(dictionary)), Cow::Owned(ids))
+                }
+                _ => return None,
+            };
+            schema.push(Field {
+                name: name.clone(),
+                kind,
+                dictionary,
+            });
+            encoded.push(column);
+        }
+        let columns: Vec<_> = encoded.iter().map(|column| column.as_ref()).collect();
         fn compare(col: &Tile, a: usize, b: usize) -> Ordering {
             match col {
                 Tile::Scalar(ColumnValue::Bools(v)) => v[a].cmp(&v[b]),
@@ -358,14 +543,14 @@ impl RecordTrie {
                 .find(|x| !x.is_eq())
                 .unwrap_or(Ordering::Equal)
         });
-        fn build(order: &[usize], columns: &[&Tile], fields: &[(SmolStr, Kind)]) -> Node {
+        fn build(order: &[usize], columns: &[&Tile], fields: &[Field]) -> Node {
             let Some((col, rest)) = columns.split_first() else {
                 return Node::Accept;
             };
             let mut edges = Vec::new();
             for run in order.chunk_by(|a, b| compare(col, *a, *b).is_eq()) {
                 let key = col.index_at(run[0]);
-                let kind = fields[0].1;
+                let kind = fields[0].kind;
                 add(
                     &mut edges,
                     kind.cut(&key, false).unwrap(),
@@ -390,37 +575,27 @@ impl RecordTrie {
     fn finish(self) -> Predicate {
         let mut node = &self.root;
         let mut product = Vec::new();
-        for (_, kind) in self.fields.iter() {
+        for field in self.fields.iter() {
             let Node::Branch(edges) = node else {
                 unreachable!()
             };
             if edges[1..].iter().any(|e| e.child != edges[0].child) {
                 return Predicate::RecordTrie(self);
             }
-            product.push((*kind, edges));
+            product.push((field, edges));
             node = &edges[0].child;
         }
         Predicate::record(
-            self.fields
-                .iter()
-                .zip(product)
-                .map(|((name, _), (kind, edges))| {
-                    let field = if edges.len() == 1 {
-                        kind.predicate(&edges[0].lo, &edges[0].end)
-                    } else {
-                        Predicate::intervals(IntervalSet::new(
-                            edges.iter().map(|e| kind.interval(&e.lo, &e.end)).collect(),
-                        ))
-                    };
-                    (name.clone(), field)
-                })
+            product
+                .into_iter()
+                .map(|(field, edges)| (field.name.clone(), field.region(edges)))
                 .collect(),
         )
     }
 
     fn encode(&self, pred: &Predicate) -> Option<Option<Node>> {
         if let Predicate::RecordTrie(other) = pred {
-            return (self.fields == other.fields).then(|| Some(other.root.clone()));
+            return self.reindex(other).map(Some);
         }
         if pred == &Predicate::False {
             return Some(None);
@@ -432,15 +607,21 @@ impl RecordTrie {
             }
             return Some(root);
         }
+        // An unrestricted field also includes values outside a local dictionary.
+        // Fall back to the original domains for algebra with external regions.
+        if self.fields.iter().any(|field| field.dictionary.is_some()) {
+            return None;
+        }
         let record = match pred {
             Predicate::True => None,
             Predicate::Record(fields) if fields.len() == self.fields.len() => Some(fields),
             _ => return None,
         };
         let mut child = Node::Accept;
-        for (name, kind) in self.fields.iter().rev() {
+        for coordinate in self.fields.iter().rev() {
+            let kind = coordinate.kind;
             let field = match record {
-                Some(r) => r.get(name)?,
+                Some(r) => r.get(&coordinate.name)?,
                 None => &Predicate::True,
             };
             let (min, limit) = kind.bounds();
@@ -478,15 +659,34 @@ impl RecordTrie {
         Some(Some(child))
     }
 
-    pub(super) fn apply(&self, left: &Predicate, right: &Predicate, op: Op) -> Option<Predicate> {
-        let result = op.apply(self.encode(left)?.as_ref(), self.encode(right)?.as_ref());
-        Some(result.map_or(Predicate::False, |root| {
-            Self {
-                fields: self.fields.clone(),
-                root,
+    pub(super) fn apply(&self, left: &Predicate, right: &Predicate, op: Op) -> Predicate {
+        let mut fields = self.fields.clone();
+        if let (Predicate::RecordTrie(a), Predicate::RecordTrie(b)) = (left, right)
+            && a.fields != b.fields
+        {
+            // Only reuse a merged coordinate system if every dimension is compatible.
+            let mut merged = fields.clone();
+            if Self::include(&mut merged, &b.fields).is_some() {
+                fields = merged;
             }
-            .finish()
-        }))
+        }
+        let index = Self {
+            fields,
+            root: Node::Accept,
+        };
+        if let (Some(a), Some(b)) = (index.encode(left), index.encode(right)) {
+            return op
+                .apply(a.as_ref(), b.as_ref())
+                .map_or(Predicate::False, |root| Self { root, ..index }.finish());
+        }
+        // A general region can admit values outside the materialized dictionary.
+        let left = left.expanded_record();
+        let right = right.expanded_record();
+        match op {
+            Op::Join => left.union(&right),
+            Op::Meet => left.intersect(&right),
+            Op::Minus => left.minus(&right),
+        }
     }
 
     pub(super) fn contains(&self, value: &Value) -> bool {
@@ -494,8 +694,14 @@ impl RecordTrie {
             return false;
         };
         let mut node = &self.root;
-        for (name, kind) in self.fields.iter() {
-            let Some(key) = values.get(name).and_then(|v| kind.cut(v, false)) else {
+        for field in self.fields.iter() {
+            let Some(key) = values
+                .get(&field.name)
+                .and_then(|v| match &field.dictionary {
+                    Some(dict) => dict.indices.get(v).copied().map(Cut::UInt),
+                    None => field.kind.cut(v, false),
+                })
+            else {
                 return false;
             };
             let Node::Branch(edges) = node else {
@@ -516,11 +722,31 @@ impl RecordTrie {
         let Extent::Record(fields) = extent else {
             return false;
         };
+        // A subtraction can remove every occurrence of a tag while keeping the
+        // dictionary shared. Only reachable slots constrain the result's extent.
+        fn admitted(node: &Node, depth: usize, dict: &Dictionary, extent: &Extent) -> bool {
+            let Node::Branch(branch) = node else {
+                unreachable!()
+            };
+            if depth == 0 {
+                dict.decode(branch).is_applicable_to(extent)
+            } else {
+                branch
+                    .iter()
+                    .all(|edge| admitted(&edge.child, depth - 1, dict, extent))
+            }
+        }
         fields.len() == self.fields.len()
-            && self.fields.iter().all(|(name, kind)| {
+            && self.fields.iter().enumerate().all(|(depth, field)| {
                 fields
-                    .get(name)
-                    .is_some_and(|e| Predicate::point(kind.sample()).is_applicable_to(e))
+                    .get(&field.name)
+                    .is_some_and(|e| match &field.dictionary {
+                        Some(dict) => {
+                            Predicate::from_column_value(&dict.values).is_applicable_to(e)
+                                || admitted(&self.root, depth, dict, e)
+                        }
+                        None => Predicate::point(field.kind.sample()).is_applicable_to(e),
+                    })
             })
     }
 }
@@ -601,6 +827,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn separate_batches_keep_nested_and_tagged_keys_correlated() {
+        // Both tags carry the same nested record. Only the tag distinguishes them.
+        let payload = |ids: &[u64]| {
+            Tile::record(HashMap::from([(
+                "site".into(),
+                Tile::from_uints(ids.to_vec()),
+            )]))
+        };
+        let tags = Tile::Union(TagMap::from_arms(vec![
+            (
+                FieldKey::Index(0),
+                UnionArm::new(vec![0, 2], payload(&[7, 9])),
+            ),
+            (
+                FieldKey::Index(1),
+                UnionArm::new(vec![1, 3], payload(&[7, 9])),
+            ),
+        ]));
+        let nested = payload(&[0, 1, 2, 3]);
+        let records = |x: Tile, y: Tile| {
+            Tile::record(HashMap::from([("customer".into(), x), ("order".into(), y)]))
+        };
+        let batch = |customers: &[usize], orders: &[usize]| {
+            Predicate::from_column_value(&records(
+                tags.select_indices(customers.iter().copied(), customers.len()),
+                nested.select_indices(orders.iter().copied(), orders.len()),
+            ))
+        };
+        let a = batch(&[0, 1, 2, 0], &[0, 1, 2, 0]);
+        let b = batch(&[2, 1, 3], &[2, 0, 3]);
+        assert!(matches!(a, Predicate::RecordTrie(_)) && matches!(b, Predicate::RecordTrie(_)));
+        assert_eq!(Predicate::True.intersect(&a), a);
+        let joined = Predicate::union_all(vec![a.clone(), b.clone()]);
+        let Predicate::RecordTrie(joint) = &joined else {
+            panic!("batches of the same key type must share one index");
+        };
+        let products = joint.products();
+        let intersection = a.intersect(&b);
+        let remaining = joined.minus(&a);
+        let complement = Predicate::True.minus(&a);
+        let binary_union = a.union(&b);
+        let expanded = joined.expanded_record();
+        for x in 0..4 {
+            for y in 0..4 {
+                let key = records(tags.slice(x..x + 1), nested.slice(y..y + 1)).index_at(0);
+                let in_a = x < 3 && x == y;
+                let in_b = [(2, 2), (1, 0), (3, 3)].contains(&(x, y));
+                assert_eq!(a.contains(&key), in_a);
+                assert_eq!(joined.contains(&key), in_a || in_b);
+                assert_eq!(binary_union.contains(&key), in_a || in_b);
+                assert_eq!(expanded.contains(&key), in_a || in_b);
+                assert_eq!(
+                    products.iter().filter(|p| p.contains(&key)).count(),
+                    usize::from(in_a || in_b)
+                );
+                assert_eq!(intersection.contains(&key), in_a && in_b);
+                assert_eq!(remaining.contains(&key), in_b && !in_a);
+                assert_eq!(complement.contains(&key), !in_a);
+            }
+        }
+        assert!(remaining.minus(&b).is_false());
+        let tag_zero = a.minus(&batch(&[1, 3], &[1, 0]));
+        let site = Extent::Record(HashMap::from([(
+            "site".into(),
+            Extent::Base(BaseType::UInt),
+        )]));
+        let narrowed = Extent::Record(HashMap::from([
+            (
+                "customer".into(),
+                Extent::Union(TagMap::from_arms(vec![(FieldKey::Index(0), site.clone())])),
+            ),
+            ("order".into(), site),
+        ]));
+        assert!(matches!(tag_zero, Predicate::RecordTrie(_)));
+        assert!(tag_zero.is_applicable_to(&narrowed));
+        assert!(!a.is_applicable_to(&narrowed));
     }
 
     #[test]
