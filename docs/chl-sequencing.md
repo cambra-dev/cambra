@@ -269,11 +269,11 @@ for order in shop::orders:
 
 The loop is at the top level, so orders run concurrently. The block makes each order's three calls
 run in written order, and makes each order a sequence of its own
-([Steps and operations](#steps-and-operations)). Without the block, the loop body takes `concurrent`
-from the top level. If `authorize` and `charge` require `InOrder`, that is an error, since a
-concurrent context holds no `InOrder`. If they do not, the three calls run concurrently. A loop
-body that calls one function, such as `handle(order)`, needs no block, because a function body
-starts with `sequential`.
+([Steps and jobs](#steps-and-jobs)). Without the block, the loop body takes `concurrent` from the
+top level. If `authorize` and `charge` require `InOrder`, that is an error, since a concurrent
+context holds no `InOrder`. If they do not, the three calls run concurrently. A loop body that calls
+one function, such as `handle(order)`, needs no block, because a function body starts with
+`sequential`.
 
 #### A concurrent context
 
@@ -317,7 +317,7 @@ starts with `sequential`.
   not the function requires `InOrder`. An inferred `InOrder` can cause an error at a
   concurrent context, and changes nothing else.
 
-#### Steps and operations
+#### Steps and jobs
 
 **[Decided]** These follow from
 [Which functions require `InOrder`](#which-functions-require-inorder). A function's signature
@@ -325,7 +325,7 @@ records whether its callers have to order it:
 
 - **A step requires `InOrder`.** Its caller calls it where an `InOrder` holds, and the call is
   ordered with the other calls that hold the same `InOrder`.
-- **An operation does not require `InOrder`.** Where its body calls steps, it calls them inside
+- **A job does not require `InOrder`.** Where its body calls steps, it calls them inside
   `with concurrency::sequential():`, which creates a new `InOrder` for them. Its author declares
   that callers need not order it against their other effects.
 
@@ -334,7 +334,7 @@ def pay(o: Order):             # a step: requires InOrder, inferred from bank::d
     bank::authorize(o)
     bank::debit(o)
 
-def purchase(o: Order):        # an operation
+def purchase(o: Order):        # a job
     with concurrency::sequential():
         pay(o)
         ship(o)
@@ -343,10 +343,10 @@ def purchase(o: Order):        # an operation
 Both bodies run in written order. The `with concurrency::sequential():` block decides the contract,
 not the order.
 
-In a sequential context, every call to the world is ordered, including a call to an operation. In a
-concurrent context, calls to operations run concurrently. Two operations that interact only through
-the world, such as `purchase` and a `send_receipt` written the same way, are ordered only where a
-sequential context juxtaposes them.
+In a sequential context, every call to the world is ordered, including a call to a job. In a
+concurrent context, calls to jobs run concurrently. Two jobs that interact only through the world,
+such as `purchase` and a `send_receipt` written the same way, are ordered only where a sequential
+context juxtaposes them.
 
 #### Loops
 
@@ -411,8 +411,8 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
   into one function become one call, which is one statement of the block
   ([A concurrent context](#a-concurrent-context)).
 - **Moving statements from a function body into a concurrent context removes their order.** A call
-  to a step is then an error, since a concurrent context holds no `InOrder`. Calls to operations
-  run concurrently, which their contracts allow ([Steps and operations](#steps-and-operations)).
+  to a step is then an error, since a concurrent context holds no `InOrder`. Calls to jobs run
+  concurrently, which their contracts allow ([Steps and jobs](#steps-and-jobs)).
 
 **[Decided]** The language server's action that extracts a function writes `requires Concurrency`
 when the selected statements are in a concurrent context.
