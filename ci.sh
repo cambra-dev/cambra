@@ -50,7 +50,7 @@ ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambr
 # pinning a `debug_assert!` passes in the build where the assert fires and only
 # there, and a debug-only path that mints a `NodeId` shifts every id after it.
 # Behavior that depends on *optimization* is out of scope: `profile.no-assertions`
-# keeps `dev`'s `opt-level`, and GitHub raises it for speed alone.
+# optimizes as `profile.dev` does.
 ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
 # The formal model (`formal/`): building it is what elaborates every theorem,
 # evaluates every `#guard`, and checks every headline result's axiom list

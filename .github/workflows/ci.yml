@@ -166,10 +166,8 @@ jobs:
 
   # The suite with debug assertions on. A debug test build checks the provenance gate on every
   # compile, and `random` draws each compiled program's refinement order from the commit and
-  # this job's name (`ci.sh`, `ci_test`). Both test jobs build at `opt-level=1` here only: an
-  # unoptimized suite runs about three times as long, while a local edit-and-rerun loop wants
-  # the cheaper unoptimized rebuild. They also turn off the crate-local ThinLTO an optimized
-  # build otherwise runs, which costs a third of the build for about 7% of the suite's run.
+  # this job's name (`ci.sh`, `ci_test`). Both test jobs build at `opt-level=1` with
+  # `lto = "off"`, which `[profile.dev]` in `Cargo.toml` sets and both test profiles inherit.
   test:
     needs: repo_checks
     if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
@@ -183,8 +181,6 @@ jobs:
       - name: Test
         env:
           CAMBRA_REFINEMENT_ORDER: random:${{ github.sha }}-test
-          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
-          CARGO_PROFILE_TEST_LTO: "off"
         run: ./ci.sh test
 
   # The no-assertions profile compiles with `debug_assertions` disabled and
@@ -199,9 +195,6 @@ jobs:
     needs: repo_checks
     if: ${{ !cancelled() && needs.repo_checks.outputs.is_code_change == 'true' }}
     runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_NO_ASSERTIONS_OPT_LEVEL: "1"
-      CARGO_PROFILE_NO_ASSERTIONS_LTO: "off"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/rust
