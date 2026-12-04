@@ -198,12 +198,10 @@ iteration at a time in any order is written inside `with concurrency::limit(1):`
 
 #### Limits on a concurrent context
 
-**[Tentative]** `with concurrency::limit(𝑛):` sets `concurrent` with a limit of `𝑛`. Like
-`with concurrency::unlimited():`, it supplies nothing to its body, and removes `Seq`, `WriteLock(*)`
-and writes to `Mut`s declared outside it. The limit bounds the statements, loop iterations and
-comprehension elements in progress at once. A function that requires `Concurrency` can read it. It
-is a concurrency limit, which an external API can observe. A limit on worker threads would be
-parallelism, which the run chooses.
+**[Tentative]** `with concurrency::limit(𝑛):` works just like `unlimited` but it bounds the
+statements, loop iterations and comprehension elements in progress at once to the given number. A
+function that requires `Concurrency` can read it. It is a concurrency limit, which an external API
+can observe. A limit on worker threads would be parallelism, which the run chooses.
 
 ```python
 for req in server::requests:
