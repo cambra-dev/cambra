@@ -5746,7 +5746,9 @@ definition has in each clone what that clone's use brings
 `transact_phase::block_keys` selects the storage keys whose regions overlap the block's
 capabilities. The planner splits a record or tuple cell into its immediate components before
 reconstructing projected writes. A deeper projection uses its enclosing component's key.
-See [Product cell keys](mutability.md#product-cell-keys).
+The same regions identify map entry accesses for commit validation and updates within a storage
+key. See [Product cell keys](mutability.md#product-cell-keys) and
+[Map entry commits](mutability.md#map-entry-commits).
 
 
 ## 5. CCL-specific inference rules

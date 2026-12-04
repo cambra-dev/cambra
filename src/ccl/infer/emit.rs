@@ -5304,7 +5304,7 @@ pub(super) fn writer_tap_histories(
         |argument: Expr, function: Expr, t: Type| Expr::apply(argument, function).with_ty(t);
     fields
         .iter()
-        .filter(|(f, _)| f != crate::ccl::F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .map(|(f, t)| {
             let item_domain;
             let domain = if domain.is_txn() {

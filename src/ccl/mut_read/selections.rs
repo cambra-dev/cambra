@@ -8,7 +8,9 @@
 //! (`src/ccl/design/mutability.md`, "A read requires the parts its uses select").
 //!
 //! Inference follows these rules as it emits each node, recording the region on the mention's own
-//! capabilities (`infer::selection`).
+//! capabilities (`infer::selection`). Transaction planning follows them over a block to name the
+//! entry keys its decision evaluates (`transact_phase::entry_accesses`). [`selects`] and
+//! [`copies`] are the rules both apply.
 
 use crate::ccl::{Builtin, Expr, ProjKey, TypedBinding, TypedExprNode, place::ParameterMode};
 

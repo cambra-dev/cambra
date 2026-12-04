@@ -1,6 +1,6 @@
-use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::{F_ENTRY_ACCESSES, Label};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -10,8 +10,8 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
-        TransactKey, Type, TypedExprNode, WriterSite,
+        AggregateKind, Builtin, Expr, FieldKey, Lit, Name, ProjKey, Reading, TagMap, TransactKey,
+        Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
@@ -4013,8 +4013,7 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     };
     fields
         .iter()
-        // `writes` is the decision core; every other field is a tap.
-        .filter(|(f, _)| f != F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .cloned()
         .collect()
 }
@@ -4458,6 +4457,14 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
+        let entries = match w.body.ty.codomain() {
+            Some(ty) => ty
+                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .map(|(_, ty)| ctx.extent_of(ty))
+                .transpose()?,
+            None => None,
+        };
+        let writer = writer.with_entry_accesses(entries);
         set_writer(Arc::new(writer));
     }
 
