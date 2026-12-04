@@ -1442,11 +1442,12 @@ keyless aggregation are rejected.
 
 Both fold by an `Aggregates` list. In a list of fielded components, which folds a collection of
 records, each component's `AggregateKind` folds its own field, and the accumulator is the record of
-the components' accumulators. Each field is seeded with its component's identity. The value awaits
-its first element while any component awaits one. A component awaits one while it is an extreme with
-no identity at its type and has folded no element. A `Sole` component has no field. Two
-contributions to one whole aggregation merge field by field (`Aggregates::merge`). Planning writes a
-list of several components where it fuses aggregations of one collection
+the components' accumulators. Each field is seeded with its component's identity. A component with
+a keep field folds only the rows whose `Bool` keep field holds. The value awaits its first element
+while any component awaits one. A component awaits one while it is an extreme with no identity at
+its type and has folded no element. A `Sole` component has no field. Two contributions to one whole
+aggregation merge field by field (`Aggregates::merge`). Planning writes a list of several
+components where it fuses aggregations of one collection
 ([Aggregations of one collection fold as one](../ccl/design/optimization.md#aggregations-of-one-collection-fold-as-one)).
 
 `MapAggregate` stores one accumulator per complete parent path, not per final key alone: equal keys

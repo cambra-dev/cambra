@@ -634,7 +634,8 @@ performs its narrowing.
 collection into one `aggregates(𝑎₁: 𝛼₁, …)`, so the collection is read once and one accumulator per
 group holds every result. `aggregates` folds a collection of records by a list of kinds
 (`Aggregates`): each component folds one field by its own kind, and the result is the record of
-the components' results.
+the components' results. A component with a keep field folds only the records whose keep field
+holds, so an aggregation of a filtered collection folds beside one of the whole collection.
 
 A `zip` over a group's elements fuses when every arm folds an element-wise map of the zip's input:
 
@@ -646,10 +647,41 @@ A `zip` over a group's elements fuses when every arm folds an element-wise map o
 The zip's input is `𝐷 ⤇ 𝑉`, and each `𝑔ᵢ` maps one element `𝑉 ⇒ 𝑊ᵢ`. A tuple zip names its
 fields by position. An arm takes one of three spellings:
 
-- `𝑔 ▷ map ≫ 𝛼`;
+- a chain `𝑠₁ ≫ … ≫ 𝑠ₖ ≫ 𝛼`, where each step is an element map `𝑔 ▷ map` or a per-group filter
+  `𝑞 ▷ filter_values ▷ map`;
 - a bare `𝛼`, whose map `simplify` removed as `id`;
 - `(map_domain, 𝑐 ▷ const) ▷ curry_over ≫ 𝛼`, which the iteration walk writes for a
   comprehension whose body reads no element. Over the input's own keys it is `(𝑐 ▷ const) ▷ map`.
+
+A filter step becomes a keep field `𝑎ᵢ?` of the record, which holds the maps before the filter,
+then `𝑞`. Several filter steps become one keep field, the conjunction of their predicates. The
+component folds the records where the keep field holds:
+
+```text
+(𝑎: 𝑞 ▷ filter_values ▷ map ≫ 𝑔 ▷ map ≫ 𝛼, …) ▷ zip
+    ⟹  (𝑎?: 𝑞, 𝑎: 𝑔, …) ▷ zip ▷ map ≫ aggregates(𝑎: 𝛼 if 𝑎?, …)
+```
+
+A group whose records all fail `𝑞` folds no record into `𝑎`, which holds the fold of an empty
+collection, as the unfused filter leaves it. A CHL identifier holds no `?` (the `Ident` token in
+`chl-parser/src/lexer.rs`), so a keep field is no arm's field.
+
+A map or a filter after the first filter, `𝑔` above, runs unfused only on the elements the filter
+keeps (`filter_values`, `src/ccl/ops.rs`). The fused row runs it on every element. No operation
+records whether it can fault, so the rewrite takes only those that fault on no input: chains of
+projections, `id`, constants of literals, comparisons, boolean logic, and zips of these
+(`faults_nowhere`). A map such as `10 // 𝑥` after the filter `𝑥 != 0` leaves its arm unfused.
+
+A comprehension over a filtered comprehension of the group reaches the phase as a pair of the
+group and its filtered copy, which each arm projects:
+
+```text
+(𝑓₀, 𝑓₁) ▷ zip ≫ (𝑎: .0 ≫ 𝑟, 𝑏: .1 ≫ 𝑠) ▷ zip  ⟹  fused (𝑎: 𝑓₀ ≫ 𝑟, 𝑏: 𝑓₁ ≫ 𝑠) ▷ zip
+```
+
+The rewrite reads each arm through its component, so the inner filter and the outer one are two
+filter steps of one arm (`ArmZip`). A zip whose arms read the group itself is the case whose pair
+is `id`, so both shapes fuse by one rule. A pair whose arms do not all fuse stays as it is.
 
 A run of adjacent `let`s fuses where each binding folds an element-wise map of one let-bound
 collection `𝑋`. ANF names each aggregation of a record's fields this way:
@@ -664,15 +696,19 @@ refinements included. Such a binding is a count or other constant fold over `�
 compares types, not collections: an `iterate` enumerates the keys its domain type names, so a
 constant fold over another collection of the same domain type joins the run too
 (`a_constant_fold_over_another_collection_of_one_domain` in
-`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). A binding whose map reads an earlier
-binding of the run ends the run. The rewrite reads a run from its first binding, before it rewrites
-the bindings inside the run.
+`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). A binding
+`(iterate ▷ ((𝑋 ≫ 𝑞) ▷ restrict) ≫ cast(𝑣) ≫ …) ▷ 𝛼` folds the elements of `𝑋` that satisfy `𝑞`.
+It joins the run with a keep field holding `𝑞`, under the same domain condition. Its map reads `𝑣`
+at each kept key: `𝑋` itself, `𝑋 ≫ 𝑔`, or a constant `𝑐 ▷ const`. That map and the maps after the
+cast run unfused only at kept keys and fused at every key, so they must fault nowhere, as a map
+after a filter step must. A binding whose map or predicate reads an earlier binding of the run
+ends the run. The rewrite reads a run from its first binding, before it rewrites the bindings
+inside the run.
 
 The rewrite fuses all arms of a `zip` or none. It does not fuse these:
 
 - `sole`, the partial kind, which is a list's only component, or an `aggregates` already fused;
-- an arm with a per-group filter, `𝑞 ▷ filter_values ▷ map ≫ …`, which folds fewer elements than
-  its siblings;
+- an arm with a map or a filter after its first filter that can fault;
 - an arm that is not an aggregation, such as `sum / count`.
 
 The phase runs after the last `simplify`, so it reads each arm in the shape `simplify` leaves.

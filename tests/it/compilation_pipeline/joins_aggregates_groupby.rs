@@ -2067,8 +2067,8 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
 // ---------------------------------------------------------------------------
 
 /// Aggregations that each fold an element-wise map of one collection fold as one `aggregates`
-/// (`src/ccl/design/optimization.md`, "Aggregations of one collection fold as one"). A filtered
-/// arm keeps its own fold.
+/// (`src/ccl/design/optimization.md`, "Aggregations of one collection fold as one"), a filtered
+/// arm among them.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::a_sum_and_a_count_per_group(
@@ -2141,6 +2141,81 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
     "#},
     "[(): (m: 9, n: 3, t: 8)]"
 )]
+// `b`'s two `if`s are one filter, and its map is a projection, so the arms fuse. A group whose
+// rows the filter drops holds `max`'s identity over `Int`, `i64::MIN`.
+#[case::two_guards_and_a_projection_per_group(
+    indoc! {r#"
+        rs = [(v=1, w=10), (v=4, w=20), (v=5, w=30)]
+        out = test_sink()
+        out << [(a=sum([r.w for r in g if r.v > 2]), b=max([r.w for r in g if r.v > 1 if r.w < 30])) for g in groupby(rs, \r -> r.v // 4)]
+    "#},
+    "[(): [(a: 0, b: -9223372036854775808), (a: 50, b: 20)]]"
+)]
+// `r.w * 2` after the filter may fault for all the rewrite knows, so these arms stay unfused.
+#[case::two_guards_and_a_map_per_group(
+    indoc! {r#"
+        rs = [(v=1, w=10), (v=4, w=20), (v=5, w=30)]
+        out = test_sink()
+        out << [(a=sum([r.w for r in g if r.v > 2]), b=max([r.w * 2 for r in g if r.v > 1 if r.w < 30])) for g in groupby(rs, \r -> r.v // 4)]
+    "#},
+    "[(): [(a: 0, b: -9223372036854775808), (a: 50, b: 40)]]"
+)]
+// The inner comprehension's filter and the outer one's are two filter steps of `b`'s arm, which
+// fold as one keep field, their conjunction.
+#[case::a_filter_over_a_filtered_comprehension_per_group(
+    indoc! {r#"
+        rs = [(v=1, w=10), (v=4, w=20), (v=5, w=30), (v=6, w=150)]
+        out = test_sink()
+        out << [(a=sum([r.w for r in g]), b=sum([x.w for x in [r for r in g if r.v > 1] if x.w < 100])) for g in groupby(rs, \r -> r.v // 4)]
+    "#},
+    "[(): [(a: 10, b: 0), (a: 200, b: 50)]]"
+)]
+// `10 // x.v` runs only where the inner filter keeps `x`, so a fused row may not run it at
+// `v == 0`.
+#[case::a_partial_filter_over_a_filtered_comprehension_per_group(
+    indoc! {r#"
+        rs = [(v=0, w=10), (v=4, w=20), (v=5, w=30)]
+        out = test_sink()
+        out << [(a=sum([r.w for r in g]), b=sum([x.w for x in [r for r in g if r.v != 0] if 10 // x.v > 1])) for g in groupby(rs, \r -> r.v // 4)]
+    "#},
+    "[(): [(a: 10, b: 0), (a: 50, b: 50)]]"
+)]
+#[case::filtered_bindings_of_one_collection(
+    indoc! {r#"
+        rs = [(v=1, w=10), (v=4, w=20), (v=5, w=30)]
+        out = test_sink()
+        out << (a=sum([r.w for r in rs if r.v > 2]), m=max([r.w * 2 for r in rs if r.v < 5]), n=sum([1 for r in rs if r.v > 2]))
+    "#},
+    "[(): (a: 50, m: 40, n: 2)]"
+)]
+// `10 // x` runs only where the filter keeps `x`, so a fused row may not run it at `x == 0`.
+#[case::a_partial_map_after_a_filter(
+    indoc! {r#"
+        xs = [0, 2, 5]
+        out = test_sink()
+        out << (a=sum([10 // x for x in xs if x != 0]), n=sum([1 for x in xs]))
+    "#},
+    "[(): (a: 7, n: 3)]"
+)]
+#[case::a_partial_map_after_a_filter_per_group(
+    indoc! {r#"
+        rs = [(v=0, w=10), (v=2, w=20), (v=5, w=30)]
+        out = test_sink()
+        out << [(a=sum([r.w // r.v for r in g if r.v != 0]), n=sum([1 for r in g])) for g in groupby(rs, \r -> r.v // 4)]
+    "#},
+    "[(): [(a: 10, n: 2), (a: 6, n: 1)]]"
+)]
+// The filter of `s` reads `m`, which the run binds before it.
+#[case::a_filter_reading_an_earlier_binding(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        out = test_sink()
+        m = max(xs)
+        s = sum([x for x in xs if x == m])
+        out << (m=m, s=s)
+    "#},
+    "[(): (m: 4, s: 4)]"
+)]
 fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
@@ -2158,10 +2233,38 @@ fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: 
     "MapAggregate",
     1
 )]
-#[case::a_filtered_arm_is_not_fused(
+#[case::a_filtered_arm(
     r"[(a=sum([x for x in g]), b=sum([x for x in g if x > 2])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
     "MapAggregate",
+    1
+)]
+#[case::two_guards_and_a_projection(
+    r"[(a=sum([r.w for r in g if r.v > 2]), b=max([r.w for r in g if r.v > 1 if r.w < 30])) for g in groupby([(v=1, w=10), (v=4, w=20)], \r -> r.v // 4)]",
+    "MapAggregate",
+    1
+)]
+#[case::two_guards_and_a_map_is_not_fused(
+    r"[(a=sum([r.w for r in g if r.v > 2]), b=max([r.w * 2 for r in g if r.v > 1 if r.w < 30])) for g in groupby([(v=1, w=10), (v=4, w=20)], \r -> r.v // 4)]",
+    "MapAggregate",
     2
+)]
+#[case::a_filter_over_a_filtered_comprehension(
+    r"[(a=sum([x for x in g]), b=sum([y for y in [x for x in g if x > 1] if y < 4])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    1
+)]
+#[case::a_partial_filter_over_a_filtered_comprehension_is_not_fused(
+    r"[(a=sum([x for x in g]), b=sum([y for y in [x for x in g if x != 0] if 10 // y > 1])) for g in groupby([0, 2, 3, 4], \x -> x // 2)]",
+    "MapAggregate",
+    2
+)]
+#[case::filtered_bindings_of_one_collection(
+    indoc! {r#"
+        xs = [3, 1, 4]
+        (a=sum([x for x in xs]), b=sum([x for x in xs if x > 2]), n=sum([1 for x in xs if x > 2]))
+    "#},
+    "Aggregate",
+    1
 )]
 #[case::one_collection(
     indoc! {r#"
@@ -2170,6 +2273,14 @@ fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: 
     "#},
     "Aggregate",
     1
+)]
+#[case::a_partial_map_after_a_filter_is_not_fused(
+    indoc! {r#"
+        xs = [0, 2, 5]
+        (a=sum([10 // x for x in xs if x != 0]), n=sum([1 for x in xs]))
+    "#},
+    "Aggregate",
+    2
 )]
 #[case::three_of_one_collection(
     indoc! {r#"
@@ -2184,14 +2295,6 @@ fn several_aggregations_of_one_collection(#[case] code: &str, #[case] expected: 
         xs = [3, 1, 4]
         ys = [1, 2]
         (t=sum([x for x in xs]), n=sum([1 for y in ys]))
-    "#},
-    "Aggregate",
-    2
-)]
-#[case::a_filtered_binding_is_not_fused(
-    indoc! {r#"
-        xs = [3, 1, 4]
-        (a=sum([x for x in xs]), b=sum([x for x in xs if x > 2]))
     "#},
     "Aggregate",
     2
@@ -2211,6 +2314,20 @@ fn several_aggregations_fold_once(#[case] code: &str, #[case] kind: &str, #[case
         kinds.iter().filter(|k| **k == kind).count(),
         count,
         "{code}: {kinds:?}"
+    );
+}
+
+/// A kept extreme with no identity has no value over a complete group its filter empties, and
+/// stops as the unfused extreme does.
+#[test]
+#[should_panic(expected = "`min` of an empty collection has no value")]
+fn a_kept_extreme_over_a_group_its_filter_empties_has_no_value() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+            out << [(n=sum([1 for s in g]), lo=min([s for s in g if s > "z"])) for g in groupby(["a", "b"], \s -> s < "b")]
+        "#},
+        "",
     );
 }
 

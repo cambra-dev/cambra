@@ -658,8 +658,9 @@ pub enum Builtin {
     /// constructor's group collapse.
     Sole,
     /// `aggregates(𝑎₁: 𝑘₁, …) : (𝐷 ⤇ {𝑎₁: 𝑉₁, …}) ⇒ {𝑎₁: 𝑅₁, …}`, and the same over a tuple:
-    /// fold each field of a collection's elements by its own kind ([`Aggregates`]). Planning
-    /// mints it where several aggregations fold one collection
+    /// fold each field of a collection's elements by its own kind ([`Aggregates`]). A component
+    /// with a keep field `𝑎ᵢ?` reads it from the elements too, `𝑎ᵢ?: Bool`, and folds only where
+    /// it holds. Planning mints it where several aggregations fold one collection
     /// (`src/ccl/planning/fuse_aggregates.rs`).
     Aggregates(Aggregates),
     /// `final_or_default : Tuple(Fun(D, T), T) → T` — extract the
@@ -1320,6 +1321,7 @@ mod tests {
             Builtin::Aggregates(Aggregates::new(vec![crate::ccl::AggregateComponent {
                 field: Some("n".into()),
                 kind: AggregateKind::Sum,
+                keep: None,
             }]));
         assert!(
             aggregate.iterates_arg(),
