@@ -3468,9 +3468,9 @@ the bound's holder does not count, and polarity is relative to the polarity the 
 at. A set's element type joined over the comprehension's key stands in the set's data domain, and
 its refinements are dropped as at any positive position.
 
-- On a sum's candidate, the candidate widens to `SubtypesOf` what remains and the candidates' kinds
+- On a sum's candidate, the candidate widens to `RefinementsOf` what remains and the candidates' kinds
   join. A row `box([v for v in xs if v > r])` fed from a loop over `r` contributes
-  `Σ (σ : SubtypesOf(0..3)). σ ⤇ Int`.
+  `Σ (σ : RefinementsOf(0..3)). σ ⤇ Int`.
 - In a data function's domain, or a function's whose kind is not known to be compute
   (`FunKind::has_data_domain`), there is no join: each value has its own keys. Compaction records
   a `JoinViolation` and coalescing reports `NoJoinOverBinder`.
@@ -3800,12 +3800,19 @@ A type kind classifies types, rather than function provenance or witness identit
 | --- | --- | --- |
 | `Enumerated` | A finite list of candidate types | `box` and joins of boxed collections |
 | `UIntRanges` | Unrefined `UIntRange` types | `List` domains |
-| `SubtypesOf(𝑇)` | Types below `𝑇` | `Map` and `Set` key domains |
+| `SubtypesOf(𝑇)` | Types below `𝑇` | Ordinary subtype bounds |
+| `RefinementsOf(𝑇)` | Types below `𝑇` with the same comparison carrier | `Map` and `Set` key domains |
+| `SameCarrierAs(𝑇)` | Types with the same comparison carrier as `𝑇` | Carrier equality constraints |
 | `Type` | All types | `Collection` domains |
+| Kind union | Types admitted by any operand | Combined offers |
+| Kind intersection | Types admitted by every operand | Combined demands |
 
-Containment is defined in [Type kind containment](#type-kind-containment). Compaction combines
-kinds using the lattice described in [Kind merges](#kind-merges). These are separate operations:
-containment may record constraints, whereas compact merging combines existing contributions.
+Written and compacted kinds use the same tree. Each leaf contains types of the corresponding
+representation. A parameter kind can classify type families. The family kind has separate index
+types and a bound on the values the family supplies.
+
+[Type kind containment](#type-kind-containment) decides implications between classifiers.
+[Kind merges](#kind-merges) describes how compaction combines the contributions.
 
 #### Membership is decided at materialization
 
@@ -3828,7 +3835,7 @@ judged whole: equality compares its coalesced predicate, and subtyping reads its
 resolution kept for no tree, such as a display or a specialization key, decides none. A position
 that materializes as a variable has no membership to decide, and the kind stays on the variable.
 
-A kind whose bound is still open records its membership before any check reads it. The membership
+A kind whose bound names an unresolved variable records its membership before any check reads it. The membership
 `𝑑 ∈ SubtypesOf(𝐵)` is the edge `𝑑 <: 𝐵`, and where `𝐵` is an annotation hole (`g: Map(_, _) =
 box(…)`) that edge is the only bound determining it. At the end of the write pass
 ([Coalescing in two passes](#coalescing-in-two-passes)), `settle_open_memberships` in
@@ -3836,6 +3843,11 @@ box(…)`) that edge is the only bound determining it. At the end of the write p
 type. It records `𝑑 <: 𝐵` for each membership the materialization collects whose bound is still
 open. A recording can open another, so the sweep repeats until one records nothing. A check at
 materialization reads the kind's bound resolved, and records nothing on the graph.
+
+A membership in `RefinementsOf(𝐵)` draws a subtype edge and a carrier equality constraint.
+Unresolved carrier components carry `SameCarrierAs` in their kind requirements.
+Each contributing domain draws the subtype edge even where earlier contributions already give
+`𝐵` a candidate type.
 
 An edge that reads the candidate's variable through a substitution records the kind on the
 suspension standing for it there
@@ -3889,6 +3901,12 @@ equate the type with every candidate.
 An edge's substitution acts before the arms compare: a reference it discharges is the domain the
 discharge put there, and a projection under it is the projection of the substituted term. Two
 projections through different binders that each discharge to one term are then one projection.
+
+A compound classifier query reads a singleton witness head after the edge's substitution when
+both contexts agree on its declaration and the prefix that declaration reads. The lookup follows
+earlier singleton witnesses and keeps the filters on the read. For example, under `σ : [0..5]`,
+the candidate in `[σ] ∧ SubtypesOf(0..8)` is a dense range. A filtered read of that candidate
+retains its filter in candidate equality and range membership.
 
 A reference must remain under a binder that classifies it. A sum binds its witnesses within its
 own type and nowhere else, so a node's type names only witnesses its own sums bind
@@ -4074,29 +4092,41 @@ its wire representation.
 The kind operations have separate coverage:
 `differential_admits_vs_lean_model` compares `admits_resolved`, and
 `differential_type_kind_merge_vs_lean_model` compares `CompactTypeKind::merge_kinds`.
+`differential_finite_kind_queries_vs_lean_model` checks containment and common carriers for
+classifiers with finite covers.
+`differential_dense_range_kind_queries_vs_lean_model` checks containment for a source guarded
+by `UIntRanges`. `differential_scoped_witness_equality_vs_lean_model` checks lexical witness
+comparison on products and sums over concrete classifiers.
 `formal/CclFormal/TypeKindIsALattice.lean` proves laws for the model's kind order.
 These do not establish the Rust sum rule's binder correspondence or domain/codomain premises.
 
 ##### Type kind containment
 
-`𝐾₀ <: 𝐾₁` means that every type classified by `𝐾₀` is classified by `𝐾₁`.
-`constrain_type_kinds` implements this matrix:
+`𝐾₀ <: 𝐾₁` holds when every type classified by `𝐾₀` is classified by `𝐾₁`.
+An enumeration compares candidate types with corresponding bound witnesses. `UIntRanges`
+admits each dense range type, including the empty range. The empty enumeration admits zero types.
+Candidate comparison pairs each binder where it is introduced. Its classifier is compared
+under the earlier binders. References outside the compared binders retain their identity.
+A filtered read of a witness applies the refinement to its finite candidates or uses a refined
+bound for an open-ended classifier.
 
-| sub \ sup | `Enumerated(sups)` | `UIntRanges` | `SubtypesOf(𝑏)` | `Type` |
-| --- | --- | --- | --- | --- |
-| `Enumerated(subs)` | Every candidate equals a member of `sups` | Check each candidate | Draw `𝑑 <: 𝑏` per candidate | Accept |
-| `UIntRanges` | Reject | Accept | Reject | Accept |
-| `SubtypesOf(𝑎)` | Reject | Reject | Draw `𝑎 <: 𝑏` | Accept |
-| `Type` | Reject | Reject | Reject | Accept |
+The solver checks for a type that satisfies the source and fails the target. It visits one
+conjunction of admissions and exclusions at a time. A finite enumeration bounds the candidates
+to test. A dense range requirement lets the solver intersect and subtract sets of possible
+lengths. Subtype bounds contribute structural requirements on the same candidate. A record below
+`{x: Int}` and `{y: Int}` must supply both fields.
 
-Enumerated membership uses type equality. In particular, a refined domain is a different
-candidate from its unrefined base. `UIntRanges` tests the whole candidate and refuses
-a refinement over a range, because that domain may have holes.
+A containment premise that directly implies a subtype edge records that edge during inference.
+A union membership whose other arms are refuted solves the remaining arm.
+A closed query can be undecided where the solver has no rule for the remaining premises.
 
-`SubtypesOf` membership of a resolved candidate is a subtype edge, so an unresolved
-`Map(_, 𝑉)` key parameter receives its domains as lower bounds. An unresolved candidate is
-decided where it materializes
-([Membership is decided at materialization](#membership-is-decided-at-materialization)).
+Carrier derivation uses the conjunctions of the classifier. An enumeration contributes every
+candidate the other requirements in its conjunction could admit. `RefinementsOf(𝑇)` and
+`SameCarrierAs(𝑇)` fix the carrier of each admitted type to the carrier of `𝑇`.
+Generalized domains carry the classifier of their original domains, which can establish their
+carrier even when their declaration has no principal subtype bound.
+Extent conversion uses the carrier when it can establish one for the entire classifier.
+A classifier that reads an earlier witness uses the carrier derived in that witness's scope.
 
 ### The domain join needs `box`
 
@@ -4282,23 +4312,17 @@ Treating either as a candidate set would introduce alternatives that no value su
 
 #### Kind merges
 
-`CompactTypeKind::merge` supports mixed kinds as well as equal constructors. Its
-polarity is the enclosing function's: the set of permitted witnesses widens with the
-collection type. `Type` absorbs joins and is the identity for meets.
+`CompactTypeKind::merge` joins kinds by union and meets them by intersection.
+The polarity is the enclosing function's. A kind is a classifier of witness
+types, and the set of permitted witnesses widens with the collection type.
+`Type` absorbs joins and is the identity for meets. The empty enumeration has
+the dual behavior.
 
-| Pair | Join | Meet |
-| --- | --- | --- |
-| Two enumerations | Union | Intersection |
-| Enumeration and `UIntRanges` | `UIntRanges` if every candidate denotes a range; otherwise `Type` | Keep range candidates |
-| Two `SubtypesOf` kinds | Merge parameters positively | Merge parameters negatively |
-| Enumeration and `SubtypesOf(𝑇)` | `SubtypesOf` the join of `𝑇` and the candidates | Keep candidates known below `𝑇` |
-| `UIntRanges` and `SubtypesOf(𝑇)` | `Type` | The singleton `𝑇` if it denotes a range; otherwise empty |
-
-Meet membership uses the compact representation's `is_below` relation. It is incomplete
-with respect to subtyping, so an uncertain candidate is omitted rather than admitted.
-An unresolved bound parameter with no shape contributes an empty kind at a meet. A
-conflicting parameter remains reportable as a materialization error when retained; the
-membership rows do not interpret multiple shapes as a valid type.
+An enumeration of dense range candidates can join `UIntRanges` directly.
+Other mixed kinds retain their operands until membership is checked.
+`UIntRanges ∧ RefinementsOf(0..3)` admits the dense prefixes from `0..0` through
+`0..3`. An open operand remains part of the kind, so an undecided bound does not
+discard a witness.
 
 #### Materialization
 
@@ -4359,7 +4383,7 @@ the leg's domain is a candidate `𝑑 ∈ 𝐾` further refined by its gate, and
 of `𝑑 ⤇ 𝑉` over that domain (`check_realized`). A sum over several witnesses has a leg per
 combination of their candidates, and every candidate has at least one leg.
 
-For a sum over `UIntRanges` or `SubtypesOf(𝐾)`, a leg instantiates the sum's body at its own
+For a sum over a described kind, a leg instantiates the sum's body at its own
 domain. The domain before the branch condition must belong to the type kind. The condition is
 constant in the element, so it selects the whole domain or the empty collection.
 
@@ -6239,7 +6263,7 @@ filter_against(`pair((0, 1)))
 
 The first arm's domain is refined by `p`, so inference reports `NoJoinOverBinder` naming `p`.
 Wrapping each arm in `box` makes each arm a sum, whose candidate widens to
-`SubtypesOf(0..3)`, and the `match` types as `Σ (σ : SubtypesOf(0..3)). σ ⤇ Int`
+`RefinementsOf(0..3)`, and the `match` types as `Σ (σ : RefinementsOf(0..3)). σ ⤇ Int`
 (`tests/it/type_check.rs`, `boxed_arm_dependent_filter_results_join`). Accepting the plain
 collections needs the dependency expressed in terms of values available outside the arm.
 

@@ -1874,7 +1874,7 @@ fn lower_instance_def(
         ctx.type_params_in_scope.push(n.to_string());
         declared.push(PolyParam {
             param: Rc::clone(p),
-            kind: TypeKind::Type,
+            kind: TypeKind::Type.into(),
             bound_at: None,
         });
         spans.push(None);
@@ -1930,7 +1930,7 @@ fn lower_instance_def(
     };
     declared.extend(own.iter().map(|p| PolyParam {
         param: Rc::clone(p),
-        kind: TypeKind::Type,
+        kind: TypeKind::Type.into(),
         bound_at: None,
     }));
     // The trait's signature at the instance's types.

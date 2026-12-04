@@ -2,7 +2,11 @@ import CclFormal.MaterializedMergeIsTheLeastBound
 import CclFormal.WellTypedTermsAreSafe
 import CclFormal.SigmaIsTheElementwiseReading
 import CclFormal.TypeKindIsALattice
-import CclFormal.TypeKindMerge
+import CclFormal.RangeKindQueriesAreSound
+import CclFormal.WitnessComparisonRespectsScope
+import CclFormal.SchemeInstantiationPreservesKinds
+import CclFormal.GeneralizationPreservesClassifierDependencies
+import CclFormal.FiniteScopeChecksDecideMembership
 
 /-!
 # The axiom gate
@@ -21,6 +25,70 @@ added anywhere under `CclFormal/` reaches every theorem that uses it silently.
 A `sorry` is caught the same way: it is an axiom (`sorryAx`), so it appears in these lists rather
 than only in the build log.
 -/
+
+/-- info: 'CclFormal.ClassifierScope.substitute_admission' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.substitute_admission
+
+/-- info: 'CclFormal.ClassifierScope.substitute_containment' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.substitute_containment
+
+/-- info: 'CclFormal.ClassifierScope.singleton_witness_read_evaluates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.singleton_witness_read_evaluates
+
+/--
+info: 'CclFormal.ClassifierScope.filtered_singleton_witness_read_evaluates' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.filtered_singleton_witness_read_evaluates
+
+/--
+info: 'CclFormal.filtered_witness_substitution_excludes_dense_ranges' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms CclFormal.filtered_witness_substitution_excludes_dense_ranges
+
+/--
+info: 'CclFormal.SchemeArguments.instantiation_preserves_membership' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms CclFormal.SchemeArguments.instantiation_preserves_membership
+
+/--
+info: 'CclFormal.SchemeArguments.instantiation_preserves_containment' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms CclFormal.SchemeArguments.instantiation_preserves_containment
+
+/-- info: 'CclFormal.ClassifierScope.generalization_retains_body_and_classifiers' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.generalization_retains_body_and_classifiers
+
+/-- info: 'CclFormal.ParameterSelection.complete_assignment' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ParameterSelection.complete_assignment
+
+/-- info: 'CclFormal.ParameterSelection.project_admission_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ParameterSelection.project_admission_iff
+
+/-- info: 'CclFormal.ParameterSelection.project_containment_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ParameterSelection.project_containment_iff
+
+/-- info: 'CclFormal.ClassifierScope.finiteAdmission_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.ClassifierScope.finiteAdmission_iff
 
 /-- info: 'CclFormal.subtyping_trans' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -62,76 +130,25 @@ than only in the build log.
 #guard_msgs in
 #print axioms CclFormal.admitsCheck_iff_admits
 
+/-- info: 'CclFormal.refinementMemberCheck_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.refinementMemberCheck_iff
+
+/-- info: 'CclFormal.refinementKind_containment' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.refinementKind_containment
+
 /-- info: 'CclFormal.ContainedIn.trans' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.ContainedIn.trans
-
-/-! The lattice rows need neither choice: each is two derivations exhibited and one
-inversion, with no case analysis over a quantifier. The two `subtypesOf` rows carry the
-type-order bound as a hypothesis rather than computing it. -/
-
-/-- info: 'CclFormal.lub_candidates_subtypesOf' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.lub_candidates_subtypesOf
-
-/-- info: 'CclFormal.glb_candidates_subtypesOf' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.glb_candidates_subtypesOf
-
-/-- info: 'CclFormal.lub_candidates_uintRanges_of_not_all' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.lub_candidates_uintRanges_of_not_all
 
 /-- info: 'CclFormal.sigma_below_iff_elementwise' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.sigma_below_iff_elementwise
 
-/-! The one result below needs neither choice: it is two derivations exhibited and one
-refuted, with no case analysis over a quantifier. -/
-
-/-- info: 'CclFormal.swapped_premise_is_unsound' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'CclFormal.swapped_premise_is_unsound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.swapped_premise_is_unsound
-
-/-! The two kind-merge laws need neither choice, for the reason the merge-algebra results
-above do not: the candidate case is two membership lemmas and a propositional commuting, with
-no case analysis that reaches for it. -/
-
-/-- info: 'CclFormal.CompactTypeKind.mergeTypeKind_comm' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.mergeTypeKind_comm
-
-/-- info: 'CclFormal.CompactTypeKind.mergeTypeKind_idem' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.mergeTypeKind_idem
-
-/-- info: 'CclFormal.CompactTypeKind.mergeTypeKind_join_assoc' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.mergeTypeKind_join_assoc
-
-/-- info: 'CclFormal.kind_glb_assoc' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.kind_glb_assoc
-
-/-- info: 'CclFormal.kind_lub_assoc' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.kind_lub_assoc
-
-/-- info: 'CclFormal.CompactTypeKind.joinAll_unionCandidates' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.joinAll_unionCandidates
-
-/-- info: 'CclFormal.CompactTypeKind.denotesAUIntRange_congr' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.denotesAUIntRange_congr
-
-/-- info: 'CclFormal.CompactTypeKind.all_union_range' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.all_union_range
-
-/-- info: 'CclFormal.CompactTypeKind.mem_atoms_congr' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms CclFormal.CompactTypeKind.mem_atoms_congr
 
 /-- info: 'CclFormal.progress' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -144,3 +161,43 @@ no case analysis that reaches for it. -/
 /-- info: 'CclFormal.refinement_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.refinement_soundness
+
+/-- info: 'CclFormal.TypeKind.union_is_least_upper_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.union_is_least_upper_bound
+
+/-- info: 'CclFormal.TypeKind.intersection_is_greatest_lower_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.intersection_is_greatest_lower_bound
+
+/-- info: 'CclFormal.TypeKind.finite_members' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.finite_members
+
+/-- info: 'CclFormal.bounded_ranges' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.bounded_ranges
+
+/-- info: 'CclFormal.containment_iff_no_counterexample_branch' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.containment_iff_no_counterexample_branch
+
+/-- info: 'CclFormal.TypeKind.finiteContainment_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.finiteContainment_iff
+
+/-- info: 'CclFormal.TypeKind.finiteCarrier_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.finiteCarrier_iff
+
+/-- info: 'CclFormal.record_kind_empty_if_carrier_lacks_field' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.record_kind_empty_if_carrier_lacks_field
+
+/-- info: 'CclFormal.TypeKind.rangeContainment_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.TypeKind.rangeContainment_iff
+
+/-- info: 'CclFormal.witnessComparison_iff' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.witnessComparison_iff

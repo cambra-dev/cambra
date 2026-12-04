@@ -2,7 +2,9 @@ import Lean.Data.Json
 import CclFormal.Ty
 import CclFormal.Merge
 import CclFormal.TypeKind
-import CclFormal.TypeKindMerge
+import CclFormal.WitnessComparisonRespectsScope
+import CclFormal.ScopedTypeKinds
+import CclFormal.SchemeInstantiationPreservesKinds
 
 /-!
 # The wire codec
@@ -303,52 +305,87 @@ instance : FromJson CompactTy := ⟨CompactTy.fromJson?⟩
 
 namespace TypeKind
 
-/-- A Σ binder's kind over `Ty`, tagged the same four ways as its compact form. -/
 def toJson : TypeKind → Json
   | .everyType => Json.mkObj [("k", "everyType")]
   | .uintRanges => Json.mkObj [("k", "uintRanges")]
   | .subtypesOf t => Json.mkObj [("k", "subtypesOf"), ("param", Ty.toJson t)]
+  | .refinementsOf t => Json.mkObj [("k", "refinementsOf"), ("param", Ty.toJson t)]
+  | .sameCarrierAs t => Json.mkObj [("k", "sameCarrierAs"), ("param", Ty.toJson t)]
   | .candidates ds =>
       Json.mkObj [("k", "candidates"), ("ds", Json.arr (ds.map Ty.toJson).toArray)]
+  | .union a b => Json.mkObj [("k", "union"), ("arms", .arr #[toJson a, toJson b])]
+  | .intersection a b =>
+      Json.mkObj [("k", "intersection"), ("arms", .arr #[toJson a, toJson b])]
 
-def fromJson? (j : Json) : Except String TypeKind := do
-  match ← (← j.getObjVal? "k").getStr? with
+partial def decodeWith (decode : Json → Except String α) (j : Json) : Except String (TypeKind α) := do
+  let tag ← (← j.getObjVal? "k").getStr?
+  match tag with
   | "everyType" => return .everyType
   | "uintRanges" => return .uintRanges
-  | "subtypesOf" => return .subtypesOf (← Ty.fromJson? (← j.getObjVal? "param"))
+  | "subtypesOf" => return .subtypesOf (← decode (← j.getObjVal? "param"))
+  | "refinementsOf" => return .refinementsOf (← decode (← j.getObjVal? "param"))
+  | "sameCarrierAs" => return .sameCarrierAs (← decode (← j.getObjVal? "param"))
   | "candidates" =>
-      return .candidates (← (← (← j.getObjVal? "ds").getArr?).toList.mapM Ty.fromJson?)
-  | k => throw s!"unknown TypeKind: {k}"
+      return .candidates (← (← (← j.getObjVal? "ds").getArr?).toList.mapM decode)
+  | "union" | "intersection" =>
+      let arms ← (← (← j.getObjVal? "arms").getArr?).toList.mapM (decodeWith decode)
+      if tag == "union" then
+        return arms.foldr .union (.candidates [])
+      else
+        return arms.foldr .intersection .everyType
+  | _ => throw s!"unknown TypeKind: {tag}"
+
+def fromJson? : Json → Except String TypeKind := decodeWith Ty.fromJson?
 
 end TypeKind
 
 instance : ToJson TypeKind := ⟨TypeKind.toJson⟩
 instance : FromJson TypeKind := ⟨TypeKind.fromJson?⟩
 
-namespace CompactTypeKind
-
-/-- A Σ binder's kind, tagged by which of the four it is. The two that name members carry
-them; the two that state a property carry nothing. -/
-def toJson : CompactTypeKind → Json
-  | .everyType => Json.mkObj [("k", "everyType")]
-  | .uintRanges => Json.mkObj [("k", "uintRanges")]
-  | .subtypesOf t => Json.mkObj [("k", "subtypesOf"), ("param", CompactTy.toJson t)]
-  | .candidates ds =>
-      Json.mkObj [("k", "candidates"), ("ds", Json.arr (ds.map CompactTy.toJson).toArray)]
-
-def fromJson? (j : Json) : Except String CompactTypeKind := do
+partial def ScopedTy.fromJson? (depth : Nat) (j : Json) : Except String (ScopedTy depth) := do
   match ← (← j.getObjVal? "k").getStr? with
-  | "everyType" => return .everyType
-  | "uintRanges" => return .uintRanges
-  | "subtypesOf" => return .subtypesOf (← CompactTy.fromJson? (← j.getObjVal? "param"))
-  | "candidates" =>
-      return .candidates (← (← (← j.getObjVal? "ds").getArr?).toList.mapM CompactTy.fromJson?)
-  | k => throw s!"unknown CompactTypeKind: {k}"
+  | "concrete" => return .concrete (← Ty.fromJson? (← j.getObjVal? "ty"))
+  | "reference" =>
+      let index ← (← j.getObjVal? "index").getNat?
+      if within : index < depth then return .reference ⟨index, within⟩
+      else throw s!"reference {index} outside scope of depth {depth}"
+  | "refined" =>
+      return .refined (← fromJson? depth (← j.getObjVal? "base"))
+        (← (← (← j.getObjVal? "preds").getArr?).toList.mapM Predicate.fromJson?)
+  | "pair" =>
+      return .pair (← fromJson? depth (← j.getObjVal? "left"))
+        (← fromJson? depth (← j.getObjVal? "right"))
+  | "function" =>
+      return .function (← FunKind.fromWire (← (← j.getObjVal? "kind").getStr?))
+        (← fromJson? depth (← j.getObjVal? "domain")) (← fromJson? depth (← j.getObjVal? "codomain"))
+  | tag => throw s!"unknown ScopedTy: {tag}"
 
-end CompactTypeKind
+def ClassifierScope.fromJson? (j : Json) : Except String ((depth : Nat) × ClassifierScope depth) := do
+  let declarations ← j.getArr?
+  declarations.foldlM (init := ⟨0, .empty⟩) fun ⟨depth, scope⟩ kind => do
+    let classifier ← TypeKind.decodeWith (ScopedTy.fromJson? depth) kind
+    return ⟨depth + 1, .extend scope classifier⟩
 
-instance : ToJson CompactTypeKind := ⟨CompactTypeKind.toJson⟩
-instance : FromJson CompactTypeKind := ⟨CompactTypeKind.fromJson?⟩
+def SchemeArguments.fromReversedJson : ClassifierScope depth → List Json →
+    Except String ((retained : Nat) × SchemeArguments depth retained)
+  | .empty, [] => pure ⟨0, .empty⟩
+  | .extend earlier _, arg :: rest => do
+      let ⟨retained, args⟩ ← fromReversedJson earlier rest
+      match arg with
+      | .null => return ⟨retained + 1, args.retain⟩
+      | ty => return ⟨retained, args.supply (← ScopedTy.fromJson? retained ty)⟩
+  | _, _ => throw "argument list should have one entry per classifier"
+
+partial def WitnessType.fromJson? (j : Json) : Except String WitnessType := do
+  match ← (← j.getObjVal? "k").getStr? with
+  | "concrete" => return .concrete (← Ty.fromJson? (← j.getObjVal? "ty"))
+  | "reference" => return .reference (← (← j.getObjVal? "name").getNat?)
+  | "pair" =>
+      return .pair (← fromJson? (← j.getObjVal? "left")) (← fromJson? (← j.getObjVal? "right"))
+  | "sum" =>
+      return .sum (← (← j.getObjVal? "name").getNat?)
+        (← TypeKind.fromJson? (← j.getObjVal? "kind")) (← fromJson? (← j.getObjVal? "body"))
+  | tag => throw s!"unknown WitnessType: {tag}"
 
 /-- Round-trip smoke checks (`BEq`-compared; `beq ↔ eq` is a later step). -/
 private def roundTrips (t : Ty) : Bool :=

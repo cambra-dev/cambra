@@ -141,7 +141,7 @@ pub fn collect_txn_mut_vars(expr: &Expr) -> HashSet<Name> {
 /// each position of its domain, so inference stamps the binder's value type without the
 /// refinements any one contribution carries: a mutable variable seeded at `Int@100` binds
 /// `Mut(Int, _)`, and a keyed one seeded at a concrete map binds
-/// `Mut(Σ (σ : SubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
+/// `Mut(Σ (σ : RefinementsOf(𝐾)). (σ ⤇ 𝑉), _)`.
 fn mut_var_value_ty(ty: &Type) -> Type {
     fn under_mut(ty: &Type) -> Option<&Type> {
         match ty {

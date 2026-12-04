@@ -1307,7 +1307,8 @@ fn position_answer(
     let mut kinds = v.bounds(solver).type_kinds.clone();
     kinds.extend(crate::ccl::infer_var::suspended_kinds_over(solver, v));
     for k in kinds.iter() {
-        if let crate::ccl::ty::TypeKind::SubtypesOf(b) = k
+        if let crate::ccl::ty::TypeKind::SubtypesOf(b) | crate::ccl::ty::TypeKind::RefinementsOf(b) =
+            k
             && let Ok(resolved) = resolve_var_type(solver, b)
             && let Some(answer) = offer(&resolved, partial)
         {
@@ -2364,13 +2365,7 @@ fn decide_memberships(
             &m.witnesses,
             &ResolvingScope(&ctx.binders),
         );
-        if !admitted
-            || (refused
-                && kind
-                    .children()
-                    .iter()
-                    .any(crate::ccl::subst::type_contains_infer))
-        {
+        if !admitted || (refused && kind.children().any(crate::ccl::subst::type_contains_infer)) {
             if with_origins.is_none() {
                 let (_, again) =
                     crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -2483,10 +2478,14 @@ fn settle_open_memberships(solver: &mut Solver, ctx: &mut CoalesceCtx) {
 /// Whether `kind` bounds its members by a type that does not resolve to a closed type.
 fn bound_is_open(solver: &mut Solver, kind: &crate::ccl::ty::TypeKind) -> bool {
     match kind {
+        crate::ccl::ty::TypeKind::RefinementsOf(b) => crate::ccl::subst::type_contains_infer(b),
         crate::ccl::ty::TypeKind::SubtypesOf(b) => {
             crate::ccl::subst::type_contains_infer(b)
                 && resolve_var_type(solver, b)
                     .map_or(true, |b| crate::ccl::subst::type_contains_infer(&b))
+        }
+        crate::ccl::TypeKind::Intersection(arms) => {
+            arms.iter().any(|arm| bound_is_open(solver, arm))
         }
         _ => false,
     }
@@ -2529,10 +2528,11 @@ fn decide_suspended_memberships(solver: &mut Solver, root: NodeId, ctx: &mut Coa
             panic!("a sum over one candidate resolved to a type that is not a sum: {sum}")
         };
         let found = witnesses[0].type_kind();
+        let required = resolved_kind(solver, &m.kind, 0, ctx);
         if crate::ccl::infer::solver::constrain::contains_resolved(
             solver,
             &found,
-            &m.kind,
+            &required,
             m.witnesses.witnesses(),
             &ResolvingScope(&ctx.binders),
         ) {

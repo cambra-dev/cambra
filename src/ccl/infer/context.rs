@@ -1558,7 +1558,7 @@ impl InferCtx {
     }
 
     /// Require `Orderable` of the keys of each ordered loop whose source's positions are a
-    /// keyed collection's, `σ` of `Σ (σ : SubtypesOf(K))`, whose order is `K`'s
+    /// keyed collection's, `σ` of `Σ (σ : RefinementsOf(K))`, whose order is `K`'s
     /// (`docs/chl-spec.md`, "Ordered loops"). Emission requires it of `σ` itself, which no
     /// instance answers or refuses; the source's type is resolved only now.
     pub(super) fn order_keyed_loops(&mut self) -> Vec<LocatedInferError> {
@@ -1581,7 +1581,7 @@ impl InferCtx {
                 None => None,
             };
             let detail = match kind {
-                Some(TypeKind::SubtypesOf(key)) => {
+                Some(TypeKind::RefinementsOf(key)) => {
                     if self
                         .require_trait(
                             self.std_trait(StdTrait::Orderable),
@@ -4184,6 +4184,16 @@ impl Typing for InferCtx {
                 }
                 self.normalize_annotation(&b)
             });
+            use crate::ccl::ty::{TypeKind, TypeParamKind};
+            let kind = match &p.kind {
+                TypeParamKind::Type(TypeKind::SubtypesOf(_)) => {
+                    TypeKind::SubtypesOf(Box::new(bound.as_ref().unwrap().clone())).into()
+                }
+                TypeParamKind::Type(TypeKind::RefinementsOf(_)) => {
+                    TypeKind::RefinementsOf(Box::new(bound.as_ref().unwrap().clone())).into()
+                }
+                kind => kind.map_children(|ty| self.normalize_annotation(ty)),
+            };
             let opened = crate::ccl::ty::TypeParam::opened_family(
                 p.param.spelling.clone(),
                 self.level,
@@ -4191,7 +4201,8 @@ impl Typing for InferCtx {
                 p.bound_at,
                 p.param.arity,
             )
-            .with_clause_except(p.param.clause_except.clone());
+            .with_clause_except(p.param.clause_except.clone())
+            .with_type_kind(kind.type_kind().cloned());
             // A parameter standing for a clause opens to a capability variable holding a capability
             // that names it rigidly, as an opened type parameter stands for itself: the body
             // is checked against what any use passes. Instantiation drops the capability, so a
@@ -4241,13 +4252,10 @@ impl Typing for InferCtx {
             }
             self.opened_params
                 .push((p.param.id, Type::Param(Rc::clone(&opened))));
-            params.push(match &p.kind {
-                crate::ccl::ty::TypeKind::Family { .. } => crate::ccl::ty::PolyParam {
-                    param: opened,
-                    kind: p.kind.map_children(|t| self.normalize_annotation(t)),
-                    bound_at: p.bound_at,
-                },
-                _ => crate::ccl::ty::PolyParam::with_bound(opened, bound, p.bound_at),
+            params.push(crate::ccl::ty::PolyParam {
+                param: opened,
+                kind,
+                bound_at: p.bound_at,
             });
         }
         if let Some(e) = failed {
