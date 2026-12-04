@@ -1,5 +1,5 @@
-//! `std::math` as a program imports it: each function on constants, and `mod`'s divisor
-//! refinement (`docs/chl-spec.md`, "7.10 Math").
+//! `std::math` as a program imports it: each function on constants, and the refinements of
+//! `mod`'s divisor and `clamp`'s bounds (`docs/chl-spec.md`, "7.10 Math").
 
 use std::time::Duration;
 
@@ -25,7 +25,6 @@ fn check(expr: &str, expected: i64) {
 #[case::clamp_above("math::clamp(15, 0, 10)", 10)]
 #[case::clamp_below("math::clamp(-3, 0, 10)", 0)]
 #[case::clamp_within("math::clamp(7, 0, 10)", 7)]
-#[case::clamp_with_low_above_high("math::clamp(5, 10, 0)", 10)]
 #[case::mod_of_a_negative("math::mod(-7, 3)", 2)]
 #[case::mod_by_a_negative("math::mod(7, -3)", -2)]
 #[case::mod_of_positives("math::mod(7, 3)", 1)]
@@ -50,6 +49,15 @@ fn a_divisor_must_be_nonzero() {
             bucket(7, 2)
         "},
         "_ != 0",
+    );
+}
+
+/// `clamp` is refused where `high` is not known to be at least `low`.
+#[test]
+fn clamp_needs_high_at_least_low() {
+    check_compile_error(
+        "import std::math\nmath::clamp(5, 10, 0)",
+        "Type mismatch for this call: expected {Int where _ >= 10}, found {Int where _ == 0}",
     );
 }
 
@@ -79,6 +87,25 @@ fn refined_math_results_are_usable() {
             bounded(math::sign(-4)) + nonnegative(math::abs(-4))
         "#},
         Value::int(3),
+    );
+}
+
+/// `max_of` and `min_of` state their result's bounds, so a result meets a parameter its arguments
+/// bound.
+#[test]
+fn max_of_and_min_of_bound_their_result() {
+    check_scalar(
+        indoc! {r#"
+            import std::math
+            def nonnegative(v: {Int where _ >= 0}) => Int:
+                v
+            def at_most_ten(v: {Int where _ <= 10}) => Int:
+                v
+            def f(a: Int, b: {Int where _ <= 10}) => Int:
+                nonnegative(math::max_of(a, 0)) + at_most_ten(math::min_of(a, b))
+            f(-3, 4) * 100 + f(7, 4)
+        "#},
+        Value::int(-289),
     );
 }
 

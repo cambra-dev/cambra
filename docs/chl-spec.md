@@ -815,7 +815,7 @@ they appear on consecutive source lines.
 ### Partiality is not yet defined [Open]
 
 CHL has not defined the result of partial operations such as out-of-range indexing, missing-key
-lookup, division by zero, or `UInt` overflow. `Int` arithmetic has no overflow: an `Int` holds
+lookup, or `UInt` overflow. `Int` arithmetic has no overflow: an `Int` holds
 every integer ([6. Types](#6-types-informal-sketch)). A runtime trap, divergence, or static
 rejection by refinement types remain possible decisions. None permits C-style undefined
 behaviour: an implementation cannot assign arbitrary behaviour to an accepted program.
@@ -866,7 +866,7 @@ not supported. Mutual recursion between top-level functions is **[Planned]**.
 | Operator | Meaning |
 |---|---|
 | `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication, exact at every size on `Int`s. The difference of two `UInt`s is an `Int`, negative where the right is larger. A `UInt` sum or product above the largest `UInt` is not defined (see [Partiality](#3-expression-semantics)). `+` also joins two strings. |
-| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero is not defined (see [Partiality](#3-expression-semantics)). |
+| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. The divisor must be provably nonzero. |
 | `a ** b` | Integer exponentiation. The exponent must be provably non-negative. |
 | `-a` | Signed integer negation. |
 | `a & b`, `a \| b`, `a ^ b` | Boolean conjunction, disjunction, and exclusive-or. Both operands must be `Bool`; these are not integer bitwise operators. |
@@ -886,6 +886,17 @@ def scaled(e: {Int where _ >= 0}) => Int:
 A negative exponent or an exponent of unrefined type `Int` is rejected. Exponentiation is
 right-associative, so `2 ** 3 ** 2` is rejected: the inner `3 ** 2` has type `Int`, which does
 not establish the outer exponent's bound. `(2 ** 3) ** 2` is accepted.
+
+The divisor of `//`, and of `//=`, must satisfy `{Int where _ != 0}`, so a quotient always has a
+value. A nonzero literal, a parameter with that refinement, or a name an `if` guard tests is
+accepted ([4.5 `if` / `elif` / `else`](#45-if--elif--else)):
+
+```python
+def per_item(total: Int, count: Int) => Int:
+    total // count if count != 0 else 0
+```
+
+A divisor of unrefined type `Int` is rejected.
 
 The expression operators `/`, `%`, `>>`, `~`, and `@` are not supported; see
 [Operators and punctuation](#18-operators-and-punctuation).
@@ -1983,6 +1994,7 @@ value, or a field of one, meets the refinement:
 - an argument to a refined parameter: `half(n, d) if d > 0 else 0` passes `d` to
   `d: {Int where _ > 0}`;
 - the exponent of `**`: `b ** e if e >= 0 else 1`;
+- the divisor of `//`: `n // d if d != 0 else 0`;
 - an annotated binding's value: inside `if n >= 0:`, `x: {Int where _ >= 0} = n` is accepted;
 - a branch's value, where the chain's value meets an exact annotation. Each branch meets the
   annotation under its own facts, so `n if n >= 0 else 0` is the body of
@@ -4114,8 +4126,8 @@ def checked_or_zero(qty):
   run time ([8.7 Transactions as contextual
   parameters](#87-transactions-as-contextual-parameters)).
 
-**[Open] — partial operations.** Whether division by zero, a missing key or an out-of-range index
-raises an exception is part of
+**[Open] — partial operations.** Whether a missing key or an out-of-range index raises an
+exception is part of
 [Partiality is not yet defined [Open]](#partiality-is-not-yet-defined-open).
 
 **[Open] — crash handling.** What a program does when an operation outside it fails at run time,
@@ -4333,7 +4345,7 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Addable` | `+` | 2 | `Output` | `add` | `Int`, `UInt`, `String` |
 | `Subtractable` | `-` | 2 | `Output` | `sub` | `Int`, `UInt` |
 | `Multipliable` | `*` | 2 | `Output` | `mul` | `Int`, `UInt` |
-| `Divisible` | `//` | 2 | `Output` | `div` | `Int`, `UInt` |
+| `Divisible` | `//` | 2 | `Output` | `div` | `Int` |
 | `Exponentiable` | `**` | 2 | `Output` | `pow` | `Int` |
 | `Negatable` | unary `-` | 1 | `Output` | `neg` | `Int` |
 | `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
@@ -4711,7 +4723,8 @@ instance forall (T) Area(Two(T)) requires a: Area(T):
   two `Money` values calls, and an instance may be over two types, `instance Addable(Money, Int)`.
   A `**`'s exponent is a non-negative `Int` whichever instance answers it
   ([3.3 Arithmetic and logical operators](#33-arithmetic-and-logical-operators)), so an instance
-  of `Exponentiable` names `Int` as its second operand.
+  of `Exponentiable` names `Int` as its second operand. A `//`'s divisor is a nonzero `Int` the
+  same way, so an instance of `Divisible` names `Int` as its second operand too.
 - **An instance of a trait that declares no function has no block.**
   `instance Equatable(Money, Money)` is the whole declaration. A type's own `impl` block declares
   at least one function.
@@ -5242,8 +5255,8 @@ module imports it, `import std::string`, and calls each function qualified: `str
   characters, not bytes.
 - **Every function is total.** It answers every argument of its parameter types, except
   `string::repeat`, and `string::pad_start` and `string::pad_end` through it, where the result
-  would be longer than the largest string an implementation holds. That result is not defined, as
-  division by zero is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+  would be longer than the largest string an implementation holds. That result is not defined
+  ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
 - **A position or count of any size is accepted.** `string::slice` clamps each position to the
   string, so one beyond the largest `i64` answers as the largest does. `string::from_code_point`
   answers `Option::none` above the last code point, and `string::repeat` of a count beyond what
@@ -5426,17 +5439,15 @@ argument of its parameter types.
 |---|---|
 | `math::abs(n: Int) => {Int where _ >= 0}` | `n` without its sign. |
 | `math::sign(n: Int) => {Int where _ >= -1 and _ <= 1}` | `1` where `n` is positive, `-1` where it is negative, and `0` where it is `0`. |
-| `math::max_of(a: Int, b: Int) => Int` | The larger of `a` and `b`. |
-| `math::min_of(a: Int, b: Int) => Int` | The smaller of `a` and `b`. |
-| `math::clamp(n: Int, low: Int, high: Int) => Int` | `math::max_of(low, math::min_of(n, high))`: `n` where it is from `low` through `high`, `low` where it is below, and `high` where it is above. Where `low > high`, the result is `low`. |
+| `math::max_of(a: Int, b: Int) => {Int where _ >= a and _ >= b and (_ == a or _ == b)}` | The larger of `a` and `b`. |
+| `math::min_of(a: Int, b: Int) => {Int where _ <= a and _ <= b and (_ == a or _ == b)}` | The smaller of `a` and `b`. |
+| `math::clamp(n: Int, low: Int, high: {Int where _ >= low}) => {Int where _ >= low and _ <= high}` | `n` where it is from `low` through `high`, `low` where it is below, and `high` where it is above. |
 | `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division, `a - (a // b) * b`, which has the sign of `b`. |
 
 `max` and `min` are the aggregates over a collection's elements ([7.1 Aggregates](#71-aggregates)),
 so the functions of two `Int`s are `math::max_of` and `math::min_of`. `math::mod(a, b)` is Python's
 `a % b`: it is `0` or has `b`'s sign, so `math::mod(-7, 3)` is `2` and `math::mod(7, -3)` is `-2`.
-The remainder is representable for every nonzero divisor, including the least `Int` divided by
-`-1`, whose remainder is `0`. A call whose divisor is not known to be nonzero is
-refused. Where the divisor is a parameter, a refinement on it passes the obligation to the caller:
+A call whose divisor is not known to be nonzero is refused. Where the divisor is a parameter, a refinement on it passes the obligation to the caller:
 
 ```python
 import std::math

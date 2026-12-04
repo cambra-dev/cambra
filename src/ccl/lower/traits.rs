@@ -1041,16 +1041,31 @@ fn declare_instance(
             ));
         }
     }
-    // A `**`'s exponent is a non-negative `Int` whichever instance answers it, so an instance
-    // of `Exponentiable` takes `Int` there (`docs/chl-spec.md`, "Declaring an instance").
-    if trait_.is_std(StdTrait::Exponentiable)
+    // A `**`'s exponent is a non-negative `Int` and a `//`'s divisor a nonzero one, whichever
+    // instance answers it, so an instance of `Exponentiable` or `Divisible` takes `Int` there
+    // (`docs/chl-spec.md`, "Declaring an instance").
+    let int_operand = [
+        (
+            StdTrait::Exponentiable,
+            "an exponent",
+            "a `**`'s exponent is a non-negative",
+        ),
+        (
+            StdTrait::Divisible,
+            "a divisor",
+            "a `//`'s divisor is a nonzero",
+        ),
+    ]
+    .into_iter()
+    .find(|(std_trait, ..)| trait_.is_std(*std_trait));
+    if let Some((_, operand, demand)) = int_operand
         && operands.get(1) != Some(&Type::Base(crate::ccl::BaseType::Int))
     {
         return Err(LoweringError::unsupported(
             block.args.get(1).map_or(block.ty.span, |a| a.span),
             format!(
-                "`instance {}` takes an exponent that is not `Int`; a `**`'s exponent is a \
-                 non-negative `Int` whichever instance answers it",
+                "`instance {}` takes {operand} that is not `Int`; {demand} `Int` whichever \
+                 instance answers it",
                 head_spelling(&trait_, &operands)
             ),
         ));

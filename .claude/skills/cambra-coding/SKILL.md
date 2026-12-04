@@ -77,9 +77,16 @@ implemented, or syntax copied from a program that does not compile.
 - **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
   `hash::hmac_sha256_hex(key, message)`, and `hash::sha256_int(s)`, a non-negative `Int` that is
   the same in every run ([7.9 Hashing](../../../docs/chl-spec.md#79-hashing)).
+- **A divisor must be known to be nonzero.** `a // b` and `a //= b` need `b: {Int where _ != 0}`:
+  a nonzero literal, a parameter so refined, or a name an `if` guard or an earlier `and` operand
+  tests, as in `total // n if n != 0 else 0` or `n != 0 and total // n > 1`. A loop variable over
+  `[1, 2]` is an `Int`, and so is a computed divisor such as `n - 1`: guard the loop variable, or
+  bind the computed divisor to a name and guard that. A name bound to a conditional is typed at
+  the join, so annotate it: `step: {Int where _ > 0} = size if size > 0 else 1`
+  ([3.3 Arithmetic and logical operators](../../../docs/chl-spec.md#33-arithmetic-and-logical-operators)).
 - **Integer functions are in `std::math`.** After `import std::math`: `math::abs(n)`,
-  `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)`, and
-  `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
+  `math::sign(n)`, `math::max_of(a, b)`, `math::min_of(a, b)`, `math::clamp(n, low, high)` with
+  `high >= low`, and `math::mod(a, b)`, Python's `a % b`, whose `b` must be known to be nonzero
   ([7.10 Math](../../../docs/chl-spec.md#710-math)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic

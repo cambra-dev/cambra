@@ -853,46 +853,54 @@ pub(super) fn lower_binop(
         return Ok(Expr::copair(vec![left_expr, right_expr]));
     }
     let kind = chl_binop_to_ccl(op);
-    if op == ChlBinOp::Pow {
-        return Ok(pow_with_checked_exponent(
-            left_expr, right_expr, right.span, ctx,
-        ));
+    let mut right_expr = right_expr;
+    match demand_right_operand(kind, &mut right_expr, right.span, ctx) {
+        Some(label) => {
+            Ok(ctx.tag_machinery(Expr::binop(left_expr, kind, right_expr), right.span, label))
+        }
+        None => Ok(Expr::binop(left_expr, kind, right_expr)),
     }
-    Ok(Expr::binop(left_expr, kind, right_expr))
 }
 
-/// `a ** b` with the exponent carrying a **non-negative annotation**.
+/// Annotate `operand`, the right operand of `kind`, with what `kind` demands of it, and return the
+/// label the annotation is recorded under. `None` for an operator that demands nothing.
 ///
-/// `**` requires a non-negative exponent: a reciprocal has no integer value, so rather than
-/// give `a ** -n` one, the exponent has to carry `{Int | __elem >= 0}` and a program that
-/// cannot show it is rejected where it is written.
+/// The operand is an `Int` whichever instance answers the operator, so the demand is a
+/// refinement of `Int`, which a program that cannot show is rejected where it is written:
 ///
-fn pow_with_checked_exponent(
-    base: Expr,
-    mut exponent: Expr,
+/// - `**` requires a non-negative exponent, `{Int | __elem >= 0}`: a reciprocal has no integer
+///   value, so rather than give `a ** -n` one, the exponent has to carry the bound.
+/// - `//` requires a nonzero divisor, `{Int | __elem != 0}`: a quotient by zero has no value.
+fn demand_right_operand(
+    kind: BinOpKind,
+    operand: &mut Expr,
     span: Span,
     ctx: &mut LoweringContext,
-) -> Expr {
-    const LABEL: &str = "lower.pow_exponent";
+) -> Option<&'static str> {
+    let (compare, label) = match kind {
+        BinOpKind::Arithmetic(ArithmeticKind::Pow) => {
+            (CompareKind::GreaterOrEq, "lower.pow_exponent")
+        }
+        BinOpKind::Arithmetic(ArithmeticKind::FloorDiv) => {
+            (CompareKind::NotEquals, "lower.div_divisor")
+        }
+        _ => return None,
+    };
     let predicate = Expr::binop(
         Expr::var(Name::elem()),
-        BinOpKind::Compare(CompareKind::GreaterOrEq),
+        BinOpKind::Compare(compare),
         Expr::lit(Lit::int(0)),
     );
     // Every node of the predicate, before it is sealed into a type slot where the tree walk
     // no longer reaches it.
-    ctx.tag_predicate(&predicate, span, LABEL);
+    ctx.tag_predicate(&predicate, span, label);
     // The node's own annotation, not a binding's: a binder would put a `Let` inside any
-    // refinement predicate a `**` is written in, where the demand belongs to the operand.
-    exponent.user_annotation = Some(Type::refined_one(
+    // refinement predicate the operator is written in, where the demand belongs to the operand.
+    operand.user_annotation = Some(Type::refined_one(
         Type::Base(BaseType::Int),
         Refinement::born(Rc::new(predicate)),
     ));
-    ctx.tag_machinery(
-        Expr::binop(base, BinOpKind::Arithmetic(ArithmeticKind::Pow), exponent),
-        span,
-        LABEL,
-    )
+    Some(label)
 }
 
 /// Map a CHL [`ChlBinOp`] to its CCL [`BinOpKind`] counterpart.
@@ -941,7 +949,7 @@ pub(super) fn binding_transparency(transparency: ChlTransparency) -> BindingTran
 pub(super) fn lower_aug_binop(
     target_name: &str,
     op: AugOp,
-    right_expr: Expr,
+    mut right_expr: Expr,
     stmt_span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
@@ -956,6 +964,8 @@ pub(super) fn lower_aug_binop(
         AugOp::Mul => BinOpKind::Arithmetic(ArithmeticKind::Mul),
         AugOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
     };
+    // `x //= d` divides as `x // d` does, so its divisor carries the same demand.
+    demand_right_operand(kind, &mut right_expr, stmt_span, ctx);
     Ok(ctx.tag_machinery(
         Expr::binop(left_expr, kind, right_expr),
         stmt_span,

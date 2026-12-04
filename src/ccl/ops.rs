@@ -117,13 +117,19 @@ pub enum ArithmeticKind {
     /// [`SubRefined`](Self::SubRefined) is to [`Sub`](Self::Sub).
     MulRefined,
     /// Floor division (`//`).
+    ///
+    /// The divisor is nonzero wherever the interpreter computes this, which is what makes it
+    /// total. Lowering states `{Int | __elem != 0}` of the divisor (`src/ccl/lower/exprs.rs`'s
+    /// `demand_right_operand`), and inference checks it under the guards in scope, so a zero
+    /// divisor is a type error unless a guard rules it out. A program computes the operation only
+    /// at the rows where those guards hold.
     FloorDiv,
     /// Exponentiation (`**`).
     ///
     /// The exponent is non-negative wherever the interpreter computes this, which is what makes
     /// it total. Lowering states `{Int | __elem >= 0}` of the exponent
-    /// (`src/ccl/lower/exprs.rs`'s `pow_with_checked_exponent`), and inference checks it under
-    /// the guards in scope, so a negative exponent is a type error unless a guard rules it out. A
+    /// (`src/ccl/lower/exprs.rs`'s `demand_right_operand`), and inference checks it under the
+    /// guards in scope, so a negative exponent is a type error unless a guard rules it out. A
     /// program computes the operation only at the rows where those guards hold.
     Pow,
 }

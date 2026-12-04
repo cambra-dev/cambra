@@ -178,7 +178,7 @@ pub def repeat(s: String, n: Int) => String
 # The first n characters of the repeated fill pattern; an empty pattern contributes none.
 def padding(fill: String, n: Int) => String:
     size = len(fill)
-    step = size if size > 0 else 1
+    step: {Int where _ > 0} = size if size > 0 else 1
     full = n // step
     repeat(fill, full) + slice(fill, 0, n - full * step)
 

@@ -308,8 +308,8 @@ impl AggregateKind {
     }
 
     /// Stop at the fold of a complete, empty collection where the fold has no identity, which
-    /// has no value: an extreme, or `sole`. Interim, as `//` by zero stops: `max` and `min` are
-    /// to return `Option::none` there (`docs/chl-spec.md`, "7.1 Aggregates").
+    /// has no value: an extreme, or `sole`. Interim: `max` and `min` are to return
+    /// `Option::none` there (`docs/chl-spec.md`, "7.1 Aggregates").
     pub fn no_value_of_nothing(&self) -> ! {
         let name = match self {
             AggregateKind::Max => "max",

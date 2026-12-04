@@ -129,10 +129,11 @@ pub trait Multipliable(A, B):
     Output
     def mul(a: A, b: B) => Output
 
-# Types `//` divides: `a // b` is `div(a, b)`, rounded toward negative infinity on integers.
+# Types `//` divides: `a // b` is `div(a, b)`, rounded toward negative infinity on integers. The
+# divisor is a nonzero `Int` whichever instance answers it.
 pub trait Divisible(A, B):
     Output
-    def div(a: A, b: B) => Output
+    def div(a: A, b: {B where _ != 0}) => Output
 
 # Types `**` raises: `a ** b` is `pow(a, b)`. The exponent is a non-negative `Int` whichever
 # instance answers it.
@@ -177,9 +178,6 @@ instance Multipliable(UInt, UInt):
 @Builtin
 instance Divisible(Int, Int):
     Output = Int
-@Builtin
-instance Divisible(UInt, UInt):
-    Output = UInt
 
 @Builtin
 instance Exponentiable(Int, Int):

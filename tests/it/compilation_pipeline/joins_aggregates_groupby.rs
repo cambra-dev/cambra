@@ -1866,7 +1866,7 @@ fn a_group_by_held_twice_is_iterated(#[case] program: &str, #[case] expected: Va
 #[case::a_conditional_collection(indoc! {r#"
     c: Bool = True
     out = test_sink()
-    out << sum([sum(g) for g in groupby([1, 2, 3, 4], \e -> e // sum(box([1, 2]) if c else box([3, 4, 5])))])
+    out << sum([sum(g) for g in groupby([1, 2, 3, 4], \e -> e * sum(box([1, 2]) if c else box([3, 4, 5])))])
 "#}, "[(): 10]")]
 #[case::a_filter_in_the_key_reads_the_binder(indoc! {r#"
     out = test_sink()
@@ -1886,15 +1886,15 @@ fn a_group_by_under_a_loop_over_a_source_the_loop_filters() {
         indoc! {r#"
             out: Feed(Int)
             for i in [1, 2]:
-                out << sum([1 for g in groupby([x for x in [1, 2, 3] if x > i], \e -> e // i)])
+                out << sum([1 for g in groupby([x for x in [1, 2, 3] if x > i], \e -> e * i)])
             sum([v for v in out])
         "#},
         Value::int(3),
     );
 }
 
-/// A group-by under two loops whose key reads both binders: `[1, 2, 3]` keyed by `e // (i + j)`
-/// has two groups where `i + j` is 2 or 3, and one where it is 4.
+/// A group-by under two loops whose key reads both binders: `[1, 2, 3]` keyed by
+/// `e * (i + j) // 4` has two groups where `i + j` is 2, and three where it is 3 or 4.
 #[test]
 fn a_group_by_under_a_nest_whose_key_reads_both_loops() {
     check_scalar(
@@ -1902,10 +1902,10 @@ fn a_group_by_under_a_nest_whose_key_reads_both_loops() {
             out: Feed(_)
             for i in [1, 2]:
                 for j in [1, 2]:
-                    out << sum([1 for g in groupby([1, 2, 3], \e -> e // (i + j))])
+                    out << sum([1 for g in groupby([1, 2, 3], \e -> e * (i + j) // 4)])
             sum([v for v in out])
         "#},
-        Value::int(7),
+        Value::int(11),
     );
 }
 
@@ -1916,7 +1916,7 @@ fn a_group_by_under_a_nest_whose_key_reads_both_loops() {
     indoc! {r#"
         out: Feed(_)
         for i in [1, 2]:
-            out << sum([1 for g in groupby([1, 2, 3], \e -> (e // i, e))])
+            out << sum([1 for g in groupby([1, 2, 3], \e -> (e * i // 2, e))])
         sum([v for v in out])
     "#},
     "and is a tuple or record is not supported yet"
