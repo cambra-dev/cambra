@@ -284,7 +284,7 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > **Direction [Decided].** Under
 > [chl-sequencing.md](../../../docs/chl-sequencing.md#transactions), `with begin():` is spelled
 > `with txn::begin():`. Two transactions juxtaposed in a sequential context commit in written
-> order, and two juxtaposed in a parallel context stay unordered. A transaction also requires
+> order, and two juxtaposed in a concurrent context stay unordered. A transaction also requires
 > `Temporal`, so a block at a module's top level, such as the trailing block above, is an error.
 
 ## CCL representation

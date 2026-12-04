@@ -727,9 +727,9 @@ section is implemented.
 > **Direction [Decided] — loops are ordered only in a sequential context.** Under
 > [chl-sequencing.md](chl-sequencing.md#loops), a loop's iterations are juxtaposed under the
 > context in which the loop is written. They run in order in a sequential context, and
-> concurrently in a parallel one. A loop is also ordered where an exception leaves its body. A body
-> that writes a `Mut` declared outside the loop is an error in a parallel context rather than an
-> ordered loop. No loop has a header that sets its order.
+> concurrently in a concurrent one. A loop is also ordered where an exception leaves its body. A
+> body that writes a `Mut` declared outside the loop is an error in a concurrent context rather
+> than an ordered loop. No loop has a header that sets its order.
 
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
@@ -5521,13 +5521,13 @@ observable:
 
 ### 8.5 Ordering and concurrency
 
-> **Direction [Decided] — sequential and parallel contexts.** [chl-sequencing.md](chl-sequencing.md)
+> **Direction [Decided] — sequential and concurrent contexts.** [chl-sequencing.md](chl-sequencing.md)
 > revises the dependency-edge model in this section. Every context holds a `Concurrency`
-> capability, which is `seq` or `par`. Statements written one after another run as if in written
-> order where it is `seq`, with every call to the world in written order, and concurrently where it
-> is `par`. A module's top level is `par`. A function body is `seq`, unless the function requires
-> `Concurrency` and so takes its caller's. `with seq::begin():` and `with par::begin():` set
-> it for their bodies. Data dependencies still order effects, and a sequential context also orders
+> capability, which is `seq` or `concurrent`. Statements written one after another run as if in
+> written order where it is `seq`, with every call to the world in written order, and concurrently
+> where it is `concurrent`. A module's top level is `concurrent`. A function body is `seq`, unless
+> the function requires `Concurrency` and so takes its caller's. `with concurrency::one():` and
+> `with concurrency::unlimited():` set it for their bodies. Data dependencies still order effects, and a sequential context also orders
 > effects that share no data. `with begin():` is spelled `with txn::begin():` and sets `seq`, so two
 > transactions juxtaposed in a sequential context commit in written order. Program start is no
 > longer an event: an external call, a reading or a transaction requires `Temporal`, which holds
