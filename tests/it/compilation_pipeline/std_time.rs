@@ -18,7 +18,7 @@ use super::helpers::{check_compile_error, check_scalar};
     1999
 )]
 #[case::a_duration_scales("time::as_seconds(time::hours(1) * 2)", 7200)]
-#[case::durations_divide("time::days(1) // time::hours(1)", 24)]
+#[case::a_duration_divides("time::as_seconds(time::hours(1) // 60)", 60)]
 #[case::an_instant_advances(
     "time::unix_seconds(time::from_unix_seconds(10) + time::seconds(5))",
     15
@@ -32,7 +32,11 @@ use super::helpers::{check_compile_error, check_scalar};
     15
 )]
 #[case::rounding_is_toward_negative_infinity("time::as_seconds(time::milliseconds(-1))", -1)]
-#[case::negative_division_floors("time::seconds(-7) // time::seconds(3)", -3)]
+#[case::negative_division_floors("time::as_nanoseconds(time::nanoseconds(-7) // 3)", -3)]
+#[case::durations_divide_through_their_counts(indoc! {"
+    hour = time::as_nanoseconds(time::hours(1))
+    time::as_nanoseconds(time::days(1)) // hour if hour != 0 else 0
+"}, 24)]
 #[case::pre_epoch_seconds_floor("time::unix_seconds(time::from_unix_nanoseconds(-1))", -1)]
 #[case::pre_epoch_nanoseconds_round_trip(
     "time::unix_nanoseconds(time::from_unix_nanoseconds(-123))",
@@ -68,6 +72,10 @@ fn time_values_compare_by_count(#[case] expr: &str) {
     "No Equatable instance for `==`"
 )]
 #[case::raw_clock_is_private("time::clock()", "`clock` is private to module `std::time`")]
+#[case::durations_do_not_divide(
+    "time::days(1) // time::hours(1)",
+    "annotated as {Int where _ != 0}, but inferred as std::time::Duration"
+)]
 fn time_respects_the_module_and_nominal_type_boundaries(#[case] expr: &str, #[case] error: &str) {
     check_compile_error(&format!("import std::time\n{expr}"), error);
 }

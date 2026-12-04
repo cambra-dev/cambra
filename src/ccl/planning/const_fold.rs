@@ -67,8 +67,10 @@
 //! with a `Lit` mints nothing and duplicates no id, which is why this pass opens no
 //! recording.
 //!
-//! **An undefined operation.** Examples include division by zero and a negative exponent.
-//! Declining leaves the application for runtime evaluation.
+//! **An undefined operation**: a division by zero or a negative exponent. `//` and `**` refine
+//! their right operands (`demand_right_operand` in `src/ccl/lower/exprs.rs`), so one reaches this
+//! pass only under a guard that rules it out, as in `False and 1 // 0 > 0`. Declining leaves the
+//! application to the program, which computes it only at the rows where the guard holds.
 //!
 //! **Types.** A refinement predicate is a shared `Rc` whose structural identity is what
 //! matches a producer's contract against its consumer's
