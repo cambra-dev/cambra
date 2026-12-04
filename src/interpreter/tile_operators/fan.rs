@@ -634,40 +634,55 @@ impl ZipProducer {
                 // because a non-terminal input (e.g. an incremental data
                 // source) carries `domain_predicate: False` alongside
                 // fully-valid concrete rows.
-                let (paired_keys, arm_keys) =
-                    flat_rows.map(|rows| (rows.paired, rows.arm_keys)).unzip();
-                let presence = paired_keys.unwrap_or_else(|| {
+                let (presence, arm_keys) = if let Some(rows) = flat_rows {
+                    (rows.paired, rows.arm_keys)
+                } else {
                     let domains: Vec<_> = tiles
                         .iter()
                         .map(|tile| {
                             let Tile::DataFunction { domain, .. } = tile else {
                                 unreachable!("Zip inputs are keyed")
                             };
-                            domain
+                            domain.as_ref()
                         })
                         .collect();
-                    let outermost: Vec<_> = domains
+                    let arm_keys: Vec<_> = domains
                         .iter()
-                        .flat_map(|domain| (0..domain.len()).map(|i| domain.index_at(i)))
+                        .map(|domain| Predicate::from_column_value(domain))
                         .collect();
-                    domains
-                        .iter()
-                        .enumerate()
-                        .map(|(arm, domain)| {
-                            let keys = Predicate::from_column_value(domain);
-                            if released[arm].is_none() {
-                                return keys;
+                    // A field release below an outer row cannot stand in for that row.
+                    // Consult physical keys from the other arms only for whole-row releases.
+                    let outermost = std::cell::LazyCell::new(|| {
+                        domains
+                            .iter()
+                            .flat_map(|domain| (0..domain.len()).map(|i| domain.index_at(i)))
+                            .collect::<Vec<_>>()
+                    });
+                    let mut presence = Predicate::True;
+                    for (arm, keys) in arm_keys.iter().enumerate() {
+                        let extra = match &released[arm] {
+                            Some(guard) if !guard.is_empty() && !guard.whole_keys().is_false() => {
+                                Predicate::union_all(
+                                    outermost
+                                        .iter()
+                                        .filter(|key| {
+                                            !keys.contains(key)
+                                                && gave_back(arm, std::slice::from_ref(*key))
+                                        })
+                                        .map(|key| Predicate::point(key.clone()))
+                                        .collect(),
+                                )
                             }
-                            let given = outermost
-                                .iter()
-                                .filter(|key| gave_back(arm, std::slice::from_ref(*key)))
-                                .map(|key| Predicate::exactly(std::slice::from_ref(key)))
-                                .collect();
-                            keys.union(&Predicate::union_all(given))
-                        })
-                        .reduce(|a, b| a.intersect(&b))
-                        .expect("Zip has inputs")
-                });
+                            _ => Predicate::False,
+                        };
+                        presence = if extra.is_false() {
+                            presence.intersect(keys)
+                        } else {
+                            presence.intersect(&keys.union(&extra))
+                        };
+                    }
+                    (presence, arm_keys)
+                };
                 let intersect_pred = tiles
                     .iter()
                     .map(|tile| {
@@ -697,16 +712,8 @@ impl ZipProducer {
                             None => standing.push(stated),
                         }
                     }
-                    let to_remove = match &arm_keys {
-                        Some(keys) => keys.get(arm).map(|keys| keys.minus(&presence)),
-                        None => {
-                            let Tile::DataFunction { domain, .. } = &filtered else {
-                                unreachable!()
-                            };
-                            Some(Predicate::from_column_value(domain).minus(&presence))
-                        }
-                    };
-                    if let Some(to_remove) = to_remove {
+                    if let Some(keys) = arm_keys.get(arm) {
+                        let to_remove = keys.minus(&presence);
                         if to_remove.as_bool() != Some(false) {
                             filtered.remove_guarded(TileGuard::Function(FunctionGuard::Domain(
                                 to_remove,
@@ -752,7 +759,7 @@ impl ZipProducer {
                 // pairs: a row one arm states something about and the pair does not hold yet
                 // arrives later.
                 let paired = std::cell::LazyCell::new(|| {
-                    if arm_keys.is_some() {
+                    if rows_level == CurryLevel::OUTERMOST {
                         presence
                     } else {
                         Predicate::union_all(rows.iter().map(|p| Predicate::exactly(p)).collect())
@@ -3697,15 +3704,17 @@ mod tests {
             uint(),
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int()))),
         );
+        // Parent 2 carries the same inner key as the released parents, but arm 0
+        // never held it. A release must not create that pair.
         let arm1 = Tile::data_function(
-            Tile::from_uints(vec![0, 1]),
+            Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::grouped(
-                vec![0, 1],
-                Tile::from_uints(vec![7, 7]),
+                vec![0, 1, 2],
+                Tile::from_uints(vec![7, 7, 7]),
                 Box::new(Tile::grouped(
-                    vec![0, 1],
-                    Tile::from_uints(vec![3, 3]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 31]))),
+                    vec![0, 1, 2],
+                    Tile::from_uints(vec![3, 3, 3]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 31, 32]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
