@@ -2,6 +2,7 @@ use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
+#[cfg(test)]
 use std::sync::PoisonError;
 
 use super::*;
@@ -1078,51 +1079,32 @@ impl TileProducer for VariantIsProducer {
         *values = Tile::Scalar(ColumnValue::Bools(
             (0..rows).map(|p| carried.contains(p)).collect(),
         ));
-        // A keyed input already withholds released rows. A bare union has no keys and
-        // the tag test keeps its own release for the Boolean column it returns.
-        if !self.tiling().is_data_function() {
-            let released = self.obsolete_guard();
-            if !released.is_empty() {
-                tile.remove_guarded(released);
-            }
-        }
         tile.restrict_to(&projection, self.tiling());
         tile
     }
 
     fn release(&self, guard: TileGuard) {
-        if !self.tiling().is_data_function() {
-            return accumulate_release(self, guard);
-        }
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        // Normalization lifts a Boolean cell to its enclosing key. Every such key
-        // names exactly the same row of the scrutinee, at every collection level.
-        let keys = TileGuard::flatten_or(vec![guard]);
-        self.input.release(if keys.is_empty() {
-            self.input.tiling().empty_guard()
-        } else {
-            keys
-        });
+        self.release_impl(TileGuard::flatten_or(vec![guard]));
     }
 
-    // Only the bare column accumulates a local release.
-    fn release_impl(&self, _: TileGuard) {
-        release_bare_scrutinee(&*self.input, &self.obsolete_guard());
+    fn release_impl(&self, released: TileGuard) {
+        // A whole Boolean releases the whole union. Beneath collection levels a
+        // Boolean cell normalizes to its enclosing key, shared with the input.
+        let input = self.input.tiling();
+        let upstream = match released {
+            g if g.is_empty() => input.empty_guard(),
+            g if g.is_universal() => input.universal_guard(),
+            keys => keys,
+        };
+        self.input.release(upstream);
     }
 
     fn obsolete_guard(&self) -> TileGuard {
-        if !self.tiling().is_data_function() {
-            return self
-                .base
-                .obsolete_guard
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-        }
         let released = self.input.obsolete_guard();
         match released {
             TileGuard::Function(FunctionGuard::Domain(_)) => released,
@@ -1650,6 +1632,26 @@ mod tests {
         assert!(domain_predicate.contains(&Value::UInt(8)));
     }
 
+    #[test]
+    fn a_bare_tag_for_an_empty_collection_disappears_only_on_whole_release() {
+        let some = FieldKey::Name("some".into());
+        let arms = some_of_a_collection();
+        let empty =
+            Constant::from_bindings(Value::Function(vec![]), arms.get(&some).unwrap().clone());
+        let wrapped =
+            VariantWrap::new_at(Arc::new(empty), some.clone(), arms, CurryLevel::OUTERMOST);
+        let tag = Arc::new(VariantIs::new(Arc::new(wrapped), some));
+        let whole = tag.tiling().universal_guard();
+        let reader = tag.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        reader.release(reader.tiling().empty_guard());
+        assert_eq!(
+            reader.get(whole.clone()).as_single(),
+            Some(Value::Bool(true))
+        );
+        reader.release(whole.clone());
+        assert_eq!(reader.get(whole), reader.tiling().empty_tile());
+    }
+
     /// **A collection payload is wrapped as it arrives.** The arm holds it as a level, so the
     /// wrap delivers the keys it has with the tag, rather than holding the value back until the
     /// collection is complete as a materialized cell would have to.
@@ -1887,6 +1889,7 @@ mod variant_projection_tests {
     use crate::interpreter::tile_operators::test_helpers::{
         GuardLog, ProjectionSpy, assert_conforms, ints_by_position, keys_between,
     };
+    use std::sync::{Mutex, mpsc};
 
     const ROWS: u64 = 8;
 
@@ -2461,6 +2464,85 @@ mod variant_projection_tests {
         assert_eq!(read(&mut *tag), [vec![Value::UInt(6)]]);
     }
 
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    struct PausedRelease {
+        input: ProjectionSpy,
+        guard: TileGuard,
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TileProducer for PausedRelease {
+        fn base(&self) -> &ProducerBase {
+            self.input.base()
+        }
+        fn base_mut(&mut self) -> &mut ProducerBase {
+            self.input.base_mut()
+        }
+        fn get_impl(&self, guard: TileGuard) -> Tile {
+            self.input.get_impl(guard)
+        }
+        fn release(&self, guard: TileGuard) {
+            if guard == self.guard {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT)
+                    .expect("resume the input release");
+            }
+            self.input.release(guard);
+        }
+        fn release_impl(&self, _: TileGuard) {
+            unreachable!("release forwards to the input")
+        }
+    }
+
+    #[test]
+    fn a_bare_tag_read_overlapping_release_observes_the_input_and_a_later_read_is_empty() {
+        let Tile::DataFunction { codomain, .. } = decisions() else {
+            unreachable!("decisions are a stream")
+        };
+        let input = Tiling::cells(decision_extent());
+        let out = Tiling::cells(Extent::Base(BaseType::Bool));
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (spy, _, releases) = ProjectionSpy::new(*codomain, input.clone());
+        let tag = VariantIsProducer {
+            base: ProducerBase::unowned(VariantIsProducer::alloc_id(), &out),
+            input: Box::new(PausedRelease {
+                input: spy,
+                guard: input.universal_guard(),
+                entered,
+                resume: Mutex::new(wait),
+            }),
+            tag: commit(),
+        };
+        let whole = out.universal_guard();
+        tag.release(out.empty_guard());
+        std::thread::scope(|threads| {
+            let release = threads.spawn(|| tag.release(whole.clone()));
+            paused
+                .recv_timeout(TIMEOUT)
+                .expect("whole release reached the input");
+            assert!(tag.obsolete_guard().is_empty());
+            assert_eq!(
+                tag.get(whole.clone()),
+                Tile::Scalar(ColumnValue::Bools(
+                    (0..ROWS).map(|row| row % 2 == 0).collect(),
+                ))
+            );
+            resume.send(()).unwrap();
+            release.join().unwrap();
+        });
+        assert_eq!(tag.obsolete_guard(), whole);
+        assert_eq!(tag.get(whole), out.empty_tile());
+        assert_eq!(
+            *releases.read().unwrap(),
+            [input.empty_guard(), input.universal_guard()]
+        );
+    }
+
     #[test]
     fn disjoint_tag_packages_reach_the_sink_once_while_a_release_is_being_forwarded() {
         use crate::interpreter::{
@@ -2468,42 +2550,8 @@ mod variant_projection_tests {
             dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test},
             sinks::ProducerSlot,
         };
-        use std::{
-            sync::{Mutex, RwLock, mpsc},
-            time::Duration,
-        };
+        use std::sync::RwLock;
 
-        const TIMEOUT: Duration = Duration::from_secs(10);
-        struct PauseKeySeven {
-            input: ProjectionSpy,
-            entered: mpsc::Sender<()>,
-            resume: Mutex<mpsc::Receiver<()>>,
-        }
-        impl TileProducer for PauseKeySeven {
-            fn base(&self) -> &ProducerBase {
-                self.input.base()
-            }
-            fn base_mut(&mut self) -> &mut ProducerBase {
-                self.input.base_mut()
-            }
-            fn get_impl(&self, guard: TileGuard) -> Tile {
-                self.input.get_impl(guard)
-            }
-            fn release(&self, guard: TileGuard) {
-                if guard == keys_between(7, 7) {
-                    self.entered.send(()).unwrap();
-                    self.resume
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(TIMEOUT)
-                        .expect("resume key 7's release");
-                }
-                self.input.release(guard);
-            }
-            fn release_impl(&self, _: TileGuard) {
-                unreachable!("release forwards to the input")
-            }
-        }
         struct Deliveries(mpsc::Sender<Vec<(Value, Value)>>);
         impl DataSink for Deliveries {
             fn process(&self, tile: &Tile) {
@@ -2525,7 +2573,8 @@ mod variant_projection_tests {
         let (entered, paused) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let (mut tag, _) = is_commit();
-        tag.input = Box::new(PauseKeySeven {
+        tag.input = Box::new(PausedRelease {
+            guard: keys_between(7, 7),
             input: ProjectionSpy::new(decisions(), decisions_tiling()).0,
             entered,
             resume: Mutex::new(wait),
