@@ -937,6 +937,29 @@ fn an_unsupported_or_misplaced_clause_is_refused(#[case] code: &str, #[case] nee
     "},
     ""
 )]
+#[case::passing_a_pure_function_on(
+    indoc! {"
+        def inc(y):
+            y + 1
+        def apply(f, x):
+            f(x)
+        apply(inc, 2)
+        2
+    "},
+    ""
+)]
+// A read causes nothing, so a statement that only reads a variable is inert in a polymorphic
+// definition too, whose function parameter the statement does not call.
+#[case::reading_a_variable_beside_a_parameter(
+    indoc! {"
+        cnt := 0
+        def f(g, x):
+            cnt + x
+            g(x)
+        f(\\y -> y, 1)
+    "},
+    ""
+)]
 #[case::arithmetic(
     indoc! {"
         x = 1
@@ -1032,40 +1055,80 @@ fn a_roots_last_statement_is_its_value() {
 }
 
 /// A statement calling a function parameter does what the function each use passes does,
-/// which the definition does not know, so the definition does not refuse it.
+/// which the definition does not know, so the definition does not refuse it. A statement passing
+/// the parameter on to another definition's call does what that call does with it.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-fn a_statement_calling_a_parameter_is_kept() {
-    super::helpers::check_program_scalar(
-        &program(
-            indoc! {"
-                def each(f, x):
-                    f(x)
-                    x
-                each(\\y -> y + 1, 2)
-            "},
-            &[],
-        ),
-        Value::Int(2),
-    );
+#[case::calling_it(
+    indoc! {"
+        def each(f, x):
+            f(x)
+            x
+        each(\\y -> y + 1, 2)
+    "},
+    2
+)]
+#[case::passing_it_on(
+    indoc! {"
+        def apply(f, x):
+            f(x)
+        def each(f, x):
+            apply(f, x)
+            x
+        each(\\y -> y + 1, 2)
+    "},
+    2
+)]
+#[case::passing_on_a_writer(
+    indoc! {"
+        stock: Mut(Int, Txn) := 0
+        def work(n: Int):
+            with begin():
+                stock := stock + n
+        def apply(f, x):
+            f(x)
+        def twice(f, x):
+            apply(f, x)
+            apply(f, x)
+        twice(work, 1)
+        await_final(stock)
+    "},
+    2
+)]
+fn a_statement_calling_a_parameter_is_kept(#[case] root: &str, #[case] expected: i64) {
+    super::helpers::check_program_scalar(&program(root, &[]), Value::Int(expected));
 }
 
-/// A statement calling a parameter whose type writes `causes _` does what each use passes.
+/// A statement calling a parameter whose type writes `causes _` does what each use passes, beside
+/// whatever the clause states.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-fn a_statement_calling_an_open_clause_parameter_is_kept() {
-    super::helpers::check_program_scalar(
-        &program(
-            indoc! {"
-                def each(f: (Int => Int causes _), x: Int):
-                    f(x)
-                    x
-                each(\\y -> y + 1, 2)
-            "},
-            &[],
-        ),
-        Value::Int(2),
-    );
+#[case::an_open_clause(
+    indoc! {"
+        def each(f: (Int => Int causes _), x: Int):
+            f(x)
+            x
+        each(\\y -> y + 1, 2)
+    "},
+    2
+)]
+#[case::an_open_clause_beside_a_stated_requirement(
+    indoc! {"
+        stock: Mut(Int, Txn) := 0
+        def work(n: Int):
+            with begin():
+                stock := stock + n
+            n
+        def each(f: (Int => Int requires ReadTxn(stock) causes _), x: Int):
+            f(x)
+            x
+        each(work, 2)
+        await_final(stock)
+    "},
+    2
+)]
+fn a_statement_calling_an_open_clause_parameter_is_kept(#[case] root: &str, #[case] expected: i64) {
+    super::helpers::check_program_scalar(&program(root, &[]), Value::Int(expected));
 }
 
 /// A public function whose type names an induction variable of its module would let another

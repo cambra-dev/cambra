@@ -2226,9 +2226,10 @@ evaluated only for what it causes
 ([6.9 Capabilities](#69-capabilities)), so one that causes
 nothing is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
 transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
-count: a call that only reads the clock is inert. In a polymorphic `def`, a statement calling a
-function parameter causes whatever that function does, which each use decides, so the definition
-does not reject it. See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
+count: a call that only reads the clock is inert. In a polymorphic `def`, a statement that calls a
+function parameter, directly or through a call it passes the parameter to, causes whatever that
+function does. Each use decides that, so the definition does not reject the statement. See
+[Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 ---
 

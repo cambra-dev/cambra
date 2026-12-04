@@ -527,6 +527,27 @@ fn raise_clauses(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::Int(expected));
 }
 
+/// A `try` over a call of a parameter whose clause ends in `_` catches what each use's function
+/// raises, beside what the clause states, so the definition refuses none of its clauses.
+#[test]
+fn a_try_over_an_open_clause_parameter_catches_what_a_use_raises() {
+    check_scalar(
+        indoc! {"
+            def each(f: (Int => Int causes Raise(String), _), x: Int) => Int:
+                try:
+                    f(x)
+                except String:
+                    0
+                except Int as e:
+                    e + 100
+            def boom(n: Int) => Int:
+                raise n
+            each(boom, 2)
+        "},
+        Value::Int(102),
+    );
+}
+
 #[rstest]
 #[case::an_exception_escaping_the_program(
     indoc! {"

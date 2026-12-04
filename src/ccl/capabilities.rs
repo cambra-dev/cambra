@@ -2605,17 +2605,14 @@ impl CapabilityVar {
         }
     }
 
-    /// Whether only each use supplies what this variable holds, and nothing at the definition
-    /// fills it: an open input ([`Self::open_input`]) with nothing flowing into it, nothing
-    /// recorded on it, and no upper bound closing its effects. A bound that closes a hole's
-    /// effects has the hole hold what it admits ([`Self::bound_holes_reaching`]), so a use adds
-    /// nothing the hole does not already hold.
+    /// Whether each use supplies what this variable holds beyond what the definition records on
+    /// it: an open input ([`Self::open_input`]) with nothing flowing into it and no upper bound
+    /// closing its effects. What is recorded on it, such as the items a written clause states
+    /// beside its `_`, is part of what it holds, and each use still adds the rest. A bound that
+    /// closes a hole's effects has the hole hold what it admits ([`Self::bound_holes_reaching`]),
+    /// so a use adds nothing the hole does not already hold.
     pub(crate) fn supplied_only_by_uses(&self, solver: &Solver) -> bool {
-        let state = self.state(solver);
-        state.open_input
-            && state.own.is_empty()
-            && self.incoming(solver).is_empty()
-            && !self.closed(solver).1
+        self.open_input(solver) && self.incoming(solver).is_empty() && !self.closed(solver).1
     }
 
     fn has_open_ordering_input(&self, solver: &mut Solver) -> bool {
