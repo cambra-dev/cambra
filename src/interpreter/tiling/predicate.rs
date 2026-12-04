@@ -3028,6 +3028,7 @@ mod tests {
             ),
         ]));
         let p = Predicate::from_column_value(&keys);
+        assert!(matches!(p, Predicate::Record(RecordPredicate::Indexed(_))));
         for row in 0..keys.len() {
             assert!(p.contains(&keys.index_at(row)));
         }
