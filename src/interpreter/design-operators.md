@@ -926,6 +926,13 @@ of a record field, has not arrived. The selector states only the rows it holds: 
 arrives is the input's statement of its keys, so over an outer live source the selected collection
 stays open until that source's rows are complete.
 
+A level's statement need not name every complete key it holds. A held key is also complete where
+`Tile::to_guard` names its value whole (`TileGuard::whole_keys`): a held scalar, a collection value
+whose own level states it complete beneath the key, or a record row whose fields completed in
+separate deliveries, none of which states the row. `Tile::complete_keys` reads both sources, and
+`Tile::complete_key_set` answers the same question one key at a time. An operator deciding whether
+a held key is complete reads one of them, not `domain_predicate`.
+
 ## The notification contract
 
 `Consumer::notify(region, landing)` announces a region and marks cached reads of that region
@@ -2129,7 +2136,9 @@ argument, and [`Lookup`] reads each row's key in that row's own collection.
 function's domain extent includes the arguments' value extent, with one exception: a `UInt` or
 range value extent at a `0..𝑛` domain, the erasure of a refined `UInt` or range that inference
 proved inside the range (`map.rs`, `MapResult::new_at`). The function is read with its deleted
-keys removed, which are the keys a gated leg's `Restrict` rejected. At one scalar key a settled
+keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is settled where the
+function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
+complete, is settled whether or not the function states it. At one scalar key a settled
 absent entry yields a complete empty group. Under a collection of arguments, a settled absent
 entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
 on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
