@@ -4,7 +4,7 @@ use super::{Extent, HashMap, Predicate, RecordTrie, SmolStr, Value};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecordPredicate {
     /// Every combination of the admitted field values is present.
-    Product(HashMap<SmolStr, Predicate>),
+    Factorized(HashMap<SmolStr, Predicate>),
     /// Later field choices depend on earlier ones.
     Indexed(RecordTrie),
 }
@@ -12,14 +12,14 @@ pub enum RecordPredicate {
 impl RecordPredicate {
     pub(super) fn from_index(index: RecordTrie) -> Self {
         match index.independent_fields() {
-            Some(fields) => Self::Product(fields),
+            Some(fields) => Self::Factorized(fields),
             None => Self::Indexed(index),
         }
     }
 
     pub(super) fn contains(&self, value: &Value) -> bool {
         match (self, value) {
-            (Self::Product(predicates), Value::Record(fields)) => predicates
+            (Self::Factorized(predicates), Value::Record(fields)) => predicates
                 .iter()
                 .all(|(name, p)| fields.get(name).is_some_and(|v| p.contains(v))),
             (Self::Indexed(index), _) => index.contains(value),
@@ -29,7 +29,7 @@ impl RecordPredicate {
 
     pub(super) fn applicable(&self, extent: &Extent) -> bool {
         match (self, extent) {
-            (Self::Product(predicates), Extent::Record(fields)) => {
+            (Self::Factorized(predicates), Extent::Record(fields)) => {
                 predicates.len() == fields.len()
                     && predicates
                         .iter()
@@ -90,7 +90,7 @@ mod tests {
         ));
         assert!(matches!(
             four,
-            Predicate::Record(RecordPredicate::Product(_))
+            Predicate::Record(RecordPredicate::Factorized(_))
         ));
         let missing = Value::Record(HashMap::from([
             ("customer".into(), Value::UInt(9)),

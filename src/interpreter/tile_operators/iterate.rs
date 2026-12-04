@@ -659,7 +659,7 @@ mod tests {
         let predicate = extent.complete_region();
 
         match predicate {
-            Predicate::Record(RecordPredicate::Product(fields)) => {
+            Predicate::Record(RecordPredicate::Factorized(fields)) => {
                 assert_eq!(fields.len(), 2, "Record should have 2 fields");
                 assert_eq!(
                     fields.get(&tuple_field(0)),
@@ -680,7 +680,7 @@ mod tests {
                 assert!(!preds.is_empty(), "OR predicate should have terms");
                 for pred in &preds {
                     match pred {
-                        Predicate::Record(RecordPredicate::Product(fields)) => {
+                        Predicate::Record(RecordPredicate::Factorized(fields)) => {
                             assert_eq!(fields.len(), 2, "Record predicate should have all fields");
                         }
                         _ => panic!("Expected Record predicates in OR, got {pred:?}"),
