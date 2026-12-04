@@ -23,10 +23,12 @@ use std::rc::Rc;
 
 use smol_str::SmolStr;
 
+use crate::ccl::nominal::NominalDecl;
 use crate::ccl::{
-    ArithmeticKind, BinOpKind, CompareKind, Label, Lit, LogicKind, ProjKey, TypeParam, TypeParamId,
+    ArithmeticKind, BinOpKind, CompareKind, CtorRef, Label, Lit, LogicKind, ProjKey, TypeParam,
+    TypeParamId,
 };
-use crate::primitive::{Primitive, ScalarResult, ScalarValue};
+use crate::primitive::{Primitive, ResultType, ScalarResult, ScalarValue};
 
 /// A `const` value parameter of a module (`docs/chl-spec.md`, "9.4 Parameters").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,9 +57,9 @@ pub enum ConstTerm {
     Lit(Lit),
     Param(ConstParam),
     /// A pure primitive over constant arguments.
-    Primitive(Primitive, Vec<ConstTerm>),
-    /// The value of a primitive returning std's nominal Option.
-    OptionValue(Option<Lit>),
+    Primitive(ConstPrimitive, Vec<ConstTerm>),
+    /// A nominal constructor of a known declaration, with its arguments in declaration order.
+    Constructor(CtorRef, Vec<ConstTerm>),
     Tuple(Vec<ConstTerm>),
     /// A record, its fields in label order.
     Record(Vec<(Label, ConstTerm)>),
@@ -77,6 +79,62 @@ pub enum ConstTerm {
         function: Rc<ConstFunction>,
         args: Vec<ConstTerm>,
     },
+}
+
+/// A primitive's operation and the constructors that represent its optional result.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConstPrimitive {
+    operation: Primitive,
+    option: Option<Rc<(CtorRef, CtorRef)>>,
+}
+
+impl ConstPrimitive {
+    /// Bind the primitive's nominal result to the declaration reached by its module.
+    pub(crate) fn new(operation: Primitive, option: Option<Rc<NominalDecl>>) -> Option<Self> {
+        let option = match operation.signature().result {
+            ResultType::Base(_) => None,
+            ResultType::Option(_) => {
+                let decl = option?;
+                debug_assert!(decl.is_option());
+                let ctor = |name: &str| CtorRef {
+                    decl: Rc::clone(&decl),
+                    ctor: name.into(),
+                };
+                Some(Rc::new((
+                    ctor(crate::ccl::V_NONE.name()),
+                    ctor(crate::ccl::V_SOME.name()),
+                )))
+            }
+        };
+        Some(Self { operation, option })
+    }
+
+    pub(crate) fn operation(&self) -> Primitive {
+        self.operation
+    }
+
+    fn evaluate(&self, values: &[ScalarValue]) -> Option<ConstTerm> {
+        let literal = |value| {
+            ConstTerm::Lit(match value {
+                ScalarValue::Int(n) => Lit::Int(n),
+                ScalarValue::Bool(b) => Lit::Bool(b),
+                ScalarValue::String(s) => Lit::String(s),
+            })
+        };
+        Some(match self.operation.evaluate(values)? {
+            ScalarResult::Base(value) => literal(value),
+            ScalarResult::Option(value) => {
+                let (none, some) = self
+                    .option
+                    .as_deref()
+                    .expect("an optional result has constructors");
+                match value {
+                    Some(value) => ConstTerm::Constructor(some.clone(), vec![literal(value)]),
+                    None => ConstTerm::Constructor(none.clone(), Vec::new()),
+                }
+            }
+        })
+    }
 }
 
 /// A function that may be called in a constant (`docs/chl-spec.md`, "9.19 Constants"): its
@@ -122,8 +180,10 @@ impl ConstTerm {
     /// Whether the term is a value: it reads no parameter.
     pub fn is_value(&self) -> bool {
         match self {
-            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => true,
-            ConstTerm::Tuple(items) | ConstTerm::List(items) => items.iter().all(Self::is_value),
+            ConstTerm::Lit(_) => true,
+            ConstTerm::Tuple(items) | ConstTerm::List(items) | ConstTerm::Constructor(_, items) => {
+                items.iter().all(Self::is_value)
+            }
             ConstTerm::Record(fields) => fields.iter().all(|(_, t)| t.is_value()),
             _ => false,
         }
@@ -141,7 +201,7 @@ impl ConstTerm {
             walked: &mut HashSet<*const ConstFunction>,
         ) {
             match term {
-                ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => {}
+                ConstTerm::Lit(_) => {}
                 ConstTerm::Param(p) => {
                     if !own.contains(p) && !out.contains(&p) {
                         out.push(p);
@@ -149,7 +209,8 @@ impl ConstTerm {
                 }
                 ConstTerm::Tuple(items)
                 | ConstTerm::List(items)
-                | ConstTerm::Primitive(_, items) => {
+                | ConstTerm::Primitive(_, items)
+                | ConstTerm::Constructor(_, items) => {
                     items.iter().for_each(|t| go(t, own, out, walked));
                 }
                 ConstTerm::Record(fields) => {
@@ -206,12 +267,17 @@ impl ConstTerm {
     ) -> Result<Self, NoValue> {
         let mut boxed = |t: &ConstTerm| f(t).map(Box::new);
         let term = match self {
-            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) | ConstTerm::Param(_) => {
+            ConstTerm::Lit(_) | ConstTerm::Param(_) => {
                 return Ok(self.clone());
             }
-            ConstTerm::Primitive(p, args) => {
-                ConstTerm::Primitive(*p, args.iter().map(&mut *f).collect::<Result<_, _>>()?)
-            }
+            ConstTerm::Primitive(p, args) => ConstTerm::Primitive(
+                p.clone(),
+                args.iter().map(&mut *f).collect::<Result<_, _>>()?,
+            ),
+            ConstTerm::Constructor(ctor, args) => ConstTerm::Constructor(
+                ctor.clone(),
+                args.iter().map(&mut *f).collect::<Result<_, _>>()?,
+            ),
             ConstTerm::Tuple(items) => {
                 ConstTerm::Tuple(items.iter().map(&mut *f).collect::<Result<_, _>>()?)
             }
@@ -266,14 +332,18 @@ impl ConstTerm {
                 }
                 ConstTerm::BinOp(*op, Box::new(l), boxed(r)?)
             }
-            ConstTerm::Lit(_) | ConstTerm::OptionValue(_) => return Ok(self.clone()),
+            ConstTerm::Lit(_) => return Ok(self.clone()),
             ConstTerm::Primitive(p, args) => {
-                ConstTerm::Primitive(*p, args.iter().map(sub).collect::<Result<_, _>>()?)
+                ConstTerm::Primitive(p.clone(), args.iter().map(sub).collect::<Result<_, _>>()?)
             }
             ConstTerm::Param(p) => match values.get(&p.id) {
                 Some(term) => return Ok(term.clone()),
                 None => return Ok(self.clone()),
             },
+            ConstTerm::Constructor(ctor, args) => ConstTerm::Constructor(
+                ctor.clone(),
+                args.iter().map(sub).collect::<Result<_, _>>()?,
+            ),
             ConstTerm::Tuple(items) => {
                 ConstTerm::Tuple(items.iter().map(sub).collect::<Result<_, _>>()?)
             }
@@ -393,21 +463,14 @@ impl ConstTerm {
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>();
-                let literal = |v| match v {
-                    ScalarValue::Int(n) => Lit::Int(n),
-                    ScalarValue::Bool(b) => Lit::Bool(b),
-                    ScalarValue::String(s) => Lit::String(s),
-                };
-                match values.and_then(|values| p.evaluate(&values)) {
-                    Some(ScalarResult::Base(value)) => Ok(ConstTerm::Lit(literal(value))),
-                    Some(ScalarResult::Option(value)) => {
-                        Ok(ConstTerm::OptionValue(value.map(literal)))
-                    }
-                    None => Err(NoValue(format!(
-                        "`{}` has no value at these arguments",
-                        p.spelling()
-                    ))),
-                }
+                values
+                    .and_then(|values| p.evaluate(&values))
+                    .ok_or_else(|| {
+                        NoValue(format!(
+                            "`{}` has no value at these arguments",
+                            p.operation().spelling()
+                        ))
+                    })
             }
             ConstTerm::Call { function, args, .. } if args.iter().all(Self::is_value) => {
                 function.applied(args)
@@ -500,14 +563,19 @@ impl fmt::Display for ConstTerm {
             ConstTerm::Field(t, ProjKey::Field(l)) => write!(f, "{t}.{}", l.name()),
             ConstTerm::Element(t, i) => write!(f, "{t}[{i}]!"),
             ConstTerm::Primitive(p, args) => {
-                write!(f, "{}(", p.spelling())?;
+                write!(f, "{}(", p.operation().spelling())?;
                 list(f, args)?;
                 write!(f, ")")
             }
-            ConstTerm::OptionValue(Some(lit)) => {
-                write!(f, "Option::some({})", ConstTerm::Lit(lit.clone()))
+            ConstTerm::Constructor(ctor, args) => {
+                write!(f, "{}::{}", ctor.decl.spelled(), ctor.ctor)?;
+                if !args.is_empty() {
+                    write!(f, "(")?;
+                    list(f, args)?;
+                    write!(f, ")")?;
+                }
+                Ok(())
             }
-            ConstTerm::OptionValue(None) => write!(f, "Option::none"),
             ConstTerm::Call { name, args, .. } => {
                 write!(f, "{name}(")?;
                 list(f, args)?;
@@ -563,6 +631,42 @@ mod tests {
         let at = HashMap::from([(y.id, int(3))]);
         assert_eq!(nested.substituted(&at), Ok(int(12)));
         assert_eq!(call(int(5)), int(10));
+    }
+
+    #[test]
+    fn a_constructor_holds_terms_and_preserves_its_declaration() {
+        let ctor = |module: &str, arm: &str| CtorRef {
+            decl: NominalDecl::declared_in(
+                vec![module.into()],
+                "Choice".into(),
+                Vec::new(),
+                chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0),
+                false,
+            ),
+            ctor: arm.into(),
+        };
+        let x = ConstParam::declared("x");
+        let constructed = ConstTerm::Constructor(
+            ctor("a", "first"),
+            vec![ConstTerm::Tuple(vec![ConstTerm::Param(x.clone()), int(2)])],
+        );
+        assert!(!constructed.is_value());
+        assert_eq!(constructed.params(), vec![&x]);
+        let payload = vec![ConstTerm::Tuple(vec![int(1), int(2)])];
+        let value = constructed
+            .substituted(&HashMap::from([(x.id, int(1))]))
+            .unwrap();
+        assert!(value.is_value());
+        assert_eq!(
+            value,
+            ConstTerm::Constructor(ctor("a", "first"), payload.clone())
+        );
+        for other in [ctor("b", "first"), ctor("a", "second")] {
+            let other = ConstTerm::Constructor(other, payload.clone());
+            assert_ne!(value, other);
+            assert_ne!(value.cmp(&other), std::cmp::Ordering::Equal);
+        }
+        assert_eq!(value.inlined(), Ok(value));
     }
 
     /// An operation over values is the value it computes, and one over a parameter stays as

@@ -19,7 +19,7 @@ rule.
 | --- | --- | --- |
 | `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
-| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `Expected a function, found {String where …}` |
+| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: `Expected a function, found {String where …}`; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
 | `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error: unrecognized token` |
 | `f"{x}"`, `str(x)` | no formatting: `string::from_int(n)` converts an `Int`, and `+` concatenates `String`s | parse error / `Unbound variable: 'str'` |

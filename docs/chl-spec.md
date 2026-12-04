@@ -5281,9 +5281,11 @@ and `Lowercase` properties, and titlecase is the category `Lt`, letters such as 
 `string::is_upper("A1")` is `True` and `string::is_upper("1")` is `False`.
 
 Case folding is for comparing strings without case: `string::casefold("Straße")` and
-`string::casefold("STRASSE")` are both `"strasse"`. Padding repeats and truncates its fill pattern to reach the requested
-width in characters. When `fill` is empty or `s` already holds at least `width` characters, the
-result is `s`. `string::pad_start("7", 4, "ab")` is `"aba7"`.
+`string::casefold("STRASSE")` are both `"strasse"`.
+
+Padding repeats and truncates its fill pattern to reach the requested width in characters. When
+`fill` is empty or `s` already holds at least `width` characters, the result is `s`.
+`string::pad_start("7", 4, "ab")` is `"aba7"`.
 
 A Unicode scalar value is an `Int` from `0` through `1114111` (U+10FFFF), except the surrogates
 `55296` through `57343` (U+D800 through U+DFFF). `string::code_point(c)` is `Option::some(n)`

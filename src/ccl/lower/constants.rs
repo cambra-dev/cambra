@@ -20,7 +20,7 @@ use std::rc::Rc;
 use smol_str::SmolStr;
 
 use super::{LoweringContext, LoweringError};
-use crate::ccl::constant::{ConstFunction, ConstParam, ConstTerm};
+use crate::ccl::constant::{ConstFunction, ConstParam, ConstPrimitive, ConstTerm};
 use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind, ProjKey};
 use crate::chl_parser::ast::{
     AssignTarget, BinOp as ChlBinOp, BoolOp, CmpOp, Expr as ChlExpr, Lit as ChlLit,
@@ -470,6 +470,20 @@ impl LoweringContext {
                 )
                 .into());
             }
+            let option = self.module.qualifiers.values().find_map(|qualifier| {
+                qualifier
+                    .reachable()?
+                    .nominal
+                    .values()
+                    .find(|member| member.public && member.decl.is_option())
+                    .map(|member| Rc::clone(&member.decl))
+            });
+            let primitive = ConstPrimitive::new(primitive, option).ok_or_else(|| {
+                refused(
+                    *at,
+                    "a primitive returning Option must reach std's Option declaration",
+                )
+            })?;
             let body = ConstTerm::Primitive(
                 primitive,
                 terms.iter().cloned().map(ConstTerm::Param).collect(),

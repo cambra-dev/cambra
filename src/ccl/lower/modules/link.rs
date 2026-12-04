@@ -313,7 +313,8 @@ fn fold(expr: &mut Expr) -> bool {
             .collect::<Option<Vec<_>>>();
         if let Some(args) = args
             && args.len() == p.arity()
-            && let Ok(ConstTerm::Lit(lit)) = ConstTerm::Primitive(*p, args).normalized()
+            && let Some(primitive) = crate::ccl::constant::ConstPrimitive::new(*p, None)
+            && let Ok(ConstTerm::Lit(lit)) = ConstTerm::Primitive(primitive, args).normalized()
         {
             expr.node = TypedExprNode::Lit(lit);
             changed = true;

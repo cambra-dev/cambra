@@ -776,14 +776,16 @@ the operands' columns (`apply_primitive_views`), and answer the column the primi
 shapes, a union for an `Option` ([design-operators.md, "Pointwise
 functions"](../../interpreter/design-operators.md#pointwise-functions)).
 
-The refinement encoding has no reading of a primitive's application. A predicate that applies one
-is unencodable (`smt.rs`, `Path::of`). So a refinement needing a primitive's value beyond what its
-declared result type states is not proven, including at a literal argument.
+The refinement encoding has no reading of a primitive's application (`smt.rs`, `Path::of`).
+A predicate that still applies a primitive after constant folding proves nothing about the
+application, including its declared result refinement.
 
 The link-time constant evaluator reads a pure primitive as a constant function over its parameters.
 It folds an application at constant values using the primitive's row implementation. An
 application over a module's unresolved constant parameters remains a term until linking supplies
-them. Capability checking applies to these calls as to ordinary function calls.
+them. A primitive returning std's `Option` answers a nominal constructor term, identified by its
+declaration, constructor and arguments. Capability checking applies to these calls as to ordinary
+function calls.
 
 ## Exceptions
 

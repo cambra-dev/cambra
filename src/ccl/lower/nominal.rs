@@ -842,10 +842,12 @@ pub(in crate::ccl::lower) fn predicate_holds(term: &crate::ccl::constant::ConstT
         ConstTerm::Tuple(_)
         | ConstTerm::Record(_)
         | ConstTerm::List(_)
-        | ConstTerm::OptionValue(_) => false,
+        | ConstTerm::Constructor(..) => false,
         ConstTerm::Primitive(p, args) => {
-            matches!(p.signature().result, crate::primitive::ResultType::Base(_))
-                && args.iter().all(predicate_holds)
+            matches!(
+                p.operation().signature().result,
+                crate::primitive::ResultType::Base(_)
+            ) && args.iter().all(predicate_holds)
         }
         // A field or an element of a constant reads a tuple, a record or a list.
         ConstTerm::Field(..) | ConstTerm::Element(..) => false,
@@ -880,7 +882,7 @@ pub(in crate::ccl::lower) fn predicate_term(
                     ScalarType::String => crate::ccl::BaseType::String,
                 })
             };
-            let signature = p.signature();
+            let signature = p.operation().signature();
             let ResultType::Base(result) = signature.result else {
                 unreachable!("a predicate holds only base primitive results");
             };
@@ -902,7 +904,7 @@ pub(in crate::ccl::lower) fn predicate_term(
                 ctx.tag_machinery(Expr::tuple(args), span, "lower.constant_primitive")
             };
             let function = ctx.tag_machinery(
-                Expr::builtin(crate::ccl::Builtin::Primitive(*p))
+                Expr::builtin(crate::ccl::Builtin::Primitive(p.operation()))
                     .with_ty(Type::fun(domain, base(result))),
                 span,
                 "lower.constant_primitive",

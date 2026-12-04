@@ -6941,9 +6941,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         | (B::VariantIs(x), B::VariantIs(y)) => x.cmp(y),
         (B::Reading(x), B::Reading(y)) => x.cmp(y),
         (B::Primitive(x), B::Primitive(y)) => x.cmp(y),
-        (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => {
-            x.decl.term_order(&y.decl).then_with(|| x.ctor.cmp(&y.ctor))
-        }
+        (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
     }
 }

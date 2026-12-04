@@ -6,9 +6,10 @@
 //! [`crate::ccl::Builtin::Primitive`] node. Lowering refuses a declaration whose types, under any
 //! refinement, differ from the primitive's [`Signature`], so the runtime receives and answers
 //! only the types the implementation handles. Constant evaluation calls the same row functions.
-//! The runtime maps [`row`]'s function for a primitive over one column per parameter (`crate::interpreter::primitive_op`). This module lives below
-//! `ccl` and the interpreter, as [`crate::scalar_ops`] does, because the layering forbids `ccl`
-//! from depending on the interpreter.
+//! The runtime maps [`row`]'s function for a primitive over one column per parameter
+//! (`crate::interpreter::primitive_op`). This module lives below `ccl` and the interpreter, as
+//! [`crate::scalar_ops`] does, because the layering forbids `ccl` from depending on the
+//! interpreter.
 
 /// Each row names the compiler primitive, its CHL declaration, and its typed row function.
 /// Both the column kernel and constant evaluator derive their dispatch from this inventory.

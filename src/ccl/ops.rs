@@ -994,6 +994,21 @@ pub struct CtorRef {
     pub ctor: SmolStr,
 }
 
+impl PartialOrd for CtorRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CtorRef {
+    /// Structural term order, not the order of values built by the constructors.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.decl
+            .term_order(&other.decl)
+            .then_with(|| self.ctor.cmp(&other.ctor))
+    }
+}
+
 impl CtorRef {
     /// The constructor's position in its declaration: the value of the constructor tag the
     /// refinement encoding gives a value it built.
