@@ -369,6 +369,13 @@ impl Predicate {
         }
     }
 
+    fn arms_or_self(&self) -> &[Self] {
+        match self {
+            Self::Or(arms) => arms,
+            one => std::slice::from_ref(one),
+        }
+    }
+
     /// The union of `arms`: `False` for none, and one [`flatten_or`](Self::flatten_or) over
     /// all of them otherwise. Folding [`union`](Self::union) instead re-runs the join and
     /// subsumption pass on every step, which is quadratic in the arms each time.
@@ -1207,18 +1214,15 @@ impl Predicate {
         if covered.is_false() {
             return None;
         }
-        let arms: Vec<&Predicate> = match self {
-            Predicate::Or(arms) => arms.iter().collect(),
-            one => vec![one],
-        };
-        let kept: Vec<Predicate> = arms
+        let kept: Vec<Predicate> = self
+            .arms_or_self()
             .iter()
             .map(|arm| match arm {
                 Predicate::Qualified { enclosing, here } => {
                     Predicate::qualified(enclosing.minus(&covered), (**here).clone())
                 }
                 _ if covered.subsumes(&Predicate::True) => Predicate::False,
-                unqualified => (*unqualified).clone(),
+                unqualified => unqualified.clone(),
             })
             .filter(|arm| !arm.is_false())
             .collect();
@@ -1280,16 +1284,13 @@ impl Predicate {
     /// united. A whole child domain closes its enclosing row, so a reader uniting statements made
     /// at the level beneath reads them there.
     pub(crate) fn rows_whole_beneath(&self) -> Predicate {
-        let arms: Vec<&Predicate> = match self {
-            Predicate::Or(arms) => arms.iter().collect(),
-            one => vec![one],
-        };
         // Unqualified child keys count toward the completion of every row.
         let shared_keys = self.unqualified_arms();
         if shared_keys.is_true() {
             return Predicate::True;
         }
-        let qualified: Vec<(&Predicate, &Predicate)> = arms
+        let qualified: Vec<(&Predicate, &Predicate)> = self
+            .arms_or_self()
             .iter()
             .filter_map(|arm| match arm {
                 Predicate::Qualified { enclosing, here } => Some((&**enclosing, &**here)),
