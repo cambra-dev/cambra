@@ -2348,7 +2348,7 @@ fn structural_variants_compare_inside_covariant_nominal_types() {
 )]
 #[timeout(Duration::from_secs(10))]
 fn structural_variants_key_collections(#[case] source: &str, #[case] expected: i64) {
-    check_scalar(source, Value::Int(expected));
+    check_scalar(source, Value::int(expected));
 }
 
 /// Not compiled yet: a comparison joining two variant collections whose tag sets differ.
@@ -2364,7 +2364,7 @@ fn a_join_on_variants_with_different_tag_sets_panics_in_planning() {
             ys = [`a(1), `c(2), `a(3)]
             sum([1 for x in xs for y in ys if x == y])
         "#},
-        Value::Int(2),
+        Value::int(2),
     );
 }
 

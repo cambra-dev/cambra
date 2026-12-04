@@ -195,6 +195,30 @@ fn a_constant_reads_only_constants(#[case] binding: &str, #[case] why: &str) {
     assert!(errors.contains(why), "{errors}");
 }
 
+/// A constant too large to compute is refused with its operands named by their size: printing
+/// their digits would print hundreds of kilobytes.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_constant_too_large_to_compute_names_its_operands_by_size() {
+    let errors = compile_errors(&program(
+        indoc! {"
+            a = 2 ** 524000
+            limit = a * a
+            type T = {Int where _ <= limit}
+            T::new(0).extract()
+        "},
+        &[],
+    ));
+    assert!(
+        errors.contains(
+            "`*` of an integer of 524001 bits and an integer of 524001 bits is too large to \
+             compute at compile time"
+        ),
+        "{errors}"
+    );
+    assert!(errors.len() < 4096, "{} bytes of errors", errors.len());
+}
+
 /// A function a constant calls requires and causes nothing, which inference states: a read that
 /// requires a constant is refused when its term calls a function whose clause or parameter type
 /// requires or causes something.

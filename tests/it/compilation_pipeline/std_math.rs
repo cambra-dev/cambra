@@ -86,7 +86,10 @@ fn refined_math_results_are_usable() {
 #[test]
 fn abs_past_i64_is_exact() {
     check_scalar(
-        "import std::math\nmath::abs(-9223372036854775807 - 1)",
+        indoc! {"
+            import std::math
+            math::abs(-9223372036854775807 - 1)
+        "},
         Value::Int(Int::from(1_i128 << 63)),
     );
 }

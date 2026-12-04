@@ -1017,7 +1017,7 @@ mod tests {
         Tile::grouped(
             starts,
             Tile::Scalar(ColumnValue::UInts(positions)),
-            Box::new(Tile::Scalar(ColumnValue::Ints(elements))),
+            Box::new(Tile::Scalar(ColumnValue::ints(elements))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
         )
@@ -1083,7 +1083,7 @@ mod tests {
                 "b".into(),
                 "a".into(),
             ])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             crate::interpreter::Predicate::True,
             bit_set::BitSet::new(),
         );
@@ -1096,7 +1096,7 @@ mod tests {
             ),
             (
                 tuple_field(2),
-                Tile::Scalar(ColumnValue::Ints(vec![20, 30])),
+                Tile::Scalar(ColumnValue::ints(vec![20, 30])),
             ),
         ]));
         let Tile::DataFunction {
@@ -1120,7 +1120,7 @@ mod tests {
         );
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![1, 20, 3, 30]))
+            Tile::Scalar(ColumnValue::ints(vec![1, 20, 3, 30]))
         );
     }
 }

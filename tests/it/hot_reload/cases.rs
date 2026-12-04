@@ -5299,3 +5299,21 @@ fn map_cell_entry_edits_are_inherited_and_loaded_as_one_map() {
         .expect("load the retired map cell");
     assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
 }
+
+#[test]
+fn a_transactional_reload_keeps_the_exact_sum_of_committed_values() {
+    let program = indoc! {r#"
+        pool: Cell(Int) := 9223372036854775807
+        for r in [z for z in source1() if z > THRESHOLD]:
+            with begin():
+                pool := pool + r
+        await_final(pool)
+    "#};
+    let value = int_value_across_a_reload_over_a_live_source(
+        &program.replace("THRESHOLD", "0"),
+        &program.replace("THRESHOLD", "1"),
+        &[1],
+        &[2],
+    );
+    assert_eq!(value, cambra::int::Int::from((1_u64 << 63) + 2));
+}

@@ -143,7 +143,7 @@ impl TileProducer for Input {
             .clone();
         let mut tile = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(rows.keys().copied().collect())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 rows.values().copied().collect(),
             ))),
             self.source
@@ -553,7 +553,7 @@ impl TileProducer for NestedInput {
             Box::new(Tile::grouped(
                 starts,
                 Tile::Scalar(ColumnValue::UInts(inner)),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 beneath,
                 BitSet::new(),
             )),

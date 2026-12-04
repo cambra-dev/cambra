@@ -13,8 +13,8 @@
 
 use crate::ast::{FileId, Span, is_type_name};
 use crate::builtins::SurfaceBuiltin;
+use chl_int::Int;
 use logos::Logos;
-use num_bigint::BigInt;
 use smol_str::SmolStr;
 use std::fmt;
 
@@ -336,7 +336,7 @@ pub enum Token {
     /// run (`1_`, `1__0`) is one invalid token rather than an integer followed by
     /// an identifier.
     #[regex(r"[0-9][0-9_]*", |lex| parse_int(lex.slice()))]
-    Int(BigInt),
+    Int(Int),
 
     /// String literal in either double-quoted (`"…"`) or single-quoted
     /// (`'…'`) form, with surrounding quotes stripped and the basic Python
@@ -735,7 +735,10 @@ fn push_comment(
 /// The value of an integer literal's text, of any size, or `None` for a malformed
 /// one: a separator `_` stands between two digits (`docs/chl-spec.md`, "1.7
 /// Literals"), as in Python (PEP 515) and Go.
-fn parse_int(text: &str) -> Option<BigInt> {
+fn parse_int(text: &str) -> Option<Int> {
+    if !text.contains('_') {
+        return text.parse().ok();
+    }
     if text.ends_with('_') || text.contains("__") {
         return None;
     }
@@ -1823,13 +1826,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_integer_literal_that_fits_i64_stays_inline() {
+        for source in ["9223372036854775807", "9_223_372_036_854_775_807"] {
+            let tokens = tokens(source);
+            let Token::Int(n) = &tokens[0] else {
+                panic!("expected an integer token for {source}");
+            };
+            assert_eq!(n.as_i64(), Some(&i64::MAX));
+        }
+    }
+
     /// An integer literal has no size limit: past `i64` it is the integer the digits spell.
     #[test]
     fn an_integer_literal_has_no_size_limit() {
-        let past: BigInt = "9_223_372_036_854_775_808"
-            .replace('_', "")
-            .parse()
-            .unwrap();
+        let past = Int::from(1_u64 << 63);
         assert_eq!(
             tokens("9_223_372_036_854_775_808"),
             vec![Token::Int(past), Token::Newline]

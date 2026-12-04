@@ -9272,8 +9272,8 @@ mod tests {
             entries
                 .iter()
                 .map(|&(k, v)| crate::interpreter::FuncBinding {
-                    input: Value::Int(k),
-                    output: Value::Int(v),
+                    input: Value::int(k),
+                    output: Value::int(v),
                 })
                 .collect(),
         )
@@ -9430,7 +9430,7 @@ mod tests {
             };
             let accesses = EntryAccesses {
                 reads: HashMap::from([(key.clone(), Vec::new())]),
-                writes: HashMap::from([(key.clone(), vec![Value::Int(i)])]),
+                writes: HashMap::from([(key.clone(), vec![Value::int(i)])]),
             };
             assert!(matches!(
                 engine.attempt_with_entry_accesses(proposal, Some(&accesses)),
@@ -9454,7 +9454,7 @@ mod tests {
             writes: HashMap::new(),
         };
         let accesses = EntryAccesses {
-            reads: HashMap::from([(key.clone(), vec![Value::Int(1)])]),
+            reads: HashMap::from([(key.clone(), vec![Value::int(1)])]),
             writes: HashMap::new(),
         };
         for inserted in [1, 2] {
@@ -9498,7 +9498,7 @@ mod tests {
         });
         let accesses = EntryAccesses {
             reads: HashMap::from([(key.clone(), Vec::new())]),
-            writes: HashMap::from([(key.clone(), vec![Value::Int(1), Value::Int(2)])]),
+            writes: HashMap::from([(key.clone(), vec![Value::int(1), Value::int(2)])]),
         };
         let proposal = Proposal {
             snapshot: commit_clock_start(),
@@ -9652,7 +9652,7 @@ mod tests {
         assert!(name_ticks.is_empty(), "nothing wrote `name` after its seed");
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
         assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
-        assert_eq!(*count_values, Tile::Scalar(ColumnValue::Ints(vec![1])));
+        assert_eq!(*count_values, Tile::Scalar(ColumnValue::ints(vec![1])));
         let Tile::Store { seed, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
         };
@@ -9663,7 +9663,7 @@ mod tests {
             seeds["name"],
             Tile::Scalar(ColumnValue::Strings(vec!["a".into()]))
         );
-        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::Ints(vec![0])));
+        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::ints(vec![0])));
     }
 
     /// Position-driven induction: `x := 0; for i in [1,2,3,4]: if i > 2: x += i`.
@@ -13089,7 +13089,7 @@ mod tests {
             None
         );
         assert_eq!(
-            store_frontier(&Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            store_frontier(&Tile::Scalar(ColumnValue::ints(vec![1]))),
             None
         );
     }
@@ -14132,7 +14132,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![0, 0]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -14168,7 +14168,7 @@ mod tests {
                         Tile::grouped(
                             vec![0, 1],
                             Tile::from_uints(vec![0, 0]),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                             Predicate::True,
                             BitSet::new(),
                         ),

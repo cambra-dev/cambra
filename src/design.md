@@ -9,7 +9,7 @@ language overview, CHL/CCL split, and the end-to-end execution pipeline, see
 | Path | Role | Design docs |
 | --- | --- | --- |
 | `ccl/` | Cambra Core Language: lowering (CHL AST → CCL), type inference, the optimization/compilation passes, and the typed AST programs lower into. | [design/](ccl/design/README.md) — IR, type inference, lowering, mutability, optimization; [CLAUDE.md](ccl/CLAUDE.md) |
-| `int.rs` | `Int`, CHL's `Int` at run time: an integer of any size, held inline as an `i64` and on the heap only outside `i64`. Below both `ccl/` and `interpreter/`, as constants and columns both hold it. | [design-operators.md](interpreter/design-operators.md), "`Int` columns" |
+| `int.rs` | Re-exports `chl-int`'s `Int`, with its machine-integer helpers. Below both `ccl/` and `interpreter/`, as constants and columns both hold it. | [design-operators.md](interpreter/design-operators.md), "`Int` columns" |
 | `inspector_model/` | The read-only model the program inspector serves: the payload, the span and name-binder indices, the per-pane node tables, and the pane-pair links. | [design.md](inspector_model/design.md) |
 | `interpreter/` | Dataflow runtime: the tile producer/consumer operators, tilings, the scheduler, and data sources/sinks. | [design-operators.md](interpreter/design-operators.md), [design-http-server.md](interpreter/design-http-server.md), [CLAUDE.md](interpreter/CLAUDE.md) |
 | `pretty_graph.rs`, `pretty_tree.rs` | Human-readable rendering of the operator graph and AST trees (debug / inspector output). | — |
@@ -23,11 +23,14 @@ The parser is its own crate, so a consumer can depend on the CHL front end witho
 compiler and runtime behind it. `cambra` re-exports it, so `cambra::chl_parser` names
 it. The differential interpreter depends on the parser and not on `cambra`, so that it states
 what a program means without consulting the compiler it is compared against.
+`chl-int` holds `Int` apart from `cambra` because the lexer and the AST hold `Int` values, and the
+parser does not depend on `cambra`.
 
 | Path | Role | Design docs |
 | --- | --- | --- |
 | `chl-parser/` | Parser for the Cambra High-level Language: lexer, grammar, AST, and error recovery. | [design-chl-parser.md](../chl-parser/design-chl-parser.md) |
 | `chl-interp/` | Differential interpreter for CHL: what `tests/it/differential_interp.rs` and `tests/it/generated_pairs.rs` compare the compiler against. | — |
+| `chl-int/` | `Int`, CHL's integer of any size: an `i64` inline, a shared big integer outside `i64`. | [design-operators.md](interpreter/design-operators.md), "`Int` columns" |
 
 ## Operational semantics
 

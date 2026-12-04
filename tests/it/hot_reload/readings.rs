@@ -41,7 +41,7 @@ fn values(tile: &Tile) -> Vec<i64> {
         panic!("integers, got {codomain:?}");
     };
     let mut keyed: Vec<(Value, i64)> = (0..domain.len())
-        .map(|row| (domain.index_at(row), values[row]))
+        .map(|row| (domain.index_at(row), values.as_small().unwrap()[row]))
         .collect();
     keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys are ordered"));
     keyed.into_iter().map(|(_, v)| v).collect()

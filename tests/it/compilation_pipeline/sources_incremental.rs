@@ -133,7 +133,7 @@ fn test_source_filter_nonterminal() {
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
             Predicate::at_or_below(Value::UInt(1)),
             BitSet::new()
         ))
@@ -315,7 +315,7 @@ fn test_inner_join(#[case] code: &str) {
         let mut rows: Vec<(DomainKey, JoinOutput)> = d0
             .into_iter()
             .zip(d1)
-            .zip(o0.into_iter().zip(o1).zip(o2))
+            .zip(o0.as_small().unwrap().iter().copied().zip(o1).zip(o2))
             .map(|((k0, k1), ((v0, v1), v2))| ((k0, k1), (v0, v1, v2)))
             .collect();
         rows.sort_by_key(|(k, _)| *k);
@@ -464,7 +464,11 @@ fn test_incremental_join_simple(#[case] code: &str) {
         let Tile::Scalar(ColumnValue::UInts(d1)) = df.remove("_1").unwrap() else {
             panic!("domain._1 not UInts");
         };
-        let mut rows: Vec<((u64, u64), i64)> = d0.into_iter().zip(d1).zip(codomain).collect();
+        let mut rows: Vec<((u64, u64), i64)> = d0
+            .into_iter()
+            .zip(d1)
+            .zip(codomain.as_small().unwrap().iter().copied())
+            .collect();
         rows.sort_by_key(|(k, _)| *k);
         rows
     }
@@ -537,7 +541,7 @@ fn test_incremental_global_aggregate() {
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![])),
+        Tile::Scalar(ColumnValue::ints(vec![])),
         "should produce no output before source is done (after first batch)"
     );
 
@@ -549,7 +553,7 @@ fn test_incremental_global_aggregate() {
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![])),
+        Tile::Scalar(ColumnValue::ints(vec![])),
         "should produce no output before source is done (after second batch)"
     );
 
@@ -561,7 +565,7 @@ fn test_incremental_global_aggregate() {
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
         "should emit final sum once source is terminal"
     );
 
@@ -965,11 +969,11 @@ fn test_incremental_conditional_mutation_loop() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
 
-    let _empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![50])),
+        Tile::Scalar(ColumnValue::ints(vec![50])),
         "conditional induction over an async source must honor the guard (20 + 30), not sum all (60)"
     );
 }
@@ -1020,7 +1024,7 @@ fn test_incremental_tap_loop() {
         sort_function_by_domain(result),
         Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new()
         ),
@@ -1062,7 +1066,7 @@ fn test_incremental_mutation_loop() {
     // rather than a single pull because the cycle's pull granularity is
     // an internal detail — what we care about is "no premature output",
     // which any number of pre-terminal pulls should satisfy.
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     // First batch: 10 + 20 = 30 accumulated so far, but source is not done.
     test_source
@@ -1102,7 +1106,7 @@ fn test_incremental_mutation_loop() {
     let result = producer.run();
     assert_eq!(
         result,
-        Tile::Scalar(ColumnValue::Ints(vec![60])),
+        Tile::Scalar(ColumnValue::ints(vec![60])),
         "should emit final accumulator once source is terminal"
     );
 
@@ -1214,7 +1218,7 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
     total.compact();
     assert_eq!(
         total,
-        Tile::Scalar(ColumnValue::Ints(vec![10 + 20 + 30 + 40 + 50 + 60])),
+        Tile::Scalar(ColumnValue::ints(vec![10 + 20 + 30 + 40 + 50 + 60])),
         "every batch is summed, including the ones that arrived mid-run"
     );
     assert_eq!(
@@ -1317,7 +1321,7 @@ fn test_a_source_growing_under_a_running_transaction_driver_is_read_again() {
     total.compact();
     assert_eq!(
         total,
-        Tile::Scalar(ColumnValue::Ints(vec![10 + 20 + 30 + 40 + 50])),
+        Tile::Scalar(ColumnValue::ints(vec![10 + 20 + 30 + 40 + 50])),
         "every batch is summed, including the one that arrived mid-run"
     );
     assert!(
@@ -1352,7 +1356,7 @@ fn test_filtered_rows_of_a_live_transaction_source_are_released() {
     let loaded = LoadedProgram::test(code);
     let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
-    let _empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     test_source
         .write()
@@ -1382,7 +1386,7 @@ fn test_filtered_rows_of_a_live_transaction_source_are_released() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
 
-    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::Ints(vec![100])),);
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![100])),);
 }
 
 /// A loop over a live source whose body overwrites the accumulator with a constant. The
@@ -1407,7 +1411,7 @@ fn test_incremental_constant_mutation_loop() {
     let loaded = LoadedProgram::test(code);
     let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
-    let empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     test_source
         .write()
@@ -1428,7 +1432,7 @@ fn test_incremental_constant_mutation_loop() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
 
-    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::Ints(vec![7])),);
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![7])),);
     assert_eq!(
         test_source
             .read()
@@ -1458,14 +1462,14 @@ fn test_incremental_constant_mutation_loop_over_nothing() {
     let loaded = LoadedProgram::test(code);
     let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
-    let _empty = Tile::Scalar(ColumnValue::Ints(vec![]));
+    let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
     test_source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
 
-    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::Ints(vec![0])),);
+    assert_eq!(producer.run(), Tile::Scalar(ColumnValue::ints(vec![0])),);
 }
 
 #[test_log::test]
@@ -1497,8 +1501,8 @@ fn test_incremental_aggregates() {
     assert_eq!(
         result,
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Tile::Scalar(ColumnValue::ints(vec![])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::False,
             BitSet::new()
         )
@@ -1515,8 +1519,8 @@ fn test_incremental_aggregates() {
     assert_eq!(
         result,
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Tile::Scalar(ColumnValue::ints(vec![])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::False,
             BitSet::new()
         )
@@ -1531,8 +1535,8 @@ fn test_incremental_aggregates() {
     assert_eq!(
         sort_function_by_domain(result),
         sort_function_by_domain(Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![20, 20, 30]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2, 3])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![20, 20, 30]))),
             Predicate::True,
             BitSet::new()
         ))
@@ -1592,7 +1596,7 @@ fn test_source_backed_collection_component(#[case] code: &str, #[case] expected:
 
     let mut tile = producer.run();
     tile.compact();
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A record component and a bare collection both publish each source delivery, and both yield the
@@ -1645,7 +1649,7 @@ fn test_a_collection_component_grows_with_its_source(#[case] code: &str) {
         };
         sort_function_by_domain(Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(keys)),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vals))),
             complete,
             BitSet::new(),
         ))
@@ -1710,7 +1714,7 @@ fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
         let complete = Predicate::at_or_below(Value::UInt(*keys.last().expect("a delivered row")));
         sort_function_by_domain(Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(keys)),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vals))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vals))),
             complete,
             BitSet::new(),
         ))
@@ -1985,7 +1989,7 @@ fn a_record_valued_lookup_is_restated_under_each_streamed_row(#[case] tail: &str
         {tail}"#
     );
     let tile = run_in_batches(&code, &[(&[(0, 1)], 0), (&[(1, 1)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![30])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![30])));
 }
 
 /// A constant broadcast over a filtered stream, where the constant comes from a loop that
@@ -2015,7 +2019,7 @@ fn a_constant_arm_waits_for_its_constant_after_a_filtered_batch(#[case] code: &s
         sort_function_by_domain(tile),
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![1])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![6]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![6]))),
             Predicate::True,
             BitSet::new(),
         )
@@ -2030,7 +2034,7 @@ fn a_shared_streamed_group_accepts_another_item_after_release() {
         sum([sum(g) for g in xs]) + sum([sum(g) for g in xs])
     "};
     let tile = run_in_batches(code, &[(&[(0, 5)], 0), (&[(1, 6)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![22])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![22])));
 }
 
 /// A group arriving below one already held: a groupby over a stream opens groups in
@@ -2047,8 +2051,8 @@ fn a_group_arriving_below_one_held_is_not_released_early() {
     assert_eq!(
         sort_function_by_domain(tile),
         sort_function_by_domain(Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::True,
             BitSet::new(),
         ))
@@ -2058,9 +2062,10 @@ fn a_group_arriving_below_one_held_is_not_released_early() {
 /// The values beneath every level of `tile`, sorted: what a nest holds, whatever rows it
 /// holds them under.
 fn innermost_ints(tile: &Tile) -> Vec<i64> {
-    let Tile::Scalar(ColumnValue::Ints(mut values)) = tile.deepest_values().clone() else {
+    let Tile::Scalar(ColumnValue::Ints(values)) = tile.deepest_values().clone() else {
         panic!("Ints beneath every level, got {tile:?}")
     };
+    let mut values = values.as_small().unwrap().to_vec();
     values.sort();
     values
 }
@@ -2116,7 +2121,7 @@ fn a_totalled_nest_over_a_streamed_source_answers_at_the_close(
     #[case] expected: i64,
 ) {
     let tile = run_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A collection per row paired against a streamed source: each row is a record whose collection
@@ -2190,9 +2195,10 @@ fn a_collection_per_row_released_as_it_is_read() {
         let Tile::DataFunction { codomain, .. } = codomain.as_ref() else {
             panic!("a collection per row, got {codomain:?}")
         };
-        let Tile::Scalar(ColumnValue::Ints(mut values)) = (**codomain).clone() else {
+        let Tile::Scalar(ColumnValue::Ints(values)) = (**codomain).clone() else {
             panic!("of Ints, got {codomain:?}")
         };
+        let mut values = values.as_small().unwrap().to_vec();
         values.sort();
         (values, tile.is_terminal())
     };
@@ -2243,7 +2249,7 @@ fn a_mut_loop_runs_in_order_over_positions_that_arrive_out_of_order(
     #[case] expected: i64,
 ) {
     let tile = run_in_batches(code, &[(&[(0, 1)], 0), (&[(1, 2)], 1)]);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A **correlated lookup into a streamed collection**: each row's group of keys waits on a
@@ -2277,7 +2283,7 @@ fn a_correlated_lookup_answers_the_keys_its_collection_has_decided(
         vec![first]
     };
     let tile = run_in_batches(code, &batches);
-    assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![expected])));
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![expected])));
 }
 
 /// A map whose values are collections read from a second source holds each collection under its
