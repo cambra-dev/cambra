@@ -565,6 +565,14 @@ impl Printer<'_, '_> {
                 if args.is_empty() {
                     return name;
                 }
+                // `Ref(V)` names the default realm.
+                let args = if decl.is_std_ref()
+                    && matches!(args, [_, realm] if realm.is_default_realm())
+                {
+                    &args[..1]
+                } else {
+                    args
+                };
                 let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
                 format!("{name}({})", args.join(", "))
             }

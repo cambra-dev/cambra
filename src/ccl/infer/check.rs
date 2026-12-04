@@ -81,7 +81,7 @@ pub(super) struct CheckCtx {
     /// source's recorded type is verified against its registered one; without a registry the
     /// recorded type is trusted, as every other leaf's is.
     sources: Option<HashMap<String, Type>>,
-    root_cells: HashSet<Name>,
+    root_cells: HashMap<Name, crate::ccl::place::RootCell>,
     schemes: OperatorSchemes,
     level: Level,
     /// Accumulated errors, each blamed on the node whose rule raised it. Check
@@ -217,7 +217,7 @@ impl CheckCtx {
         Self {
             solver,
             sources: None,
-            root_cells: HashSet::new(),
+            root_cells: HashMap::new(),
             schemes,
             level: 0,
             errors: Vec::new(),
@@ -489,8 +489,8 @@ impl Typing for CheckCtx {
         false
     }
 
-    fn is_root_cell(&self, name: &Name) -> bool {
-        self.root_cells.contains(name)
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell> {
+        self.root_cells.get(name)
     }
 
     fn binds_place(&self, _: &Name) -> bool {

@@ -238,6 +238,17 @@ pub(super) fn declare_nominal_types(
             .map_or_else(Vec::new, |path| path.segments().to_vec());
         let prelude_shadowed = crate::ccl::load::prelude_name(&module, &name.node)
             .is_some_and(|bound| ctx.prelude_names_declared.contains(&bound));
+        if module
+            .iter()
+            .map(SmolStr::as_str)
+            .eq(crate::ccl::nominal::REF_MODULE)
+            && name.node == crate::ccl::nominal::REF
+        {
+            let address = params
+                .last_mut()
+                .expect("Ref declares an address parameter");
+            *address = TypeParam::anonymous(address.spelling.clone());
+        }
         let mut declared = NominalDecl::declared_in(
             module,
             name.node.clone(),

@@ -153,7 +153,8 @@ A type name resolves after the base types and the aliases in scope. `N` and `N(ð
 ### Anonymous parameters
 
 An omitted argument of a nominal application in a constructor type introduces an ordinary
-anonymous type parameter of the containing declaration. Each occurrence of an omission binds
+anonymous type parameter of the containing declaration. `type Holder = Ref(Int)` introduces
+one parameter for the realm and one for the address type. Each occurrence of an omission binds
 a different parameter, even when the occurrence comes through a type alias. Neither inference
 nor variance has a separate rule for anonymous parameters.
 
@@ -161,7 +162,9 @@ nor variance has a separate rule for anonymous parameters.
 `NominalDecl::params` adds the anonymous suffix. It settles no later than the declaration's
 definition (`NominalDecl::define_in`), and reading it earlier panics. Lowering reads the declared
 parameters before that: the surface arity (`written_params`), the arguments a written application
-supplies, and family index types, which name only declared parameters.
+supplies, and family index types, which name only declared parameters. `written_params` omits
+anonymous parameters from the surface arity. Std's `Ref` marks its address parameter anonymous.
+Its realm argument may also be omitted.
 
 An application lowered while the declarations are being defined carries only its supplied
 arguments. After the dependencies of a declaration are defined, `complete_omitted_arguments`

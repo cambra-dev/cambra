@@ -356,6 +356,21 @@ own clock.
 
 ## CCL representation
 
+### Root cell references
+
+`ref(x)` takes the name of a root cell. Its operand retains its place type through
+inference, just as the operand of `await_final(x)` does. The reference's content type and
+realm come from that place type. The inferred third argument of the opaque `Ref` is its address
+type: a variant whose tags name allocation sites. A root cell's tag has a `Unit` payload.
+Joining reference values joins their address variants. A nominal declaration whose constructor
+holds a reference abstracts over its omitted address argument (and its realm if omitted).
+The anonymous parameters carry the site types through the enclosing nominal values, so their
+site sets join where the values join. Forming a reference requires no snapshot.
+
+Before inlining, each reference becomes an abstract standard-library nominal value whose
+payload is the variant of the linked cell's declaration site with a `Unit` key. The site includes
+its run path and survives recompilation. Nominal equality compares the tag and key.
+
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
 
 Lowering emits **surface-CCL** markers — nodes in 1:1 structural correspondence with the CHL

@@ -134,7 +134,7 @@ pub(super) trait Typing {
     /// such borrow, since emission refuses it, so it answers `false`.
     fn binds_place(&self, name: &Name) -> bool;
 
-    fn is_root_cell(&self, name: &Name) -> bool;
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell>;
 
     /// How many errors emission has recovered from so far ([`Self::recover`]), reported
     /// or not. A statement recovered from leaves its nodes untyped. Check returns the

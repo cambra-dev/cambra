@@ -1454,6 +1454,32 @@ pub(super) fn emit_apply<C: Typing>(
     argument: &mut Expr,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
+    if let TypedExprNode::Builtin(crate::ccl::Builtin::CellRef(decl)) = &function.node {
+        let place_ty = ctx.subexpr(argument)?;
+        let realm_and_value = place_ty.history_parts().and_then(|(domain, value, kind)| {
+            if kind != crate::ccl::HistoryKind::Overwrite {
+                return None;
+            }
+            Some((domain.transaction_realm()?.clone(), value.clone()))
+        });
+        let Some((realm, value)) = realm_and_value else {
+            return Err(ctx.raise(InferError::Unsupported(
+                "`ref` takes a root cell by name".to_string(),
+            )));
+        };
+        let TypedExprNode::Var(name) = &argument.node else {
+            unreachable!("ref takes the name of a cell");
+        };
+        let Some(site) = ctx.root_cell(name).and_then(|cell| cell.site.as_ref()) else {
+            return Err(ctx.raise(InferError::Unsupported(
+                "`ref` takes a root cell by name".to_string(),
+            )));
+        };
+        let address = crate::ccl::place::address_type(site, Type::Base(BaseType::Unit));
+        let reference = Type::Nominal(decl.clone(), vec![value, realm, address]);
+        function.ty = Type::fun(place_ty, reference.clone());
+        return Ok(reference);
+    }
     // The **checked** lookup `c[k]`, intercepted rather than given a scheme. A scheme
     // would have to name the key type, and only a `SubtypesOf(𝐾)` kind states one — so it
     // would read `(Σ (σ : SubtypesOf(𝑘)). σ ⤇ 𝑣, 𝑘) ⇒ Option(𝑣)` and every concrete
@@ -1705,7 +1731,7 @@ fn emit_borrow(
             place.occurrence.id(),
         ));
     }
-    let cell = ctx.is_root_cell(root);
+    let cell = ctx.root_cell(root).is_some();
     if cell {
         ctx.record_cell_access(root);
     }
@@ -1723,7 +1749,7 @@ pub(super) fn loan_type<C: Typing>(
     root_ty: &Type,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
-    let cell = ctx.is_root_cell(&place.root);
+    let cell = ctx.root_cell(&place.root).is_some();
     if !cell && place.is_whole() {
         return Ok(root_ty.clone());
     }
