@@ -161,6 +161,7 @@ fn a_definiens_fuses_where_its_body_does_not() {
     );
     assert_eq!(run_pipeline(code), make_int_list(&[2, 21, 31]));
 }
+
 // ---------------------------------------------------------------------------
 // User-defined functions (scalar UDFs via lambda)
 //

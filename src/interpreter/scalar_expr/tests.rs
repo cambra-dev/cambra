@@ -21,6 +21,30 @@ pub(super) fn fuse(chain: &[Expr], input: &Extent) -> Option<Fused> {
     })
 }
 
+/// Count multiply instructions, including those outlined into conditional gates and bodies.
+pub(super) fn count_products(program: &ScalarProgram) -> usize {
+    let mul = BinOpKind::Arithmetic(ArithmeticKind::Mul).into();
+    program
+        .instrs
+        .iter()
+        .map(|instr| match instr {
+            Instr::Bin(op, ..) if *op == mul => 1,
+            Instr::Case { case, .. } => case
+                .arms
+                .iter()
+                .map(|arm| {
+                    let gate = match &arm.gate {
+                        CaseGate::Holds { program, .. } => count_products(program),
+                        CaseGate::Rest | CaseGate::Tag { .. } => 0,
+                    };
+                    gate + count_products(&arm.body)
+                })
+                .sum(),
+            _ => 0,
+        })
+        .sum()
+}
+
 pub(super) fn id() -> Expr {
     Expr::builtin(Builtin::Id)
 }
@@ -667,14 +691,7 @@ fn a_let_variable_reads_its_definiens_once() {
     let chain = [doubled, arith(ArithmeticKind::Add, 1)];
     let fused = fuse(&chain, &int()).expect("a let of an operation, and an operation");
     assert_eq!(fused.consumed, 2);
-    let mul = BinOpKind::Arithmetic(ArithmeticKind::Mul);
-    let products = fused
-        .program
-        .instrs
-        .iter()
-        .filter(|instr| matches!(instr, Instr::Bin(op, ..) if *op == mul.into()))
-        .count();
-    assert_eq!(products, 1, "{}", fused.program);
+    assert_eq!(count_products(&fused.program), 1, "{}", fused.program);
     assert_eq!(
         fused
             .program
@@ -709,6 +726,7 @@ fn a_variable_bound_outside_the_chain_ends_the_prefix() {
     ];
     assert_eq!(fuse(&chain, &int()).expect("two operations").consumed, 2);
 }
+
 /// The prefix stops before an element the recognizer does not read.
 #[test]
 fn the_prefix_ends_before_an_aggregate() {

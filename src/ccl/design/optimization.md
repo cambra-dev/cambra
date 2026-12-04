@@ -703,7 +703,8 @@ and the body, and reads the variable off the bound operator. So the wrap lowerin
 function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and a function call inlined into a
 chain fuses with it. An unfused `let` converts its definiens as a chain, of one element when it is
 not a composition, so a definiens fuses even where its body does not. A variable the prefix does
-not bind is read from an operator outside the program, so the prefix ends before it. A prefix is taken only when it holds at least two operations:
+not bind is read from an operator outside the program, so the prefix ends before it. A prefix is
+taken only when it holds at least two operations:
 `id`, a composition, a `let` and a variable count as none, a `zip` as two, and every other element
 as one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
 operation keeps its own conversion, since it is one operator either way. A comparison of two
@@ -800,7 +801,8 @@ element-wise, since a row in no arm leaves the output and a row in two arms is a
 - A join that mixes the two kinds of gate is not fused.
 
 A `𝑠` that a `variant_wrap` or a variant constant in the chain builds carries one known tag, so
-the arm naming it holds every row and the others hold none: the join reads as that arm alone, and the program builds no `Case`. Each arm's
+the arm naming it holds every row and the others hold none: the join reads as that arm alone, and
+the program builds no `Case`. Each arm's
 result must have a column, as a prefix's result must, and the layout of the join's type. The
 result's extent is the join node's codomain (`OpConversionContext::extent_of`), so arms that wrap
 different tags yield one union column holding each arm's tag. A `DisjointJoin` counts as one

@@ -1136,6 +1136,7 @@ mod tests {
             matched,
         )];
         let fused = fuse_typed(&chain, &input, &option_types()).expect("nested captures fuse");
+        assert_eq!(count_products(&fused.program), 1, "{}", fused.program);
         let n = 3500;
         let payload = |i: i64| if i % 2 == 0 { i } else { -i };
         let options = (0..n)
