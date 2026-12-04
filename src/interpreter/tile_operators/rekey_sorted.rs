@@ -148,7 +148,7 @@ struct RekeySortedProducer {
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<RekeyState>,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct RekeyState {
     output: Tile,
     /// Position-to-key mappings above the consumed input prefix, in position order. These
@@ -493,7 +493,7 @@ impl BreakingProducer for RekeySortedProducer {
 impl Checkpointed for RekeySortedProducer {
     /// The output, the rows held above a gap, the keys called complete, and the input consumed and
     /// released.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -507,14 +507,24 @@ impl Checkpointed for RekeySortedProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) =
             checkpoint::decode::<RekeyState>(&self.name(), state);
+    }
+
+    /// The state holds tiles, whose records encode their fields in map order.
+    fn same_part(&self, _part: &Part, a: &[u8], b: &[u8]) -> bool {
+        checkpoint::same_decoded::<RekeyState>(&self.name(), a, b)
     }
 }
 
 /// The keys a [`RekeySortedProducer`] has called complete.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Complete {
     /// Under [`KeyOrder::Rising`], every key through the highest complete one, `None` before
     /// any.

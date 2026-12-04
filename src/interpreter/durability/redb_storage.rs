@@ -4,11 +4,14 @@
 //!
 //! The file holds two tables:
 //!
-//! - `records` maps an encoded [`CheckpointKey`] to the key's latest durable record. A key encodes
-//!   as nine bytes: a tag byte, `0` for [`CheckpointKey::Breaker`] and `1` for
-//!   [`CheckpointKey::Sink`], then the index as a big-endian `u64`.
-//! - `meta` maps `"program"` to the digest of the program the first open recorded, and `"fence"`
-//!   to the latest fence an open answered.
+//! - `records` maps an encoded [`CheckpointKey`] to the key's latest durable record ([`encode`]).
+//!   The parts of one breaker are one contiguous range of keys, its whole part first. A commit
+//!   writes each part a batch writes in place and deletes each part a batch deletes, so the table
+//!   holds one record per part a breaker holds, and one per root.
+//! - `meta` maps `"program"` to the digest of the program the first open recorded, `"fence"` to
+//!   the latest fence an open answered, and `"format"` to the version of the key encoding
+//!   ([`KEY_FORMAT`]). An open refuses a file that holds a program and no format, or another
+//!   format, rather than decoding keys it did not encode.
 //!
 //! Each open and each commit is one write transaction, committed with
 //! [`redb::Durability::Immediate`]: the transaction is durable when its commit returns. redb
@@ -22,14 +25,27 @@ use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
 
 use super::committer::CheckpointStorage;
 use super::store::{Batch, CheckpointKey, Fence, StoreError};
+use crate::interpreter::tile_operators::Part;
 
 const RECORDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("records");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const PROGRAM: &str = "program";
 const FENCE: &str = "fence";
+const FORMAT: &str = "format";
+/// The version of the key encoding ([`encode`]) that `meta` records under `"format"`.
+const KEY_FORMAT: u64 = 1;
 
-const BREAKER: u8 = 0;
+const PART: u8 = 0;
 const SINK: u8 = 1;
+/// The byte after a breaker's index in the key of its whole part, which sorts before its keyed
+/// parts.
+const WHOLE: u8 = 0;
+/// The byte after a breaker's index in the key of a keyed part, before the part's key.
+const KEYED: u8 = 1;
+/// The byte after a breaker's index in the key of its identity, past its keyed parts.
+const IDENTITY: u8 = 2;
+/// The byte after a breaker's index in the key of its released guards, past its identity.
+const RELEASED: u8 = 3;
 
 /// A [`CheckpointStorage`] in a redb database file (the module doc). A storage error in
 /// [`open`](CheckpointStorage::open) or [`commit`](CheckpointStorage::commit) is answered as
@@ -71,13 +87,18 @@ impl RedbStorage {
         let (fence, records) = {
             let mut meta = transaction.open_table(META)?;
             let recorded = meta.get(PROGRAM)?.map(|recorded| recorded.value());
+            let format = meta.get(FORMAT)?.map(|format| format.value());
+            // Dropping the transaction aborts it: a refused open leaves the file as it was.
+            if recorded.is_some() && format != Some(KEY_FORMAT) {
+                return Ok(Err(StoreError::OtherFormat));
+            }
             if recorded.is_some_and(|recorded| recorded != program) {
-                // Dropping the transaction aborts it: the refused open leaves the file as it was.
                 return Ok(Err(StoreError::OtherProgram));
             }
             let fence = meta.get(FENCE)?.map_or(0, |fence| fence.value()) + 1;
             meta.insert(PROGRAM, program)?;
             meta.insert(FENCE, fence)?;
+            meta.insert(FORMAT, KEY_FORMAT)?;
             let records = transaction
                 .open_table(RECORDS)?
                 .iter()?
@@ -93,7 +114,7 @@ impl RedbStorage {
     }
 
     /// [`CheckpointStorage::commit`], with a storage error answered rather than raised. The batches
-    /// are one write transaction, so a crash keeps all of them or none, and the latest record of
+    /// are one write transaction, so a crash keeps all of them or none, and the latest write of
     /// each key wins. The fence is checked inside the transaction, so no open commits between the
     /// check and the writes.
     fn try_commit(&self, fence: Fence, batches: &[Batch]) -> Stored<()> {
@@ -107,8 +128,33 @@ impl RedbStorage {
                 return Ok(Err(StoreError::Fenced));
             }
             let mut table = transaction.open_table(RECORDS)?;
-            for (key, record) in batches.iter().flatten() {
-                table.insert(encode(key).as_slice(), record.as_slice())?;
+            for batch in batches {
+                for removal in &batch.removals {
+                    // A breaker's keyed records sort together, so the read stays within them.
+                    let first = keyed_prefix(removal.breaker);
+                    let mut past = first.clone();
+                    *past.last_mut().expect("a keyed prefix ends in its marker") += 1;
+                    let mut doomed = Vec::new();
+                    for entry in table.range(first.as_slice()..past.as_slice())? {
+                        let (key, _) = entry?;
+                        if removal.deletes(&decode(key.value())) {
+                            doomed.push(key.value().to_vec());
+                        }
+                    }
+                    for key in doomed {
+                        table.remove(key.as_slice())?;
+                    }
+                }
+                for (key, record) in &batch.writes {
+                    match record {
+                        Some(record) => {
+                            table.insert(encode(key).as_slice(), record.as_slice())?;
+                        }
+                        None => {
+                            table.remove(encode(key).as_slice())?;
+                        }
+                    }
+                }
             }
         }
         transaction.commit()?;
@@ -116,15 +162,43 @@ impl RedbStorage {
     }
 }
 
-fn encode(key: &CheckpointKey) -> [u8; 9] {
+/// A key's encoding: its tag and its breaker's or root's index as a big-endian `u64`, then, for a
+/// breaker, [`WHOLE`], [`KEYED`] and the part's key, [`IDENTITY`] or [`RELEASED`]. A breaker's
+/// records sort together: its whole part, its keyed parts, its identity, its released guards.
+fn encode(key: &CheckpointKey) -> Vec<u8> {
+    let number = |index: usize| u64::try_from(index).expect("a checkpoint key's index fits a u64");
     let (tag, index) = match key {
-        CheckpointKey::Breaker(index) => (BREAKER, index),
-        CheckpointKey::Sink(index) => (SINK, index),
+        CheckpointKey::Identity(breaker)
+        | CheckpointKey::Released(breaker)
+        | CheckpointKey::Part { breaker, .. } => (PART, *breaker),
+        CheckpointKey::Sink(index) => (SINK, *index),
     };
-    let index = u64::try_from(*index).expect("a checkpoint key's index fits a u64");
-    let mut bytes = [0; 9];
-    bytes[0] = tag;
-    bytes[1..].copy_from_slice(&index.to_be_bytes());
+    let mut bytes = vec![tag];
+    bytes.extend_from_slice(&number(index).to_be_bytes());
+    match key {
+        CheckpointKey::Identity(_) => bytes.push(IDENTITY),
+        CheckpointKey::Released(_) => bytes.push(RELEASED),
+        CheckpointKey::Part { part, .. } => match part {
+            Part::Whole => bytes.push(WHOLE),
+            Part::Key(key) => {
+                bytes.push(KEYED);
+                bytes.extend_from_slice(key);
+            }
+        },
+        CheckpointKey::Sink(_) => {}
+    }
+    bytes
+}
+
+/// The bytes every encoded key of `breaker`'s keyed parts starts with ([`encode`]).
+fn keyed_prefix(breaker: usize) -> Vec<u8> {
+    let mut bytes = vec![PART];
+    bytes.extend_from_slice(
+        &u64::try_from(breaker)
+            .expect("a checkpoint key's index fits a u64")
+            .to_be_bytes(),
+    );
+    bytes.push(KEYED);
     bytes
 }
 
@@ -134,19 +208,25 @@ fn encode(key: &CheckpointKey) -> [u8; 9] {
 ///
 /// Where `bytes` is not an encoding of a key: the storage writes only encoded keys.
 fn decode(bytes: &[u8]) -> CheckpointKey {
-    let (&tag, index) = bytes
-        .split_first()
-        .expect("an encoded checkpoint key holds a tag");
-    let index = u64::from_be_bytes(
-        index
-            .try_into()
-            .expect("an encoded checkpoint key holds an eight-byte index"),
-    );
-    let index = usize::try_from(index).expect("a checkpoint key's index fits a usize");
-    match tag {
-        BREAKER => CheckpointKey::Breaker(index),
-        SINK => CheckpointKey::Sink(index),
-        other => panic!("an encoded checkpoint key's tag is {BREAKER} or {SINK}, not {other}"),
+    let malformed = || panic!("an encoded checkpoint key is a part's or a root's: {bytes:?}");
+    let Some((&tag, rest)) = bytes.split_first() else {
+        malformed()
+    };
+    let Some((number, rest)) = rest.split_first_chunk::<8>() else {
+        malformed()
+    };
+    let index = usize::try_from(u64::from_be_bytes(*number))
+        .expect("a checkpoint key's index fits a usize");
+    match (tag, rest.split_first()) {
+        (SINK, None) => CheckpointKey::Sink(index),
+        (PART, Some((&WHOLE, []))) => CheckpointKey::whole(index),
+        (PART, Some((&IDENTITY, []))) => CheckpointKey::Identity(index),
+        (PART, Some((&RELEASED, []))) => CheckpointKey::Released(index),
+        (PART, Some((&KEYED, key))) => CheckpointKey::Part {
+            breaker: index,
+            part: Part::Key(key.to_vec()),
+        },
+        _ => malformed(),
     }
 }
 
@@ -203,24 +283,47 @@ mod tests {
     use super::{RedbStorage, TempFile, decode, encode};
     use crate::interpreter::durability::committer::{CheckpointCommitter, CheckpointStorage};
     use crate::interpreter::durability::store::{Batch, CheckpointKey, StoreError};
+    use crate::interpreter::tile_operators::Part;
 
     fn record(key: usize, value: u8) -> Batch {
-        vec![(CheckpointKey::Breaker(key), vec![value])]
+        Batch::of(vec![(CheckpointKey::whole(key), Some(vec![value]))])
     }
 
     #[test]
     fn a_key_decodes_from_its_encoding() {
         for key in [
-            CheckpointKey::Breaker(0),
-            CheckpointKey::Breaker(usize::MAX),
+            CheckpointKey::whole(0),
+            CheckpointKey::whole(usize::MAX),
             CheckpointKey::Sink(3),
+            CheckpointKey::Part {
+                breaker: 2,
+                part: Part::Key(vec![0, 255, 7]),
+            },
+            CheckpointKey::Part {
+                breaker: 2,
+                part: Part::Key(Vec::new()),
+            },
+            CheckpointKey::Identity(2),
+            CheckpointKey::Released(2),
         ] {
             assert_eq!(decode(&encode(&key)), key);
         }
         assert_ne!(
-            encode(&CheckpointKey::Breaker(3)),
+            encode(&CheckpointKey::whole(3)),
             encode(&CheckpointKey::Sink(3))
         );
+        // A breaker's identity and released guards sort past its keyed parts, outside the range a
+        // removal reads.
+        let mut past_keyed = super::keyed_prefix(2);
+        *past_keyed
+            .last_mut()
+            .expect("a keyed prefix ends in its marker") += 1;
+        for key in [CheckpointKey::Identity(2), CheckpointKey::Released(2)] {
+            assert!(
+                encode(&key) >= past_keyed,
+                "{key:?} sorts past the keyed parts"
+            );
+        }
     }
 
     #[test]
@@ -234,10 +337,10 @@ mod tests {
                 .commit(
                     fence,
                     vec![
-                        vec![
-                            (CheckpointKey::Breaker(0), vec![1]),
-                            (CheckpointKey::Sink(0), vec![2]),
-                        ],
+                        Batch::of(vec![
+                            (CheckpointKey::whole(0), Some(vec![1])),
+                            (CheckpointKey::Sink(0), Some(vec![2])),
+                        ]),
                         record(0, 3),
                     ],
                 )
@@ -248,7 +351,7 @@ mod tests {
         assert_eq!(
             records,
             HashMap::from([
-                (CheckpointKey::Breaker(0), vec![3]),
+                (CheckpointKey::whole(0), vec![3]),
                 (CheckpointKey::Sink(0), vec![2]),
             ]),
             "each key keeps the latest record of the commit"
@@ -277,10 +380,7 @@ mod tests {
             reopened.0 > earlier.0,
             "the fence persists across reopening"
         );
-        assert_eq!(
-            records,
-            HashMap::from([(CheckpointKey::Breaker(0), vec![2])])
-        );
+        assert_eq!(records, HashMap::from([(CheckpointKey::whole(0), vec![2])]));
     }
 
     #[test]
@@ -297,6 +397,139 @@ mod tests {
         assert!(
             matches!(storage.open(8), Err(StoreError::OtherProgram)),
             "the program persists across reopening"
+        );
+    }
+
+    /// A file that holds a program and no key format, or another key format, holds keys in an
+    /// encoding the storage does not decode, and an open refuses it before reading a key.
+    #[test]
+    fn a_storage_refuses_a_file_without_its_key_format() {
+        let file = TempFile::new();
+        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let (fence, _) = storage.open(7).expect("empty storage opens");
+        storage
+            .commit(fence, vec![record(0, 1)])
+            .expect("the record commits");
+        let transaction = storage.begin().expect("a write transaction begins");
+        {
+            let mut meta = transaction.open_table(super::META).expect("meta opens");
+            meta.remove(super::FORMAT).expect("the format is removed");
+            let mut records = transaction
+                .open_table(super::RECORDS)
+                .expect("records open");
+            // A key without the marker byte after the index, which `decode` rejects.
+            let old: &[u8] = &[super::PART, 0, 0, 0, 0, 0, 0, 0, 0];
+            records
+                .insert(old, [1u8].as_slice())
+                .expect("the key is written");
+        }
+        transaction.commit().expect("the transaction commits");
+        assert!(matches!(storage.open(7), Err(StoreError::OtherFormat)));
+        let transaction = storage.begin().expect("a write transaction begins");
+        transaction
+            .open_table(super::META)
+            .expect("meta opens")
+            .insert(super::FORMAT, super::KEY_FORMAT + 1)
+            .expect("another format is written");
+        transaction.commit().expect("the transaction commits");
+        assert!(matches!(storage.open(7), Err(StoreError::OtherFormat)));
+    }
+
+    /// A removal deletes the keyed records of its breaker that its filter names, and nothing of
+    /// another breaker or of a whole part. The batch's writes follow it, so a key it names and the
+    /// batch writes stays.
+    #[test]
+    fn a_removal_deletes_the_named_keys_of_its_breaker_before_the_writes() {
+        let part = |breaker: usize, key: u8| CheckpointKey::Part {
+            breaker,
+            part: Part::Key(vec![key]),
+        };
+        let file = TempFile::new();
+        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let (fence, _) = storage.open(7).expect("empty storage opens");
+        let mut writes = vec![
+            (CheckpointKey::whole(0), Some(vec![0])),
+            (CheckpointKey::whole(1), Some(vec![0])),
+        ];
+        writes.extend((0..4).flat_map(|key| {
+            [
+                (part(0, key), Some(vec![key])),
+                (part(1, key), Some(vec![key])),
+            ]
+        }));
+        storage
+            .commit(fence, vec![Batch::of(writes)])
+            .expect("the fence commits");
+        let below_two: crate::interpreter::tile_operators::KeyFilter =
+            Arc::new(|key: &[u8]| key[0] < 2);
+        storage
+            .commit(
+                fence,
+                vec![Batch {
+                    removals: vec![super::super::store::Removal {
+                        breaker: 0,
+                        covers: below_two,
+                    }],
+                    writes: vec![(part(0, 1), Some(vec![9]))],
+                }],
+            )
+            .expect("the fence commits");
+        let (_, records) = storage.open(7).expect("the same program opens");
+        let mut expected: HashMap<CheckpointKey, Vec<u8>> = HashMap::from([
+            (CheckpointKey::whole(0), vec![0]),
+            (CheckpointKey::whole(1), vec![0]),
+            (part(0, 1), vec![9]),
+            (part(0, 2), vec![2]),
+            (part(0, 3), vec![3]),
+        ]);
+        expected.extend((0..4).map(|key| (part(1, key), vec![key])));
+        assert_eq!(records, expected);
+    }
+
+    /// A breaker's keyed parts, written, rewritten and deleted many times: the file holds the
+    /// parts the latest commit left, each with its latest record, and stops growing.
+    #[test]
+    fn parts_are_rewritten_and_deleted_in_place_and_the_file_stays_bounded() {
+        let part = |key: u8| CheckpointKey::Part {
+            breaker: 0,
+            part: Part::Key(vec![key]),
+        };
+        let file = TempFile::new();
+        let storage = RedbStorage::create(&file.0).expect("the file is created");
+        let (mut fence, _) = storage.open(7).expect("empty storage opens");
+        let mut sizes = Vec::new();
+        for round in 1..=200u8 {
+            // Each round writes the parts below its count and deletes the rest.
+            let count = round % 64;
+            let batch = Batch::of(
+                (0..64u8)
+                    .map(|key| (part(key), (key < count).then(|| vec![round; 512])))
+                    .chain([(CheckpointKey::whole(0), Some(vec![round]))])
+                    .collect(),
+            );
+            storage
+                .commit(fence, vec![batch])
+                .expect("the fence commits");
+            let records;
+            (fence, records) = storage.open(7).expect("the same program opens");
+            assert_eq!(
+                records.len(),
+                1 + usize::from(count),
+                "the whole part and the parts below {count}, in round {round}"
+            );
+            assert!(
+                records.values().all(|record| record[0] == round),
+                "every record is of round {round}"
+            );
+            sizes.push(std::fs::metadata(&file.0).expect("the file exists").len());
+        }
+        // redb reuses the pages a commit frees, so the file stays near its size after the first
+        // round rather than growing with the records written.
+        assert!(
+            sizes
+                .iter()
+                .all(|size| *size <= 2 * sizes[0].max(sizes[63])),
+            "the file stays within twice its size at its largest early round: {sizes:?}"
         );
     }
 
@@ -430,16 +663,18 @@ mod tests {
     /// since the last sync.
     #[test]
     fn a_commit_is_all_or_nothing_wherever_its_disk_fails() {
-        let before = HashMap::from([(CheckpointKey::Breaker(0), vec![0])]);
+        let before = HashMap::from([(CheckpointKey::whole(0), vec![0])]);
         let batches: Vec<Batch> = (0..2)
             .map(|batch| {
-                (0..200)
-                    .map(|key| (CheckpointKey::Breaker(key), vec![batch + 1; 512]))
-                    .collect()
+                Batch::of(
+                    (0..200)
+                        .map(|key| (CheckpointKey::whole(key), Some(vec![batch + 1; 512])))
+                        .collect(),
+                )
             })
             .collect();
         let after: HashMap<_, _> = (0..200)
-            .map(|key| (CheckpointKey::Breaker(key), vec![2; 512]))
+            .map(|key| (CheckpointKey::whole(key), vec![2; 512]))
             .collect();
         let mut kept_none = false;
         for failing in 0.. {
@@ -528,8 +763,8 @@ mod tests {
         assert_eq!(
             records,
             HashMap::from([
-                (CheckpointKey::Breaker(0), vec![4]),
-                (CheckpointKey::Breaker(1), vec![3]),
+                (CheckpointKey::whole(0), vec![4]),
+                (CheckpointKey::whole(1), vec![3]),
             ])
         );
     }

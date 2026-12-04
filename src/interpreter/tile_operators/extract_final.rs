@@ -497,7 +497,7 @@ impl BreakingProducer for ExtractFinalProducer {
 impl Checkpointed for ExtractFinalProducer {
     /// The final value once there is one, whether it is complete, and the row at the greatest key
     /// merged so far.
-    fn checkpoint(&self) -> Vec<u8> {
+    fn encode_whole(&self) -> Vec<u8> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         checkpoint::encode(
             &self.name(),
@@ -505,7 +505,12 @@ impl Checkpointed for ExtractFinalProducer {
         )
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn apply_parts(&self, state: &[u8], keyed: KeyedParts) {
+        assert!(
+            keyed.is_empty(),
+            "{} holds its whole state as one part",
+            self.name()
+        );
         let (final_tile, complete, merged) =
             checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {
