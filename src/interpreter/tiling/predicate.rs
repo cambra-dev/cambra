@@ -387,6 +387,10 @@ impl Predicate {
         }
     }
 
+    fn map_union(arms: &[Self], transform: impl FnMut(&Self) -> Self) -> Self {
+        Self::union_all(arms.iter().map(transform).collect())
+    }
+
     /// Builds a `Predicate` from a list of arms, flattening any nested `Or`
     /// variants.  Returns the single element directly when `arms` has length
     /// one to avoid gratuitous wrapping.
@@ -981,10 +985,7 @@ impl Predicate {
     pub(crate) fn qualified_by(&self, rows: &Predicate, depth: usize) -> Predicate {
         match self {
             Predicate::False => Predicate::False,
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.qualified_by(rows, depth))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => Self::map_union(arms, |arm| arm.qualified_by(rows, depth)),
             Predicate::Qualified { enclosing, here } => {
                 assert!(
                     depth > 0,
@@ -1016,10 +1017,9 @@ impl Predicate {
         restate: &dyn Fn(&Predicate) -> Predicate,
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.with_component_restated(level, at, restate))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => {
+                Self::map_union(arms, |arm| arm.with_component_restated(level, at, restate))
+            }
             _ if at == level => {
                 let (enclosing, here) = self.split_qualification();
                 Predicate::qualified(enclosing.clone(), restate(here))
@@ -1041,10 +1041,7 @@ impl Predicate {
     /// against a path's last component alone — reads the same either way.
     pub(crate) fn with_level_inserted(&self, level: usize, at: usize) -> Predicate {
         match self {
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.with_level_inserted(level, at))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => Self::map_union(arms, |arm| arm.with_level_inserted(level, at)),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match at == level {
                     true => Predicate::qualified((**enclosing).clone(), Predicate::True),
@@ -1061,9 +1058,11 @@ impl Predicate {
     /// arm admits anything there. `None` where an arm names particular values at `at`.
     pub(crate) fn without_open_level(&self, level: usize, at: usize) -> Option<Predicate> {
         match self {
-            Predicate::Or(arms) => arms.iter().try_fold(Predicate::False, |all, arm| {
-                Some(all.union(&arm.without_open_level(level, at)?))
-            }),
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.without_open_level(level, at))
+                .collect::<Option<Vec<_>>>()
+                .map(Self::union_all),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match level - 1 == at {
                     true => match &**enclosing {
@@ -1093,10 +1092,9 @@ impl Predicate {
         fields: (&str, &str),
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.with_levels_paired(level, at, fields))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => {
+                Self::map_union(arms, |arm| arm.with_levels_paired(level, at, fields))
+            }
             _ if at + 1 == level => {
                 // The last two components merge: this level's keys pair with the level
                 // above's, which is the enclosing statement's last component.
@@ -1132,10 +1130,9 @@ impl Predicate {
         fields: (&str, &str),
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => arms
-                .iter()
-                .map(|arm| arm.with_levels_unpaired(level, at, fields))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+            Predicate::Or(arms) => {
+                Self::map_union(arms, |arm| arm.with_levels_unpaired(level, at, fields))
+            }
             _ if at == level => {
                 // The last component is the pair: its outer half extends the enclosing path, and
                 // its inner half is the component that now comes last. A union of componentwise
@@ -1158,7 +1155,7 @@ impl Predicate {
                             split.remove(fields.1).unwrap(),
                         )
                     })
-                    .fold(Predicate::False, |all, one| all.union(&one))
+                    .collect()
             }
             Predicate::Qualified { enclosing, here } => Predicate::qualified(
                 enclosing.with_levels_unpaired(level - 1, at, fields),
@@ -2181,6 +2178,29 @@ mod tests {
         assert_eq!(only(1).with_component_restated(0, 0, &bump), only(5));
         // An unqualified statement of a deeper level names no key of the component.
         assert_eq!(only(0).with_component_restated(1, 0, &bump), only(0));
+    }
+
+    #[test]
+    fn releasing_the_same_paired_paths_twice_keeps_the_same_region() {
+        let fields = ("_0", "_1");
+        let paths = Predicate::union_all(vec![
+            Predicate::exactly(&under(7, 2)),
+            Predicate::exactly(&under(7, 4)),
+            Predicate::exactly(&under(9, 4)),
+        ]);
+        let paired = paths.with_levels_paired(1, 0, fields);
+        assert!(paired.contains(&pair(7, 2)));
+        assert!(paired.contains(&pair(7, 4)));
+        assert!(paired.contains(&pair(9, 4)));
+        assert!(!paired.contains(&pair(9, 2)));
+        let released = paired.with_levels_unpaired(0, 0, fields);
+        assert!(same_region(&released, &paths));
+        let replay = released.with_levels_paired(1, 0, fields);
+        assert_eq!(paired.union(&replay), paired);
+        assert_eq!(
+            released.union(&replay.with_levels_unpaired(0, 0, fields)),
+            released
+        );
     }
 
     /// `beneath` and `within` are inverse, at the group's own level and deeper.
