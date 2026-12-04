@@ -1359,21 +1359,11 @@ impl Breaker for CommitProducer {
     /// which it does at the commit. For the seed input, all of it once the store has opened, and
     /// nothing before.
     fn input_released(&self, input: InputId) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        match self.writer_of(input) {
-            Some(writer) => {
-                self.writer_source(state, writer, |source| source.obsolete_guard().clone())
-            }
-            None => match state.engine.is_some() {
-                true => seed_input_tiling().universal_guard(),
-                false => seed_input_tiling().empty_guard(),
-            },
-        }
+        self.input_released_in_state(&state, input)
     }
 
     /// The writer's drive, and every producer between it and the range over `source`, read the

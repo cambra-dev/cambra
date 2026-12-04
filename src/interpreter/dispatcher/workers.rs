@@ -645,7 +645,7 @@ mod tests {
         let mut memo = None;
         let mut aggregate_sink = None;
         let mut scalar = None;
-        let mut dispatcher = Dispatcher::new(
+        let dispatcher = Dispatcher::new(
             if !matches!(target, TestBreaker::Sink) {
                 vec![vec![], vec![0]]
             } else {
@@ -675,8 +675,8 @@ mod tests {
                     kind: AggregateKind::Sum,
                     accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                 };
-                let chain = crate::interpreter::tile_operators::aggregate_over(input, &output);
-                dispatcher.infos[0].test_downstream = Some(Arc::new(Entry::new(reader, output)));
+                let chain =
+                    crate::interpreter::tile_operators::aggregate_over(input, &output, &[reader.0]);
                 scalar = Some(chain.clone());
                 chain
             }
@@ -688,7 +688,7 @@ mod tests {
                         accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
                     },
                 );
-                let producer = map_aggregate_over(input, &output, AggregateKind::Sum);
+                let producer = map_aggregate_over(input, &output, AggregateKind::Sum, &[reader.0]);
                 let chain =
                     crate::interpreter::tile_operators::test_helpers::first_breaker(&*producer)
                         .unwrap();
@@ -696,7 +696,6 @@ mod tests {
                     Arc::new(RwLock::new(Some(producer))),
                     Arc::new(Sink(delivered.clone())),
                 ));
-                dispatcher.infos[0].test_downstream = Some(Arc::new(Entry::new(reader, output)));
                 chain
             }
             TestBreaker::Sink => {

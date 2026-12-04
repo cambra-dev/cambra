@@ -15,7 +15,7 @@ use super::growing::{
     Input, KEYS, NestedInput, ReadsBreaker, Rng, Shared, entries, ints, keys_predicate,
     nested_tiling, predicate, rows_of, same_region, source, value,
 };
-use super::test_helpers::{keys_between, push_to};
+use super::test_helpers::{breaker_with_readers, keys_between, push_to};
 use super::*;
 use crate::ccl::AggregateKind;
 use crate::interpreter::dispatcher::consume as hand_over;
@@ -30,11 +30,6 @@ use crate::interpreter::{
 /// A morsel size larger than any held collection: every guard is one morsel.
 const UNBOUNDED: usize = usize::MAX;
 
-/// A breaker the test keeps a typed handle on, and passes to the driver as a [`BreakerHandle`].
-// shared-state-ok: the test reads the breaker through this handle after the driver has run it; no
-// tile passes between operators through it.
-type Held<T> = Arc<T>;
-
 fn consume(pipeline: usize, guard: TileGuard) -> Event {
     Event::Consume {
         pipeline: PipelineId(pipeline),
@@ -46,18 +41,18 @@ fn finished(pipeline: usize) -> Event {
     Event::Finish(PipelineId(pipeline))
 }
 
-fn memo_over_rows(rows: std::ops::Range<u64>) -> Held<MemoProducer> {
-    Arc::new(MemoProducer::over(
-        Box::new(Input::over(&source(rows))),
-        &ints(),
-    ))
+fn memo_over_rows(rows: std::ops::Range<u64>, readers: &[usize]) -> BreakerHandle {
+    breaker_with_readers(
+        MemoProducer::over(Box::new(Input::over(&source(rows))), &ints()),
+        readers,
+    )
 }
 
-fn memo_reading(read: &BreakerHandle) -> Held<MemoProducer> {
-    Arc::new(MemoProducer::over(
-        Box::new(ReadsBreaker::of(read)),
-        &ints(),
-    ))
+fn memo_reading(read: &BreakerHandle, readers: &[usize]) -> BreakerHandle {
+    breaker_with_readers(
+        MemoProducer::over(Box::new(ReadsBreaker::of(read)), &ints()),
+        readers,
+    )
 }
 
 fn sum_tiling() -> Tiling {
@@ -75,8 +70,7 @@ fn run_over(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle]) -> Vec<Event> {
 /// The events of a run of `breakers` over the pipelines `reads` describes, in morsels of at most
 /// `rows` held rows.
 fn run_cut(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle], rows: usize) -> Vec<Event> {
-    let mut dispatcher = Dispatcher::new(reads, rows);
-    dispatcher.wire_for_test(breakers);
+    let dispatcher = Dispatcher::new(reads, rows);
     run(&dispatcher, breakers);
     dispatcher.into_events()
 }
@@ -94,45 +88,41 @@ struct Scripted {
 }
 
 impl Scripted {
-    fn holding(held: TileGuard) -> Held<Scripted> {
+    fn holding(held: TileGuard) -> Self {
         Self::new(held, true)
     }
 
     /// A breaker whose consume acknowledges its package and releases nothing of its input.
     #[cfg(debug_assertions)]
-    fn keeping(held: TileGuard) -> Held<Scripted> {
+    fn keeping(held: TileGuard) -> Self {
         Self::new(held, false)
     }
 
-    fn new(held: TileGuard, releases: bool) -> Held<Scripted> {
+    fn new(held: TileGuard, releases: bool) -> Self {
         let input = Input::over(&source(0..4));
         let releases = releases.then(|| input.tiling().universal_guard());
         Self::over(Box::new(input), held, releases)
     }
 
     /// A breaker over `input` whose consume releases `released` of it.
-    fn releasing(input: Box<dyn TileProducer>, released: TileGuard) -> Held<Scripted> {
+    fn releasing(input: Box<dyn TileProducer>, released: TileGuard) -> Self {
         Self::over(input, ints().universal_guard(), Some(released))
     }
 
-    fn over(
-        input: Box<dyn TileProducer>,
-        held: TileGuard,
-        releases: Option<TileGuard>,
-    ) -> Held<Scripted> {
-        Arc::new(Scripted {
+    fn over(input: Box<dyn TileProducer>, held: TileGuard, releases: Option<TileGuard>) -> Self {
+        Self {
             base: ProducerBase::unowned(Self::alloc_id(), &ints()),
             input,
             held,
             releases,
             cut: None,
-        })
+        }
     }
 
     /// A breaker that holds `held` and cuts it into `cut`.
-    fn cutting(held: TileGuard, cut: Vec<TileGuard>) -> Held<Scripted> {
+    fn cutting(held: TileGuard, cut: Vec<TileGuard>) -> Self {
         let mut scripted = Self::holding(held);
-        Arc::get_mut(&mut scripted).unwrap().cut = Some(cut);
+        scripted.cut = Some(cut);
         scripted
     }
 }
@@ -181,9 +171,8 @@ impl BreakingProducer for Scripted {
 /// One pipeline consumes its input whole, then finishes, and pushes to no one.
 #[test]
 fn one_pipeline_consumes_everything_then_finishes() {
-    let memo = memo_over_rows(0..6);
-    let handle: BreakerHandle = memo.clone();
-    let events = run_over(vec![vec![]], &[handle]);
+    let memo = memo_over_rows(0..6, &[]);
+    let events = run_over(vec![vec![]], std::slice::from_ref(&memo));
     assert_eq!(
         events,
         vec![consume(0, ints().universal_guard()), finished(0)]
@@ -195,10 +184,9 @@ fn one_pipeline_consumes_everything_then_finishes() {
 /// consume, before the source finishes.
 #[test]
 fn a_reader_memo_consumes_the_guard_its_source_pushed() {
-    let memo = memo_over_rows(0..6);
-    let memo_handle: BreakerHandle = memo.clone();
-    let reader = memo_reading(&memo_handle);
-    let events = run_over(vec![vec![], vec![0]], &[memo_handle, reader.clone()]);
+    let memo = memo_over_rows(0..6, &[1]);
+    let reader = memo_reading(&memo, &[]);
+    let events = run_over(vec![vec![], vec![0]], &[memo, reader.clone()]);
     // The source held everything and nothing was released when it pushed. The reader has
     // released the source's output since, so the source's pushed guard is read from the events.
     let pushed = ints().universal_guard();
@@ -217,13 +205,20 @@ fn a_reader_memo_consumes_the_guard_its_source_pushed() {
     );
 }
 
+#[test]
+#[should_panic(expected = "pushes to a consumer")]
+fn a_dependency_without_a_subscription_cannot_deliver_a_push() {
+    let source = memo_over_rows(0..6, &[]);
+    let reader = memo_reading(&source, &[]);
+    run_over(vec![vec![], vec![0]], &[source, reader]);
+}
+
 /// A memo read by an aggregate: the aggregate folds what the memo pushed.
 #[test]
 fn an_aggregate_folds_what_the_memo_below_it_pushed() {
-    let memo = memo_over_rows(0..6);
-    let memo_handle: BreakerHandle = memo.clone();
-    let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo_handle)), &sum_tiling());
-    let events = run_over(vec![vec![], vec![0]], &[memo_handle, sum.clone()]);
+    let memo = memo_over_rows(0..6, &[1]);
+    let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling(), &[]);
+    let events = run_over(vec![vec![], vec![0]], &[memo.clone(), sum.clone()]);
     assert_eq!(events[1], consume(1, ints().universal_guard()));
     assert!(
         memo.final_guard().is_empty(),
@@ -239,11 +234,10 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
 /// A breaker whose consumer released part of its state pushes only what is left.
 #[test]
 fn a_partly_released_breaker_pushes_only_what_is_left() {
-    let mut memo = memo_over_rows(0..6);
+    let memo = memo_over_rows(0..6, &[1]);
     memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    push_to(Arc::get_mut(&mut memo).unwrap(), &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let package = dispatcher.pop().expect("one package for the reader");
@@ -267,9 +261,9 @@ fn a_breaker_read_by_several_pipelines_pushes_to_each() {
     );
     let scripted = Scripted::cutting(ints().universal_guard(), vec![low.clone(), high.clone()]);
     let readers: Vec<BreakerHandle> = (0..2)
-        .map(|_| -> BreakerHandle { Scripted::holding(ints().universal_guard()) })
+        .map(|_| -> BreakerHandle { Arc::new(Scripted::holding(ints().universal_guard())) })
         .collect();
-    let breakers: Vec<BreakerHandle> = std::iter::once(scripted as BreakerHandle)
+    let breakers: Vec<BreakerHandle> = std::iter::once(breaker_with_readers(scripted, &[1, 2]))
         .chain(readers)
         .collect();
     let events = run_over(vec![vec![], vec![0], vec![0]], &breakers);
@@ -314,9 +308,9 @@ fn halves() -> (TileGuard, TileGuard) {
 fn a_reader_of_two_pipelines_consumes_both_and_finishes_after_both() {
     let (low, high) = halves();
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(low.clone()),
-        Scripted::holding(high.clone()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(low.clone()), &[2]),
+        breaker_with_readers(Scripted::holding(high.clone()), &[2]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let events = run_over(vec![vec![], vec![], vec![0, 1]], &breakers);
     let at = |event: &Event| {
@@ -343,13 +337,12 @@ fn a_reader_of_two_pipelines_consumes_both_and_finishes_after_both() {
 fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
     let (low, high) = halves();
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(low.clone()),
-        Scripted::holding(high),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(low.clone()), &[2]),
+        breaker_with_readers(Scripted::holding(high), &[2]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let reads = vec![vec![], vec![], vec![0, 1]];
     let mut dispatcher = Dispatcher::new(reads, UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
     dispatcher.follow(PipelineId(2), PipelineId(1));
     run(&dispatcher, &breakers);
     let events = dispatcher.into_events();
@@ -438,9 +431,9 @@ fn loop_steps_are_held_independently_in_one_dispatcher() {
 fn the_lowest_pipelines_package_goes_first_and_finishing_waits_for_an_empty_queue() {
     let (left, right) = (keys_between(0, 1), keys_between(2, 3));
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(left.clone()),
-        Scripted::holding(right),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(left.clone()), &[2]),
+        Arc::new(Scripted::holding(right)),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let all = ints().universal_guard();
     let events = run_over(vec![vec![], vec![], vec![0]], &breakers);
@@ -461,8 +454,8 @@ fn the_lowest_pipelines_package_goes_first_and_finishing_waits_for_an_empty_queu
 #[test]
 fn an_empty_final_guard_pushes_nothing_and_the_reader_finishes() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().empty_guard()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().empty_guard()), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let events = run_over(vec![vec![], vec![0]], &breakers);
     assert_eq!(
@@ -479,11 +472,10 @@ fn an_empty_final_guard_pushes_nothing_and_the_reader_finishes() {
 #[should_panic(expected = "pipeline 1 finishes once, after its queue is closed and consumed")]
 fn finish_with_a_package_queued_panics() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().universal_guard()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     breakers[0].begin_run();
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
@@ -495,8 +487,8 @@ fn finish_with_a_package_queued_panics() {
 #[should_panic(expected = "pipeline 1 finishes once, after its queue is closed and consumed")]
 fn finish_before_an_upstream_pipeline_finished_panics() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().universal_guard()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     finish_pipeline(
         &Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED),
@@ -509,11 +501,10 @@ fn finish_before_an_upstream_pipeline_finished_panics() {
 #[should_panic(expected = "pipeline 1 finishes once")]
 fn finish_twice_panics() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().universal_guard()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     run(&dispatcher, &breakers);
     finish_pipeline(&dispatcher, &breakers, PipelineId(1));
 }
@@ -527,8 +518,7 @@ fn finish_twice_panics() {
                 acknowledged"
 )]
 fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
-    let memo = memo_over_rows(0..6);
-    let handle: BreakerHandle = memo.clone();
+    let memo = memo_over_rows(0..6, &[]);
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
     dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
     let Next::Package(package) = dispatcher.try_claim(None) else {
@@ -537,7 +527,7 @@ fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     memo.begin_run();
     memo.consume_impl(InputId::ONLY, keys_between(0, 3));
     dispatcher.acknowledge(package);
-    finish_pipeline(&dispatcher, &[handle], PipelineId(0));
+    finish_pipeline(&dispatcher, &[memo], PipelineId(0));
 }
 
 /// An input of `0..2 ⤇ 0..3 ⤇ Int` that answers nothing: a test names what it releases.
@@ -573,7 +563,10 @@ impl TileProducer for Positions {
 /// Finish source pipeline 0 after it consumed row 0 of a `Positions` input whole and the input
 /// released everything at or below `path`.
 fn finish_row_released_through(path: Vec<Value>) {
-    let breaker = Scripted::releasing(Box::new(Positions::new()), domain_prefix(path));
+    let breaker = Arc::new(Scripted::releasing(
+        Box::new(Positions::new()),
+        domain_prefix(path),
+    ));
     let breakers: Vec<BreakerHandle> = vec![breaker];
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
     dispatcher.notify(PipelineId(0), &keys_between(0, 0));
@@ -614,11 +607,10 @@ fn a_pipeline_does_not_finish_while_its_input_holds_a_position_of_a_row_it_consu
 )]
 fn a_reader_finishes_after_its_input_released_what_it_consumed() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().universal_guard()),
-        Scripted::keeping(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
+        Arc::new(Scripted::keeping(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     run(&dispatcher, &breakers);
 }
 
@@ -629,11 +621,10 @@ fn a_reader_finishes_after_its_input_released_what_it_consumed() {
 fn a_package_of_another_tiling_is_refused() {
     // The aggregate pushes a guard of its sum; the scripted breaker's input answers rows.
     let breakers: Vec<BreakerHandle> = vec![
-        aggregate_over(Box::new(Input::over(&source(0..6))), &sum_tiling()),
-        Scripted::holding(ints().universal_guard()),
+        aggregate_over(Box::new(Input::over(&source(0..6))), &sum_tiling(), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     run(&dispatcher, &breakers);
 }
 
@@ -694,34 +685,40 @@ enum Top {
 /// and its tiling.
 fn run_chain(top: Top, rows: usize) -> (Vec<Event>, Shared, BreakerHandle, Tiling) {
     let source = source(SPARSE);
-    let base: BreakerHandle = match top {
-        Top::MapSum | Top::MapSumThenMemo => Arc::new(MemoProducer::over(
-            Box::new(NestedInput::over(&source)),
-            &nested_tiling(),
-        )),
-        _ => Arc::new(MemoProducer::over(Box::new(Input::over(&source)), &ints())),
-    };
+    let base = breaker_with_readers(
+        match top {
+            Top::MapSum | Top::MapSumThenMemo => {
+                MemoProducer::over(Box::new(NestedInput::over(&source)), &nested_tiling())
+            }
+            _ => MemoProducer::over(Box::new(Input::over(&source)), &ints()),
+        },
+        &[1],
+    );
     let reading = |read: &BreakerHandle| Box::new(ReadsBreaker::of(read));
-    let map_sum = || {
-        let reader = map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum);
+    let map_sum = |readers: &[usize]| {
+        let reader =
+            map_aggregate_over(reading(&base), &sums_tiling(), AggregateKind::Sum, readers);
         test_helpers::first_breaker(&*reader).unwrap()
     };
     let mut breakers = vec![base.clone()];
     let (top, tiling) = match top {
-        Top::Memo => (memo_reading(&base) as BreakerHandle, ints()),
-        Top::Sum => (aggregate_over(reading(&base), &sum_tiling()), sum_tiling()),
-        Top::MapSum => (map_sum(), sums_tiling()),
+        Top::Memo => (memo_reading(&base, &[]), ints()),
+        Top::Sum => (
+            aggregate_over(reading(&base), &sum_tiling(), &[]),
+            sum_tiling(),
+        ),
+        Top::MapSum => (map_sum(&[]), sums_tiling()),
         Top::Final => (extract_final_of(reading(&base), None, &int()), int()),
         Top::MemoThenSum => {
-            let middle: BreakerHandle = memo_reading(&base);
+            let middle: BreakerHandle = memo_reading(&base, &[2]);
             breakers.push(middle.clone());
             (
-                aggregate_over(reading(&middle), &sum_tiling()),
+                aggregate_over(reading(&middle), &sum_tiling(), &[]),
                 sum_tiling(),
             )
         }
         Top::MapSumThenMemo => {
-            let (middle, tiling) = (map_sum(), sums_tiling());
+            let (middle, tiling) = (map_sum(&[2]), sums_tiling());
             breakers.push(middle.clone());
             let memo: BreakerHandle = Arc::new(MemoProducer::over(reading(&middle), &tiling));
             (memo, tiling)
@@ -894,11 +891,10 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
 /// A source whose reader released part of it pushes morsels over its unreleased keys only.
 #[test]
 fn a_partly_released_source_pushes_morsels_over_what_is_left() {
-    let mut memo = memo_over_rows(0..6);
+    let memo = memo_over_rows(0..6, &[1]);
     memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    push_to(Arc::get_mut(&mut memo).unwrap(), &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let mut morsels = Vec::new();
@@ -912,10 +908,9 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 /// A breaker whose output is one value pushes it as one morsel at any size.
 #[test]
 fn a_breaker_of_one_value_pushes_one_morsel() {
-    let mut sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling());
+    let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
     sum.begin_run();
     sum.consume_impl(InputId::ONLY, ints().universal_guard());
-    push_to(Arc::get_mut(&mut sum).unwrap(), &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
     let package = dispatcher.pop().expect("one morsel");
@@ -960,11 +955,11 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         }
 
         let total = |rows| {
-            let memo: BreakerHandle = Arc::new(MemoProducer::over(
-                Box::new(Input::over(&source_rows(&keys))),
-                &ints(),
-            ));
-            let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling());
+            let memo = breaker_with_readers(
+                MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints()),
+                &[1],
+            );
+            let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling(), &[]);
             run_cut(vec![vec![], vec![0]], &[memo, sum.clone()], rows);
             sum.get(sum_tiling().universal_guard())
         };
@@ -979,7 +974,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
 fn overlapping_morsels_are_refused() {
     let cut = vec![keys_between(0, 5), ints().universal_guard()];
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
-    push_to(Arc::get_mut(&mut breaker).unwrap(), &[1]);
+    push_to(&mut breaker, &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breaker.finish(InputId::ONLY, pushes)
@@ -1024,12 +1019,12 @@ fn the_pipelines_of_one_breaker_share_what_it_pushed() {
 #[test]
 fn a_final_guard_pushed_twice_is_pushed_once() {
     let all = ints().universal_guard();
-    let breakers: Vec<BreakerHandle> = vec![Scripted::holding(all.clone()), Scripted::holding(all)];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
+    let mut breaker = Scripted::holding(all);
+    push_to(&mut breaker, &[1]);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
-            breakers[0].finish(InputId::ONLY, pushes);
+            breaker.finish(InputId::ONLY, pushes);
         }
     });
     let pushed: Vec<_> = std::iter::from_fn(|| dispatcher.pop())
@@ -1099,9 +1094,11 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
         TileGuard::Function(FunctionGuard::Domain(high)),
     );
     let scripted = Scripted::cutting(ints().universal_guard(), vec![low, high]);
-    let breakers: Vec<BreakerHandle> = vec![scripted, Scripted::holding(ints().universal_guard())];
+    let breakers: Vec<BreakerHandle> = vec![
+        breaker_with_readers(scripted, &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
+    ];
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    dispatcher.wire_for_test(&breakers);
     dispatcher.order(PipelineId(1));
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breakers[0].finish(InputId::ONLY, pushes)
@@ -1163,8 +1160,8 @@ fn an_ordered_pipeline_consumes_its_morsels_in_queue_order() {
 #[should_panic(expected = "pipeline 1 consumes a package claimed for it")]
 fn a_package_not_claimed_is_refused() {
     let breakers: Vec<BreakerHandle> = vec![
-        Scripted::holding(ints().universal_guard()),
-        Scripted::holding(ints().universal_guard()),
+        breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
+        Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     let package = WorkPackage {
@@ -1386,8 +1383,8 @@ fn pushes_dropped_with_morsels_are_refused() {
 /// time, and holds nothing until then.
 #[test]
 fn an_aggregate_pushes_its_value_once_it_is_final() {
-    let memo: BreakerHandle = memo_over_rows(0..6);
-    let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling());
+    let memo = memo_over_rows(0..6, &[1]);
+    let sum = aggregate_over(Box::new(ReadsBreaker::of(&memo)), &sum_tiling(), &[2]);
     let scalar = Tiling::cells(Extent::Base(BaseType::Int));
     let extract = extract_aggregate_over(
         Box::new(ReadsBreaker::of(&sum)),
@@ -1473,10 +1470,7 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     let input = keyed_by_two_tags();
     let shared = gated_entry(&input);
     let arm = forwarding_consumer_tagging(&shared, FieldKey::Index(1));
-    Arc::get_mut(&mut scripted)
-        .unwrap()
-        .base_mut()
-        .pushing_to(Arc::new(Boxed(arm)));
+    scripted.base_mut().pushing_to(Arc::new(Boxed(arm)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
@@ -1504,10 +1498,7 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     let mut scripted = Scripted::holding(every_tag);
     let shared = gated_entry(&input);
     let path = forwarding_consumer_keeping_keys(&shared);
-    Arc::get_mut(&mut scripted)
-        .unwrap()
-        .base_mut()
-        .pushing_to(Arc::new(Boxed(path)));
+    scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
@@ -1601,10 +1592,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
         Some(forwarding_consumer_keeping_keys(&shared).into());
     let mut scripted = Scripted::cutting(keys_between(0, 1), vec![keys_between(0, 1)]);
     let path = forwarding_consumer_keeping_keys(&shared);
-    Arc::get_mut(&mut scripted)
-        .unwrap()
-        .base_mut()
-        .pushing_to(Arc::new(Boxed(path)));
+    scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
@@ -1634,10 +1622,7 @@ fn a_push_reaches_every_slot_of_a_fan_out() {
             slot.clone().subscribe(guard, Box::new(entry), &mut cx)
         })
         .collect();
-    Arc::get_mut(&mut scripted)
-        .unwrap()
-        .base_mut()
-        .pushing_to(Arc::new(Through(input)));
+    scripted.base_mut().pushing_to(Arc::new(Through(input)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
@@ -1716,22 +1701,16 @@ fn an_appended_graph_keeps_queued_work_and_follows_its_own_dependencies() {
 
 #[test]
 fn appended_shared_pushes_are_deduplicated_without_reusing_the_original_graphs_record() {
-    let reads = [vec![], vec![0], vec![], vec![], vec![2, 3]];
-    let breakers: Vec<BreakerHandle> = (0..reads.len())
-        .map(|_| Scripted::holding(ints().universal_guard()) as BreakerHandle)
-        .collect();
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
     let mut body = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], UNBOUNDED);
     body.share_pushes(&[PipelineId(0), PipelineId(1)]);
     assert_eq!(dispatcher.append_graph(body), 2);
-    dispatcher.wire_for_test(&breakers);
 
-    for pipeline in [0, 2, 3] {
+    for (pipeline, reader) in [(0, 1), (2, 4), (3, 4)] {
+        let mut breaker = Scripted::holding(ints().universal_guard());
+        push_to(&mut breaker, &[reader]);
         let mut pushes = dispatcher.pushes(PipelineId(pipeline));
-        {
-            let breaker = &*breakers[pipeline];
-            pushes.push_final(breaker.as_producer().expect("a scripted breaker pushes"));
-        }
+        pushes.push_final(&breaker);
         dispatcher.land(pushes);
     }
     for expected in [1, 4] {
@@ -1831,10 +1810,7 @@ fn planned_through(consumer: Box<dyn Consumer>, held: TileGuard) -> Dispatcher {
         .any(|route| route.pipeline == PipelineId(1));
     dispatcher.plan_route(PipelineId(1), PipelineId(0), reached);
     let mut scripted = Scripted::holding(held);
-    Arc::get_mut(&mut scripted)
-        .unwrap()
-        .base_mut()
-        .pushing_to(consumer);
+    scripted.base_mut().pushing_to(consumer);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1887,8 +1863,7 @@ fn an_appended_graph_checks_pushes_against_its_walks() {
     assert_eq!(dispatcher.append_graph(body), 1);
     let entry = crate::interpreter::dispatcher::Entry::new(PipelineId(2), ints());
     let mut scripted = Scripted::holding(keys_between(0, 1));
-    Arc::get_mut(&mut scripted)
-        .unwrap()
+    scripted
         .base_mut()
         .pushing_to(Arc::new(Boxed(Box::new(entry))));
     dispatcher.finish_by_hand(PipelineId(1), |pushes| {

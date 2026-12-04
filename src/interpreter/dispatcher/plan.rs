@@ -2308,10 +2308,11 @@ impl Planner {
                 ..Beneath::default()
             };
         }
-        if let Some(pipeline) = self
-            .located
-            .iter()
-            .position(|at| matches!((at, handle), (Located::Chain(seen), Some(handle)) if Arc::ptr_eq(seen, handle)))
+        if let Some(handle) = handle
+            && let Some(pipeline) = self
+                .located
+                .iter()
+                .position(|at| matches!(at, Located::Chain(seen) if Arc::ptr_eq(seen, handle)))
         {
             return Beneath {
                 pipelines: vec![(pipeline, true)],

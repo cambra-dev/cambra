@@ -102,11 +102,15 @@ struct AggregateProducer {
 pub(crate) fn aggregate_over(
     input: Box<dyn TileProducer>,
     tiling: &Tiling,
+    readers: &[usize],
 ) -> crate::interpreter::dispatcher::BreakerHandle {
-    Arc::new(AggregateProducer::new(
-        ProducerBase::unowned(AggregateProducer::alloc_id(), tiling),
-        input,
-    ))
+    test_helpers::breaker_with_readers(
+        AggregateProducer::new(
+            ProducerBase::unowned(AggregateProducer::alloc_id(), tiling),
+            input,
+        ),
+        readers,
+    )
 }
 
 /// An extraction of a `kind` aggregation from `input` that nothing subscribed, answering
@@ -967,12 +971,15 @@ pub(crate) fn map_aggregate_over(
     input: Box<dyn TileProducer>,
     tiling: &Tiling,
     kind: AggregateKind,
+    readers: &[usize],
 ) -> Box<dyn TileProducer> {
-    share_breaker(MapAggregateProducer::new(
+    let mut producer = MapAggregateProducer::new(
         ProducerBase::unowned(MapAggregateProducer::alloc_id(), tiling),
         input,
         kind,
-    ))
+    );
+    test_helpers::push_to(&mut producer, readers);
+    share_breaker(producer)
 }
 
 impl MapAggregateProducer {

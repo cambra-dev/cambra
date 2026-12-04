@@ -2653,17 +2653,26 @@ pub(crate) mod test_helpers {
     /// nothing between, as an [`Entry`](crate::interpreter::dispatcher::Entry) at the input of
     /// each does: the reader's input is the breaker itself, so its tiling is the breaker's.
     pub(crate) fn push_to(breaker: &mut dyn TileProducer, readers: &[usize]) {
-        let downstream = reader_entries(breaker.tiling(), readers);
-        breaker.base_mut().pushing_to(downstream);
-    }
-
-    pub(crate) fn reader_entries(input: &Tiling, readers: &[usize]) -> super::SharedConsumer {
         use crate::interpreter::dispatcher::{Entry, PipelineId};
+        if readers.is_empty() {
+            return;
+        }
         let entries = readers
             .iter()
-            .map(|&reader| Entry::new(PipelineId(reader), input.clone()))
+            .map(|&reader| Entry::new(PipelineId(reader), breaker.tiling().clone()))
             .collect();
-        std::sync::Arc::new(Readers(entries))
+        breaker
+            .base_mut()
+            .pushing_to(std::sync::Arc::new(Readers(entries)));
+    }
+
+    /// Wire a hand-built breaker before sharing it with the dispatcher and its readers.
+    pub(crate) fn breaker_with_readers(
+        mut breaker: impl super::BreakingProducer + 'static,
+        readers: &[usize],
+    ) -> crate::interpreter::dispatcher::BreakerHandle {
+        push_to(&mut breaker, readers);
+        std::sync::Arc::new(breaker)
     }
 
     /// The entries of the pipelines that read one breaker: a push reaches each.

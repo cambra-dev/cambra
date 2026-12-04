@@ -341,9 +341,6 @@ impl Queue {
 /// What the dispatcher knows of one pipeline: where it sits in the graph and how it consumes.
 /// It is fixed before the dispatcher is shared, since the methods that set it take `&mut self`.
 struct PipelineInfo {
-    /// Subscription edges for a test that builds its plan from a table of shared breakers.
-    #[cfg(test)]
-    test_downstream: Option<SharedConsumer>,
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
     /// The pipelines that read it: the queues its finish closes, and the pipelines its pushes may
@@ -552,8 +549,6 @@ impl Dispatcher {
             .zip(readers)
             .enumerate()
             .map(|(pipeline, (reads, readers))| PipelineInfo {
-                #[cfg(test)]
-                test_downstream: None,
                 reads,
                 readers,
                 ordered: false,
@@ -652,8 +647,6 @@ impl Dispatcher {
         }
         self.states.push(PipelineState::new(reads.len()));
         self.infos.push(PipelineInfo {
-            #[cfg(test)]
-            test_downstream: None,
             reads,
             readers: Vec::new(),
             ordered: false,
@@ -1046,17 +1039,6 @@ impl Dispatcher {
             pipeline: pipeline.0,
             pending: Vec::new(),
             unspelled: false,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wire_for_test(&mut self, breakers: &[BreakerHandle]) {
-        use crate::interpreter::tile_operators::test_helpers::reader_entries;
-        assert_eq!(breakers.len(), self.infos.len());
-        for (info, breaker) in self.infos.iter_mut().zip(breakers) {
-            if !info.readers.is_empty() {
-                info.test_downstream = Some(reader_entries(breaker.tiling(), &info.readers));
-            }
         }
     }
 
@@ -1954,8 +1936,6 @@ impl Pushes<'_> {
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
         let to = breaker.base().downstream.clone();
-        #[cfg(test)]
-        let to = to.or_else(|| self.dispatcher.infos[self.pipeline].test_downstream.clone());
         self.dispatcher.ensure(to.is_some(), || {
             format!(
                 "{}, which pipeline {} reads, pushes to a consumer",
