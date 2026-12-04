@@ -787,8 +787,9 @@ impl TileProducer for VariantProjectProducer {
         // Part of a payload released names no part of the scrutinee, so the scrutinee keeps
         // the row and the payload is projected again on the next pull (`release_impl`);
         // what the consumer let go is taken back out here.
-        if !self.obsolete_guard().is_empty() {
-            out.remove_guarded(self.obsolete_guard());
+        let released = self.obsolete_guard();
+        if !released.is_empty() {
+            out.remove_guarded(released);
         }
         out.restrict_to(&projection, self.tiling());
         out
@@ -1080,8 +1081,9 @@ impl TileProducer for VariantIsProducer {
         ));
         // A tag test over a bare union is a column with no keys of its own, which a consumer
         // releases whole; over a stream the cut repeats the input's.
-        if !self.obsolete_guard().is_empty() {
-            tile.remove_guarded(self.obsolete_guard());
+        let released = self.obsolete_guard();
+        if !released.is_empty() {
+            tile.remove_guarded(released);
         }
         tile.restrict_to(&projection, self.tiling());
         tile
@@ -2341,6 +2343,8 @@ mod variant_projection_tests {
             )
         };
         let (mut commits, pulled, released) = make();
+        let probes = commits.base().probes.clone();
+        probes.enable();
         let morsel = commits.read_in_pipeline(keys_between(1, 4));
         let Tile::DataFunction { domain, .. } = &morsel else {
             panic!("a collection")
@@ -2359,6 +2363,15 @@ mod variant_projection_tests {
         // pull of every position answers none of the released ones.
         commits.release(keys_between(1, 4));
         let mut rest = commits.read_in_pipeline(commits.tiling().universal_guard());
+        let snapshot = probes.snapshot().unwrap();
+        let reading = snapshot
+            .last_flow(None, commits.producer_id())
+            .unwrap()
+            .newest;
+        assert_eq!(
+            reading.obsolete,
+            Some(format!("{:?}", commits.obsolete_guard()))
+        );
         rest.compact();
         let Tile::DataFunction { domain, .. } = &rest else {
             panic!("a collection")

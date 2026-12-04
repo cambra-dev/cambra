@@ -448,8 +448,8 @@ impl TileProducer for ConverseProducer {
         // row arriving later with a released value would put the group back into a region the
         // consumer has let go; it is released upstream on the pull that first holds it, since
         // the release reached `release_impl` before the row arrived.
-        if !self.obsolete_guard().is_empty() {
-            let released = self.obsolete_guard();
+        let released = self.obsolete_guard();
+        if !released.is_empty() {
             out.remove_guarded(released);
         }
         out.restrict_to(&projection, self.tiling());
