@@ -227,10 +227,10 @@ fn a_proven_lookup_at_a_lambda_parameter_rejects_an_absent_key() {
     )
 }
 
-/// The demand `!` makes waits on the collection's domain, so a proven lookup is accepted into a
-/// collection whose value type is unresolved when the lookup is emitted.
+/// A mutable variable's read is an inference variable when the lookup is emitted. The lookup
+/// reads the list's shape off the variable's lower bounds and pins the variable below it
+/// (`src/ccl/design/collections.md`, "A collection known only by its lower bounds").
 #[test]
-#[ignore = "TODO: inference does not terminate: the payload variable takes `Option::value`'s dependent result as a bound"]
 fn a_proven_lookup_into_a_mutable_list() {
     check_sink(
         indoc! {r#"
@@ -242,10 +242,9 @@ fn a_proven_lookup_into_a_mutable_list() {
     )
 }
 
-/// The inner lookup's collection is the outer lookup's answer, unresolved when the inner one is
-/// emitted.
+/// The inner lookup's collection is the outer lookup's answer, an inference variable when the
+/// inner one is emitted, whose lower bound is the row's list type.
 #[test]
-#[ignore = "TODO: inference does not terminate: the payload variable takes `Option::value`'s dependent result as a bound"]
 fn a_nested_proven_lookup() {
     check_sink(
         indoc! {r#"
@@ -411,30 +410,117 @@ fn a_proven_lookup_at_a_key_from_iterating_the_map_is_rejected() {
     )
 }
 
-/// TODO: Accept a nested proven lookup `xss[i]![j]!`.
-///
-/// The outer lookup's answer type is unresolved when the inner lookup is emitted, so the inner
-/// one reports that it needs the collection's type.
+/// A nested proven lookup `xss[i]![j]!` answers the payload of the row's payload, with no
+/// sink to read it.
 #[test]
-fn a_nested_proven_lookup_is_rejected() {
-    check_compile_error(
+fn a_nested_proven_lookup_answers_the_inner_value() {
+    check_scalar(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             xss[int_to_uint(1)]![int_to_uint(0)]!
+        "#},
+        Value::Int(3),
+    )
+}
+
+/// The inner key of a nested proven lookup may be a lambda parameter: the demand `!` makes bounds
+/// it by the row's domain, as it bounds the key of a lookup into a let-bound list.
+#[test]
+fn a_nested_proven_lookup_at_a_lambda_parameter() {
+    check_scalar(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            f = \i -> xss[int_to_uint(1)]![i]!
+            f(int_to_uint(1))
+        "#},
+        Value::Int(4),
+    )
+}
+
+/// The row read off the lower bounds carries its own domain `0..2`, so an inner key outside it
+/// is rejected, and so is an outer key outside `0..2`.
+#[test]
+fn a_nested_proven_lookup_at_an_absent_key_is_rejected() {
+    for (program, found) in [
+        (
+            indoc! {r#"
+                xss = [[1, 2], [3, 4]]
+                xss[int_to_uint(1)]![int_to_uint(5)]!
+            "#},
+            "expected {UInt where _ < 2}, found {UInt where 5 == _}",
+        ),
+        (
+            indoc! {r#"
+                xss = [[1, 2], [3, 4]]
+                xss[int_to_uint(7)]![int_to_uint(0)]!
+            "#},
+            "expected {UInt where _ < 2}, found {UInt where 7 == _}",
+        ),
+    ] {
+        check_compile_error(program, found);
+    }
+}
+
+/// A proven lookup into a mutable list answers the value at the key, with no sink to read it.
+#[test]
+fn a_proven_lookup_into_a_mutable_list_answers_the_value() {
+    check_scalar(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            xs[int_to_uint(1)]!
+        "#},
+        Value::Int(2),
+    )
+}
+
+/// A checked lookup into a mutable list answers `some` at a present key.
+#[test]
+fn a_checked_lookup_into_a_mutable_list() {
+    check_scalar(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            xs[int_to_uint(1)] == Option::some(2)
+        "#},
+        Value::Bool(true),
+    )
+}
+
+/// The mutable list's domain is read off its lower bound, so an absent key is rejected at `!`.
+#[test]
+fn a_proven_lookup_into_a_mutable_list_at_an_absent_key_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            xs[int_to_uint(5)]!
+        "#},
+        "expected {UInt where _ < 3}, found {UInt where 5 == _}",
+    )
+}
+
+/// TODO: Accept a lookup into a mutable list written at lists of different lengths.
+///
+/// The variable's lower bounds are lists over `0..3` and `0..2`, which have no common type, so
+/// no shape is read off them and the lookup reports that it needs the collection's type.
+#[test]
+fn a_lookup_into_a_mutable_list_written_at_two_lengths_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            xs := [4, 5]
+            xs[int_to_uint(1)]!
         "#},
         "is not resolved yet",
     )
 }
 
-/// TODO: Accept a proven lookup into a mutable list.
-///
-/// A mutable variable's value type is unresolved when the lookup is emitted.
+/// A parameter has no lower bound when its body is emitted, so a lookup into one still reports
+/// that it needs the collection's type.
 #[test]
-fn a_proven_lookup_into_a_mutable_list_is_rejected() {
+fn a_lookup_into_a_parameter_is_rejected() {
     check_compile_error(
         indoc! {r#"
-            xs := [1, 2, 3]
-            xs[int_to_uint(1)]!
+            f = \c -> c[int_to_uint(0)]
+            f([1, 2])
         "#},
         "is not resolved yet",
     )
