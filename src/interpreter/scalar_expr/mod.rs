@@ -15,7 +15,7 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-pub use parse::fuse_prefix;
+pub use parse::{fuse_prefix, fuse_root};
 
 use smol_str::SmolStr;
 
@@ -357,6 +357,11 @@ pub struct Fused {
     pub domain: Extent,
     pub codomain: Extent,
     pub consumed: usize,
+    /// The values computed outside the chain that the program reads, `𝑒` in `𝑒 ▷ const`, in the
+    /// order its input holds them. When there are any, the program's input is the record
+    /// `{_0: 𝑥, _1: {o0: 𝑒₀, …}}` of the chain's input value and these, which the map's caller
+    /// builds by pairing each row with them.
+    pub outside: Vec<crate::ccl::Expr>,
 }
 
 /// The extent of a closed value, read from the value: a base value or a record of them. A variant
