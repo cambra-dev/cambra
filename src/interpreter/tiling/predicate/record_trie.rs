@@ -1,4 +1,4 @@
-//! An ordered interval decision tree for flat integer record keys. An absent edge
+//! An ordered interval decision tree for flat ordered record keys. An absent edge
 //! rejects the key. An edge at the last field accepts it. Edges are disjoint and
 //! sorted, so lookup and binary operations never scan pairs of record arms.
 use super::*;
@@ -9,47 +9,87 @@ use std::sync::Arc;
 enum Kind {
     Int,
     UInt,
+    Text,
+}
+
+/// A boundary between admitted and excluded values. A string point has a
+/// distinct before and after cut, so no lexicographic successor is required.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Cut {
+    Number(i128),
+    Text(SmolStr, bool),
+    End,
 }
 
 impl Kind {
-    fn bounds(self) -> (i128, i128) {
+    fn bounds(self) -> (Cut, Cut) {
+        use Cut::*;
         match self {
-            Self::Int => (i128::from(i64::MIN), i128::from(i64::MAX) + 1),
-            // UInt intervals use an open-ended domain in Predicate. Keep its
-            // open tail distinct from a closed interval ending at u64::MAX.
-            Self::UInt => (0, i128::from(u64::MAX) + 2),
+            Self::Int => (Number(i64::MIN.into()), Number(i128::from(i64::MAX) + 1)),
+            Self::UInt => (Number(0), Number(i128::from(u64::MAX) + 2)),
+            Self::Text => (Text(SmolStr::default(), false), End),
         }
     }
 
-    fn rank(self, value: &Value) -> Option<i128> {
+    fn cut(self, value: &Value, after: bool) -> Option<Cut> {
         match (self, value) {
-            (Self::UInt, Value::UInt(v)) => Some(i128::from(*v)),
-            (Self::Int, Value::Int(v)) => Some(i128::from(*v)),
+            (Self::Int, Value::Int(v)) => Some(Cut::Number(i128::from(*v) + i128::from(after))),
+            (Self::UInt, Value::UInt(v)) => Some(Cut::Number(i128::from(*v) + i128::from(after))),
+            (Self::Text, Value::String(s)) => Some(Cut::Text(s.clone(), after)),
             _ => None,
         }
     }
 
-    fn value(self, n: i128) -> Value {
+    fn sample(self) -> Value {
         match self {
+            Self::Int => Value::Int(0),
+            Self::UInt => Value::UInt(0),
+            Self::Text => Value::String(SmolStr::default()),
+        }
+    }
+
+    fn interval(self, lo: &Cut, end: &Cut) -> Interval<Value> {
+        if let Cut::Text(start, open) = lo {
+            let start = Value::String(start.clone());
+            let left = if *open {
+                intervalsets::Bound::open(start)
+            } else {
+                intervalsets::Bound::closed(start)
+            };
+            return match end {
+                Cut::End => Interval::new_half_bounded(Side::Left, left),
+                Cut::Text(s, after) => {
+                    let end = Value::String(s.clone());
+                    let right = if *after {
+                        intervalsets::Bound::closed(end)
+                    } else {
+                        intervalsets::Bound::open(end)
+                    };
+                    Interval::new_finite(left, right)
+                }
+                _ => unreachable!(),
+            };
+        }
+        let (Cut::Number(lo), Cut::Number(end)) = (lo, end) else {
+            unreachable!()
+        };
+        if self == Self::UInt && *end == i128::from(u64::MAX) + 2 {
+            if *lo > i128::from(u64::MAX) {
+                return Interval::open_unbound(Value::UInt(u64::MAX));
+            }
+            return Interval::closed_unbound(Value::UInt((*lo).try_into().unwrap()));
+        }
+        let value = |n: i128| match self {
             Self::Int => Value::Int(n.try_into().unwrap()),
             Self::UInt => Value::UInt(n.try_into().unwrap()),
-        }
+            Self::Text => unreachable!(),
+        };
+        Interval::closed(value(*lo), value(*end - 1))
     }
 
-    fn interval(self, lo: i128, end: i128) -> Interval<Value> {
-        if self == Self::UInt && end == self.bounds().1 {
-            if lo > i128::from(u64::MAX) {
-                Interval::open_unbound(Value::UInt(u64::MAX))
-            } else {
-                Interval::closed_unbound(self.value(lo))
-            }
-        } else {
-            Interval::closed(self.value(lo), self.value(end - 1))
-        }
-    }
-
-    fn predicate(self, lo: i128, end: i128) -> Predicate {
-        if (lo, end) == self.bounds() {
+    fn predicate(self, lo: &Cut, end: &Cut) -> Predicate {
+        let (min, limit) = self.bounds();
+        if *lo == min && *end == limit {
             return Predicate::True;
         }
         Predicate::intervals(IntervalSet::new(vec![self.interval(lo, end)]))
@@ -58,8 +98,8 @@ impl Kind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct Edge {
-    lo: i128,
-    end: i128,
+    lo: Cut,
+    end: Cut,
     child: Node,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,7 +148,7 @@ impl Hash for Node {
     }
 }
 
-fn add(edges: &mut Vec<Edge>, lo: i128, end: i128, child: Node) {
+fn add(edges: &mut Vec<Edge>, lo: Cut, end: Cut, child: Node) {
     if let Some(last) = edges.last_mut()
         && last.end == lo
         && last.child == child
@@ -136,7 +176,7 @@ impl Op {
             (Some(l), Some(r)) if l == r => (!matches!(self, Self::Minus)).then(|| l.clone()),
             (Some(Node::Branch(a)), Some(Node::Branch(b))) => {
                 let (mut a, mut b) = (&a[..], &b[..]);
-                let mut pos = a[0].lo.min(b[0].lo);
+                let mut pos = std::cmp::min(&a[0].lo, &b[0].lo).clone();
                 let mut edges = Vec::new();
                 loop {
                     if a.first().is_some_and(|e| e.end <= pos) {
@@ -146,7 +186,13 @@ impl Op {
                         b = &b[1..];
                     }
                     let segment = |slice: &[Edge]| {
-                        slice.first().map(|e| if pos < e.lo { e.lo } else { e.end })
+                        slice.first().map(|e| {
+                            if pos < e.lo {
+                                e.lo.clone()
+                            } else {
+                                e.end.clone()
+                            }
+                        })
                     };
                     let Some(end) = segment(a).into_iter().chain(segment(b)).min() else {
                         break;
@@ -156,7 +202,7 @@ impl Op {
                         a.first().filter(at).map(|e| &e.child),
                         b.first().filter(at).map(|e| &e.child),
                     ) {
-                        add(&mut edges, pos, end, child);
+                        add(&mut edges, pos.clone(), end.clone(), child);
                     }
                     pos = end;
                 }
@@ -197,6 +243,7 @@ impl RecordTrie {
                     match sample(set)? {
                         Value::UInt(_) => Some(Kind::UInt),
                         Value::Int(_) => Some(Kind::Int),
+                        Value::String(_) => Some(Kind::Text),
                         _ => None,
                     }
                 })?;
@@ -238,7 +285,7 @@ impl RecordTrie {
             };
             let ((name, kind), rest) = fields.split_first().unwrap();
             for e in edges.iter() {
-                path.insert(name.clone(), kind.predicate(e.lo, e.end));
+                path.insert(name.clone(), kind.predicate(&e.lo, &e.end));
                 walk(rest, &e.child, path, out);
             }
             path.remove(name);
@@ -256,41 +303,47 @@ impl RecordTrie {
                 let kind = match &fields[name] {
                     Tile::Scalar(ColumnValue::Ints(v)) if v.len() == n => Kind::Int,
                     Tile::Scalar(ColumnValue::UInts(v)) if v.len() == n => Kind::UInt,
+                    Tile::Scalar(ColumnValue::Strings(v)) if v.len() == n => Kind::Text,
                     _ => return None,
                 };
                 Some((name.clone(), kind))
             })
             .collect::<Option<Vec<_>>>()?;
         let columns: Vec<_> = names.into_iter().map(|name| &fields[name]).collect();
-        let rank = |depth: usize, row: usize| match columns[depth] {
-            Tile::Scalar(ColumnValue::Ints(v)) => i128::from(v[row]),
-            Tile::Scalar(ColumnValue::UInts(v)) => i128::from(v[row]),
-            _ => unreachable!(),
-        };
+        fn compare(col: &Tile, a: usize, b: usize) -> Ordering {
+            match col {
+                Tile::Scalar(ColumnValue::Ints(v)) => v[a].cmp(&v[b]),
+                Tile::Scalar(ColumnValue::UInts(v)) => v[a].cmp(&v[b]),
+                Tile::Scalar(ColumnValue::Strings(v)) => v[a].cmp(&v[b]),
+                _ => unreachable!(),
+            }
+        }
         let mut order: Vec<_> = (0..n).collect();
         order.sort_unstable_by(|a, b| {
-            (0..schema.len())
-                .map(|d| rank(d, *a).cmp(&rank(d, *b)))
-                .find(|o| !o.is_eq())
+            columns
+                .iter()
+                .map(|col| compare(col, *a, *b))
+                .find(|x| !x.is_eq())
                 .unwrap_or(Ordering::Equal)
         });
-        fn build(
-            order: &[usize],
-            depth: usize,
-            width: usize,
-            rank: &impl Fn(usize, usize) -> i128,
-        ) -> Node {
-            if depth == width {
+        fn build(order: &[usize], columns: &[&Tile], fields: &[(SmolStr, Kind)]) -> Node {
+            let Some((col, rest)) = columns.split_first() else {
                 return Node::Accept;
-            }
+            };
             let mut edges = Vec::new();
-            for run in order.chunk_by(|a, b| rank(depth, *a) == rank(depth, *b)) {
-                let key = rank(depth, run[0]);
-                add(&mut edges, key, key + 1, build(run, depth + 1, width, rank));
+            for run in order.chunk_by(|a, b| compare(col, *a, *b).is_eq()) {
+                let key = col.index_at(run[0]);
+                let kind = fields[0].1;
+                add(
+                    &mut edges,
+                    kind.cut(&key, false).unwrap(),
+                    kind.cut(&key, true).unwrap(),
+                    build(run, rest, &fields[1..]),
+                );
             }
             Node::Branch(edges.into())
         }
-        let root = build(&order, 0, schema.len(), &rank);
+        let root = build(&order, &columns, &schema);
         Some(
             Self {
                 fields: schema.into(),
@@ -321,10 +374,10 @@ impl RecordTrie {
                 .zip(product)
                 .map(|((name, _), (kind, edges))| {
                     let field = if edges.len() == 1 {
-                        kind.predicate(edges[0].lo, edges[0].end)
+                        kind.predicate(&edges[0].lo, &edges[0].end)
                     } else {
                         Predicate::intervals(IntervalSet::new(
-                            edges.iter().map(|e| kind.interval(e.lo, e.end)).collect(),
+                            edges.iter().map(|e| kind.interval(&e.lo, &e.end)).collect(),
                         ))
                     };
                     (name.clone(), field)
@@ -370,12 +423,12 @@ impl RecordTrie {
                     let mut edges = Vec::new();
                     for iv in set.intervals() {
                         let lo = match iv.left() {
-                            Some(b) => kind.rank(b.value())? + i128::from(b.is_open()),
-                            None => min,
+                            Some(b) => kind.cut(b.value(), b.is_open())?,
+                            None => min.clone(),
                         };
                         let end = match iv.right() {
-                            Some(b) => kind.rank(b.value())? + i128::from(!b.is_open()),
-                            None => limit,
+                            Some(b) => kind.cut(b.value(), !b.is_open())?,
+                            None => limit.clone(),
                         };
                         if lo < end {
                             add(&mut edges, lo, end, child.clone());
@@ -410,7 +463,7 @@ impl RecordTrie {
         };
         let mut node = &self.root;
         for (name, kind) in self.fields.iter() {
-            let Some(key) = values.get(name).and_then(|v| kind.rank(v)) else {
+            let Some(key) = values.get(name).and_then(|v| kind.cut(v, false)) else {
                 return false;
             };
             let Node::Branch(edges) = node else {
@@ -435,7 +488,7 @@ impl RecordTrie {
             && self.fields.iter().all(|(name, kind)| {
                 fields
                     .get(name)
-                    .is_some_and(|e| Predicate::point(kind.value(0)).is_applicable_to(e))
+                    .is_some_and(|e| Predicate::point(kind.sample()).is_applicable_to(e))
             })
     }
 }
@@ -457,6 +510,62 @@ mod tests {
     }
 
     #[test]
+    fn text_cuts_keep_points_prefixes_and_open_tails_distinct() {
+        let customers = Tile::strings(&["", "aa", "a", "a", "é"]);
+        let items = Tile::strings(&["b", "a", "a", "c", "x"]);
+        let table = Tile::record(HashMap::from([
+            ("customer".into(), customers),
+            ("item".into(), items),
+        ]));
+        let p = Predicate::from_column_value(&table);
+        assert!(matches!(p, Predicate::RecordTrie(_)));
+        let v = |s: &str| Value::String(s.into());
+        let keys = |c: &str, i: &str| {
+            Value::Record(HashMap::from([
+                ("customer".into(), v(c)),
+                ("item".into(), v(i)),
+            ]))
+        };
+        let span = Predicate::intervals(IntervalSet::new(vec![Interval::open_closed(
+            v("a"),
+            v("é"),
+        )]));
+        let cut = Predicate::record(HashMap::from([
+            ("customer".into(), span),
+            ("item".into(), Predicate::True),
+        ]));
+        for c in ["", "a", "a\0", "aa", "b", "é", "🦦"] {
+            for i in ["a", "b", "c", "x"] {
+                let key = keys(c, i);
+                let held = (0..table.len()).any(|j| table.index_at(j) == key);
+                assert_eq!(p.contains(&key), held);
+                assert_eq!(p.minus(&cut).contains(&key), held && !(c > "a" && c <= "é"));
+                assert_eq!(
+                    p.intersect(&cut).contains(&key),
+                    held && c > "a" && c <= "é"
+                );
+                assert_eq!(Predicate::True.minus(&p).contains(&key), !held);
+            }
+        }
+        assert_eq!(p, p.intersect(&cut).union(&p.minus(&cut)));
+    }
+
+    #[test]
+    fn text_and_integer_fields_share_one_ordered_path() {
+        let table = Tile::record(HashMap::from([
+            ("customer".into(), Tile::strings(&["a", "ab", "a"])),
+            ("order".into(), Tile::from_uints(vec![1, 2, u64::MAX])),
+        ]));
+        let p = Predicate::from_column_value(&table);
+        let clipped = p.minus(&Predicate::point(table.index_at(0)));
+        assert!(matches!(p, Predicate::RecordTrie(_)));
+        assert!(!clipped.contains(&table.index_at(0)));
+        assert!(clipped.contains(&table.index_at(1)));
+        assert!(clipped.contains(&table.index_at(2)));
+        assert_eq!(clipped.union(&Predicate::point(table.index_at(0))), p);
+    }
+
+    #[test]
     fn expanding_uint_edges_preserves_finite_and_open_upper_bounds() {
         let kind = Kind::UInt;
         let max = i128::from(u64::MAX);
@@ -473,7 +582,7 @@ mod tests {
                 Interval::open_unbound(Value::UInt(u64::MAX)),
             ),
         ] {
-            assert_eq!(kind.interval(lo, end), interval);
+            assert_eq!(kind.interval(&Cut::Number(lo), &Cut::Number(end)), interval);
         }
     }
 
