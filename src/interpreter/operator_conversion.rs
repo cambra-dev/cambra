@@ -2171,6 +2171,83 @@ fn convert_lifted(
     convert_at(expr, input, level, ctx)
 }
 
+/// The chain `elems`, `𝑒₁ ≫ … ≫ 𝑒ₙ`, converted at the level `ctx` converts at, its input `input`:
+/// each element applied to the result of the one before, with the longest pointwise prefix at
+/// each position fused into one scalar program ([`fusable_prefix`]).
+fn convert_chain(
+    elems: &[Expr],
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let mut result = input;
+    let mut rest = elems;
+    // The steps after one that narrows the keys see a subset of the chain's input.
+    let mut narrowed_here = 0;
+    // A nested store's read heads the chain as two elements, `__hist ≫ .k` or its
+    // zip with the steps on its values, and is the leaf the rest takes.
+    if let [head @ .., _] = elems
+        && head.len() >= 2
+        && let Some(read) = nested_store_read_of(&elems[..2], ctx)
+    {
+        // `__hist ≫ .k ≫ final_read` — an inner loop's trailing read, a sample of
+        // each enclosing position's store as `final_read` of a flat history is of the
+        // one store.
+        if read.steps.is_empty()
+            && let Some(TypedExprNode::Builtin(Builtin::FinalRead)) = elems.get(2).map(|e| &e.node)
+        {
+            result = Some(convert_store_settled_read(
+                read.at,
+                &read.store,
+                &read.field,
+                ctx,
+            )?);
+            rest = &elems[3..];
+        } else {
+            result = Some(convert_nested_store_read(read, ctx)?);
+            rest = &elems[2..];
+        }
+    }
+    while let [elem, after @ ..] = rest {
+        if let Some(fused) = result
+            .as_deref()
+            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
+        {
+            let input = result.take().expect("fusable_prefix read an input");
+            // The map replaces the chain up to its last element, whose result it
+            // yields, so that element is the expression it belongs to.
+            let last = &rest[fused.consumed - 1];
+            debug_assert!(
+                last.ty
+                    .codomain()
+                    .and_then(|ty| ctx.bound_of(&ty).ok())
+                    .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
+                "the fused prefix yields {}, where its last element {} has type {}",
+                fused.codomain,
+                symbolic(last),
+                last.ty
+            );
+            let _scope = crate::ccl::provenance::converting(last.node_id());
+            result = Some(apply_scalar_expr(
+                input,
+                fused.program,
+                fused.domain,
+                fused.codomain,
+                ctx.level(),
+            ));
+            rest = &rest[fused.consumed..];
+            continue;
+        }
+        result = Some(convert_impl(elem, result.take(), ctx)?);
+        if crate::ccl::simplify::narrows_keys(elem) {
+            ctx.narrowed += 1;
+            narrowed_here += 1;
+        }
+        rest = after;
+    }
+    ctx.narrowed -= narrowed_here;
+    Ok(result.unwrap())
+}
+
 fn convert_impl_inner(
     expr: &Expr,
     input: Option<Arc<dyn TileOperator>>,
@@ -2191,76 +2268,7 @@ fn convert_impl_inner(
     }
     let result: Result<Arc<dyn TileOperator>, ConversionError> = match &expr.node {
         // f ≫ g: left-to-right composition.  Apply left first, then right.
-        TypedExprNode::Compose(elems) => {
-            let mut result = input;
-            let mut rest = elems.as_slice();
-            // The steps after one that narrows the keys see a subset of the chain's input.
-            let mut narrowed_here = 0;
-            // A nested store's read heads the chain as two elements, `__hist ≫ .k` or its
-            // zip with the steps on its values, and is the leaf the rest takes.
-            if let [head @ .., _] = elems.as_slice()
-                && head.len() >= 2
-                && let Some(read) = nested_store_read_of(&elems[..2], ctx)
-            {
-                // `__hist ≫ .k ≫ final_read` — an inner loop's trailing read, a sample of
-                // each enclosing position's store as `final_read` of a flat history is of the
-                // one store.
-                if read.steps.is_empty()
-                    && let Some(TypedExprNode::Builtin(Builtin::FinalRead)) =
-                        elems.get(2).map(|e| &e.node)
-                {
-                    result = Some(convert_store_settled_read(
-                        read.at,
-                        &read.store,
-                        &read.field,
-                        ctx,
-                    )?);
-                    rest = &elems[3..];
-                } else {
-                    result = Some(convert_nested_store_read(read, ctx)?);
-                    rest = &elems[2..];
-                }
-            }
-            while let [elem, after @ ..] = rest {
-                if let Some(fused) = result
-                    .as_deref()
-                    .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
-                {
-                    let input = result.take().expect("fusable_prefix read an input");
-                    // The map replaces the chain up to its last element, whose result it
-                    // yields, so that element is the expression it belongs to.
-                    let last = &rest[fused.consumed - 1];
-                    debug_assert!(
-                        last.ty
-                            .codomain()
-                            .and_then(|ty| ctx.bound_of(&ty).ok())
-                            .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
-                        "the fused prefix yields {}, where its last element {} has type {}",
-                        fused.codomain,
-                        symbolic(last),
-                        last.ty
-                    );
-                    let _scope = crate::ccl::provenance::converting(last.node_id());
-                    result = Some(apply_scalar_expr(
-                        input,
-                        fused.program,
-                        fused.domain,
-                        fused.codomain,
-                        ctx.level(),
-                    ));
-                    rest = &rest[fused.consumed..];
-                    continue;
-                }
-                result = Some(convert_impl(elem, result.take(), ctx)?);
-                if crate::ccl::simplify::narrows_keys(elem) {
-                    ctx.narrowed += 1;
-                    narrowed_here += 1;
-                }
-                rest = after;
-            }
-            ctx.narrowed -= narrowed_here;
-            Ok(result.unwrap())
-        }
+        TypedExprNode::Compose(elems) => convert_chain(elems, input, ctx),
 
         TypedExprNode::Lambda { .. } => {
             panic!("Expected no lambdas, got {}", symbolic(expr));
@@ -2434,7 +2442,18 @@ fn convert_impl_inner(
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::Map) =>
         {
-            convert_lifted(argument, Some(expect_input(input, "map")?), ctx)
+            let input = Some(expect_input(input, "map")?);
+            if matches!(argument.node, TypedExprNode::Compose(_)) {
+                return convert_lifted(argument, input, ctx);
+            }
+            // An 𝑓 that is not a `Compose` would not reach `fusable_prefix` through the
+            // `Compose` arm, so it is converted here as a chain of one, one level in:
+            // `(.a, .b ≫ …) ▷ zip ▷ map` is one scalar program over the elements.
+            let lifted = CurryLevel::new(ctx.level().index() + 1);
+            let enclosing = ctx.level.replace(lifted);
+            let converted = convert_chain(std::slice::from_ref(&**argument), input, ctx);
+            ctx.level = enclosing;
+            converted
         }
 
         // converse translates 1:1 to the Converse operator

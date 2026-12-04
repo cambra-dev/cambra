@@ -1661,6 +1661,62 @@ fn a_product_of_element_wise_arms_compiles_to_one_map(#[case] code: &str) {
     );
 }
 
+/// A record of element-wise arms that `map` lifts over each group's elements is one map, as it is
+/// over a collection's: nothing fans the group out, maps each arm, or zips the arms' columns.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x * 2) for x in g] for g in groupby(source1(), \x -> x // 2)]"
+)]
+#[case::per_group_tuple(r"[[(x, x > 1) for x in g] for g in groupby(source1(), \x -> x // 2)]")]
+fn a_product_of_element_wise_arms_under_map_compiles_to_one_map(#[case] code: &str) {
+    assert_eq!(
+        operator_kinds_over_source1(code),
+        [
+            "IterateExtent",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult",
+            "Converse",
+            "MapResultWithSource",
+            "Constant",
+            "MapResult"
+        ],
+    );
+}
+
+/// The row a fused aggregation folds is such a record, so it reaches the fold as one map.
+#[test]
+fn a_fused_aggregation_row_compiles_to_one_map() {
+    let code = r"[(t=sum([x for x in g]), m=max([x for x in g]), b=sum([x for x in g if x > 2])) for g in groupby(source1(), \x -> x // 2)]";
+    let kinds = operator_kinds_over_source1(code);
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| matches!(*k, "Zip" | "FanOutSlot" | "Memo")),
+        "{code}: {kinds:?}"
+    );
+}
+
+/// A record under `map` fused into one map answers what its arms answer one by one, a fused
+/// aggregation's row included, and a lone operation under `map`, which no program fuses, keeps
+/// its own conversion.
+#[rstest]
+#[case::per_group_record(
+    r"[[(a=x + 1, b=x > 2) for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[(a: 2, b: false)], [1: (a: 3, b: false), 2: (a: 4, b: true)], [3: (a: 5, b: true)]]]"
+)]
+#[case::fused_aggregation_row(
+    r"[(t=sum([x for x in g]), m=max([x for x in g]), b=sum([x for x in g if x > 2])) for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [(b: 0, m: 1, t: 1), (b: 3, m: 3, t: 5), (b: 4, m: 4, t: 4)]]"
+)]
+#[case::lone_negation(
+    r"[[-x for x in g] for g in groupby([1, 2, 3, 4], \x -> x // 2)]",
+    "[(): [[-1], [1: -2, 2: -3], [3: -4]]]"
+)]
+fn a_record_under_map_keeps_its_values(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\nout << {code}\n"), expected);
+}
+
 /// A comparison of records leaves out a field holding `()`, which is equal at every row, so it is
 /// one map and agrees with comparing the other fields.
 #[test]

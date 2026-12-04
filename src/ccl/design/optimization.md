@@ -794,7 +794,9 @@ boundary and is rejected.
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. It takes the longest prefix that is a function of the input column built from `id`,
+operator exists. When the argument `𝑓` of `𝑓 ▷ map` is not a `Compose`, conversion reads it as a
+chain of one at the level `map` lifts it to (`convert_chain`). `fusable_prefix` takes the longest
+prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, `variant_wrap`, and `zip`s of such chains, and converts it to `MapResult(input,
 Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
