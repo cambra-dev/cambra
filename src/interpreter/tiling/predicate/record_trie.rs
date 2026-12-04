@@ -15,7 +15,9 @@ impl Kind {
     fn bounds(self) -> (i128, i128) {
         match self {
             Self::Int => (i128::from(i64::MIN), i128::from(i64::MAX) + 1),
-            Self::UInt => (0, i128::from(u64::MAX) + 1),
+            // UInt intervals use an open-ended domain in Predicate. Keep its
+            // open tail distinct from a closed interval ending at u64::MAX.
+            Self::UInt => (0, i128::from(u64::MAX) + 2),
         }
     }
 
@@ -34,14 +36,23 @@ impl Kind {
         }
     }
 
+    fn interval(self, lo: i128, end: i128) -> Interval<Value> {
+        if self == Self::UInt && end == self.bounds().1 {
+            if lo > i128::from(u64::MAX) {
+                Interval::open_unbound(Value::UInt(u64::MAX))
+            } else {
+                Interval::closed_unbound(self.value(lo))
+            }
+        } else {
+            Interval::closed(self.value(lo), self.value(end - 1))
+        }
+    }
+
     fn predicate(self, lo: i128, end: i128) -> Predicate {
         if (lo, end) == self.bounds() {
             return Predicate::True;
         }
-        Predicate::intervals(IntervalSet::new(vec![Interval::closed(
-            self.value(lo),
-            self.value(end - 1),
-        )]))
+        Predicate::intervals(IntervalSet::new(vec![self.interval(lo, end)]))
     }
 }
 
@@ -120,11 +131,9 @@ impl Op {
     // start or end on either side. An uncovered side needs no recursion.
     fn apply(self, left: Option<&Node>, right: Option<&Node>) -> Option<Node> {
         match (left, right) {
-            (None, r) => return matches!(self, Self::Join).then(|| r.cloned()).flatten(),
-            (l, None) => return (!matches!(self, Self::Meet)).then(|| l.cloned()).flatten(),
-            (Some(l), Some(r)) if l == r => {
-                return (!matches!(self, Self::Minus)).then(|| l.clone());
-            }
+            (None, r) => r.filter(|_| matches!(self, Self::Join)).cloned(),
+            (l, None) => l.filter(|_| !matches!(self, Self::Meet)).cloned(),
+            (Some(l), Some(r)) if l == r => (!matches!(self, Self::Minus)).then(|| l.clone()),
             (Some(Node::Branch(a)), Some(Node::Branch(b))) => {
                 let (mut a, mut b) = (&a[..], &b[..]);
                 let mut pos = a[0].lo.min(b[0].lo);
@@ -315,10 +324,7 @@ impl RecordTrie {
                         kind.predicate(edges[0].lo, edges[0].end)
                     } else {
                         Predicate::intervals(IntervalSet::new(
-                            edges
-                                .iter()
-                                .map(|e| Interval::closed(kind.value(e.lo), kind.value(e.end - 1)))
-                                .collect(),
+                            edges.iter().map(|e| kind.interval(e.lo, e.end)).collect(),
                         ))
                     };
                     (name.clone(), field)
@@ -448,6 +454,27 @@ mod tests {
             ("x".into(), span(lo, hi)),
             ("y".into(), span(a, b)),
         ]))
+    }
+
+    #[test]
+    fn expanding_uint_edges_preserves_finite_and_open_upper_bounds() {
+        let kind = Kind::UInt;
+        let max = i128::from(u64::MAX);
+        for (lo, end, interval) in [
+            (
+                3,
+                max + 1,
+                Interval::closed(Value::UInt(3), Value::UInt(u64::MAX)),
+            ),
+            (3, max + 2, Interval::closed_unbound(Value::UInt(3))),
+            (
+                max + 1,
+                max + 2,
+                Interval::open_unbound(Value::UInt(u64::MAX)),
+            ),
+        ] {
+            assert_eq!(kind.interval(lo, end), interval);
+        }
     }
 
     #[test]
