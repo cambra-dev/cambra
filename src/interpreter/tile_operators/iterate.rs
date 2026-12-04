@@ -175,6 +175,8 @@ fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64
 /// directly from the stored [`IntervalSet<u64>`], so arbitrary non-contiguous
 /// releases are handled without any external accumulator.
 fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
+    let expanded = pred.expanded_record();
+    let pred = expanded.as_ref();
     match extent {
         Extent::Record(fields) => match pred {
             p if p.as_bool().is_some_and(|p| p) => {
