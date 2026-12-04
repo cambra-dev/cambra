@@ -1139,13 +1139,18 @@ debug build compares every recorded part with a fresh encoding, decoding where a
 power-of-two copy or skipped copy (`Capture::check_due`), so the checks cost a run a logarithmic
 number of whole-state encodings per breaker rather than one per copy.
 
-The keyed breakers are `MapAggregate` and a `Memo` over a collection:
+The keyed breakers are `MapAggregate`, `RekeySorted` and a `Memo` over a collection:
 
 - `MapAggregate`. A part per group's path holds its accumulator and whether the key has nothing
   beneath it. A fold changes the groups it reached and the keys it left with nothing beneath, and a
   release drops the groups and keys it covers. The whole part is what its input's answers stated.
   A `Sole` group's accumulator holds its element. Where the element is a collection, the group's
   part grows with it, and a fold that reaches the group writes the whole element again.
+- `RekeySorted`. A part per key of its output holds the key's row, with each level beneath stating
+  only the paths under the key (`Tile::row_stated_under`). A consume changes the keys it merged, a
+  release drops the keys its reclaimed guard names by a filter of that guard, and both change the
+  whole part: the rows held above a gap, the keys called complete, the input consumed, and the keys
+  the output states complete.
 - `Memo` over a collection. A part per outermost key holds the key's rows with no statement
   (`Tile::row_under`), and the whole part holds the cache's statements (`Tile::statements`). An
   append changes the keys the answer holds rows under, and the deleted keys under which it restates
