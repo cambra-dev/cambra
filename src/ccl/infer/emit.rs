@@ -757,38 +757,57 @@ pub(super) fn emit_annotation_predicates<C: Typing>(
             capabilities,
             ..
         } => {
-            ctx.check_written(capabilities)?;
             for w in fun_kind.witnesses_mut() {
                 for t in w.types_mut() {
                     emit_annotation_predicates(t, ctx)?;
                 }
             }
             emit_annotation_predicates(d, ctx)?;
-            if binder.is_none() || !crate::ccl::subst::references_enclosing_function(c) {
+            let of_def = matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def);
+            // A definition's stamp has holes for its domain. Its actual parameters are
+            // checked while emitting the body.
+            if of_def {
                 return emit_annotation_predicates(c, ctx);
             }
-            // The codomain is typed opened, with the binder's names in scope at their types,
-            // and closed again.
+            let own_keys = capabilities.stated_set().is_some_and(|set| {
+                set.key_names()
+                    .iter()
+                    .any(|n| n.pi_bound_index() == Some(0))
+            });
+            let reads_binder =
+                !binder.is_none() && crate::ccl::subst::references_enclosing_function(c);
+            if !own_keys && !reads_binder {
+                ctx.check_written(capabilities, binder)?;
+                return emit_annotation_predicates(c, ctx);
+            }
             let b = crate::ccl::subst::named_binder(binder);
-            let mut opened = crate::ccl::subst::open_at_binder_in(
-                ctx.solver(),
-                &b,
-                d,
-                c,
-                crate::ccl::Ids::Fresh,
-            );
             let scope: Vec<(Name, Type)> =
                 crate::ccl::subst::binder_scope(ctx.solver(), &b, d, crate::ccl::Ids::Fresh)
                     .into_iter()
                     .map(|(n, t)| (n, ctx.normalize(&ctx.refinement_domain(&t))))
                     .collect();
-            under_scope(&scope, &mut opened, ctx)?;
-            **c = crate::ccl::subst::close_at_binder(
-                ctx.solver(),
-                &b,
-                &opened,
-                crate::ccl::Ids::Fresh,
-            );
+            in_scope(&scope, ctx, |ctx| {
+                ctx.check_written(capabilities, &b)?;
+                if reads_binder {
+                    let mut opened = crate::ccl::subst::open_at_binder_in(
+                        ctx.solver(),
+                        &b,
+                        d,
+                        c,
+                        crate::ccl::Ids::Fresh,
+                    );
+                    emit_annotation_predicates(&mut opened, ctx)?;
+                    **c = crate::ccl::subst::close_at_binder(
+                        ctx.solver(),
+                        &b,
+                        &opened,
+                        crate::ccl::Ids::Fresh,
+                    );
+                    Ok(())
+                } else {
+                    emit_annotation_predicates(c, ctx)
+                }
+            })?;
             Ok(())
         }
         // The body is typed opened, with each binder in scope at its domain, and closed again.
@@ -920,9 +939,13 @@ fn under_scope<C: Typing>(
     body: &mut Type,
     ctx: &mut C,
 ) -> Result<(), LocatedInferError> {
+    in_scope(scope, ctx, |ctx| emit_annotation_predicates(body, ctx))
+}
+
+fn in_scope<C: Typing, R>(scope: &[(Name, Type)], ctx: &mut C, f: impl FnOnce(&mut C) -> R) -> R {
     match scope.split_first() {
-        None => emit_annotation_predicates(body, ctx),
-        Some(((name, bound), rest)) => ctx.scoped(name, bound, |ctx| under_scope(rest, body, ctx)),
+        None => f(ctx),
+        Some(((name, bound), rest)) => ctx.scoped(name, bound, |ctx| in_scope(rest, ctx, f)),
     }
 }
 
@@ -1168,13 +1191,16 @@ pub(super) fn emit_lambda<C: Typing>(
         [param] => FunBinder::Whole(param.name.clone()),
         params => FunBinder::Parameters(params.iter().map(|p| Some(p.name.clone())).collect()),
     };
-    let (emitted, capabilities) =
+    let ((domain, body_ty), capabilities) =
         ctx.function_body(stamped.unwrap_or(recorded), &signature, |ctx| {
             let mut domain = Vec::with_capacity(params.len());
-            let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, ctx)?;
+            let written = match stamped.unwrap_or(recorded) {
+                Type::Fun { capabilities, .. } if matches!(capabilities.repr(), crate::ccl::capabilities::Repr::Written(w) if w.of_def) => Some((capabilities, &signature)),
+                _ => None,
+            };
+            let body_ty = emit_under_params(params, first, group.as_ref(), &mut domain, body, written, ctx)?;
             Ok::<_, LocatedInferError>((domain, body_ty))
-        });
-    let (domain, body_ty) = emitted?;
+        })?;
     ctx.note_result(&body_ty, returned_node(body));
 
     // Emit a *named* Pi: the parameter binds in the codomain, so a refinement
@@ -1246,9 +1272,13 @@ fn emit_under_params<C: Typing>(
     group: Option<&Name>,
     domain: &mut Vec<Type>,
     body: &mut Expr,
+    written: Option<(&crate::ccl::capabilities::Capabilities, &FunBinder)>,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let Some((param, rest)) = params.split_first_mut() else {
+        if let Some((capabilities, binder)) = written {
+            ctx.check_written(capabilities, binder)?;
+        }
         return emit_value_read(body, ctx);
     };
     let ty = match first {
@@ -1260,7 +1290,7 @@ fn emit_under_params<C: Typing>(
     // The param is bound in scope under the *unrefined* simple type, so `Var(param)` body
     // references stay bare; restriction refinements decorate only the function boundary.
     ctx.scoped_parameter(param, group, &ty, |ctx| {
-        emit_under_params(rest, None, Some(group), domain, body, ctx)
+        emit_under_params(rest, None, Some(group), domain, body, written, ctx)
     })
 }
 
@@ -1891,11 +1921,14 @@ fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
 
 /// How a path from a mutable variable is accessed, which decides what its keys may select.
 #[derive(Clone, Copy)]
-enum PathAccess {
+pub(super) enum PathAccess {
     /// A write, whose terminal index may introduce a map entry.
     Write,
     /// A loan, which selects only parts that exist.
     Loan,
+    /// A written capability's region, whose terminal index may name an entry a write would
+    /// introduce.
+    Capability,
 }
 
 impl PathAccess {
@@ -1904,6 +1937,7 @@ impl PathAccess {
         match self {
             Self::Write => format!("keyed write `{label}[k] := …`"),
             Self::Loan => format!("keyed loan `&{label}[k]`"),
+            Self::Capability => format!("written capability on `{label}[k]`"),
         }
     }
 
@@ -1912,6 +1946,7 @@ impl PathAccess {
         match self {
             Self::Write => format!("keyed write key of `{label}`"),
             Self::Loan => format!("keyed loan key of `{label}`"),
+            Self::Capability => format!("written capability key of `{label}`"),
         }
     }
 }
@@ -1929,11 +1964,26 @@ fn emit_place_path<C: Typing>(
     let Some((step, rest)) = path.split_first_mut() else {
         return Ok(content.clone());
     };
+    let at = match step {
+        Projection::Field { occurrence, .. } => occurrence.id(),
+        Projection::Index(key) => key.node_id(),
+    };
+    check_projected_container(content, at)?;
+    let child = match step {
+        Projection::Field { key, .. } => projected_field_type(content, root, key, at)?,
+        Projection::Index(key) => {
+            let key_ty = emit_value_read(key, ctx)?;
+            projected_entry_type(content, &key_ty, root, access, rest.is_empty(), at, ctx)?
+        }
+    };
+    emit_place_path(rest, &child, root, access, ctx)
+}
+
+pub(super) fn check_projected_container(
+    content: &Type,
+    at: NodeId,
+) -> Result<(), LocatedInferError> {
     if matches!(content, Type::Refinement(..)) {
-        let at = match step {
-            Projection::Field { occurrence, .. } => occurrence.id(),
-            Projection::Index(key) => key.node_id(),
-        };
         return Err(LocatedInferError::new(
             InferError::Unsupported(
                 "a projected access must preserve the containing value's refinement".to_string(),
@@ -1941,46 +1991,61 @@ fn emit_place_path<C: Typing>(
             at,
         ));
     }
-    match step {
-        Projection::Field { key, occurrence } => {
-            if matches!(content, Type::Infer(_) | Type::Hole) {
-                return Err(LocatedInferError::new(
-                    InferError::Unsupported(format!(
-                        "projected access to `{root}` needs the product's type at this point — annotate its introduction"
-                    )),
-                    occurrence.id(),
-                ));
-            }
-            if matches!(content, Type::DepTuple(..)) {
-                return Err(LocatedInferError::new(
-                    InferError::Unsupported("a projected access must preserve the containing product's refinement or dependent field types".to_string()),
-                    occurrence.id(),
-                ));
-            }
-            let field = field_of(content, key).map_err(|(key, found)| {
-                LocatedInferError::new(
-                    InferError::MissingField {
-                        key,
-                        found: Box::new(found),
-                        at: format!("write to `{root}`"),
-                    },
-                    occurrence.id(),
-                )
-            })?;
-            emit_place_path(rest, &field, root, access, ctx)
-        }
-        Projection::Index(key) => {
-            let key_ty = emit_value_read(key, ctx)?;
-            if (matches!(access, PathAccess::Loan) || !rest.is_empty()) && content.sum().is_some() {
-                return Err(LocatedInferError::new(
-                    InferError::Unsupported("a path through a map entry needs a proof that the key is present in this map".to_string()),
-                    key.node_id(),
-                ));
-            }
-            let child = keyed_access_type(content, &key_ty, root, access, ctx)?;
-            emit_place_path(rest, &child, root, access, ctx)
-        }
+    Ok(())
+}
+
+pub(super) fn projected_field_type(
+    content: &Type,
+    root: &Name,
+    key: &ProjKey,
+    at: NodeId,
+) -> Result<Type, LocatedInferError> {
+    if matches!(content, Type::Infer(_) | Type::Hole) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(format!(
+                "projected access to `{root}` needs the product's type at this point — annotate its introduction"
+            )),
+            at,
+        ));
     }
+    if matches!(content, Type::DepTuple(..)) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported("a projected access must preserve the containing product's refinement or dependent field types".to_string()), at));
+    }
+    field_of(content, key).map_err(|(key, found)| {
+        LocatedInferError::new(
+            InferError::MissingField {
+                key,
+                found: Box::new(found),
+                at: format!("access to `{root}`"),
+            },
+            at,
+        )
+    })
+}
+
+/// The type of the entry `key_ty` selects in `content`, the collection a path through `root`
+/// reaches. Only a terminal write or written capability may name an entry the map lacks.
+pub(super) fn projected_entry_type<C: Typing>(
+    content: &Type,
+    key_ty: &Type,
+    root: &Name,
+    access: PathAccess,
+    terminal: bool,
+    at: NodeId,
+    ctx: &mut C,
+) -> Result<Type, LocatedInferError> {
+    let allow_missing = terminal && !matches!(access, PathAccess::Loan);
+    if !allow_missing && content.sum().is_some() {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(
+                "a path through a map entry needs a proof that the key is present in this map"
+                    .to_string(),
+            ),
+            at,
+        ));
+    }
+    keyed_access_type(content, key_ty, root, access, ctx)
 }
 
 fn keyed_access_type<C: Typing>(

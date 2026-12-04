@@ -787,29 +787,33 @@ pub(super) fn lower_call_arg(
         ctx,
         true,
         "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, and a call or an operation yields a value",
+        lower_expr,
     )?;
     Ok(ctx.tag_image(Expr::borrow(place), arg.span))
 }
 
 /// Lower a name and its syntactic projections as a place, without lowering the
 /// projections as applications of value functions.
-fn lower_place(
+pub(super) fn lower_place(
     expr: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
     allow_borrow: bool,
     invalid_root: &str,
+    lower_key: fn(&Spanned<ChlExpr>, &mut LoweringContext) -> Result<Expr, LoweringError>,
 ) -> Result<crate::ccl::place::Place, LoweringError> {
     use crate::ccl::place::{Place, Projection};
     match &expr.node {
         ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
-        ChlExpr::Borrow(place) if allow_borrow => lower_place(place, ctx, false, invalid_root),
+        ChlExpr::Borrow(place) if allow_borrow => {
+            lower_place(place, ctx, false, invalid_root, lower_key)
+        }
         ChlExpr::Attribute {
             target,
             attr,
             attr_span,
             attr_qualifier,
         } => {
-            let mut place = lower_place(target, ctx, allow_borrow, invalid_root)?;
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
             place.path.push(Projection::Field {
                 key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
                 occurrence: ctx.occurrence_at(*attr_span),
@@ -817,10 +821,10 @@ fn lower_place(
             Ok(place)
         }
         ChlExpr::Subscript { target, index, .. } => {
-            let mut place = lower_place(target, ctx, allow_borrow, invalid_root)?;
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
             place
                 .path
-                .push(Projection::Index(Box::new(lower_expr(index, ctx)?)));
+                .push(Projection::Index(Box::new(lower_key(index, ctx)?)));
             Ok(place)
         }
         _ => Err(LoweringError::unsupported(expr.span, invalid_root)),
@@ -836,6 +840,7 @@ pub(super) fn lower_write_place(
         ctx,
         false,
         "a projected write must name a place variable or a path from one, not a computed value",
+        lower_expr,
     )
 }
 
