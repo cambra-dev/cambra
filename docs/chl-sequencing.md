@@ -187,7 +187,7 @@ such as `cambra exec` (a placeholder), gives the top level `sequential`, a new `
 | A write to a file at a path | Yes | Yes | The file's content depends on the order of writes. |
 | A sink that writes a feed to a file | No | Through the feed | The feed's positions order its elements. |
 | Append to an unordered log | No | Yes | Its lines need no order. |
-| An observation of the clock | No | Yes | It observes the world and affects nothing. |
+| A clock reading | No | Yes | It observes the world and affects nothing. |
 | A random value from the world | No | Yes | Its entropy comes from outside the program. |
 | A pseudo-random value from a seed | No | No | It is a function of its seed and does not require `ObserveWorld`. |
 | A cell read or write | No; it requires `Transaction` | Through the transaction | A transaction's body is sequential. |
@@ -246,10 +246,10 @@ statement would lend its slot. A limit on the calls to one API counts those call
 statements that wait for them. So that limit may belong on the API, as a counted lock beside
 `ReadLock(𝑙)` and `WriteLock(𝑙)`.
 
-**[Open]** — observing the available parallelism. It is parallelism, not concurrency. A program
+**[Open]** — a reading of the available parallelism. It is parallelism, not concurrency. A program
 needs it only to choose a concurrency limit. It changes when a deployment scales or reloads, so a
-value computed from it differs between runs. It would be an observation of the world. So it would
-require `ObserveWorld` and `Temporal`, like an observation of the clock.
+value computed from it differs between runs. Like a clock reading, it would require `ObserveWorld`
+and `Temporal`.
 
 #### Two effects in one statement
 
@@ -509,8 +509,8 @@ Each failure is held at its element's position. Over an unbounded source, the co
 - **An event anchors the computations that it triggers.** A request that reaches a source is an
   event. A startup event is also an event. An event happens before every computation that it
   anchors. A computation is anchored by zero or more events.
-- **An external call, an observation and a transaction require `Temporal`.** `Temporal` holds where
-  at least one event anchors the computation.
+- **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
+  least one event anchors the computation.
 - **Iterating a collection whose keys are anchored discharges `Temporal`.** A source's stream is
   such a collection. A `for` loop over it discharges `Temporal` for the loop body. A comprehension
   over it discharges `Temporal` for the element. [Temporality propagates](#temporality-propagates)
@@ -647,8 +647,8 @@ a point in time:
   level is an error.
 
 The spec gives opening a source `ObserveWorld` and binding a sink `AffectWorld`. These are the same
-effects as an observation and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** —
-whether `AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
+effects as a reading and a call. See [7.3 Sources](chl-spec.md#73-sources). **[Open]** — whether
+`AffectWorld` and `ObserveWorld` split into a declaration and an occurrence, or whether the
 declarations get a requirement of their own.
 
 #### Stable values
@@ -1097,11 +1097,8 @@ is lost.
   context, they run concurrently. A module's top level is concurrent. A sequential context also
   orders effects that share no data. Within a statement, at most one sub-expression has an effect
   that a sequential context orders.
-- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): an observation
-  requires `Temporal`. So the top-level `t = time::now()` example is an error.
-- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program),
-  [7.5 Time](chl-spec.md#75-time-decided) and the other sections that use the term: "a reading"
-  becomes "an observation". "Read" then means only a read of a mutable variable.
+- [Inputs from outside the program](chl-spec.md#inputs-from-outside-the-program): a reading requires
+  `Temporal`. So the top-level `t = time::now()` example is an error.
 - [Output outside the program](chl-spec.md#output-outside-the-program) and
   [7.3 Sources](chl-spec.md#73-sources): opening a source and binding a sink are declarations. They
   require no `Temporal`.
@@ -1149,7 +1146,7 @@ is lost.
    arrives. How the run saves a timeout, so that a replay after a crash times out at the same point.
    See [Deadlines](#deadlines).
 9. **Limits on concurrent contexts.** Whether a nested concurrent context draws from the enclosing
-   limit. Whether a program can observe the available parallelism. See
+   limit. Whether a program can take a reading of the available parallelism. See
    [Limits on a concurrent context](#limits-on-a-concurrent-context).
 10. **Waits that may not end.** How a generic function such as `sum` states that its call may not
     end only for some arguments. Whether `await_final(x)` becomes `await final(x)`. See
