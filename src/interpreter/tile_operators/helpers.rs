@@ -226,14 +226,17 @@ pub(crate) fn restate_value_reads(
     reads: &[ValueRead],
     otherwise: Predicate,
 ) -> Predicate {
-    reads.iter().fold(otherwise, |all, read| {
+    let mut arms = Vec::with_capacity(reads.len() + 1);
+    arms.push(otherwise);
+    arms.extend(reads.iter().map(|read| {
         let own = if read.complete {
             Predicate::True
         } else {
             stated.within(&read.from, depth)
         };
-        all.union(&own.qualified_by(&read.rows, depth))
-    })
+        own.qualified_by(&read.rows, depth)
+    }));
+    Predicate::union_all(arms)
 }
 
 /// Apply a function to the input rows selected by the caller, in the same order.

@@ -1325,18 +1325,20 @@ impl Tile {
         regrouped
     }
 
-    /// Keep the keys of `level` that `keep` names, as [`Self::retain_keys`] does, where some
-    /// of those left out are **withheld** rather than dropped: `withheld` holds their paths.
+    /// Keep the keys of `level` that `keep` names, as [`Self::retain_keys`] does, and **withhold**
+    /// the keys whose paths `withheld` holds. The two are independent: a withheld key that `keep`
+    /// names stays in the tile, open, and one that `keep` leaves out goes.
     ///
-    /// A withheld key arrives later beneath the same row, so no level may call complete a
-    /// prefix of its path, and each level down to `level` stops stating the prefix that
+    /// More of a withheld key arrives later beneath the same row, so no level may call complete
+    /// a prefix of its path, and each level down to `level` stops stating the prefix that
     /// reaches it. Completeness closes downward, so the rows above a withheld key are
     /// incomplete too. A key `keep` leaves out and `withheld` does not name is dropped for
     /// good.
     ///
-    /// The levels below `level` keep their statements. Under a withheld path they speak of
-    /// entries this tile no longer holds, and a consumer releases by the keys it holds
-    /// ([`Self::to_guard`]), so nothing reads them.
+    /// The levels below `level` keep their statements. Under a withheld key that goes they
+    /// speak of entries this tile no longer holds, and a consumer releases by the keys it holds
+    /// ([`Self::to_guard`]), so nothing reads them. Under a withheld key that stays, the caller
+    /// restates what lies beneath it.
     pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
         for depth in 0..=level.index() {
             let prefixes = Predicate::union_all(
