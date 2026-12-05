@@ -278,7 +278,14 @@ Its intake queues the ready retry alone or with the delivered rows, and never cl
 (`Body::queue_offered`). The loop around it settles its body between requests too
 ([A loop in rounds](#a-loop-in-rounds)).
 
-Waiting positions are scope state, which a pause or reload does not keep.
+Waiting positions and the round to rerun are scope state, which a pause or a reload drops with the
+plan. The drive's and the store's input releases survive it
+([What a pause and a reload keep](#what-a-pause-and-a-reload-keep)). The drive emits no position
+twice, and only a round at a position notifies the body's sources there. A run's first request
+therefore takes as waiting the positions that the drive has emitted or read past and the store has
+not decided (`InductionStoreProducer::emitted_undecided`). It steps the store over them first, as a
+woken retry does, and runs their round again (`a_loop_over_a_list_reading_a_live_sum` in
+`a_run_paused_at_every_boundary_answers_each_arrival_once`).
 
 ## Morsels of a live source
 
@@ -469,9 +476,9 @@ Transaction control retains no dispatcher handle and constructs no additional pr
 
 An induction store owns its accumulator, published snapshot and optional run-local body
 (`InductionRun`). The loop's `Scope` owns its request and round state (`LoopSchedule`): an active
-round holds its request, and a loop between rounds can retain one emitted position to retry. The request, body and
-store-step pipelines share the program's dispatcher. The run's handlers hold the store cell, and
-the store holds no handle to its own cell.
+round holds its request, and a loop between rounds can retain the emitted positions it left
+undecided to retry. The request, body and store-step pipelines share the program's dispatcher. The
+run's handlers hold the store cell, and the store holds no handle to its own cell.
 
 A request remains unacknowledged until all its positions and any closing round have stepped. Each
 position first runs the body, publishes held output, and then steps the store. The next position
