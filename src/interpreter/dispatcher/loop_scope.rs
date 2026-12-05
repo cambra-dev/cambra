@@ -862,7 +862,7 @@ impl InductionStoreProducer {
         self.run = None;
     }
 
-    pub(crate) fn begin_loop_run(&mut self) {
+    pub(crate) fn begin_loop_run(&self) {
         let Some(run) = &self.run else { return };
         let count = run.body.members.len();
         for local in 0..count {
@@ -1222,10 +1222,7 @@ impl InductionStoreProducer {
 pub(super) fn reach_member(member: &Member, call: &mut Call<'_>) {
     match member {
         Member::Scope(store) => call(&mut *induction(store), InputId::ONLY),
-        Member::Chain(handle) => call(
-            &mut *handle.write().unwrap_or_else(PoisonError::into_inner),
-            InputId::ONLY,
-        ),
+        Member::Chain(handle) => call(&**handle, InputId::ONLY),
     }
 }
 
@@ -1877,15 +1874,15 @@ mod tests {
         let (input, _, _) =
             ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
-        memo.base_mut().downstream = Some(Arc::new(OfferRows(
+        memo.base_mut().pushing_to(Arc::new(OfferRows(
             induction(&compiled.scope).body_mut().offers.clone(),
         )));
-        let handle: BreakerHandle = Arc::new(RwLock::new(memo));
+        let handle: BreakerHandle = Arc::new(memo);
         let workers = compiled
             .execution
             .worker_pool(&mut compiled.dispatcher, 2, |p| {
                 assert_eq!(p, feeder.0);
-                Some(workers::WorkerBreaker::Chain(handle.clone()))
+                Some(handle.clone())
             });
         let dispatcher = &compiled.dispatcher;
         let entries = {
@@ -2246,22 +2243,22 @@ mod tests {
     }
 
     /// A call on the drive [`with_drive`] finds.
-    type OnDrive<'f> = dyn FnMut(&mut dyn TileProducer) + 'f;
+    type OnDrive<'f> = dyn FnMut(&dyn TileProducer) + 'f;
 
     /// Call `f` with the drive in `scope`'s store's chain: the producer that answers a next
     /// position.
-    fn with_drive(scope: &mut InductionStoreProducer, f: impl FnOnce(&mut dyn TileProducer)) {
-        fn find(producer: &mut dyn TileProducer, f: &mut Option<&mut OnDrive<'_>>) {
+    fn with_drive(scope: &mut InductionStoreProducer, f: impl FnOnce(&dyn TileProducer)) {
+        fn find(producer: &dyn TileProducer, f: &mut Option<&mut OnDrive<'_>>) {
             if producer.next_position().is_some() {
                 (f.take().expect("one drive in the store's chain"))(producer);
                 return;
             }
-            producer.visit_input_producers_mut(&mut |_, input| find(input, f));
+            producer.visit_chain_inputs(&mut |_, input| find(input, f));
         }
         let mut f = Some(f);
-        let mut call = |drive: &mut dyn TileProducer| (f.take().expect("called once"))(drive);
+        let mut call = |drive: &dyn TileProducer| (f.take().expect("called once"))(drive);
         let mut call: Option<&mut OnDrive<'_>> = Some(&mut call);
-        scope.visit_input_producers_mut(&mut |_, input| find(input, &mut call));
+        scope.visit_chain_inputs(&mut |_, input| find(input, &mut call));
         assert!(call.is_none(), "the store's chain holds a drive");
     }
 
@@ -2285,20 +2282,20 @@ mod tests {
         // As the scope's first consume does: the drive reads its source, then the store opens.
         induction(&compiled.scope).read_source();
         {
-            let mut store = induction(&compiled.scope);
+            let store = induction(&compiled.scope);
             let none = store.input_tiling(InputId::ONLY).empty_guard();
             store.consume_in_pipeline(InputId::ONLY, none);
         }
-        let held = |drive: &mut dyn TileProducer| {
+        let held = |drive: &dyn TileProducer| {
             drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker")
                 .complete()
         };
         with_drive(&mut induction(&compiled.scope), |drive| {
             assert_eq!(drive.next_position(), Some(Some(vec![Value::UInt(0)])));
             let breaker = drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker");
             breaker.consume_in_pipeline(InputId::ONLY, keys_between(1, 1));
             breaker.consume_in_pipeline(
@@ -2310,7 +2307,7 @@ mod tests {
                 "nothing emitted"
             );
             let breaker = drive
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the drive is a pipeline breaker");
             breaker.consume_in_pipeline(InputId::ONLY, keys_between(0, 0));
             assert!(

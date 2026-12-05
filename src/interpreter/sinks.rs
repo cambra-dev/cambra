@@ -117,14 +117,11 @@ impl SinkConsumer {
         if self.completed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut slot = self
-            .producer
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        let producer = slot.as_mut().expect("a compiled sink holds its producer");
+        let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
+        let producer = slot.as_ref().expect("a compiled sink holds its producer");
         // A producer released whole answers nothing more, and the run's finish states what it
         // handed complete ([`pull_at_finish`]).
-        let tile = pull_at_finish(&mut **producer);
+        let tile = pull_at_finish(&**producer);
         let release = sink_release(self.sink.as_ref(), &tile);
         let tile = live_rows(tile);
         self.sink.process(&tile);
@@ -217,7 +214,7 @@ pub(crate) fn live_rows(mut tile: Tile) -> Tile {
 /// complete the finish states it complete with an empty collection that states every key
 /// complete ([`complete_and_empty`]) (`src/interpreter/design-dispatcher.md`, "A widened
 /// push").
-pub(crate) fn pull_at_finish(producer: &mut dyn TileProducer) -> Tile {
+pub(crate) fn pull_at_finish(producer: &dyn TileProducer) -> Tile {
     let tiling = producer.tiling().clone();
     let pulled = producer.get(tiling.universal_guard()).closed_over(&tiling);
     if pulled.is_terminal() || !producer.obsolete_guard().is_universal() {

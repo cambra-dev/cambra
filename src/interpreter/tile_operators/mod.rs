@@ -995,9 +995,6 @@ pub(crate) struct RecordedAnswer {
 pub struct ProducerBase {
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
     pub id: usize,
-    /// The cell owning this breaker subscription. Weak so the producer cannot retain itself.
-    // shared-state-ok: execution ownership metadata; readers still exchange tiles through get.
-    pub(crate) breaker_handle: Option<std::sync::Weak<RwLock<dyn BreakingProducer>>>,
     /// The operator that built this producer. `None` for an unprobed forwarding reader
     /// or a protocol test double built with `ProducerBase::unowned`.
     pub node_id: Option<NodeId>,
@@ -1041,7 +1038,6 @@ impl ProducerBase {
     ) -> Self {
         Self {
             id,
-            breaker_handle: None,
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
@@ -1086,7 +1082,6 @@ impl ProducerBase {
     pub(crate) fn unowned(id: usize, tiling: &Tiling) -> Self {
         Self {
             id,
-            breaker_handle: None,
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
@@ -1305,19 +1300,19 @@ mod pull_levels {
 ///
 /// It reaches the producers in `producer`'s chain that a notification of `Everything` climbing the
 /// consumers from a picked producer passes. A notification also reaches consumers outside the
-/// chain, and a store whose cell is borrowed is not walked into (`FanOutSlot`'s
-/// `visit_input_producers_mut`). A producer two paths reach is walked once.
+/// chain. The fan-out's `visit_chain_inputs` skips a busy store. A producer two paths reach is
+/// walked once.
 ///
 /// # Panics
 ///
 /// Where the chain reaches a producer from inside itself: a recurrence slot, the one edge that
 /// closes a cycle, visits nothing.
 pub(crate) fn read_again_toward(
-    producer: &mut dyn TileProducer,
+    producer: &dyn TileProducer,
     target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
 ) -> bool {
     fn walk(
-        producer: &mut dyn TileProducer,
+        producer: &dyn TileProducer,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
         walked: &mut HashMap<usize, Option<bool>>,
     ) -> bool {
@@ -1336,7 +1331,7 @@ pub(crate) fn read_again_toward(
             Some(reads) => reads,
             None => {
                 let mut inputs = Vec::new();
-                producer.visit_input_producers_mut(&mut |input, under| {
+                producer.visit_chain_inputs(&mut |input, under| {
                     if walk(under, target, walked) {
                         inputs.push(input.to_owned());
                     }
@@ -1867,27 +1862,23 @@ pub trait Breaker {
     /// consumed input after dropping the output-state lock.
     fn consume_impl(&self, input: InputId, guard: TileGuard);
 
-    /// Consume a dispatched package and buffer any pushes known from its answer. Return the
-    /// producer when the driver still needs an exclusive snapshot before acknowledging.
-    fn consume_for_dispatch(
-        &self,
-        input: InputId,
-        guard: TileGuard,
-        _pushes: &mut Pushes<'_>,
-    ) -> Option<&dyn BreakingProducer> {
+    /// Consume one package and buffer its incremental publications before acknowledgement.
+    /// A breaker with concurrent, incremental output records completion in its native state.
+    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
-        self.as_producer()
-            .filter(|producer| producer.pushes_while_consuming())
+        if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
+            pushes.push_final(producer);
+        }
     }
 
-    fn finish_parallel_input(&mut self) {}
+    fn finish_parallel_input(&self) {}
 
     fn requires_ordered_input(&self) -> bool {
         false
     }
 
     /// Initialize per-run publication and loop control before the first package executes.
-    fn begin_run(&mut self) {}
+    fn begin_run(&self) {}
 
     /// The tiling of input `input`, which `consume_impl` pulls: what a package's guard is a guard of, and
     /// what a source pipeline's first packages cut.
@@ -1922,7 +1913,7 @@ pub trait Breaker {
     /// again at its next pull: a dispatched run calls it once the source yields more, where the
     /// breaker is a transaction store, whose writer's drive caches what it read of its source. A
     /// no-op for every other breaker.
-    fn read_source_again(&mut self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
+    fn read_source_again(&self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
 
     /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
@@ -1933,7 +1924,7 @@ pub trait Breaker {
     /// # Panics
     ///
     /// As [`BreakingProducer::final_guard`].
-    fn finish(&mut self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
             pushes.push_final(producer);
         }
@@ -2423,10 +2414,11 @@ pub trait TileProducer: Send + Sync {
     /// no input visits nothing.
     fn visit_input_producers(&self, _visit: &mut dyn FnMut(&str, &dyn TileProducer)) {}
 
-    /// [`visit_input_producers`](Self::visit_input_producers) with each producer mutable: the
-    /// same producers, in the same order, under the same roles. A dispatched run walks it to reach
-    /// the pipeline breakers inside a chain ([`as_breaking_mut`](Self::as_breaking_mut)).
-    fn visit_input_producers_mut(&mut self, _visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {}
+    /// Walk subscribed inputs for execution. A cyclic fan-out stops at its recurrence
+    /// edge and waits for access to an ordinary input.
+    fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        self.visit_input_producers(visit);
+    }
 
     /// The data sources this producer reads its keys from, where it is a range over a source's
     /// domain: a dispatched run notifies the pipeline above it of what each source yields.
@@ -2435,8 +2427,13 @@ pub trait TileProducer: Send + Sync {
         Vec::new()
     }
 
+    /// The canonical subscription this forwarding reader exposes to the execution plan.
+    fn shared_breaker(&self) -> Option<&crate::interpreter::dispatcher::BreakerHandle> {
+        None
+    }
+
     /// This producer as a pipeline breaker, where it is one.
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         None
     }
 
@@ -2486,7 +2483,7 @@ pub trait TileProducer: Send + Sync {
     /// names) again at the next pull, where this producer caches what it read of it: a store's
     /// step, or a live source's arrivals, changed what that input answers. A no-op for a producer
     /// that caches nothing.
-    fn read_again(&mut self, _input: &str) {}
+    fn read_again(&self, _input: &str) {}
 
     /// Where this producer is the drive of a loop run in rounds, the path of the position it emits
     /// next, the next its source delivers, from the outermost level down, and `None` once the
@@ -2582,7 +2579,7 @@ pub(crate) mod test_helpers {
 
     #[cfg(test)]
     pub(crate) trait ConsumeInPipeline: super::Breaker {
-        fn consume_in_pipeline(&mut self, input: super::InputId, guard: TileGuard) {
+        fn consume_in_pipeline(&self, input: super::InputId, guard: TileGuard) {
             if let Some(producer) = self.as_producer()
                 && let Some(placement) = &producer.base().placement
             {
@@ -2600,8 +2597,8 @@ pub(crate) mod test_helpers {
     pub(crate) fn first_breaker(
         producer: &dyn TileProducer,
     ) -> Option<crate::interpreter::dispatcher::BreakerHandle> {
-        if let Some(handle) = &producer.base().breaker_handle {
-            return handle.upgrade();
+        if let Some(handle) = producer.shared_breaker() {
+            return Some(handle.clone());
         }
         let mut found = None;
         producer.visit_input_producers(&mut |_, input| {
@@ -2629,9 +2626,9 @@ pub(crate) mod test_helpers {
     /// beneath it first, as the pipelines feeding them do before a reader reads them. A breaker
     /// reached through several readers consumes once per reader; a consume after its input is
     /// released whole reads nothing.
-    pub(crate) fn consume_breakers(producer: &mut dyn TileProducer) {
-        producer.visit_input_producers_mut(&mut |_, input| consume_breakers(input));
-        if let Some(breaker) = producer.as_breaking_mut() {
+    pub(crate) fn consume_breakers(producer: &dyn TileProducer) {
+        producer.visit_chain_inputs(&mut |_, input| consume_breakers(input));
+        if let Some(breaker) = producer.as_breaking() {
             let whole = breaker.input_tiling(super::InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(super::InputId::ONLY, whole);
         }
@@ -2657,33 +2654,25 @@ pub(crate) mod test_helpers {
     /// each does: the reader's input is the breaker itself, so its tiling is the breaker's.
     pub(crate) fn push_to(breaker: &mut dyn TileProducer, readers: &[usize]) {
         use crate::interpreter::dispatcher::{Entry, PipelineId};
-        let input = breaker.tiling().clone();
+        if readers.is_empty() {
+            return;
+        }
         let entries = readers
             .iter()
-            .map(|&reader| Entry::new(PipelineId(reader), input.clone()))
+            .map(|&reader| Entry::new(PipelineId(reader), breaker.tiling().clone()))
             .collect();
         breaker
             .base_mut()
             .pushing_to(std::sync::Arc::new(Readers(entries)));
     }
 
-    /// Point each breaker's pushes at the pipelines that read it in `reads`, whose breakers read
-    /// it with nothing between ([`push_to`]).
-    pub(crate) fn wire(
-        reads: &[Vec<usize>],
-        breakers: &[crate::interpreter::dispatcher::BreakerHandle],
-    ) {
-        for (pipeline, breaker) in breakers.iter().enumerate() {
-            let readers: Vec<usize> = (0..reads.len())
-                .filter(|reader| reads[*reader].contains(&pipeline))
-                .collect();
-            if !readers.is_empty() {
-                push_to(
-                    &mut *breaker.write().unwrap_or_else(PoisonError::into_inner),
-                    &readers,
-                );
-            }
-        }
+    /// Wire a hand-built breaker before sharing it with the dispatcher and its readers.
+    pub(crate) fn breaker_with_readers(
+        mut breaker: impl super::BreakingProducer + 'static,
+        readers: &[usize],
+    ) -> crate::interpreter::dispatcher::BreakerHandle {
+        push_to(&mut breaker, readers);
+        std::sync::Arc::new(breaker)
     }
 
     /// The entries of the pipelines that read one breaker: a push reaches each.

@@ -110,10 +110,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/cycle_slot.rs", "shared cell of `Arc<T>`"),
     # `BreakerHandle`, the dispatcher's handle on a pipeline's breaker; see its type doc. The
     # driver calls the breaker through it, and what crosses it is a call, never a tile.
-    ("src/interpreter/dispatcher.rs", "shared cell of `dyn BreakingProducer`"),
     # A worker's handle on a `main` or tap sink's breaker, as `BreakerHandle` is on a chain's: the
     # workers call it, and what crosses it is a call, never a tile.
-    ("src/interpreter/dispatcher/workers.rs", "shared cell of `crate::interpreter::tile_operators::SinkBreaker`"),
     # A pipeline's queue: its unclaimed and in-flight packages and the region they partition, which
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
@@ -163,7 +161,6 @@ EXPECTED_EXCEPTIONS = [
     # The dispatcher tests' typed handle on a breaker they also pass to the driver. The file is
     # a `#[cfg(test)] mod` declared in `tile_operators/mod.rs`, which `_blank_test_items` does
     # not see.
-    ("src/interpreter/tile_operators/dispatcher_tests.rs", "shared cell of `T`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `bool`"),
     # The ordinary fan-out releases its slot lock before accessing the shared input producer.
     ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),

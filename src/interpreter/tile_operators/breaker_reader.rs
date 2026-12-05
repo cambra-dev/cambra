@@ -1,17 +1,10 @@
 use super::*;
 use crate::interpreter::dispatcher::BreakerHandle;
-use std::sync::PoisonError;
 
-/// Own one breaker subscription in a cell shared by its reader and the execution plan.
-/// The breaker retains only a weak reference to its cell.
+/// Share one subscription between its downstream reader and the execution plan.
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
     let tiling = producer.tiling().clone();
-    let handle: BreakerHandle = Arc::new(RwLock::new(producer));
-    handle
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .base_mut()
-        .breaker_handle = Some(Arc::downgrade(&handle));
+    let handle: BreakerHandle = Arc::new(producer);
     Box::new(BreakerReader {
         base: ProducerBase::unowned(BreakerReader::alloc_id(), &tiling),
         handle,
@@ -28,49 +21,29 @@ struct BreakerReader {
 impl TileProducer for BreakerReader {
     impl_producer_base!();
 
+    fn shared_breaker(&self) -> Option<&BreakerHandle> {
+        Some(&self.handle)
+    }
+
     fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.handle.get(guard)
     }
     fn get_impl(&self, guard: TileGuard) -> Tile {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(guard)
+        self.handle.get(guard)
     }
     fn release_impl(&self, guard: TileGuard) {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(guard);
+        self.handle.release(guard);
     }
     fn restates(&self) -> Restates {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .restates()
+        self.handle.restates()
     }
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        visit(
-            "breaker",
-            &*self.handle.read().unwrap_or_else(PoisonError::into_inner),
-        );
-    }
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit(
-            "breaker",
-            &mut *self.handle.write().unwrap_or_else(PoisonError::into_inner),
-        );
+        visit("breaker", &*self.handle);
     }
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
-        self.handle
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .inspect(opts)
+        self.handle.inspect(opts)
     }
 }
 
@@ -125,25 +98,15 @@ mod tests {
             &tiling,
         );
         let reader = share_breaker(producer);
-        let mut weak = None;
-        reader.visit_input_producers(&mut |_, producer| {
-            weak = producer.base().breaker_handle.clone()
-        });
-        let weak = weak.expect("the concrete breaker retains its weak handle");
-        let handle = weak.upgrade().expect("the reader owns its breaker");
-        handle
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let handle = reader
+            .shared_breaker()
+            .expect("a shared subscription")
+            .clone();
+        let weak = Arc::downgrade(&handle);
+        handle.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         assert_eq!(reader.get(tiling.universal_guard()), tile);
         reader.release(tiling.universal_guard());
-        assert!(
-            handle
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .final_guard()
-                .is_empty()
-        );
+        assert!(handle.final_guard().is_empty());
         drop(reader);
         assert!(
             weak.upgrade().is_some(),

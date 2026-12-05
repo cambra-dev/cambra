@@ -230,10 +230,6 @@ impl TileProducer for RecordWrapProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
     /// It keeps its input's keys above its level and computes the values beneath it.
     fn restates(&self) -> Restates {
         Restates::Above(self.level)
@@ -892,12 +888,6 @@ impl TileProducer for ZipProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        for (i, input) in self.inputs.iter_mut().enumerate() {
-            visit(&format!("_{i}"), &mut **input);
-        }
-    }
-
     /// It keeps its input's keys above its level and computes the values beneath it.
     fn restates(&self) -> Restates {
         Restates::Above(self.level)
@@ -1351,12 +1341,6 @@ impl TileProducer for MakeRecordProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        for (i, input) in self.inputs.iter_mut().enumerate() {
-            visit(&format!("{i}"), &mut **input);
-        }
-    }
-
     /// A record of values has no keys to project: the projection names each field's part, and
     /// each operand is pulled at its field's part. A guard naming keys is a consumer's bug.
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
@@ -1610,10 +1594,6 @@ impl TileProducer for SelectFieldProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
     }
 
     /// A stream of records keeps its keys under the field, so the input is pulled at the

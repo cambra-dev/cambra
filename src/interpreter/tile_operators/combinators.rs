@@ -416,10 +416,6 @@ impl TileProducer for ConverseProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
     /// The answer is cut to the projection at any level, so every level is restated: the
     /// standing levels name the input's keys, and the inverted level and those beneath it are cut
     /// from the groups.
@@ -660,10 +656,6 @@ impl TileProducer for MapDomainProducer {
         visit("input", &*self.input);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-    }
-
     /// It restates every level: the keys at and above the level it rewrites are its input's, and
     /// its output holds no level beneath that one.
     fn restates(&self) -> Restates {
@@ -883,10 +875,6 @@ impl TileProducer for UncurryProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
     }
 
     /// It restates every level: a standing level's keys are its input's, and a key at or beneath
@@ -1221,11 +1209,6 @@ impl TileProducer for FilterProducer {
         visit("predicate", &*self.predicate);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("input", &mut *self.input);
-        visit("predicate", &mut *self.predicate);
-    }
-
     /// The levels down to the masked one with a collection predicate, and every level with a
     /// function predicate. A collection predicate holds no level beneath the masked one, so it
     /// cannot be pulled at a projection there; a function predicate masks the outermost keys and
@@ -1529,10 +1512,6 @@ impl TileProducer for RestrictProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("predicate", &*self.predicate);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("predicate", &mut *self.predicate);
     }
 
     /// A restricted domain is the predicate's keys that pass, so the predicate is pulled at the
@@ -1955,11 +1934,6 @@ impl TileProducer for ProductProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("outer", &*self.outer);
         visit("inner", &*self.inner);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("outer", &mut *self.outer);
-        visit("inner", &mut *self.inner);
     }
 
     fn restates(&self) -> Restates {

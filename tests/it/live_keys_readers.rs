@@ -49,16 +49,16 @@ fn extract_final_keeps_the_highest_live_position() {
     let op = std::sync::Arc::new(ExtractFinal::without_default(std::sync::Arc::new(
         restricted,
     )));
-    let mut reader = op.clone().subscribe(
+    let reader = op.clone().subscribe(
         op.tiling().universal_guard(),
         Box::new(|| {}),
         &mut SubscribeContext::new(),
     );
     // The subscription reads a shared breaker, which consumes its source whole.
-    let mut consume_whole = || {
-        reader.visit_input_producers_mut(&mut |_, producer| {
+    let consume_whole = || {
+        reader.visit_chain_inputs(&mut |_, producer| {
             let extract = producer
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the reader's input is the extraction");
             let whole = extract.input_tiling(InputId::ONLY).universal_guard();
             extract.consume_impl(InputId::ONLY, whole);
@@ -89,13 +89,13 @@ fn extract_final_keeps_the_highest_live_position() {
 fn converse_holds_no_deleted_row() {
     let (src, restricted) = restricted_flags();
     let op = std::sync::Arc::new(Converse::new(std::sync::Arc::new(restricted)));
-    let mut producer = op.clone().subscribe(
+    let producer = op.clone().subscribe(
         op.tiling().universal_guard(),
         Box::new(|| {}),
         &mut SubscribeContext::new(),
     );
     let guard = producer.tiling().universal_guard();
-    cambra::interpreter::dispatcher::read_for_test(&mut *producer, guard);
+    cambra::interpreter::dispatcher::read_for_test(&*producer, guard);
     let value_two = Predicate::from_column_value(&Tile::from_uints(vec![2]));
     producer.release(TileGuard::Function(FunctionGuard::Domain(value_two)));
     assert_eq!(

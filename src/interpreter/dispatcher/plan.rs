@@ -23,7 +23,7 @@ use crate::interpreter::{BaseType, DataSink, DataSourceDomainExtentImpl, Extent}
 
 /// Run `program`'s pipelines through a dispatcher of `morsel_rows` on the calling thread.
 /// The breakers are the producers in the chains under its sinks' producers and its `main` output's that are pipeline
-/// breakers (`TileProducer::as_breaking_mut`), each store a reader slot reaches, and each sink's
+/// breakers (`TileProducer::as_breaking`), each store a reader slot reaches, and each sink's
 /// own and the `main` output's ([`SinkBreaker`]), whose pipeline no pipeline reads. A breaker's
 /// pipeline reads the pipelines of the nearest breakers beneath it, and the consumer at the
 /// breaker's input is placed in the pipeline: the [`Entry`] there for a breaker in a chain, the
@@ -428,13 +428,13 @@ fn run_targets(
             }
         };
         let under = {
-            let mut root = root.write().unwrap_or_else(PoisonError::into_inner);
-            let producer = root.as_mut().expect("a root holds the producer it pulls");
-            planner.pipelines_under(&mut **producer, "sink")
+            let root = root.read().unwrap_or_else(PoisonError::into_inner);
+            let producer = root.as_ref().expect("a root holds the producer it pulls");
+            planner.pipelines_under(&**producer, "sink", None)
         };
         let pipeline = planner.add(Located::Sink(at), format!("SinkBreaker#{at}"), None, under);
         sink_pipelines.push(pipeline);
-        sink_breakers.push(Arc::new(RwLock::new(breaker)));
+        sink_breakers.push(Arc::new(breaker));
     }
     planner.check_direct();
     if let Some(refused) = planner.refused.take() {
@@ -447,13 +447,9 @@ fn run_targets(
     {
         let local = PipelineId(planner.local[*pipeline]);
         match entry {
-            TargetEntry::Sink(consumer) => consumer.place(
-                local,
-                breaker
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .input_tiling(InputId::ONLY),
-            ),
+            TargetEntry::Sink(consumer) => {
+                consumer.place(local, breaker.input_tiling(InputId::ONLY))
+            }
             TargetEntry::Main(placement) => placement.set(Some(local)),
         }
     }
@@ -499,26 +495,18 @@ fn run_targets(
         }
     }
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| match &members.located[pipeline.0] {
-        Located::Sink(sink) => call(
-            &mut *sink_breakers[*sink]
-                .write()
-                .unwrap_or_else(PoisonError::into_inner),
-            InputId::ONLY,
-        ),
+        Located::Sink(sink) => call(&*sink_breakers[*sink], InputId::ONLY),
         Located::Store { store, input, .. } => {
-            let mut store = store.write();
+            let store = store.write();
             call(
                 store
-                    .as_breaking_mut()
+                    .as_breaking()
                     .expect("a planned store is a pipeline breaker"),
                 InputId(*input),
             )
         }
         Located::Scope { .. } => call(&mut *induction(scope_at(pipeline)), InputId::ONLY),
-        Located::Chain(handle) => call(
-            &mut *handle.write().unwrap_or_else(PoisonError::into_inner),
-            InputId::ONLY,
-        ),
+        Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
     // Induction request and step roles target the same store producer.
     let mut end_of = |pipeline: PipelineId| match &members.located[pipeline.0] {
@@ -645,10 +633,7 @@ fn run_targets(
         if let TargetEntry::Main(_) = entry {
             let local = planner.local[*pipeline];
             if reads_a_scope(&members.located, &members.reads, local) {
-                breaker
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reads_a_loop();
+                breaker.reads_a_loop();
             }
         }
     }
@@ -816,10 +801,7 @@ fn run_targets(
     if !live.is_empty() {
         for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
             if let TargetEntry::Main(_) = entry {
-                breaker
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .hand_each_package();
+                breaker.hand_each_package();
             }
         }
     }
@@ -880,8 +862,8 @@ fn run_targets(
     };
     order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach, &execution.steps());
     let workers = execution.worker_pool(&mut dispatcher, workers, |p| match &members.located[p] {
-        Located::Chain(handle) => Some(WorkerBreaker::Chain(handle.clone())),
-        Located::Sink(sink) => Some(WorkerBreaker::Sink(sink_breakers[*sink].clone())),
+        Located::Chain(handle) => Some(handle.clone()),
+        Located::Sink(sink) => Some(sink_breakers[*sink].clone()),
         _ => None,
     });
     if !live.is_empty() {
@@ -1147,10 +1129,7 @@ impl Execution {
     pub(super) fn reach(&self, pipeline: PipelineId, root: &mut Reach<'_>, call: &mut Call<'_>) {
         match &self.handlers[pipeline.0] {
             Handler::Root | Handler::Seed(..) => root(pipeline, call),
-            Handler::Body(handle) => call(
-                &mut *handle.write().unwrap_or_else(PoisonError::into_inner),
-                InputId::ONLY,
-            ),
+            Handler::Body(handle) => call(&**handle, InputId::ONLY),
             Handler::Request(scope) => scope.reach(call),
             Handler::Step(id) => self.request_scope(*id).reach(call),
         }
@@ -1210,15 +1189,7 @@ impl Execution {
         root: impl Fn(usize) -> Option<WorkerBreaker>,
     ) -> WorkerPool {
         let breaker = |handle: WorkerBreaker| {
-            let concurrent = match &handle {
-                WorkerBreaker::Chain(handle) => {
-                    let chain = handle.read().unwrap_or_else(PoisonError::into_inner);
-                    chain.as_producer().is_some() && consumes_at_once(&*chain)
-                }
-                WorkerBreaker::Sink(handle) => {
-                    consumes_at_once(&*handle.read().unwrap_or_else(PoisonError::into_inner))
-                }
-            };
+            let concurrent = consumes_at_once(&*handle);
             WorkerPipeline::Breaker(WorkerTarget { handle, concurrent })
         };
         let pipelines = self
@@ -1228,7 +1199,7 @@ impl Execution {
             .map(|(p, handler)| {
                 Some(match handler {
                     Handler::Root => breaker(root(p)?),
-                    Handler::Body(handle) => breaker(WorkerBreaker::Chain(handle.clone())),
+                    Handler::Body(handle) => breaker(handle.clone()),
                     Handler::Request(scope) => {
                         WorkerPipeline::Scope(ScopePipeline::Request(scope.clone()))
                     }
@@ -2297,8 +2268,8 @@ impl Planner {
         targets.add_sinks(program);
         let mut planner = Self::default();
         for (root, _, _) in &targets.0 {
-            let mut slot = root.write().unwrap();
-            planner.pipelines_under(&mut **slot.as_mut().unwrap(), "sink");
+            let slot = root.read().unwrap();
+            planner.pipelines_under(&**slot.as_ref().unwrap(), "sink", None);
         }
         let root = planner
             .scopes
@@ -2319,8 +2290,9 @@ impl Planner {
     /// the store.
     fn pipelines_under(
         &mut self,
-        producer: &mut dyn crate::interpreter::tile_operators::TileProducer,
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
         role: &str,
+        handle: Option<&BreakerHandle>,
     ) -> Beneath {
         if self.refused.is_some() || producer.recurrence_of().is_some() {
             return Beneath::default();
@@ -2336,15 +2308,11 @@ impl Planner {
                 ..Beneath::default()
             };
         }
-        let handle = producer
-            .base()
-            .breaker_handle
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        if let Some(pipeline) = self
-            .located
-            .iter()
-            .position(|at| matches!((at, &handle), (Located::Chain(seen), Some(handle)) if Arc::ptr_eq(seen, handle)))
+        if let Some(handle) = handle
+            && let Some(pipeline) = self
+                .located
+                .iter()
+                .position(|at| matches!(at, Located::Chain(seen) if Arc::ptr_eq(seen, handle)))
         {
             return Beneath {
                 pipelines: vec![(pipeline, true)],
@@ -2352,8 +2320,10 @@ impl Planner {
             };
         }
         let mut below = Beneath::default();
-        let inputs = visit_inputs_checked(producer, &mut |role, input| {
-            let under = self.pipelines_under(input, role);
+        let mut inputs = 0;
+        producer.visit_chain_inputs(&mut |role, input| {
+            inputs += 1;
+            let under = self.pipelines_under(input, role, producer.shared_breaker());
             below.read_once(under.pipelines);
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
@@ -2390,7 +2360,7 @@ impl Planner {
             (leaf, _) => (leaf, None),
         };
         below.live.extend(live);
-        let Some(_) = producer.as_breaking_mut() else {
+        let Some(_) = producer.as_breaking() else {
             below
                 .leaves
                 .extend(leaf.map(|consumer| (consumer, pushes_of(producer.tiling()))));
@@ -2399,12 +2369,12 @@ impl Planner {
             }
             return below;
         };
-        let within = self.scope_of(&*producer);
+        let within = self.scope_of(producer);
         let name = producer.name();
         let placement =
             placement.unwrap_or_else(|| panic!("{name} is placed in a pipeline by its entry"));
         let pipeline = self.add(
-            Located::Chain(handle.expect("a subscribed breaker owns a handle")),
+            Located::Chain(handle.expect("a subscribed breaker has a reader").clone()),
             name,
             within,
             below,
@@ -2471,7 +2441,7 @@ impl Planner {
             return Vec::new();
         }
         let cell = read.store.clone();
-        let mut store = cell.write();
+        let store = cell.write();
         let name = store.name();
         assert!(
             within.is_none(),
@@ -2479,7 +2449,7 @@ impl Planner {
              in rounds, sits inside one"
         );
         let breaker = store
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap_or_else(|| panic!("{name} is a pipeline breaker"));
         let inputs = breaker.inputs();
         // What each input holds beneath the store's cycle. A store with seeds reads them as its
@@ -2488,21 +2458,18 @@ impl Planner {
         let mut writers = Vec::new();
         let mut seeds = Beneath::default();
         let mut seeded = false;
-        visit_inputs_checked(
-            &mut *store,
-            &mut |role, producer| match role.starts_with("seed") {
-                true => {
-                    let under = self.pipelines_under(producer, role);
-                    seeds.read_once(under.pipelines);
-                    seeds.live.extend(under.live);
-                    seeded = true;
-                }
-                false => writers.push(self.beneath_cycle(producer, read.fan)),
-            },
-        );
+        store.visit_chain_inputs(&mut |role, producer| match role.starts_with("seed") {
+            true => {
+                let under = self.pipelines_under(producer, role, None);
+                seeds.read_once(under.pipelines);
+                seeds.live.extend(under.live);
+                seeded = true;
+            }
+            false => writers.push(self.beneath_cycle(producer, read.fan)),
+        });
         let mut writer_scopes = Vec::new();
         let mut writer = 0;
-        visit_inputs_checked(&mut *store, &mut |role, producer| {
+        store.visit_chain_inputs(&mut |role, producer| {
             if role.starts_with("seed") {
                 return;
             }
@@ -2515,7 +2482,7 @@ impl Planner {
                 count: 0,
             });
             self.walking.push(scope);
-            let body = self.pipelines_under(producer, role);
+            let body = self.pipelines_under(producer, role, None);
             self.walking.pop();
             writers[writer].pipelines = body.pipelines;
             writer_scopes.push(scope);
@@ -2539,7 +2506,7 @@ impl Planner {
             return Vec::new();
         }
         let breaker = store
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap_or_else(|| panic!("{name} is a pipeline breaker"));
         let placements: Vec<Vec<Placement>> = (0..inputs)
             .map(|input| {
@@ -2616,9 +2583,9 @@ impl Planner {
         self.walking.push(scope);
         let mut below = Beneath::default();
         let name = {
-            let mut store = read.store.write();
-            visit_inputs_checked(&mut *store, &mut |role, input| {
-                below.read_once(self.pipelines_under(input, role).pipelines);
+            let store = read.store.write();
+            store.visit_chain_inputs(&mut |role, input| {
+                below.read_once(self.pipelines_under(input, role, None).pipelines);
             });
             store.name()
         };
@@ -2641,7 +2608,7 @@ impl Planner {
         let seeds = read
             .store
             .write()
-            .as_breaking_mut()
+            .as_breaking()
             .map(|store| store.seed_placements())
             .unwrap_or_default();
         for placement in &seeds {
@@ -2660,11 +2627,11 @@ impl Planner {
     /// Where another store's fan-out is read inside the cycle.
     fn beneath_cycle(
         &mut self,
-        producer: &mut dyn crate::interpreter::tile_operators::TileProducer,
+        producer: &dyn crate::interpreter::tile_operators::TileProducer,
         fan: usize,
     ) -> Beneath {
         if !reaches_recurrence(producer, fan) {
-            return self.pipelines_under(producer, "input");
+            return self.pipelines_under(producer, "input", None);
         }
         self.remember_inherited(producer);
         if producer.store_read().is_some() {
@@ -2676,7 +2643,7 @@ impl Planner {
             return Beneath::default();
         }
         let mut below = Beneath::default();
-        visit_inputs_checked(producer, &mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             let under = self.beneath_cycle(input, fan);
             below.read_once(under.pipelines);
             below.live.extend(under.live);
@@ -3177,51 +3144,6 @@ impl Drop for ClearsPlacements<'_> {
             placement.set(None);
         }
     }
-}
-
-/// Visit `producer`'s inputs mutably, and answer how many it has. The planner finds the pipelines
-/// beneath a producer by walking its inputs mutably, and reads the role each input has there, so
-/// this checks that `visit_input_producers_mut` visits what `visit_input_producers` lists: the
-/// same producers, by address, in the same order and under the same roles.
-///
-/// # Panics
-///
-/// Where the two walks differ, naming the first input at which they do.
-pub(super) fn visit_inputs_checked(
-    producer: &mut dyn crate::interpreter::tile_operators::TileProducer,
-    visit: &mut dyn FnMut(&str, &mut dyn crate::interpreter::tile_operators::TileProducer),
-) -> usize {
-    fn address(input: &dyn crate::interpreter::tile_operators::TileProducer) -> usize {
-        std::ptr::from_ref(input).cast::<()>() as usize
-    }
-    let mut listed = Vec::new();
-    producer.visit_input_producers(&mut |role, input| {
-        listed.push((role.to_owned(), address(input)));
-    });
-    // The producer is borrowed mutably while it walks, so its name is read before.
-    let name = producer.name();
-    let mut at = 0;
-    producer.visit_input_producers_mut(&mut |role, input| {
-        let expected = listed.get(at);
-        if !expected.is_some_and(|(listed, address_listed)| {
-            listed == role && *address_listed == address(&*input)
-        }) {
-            panic!(
-                "{name} visits {} under `{role}` mutably as its input {at}, where it lists {:?}",
-                input.name(),
-                expected.map(|(role, _)| role)
-            );
-        }
-        at += 1;
-        visit(role, input);
-    });
-    assert_eq!(
-        at,
-        listed.len(),
-        "{name} visits {at} inputs mutably and lists {}",
-        listed.len()
-    );
-    at
 }
 
 /// Per live range of a transaction store, in order, the tags of a concatenation's arms its
@@ -3829,8 +3751,13 @@ mod tests {
     }
 
     fn two_writer_run() -> (StoreCell, transaction_scope::TransactionRun) {
+        plan_two_writers(&two_writer_fan())
+    }
+
+    fn plan_two_writers(
+        fan: &crate::interpreter::tile_operators::FanOut,
+    ) -> (StoreCell, transaction_scope::TransactionRun) {
         use crate::interpreter::tile_operators::StoreRead;
-        let fan = two_writer_fan();
         let mut planner = Planner::default();
         planner.store_pipeline(StoreRead {
             fan: fan.id(),
@@ -3870,30 +3797,31 @@ mod tests {
         let tile = Tile::Scalar(ColumnValue::Ints(vec![42]));
         let (input, _, _) = ProjectionSpy::new(tile.clone(), tiling.clone());
         let mut memo = MemoProducer::over(Box::new(input), &tiling);
-        memo.base_mut().downstream = Some(Arc::new(Entry::new(sink, tiling.clone())));
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, received) = mpsc::channel();
-        let output = Arc::new(RwLock::new(SinkBreaker::new(
+        let output = Arc::new(SinkBreaker::new(
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(SendTile(sent)),
-        )));
+        ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![source.0]], 1);
         let execution = Execution::new(&[None, None], &mut dispatcher);
         let workers = execution.worker_pool(&mut dispatcher, dop, |id| {
             Some(if id == source.0 {
-                WorkerBreaker::Chain(chain.clone())
+                chain.clone()
             } else {
-                WorkerBreaker::Sink(output.clone())
+                output.clone()
             })
         });
         let mut reach = |id: PipelineId, call: &mut Call<'_>| {
             if id == source {
-                call(&mut *chain.write().unwrap(), InputId::ONLY);
+                call(&*chain, InputId::ONLY);
             } else {
                 assert_eq!(id, sink);
-                call(&mut *output.write().unwrap(), InputId::ONLY);
+                call(&*output, InputId::ONLY);
             }
         };
         // An exhausted input brings no new regions and closes on the first poll.
@@ -4039,7 +3967,7 @@ mod tests {
         let store = fan.store().unwrap();
         let input = InputId::ONLY;
         let guard = {
-            let mut txn = transaction_scope::transaction(&store);
+            let txn = transaction_scope::transaction(&store);
             assert!(txn.writer_of(input).is_none());
             txn.begin_run();
             txn.input_tiling(input).universal_guard()
@@ -4073,6 +4001,31 @@ mod tests {
                 .input_released(input)
                 .is_universal()
         );
+    }
+
+    #[test]
+    fn writer_admission_leaves_a_ready_seed_for_its_package() {
+        let fan = two_writer_fan();
+        let (store, run) = plan_two_writers(&fan);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let mut execution = Execution::new(&[None], &mut dispatcher);
+        let mut runs = ScopeRuns::new();
+        runs.install_transaction(&store, 0, run.writers.into_iter().next().unwrap());
+        execution.attach_transaction(&store, 0, PipelineId(0), &mut dispatcher);
+
+        let mut txn = transaction_scope::transaction(&store);
+        let seed = InputId::ONLY;
+        txn.begin_run();
+        assert!(txn.writer_of(seed).is_none());
+        let request = txn.input_tiling(txn.writer_input(0)).universal_guard();
+        txn.writer_body(0).offer(&request);
+        assert!(txn.writer_body(0).has_offers(&dispatcher));
+        assert!(!txn.queue_requests(&dispatcher, 0));
+        assert!(txn.input_released(seed).is_empty());
+
+        in_a_run(|| txn.consume_impl(seed, txn.input_tiling(seed).universal_guard()));
+        assert!(txn.input_released(seed).is_universal());
+        assert!(txn.queue_requests(&dispatcher, 0));
     }
 
     #[test]
@@ -4172,11 +4125,17 @@ mod tests {
         let (release, released) = mpsc::channel();
         thread::scope(|threads| {
             threads.spawn(move || {
-                let _reader = member.read().unwrap();
-                locked.send(()).unwrap();
-                released
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("settlement waited for the busy member");
+                let mut entered = false;
+                member.visit_input_producers(&mut |_, _| {
+                    if !entered {
+                        entered = true;
+                        locked.send(()).unwrap();
+                        released
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("settlement waited for the reader");
+                    }
+                });
+                assert!(entered, "the body member has an input");
             });
             ready.recv().unwrap();
             steps.wake(&dispatcher, pipeline);

@@ -6734,7 +6734,7 @@ mod variant_ctor_tests {
             op.clone()
                 .clone()
                 .subscribe(op.tiling().universal_guard(), Box::new(|| {}), &mut cx);
-        crate::interpreter::tile_operators::test_helpers::consume_breakers(&mut *producer);
+        crate::interpreter::tile_operators::test_helpers::consume_breakers(&*producer);
         producer.read_in_pipeline(producer.tiling().universal_guard())
     }
 

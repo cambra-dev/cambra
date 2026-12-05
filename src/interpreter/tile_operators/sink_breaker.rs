@@ -109,9 +109,9 @@ impl SinkBreaker {
     /// Have a `main` output hand each package's answer as it consumes it, and at its finish the
     /// answer that states it complete: a run over a live source finishes it only once every
     /// source yields everything.
-    pub(crate) fn hand_each_package(&mut self) {
+    pub(crate) fn hand_each_package(&self) {
         if let Hands::Main { each_package, .. } =
-            self.hands.get_mut().unwrap_or_else(PoisonError::into_inner)
+            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *each_package = true;
         }
@@ -120,18 +120,12 @@ impl SinkBreaker {
     /// Record that this `main` output reads a loop's scope: the pull at its finish reads, through
     /// that scope's store, rows the loop's rounds have written. Each is final as it
     /// is written, and the producer states it complete.
-    pub(crate) fn reads_a_loop(&mut self) {
+    pub(crate) fn reads_a_loop(&self) {
         if let Hands::Main { loop_beneath, .. } =
-            self.hands.get_mut().unwrap_or_else(PoisonError::into_inner)
+            &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         {
             *loop_beneath = true;
         }
-    }
-
-    fn input(
-        producer: &ProducerSlot,
-    ) -> std::sync::RwLockWriteGuard<'_, Option<Box<dyn TileProducer>>> {
-        producer.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn reading(
@@ -159,19 +153,19 @@ impl Breaker for SinkBreaker {
         producer.release(release);
     }
 
-    fn finish(&mut self, _input: InputId, _: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, _: &mut Pushes<'_>) {
         let Hands::Main {
             each_package,
             answer,
             handed_terminal,
             loop_beneath,
-        } = self.hands.get_mut().unwrap_or_else(PoisonError::into_inner)
+        } = &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         else {
             return;
         };
-        let mut slot = Self::input(&self.producer);
-        let producer = slot.as_mut().expect("a sink has subscribed its producer");
-        let rest = crate::interpreter::sinks::pull_at_finish(&mut **producer);
+        let slot = Self::reading(&self.producer);
+        let producer = slot.as_ref().expect("a sink has subscribed its producer");
+        let rest = crate::interpreter::sinks::pull_at_finish(&**producer);
         producer.release(rest.to_guard());
         let rest = live_rows(rest);
         // The packages consumed all the producer holds, so the pull adds no key, except the rows
@@ -263,7 +257,7 @@ mod tests {
     /// released at what the answer states.
     #[test]
     fn a_package_reaches_the_sink_and_releases_what_it_answered() {
-        let (mut breaker, sink) = sink_over(Tile::Scalar(ColumnValue::Ints(vec![3])));
+        let (breaker, sink) = sink_over(Tile::Scalar(ColumnValue::Ints(vec![3])));
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
@@ -288,7 +282,7 @@ mod tests {
         let (spy, _, _) = ProjectionSpy::new(tile, tiling);
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Counting::default());
-        let mut breaker = SinkBreaker::new(producer, sink.clone());
+        let breaker = SinkBreaker::new(producer, sink.clone());
         let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
         let domain = |keys: Predicate| TileGuard::Function(FunctionGuard::Domain(keys));
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
@@ -308,7 +302,7 @@ mod tests {
     #[test]
     fn an_answer_stating_nothing_releases_nothing() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let (mut breaker, sink) = sink_over(tiling.empty_tile());
+        let (breaker, sink) = sink_over(tiling.empty_tile());
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
@@ -338,7 +332,7 @@ mod tests {
             tiling.clone(),
         )))));
         let sink = Arc::new(Recording::default());
-        let mut breaker = SinkBreaker::new(producer, sink.clone());
+        let breaker = SinkBreaker::new(producer, sink.clone());
         breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let handed = sink.0.lock().expect("no hand-off panics");
         let [
@@ -412,7 +406,7 @@ mod tests {
     /// Consume key 0, then keys 2 and 3 once the producer states everything complete, and
     /// finish: what the sink was handed, as each answer's keys and whether it is terminal.
     fn handed(
-        mut breaker: SinkBreaker,
+        breaker: SinkBreaker,
         sink: &Recording,
         script: &RwLock<Tile>,
     ) -> Vec<(Vec<i64>, bool)> {
@@ -455,7 +449,7 @@ mod tests {
     /// then at its finish the answer that states it complete, since none before was terminal.
     #[test]
     fn a_main_output_handing_each_package_hands_its_answers_as_it_consumes_them() {
-        let (mut breaker, sink, script) = main_over();
+        let (breaker, sink, script) = main_over();
         breaker.hand_each_package();
         assert_eq!(
             handed(breaker, &sink, &script),

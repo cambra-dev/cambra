@@ -995,7 +995,7 @@ impl Breaker for InductionStoreProducer {
         true
     }
 
-    fn begin_run(&mut self) {
+    fn begin_run(&self) {
         let mut state_guard = self
             .state
             .lock()
@@ -1034,7 +1034,7 @@ impl Breaker for InductionStoreProducer {
 
     /// A planned run finishes after its body and step pipelines, so it only checks terminality
     /// and pushes. An unplanned breaker finishes through [`finish_store`].
-    fn finish(&mut self, _input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         if self.run.is_some() {
             assert!(
                 self.final_guard().is_universal(),
@@ -1247,11 +1247,8 @@ impl CommitProducer {
         if let Some(run) = &self.run {
             // A peer can own the fan-out while it reads the driver. During execution
             // the plan already holds the driver, whose source remains accessible.
-            let driver = run
-                .writer_driver(writer)
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return drive_source(&*driver, &mut visit)
+            let driver = run.writer_driver(writer);
+            return drive_source(&**driver, &mut visit)
                 .expect("a planned transaction driver has a source");
         }
         drive_source(&*state.writer_producers[writer], &mut visit)
@@ -1317,14 +1314,14 @@ impl Breaker for CommitProducer {
         true
     }
 
-    fn begin_run(&mut self) {
+    fn begin_run(&self) {
         let mut state_guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        self.pushed_closed.clear();
+        state.pushed_closed.clear();
         state.breaker.last_finishes = 0;
         if state.breaker.snapshot.is_none() && state.seed_producers.is_empty() {
             assert!(self.open_store(state), "constant seeds open without input");
@@ -1362,28 +1359,18 @@ impl Breaker for CommitProducer {
     /// which it does at the commit. For the seed input, all of it once the store has opened, and
     /// nothing before.
     fn input_released(&self, input: InputId) -> TileGuard {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        match self.writer_of(input) {
-            Some(writer) => {
-                self.writer_source(state, writer, |source| source.obsolete_guard().clone())
-            }
-            None => match state.engine.is_some() {
-                true => seed_input_tiling().universal_guard(),
-                false => seed_input_tiling().empty_guard(),
-            },
-        }
+        self.input_released_in_state(&state, input)
     }
 
     /// The writer's drive, and every producer between it and the range over `source`, read the
     /// source again ([`read_again_toward`]): the drive decodes its source only once told it gained
     /// items.
     fn read_source_again(
-        &mut self,
+        &self,
         source: &std::sync::Arc<
             std::sync::RwLock<dyn crate::interpreter::DataSourceDomainExtentImpl>,
         >,
@@ -1408,7 +1395,7 @@ impl Breaker for CommitProducer {
     }
 
     /// As [`finish_store`].
-    fn finish(&mut self, input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    fn finish(&self, input: InputId, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         let mut state_guard = self
             .state
             .lock()
@@ -1549,12 +1536,13 @@ impl BreakingProducer for CommitProducer {
 impl CommitProducer {
     /// A key can close without a commit. Its change stream gains the rest of the clock as
     /// decided absence, while a final-value reader widens that notification to its scalar.
-    pub(crate) fn push_store(&mut self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+    pub(crate) fn push_store(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         pushes.push_final(self);
-        let state = self
+        let mut guard = self
             .state
-            .get_mut()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *guard;
         let breaker = &state.breaker;
         let Some(Tile::Store {
             closures, frontier, ..
@@ -1566,7 +1554,7 @@ impl CommitProducer {
         // through push_final, while an individual key closes only its own readers.
         let end = closures.at(0);
         let closed_keys = &end.closed_keys;
-        if end.terminal || closed_keys.len() == self.pushed_closed.len() {
+        if end.terminal || closed_keys.len() == state.pushed_closed.len() {
             return;
         }
         let tail = Projection::admitting(Predicate::True.minus(&running_frontier(frontier)));
@@ -1577,12 +1565,12 @@ impl CommitProducer {
         for reader in cycle.readers() {
             if let Some(key) = reader.as_ref().completion_key()
                 && closed_keys.contains(key)
-                && !self.pushed_closed.contains(key)
+                && !state.pushed_closed.contains(key)
             {
                 pushes.push_to(reader, tail.clone());
             }
         }
-        self.pushed_closed.clone_from(closed_keys);
+        state.pushed_closed.clone_from(closed_keys);
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2562,8 +2550,8 @@ impl TileOperator for CommitOperator {
             seed_placements,
             writer_placements: placements.clone(),
             writer_write_keys: self.writer_write_keys.clone(),
-            pushed_closed: Vec::new(),
             state: std::sync::Mutex::new(CommitState {
+                pushed_closed: Vec::new(),
                 stale: vec![None; n],
                 writer_producers,
                 consumed: vec![0; n],
@@ -2594,12 +2582,12 @@ pub struct CommitProducer {
     /// aligned with [`Self::writer_terminal`]. The two together give per-key
     /// closure: a key is closed once every writer listing it is terminal.
     writer_write_keys: Vec<Vec<Value>>,
-    /// Keys whose completion has already been pushed in this run.
-    pushed_closed: Vec<Value>,
     state: std::sync::Mutex<CommitState>,
     pub(crate) run: Option<crate::interpreter::dispatcher::transaction_scope::TransactionRun>,
 }
 struct CommitState {
+    /// Keys whose completion has already been pushed in this run.
+    pushed_closed: Vec<Value>,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, the item of the last decision the store attempted for it, where that decision
     /// went stale. The writer's drive holds one item in flight until its decision commits, so a
@@ -2658,7 +2646,7 @@ impl CommitProducer {
         let source = self.writer_source(state, writer, |source| {
             std::ptr::from_ref(source).cast::<()>()
         });
-        read_again_toward(&mut *state.writer_producers[writer], &|producer| {
+        read_again_toward(&*state.writer_producers[writer], &|producer| {
             (std::ptr::from_ref(producer).cast::<()>() == source).then_some(true)
         });
     }
@@ -2759,18 +2747,11 @@ impl TileProducer for CommitProducer {
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        for writer in &state.writer_producers {
-            visit("writer", &**writer);
-        }
-        for (key, seed) in &state.seed_producers {
-            visit(&format!("seed {key}"), &**seed);
-        }
+        self.visit_inputs_in_state(&state, visit);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -2802,21 +2783,7 @@ impl TileProducer for CommitProducer {
         state.breaker.offer()
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        for writer in &mut state.writer_producers {
-            visit("writer", &mut **writer);
-        }
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
-        }
-    }
-
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -2882,30 +2849,27 @@ impl TileProducer for CommitProducer {
     }
 }
 impl CommitProducer {
-    fn visit_input_producers_mut_in_state(
+    fn visit_inputs_in_state(
         &self,
-        state: &mut CommitState,
-        visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
+        state: &CommitState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
-        for writer in &mut state.writer_producers {
-            visit("writer", &mut **writer);
+        for writer in &state.writer_producers {
+            visit("writer", &**writer);
         }
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
+        for (key, seed) in &state.seed_producers {
+            visit(&format!("seed {key}"), &**seed);
         }
     }
 }
 
 impl CommitProducer {
-    /// Open the store once every seed key's value is final ([`open_store`](Self::open_store)), and
-    /// answer whether it is open. Before it opens the store has no tick 0 and no frontier, so a
-    /// writer has nothing to build an attempt against.
-    pub(crate) fn open_if_ready(&self) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.open_store(&mut state)
+    pub(crate) fn is_open(&mut self) -> bool {
+        self.state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .is_some()
     }
 
     fn open_store(&self, state: &mut CommitState) -> bool {
@@ -3986,28 +3950,11 @@ impl TileProducer for InductionStoreProducer {
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
-        let mut state_guard = self
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        visit("body", &*state.body_producer);
-        for (key, seed) in &state.seed_producers {
-            visit(&format!("seed {key}"), &**seed);
-        }
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("body", &mut *state.body_producer);
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
-        }
+        self.visit_inputs_in_state(&state, visit);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -4045,7 +3992,7 @@ impl TileProducer for InductionStoreProducer {
         tile
     }
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -4134,14 +4081,14 @@ impl TileProducer for InductionStoreProducer {
     }
 }
 impl InductionStoreProducer {
-    fn visit_input_producers_mut_in_state(
+    fn visit_inputs_in_state(
         &self,
-        state: &mut InductionState,
-        visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
+        state: &InductionState,
+        visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
-        visit("body", &mut *state.body_producer);
-        for (key, seed) in &mut state.seed_producers {
-            visit(&format!("seed {key}"), &mut **seed);
+        visit("body", &*state.body_producer);
+        for (key, seed) in &state.seed_producers {
+            visit(&format!("seed {key}"), &**seed);
         }
     }
 }
@@ -4304,10 +4251,6 @@ struct StoreValueStreamProducer {
 impl TileProducer for StoreValueStreamProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     fn base(&self) -> &ProducerBase {
@@ -4534,10 +4477,6 @@ impl TileProducer for StoreFinalReadProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     fn base(&self) -> &ProducerBase {
@@ -4961,10 +4900,6 @@ impl StoreDenseReadProducer {
 impl TileProducer for StoreDenseReadProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("store", &*self.store_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        visit("store", &mut *self.store_producer);
     }
 
     impl_producer_base!();
@@ -6239,24 +6174,8 @@ impl TileProducer for InductionDriverProducer {
         }
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("source", &mut *state.source_producer);
-        if let Some(nested) = &mut state.nested {
-            visit("pairs", &mut *nested.pairs);
-            for reseed in &mut nested.reseeds {
-                visit("reseed", &mut **reseed);
-            }
-        }
-    }
-
     /// The drive reads its source again at its next step; it reads its other inputs at every one.
-    fn read_again(&mut self, input: &str) {
+    fn read_again(&self, input: &str) {
         let mut state_guard = self
             .state
             .lock()
@@ -6278,7 +6197,7 @@ impl TileProducer for InductionDriverProducer {
         ProducerStateInfo::holding(state.window.held_values())
     }
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -7307,7 +7226,7 @@ impl TransactDriverProducer {
 impl TileProducer for TransactDriverProducer {
     impl_producer_base!();
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -7334,18 +7253,8 @@ impl TileProducer for TransactDriverProducer {
         visit("source", &*state.source_producer);
     }
 
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("source", &mut *state.source_producer);
-    }
-
     /// The drive reads its source again at its next pull; it reads its store at every one.
-    fn read_again(&mut self, input: &str) {
+    fn read_again(&self, input: &str) {
         let mut state_guard = self
             .state
             .lock()
@@ -8469,7 +8378,7 @@ impl TransactWriterProducer {
 impl TileProducer for TransactWriterProducer {
     impl_producer_base!();
 
-    fn as_breaking_mut(&mut self) -> Option<&mut dyn BreakingProducer> {
+    fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
 
@@ -8483,17 +8392,6 @@ impl TileProducer for TransactWriterProducer {
         visit("store", &*state.store_producer);
         visit("body", &*state.body_producer);
         visit("driver", &*state.driver_producer);
-    }
-
-    fn visit_input_producers_mut(&mut self, visit: &mut dyn FnMut(&str, &mut dyn TileProducer)) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        visit("store", &mut *state.store_producer);
-        visit("body", &mut *state.body_producer);
-        visit("driver", &mut *state.driver_producer);
     }
 
     fn state_info(&self) -> ProducerStateInfo {
@@ -8636,7 +8534,7 @@ impl InductionStoreProducer {
         state: &mut InductionState,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
     ) {
-        self.visit_input_producers_mut_in_state(state, &mut |_, input| {
+        self.visit_inputs_in_state(state, &mut |_, input| {
             read_again_toward(input, target);
         });
     }
@@ -8655,7 +8553,7 @@ impl CommitProducer {
         state: &mut CommitState,
         target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
     ) {
-        self.visit_input_producers_mut_in_state(state, &mut |_, input| {
+        self.visit_inputs_in_state(state, &mut |_, input| {
             read_again_toward(input, target);
         });
     }
@@ -8752,9 +8650,9 @@ mod tests {
 
     fn consume_input(fan: &Arc<FanOut>, input: usize, guard: TileGuard) {
         let cell = fan.store().expect("the store is subscribed");
-        let mut store = cell.write();
+        let store = cell.write();
         store
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap()
             .consume_in_pipeline(InputId(input), guard);
     }
@@ -8762,7 +8660,7 @@ mod tests {
     /// Consume the breaker `reader` shares at the whole of its input, as the pipeline feeding it
     /// does, then read it: a breaker read inside a run answers from what it has consumed.
     fn consume_and_read(reader: &mut Box<dyn TileProducer>) -> Tile {
-        consume_shared(&mut **reader, &mut |_| {});
+        consume_shared(&**reader, &mut |_| {});
         reader.get(reader.tiling().universal_guard())
     }
 
@@ -8770,8 +8668,8 @@ mod tests {
     /// enclosing parameter and over each reseed, each a breaker of a pipeline of its own, then
     /// the drive. Read it after.
     fn consume_nested_drive_and_read(reader: &mut Box<dyn TileProducer>) -> Tile {
-        consume_shared(&mut **reader, &mut |drive| {
-            drive.visit_input_producers_mut(&mut |role, input| {
+        consume_shared(&**reader, &mut |drive| {
+            drive.visit_chain_inputs(&mut |role, input| {
                 if role == "pairs" || role == "reseed" {
                     consume_shared(input, &mut |_| {});
                 }
@@ -8782,13 +8680,13 @@ mod tests {
 
     /// Consume the breaker `reader` shares at the whole of its input, after `first` has run on
     /// the breaker.
-    fn consume_shared(reader: &mut dyn TileProducer, first: &mut dyn FnMut(&mut dyn TileProducer)) {
+    fn consume_shared(reader: &dyn TileProducer, first: &mut dyn FnMut(&dyn TileProducer)) {
         let mut reached = false;
-        reader.visit_input_producers_mut(&mut |role, breaker| {
+        reader.visit_chain_inputs(&mut |role, breaker| {
             assert_eq!(role, "breaker", "the reader shares a breaker");
-            first(&mut *breaker);
+            first(breaker);
             let breaker = breaker
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("a shared breaker breaks a pipeline");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
@@ -8811,7 +8709,7 @@ mod tests {
             .store()
             .expect("the store is subscribed")
             .write()
-            .as_breaking_mut()
+            .as_breaking()
             .unwrap()
             .input_tiling(InputId::ONLY)
             .empty_guard();
@@ -8821,10 +8719,7 @@ mod tests {
             let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(
                 position,
             ))));
-            drive
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .consume_in_pipeline(InputId::ONLY, guard.clone());
+            drive.consume_in_pipeline(InputId::ONLY, guard.clone());
             consume_input(fan, 0, guard);
         }
     }
@@ -9595,12 +9490,6 @@ mod tests {
     impl TileProducer for AddIfBodyProducer {
         fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
             visit("input", &*self.input);
-        }
-        fn visit_input_producers_mut(
-            &mut self,
-            visit: &mut dyn FnMut(&str, &mut dyn TileProducer),
-        ) {
-            visit("input", &mut *self.input);
         }
 
         impl_producer_base!();
@@ -10941,9 +10830,9 @@ mod tests {
         let mut producer = drive
             .clone()
             .subscribe(guard.clone(), Box::new(|| {}), &mut cx);
-        producer.visit_input_producers_mut(&mut |_, input| {
+        producer.visit_chain_inputs(&mut |_, input| {
             let breaker = input
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the canonical transaction driver");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
@@ -11014,19 +10903,19 @@ mod tests {
 
     /// Have `driver` read its inputs and advance, and answer what it emits.
     fn advance_drive(driver: &mut Box<dyn TileProducer>) -> Tile {
-        advance_drive_in_place(&mut **driver)
+        advance_drive_in_place(&**driver)
     }
 
     /// [`advance_drive`] of a drive reached through the producers above it.
-    fn advance_drive_in_place(driver: &mut dyn TileProducer) -> Tile {
-        driver.visit_input_producers_mut(&mut |_, producer| {
+    fn advance_drive_in_place(driver: &dyn TileProducer) -> Tile {
+        driver.visit_chain_inputs(&mut |_, producer| {
             let breaker = producer
-                .as_breaking_mut()
+                .as_breaking()
                 .expect("the canonical transaction driver");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
         });
-        driver.read_in_pipeline(driver.tiling().universal_guard())
+        crate::interpreter::dispatcher::read_for_test(driver, driver.tiling().universal_guard())
     }
 
     /// An item whose decision goes stale at every frontier is emitted again at each, and the
@@ -11094,12 +10983,12 @@ mod tests {
     /// Run `at` on the drive that `writer` reads through its driver slot.
     fn drive_under_writer(
         writer: &mut Box<dyn TileProducer>,
-        at: &mut dyn FnMut(&mut dyn TileProducer),
+        at: &mut dyn FnMut(&dyn TileProducer),
     ) {
-        writer.visit_input_producers_mut(&mut |_, breaker| {
-            breaker.visit_input_producers_mut(&mut |name, slot| {
+        writer.visit_chain_inputs(&mut |_, breaker| {
+            breaker.visit_chain_inputs(&mut |name, slot| {
                 if name == "driver" {
-                    slot.visit_input_producers_mut(&mut |_, drive| at(drive));
+                    slot.visit_chain_inputs(&mut |_, drive| at(drive));
                 }
             });
         });
@@ -11163,14 +11052,17 @@ mod tests {
                 newest = newest_body_position(&advance_drive_in_place(drive));
             });
             assert_eq!(newest, Some(pos(retry)), "the drive retries the item");
-            writer.visit_input_producers_mut(&mut |_, breaker| {
-                let breaker = breaker.as_breaking_mut().expect("the writer is a breaker");
+            writer.visit_chain_inputs(&mut |_, breaker| {
+                let breaker = breaker.as_breaking().expect("the writer is a breaker");
                 let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
                 breaker.consume_in_pipeline(InputId::ONLY, whole);
             });
             let mut live = Vec::new();
             drive_under_writer(&mut writer, &mut |drive| {
-                live = domain_positions(&drive.read_in_pipeline(drive.tiling().universal_guard()));
+                live = domain_positions(&crate::interpreter::dispatcher::read_for_test(
+                    drive,
+                    drive.tiling().universal_guard(),
+                ));
             });
             assert_eq!(
                 live,
@@ -11227,8 +11119,8 @@ mod tests {
             Some(pos(0)),
             "the drive emits the item's first attempt"
         );
-        writer.visit_input_producers_mut(&mut |_, breaker| {
-            let breaker = breaker.as_breaking_mut().expect("the writer is a breaker");
+        writer.visit_chain_inputs(&mut |_, breaker| {
+            let breaker = breaker.as_breaking().expect("the writer is a breaker");
             let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
             breaker.consume_in_pipeline(InputId::ONLY, whole);
         });
@@ -13269,7 +13161,11 @@ mod tests {
             let store = producer
                 .as_transaction_store_mut()
                 .expect("a transaction store");
-            [store.open_if_ready(), store.open_if_ready()]
+            let mut state = store
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            [store.open_store(&mut state), store.open_store(&mut state)]
         };
         assert_eq!(
             opens(seed(Predicate::True, KeysFollow::Follows)),
