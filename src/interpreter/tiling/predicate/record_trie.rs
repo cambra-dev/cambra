@@ -867,8 +867,8 @@ impl RecordTrie {
                 .map_or(Predicate::False, |root| Self { root, ..index }.finish());
         }
         // A general region can admit values outside the materialized dictionary.
-        let left = left.expanded_record();
-        let right = right.expanded_record();
+        let left = left.structural_region();
+        let right = right.structural_region();
         match op {
             Op::Join => left.union(&right),
             Op::Meet => left.intersect(&right),
@@ -1117,7 +1117,7 @@ mod tests {
         let remaining = joined.minus(&a);
         let complement = Predicate::True.minus(&a);
         let binary_union = a.union(&b);
-        let expanded = joined.expanded_record();
+        let expanded = joined.structural_region();
         for x in 0..4 {
             for y in 0..4 {
                 let key = records(tags.slice(x..x + 1), nested.slice(y..y + 1)).index_at(0);

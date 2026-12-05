@@ -347,23 +347,25 @@ impl Predicate {
         }
     }
 
-    pub(crate) fn expanded_record(&self) -> std::borrow::Cow<'_, Self> {
+    /// Alternatives for consumers visiting one product at a time. Disjoint products
+    /// from a trie may still join each other and are not a normalized Or.
+    pub(crate) fn alternatives(&self) -> Option<std::borrow::Cow<'_, [Self]>> {
         match self {
             Self::Record(RecordPredicate::Indexed(t)) => {
-                std::borrow::Cow::Owned(Self::Or(t.products()))
+                Some(std::borrow::Cow::Owned(t.products()))
             }
-            _ => std::borrow::Cow::Borrowed(self),
+            Self::Or(arms) => Some(std::borrow::Cow::Borrowed(arms)),
+            _ => None,
         }
     }
 
-    /// Alternatives to visit when an operator acts on one product at a time.
-    pub(crate) fn alternatives(&self) -> Option<std::borrow::Cow<'_, [Predicate]>> {
+    /// Normalize without rebuilding the same index when algebra requires structural domains.
+    fn structural_region(&self) -> std::borrow::Cow<'_, Self> {
         match self {
-            Self::Or(arms) => Some(std::borrow::Cow::Borrowed(arms)),
-            Self::Record(RecordPredicate::Indexed(index)) => {
-                Some(std::borrow::Cow::Owned(index.products()))
-            }
-            _ => None,
+            Self::Record(RecordPredicate::Indexed(t)) => std::borrow::Cow::Owned(
+                Self::normalize_changes(t.products().into_iter().map(|p| (p, true))),
+            ),
+            _ => std::borrow::Cow::Borrowed(self),
         }
     }
 
@@ -2741,11 +2743,11 @@ mod tests {
     fn a_prefix_of_a_record_key_is_a_staircase_of_records() {
         let prefix = Predicate::at_or_below(pair(1, 0));
         assert_eq!(
-            prefix.expanded_record().as_ref(),
-            &Predicate::Or(vec![
+            prefix.alternatives().unwrap().as_ref(),
+            &[
                 record_pred(&[("_0", uint_intervals(&[0])), ("_1", Predicate::True)]),
                 record_pred(&[("_0", uint_intervals(&[1])), ("_1", uint_intervals(&[0]))]),
-            ])
+            ]
         );
         assert!(
             prefix.contains(&pair(0, 9)),

@@ -175,8 +175,14 @@ fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64
 /// directly from the stored [`IntervalSet<u64>`], so arbitrary non-contiguous
 /// releases are handled without any external accumulator.
 fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
-    let expanded = pred.expanded_record();
-    let pred = expanded.as_ref();
+    if matches!(extent, Extent::Record(_))
+        && let Some(arms) = pred.alternatives()
+    {
+        for arm in arms.iter() {
+            release_extent(extent, arm, releaser);
+        }
+        return;
+    }
     match extent {
         Extent::Record(fields) => match pred {
             p if p.as_bool().is_some_and(|p| p) => {
@@ -187,13 +193,6 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
             p if p.as_bool().is_some_and(|p| !p) => {
                 for e in fields.values_mut() {
                     release_extent(e, &Predicate::False, releaser);
-                }
-            }
-            // Or: apply each arm independently.  Each arm describes a distinct
-            // sub-region; releasing all arms releases their union.
-            Predicate::Or(arms) => {
-                for arm in arms {
-                    release_extent(extent, arm, releaser);
                 }
             }
             p => {
