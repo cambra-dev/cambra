@@ -28,7 +28,8 @@ pub(crate) fn same_region(a: &Predicate, b: &Predicate) -> bool {
 }
 
 /// A borrowed view of the two operands of a product operation. Only the subtraction
-/// staircase needs the fields in value order.
+/// staircase needs the fields in value order. See “Componentwise predicates and prefixes”
+/// in `src/interpreter/design-operators.md`.
 enum Componentwise<'a> {
     Record(
         &'a HashMap<SmolStr, Predicate>,
@@ -234,7 +235,8 @@ pub enum Predicate {
     /// The union of multiple predicates — admits any value accepted by any arm.
     ///
     /// A union of componentwise predicates as [`Predicate::flatten_or`] leaves it: no two arms join
-    /// into one componentwise predicate ([`Componentwise`]). Three or more arms can still cover one
+    /// into one componentwise predicate ([`Componentwise`]), and no arm contains another.
+    /// Three or more arms can still cover one
     /// componentwise predicate that no two of them make, so an `Or` is not proof the region is no
     /// single componentwise predicate. Invariant: arms never directly nest another `Or`.
     Or(Vec<Predicate>),
