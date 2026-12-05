@@ -679,36 +679,38 @@ impl UnionProducer {
                 )
             })
             .collect();
-        let paths = standing.paths_at(enclosing);
-        standing.per_group(self.tiling(), self.level, &mut |row| {
-            // An arm that has not reached this row holds nothing of it, but still says
-            // whether more may come: complete where the arm calls the row complete, and not
-            // otherwise. The arms are disjoint slices of one collection, so its keys are an
-            // absence the merge takes as none, and its statement is one the merged row's
-            // has to meet.
-            let path = &paths[row];
-            let per_arm: Vec<Tile> = arms
-                .iter()
-                .map(|(groups, rows, complete)| {
-                    let parent_complete = complete.contains_path(path);
-                    if let Some(&at) = rows.get(path) {
-                        return groups.group_under(at, path, parent_complete);
-                    }
-                    let mut group = empty_group.clone();
-                    if let Tile::DataFunction {
-                        domain_predicate, ..
-                    } = &mut group
-                    {
-                        *domain_predicate = match parent_complete {
-                            true => Predicate::True,
-                            false => Predicate::False,
-                        };
-                    }
-                    group
-                })
-                .collect();
-            flat_merge(per_arm, domain_extent, codomain_tiling)
-        })
+        standing.regroup_paths(
+            self.level,
+            self.tiling().values_at(self.level).empty_at_no_rows(),
+            &mut |_, path| {
+                // An arm that has not reached this row holds nothing of it, but still says
+                // whether more may come: complete where the arm calls the row complete, and not
+                // otherwise. The arms are disjoint slices of one collection, so its keys are an
+                // absence the merge takes as none, and its statement is one the merged row's
+                // has to meet.
+                let per_arm: Vec<Tile> = arms
+                    .iter()
+                    .map(|(groups, rows, complete)| {
+                        let parent_complete = complete.contains_path(path);
+                        if let Some(&at) = rows.get(path) {
+                            return groups.group_under(at, path, parent_complete);
+                        }
+                        let mut group = empty_group.clone();
+                        if let Tile::DataFunction {
+                            domain_predicate, ..
+                        } = &mut group
+                        {
+                            *domain_predicate = match parent_complete {
+                                true => Predicate::True,
+                                false => Predicate::False,
+                            };
+                        }
+                        group
+                    })
+                    .collect();
+                flat_merge(per_arm, domain_extent, codomain_tiling)
+            },
+        )
     }
 
     /// The arms' tiles as one tile of the union's tiling.

@@ -2032,7 +2032,9 @@ impl Tile {
         })
     }
 
-    fn regroup_paths(
+    /// Rebuild groups with their existing row index and enclosing path. Multi-input
+    /// consumers use the path to look up corresponding groups in their other inputs.
+    pub(crate) fn regroup_paths(
         &self,
         level: CurryLevel,
         empty_level: Tile,
