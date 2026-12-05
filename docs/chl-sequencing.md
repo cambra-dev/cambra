@@ -541,11 +541,12 @@ placeholder), supplies it. `cambra run` starts a program that keeps running. It 
 - **A value is anchored by the events that anchor the computation that made it.** So temporality
   propagates from a computation to the values that it makes, and from those values to every
   computation that uses them.
-- **Storing a value in a collection does not anchor the collection.** The collection is anchored by
-  the events that anchor the computation that made the collection.
-- **An element's temporality propagates to the computation that uses it.** A `for` loop and a
-  comprehension use every element. A lookup `𝑐[𝑘]` uses one element. An aggregate such as `len(𝑐)`
-  uses every element.
+- **A collection depends on its elements.** So storing an anchored value in a collection anchors the
+  collection, by the events that anchor the value.
+- **A computation that uses a collection depends only on the elements that it uses.** The
+  temporality of those elements propagates to the computation, and the temporality of the other
+  elements does not. Each iteration of a `for` loop or a comprehension uses one element. A lookup
+  `𝑐[𝑘]` uses one element. An aggregate such as `len(𝑐)` uses every element.
 - **Where a computation uses elements of several collections, every event that anchors one of those
   elements anchors the computation.** The computation runs after the last of those events. So its
   use of an earlier element waits for the later one.
