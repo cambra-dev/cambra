@@ -545,8 +545,12 @@ impl Trait {
         self.0.structural_reading == Some(StructuralReading::LookupKey)
     }
 
+    pub(crate) fn compares_collections(&self) -> bool {
+        self.products == ProductReading::AnyProduct
+    }
+
     fn reads_collection_shape(&self) -> bool {
-        self.reads_collections() || self.reads_lookup_key()
+        self.reads_collections() || self.reads_lookup_key() || self.compares_collections()
     }
 
     fn reads_places(&self) -> bool {
@@ -1186,7 +1190,7 @@ fn match_pattern(
         Type::Param(p) => {
             let stated = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
             match bound.get(&p.id) {
-                Some(b) => *b == stated,
+                Some(b) => b.same_modulo_witness_binders(&stated),
                 None => {
                     bound.insert(p.id, stated);
                     true
@@ -1293,6 +1297,18 @@ pub fn compares_by_value(
         Type::Param(_) => requires
             .iter()
             .any(|r| r.trait_ == *trait_ && r.args == pair),
+        Type::Fun { .. } if trait_.compares_collections() => {
+            let requirement = TraitRequirement {
+                trait_: trait_.clone(),
+                args: pair.to_vec(),
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc: Vec::new(),
+                binders: Vec::new(),
+                at: None,
+            };
+            entailed(solver, &requirement, requires, instances)
+        }
         _ => instances.instances(trait_).iter().any(|i| {
             i.bind(solver, &pair).is_some_and(|bound| {
                 i.requires.iter().all(|r| {
@@ -1755,6 +1771,8 @@ pub struct TraitObligation {
     structural_rule: Cell<StructuralRule>,
     /// The position types for which a lookup has emitted its comparison requirement.
     lookup_carriers: RefCell<Vec<Type>>,
+    /// Each operand's independently delivered position and value comparison types.
+    collection_views: RefCell<[Vec<Type>; 2]>,
     /// The type positions this obligation associates, one per name the trait
     /// declares. Empty for a trait that is a pure requirement — the mechanism then
     /// still narrows and still rejects, it simply determines nothing.
@@ -2054,6 +2072,7 @@ impl TraitObligation {
             }),
             structural_rule: Cell::new(StructuralRule::for_trait(&trait_)),
             lookup_carriers: RefCell::default(),
+            collection_views: RefCell::default(),
             assoc: assoc
                 .into_iter()
                 .map(|(name, ty)| AssocPosition {
@@ -2108,6 +2127,7 @@ impl TraitObligation {
             product_rule: RefCell::new(original.product_rule.borrow().clone()),
             structural_rule: Cell::new(original.structural_rule.get()),
             lookup_carriers: RefCell::default(),
+            collection_views: RefCell::default(),
             assoc: original
                 .assoc
                 .iter()
@@ -2405,6 +2425,7 @@ impl TraitObligation {
         }
         self.held.borrow_mut().clear();
         self.lookup_carriers.borrow_mut().clear();
+        *self.collection_views.borrow_mut() = Default::default();
         true
     }
 
@@ -2967,7 +2988,7 @@ impl TraitObligation {
         // A method call is no requirement: its definition resolves it, or is refused
         // (`src/ccl/design/nominal-types.md`, "Method calls").
         if self.answered_by_product().is_some()
-            || self.answered_structurally()
+            || (self.answered_structurally() && !self.trait_.compares_collections())
             || self.trait_.is_method()
         {
             return None;
@@ -3164,6 +3185,12 @@ impl TraitObligation {
         product: &Type,
         cache: &mut ConstrainCache,
     ) -> Result<(), ConstrainError> {
+        if self.structural_rule.get() == StructuralRule::Applied {
+            return self.reject(pos, product);
+        }
+        if self.structural_rule.get() == StructuralRule::Open {
+            self.structural_rule.set(StructuralRule::RuledOut);
+        }
         let peeled = peel_components(product);
         let mut stated = peeled.canonical();
         let mut assumed = self
@@ -3334,6 +3361,107 @@ impl TraitObligation {
         Ok(())
     }
 
+    /// Deliver the comparison types of a data function, not its domain of presence.
+    /// Each alternative is checked against every alternative of the other operand.
+    fn narrow_collection_equality(
+        self: &Rc<Self>,
+        solver: &mut Solver,
+        pos: u8,
+        contribution: &Type,
+        cache: &mut ConstrainCache,
+    ) -> Result<(), ConstrainError> {
+        let stated = crate::ccl::ccl_utils::strip_refinements_in(solver, contribution);
+        // A written requirement may pair a collection with a parameter. It names that
+        // parameter at its own type rather than demanding a structural shape of it.
+        let matches_assumption = |a: &TraitRequirement| {
+            a.args
+                .get(pos as usize)
+                .is_some_and(|t| t.same_modulo_witness_binders(&stated))
+        };
+        if self
+            .assumptions
+            .borrow()
+            .iter()
+            .any(|a| matches_assumption(a))
+        {
+            self.assumptions
+                .borrow_mut()
+                .retain(|a| matches_assumption(a));
+            self.candidates.borrow_mut().clear();
+            self.rule_out_product_rule();
+            return self.try_deposit(solver, cache);
+        }
+        if matches!(
+            self.structural_rule.get(),
+            StructuralRule::Absent | StructuralRule::RuledOut
+        ) {
+            return self.reject(pos, contribution);
+        }
+        let Type::Fun { fun_kind, .. } = contribution.peel_refinements() else {
+            unreachable!("a collection comparison receives a function");
+        };
+        if matches!(fun_kind, FunKind::Var(_)) {
+            return Ok(());
+        }
+        let Some(mut comparison) = collection_comparison_views(solver, contribution) else {
+            return self.reject(pos, contribution);
+        };
+        let operands = self.operands.borrow().clone();
+        while let Some(view) = comparison.next(solver) {
+            if !crate::ccl::ty::free_witness_refs(&view, &[]).is_empty() {
+                return self.reject(pos, contribution);
+            }
+            self.structural_rule.set(StructuralRule::Applied);
+            self.candidates.borrow_mut().clear();
+            self.rule_out_product_rule();
+            let other_views = {
+                let mut views = self.collection_views.borrow_mut();
+                if views[pos as usize]
+                    .iter()
+                    .any(|seen| seen.same_modulo_witness_binders(&view))
+                {
+                    continue;
+                }
+                views[pos as usize].push(view.clone());
+                views[1 - pos as usize].clone()
+            };
+            for other in other_views {
+                let values = if pos == 0 {
+                    [&view, &other]
+                } else {
+                    [&other, &view]
+                };
+                let condition = TraitObligation::new_in(
+                    &self.table,
+                    self.trait_.clone(),
+                    Vec::new(),
+                    self.operator_node_id,
+                    self.required_at,
+                );
+                condition.assume(&self.context.borrow());
+                let slots = operands
+                    .iter()
+                    .take(2)
+                    .enumerate()
+                    .map(|(i, operand)| {
+                        let Some(Type::Infer(v)) = operand else {
+                            unreachable!("comparison operands are watched variables");
+                        };
+                        let ty =
+                            Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope));
+                        condition.watch(solver, &ty, i as u8);
+                        ty
+                    })
+                    .collect::<Vec<_>>();
+                condition.try_deposit(solver, cache)?;
+                for (value, slot) in values.into_iter().zip(slots) {
+                    constrain_subtype(solver, value, &slot, cache)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn narrow_lookup_key(
         self: &Rc<Self>,
         solver: &mut Solver,
@@ -3372,7 +3500,10 @@ impl TraitObligation {
             self.candidates.borrow_mut().clear();
             {
                 let mut seen = self.lookup_carriers.borrow_mut();
-                if seen.contains(&carrier) {
+                if seen
+                    .iter()
+                    .any(|seen| seen.same_modulo_witness_binders(&carrier))
+                {
                     continue;
                 }
                 seen.push(carrier.clone());
@@ -5461,6 +5592,11 @@ fn offer(
     if obligation.is_arg_slot(pos) {
         return obligation.narrow_arg(solver, pos, contribution, cache);
     }
+    if obligation.trait_.compares_collections()
+        && matches!(contribution.peel_refinements(), Type::Fun { .. })
+    {
+        return obligation.narrow_collection_equality(solver, pos, contribution, cache);
+    }
     if !obligation.has_variable_at(pos)
         && ((obligation.trait_.reads_collections()
             && is_structural_collection(solver, contribution))
@@ -5496,20 +5632,26 @@ fn offer(
 
 /// Comparison types of the collection's actual positions. Alternatives of each binder
 /// are kept separately so checking a key does not allocate their cross-product.
-pub(crate) struct LookupComparison {
+pub(crate) struct CollectionComparison {
     domains: Vec<Type>,
     binders: Vec<(crate::ccl::ty::WitnessId, Vec<Type>)>,
+    value: Option<Type>,
     indices: Option<Vec<usize>>,
 }
 
-impl LookupComparison {
+impl CollectionComparison {
     pub(crate) fn next(&mut self, solver: &mut Solver) -> Option<Type> {
         let indices = self.indices.as_mut()?;
-        let mut carrier = self.domains[indices[0]].clone();
+        let domain = self.domains[indices[0]].clone();
+        let mut carrier = match &self.value {
+            Some(value) => Type::Tuple(vec![domain, value.clone()]),
+            None => domain,
+        };
         for ((binder, choices), index) in self.binders.iter().zip(&indices[1..]) {
             carrier =
                 crate::ccl::ty::instantiate_witness(solver, &carrier, binder, &choices[*index]);
         }
+        let carrier = crate::ccl::infer::solver::constrain::comparison_carrier(solver, &carrier);
         for at in (0..indices.len()).rev() {
             let len = if at == 0 {
                 self.domains.len()
@@ -5528,10 +5670,10 @@ impl LookupComparison {
 }
 
 fn comparison_choices(solver: &mut Solver, kind: crate::ccl::ty::TypeKind) -> Option<Vec<Type>> {
-    use crate::ccl::infer::solver::constrain::refinement_carrier;
+    use crate::ccl::infer::solver::constrain::comparison_carrier;
     use crate::ccl::ty::TypeKind;
     Some(match kind {
-        TypeKind::RefinementsOf(bound) => vec![refinement_carrier(solver, &bound)],
+        TypeKind::RefinementsOf(bound) => vec![comparison_carrier(solver, &bound)],
         TypeKind::UIntRanges => vec![Type::Base(BaseType::UInt)],
         TypeKind::Compound(kind) => {
             use crate::ccl::ty::KindConnective;
@@ -5542,7 +5684,9 @@ fn comparison_choices(solver: &mut Solver, kind: crate::ccl::ty::TypeKind) -> Op
                 match (kind.connective(), next) {
                     (KindConnective::Intersection, Some(next)) => {
                         if let Some(held) = &mut choices {
-                            held.retain(|choice| next.contains(choice));
+                            held.retain(|choice| {
+                                next.iter().any(|x| x.same_modulo_witness_binders(choice))
+                            });
                         } else {
                             choices = Some(next);
                         }
@@ -5551,7 +5695,7 @@ fn comparison_choices(solver: &mut Solver, kind: crate::ccl::ty::TypeKind) -> Op
                     (KindConnective::Union, Some(next)) => {
                         let held = choices.get_or_insert_with(Vec::new);
                         for choice in next {
-                            if !held.contains(&choice) {
+                            if !held.iter().any(|x| x.same_modulo_witness_binders(&choice)) {
                                 held.push(choice);
                             }
                         }
@@ -5564,8 +5708,11 @@ fn comparison_choices(solver: &mut Solver, kind: crate::ccl::ty::TypeKind) -> Op
         TypeKind::Enumerated(types) => {
             let mut choices = Vec::new();
             for ty in types {
-                let carrier = refinement_carrier(solver, &ty);
-                if !choices.contains(&carrier) {
+                let carrier = comparison_carrier(solver, &ty);
+                if !choices
+                    .iter()
+                    .any(|seen: &Type| seen.same_modulo_witness_binders(&carrier))
+                {
                     choices.push(carrier);
                 }
             }
@@ -5578,10 +5725,27 @@ fn comparison_choices(solver: &mut Solver, kind: crate::ccl::ty::TypeKind) -> Op
 pub(crate) fn lookup_comparison_carriers(
     solver: &mut Solver,
     collection: &Type,
-) -> Option<LookupComparison> {
+) -> Option<CollectionComparison> {
+    collection_comparison(solver, collection, false)
+}
+
+/// The comparison view is the tuple of a collection's key and payload carriers.
+pub(crate) fn collection_comparison_views(
+    solver: &mut Solver,
+    collection: &Type,
+) -> Option<CollectionComparison> {
+    collection_comparison(solver, collection, true)
+}
+
+fn collection_comparison(
+    solver: &mut Solver,
+    collection: &Type,
+    include_payload: bool,
+) -> Option<CollectionComparison> {
     let Type::Fun {
         fun_kind: FunKind::Data(witnesses),
         domain,
+        codomain,
         ..
     } = collection.peel_refinements()
     else {
@@ -5591,7 +5755,7 @@ pub(crate) fn lookup_comparison_carriers(
         Type::WitnessProjection(p) if p.witness().is_some() => {
             comparison_choices(solver, p.witness()?.type_kind())?
         }
-        _ => vec![crate::ccl::infer::solver::constrain::refinement_carrier(
+        _ => vec![crate::ccl::infer::solver::constrain::comparison_carrier(
             solver, domain,
         )],
     };
@@ -5603,11 +5767,35 @@ pub(crate) fn lookup_comparison_carriers(
     }
     let indices = (!domains.is_empty() && binders.iter().all(|(_, cs)| !cs.is_empty()))
         .then(|| vec![0; binders.len() + 1]);
-    Some(LookupComparison {
+    Some(CollectionComparison {
         domains,
         binders,
+        value: include_payload.then(|| (**codomain).clone()),
         indices,
     })
+}
+
+/// Check each alternative of the two comparison views without joining their types.
+pub(crate) fn collection_comparison_holds(
+    solver: &mut Solver,
+    left: &Type,
+    right: &Type,
+    compare: &mut dyn FnMut(&mut Solver, &Type, &Type) -> bool,
+) -> bool {
+    let Some(mut left) = collection_comparison_views(solver, left) else {
+        return false;
+    };
+    while let Some(a) = left.next(solver) {
+        let Some(mut right) = collection_comparison_views(solver, right) else {
+            return false;
+        };
+        while let Some(b) = right.next(solver) {
+            if !compare(solver, &a, &b) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether `ty`, refinements peeled, is a structural collection: a data function, a sum over
@@ -5671,6 +5859,27 @@ pub fn entailed(
             && assoc_agrees(solver, &|n| a.assoc_ty(n).cloned())
     }) {
         return true;
+    }
+    if requirement.trait_.compares_collections()
+        && args
+            .iter()
+            .any(|ty| matches!(ty.peel_refinements(), Type::Fun { .. }))
+    {
+        let [left, right] = args.as_slice() else {
+            return false;
+        };
+        return collection_comparison_holds(solver, left, right, &mut |solver, a, b| {
+            let condition = TraitRequirement {
+                trait_: requirement.trait_.clone(),
+                args: vec![a.clone(), b.clone()],
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc: Vec::new(),
+                binders: Vec::new(),
+                at: requirement.at,
+            };
+            entailed(solver, &condition, assumptions, table)
+        });
     }
     if let Some(first) = args.first()
         && matches!(first, Type::Tuple(_) | Type::Record(_))

@@ -1591,14 +1591,46 @@ fn is_whole(set: &IntervalSet<Value>, range: Option<&Interval<Value>>) -> bool {
 /// because predicates over a single-valued type are always `True`/`False` — no interval
 /// set is ever created for a Unit column.
 fn value_is_of_extent(v: &Value, extent: &Extent) -> bool {
-    matches!(
-        (v, extent),
+    // Records and unions have their own predicate representations. A materialized
+    // collection key is one value in the position order, so it takes an interval.
+    match (v, extent) {
+        (Value::Function(bindings), Extent::Function { domain, codomain }) => bindings
+            .iter()
+            .all(|b| value_shape(&b.input, domain) && value_shape(&b.output, codomain)),
         (Value::Int(_), Extent::Base(BaseType::Int))
-            | (Value::UInt(_), Extent::Base(BaseType::UInt))
-            | (Value::UInt(_), Extent::UIntRange(_))
-            | (Value::Bool(_), Extent::Base(BaseType::Bool))
-            | (Value::String(_), Extent::Base(BaseType::String))
-    )
+        | (Value::UInt(_), Extent::Base(BaseType::UInt))
+        | (Value::UInt(_), Extent::UIntRange(_))
+        | (Value::Bool(_), Extent::Base(BaseType::Bool))
+        | (Value::String(_), Extent::Base(BaseType::String)) => true,
+        _ => false,
+    }
+}
+
+/// The shape of a value held inside a collection key.
+fn value_shape(v: &Value, extent: &Extent) -> bool {
+    match (v, extent) {
+        (Value::Unit, Extent::Base(BaseType::Unit)) => true,
+        (Value::Record(fields), Extent::Record(types)) => {
+            fields.len() == types.len()
+                && fields.iter().all(|(name, value)| {
+                    types
+                        .get(name)
+                        .is_some_and(|extent| value_shape(value, extent))
+                })
+        }
+        (Value::Union { tag, inner }, Extent::Union(arms)) => arms
+            .get(tag)
+            .is_some_and(|extent| value_shape(inner, extent)),
+        (v, Extent::Restricted { base, .. }) => value_shape(v, base),
+        (v, Extent::DataSourceDomain(source)) => value_shape(
+            v,
+            &source
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .element_extent(),
+        ),
+        _ => value_is_of_extent(v, extent),
+    }
 }
 
 /// Converts a slice of values into a `Predicate::Intervals` with adjacent discrete values merged

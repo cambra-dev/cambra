@@ -1688,8 +1688,8 @@ fn admits(
     }
 }
 
-/// The type with its refinements erased, reading each range as UInt.
-pub(crate) fn refinement_carrier(solver: &mut Solver, ty: &Type) -> Type {
+/// The type with its refinements erased, reading each range as UInt and retaining function kinds.
+pub(crate) fn comparison_carrier(solver: &mut Solver, ty: &Type) -> Type {
     fn ranges(ty: &mut Type) {
         match ty {
             Type::UIntRange(_) => *ty = Type::Base(BaseType::UInt),
@@ -1704,7 +1704,12 @@ pub(crate) fn refinement_carrier(solver: &mut Solver, ty: &Type) -> Type {
     }
     let mut ty = crate::ccl::ccl_utils::strip_refinements_in(solver, ty);
     ranges(&mut ty);
-    ty.canonical().without_pi_names()
+    ty.canonical()
+}
+
+/// The shape tested by refinement-kind membership.
+pub(crate) fn refinement_carrier(solver: &mut Solver, ty: &Type) -> Type {
+    comparison_carrier(solver, ty).without_pi_names()
 }
 
 /// Carrier equality with unresolved positions left to materialization.

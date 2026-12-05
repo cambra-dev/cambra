@@ -3006,10 +3006,14 @@ fn a_payload_outside_the_encoding(#[case] code: &str) {
     check_scalar(code, Value::Bool(false));
 }
 
+#[test]
+fn option_accepts_an_equatable_collection_payload() {
+    check_scalar("Option::some([1, 2]).is_none()", Value::Bool(false));
+}
+
 /// `Option(T)` requires `Equatable(T, T)`, which a constructor states, so `Option::some` of a
 /// payload with no `Equatable` instance is rejected where it is called.
 #[rstest]
-#[case::list("Option::some([1, 2]).is_none()")]
 #[case::nominal(indoc! {"
     type W:
         w(Int)

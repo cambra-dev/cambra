@@ -48,10 +48,10 @@ use crate::{
             Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
             Filter, FlattenTupleDomain, IterateExtent, KeyOrder, Lookup, MakeRecord, MapAggregate,
             MapDomain, MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
-            RekeySorted, Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry,
-            UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            MapResultWithSource, MaterializeValue, Memo, PermuteRecordDomain, Product,
+            ReadingSource, Readings, RekeySorted, Restrict, SelectField, SlotReader, TileOperator,
+            Tiling, Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version,
+            zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -2798,6 +2798,17 @@ fn convert_impl_inner(
             if as_curried_builtin(function) == Some(Builtin::LookupChecked) =>
         {
             let keys = expect_input(input, "partial checked lookup")?;
+            let key_ty = expr.ty.domain().ok_or_else(|| {
+                ConversionError::TypeError(format!(
+                    "`c ▷ curry(lookup?)` must have function type, got {}",
+                    expr.ty
+                ))
+            })?;
+            let keys = if ctx.extent_of(&key_ty)?.holds_a_collection() {
+                MaterializeValue::when_needed(keys, ctx.level())
+            } else {
+                keys
+            };
             let option_ty = expr.ty.codomain().ok_or_else(|| {
                 ConversionError::TypeError(format!(
                     "`c ▷ curry(lookup?)` must have function type, got {}",
@@ -2838,7 +2849,10 @@ fn convert_impl_inner(
             let option_extent = ctx.extent_of(&expr.ty)?;
             let collection = convert_impl(coll_expr, None, ctx)?;
             reject_unanswerable_lookup_collection(collection.tiling())?;
-            let keys = convert_impl(key_expr, None, ctx)?;
+            let keys = MaterializeValue::when_needed(
+                convert_impl(key_expr, None, ctx)?,
+                CurryLevel::OUTERMOST,
+            );
             Ok(Arc::new(CheckedLookup::split(
                 collection,
                 keys,

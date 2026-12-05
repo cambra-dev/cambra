@@ -5269,6 +5269,49 @@ impl Type {
         }
     }
 
+    /// Compare types and their witness kinds under a renaming of bound witness ids.
+    /// Free witness ids retain their identity.
+    pub(crate) fn same_modulo_witness_binders(&self, b: &Type) -> bool {
+        let a = self;
+        fn bindings(ty: &Type, out: &mut Vec<(WitnessId, TypeKind)>) {
+            if let Type::Fun { fun_kind, .. } = ty {
+                out.extend(
+                    fun_kind
+                        .witnesses()
+                        .iter()
+                        .map(|w| (*w.id(), w.type_kind())),
+                );
+            }
+            ty.walk_children(|child| bindings(child, out));
+        }
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        bindings(a, &mut left);
+        bindings(b, &mut right);
+        if left.len() != right.len() {
+            return false;
+        }
+        if left.is_empty() {
+            return a == b;
+        }
+        let free = |ty: &Type| {
+            free_witness_refs(ty, &[])
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        if free(a) != free(b) {
+            return false;
+        }
+        let renaming: WitnessRenaming = right
+            .iter()
+            .zip(&left)
+            .map(|((b, _), (a, _))| (*b, *a))
+            .collect();
+        let b = b.rename_witnesses(&renaming);
+        let mut kinds = Vec::new();
+        bindings(&b, &mut kinds);
+        a == &b && left.iter().zip(kinds).all(|((_, a), (_, b))| *a == b)
+    }
+
     /// A structural copy with every Σ binder **canonicalized by nesting depth**, so that two
     /// α-equivalent sums compare equal.
     ///
