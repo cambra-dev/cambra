@@ -2140,12 +2140,18 @@ keys removed, which are the keys a gated leg's `Restrict` rejected. An entry is 
 function's `complete_keys` contains its key, so a held scalar, or a held value whose parts are all
 complete, is settled whether or not the function states it. At one scalar key a settled
 absent entry yields a complete empty group. Under a collection of arguments, a settled absent
-entry omits its row. A pending entry is withheld: its row is dropped from the output, and answered
-on a later pull. Arguments beneath more than one level are looked up the same way. Each key's
-group stands in its place beneath the arguments' levels, an unanswered key is withheld
-(`Tile::withhold`, so no level calls a prefix of its path complete), a key the function settled
-without holding is dropped, and each group is complete beneath a complete path. The argument input
-follows the output's release at the shared levels. The function is read again on each pull and
+entry omits its row. A pending entry is withheld: no level calls a prefix of its path complete
+(`Tile::withhold`). Where the function does not hold the entry, its row is dropped and answered on
+a later pull. Where the function holds it and its values hold a level, the part that has arrived
+goes out beneath the open path, and nothing beneath that path is stated until the entry settles.
+At one scalar key the held part goes out too: a group states nothing at any level, and a record
+holding a level states what the function states within the key. A value that holds no level is
+settled once held, so it never goes out partial. Arguments beneath more than one level are looked
+up the same way: each key's group stands in its place beneath the arguments' levels, a key the
+function settled without holding is dropped, and each group is complete beneath a complete path.
+The argument input follows the output's release at the shared levels. A release of part of an
+output value names no region of the input, so the input keeps the row, and that part is taken out
+of each later answer (`MapResultProducer::get_impl`). The function is read again on each pull and
 released only on a universal release.
 
 `apply` over `(key, collection)` rows converts to [`Lookup`], which reads each row's key in that
