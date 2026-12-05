@@ -178,17 +178,16 @@ impl TileProducer for ConstantProducer {
         // table is not what a later pull may return. `release` has already accumulated
         // every guard into `obsolete_guard`, and returning released rows is what `get`'s
         // post-condition forbids.
-        let mut tile = if self.tiling().is_data_function() {
-            let mut tile = self.operator.tile.clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
-            tile
-        } else if self.obsolete_guard().is_universal() {
+        let obsolete = self.obsolete_guard();
+        if self.tiling().is_data_function() {
+            self.operator
+                .tile
+                .restricted_after_release(&projection, self.tiling(), obsolete)
+        } else if obsolete.is_universal() {
             self.tiling().empty_tile()
         } else {
-            self.operator.tile.clone()
-        };
-        tile.restrict_to(&projection, self.tiling());
-        tile
+            projection.apply(&self.operator.tile, self.tiling())
+        }
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -423,7 +422,7 @@ impl TileProducer for VariantWrapProducer {
         if !fields_arrived(slot) {
             return self.tiling().empty_tile();
         }
-        let payload = std::mem::replace(slot, Tile::Scalar(ColumnValue::Units(0)));
+        let payload = slot.take();
         *slot = wrap_variant_tile(payload, &self.tag, arms);
         if matches!(projection, Projection::Arms(_)) {
             tile.restrict_to(&projection, self.tiling());
