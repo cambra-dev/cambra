@@ -753,6 +753,13 @@ No two threads wait on each other through these rules:
 - Readers and workers call the same subscription through an `Arc`. Each operator synchronizes
   access to its retained state. The worker leaves the breaker call before landing its buffered
   pushes, including during startup replay.
+- `visit_chain_inputs` holds a commit or induction store's state mutex while visiting its
+  inputs. Nested visits acquire locks from the consumer toward its upstream producers. A
+  recurrence slot ends the walk at the edge back to its store. An ordinary fan-out reader
+  drops the fan-out's shared-state guard before visiting its input. If that input is a store,
+  the reader uses `try_write` and skips it when busy. With the recurrence edges cut, the
+  remaining input graph is acyclic, so a chain of waiting visitors cannot lead back to a
+  mutex one of them already holds.
 - A landing reaches consumers through `notifications::notify_shared`. A consumer releases its
   own state lock before forwarding a notification.
 - A scope handler takes its schedule lock before its store and releases the store before queuing
