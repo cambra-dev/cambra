@@ -776,7 +776,7 @@ fn released_at(guard: &TileGuard, label: &[LabelStep], level: usize) -> Predicat
             TileGuard::Or(arms) => arms
                 .iter()
                 .map(|arm| walk(arm, label, depth, level))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             TileGuard::Record(fields) => match label.split_first() {
                 Some((step, rest)) => record_field(fields, step)
                     .map_or(Predicate::False, |g| walk(g, rest, depth, level)),
@@ -811,7 +811,7 @@ fn released_cells_at(guard: &TileGuard, label: &[LabelStep]) -> Predicate {
         TileGuard::Or(arms) => arms
             .iter()
             .map(|arm| released_cells_at(arm, label))
-            .fold(Predicate::False, |all, one| all.union(&one)),
+            .collect::<Predicate>(),
         TileGuard::Record(fields) => match label.split_first() {
             Some((step, rest)) => {
                 record_field(fields, step).map_or(Predicate::False, |g| released_cells_at(g, rest))

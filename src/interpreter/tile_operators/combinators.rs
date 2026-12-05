@@ -530,10 +530,7 @@ impl TileProducer for ConverseProducer {
         // on the next release delivery rather than dropping it.
         fn under_every_group(guard: &TileGuard) -> Predicate {
             match guard {
-                TileGuard::Or(arms) => arms
-                    .iter()
-                    .map(under_every_group)
-                    .fold(Predicate::False, |all, one| all.union(&one)),
+                TileGuard::Or(arms) => arms.iter().map(under_every_group).collect::<Predicate>(),
                 TileGuard::Function(FunctionGuard::Codomain(inner)) => match inner.as_ref() {
                     TileGuard::Function(FunctionGuard::Domain(keys)) => keys.unqualified_arms(),
                     _ => Predicate::False,
