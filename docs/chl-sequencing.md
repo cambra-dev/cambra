@@ -59,9 +59,10 @@ The proposal adds five mechanisms:
   when the order of its calls matters to its callers. `with concurrency::sequential():` creates an
   `InOrder`. `with concurrency::unlimited():` removes it. A concurrent context holds no `InOrder`.
   See [Which functions require `InOrder`](#which-functions-require-inorder).
-- **`await` marks where a program can wait forever.** A program may wait forever, for example on a
-  source that never ends. The program text shows each place where it can wait forever. See
-  [Completion](#completion).
+- **`await` marks where a program can wait forever.** In a sequential context, a statement waits for
+  the statement before it. In every context, a computation waits for the values that it uses. Where
+  the statement or value may never end, for example because it iterates a source that never ends,
+  the program text shows the wait with `await`. See [Completion](#completion).
 - **An external transaction runs a block of external calls to its end.** The block runs to its end
   across crashes and reloads. It acquires the locks that its calls require. The design is deferred
   to the next reload redesign. See [External transactions](#external-transactions).
@@ -420,10 +421,12 @@ for sku -> reqs in groupby(requests, \r -> r.sku):   # SKUs run concurrently
   with `sequential`. So the juxtaposition changes from `𝑠₁ | 𝑠₂` to `𝑠₁ ; 𝑠₂`. Every run of
   `𝑠₁ ; 𝑠₂` in which `𝑠₁` ends is also a run that `𝑠₁ | 𝑠₂` allows. The move removes concurrency.
   After the move, the program cannot produce a result that it could not produce before.
-- **Where `𝑠₁` may not end, the program text shows it.** A loop, call or membership test that may
-  not end is written with `await`. See [Marking what may not end](#marking-what-may-not-end). A loop
-  moved from a module's top level into a function body can need an `await` that it did not need
-  before. The compiler reports the missing `await`.
+- **Where `𝑠₁` may not end, the program text shows it.** In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`. In
+  `𝑠₁ | 𝑠₂`, `𝑠₂` does not wait for `𝑠₁`. So the move can create a wait on a loop, call or
+  membership test that may not end. That wait is written with `await`. See
+  [Marking what may not end](#marking-what-may-not-end). A loop moved from a module's top level into
+  a function body can need an `await` that it did not need before. The compiler reports the missing
+  `await`.
 - **A function that requires `Concurrency` keeps the meaning of the statements moved into it.** Its
   body takes its caller's `Concurrency`. So statements moved out of a concurrent context stay
   concurrent.
@@ -723,8 +726,8 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 anchored. An aggregate reads every element of its input. So its result carries all of their events,
 and a call that uses the result runs after the last of them. See
 [Values carry events](#values-carry-events). An unbounded input may have no last event. So an
-aggregate over an unbounded input may not end, and it is written with `await`. See
-[Completion](#completion).
+aggregate over an unbounded input may not end. A computation that uses its result writes it with
+`await`. See [Completion](#completion).
 
 ## Completion
 
@@ -743,47 +746,58 @@ aggregate over an unbounded input may not end, and it is written with `await`. S
 
 #### Waits
 
-**[Tentative]** A computation **waits** for something when it cannot run before that thing ends.
-These constructs wait:
+**[Tentative]** A computation **waits** for another computation when it cannot run before the other
+one ends. A computation waits in only two ways:
 
-| Construct | Waits for |
+- **In `𝑠₁ ; 𝑠₂`, `𝑠₂` waits for `𝑠₁`.** This is juxtaposition in a sequential context. In a
+  sequential context, each iteration of a loop waits for the iteration before it in the same way.
+- **A computation that uses a value waits for the computation that makes the value.** This is data
+  dependence. It holds in both contexts.
+
+`𝑠₁ | 𝑠₂` adds no wait. In a concurrent context, only data dependence makes a computation wait.
+
+Some computations use the final value of a collection or a variable. That is data dependence on the
+final value, so they wait for the end of the collection or variable:
+
+| Computation | Waits for |
 | --- | --- |
-| A statement in a sequential context | the end of the statement before it |
-| The end of a block | the end of every statement in the block |
-| The return of a call | the end of the function's body |
-| A computation that uses a value | the computation that makes the value |
 | An aggregate such as `sum` or `len` | the end of its input |
 | A membership test that is false | the end of every position that could hold a match |
 | `await_final(x)` ([8.6 `await_final`](chl-spec.md#86-await_final)) | the end of every writer of `x` |
 
-A loop, a call or a membership test **may not end** when the compiler cannot show that it ends:
+A computation **may not end** when the compiler cannot show that it ends:
 
 - **A loop over an unbounded collection may not end.**
 - **An aggregate over an unbounded collection may not end.** A membership test on an unbounded
   collection may not end either.
 - **`await_final(x)` may not end where a writer of `x` may not end.**
-- **A call may not end when its function's body holds something that may not end.**
+- **A call may not end when its function's body may not end.**
+- **A block may not end when it holds a loop, call or membership test that may not end.** The body
+  of a loop is a block. So a loop over a bounded collection may not end for the same reason.
 
 #### Marking what may not end
 
 **[Tentative]**
 
-- **A loop, call or membership test that may not end is written with `await`.** A loop is written
-  `await for`. A call is written `await f(x)`. A membership test is written `await 𝑘 in 𝑐`.
+- **A wait on a loop, call or membership test that may not end is written with `await`.**
+  [Waits](#waits) lists the two kinds of wait. The `await` goes on the loop, call or membership
+  test. A loop is written `await for`. A call is written `await f(x)`. A membership test is written
+  `await 𝑘 in 𝑐`.
+- **A wait on a block puts the `await` inside the block.** The block may not end because it holds a
+  loop, call or membership test that may not end. That loop, call or membership test is written with
+  `await`. The block is not marked. A loop over a bounded collection is not marked either.
 - **`await` marks a point where the program can wait forever.** In the same way, `try` marks a point
   where control can leave. See [Marking a call that can raise](#marking-a-call-that-can-raise).
-- **Only the loop, call or membership test is marked.** A block that holds an `await` is not marked,
-  because its body shows the `await`. A computation that uses the value of an `await` waits too. It
-  is not marked again.
+- **Each wait is marked once.** A computation that uses the value of an `await` waits too. So does
+  every later statement in a sequential context. Neither is marked again.
 - **A function whose body may not end causes `Await`.** `Await` is an effect, and its name is a
-  placeholder. The compiler infers it like every effect. A call to the function may not end, so the
-  call is written with `await`.
-- **`await` is required in every context.** A concurrent context requires it too. `try` follows the
-  same rule.
-- **A statement at the top level of a module that `cambra run` runs needs no `await`, if it binds no
-  value.** Nothing waits for the end of that top level. A service's loop over its requests is such a
-  statement. A statement that binds a value still needs `await`, because the computations that use
-  the value wait for it.
+  placeholder. The compiler infers it like every effect. The body need not hold an `await`. Nothing
+  in the body waits for its last statement, so a last statement that may not end is not marked. A
+  call to the function may not end. So a wait on the call is written `await f(x)`.
+- **A service's loop over its requests needs no `await`.** The top level under `cambra run` is
+  concurrent, so no statement waits for the loop. A loop nested in it needs no `await` either,
+  unless a computation uses a value that the nested loop makes. A script's top level is sequential.
+  There, a loop that may not end needs `await` when a statement follows it.
 - **A written signature can promise that every call ends.** `causes only` and `causes nothing` bound
   the effects that the body may add. See
   [Writing requirements and effects](chl-spec.md#writing-requirements-and-effects). A signature
@@ -797,7 +811,8 @@ def deploy(build):
     traffic::shift(build)
 ```
 
-`deploy` holds an `await`, so it causes `Await`. A call to it is written `await deploy(build)`.
+`deploy`'s body may not end, so `deploy` causes `Await`. A wait on a call to it is written
+`await deploy(build)`.
 
 A batch command can wait for the end of standard input and then print a total:
 
@@ -811,33 +826,57 @@ def print_total():
 
 The names `stdin::lines` and `io::print` are placeholders.
 
+A body whose last statement may not end holds no `await`:
+
+```python
+def serve(requests):
+    for req in requests:    # nothing in the body waits for this loop
+        handle(req)
+```
+
+`serve` causes `Await`. A call to it at the top level under `cambra run` needs no `await`.
+
+A wait between iterations puts the `await` inside the loop body:
+
+```python
+def drain(primary, backup):
+    for conn in [primary, backup]:
+        await for msg in conn.messages:    # the iteration for backup waits for this loop
+            handle(msg)
+```
+
+The function body is sequential. So the iteration for `backup` waits for the iteration for
+`primary`. That iteration holds a loop over an unbounded collection, so the `await` goes on the
+inner loop. The outer loop iterates a bounded list, so it is not marked.
+
 #### Which waits are errors
 
 **[Tentative]**
 
-- **A missing `await` is an error.** Report the loop, call or membership test, and what it waits
-  for. At `sum(deposits)` in a balance reply, report "This sum needs all deposits, and the deposit
-  endpoint can stay open. Write `await` to wait for its end."
+- **A missing `await` is an error.** Report the loop, call or membership test, why it may not end,
+  and the computation that waits for it. At `sum(deposits)` in a balance reply, report "The reply
+  uses this sum. The sum needs all deposits, and the deposit endpoint can stay open. Write `await`
+  to wait for its end."
 - **A wait that can never end is an error.** A computation that waits for itself can never end. This
   holds even over a finite source. For example, suppose `a` is a cell and `b` is seeded with
   `await_final(a)`. If a writer of `a` needs `b`, the write waits for itself. Report the dependency
   from the write, through the seed, and back to the writer. Apply the check only where the value is
   demanded. A skipped operand of `and` or `or` adds no wait.
-- **An `await` is an error in a function whose signature promises that every call ends.** Report the
-  `await` and the clause.
+- **A function whose signature promises that every call ends is an error if its body may not end.**
+  Report the loop, call or membership test that may not end, and the clause.
 
 **[Open]** — how a generic function states that its call may not end only for some arguments.
 `sum(xs)` may not end only where `xs` is unbounded. One form is a requirement
 `requires Completes(xs)`. A call whose argument is bounded satisfies it. A call written with `await`
-discharges it. The requirement could first be inferred. It would gain a spelling if callers need to
-state it in a public contract.
+discharges it, and so does a call that nothing waits for. The requirement could first be inferred.
+It would gain a spelling if callers need to state it in a public contract.
 
 **[Open]** — whether an external call may not end, since its reply can fail to arrive. The answer
 depends on whether every external call takes a deadline. See [Open questions](#open-questions).
 
 **[Open]** — whether `await_final(x)` becomes `await final(x)`. `await_final(x)` may not end, so
-under the rules above it would be written with `await`. `final(x)` would be a call that may not end
-where a writer of `x` may not end.
+under the rules above a wait on it would be written with `await`. `final(x)` would be a call that
+may not end where a writer of `x` may not end.
 
 ### Consequences of the completion model
 
@@ -847,9 +886,9 @@ where a writer of `x` may not end.
 [Marking what may not end](#marking-what-may-not-end).
 
 - **A per-request reply that reads `total` after the credit loop waits for the end of the credit
-  loop.** This holds even when the replying loop iterates the same requests. The credit loop
-  iterates an unbounded source, so it is written `await for`. No reply is sent before the requests
-  end.
+  loop.** This holds even when the replying loop iterates the same requests. The reply uses the
+  `total` that the credit loop makes, and the credit loop iterates an unbounded source. So the
+  credit loop is written `await for`. No reply is sent before the requests end.
 - **A reply from inside the credit loop can use the running total.** It waits for nothing that may
   not end.
 - **A transaction can read a cell's snapshot while writers of the cell are live.** The snapshot
@@ -872,9 +911,11 @@ with concurrency::sequential():
     total := 0
     await for req in requests:    # requests may not end
         total += req.credit
-    await for req in requests:    # starts after the first loop ends
+    for req in requests:          # starts after the first loop ends
         total -= req.debit
 ```
+
+At the top level under `cambra run`, the second loop needs no `await`. Nothing waits for it.
 
 Without the first `await`, report at the first loop: "This loop iterates `requests`, which can stay
 open. The loop after it waits for this loop to end. Write `await for` to wait." Add a secondary
@@ -906,7 +947,7 @@ def admitted(batches):
     [p for b in batches for p in b.postings if b.received_day <= p.day + 2]
 
 def daily_total(batches, account, day):
-    await sum([p.amount for p in admitted(batches) if p.account == account and p.day == day])
+    sum([p.amount for p in admitted(batches) if p.account == account and p.day == day])
 ```
 
 For day 4, the filter gives `b.received_day <= 6`. Batches can run in any order. So a day-6 batch
@@ -918,11 +959,12 @@ can contribute after a day-7 batch has been processed. The sum settles once two 
 At that point, an empty group sums to zero. Grouping by `(account, day)` gives each present group
 the same completion condition, while new groups can still appear.
 
-An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and the `sum`
-is written with `await`. The inference does not remove the `await`. It lets the total settle before
-the whole collection ends. Suppose a caller's signature promises a reply, and the checker cannot
-show that the adjustments importer progresses. The checker then reports "This day-4 total waits for
-adjustments to finish supplying batches through receipt day 6."
+An importer can leave receipt day 6 open indefinitely. So the day-4 total may not end, and
+`daily_total` causes `Await`. A caller that uses the total writes
+`await daily_total(batches, account, 4)`. The inference does not remove the effect. It lets the
+total settle before the whole collection ends. Suppose a caller's signature promises a reply, and
+the checker cannot show that the adjustments importer progresses. The checker then reports "This
+day-4 total waits for adjustments to finish supplying batches through receipt day 6."
 
 ## External transactions
 
