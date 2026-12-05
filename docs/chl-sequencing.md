@@ -47,9 +47,10 @@ The proposal adds five mechanisms:
   event. Every event **happens before** the data and computation that it anchors. All anchored data
   and computation **eventually happens**. A computation can be anchored by zero or more events. A
   function that must run anchored requires the capability `Temporal`. Anchored data implements the
-  `Temporal` trait [Open]. Reading an element that carries events creates a temporal context. An
-  element of a source's stream carries events. A computation that observes the world, affects the
-  world or runs a transaction runs only in a temporal context. See
+  `Temporal` trait [Open]. The anchor propagates to every computation that depends on the anchored
+  data, directly or through other computations. Every element of a source's stream is anchored. So
+  reading such an element creates a temporal context. A computation that observes the world, affects
+  the world or runs a transaction runs only in a temporal context. See
   [Temporal positions](#temporal-positions).
 - **The context decides how statements compose.** Every context holds a `Concurrency` capability.
   Its value is `sequential` or `concurrent`. Two statements written one after another run in written
@@ -74,9 +75,9 @@ and requires `Temporal`. See [Transactions](#transactions).
 
 A `with` block changes only the context of its body. It sets `Concurrency`, and it supplies and
 removes capabilities. The order of the statements in the body follows from that context. No `with`
-block supplies `Temporal`. Reading an element that carries events supplies `Temporal`. For example,
-each iteration of a `for` loop over a source's stream reads one element. See
-[Values carry events](#values-carry-events).
+block supplies `Temporal`. Reading an anchored element supplies `Temporal`, because the element's
+anchor propagates to the computation that reads it. For example, each iteration of a `for` loop over
+a source's stream reads one element. See [Anchors propagate](#anchors-propagate).
 
 Ordering and `Temporal` are independent:
 
@@ -510,13 +511,13 @@ Each failure is held at its element's position. Over an unbounded source, the co
   anchors. A computation is anchored by zero or more events.
 - **An external call, a reading and a transaction require `Temporal`.** `Temporal` holds where at
   least one event anchors the computation.
-- **Iterating a collection whose keys carry events discharges `Temporal`.** A source's stream is
+- **Iterating a collection whose keys are anchored discharges `Temporal`.** A source's stream is
   such a collection. A `for` loop over it discharges `Temporal` for the loop body. A comprehension
-  over it discharges `Temporal` for the element. [Values carry events](#values-carry-events) extends
+  over it discharges `Temporal` for the element. [Anchors propagate](#anchors-propagate) extends
   this rule to every read of an element.
 - **`Temporal` is separate from `AffectWorld` and from `InOrder`.** No construct discharges
   `AffectWorld`. See [Output outside the program](chl-spec.md#output-outside-the-program).
-- **"A collection's keys carry events" and "a function requires `Temporal`" are two properties.**
+- **"A collection's keys are anchored" and "a function requires `Temporal`" are two properties.**
   [The `Temporal` trait and capability](#the-temporal-trait-and-capability) gives the mechanism for
   each.
 - **No event anchors the top level.** std provides sources of startup events. `sys::started()` gives
@@ -528,19 +529,23 @@ must then supply `Temporal`. A command that runs a script once, such as `cambra 
 placeholder), supplies it. `cambra run` starts a program that keeps running. It does not supply
 `Temporal`.
 
-#### Values carry events
+#### Anchors propagate
 
 **[Tentative]**
 
-- **A value carries the events that anchor the computation that made it.** A computation is anchored
-  by the events of its position's keys. It is also anchored by the events of the values that it
-  uses. In a sequential context, it is also anchored by the events of the statements before it,
-  because it starts after they end.
-- **Storing a value in a collection does not anchor the collection.** The collection carries the
-  events of the computation that made the collection. Each element keeps its own events.
-- **Reading an element anchors the computation that reads it.** The computation gets the element's
-  events. A `for` loop and a comprehension read every element. A lookup `𝑐[𝑘]` reads one element. An
-  aggregate such as `len(𝑐)` reads every element.
+- **An event anchors every computation that depends on it, directly or through other computations.**
+  A computation depends on its position's keys and on the values that it uses. In a sequential
+  context, it also depends on the statements before it, because it starts after they end. The events
+  that anchor any of these also anchor the computation.
+- **A value is anchored by the events that anchor the computation that made it.** So the anchor
+  propagates from a computation to the values that it makes, and from those values to every
+  computation that uses them.
+- **Storing a value in a collection does not anchor the collection.** The collection is anchored by
+  the events that anchor the computation that made the collection. Each element keeps its own
+  anchor.
+- **Reading an element anchors the computation that reads it.** The element's anchor propagates to
+  the computation. A `for` loop and a comprehension read every element. A lookup `𝑐[𝑘]` reads one
+  element. An aggregate such as `len(𝑐)` reads every element.
 - **A computation that reads elements of several collections is anchored by all of their events.**
   It runs after the last of those events. So the read of an earlier element waits for the later one.
 
@@ -553,20 +558,18 @@ Three encodings answer the question for `Temporal`:
    [The `Temporal` trait and capability](#the-temporal-trait-and-capability). A read outside a loop
    anchors nothing. So a call that uses a looked-up value at a position that is not temporal is an
    error.
-2. **Within a body.** The checker also records whether each value in a function body carries an
-   event. An element read from a collection whose domain is temporal carries an event. An
-   expression's value carries an event where one of its operands or arguments carries one. In a
-   sequential context, each statement after an anchored statement is anchored. A call is anchored
-   where its position is temporal or one of its arguments carries an event. Signatures do not
-   change. So when a function reads an element and returns a value derived from it, its caller gets
-   a value that carries no event.
-3. **In signatures.** A function type also records whether its result carries an event. The compiler
-   infers it like a `causes` clause. It uses a variable where the result carries the events of the
-   arguments. A function that reads an element then passes the element's events to its caller.
+2. **Within a body.** The checker also records whether each value in a function body is anchored. An
+   element read from a collection whose domain is temporal is anchored. An expression's value is
+   anchored where one of its operands or arguments is anchored. In a sequential context, each
+   statement after an anchored statement is anchored. A call is anchored where its position is
+   temporal or one of its arguments is anchored. Signatures do not change. So when a function reads
+   an element and returns a value derived from it, the anchor does not propagate to the caller.
+3. **In signatures.** A function type also records whether its result is anchored. The compiler
+   infers it like a `causes` clause. It uses a variable where the arguments' anchors propagate to
+   the result. A function that reads an element then propagates the element's anchor to its caller.
 
 The second encoding is the proposal. It accepts every read within a body, and it changes no
-signature. When a caller needs the events of an element, the function takes the element as an
-argument.
+signature. When a caller needs an element's anchor, the function takes the element as an argument.
 
 #### Positions are domains
 
@@ -590,7 +593,7 @@ Two operations convert between control and data:
 **[Tentative]**
 
 ```python
-trait Temporal(D)    # every key of D carries at least one event
+trait Temporal(D)    # at least one event anchors every key of D
 ```
 
 - **A collection `D |=> V` provides time where `Temporal(D)` holds.**
@@ -619,10 +622,10 @@ The compiler derives the instances from the structure of a domain:
 | Domain | `Temporal` |
 | --- | --- |
 | A source's domain | Yes: std declares the instance for each source |
-| A position extension or product `(𝑃, 𝐷)` | If either side is temporal; a key carries the events of both sides |
+| A position extension or product `(𝑃, 𝐷)` | If either side is temporal; the events that anchor both sides anchor a key |
 | A feed's domain, a sum over its sites' positions | If every site's position is temporal |
 | A refinement `{𝐷 \| 𝑝}` | If `𝐷` is temporal |
-| A group-by's domain, the group keys present in its input | If the input's domain is temporal; a key carries the events of its group's elements |
+| A group-by's domain, the group keys present in its input | If the input's domain is temporal; the events that anchor its group's elements anchor a key |
 | `()`, a literal range, a base type such as `String` | No |
 
 **[Open]** — whether the property is a trait. Instances on literal ranges and nominal types may be
@@ -634,8 +637,8 @@ signatures show, is the same either way.
 **[Tentative]** Opening a source and binding a sink are allowed at the top level. Neither happens at
 a point in time:
 
-- **Opening a source declares a stream.** Each element of the stream carries the event that produced
-  it.
+- **Opening a source declares a stream.** The event that produced each element of the stream anchors
+  that element.
 - **Binding a sink sends each element of a feed at that element's position.** Each send is anchored
   through data, so the feed's domain must be temporal. A sink bound to a feed that is fed at the top
   level is an error.
@@ -652,7 +655,7 @@ declarations get a requirement of their own.
 arrive. An external call's arguments have to be fixed by the events that anchor the call. Either a
 transaction pins the arguments, or a rule limits the arguments to values that those events fix.
 
-Under [Values carry events](#values-carry-events), `len(reqs)` carries the event of every request,
+Under [Anchors propagate](#anchors-propagate), the event of every request anchors `len(reqs)`,
 including later requests. So `len(reqs)` waits for the end of `reqs`, which may not end. It is
 written `await len(reqs)` ([Completion](#completion)). An external call that uses it in the
 iteration for `r` waits for the end of `reqs`. The call waits until its arguments are fixed. So the
@@ -676,9 +679,9 @@ for _ in sys::started():
     log::info("started")
 ```
 
-#### How an anchor travels
+#### How an anchor propagates
 
-**[Tentative]** An anchor travels in two ways:
+**[Tentative]** An anchor propagates in two ways:
 
 - **Through control.** `for r in server::requests:` anchors everything in its body to the event that
   produced `r`. This includes calls whose arguments do not mention `r`.
@@ -691,13 +694,13 @@ out: Feed(_)
 for r in server::requests:    # anchored by r's event
     purchase(parse(r))
     out << tag(r)             # out holds this contribution at r's position
-for x in out:                 # anchored: every key of out carries an r's event
+for x in out:                 # anchored: an r's event anchors every key of out
     notify(x)                 # once per x, so once per r
 ```
 
-A literal collection carries no events. Iterating a literal collection in an anchored body
-multiplies the positions, but it adds no events. Iterating a literal collection at the top level
-anchors nothing:
+No event anchors a literal collection. Iterating a literal collection in an anchored body multiplies
+the positions, but it adds no events. Iterating a literal collection at the top level anchors
+nothing:
 
 ```python
 for r in server::requests:
@@ -718,9 +721,9 @@ for u in ["a", "b"]:           # position 0..2: not temporal
         http::post(u, "")      # error
 ```
 
-Suppose `out` in the example under [How an anchor travels](#how-an-anchor-travels) were also fed at
-the top level. Then one of its sites would have the position `()`. The feed's domain would not be
-temporal, and the error would appear at `notify`.
+Suppose `out` in the example under [How an anchor propagates](#how-an-anchor-propagates) were also
+fed at the top level. Then one of its sites would have the position `()`. The feed's domain would
+not be temporal, and the error would appear at `notify`.
 
 A function that preserves its argument's domain preserves the anchor. Its signature never mentions
 `Temporal`:
@@ -730,11 +733,11 @@ def tagged(D, xs: D |=> T) -> D |=> (T, Tag): ...
 ```
 
 `tagged(server::requests)` returns a collection over the source's domain. So iterating the result is
-anchored. An aggregate reads every element of its input. So its result carries all of their events,
-and a call that uses the result runs after the last of them. See
-[Values carry events](#values-carry-events). An unbounded input may have no last event. So an
-aggregate over an unbounded input may not end. A computation that uses its result writes it with
-`await`. See [Completion](#completion).
+anchored. An aggregate reads every element of its input. So the anchors of all of them propagate to
+its result, and a call that uses the result runs after the last of their events. See
+[Anchors propagate](#anchors-propagate). An unbounded input may have no last event. So an aggregate
+over an unbounded input may not end. A computation that uses its result writes it with `await`. See
+[Completion](#completion).
 
 ## Completion
 
@@ -1123,8 +1126,8 @@ Two requests run their read and write of the configuration one at a time. So no 
 3. **The std audit.** Which std APIs require `InOrder`. The table under
    [Which functions require `InOrder`](#which-functions-require-inorder) is the starting point.
 4. **The mechanism for `Temporal`.** Whether it is a trait on domains or a property that the
-   compiler tracks. Where the checker records the events that values carry. See
-   [Values carry events](#values-carry-events).
+   compiler tracks. Where the checker records how anchors propagate to values. See
+   [Anchors propagate](#anchors-propagate).
 5. **The name `Temporal`.** Temporal is also the name of a durable-execution product. A reader may
    take `requires Temporal` for an integration with it. "Time-anchored" was also proposed.
 6. **Boxed collections.** `List`, `Collection` and boxed values put their domain in a sum witness.
