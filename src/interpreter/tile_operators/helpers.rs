@@ -488,9 +488,16 @@ pub(crate) fn process_tile_result(
     }
 }
 pub(crate) fn extract_predicate(pred: &Predicate, path: &[TilePathStep]) -> Predicate {
-    if path.is_empty() || pred.as_bool().is_some() {
+    if path.is_empty() {
         return pred.clone();
-    };
+    }
+    if let Some(all) = pred.as_bool() {
+        return if all {
+            Predicate::True
+        } else {
+            Predicate::False
+        };
+    }
 
     let expanded = pred.expanded_record();
     let pred = expanded.as_ref();

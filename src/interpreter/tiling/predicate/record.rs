@@ -5,18 +5,11 @@ use super::{Extent, HashMap, Predicate, RecordTrie, SmolStr, Value};
 pub enum RecordPredicate {
     /// Every combination of the admitted field values is present.
     Product(HashMap<SmolStr, Predicate>),
-    /// Later field choices depend on earlier ones.
+    /// Ordered intervals for materialized record keys and indexed set operations.
     Indexed(RecordTrie),
 }
 
 impl RecordPredicate {
-    pub(super) fn from_index(index: RecordTrie) -> Self {
-        match index.independent_fields() {
-            Some(fields) => Self::Product(fields),
-            None => Self::Indexed(index),
-        }
-    }
-
     pub(super) fn contains(&self, value: &Value) -> bool {
         match (self, value) {
             (Self::Product(predicates), Value::Record(fields)) => predicates
@@ -47,7 +40,28 @@ mod tests {
     use crate::interpreter::Tile;
 
     #[test]
-    fn filling_the_missing_corner_makes_the_two_fields_independent() {
+    fn an_index_covering_every_boolean_pair_is_universal() {
+        use crate::interpreter::ColumnValue;
+        let keys = |x, y| {
+            Predicate::from_column_value(&Tile::record(HashMap::from([
+                ("x".into(), Tile::Scalar(ColumnValue::Bools(x))),
+                ("y".into(), Tile::Scalar(ColumnValue::Bools(y))),
+            ])))
+        };
+        let full = keys(
+            vec![false, false, true, true],
+            vec![false, true, false, true],
+        );
+        assert!(matches!(
+            full,
+            Predicate::Record(RecordPredicate::Indexed(_))
+        ));
+        assert!(full.is_true());
+        assert!(!keys(vec![false, true], vec![true, false]).is_true());
+    }
+
+    #[test]
+    fn filling_the_missing_corner_keeps_the_index_and_allows_a_field_split() {
         let keys = |customers, orders| {
             Predicate::from_column_value(&Tile::record(HashMap::from([
                 ("customer".into(), Tile::from_uints(customers)),
@@ -62,8 +76,11 @@ mod tests {
         ));
         assert!(matches!(
             four,
-            Predicate::Record(RecordPredicate::Product(_))
+            Predicate::Record(RecordPredicate::Indexed(_))
         ));
+        let fields = HashMap::from([("customer".into(), ()), ("order".into(), ())]);
+        let product = Predicate::record(four.split_record(&fields));
+        assert!(super::super::same_region(&four, &product));
         let missing = Value::Record(HashMap::from([
             ("customer".into(), Value::UInt(9)),
             ("order".into(), Value::UInt(3)),
