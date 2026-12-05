@@ -24,12 +24,14 @@
 import "./style.css";
 import { copyToClipboard } from "./clipboard";
 import { renderPaneMenu } from "./paneMenu";
+import { PaneSizes, loadPaneSizes, paneSizesKey, savePaneSizes } from "./paneSizes";
 import {
   PaneVisibility,
   browserStorage,
   loadHiddenPanes,
   saveHiddenPanes,
 } from "./paneVisibility";
+import { Split } from "./splitters";
 import { Store } from "./store";
 import { SourceView } from "./sourceView";
 import { ElkLayout } from "./graph/elk";
@@ -491,6 +493,33 @@ export function renderApp(
   // editor measures itself against a panel that is briefly the whole row.
   const mounted = panes.map((pane) => renderPane(panels, pane));
 
+  const sizesKey = paneSizesKey("row");
+  const sizes = new PaneSizes(
+    panes.map((pane) => pane.id),
+    storage ? loadPaneSizes(storage, sizesKey) : undefined,
+  );
+  const saveSizes = () => {
+    if (storage) savePaneSizes(storage, sizesKey, sizes);
+  };
+  const split = new Split(
+    panes.map((pane, i) => ({ id: pane.id, label: pane.label, element: mounted[i].panel })),
+    sizes,
+    "row",
+    {
+      isVisible: (id) => visibility.isVisible(id),
+      canClose: (id) => visibility.canHide(id),
+      close: (id) => visibility.setVisible(id, false),
+      changed: () => {
+        saveSizes();
+        // CodeMirror's own resize observer can drop a resize (see the source
+        // pane's `mount`), so a pane that changed size is measured again.
+        mounted.forEach(({ reveal }, i) => {
+          if (visibility.isVisible(panes[i].id)) reveal?.();
+        });
+      },
+    },
+  );
+
   // Hidden panes keep their views. Tearing one down would leak its store
   // subscription (neither view keeps the unsubscribe handle), lose every
   // expand/collapse in a tree, and come back blank — the views react to
@@ -500,6 +529,7 @@ export function renderApp(
       (last, pane, i) => (visibility.isVisible(pane.id) ? i : last),
       -1,
     );
+    let reopened = false;
     mounted.forEach(({ panel, reveal }, i) => {
       const visible = visibility.isVisible(panes[i].id);
       const wasHidden = panel.classList.contains("hidden");
@@ -508,8 +538,14 @@ export function renderApp(
       // cannot be `:last-child`: that is DOM order, so hiding the rightmost
       // pane would leave a border against the window edge.
       panel.classList.toggle("last-visible", i === lastVisible);
-      if (visible && wasHidden) reveal?.();
+      if (visible && wasHidden) {
+        sizes.reopened(panes[i].id);
+        reopened = true;
+        reveal?.();
+      }
     });
+    split.apply();
+    if (reopened) saveSizes();
   };
 
   // Pinning reveals the pane: an affordance that produced no visible result

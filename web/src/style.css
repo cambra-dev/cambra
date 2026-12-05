@@ -173,13 +173,73 @@ body {
   flex: 1 1 auto;
   min-height: 0;
 }
+/* `--pane-weight` is the pane's share of its split, which `splitters.ts` writes
+   from `paneSizes.ts`. */
 .panel {
   display: flex;
   flex-direction: column;
-  flex: 1 1 0;
+  flex: var(--pane-weight, 1) 1 0;
   min-width: 0;
   min-height: 0;
+  /* A pane dragged narrower than its title clips it, rather than painting it
+     over its neighbour. */
+  overflow: hidden;
   border-right: 1px solid var(--border);
+}
+/* A divider takes no length: its grab region overhangs the border it sits
+   beside, so the panes' widths are their weights' alone. */
+.splitter {
+  position: relative;
+  flex: 0 0 0;
+  z-index: 3;
+  outline: none;
+  touch-action: none;
+}
+.splitter::before {
+  content: "";
+  position: absolute;
+  inset: 0 -4px 0 -4px;
+  cursor: col-resize;
+}
+.splitter-column::before {
+  inset: -4px 0 -4px 0;
+  cursor: row-resize;
+}
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 -2px;
+  width: 3px;
+  background: var(--edge);
+  opacity: 0.6;
+}
+.splitter-column:hover::after,
+.splitter-column:focus-visible::after,
+.splitter-column.dragging::after {
+  inset: -2px 0 0 0;
+  width: auto;
+  height: 3px;
+}
+/* A drag in progress keeps its cursor over the panes it passes, and selects no
+   text in them. */
+body.resizing-row,
+body.resizing-row * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+body.resizing-column,
+body.resizing-column * {
+  cursor: row-resize !important;
+  user-select: none;
+}
+/* A pane dragged under `CLOSE_BELOW`, which closes if the drag ends there. */
+.split-closing {
+  background: color-mix(in srgb, var(--err) 28%, var(--bg-panel)) !important;
+}
+.split-closing > * {
+  opacity: 0.35;
 }
 .panel.hidden {
   display: none;

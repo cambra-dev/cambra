@@ -46,6 +46,7 @@ See [Running it](../docs/inspector.md#running-it). No `cargo`? After `npm run bu
 | **Mod-Enter** in an edited source pane | Reloads `main` with the pane's text. Accepted, the panes redraw on the new version and the strip reports how many operators it kept. Refused, the errors are underlined where they are and the running version keeps running. See [Editing the program](#editing-the-program). |
 | **Hover a squiggle** in the source | The diagnostic message. Type errors underline the offending span — and still render even when the program fails to compile, since the source panel always loads. |
 | **Open the ☰ Panes menu** in the header | A checkbox per pane. Unchecking one hides it and widens the rest; the hidden set persists across reloads. Every pane is listed, Source included — the invariant is that the layout is never empty, so the last visible pane's checkbox is disabled rather than Source being pinned. Panes cannot be reordered. |
+| **Drag the divider** between two panes | Moves width between those two panes and no other; double-click resets them, and a focused divider moves 16px per arrow key. A pane dragged under 20px is tinted, and closes on release as if unchecked in the Panes menu; checking it again restores the width it had before the drag. Widths persist across reloads. |
 | **Click a pane's Copy button** | Copies that pane's text to the clipboard. The source pane yields the program verbatim; a tree pane yields one indented line per row; the Diagnostics pane yields each card's three lines. The button reports the outcome — a refused write says so rather than looking like it worked. |
 
 The header shows the program name, the snapshot kind (`post-inference`, or
@@ -217,6 +218,13 @@ The frontend is vanilla TypeScript (no framework), split into small modules:
 - `paneVisibility.ts` — which panes the layout shows, and the `localStorage`
   round-trip. DOM-free, and deliberately not in the store: `Store`'s one
   listener carries a `Resolved`, which is the resolution of a *selection*.
+- `paneSizes.ts` — each pane's share of the row, as a weight, and the drag that
+  moves length between two neighbours. DOM-free. A hidden pane keeps its weight;
+  one a drag closed lends it to the neighbour, which returns it when the pane is
+  shown again.
+- `splitters.ts` — the dividers, which measure the two panes beside them at the
+  press, coalesce moves into one paint per frame, and hand a pane dragged shut
+  to `PaneVisibility`.
 - `paneMenu.ts` — the header's checkbox dropdown. It reads `PaneVisibility`
   rather than caching it, so an external change reaches the boxes.
 - `reload.ts` — reloading from the source pane: whether the server takes a
