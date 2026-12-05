@@ -2238,17 +2238,26 @@ impl Tile {
     /// levels"), so what `level` states on its own is not all that is complete there: a
     /// producer may say it once, at the outermost level that settles.
     pub(crate) fn completion_at(&self, level: CurryLevel) -> Predicate {
+        self.completions_through(level, |_| {})
+    }
+
+    /// Visit each ancestor's completion in depth order and return the selected level's
+    /// completion. Each statement is moved to its consumer after its child inherits it.
+    pub(crate) fn completions_through(
+        &self,
+        level: CurryLevel,
+        mut ancestor: impl FnMut(Predicate),
+    ) -> Predicate {
         let mut node = self;
-        let mut complete = Predicate::False;
-        for depth in 0..=level.index() {
+        let mut complete = node.level_statement();
+        for _ in 0..level.index() {
             let Tile::DataFunction { codomain, .. } = node else {
                 panic!("{level} of {self:?} has no level there")
             };
-            complete = match depth {
-                0 => node.level_statement(),
-                _ => complete.descend(1).union(&node.level_statement()),
-            };
             node = codomain;
+            let next = complete.descend(1).union(&node.level_statement());
+            ancestor(complete);
+            complete = next;
         }
         complete
     }
