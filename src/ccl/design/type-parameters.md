@@ -483,8 +483,9 @@ redelivery each is replaced by the base it resolves to (`settle_assumptions`), s
 assumption is matched by equality. A copy whose rows are all kept is not reset: they answer it as
 they answer the definition's own obligation, and redelivering one would deposit the nested
 definition's associated types into the clone's variables, which sit below that definition's
-level. Freshening writes bounds directly and so does not deliver; the redelivery, which reads the
-bounds transitively, replaces it. That a reset obligation resolves
+level. Freshening writes bounds directly. Redelivery walks those bounds and composes each edge's
+substitution into the operand's scope. It applies the composed substitution to each contribution
+before offering it to the obligation. That a reset obligation resolves
 follows from the use having satisfied every requirement at the same types; one that did not would
 be an error the definition alone does not raise, which is reported at the use.
 

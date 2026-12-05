@@ -1235,6 +1235,11 @@ A missing product field is a type error. Product projection and collection looku
 `t[0]` is rejected, not interpreted as `t.0`. Projections compose, as in `r.p.1` and `t.0.b`.
 An identifier cannot begin with a digit, so named and positional field syntax do not collide.
 
+The `Indexable` trait supplies the structural `Entries` collection used by a lookup.
+Every structural collection supplies itself. The key and its positions must be comparable by
+`Equatable` at their respective types; lookup does not join them at a common supertype.
+For a record key, the field sets must agree.
+
 Checked lookup `c[k]` returns `Option::some` with the value when the key is present and `Option::none`
 when absent. For a set, the value is unit. Presence can be established before the domain is final;
 absence requires the final domain. A live feed with no final domain may never answer an absent-key

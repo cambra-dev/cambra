@@ -6391,14 +6391,7 @@ fn checked_lookup_boundaries() {
             indoc::indoc! {r#"
                 xs = [10, 20, 30]
                 xs[0]"#},
-            "a range domain has no membership refinement",
-        ),
-        (
-            indoc::indoc! {r#"
-                def f(m <: Map(Int, Int)):
-                    m[1]
-                f"#},
-            "a bounded parameter is unresolved where the relaxation runs",
+            "a list's keys are UInt",
         ),
         (
             indoc::indoc! {r#"
@@ -6412,18 +6405,25 @@ fn checked_lookup_boundaries() {
             "expected a rejection: {why}"
         );
     }
-    // The exact form binds `m` at `Map(Int, Int)` itself, so the relaxation has a domain
-    // to strip the token from and the lookup answers `Option(Int)`.
-    assert_eq!(
-        infer_program(indoc::indoc! {r#"
+    for program in [
+        indoc::indoc! {r#"
             def f(m: Map(Int, Int)):
                 m[1]
-            f"#})
-        .codomain()
-        .expect("f is a function")
-        .to_string(),
-        "Option(Int)"
-    );
+            f(box(map([1: 10])))"#},
+        indoc::indoc! {r#"
+            def f(m <: Map(Int, Int)):
+                m[1]
+            f(box(map([1: 10])))"#},
+    ] {
+        assert_eq!(
+            infer_program(program)
+                .option_payload()
+                .expect("checked lookup returns an Option")
+                .peel_refinements(),
+            &int(),
+            "{program}"
+        );
+    }
 }
 /// A `Set(K)` is `Map(K, unit)`, so its checked lookup answers `Option(unit)` —
 /// membership as a value, which is what `k in s` will be built on. The set half of the
@@ -6456,13 +6456,7 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
 /// ([`products_are_equatable_componentwise`]). Nothing else about a keyed collection reads
 /// the key's shape.
 ///
-/// Pinned: with the `map`'s entries bound once (`src/ccl/design/collections.md`, "A group-by's
-/// collection is bound once"), inferring through [`infer_program`] reaches the group predicate
-/// again while resolving its own type slots, and coalescing panics. Expected: `Option(Int)`.
-/// Compiled, the program answers it, under `cambra check` too, and
-/// `joins_aggregates_groupby.rs`'s `a_product_keys_a_collection` runs it.
 #[test]
-#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
 fn a_product_keys_a_collection() {
     assert_eq!(
         infer_program(indoc! {r#"
@@ -6505,7 +6499,7 @@ fn a_product_keys_a_collection() {
     "#});
     assert!(
         errs.iter().any(|e| format!("{e:?}").contains(
-            "operand 2 is {{Int where _ == 1}, {Int where _ == 2}, {Int where _ == 3}}, but the \
+            "operand 1 is {{Int where _ == 1}, {Int where _ == 2}, {Int where _ == 3}}, but the \
              only type accepted there is {Int, Int}"
         )),
         "a 3-tuple key must not reach a pair-keyed map, got {errs:?}"
