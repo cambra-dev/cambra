@@ -1,6 +1,7 @@
 use crate::interpreter::Tile;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::tiling::CompleteKeys;
 use bit_set::BitSet;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -107,9 +108,10 @@ impl MapResult {
     }
 }
 
-/// The keys an application looks up that the function has not called complete, each with the
-/// complete input paths that look it up. `lookups` pairs each input path with the key it looks
-/// up; `complete` is the input's statement over whole paths.
+/// The keys an application looks up that the function has not settled, each with the complete
+/// input paths that look it up. `lookups` pairs each input path with the key it looks up;
+/// `complete` is the input's statement over whole paths, and `answered` the function's settled
+/// keys.
 ///
 /// Beneath every other complete input path the looked-up key is complete in the function, so
 /// everything gathered beneath it is complete, and [`restate_gathered`] states that with one
@@ -117,12 +119,12 @@ impl MapResult {
 fn incomplete_lookups(
     lookups: impl Iterator<Item = (Vec<Value>, Value)>,
     complete: &Predicate,
-    f_domain_predicate: &Predicate,
+    answered: &CompleteKeys,
 ) -> Vec<(Value, Predicate)> {
     // Keys in the order they first appear, so the statement is spelled the same way each time.
     let mut by_key: Vec<(Value, Vec<Predicate>)> = Vec::new();
     for (path, key) in lookups {
-        if !complete.contains_path(&path) || f_domain_predicate.contains(&key) {
+        if !complete.contains_path(&path) || answered.contains(&key) {
             continue;
         }
         let path = Predicate::exactly(&path);
@@ -183,12 +185,17 @@ fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool])
 }
 
 /// Withholds each argument at `level` of `input` that the function has not answered, the
-/// arguments outside `answered`, its `domain_predicate`: the argument's row is dropped, and its
+/// arguments outside `answered`, its settled keys: the argument's row is dropped, and its
 /// key path taken out of every level's statement, since the row arrives later beneath each
 /// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
 /// argument the function answers without holding it in `defined`, its domain, is a key the
 /// function states absent: its row is dropped and its path stays complete.
-fn withhold_unanswered(input: &mut Tile, level: CurryLevel, answered: &Predicate, defined: &Tile) {
+fn withhold_unanswered(
+    input: &mut Tile,
+    level: CurryLevel,
+    answered: &CompleteKeys,
+    defined: &Tile,
+) {
     let arguments = input.values_at(level);
     // The arguments stand beneath the keys of the level above them, so their paths are the
     // rows at `level`.
@@ -430,7 +437,7 @@ impl MapResultProducer {
         mut input_tile: Tile,
         f_domain: &Tile,
         f_groups: &Tile,
-        f_domain_predicate: &Predicate,
+        answered: &CompleteKeys,
     ) -> Tile {
         let innermost = CurryLevel::new(
             self.level
@@ -442,7 +449,7 @@ impl MapResultProducer {
         for i in 0..f_domain.len() {
             f_index.entry(f_domain.index_at(i)).or_default().push(i);
         }
-        withhold_unanswered(&mut input_tile, self.level, f_domain_predicate, f_domain);
+        withhold_unanswered(&mut input_tile, self.level, answered, f_domain);
         // Every argument left is settled and held. An argument the function settles without
         // holding has had its row dropped by `withhold_unanswered`, so it is absent from the
         // result. `Restrict`'s rejected keys are such arguments, because [`Self::apply`] reads
@@ -518,6 +525,14 @@ impl MapResultProducer {
         };
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
+        // The keys the function has settled: the keys it states complete, absent ones included,
+        // and the held keys whose values are complete (`Tile::complete_keys`). A held value can
+        // be complete without its key being stated: a held scalar, or a value whose parts
+        // arrived in separate deliveries, none of which states the key.
+        let answered = match &function_tile {
+            Tile::DataFunction { .. } => function_tile.complete_key_set(),
+            _ => CompleteKeys::nothing(),
+        };
 
         // A function whose values are themselves a collection needs special-case handling:
         // the application adds a level, so it rebuilds the tile around it rather than
@@ -528,7 +543,6 @@ impl MapResultProducer {
             && let Tile::DataFunction {
                 domain: f_domain,
                 codomain: f_groups,
-                domain_predicate: f_domain_predicate,
                 ..
             } = function_tile
         {
@@ -538,11 +552,11 @@ impl MapResultProducer {
             // A scalar argument has no enclosing level. Its result is the group itself.
             if self.level == CurryLevel::OUTERMOST {
                 // A key absent from a **settled** grouping is a genuinely empty group; one
-                // absent from an unsettled grouping is simply not answered yet. Only
-                // `domain_predicate` separates those, which is the same thing the stream
-                // case's incomplete-domain set records.
+                // absent from an unsettled grouping is simply not answered yet. `answered`
+                // separates those, which is the same thing the stream case's incomplete-domain
+                // set records.
                 let key = input_tile.as_single();
-                let settled = key.as_ref().is_some_and(|k| f_domain_predicate.contains(k));
+                let settled = key.as_ref().is_some_and(|k| answered.contains(k));
                 let rows: Vec<usize> = match key.filter(|_| settled) {
                     Some(k) => (0..f_domain.len())
                         .filter(|&i| f_domain.index_at(i) == k)
@@ -565,7 +579,7 @@ impl MapResultProducer {
             // levels kept above the groups it gathers.
             if matches!(&input_tile, Tile::DataFunction { codomain, .. } if codomain.is_data_function())
             {
-                return self.apply_beneath(input_tile, &f_domain, &f_groups, &f_domain_predicate);
+                return self.apply_beneath(input_tile, &f_domain, &f_groups, &answered);
             }
 
             let Tile::DataFunction {
@@ -605,8 +619,8 @@ impl MapResultProducer {
             // One group per kept row: its value's entries in the function, whose groups run
             // together under it.
             let mut groups: Vec<Vec<usize>> = Vec::new();
-            // Input domain values whose mapping the function has not answered: its
-            // `domain_predicate` is false for the corresponding input codomain value.
+            // Input domain values whose argument the function has not settled: `answered` does
+            // not contain the corresponding input codomain value.
             let mut incomplete_domain = Tile::from_values(Vec::new(), &domain_extent);
 
             // An unanswered argument keeps the part of its group that has arrived, unlike
@@ -617,7 +631,7 @@ impl MapResultProducer {
             // row.
             for i in 0..sorted_domain.len() {
                 let codomain_value = sorted_codomain_values.index_at(i);
-                if !f_domain_predicate.contains(&codomain_value) {
+                if !answered.contains(&codomain_value) {
                     incomplete_domain.append_column(Tile::from_values(
                         vec![sorted_domain.index_at(i)],
                         &domain_extent,
@@ -658,7 +672,7 @@ impl MapResultProducer {
                     )
                 }),
                 &domain_predicate,
-                &f_domain_predicate,
+                &answered,
             );
             let mut applied = gather_applied(&f_groups, &groups);
             applied.map_level_predicates(&mut |depth, stated| {
@@ -672,32 +686,25 @@ impl MapResultProducer {
             );
         }
 
-        // A data function may be applied before it has answered every key:
-        // `domain_predicate` separates a key the function will never answer from one it has
+        // A data function may be applied before it has answered every key: `answered`
+        // separates a key the function has settled, held or stated absent, from one it has
         // not answered yet. A key whose argument the function has not answered is withheld —
         // dropped from this tile, and subtracted from its predicate — so the consumer pulls
         // again once the function has it. A whole value is withheld whole, as no rows, which
         // is a value not known yet. The nested branch above draws the same distinction
         // through `incomplete_domain`.
-        if let Tile::DataFunction {
-            domain_predicate: f_domain_predicate,
-            ..
-        } = &function_tile
+        if let Tile::DataFunction { .. } = &function_tile
             && self.level == CurryLevel::OUTERMOST
             && !input_tile
                 .as_single()
-                .is_some_and(|key| f_domain_predicate.contains(&key))
+                .is_some_and(|key| answered.contains(&key))
         {
             input_tile = input_tile.select_indices(std::iter::empty(), 0);
         }
-        if let Tile::DataFunction {
-            domain: f_keys,
-            domain_predicate: f_domain_predicate,
-            ..
-        } = &function_tile
+        if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && input_tile.is_data_function()
         {
-            withhold_unanswered(&mut input_tile, self.level, f_domain_predicate, f_keys);
+            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys);
         }
 
         // A function whose values hold a level under a record cannot be applied through a
@@ -708,7 +715,6 @@ impl MapResultProducer {
         if let Tile::DataFunction {
             domain: f_keys,
             codomain: f_values,
-            domain_predicate: f_domain_predicate,
             ..
         } = &function_tile
             && f_values.holds_a_level()
@@ -738,7 +744,7 @@ impl MapResultProducer {
                             .enumerate()
                             .map(|(i, path)| (path, arguments.index_at(i))),
                         &complete,
-                        f_domain_predicate,
+                        &answered,
                     );
                     gathered.map_level_predicates(&mut |depth, stated| {
                         restate_gathered(stated, depth, &complete, &incomplete)
@@ -751,14 +757,13 @@ impl MapResultProducer {
                         .map(|i| arguments.index_at(i))
                         .collect();
                     gathered.map_level_predicates(&mut |depth, stated| {
-                        keys.iter().fold(Predicate::True, |all, key| {
-                            match f_domain_predicate.contains(key) {
+                        keys.iter()
+                            .fold(Predicate::True, |all, key| match answered.contains(key) {
                                 true => all,
                                 false => {
                                     all.intersect(&stated.within(std::slice::from_ref(key), depth))
                                 }
-                            }
-                        })
+                            })
                     });
                 }
             }
@@ -2149,13 +2154,18 @@ mod tests {
         let key = || Tile::record([("k".into(), Tile::from_ints(vec![7]))].into());
         let group = Tiling::data_function(uint.clone(), Tiling::cells(int));
         let fn_tiling = Tiling::data_function(key_extent.clone(), group.clone());
-        let make_fn = |settled| {
+        // An unsettled key's group is open: a group stated complete makes its held key whole,
+        // which settles it (`Tile::complete_keys`).
+        let make_fn = |settled: bool| {
             Tile::data_function(
                 key(),
                 Box::new(Tile::data_function(
                     Tile::from_uints(vec![0]),
                     Box::new(Tile::from_ints(vec![42])),
-                    Predicate::True,
+                    match settled {
+                        true => Predicate::True,
+                        false => Predicate::False,
+                    },
                     BitSet::new(),
                 )),
                 if settled {
@@ -2201,8 +2211,8 @@ mod tests {
                 }
             );
         }
-        // A flat lookup takes a different application path. A held key with
-        // a provisional value still cannot answer the scalar lookup.
+        // A flat lookup takes a different application path. A held scalar is final, so the
+        // held key answers the scalar lookup whether or not the function states it.
         let integer = Tiling::cells(Extent::Base(BaseType::Int));
         for settled in [false, true] {
             let function = Tile::data_function(
@@ -2223,10 +2233,7 @@ mod tests {
                 &integer,
                 0,
             );
-            assert_eq!(
-                answer,
-                Tile::from_ints(if settled { vec![42] } else { vec![] })
-            );
+            assert_eq!(answer, Tile::from_ints(vec![42]));
         }
         let input = Tile::data_function(
             Tile::from_uints(vec![99]),
@@ -2581,7 +2588,7 @@ mod tests {
         );
     }
 
-    /// When f_domain_predicate is True the output domain_predicate should equal the input's.
+    /// When the function states every key complete, the output states what the input states.
     #[test]
     fn map_result_producer_two_levels_domain_predicate_both_true() {
         let two_level_fn_tile = Tile::data_function(
@@ -2724,6 +2731,196 @@ mod tests {
         // The debug completeness check in `get` compares this pull with the last.
         *next.write().unwrap_or_else(PoisonError::into_inner) = input_at(vec![0, 1], 1);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+    }
+
+    /// `input ▷ f` read once, for an input of one complete row 0 holding the argument 5.
+    fn applied_at_five(f: Tile, value_tiling: Tiling) -> Tile {
+        let uint = || Extent::Base(BaseType::UInt);
+        let fn_tiling = Tiling::data_function(uint(), value_tiling.clone());
+        let in_tiling = Tiling::data_function(uint(), Tiling::cells(uint()));
+        let out_tiling = Tiling::data_function(uint(), value_tiling);
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let mut producer = MapResultProducer {
+            dropped_rows: Default::default(),
+            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            function: Box::new(TestTileProducer::new(f, fn_tiling)),
+            values_are_keys: false,
+            level: CurryLevel::new(1),
+        };
+        producer.read_in_pipeline(producer.tiling().universal_guard())
+    }
+
+    /// A function's held row is answered once it is whole, whether or not the function's level
+    /// states its key: here `xs` is complete beneath 5 and nothing is stated at 5, as when the
+    /// row arrived in two deliveries. The argument's row is gathered and stated complete.
+    #[test]
+    fn a_record_row_whole_in_parts_is_answered() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let value_tiling = Tiling::Record(HashMap::from([
+            ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            (
+                "xs".into(),
+                Tiling::data_function(uint(), Tiling::cells(uint())),
+            ),
+        ]));
+        // f = {5 ↦ (n: 1, xs: [7 ↦ 70])}
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::record(HashMap::from([
+                ("n".into(), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (
+                    "xs".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::Scalar(ColumnValue::UInts(vec![7])),
+                        Box::new(Tile::Scalar(ColumnValue::UInts(vec![70]))),
+                        Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let out = applied_at_five(f, value_tiling);
+        let Tile::DataFunction { domain, .. } = &out else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(domain.len(), 1, "row 0 is gathered, not withheld: {out:?}");
+        assert!(
+            out.complete_keys().contains(&Value::UInt(0)),
+            "row 0 and its value are complete: {out:?}"
+        );
+    }
+
+    /// f = {5 ↦ [0 ↦ 42]}: the group under 5 is stated complete beneath 5, and nothing is stated
+    /// at f's own level.
+    fn group_complete_beneath_five() -> (Tile, Tiling) {
+        let uint = || Extent::Base(BaseType::UInt);
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![42]))),
+                Predicate::qualified(Predicate::point(Value::UInt(5)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        (f, Tiling::data_function(uint(), group))
+    }
+
+    /// A function whose values are collections answers a key whose group is complete beneath it,
+    /// though its level states nothing: the output row is complete, and so is its group.
+    #[test]
+    fn a_complete_group_answers_its_key_in_a_one_level_input() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let (f, fn_tiling) = group_complete_beneath_five();
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint(), Tiling::cells(uint())),
+            f,
+            fn_tiling,
+            &Tiling::data_function(uint(), group),
+            1,
+        );
+        assert!(
+            out.level_statement().contains(&Value::UInt(0)),
+            "row 0 is complete: {out:?}"
+        );
+        assert!(
+            out.completion_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "row 0's group is complete: {out:?}"
+        );
+    }
+
+    /// Beneath two levels of arguments, an argument whose group is complete is gathered, not
+    /// withheld, and its group is complete beneath its complete path.
+    #[test]
+    fn a_complete_group_answers_its_key_beneath_two_levels() {
+        let uint = || Extent::Base(BaseType::UInt);
+        let (f, fn_tiling) = group_complete_beneath_five();
+        let group = Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let input = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::Scalar(ColumnValue::UInts(vec![0])),
+                Box::new(Tile::Scalar(ColumnValue::UInts(vec![5]))),
+                Predicate::True,
+                BitSet::new(),
+            )),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(uint()))),
+            f,
+            fn_tiling,
+            &Tiling::data_function(uint(), Tiling::data_function(uint(), group)),
+            2,
+        );
+        let path = [Value::UInt(0), Value::UInt(0), Value::UInt(0)];
+        assert!(
+            out.completion_at(CurryLevel::new(2)).contains_path(&path),
+            "the gathered group is complete: {out:?}"
+        );
+        assert_eq!(
+            *out.values_at(CurryLevel::new(3)),
+            Tile::Scalar(ColumnValue::Ints(vec![42])),
+            "the argument is gathered: {out:?}"
+        );
+    }
+
+    /// A held scalar is final, so the function answers its key without stating it.
+    #[test]
+    fn a_held_scalar_value_is_answered() {
+        // f = {5 ↦ 50}
+        let f = Tile::data_function(
+            Tile::Scalar(ColumnValue::UInts(vec![5])),
+            Box::new(Tile::Scalar(ColumnValue::Ints(vec![50]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let out = applied_at_five(f, Tiling::cells(Extent::Base(BaseType::Int)));
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = &out
+        else {
+            panic!("expected a collection, got {out:?}")
+        };
+        assert_eq!(
+            **domain,
+            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            "{out:?}"
+        );
+        assert_eq!(
+            **codomain,
+            Tile::Scalar(ColumnValue::Ints(vec![50])),
+            "{out:?}"
+        );
+        assert!(domain_predicate.contains(&Value::UInt(0)), "{out:?}");
     }
 
     /// An argument the function has not answered is withheld, and its row arrives later
