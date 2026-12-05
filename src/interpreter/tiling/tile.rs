@@ -1903,9 +1903,8 @@ impl Tile {
                     TileGuard::Function(FunctionGuard::Domain(
                         self.store_keys()
                             .filter_map(|key| self.store_changelog(key))
-                            .fold(Predicate::False, |changed, (written, _)| {
-                                changed.union(&Predicate::from_column_value(written))
-                            })
+                            .map(|(written, _)| Predicate::from_column_value(written))
+                            .collect::<Predicate>()
                             .union(&decided.completion_at(CurryLevel::OUTERMOST)),
                     ))
                 }

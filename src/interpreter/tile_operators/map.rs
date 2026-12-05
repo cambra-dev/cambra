@@ -1556,9 +1556,8 @@ impl HeldBeneathKeys {
                                 }
                             })))
             })
-            .fold(Predicate::False, |all, key| {
-                all.union(&Predicate::point(key.clone()))
-            })
+            .map(|key| Predicate::point(key.clone()))
+            .collect::<Predicate>()
     }
 
     fn reclaim(&mut self, released: &TileGuard, freed: &Predicate) {
@@ -1656,7 +1655,7 @@ impl MapResultWithSourceProducer {
             TileGuard::Or(arms) => arms
                 .iter()
                 .map(|arm| self.freed(arm, correlation))
-                .fold(Predicate::False, |all, one| all.union(&one)),
+                .collect::<Predicate>(),
             g if g.is_empty() => Predicate::False,
             TileGuard::Function(FunctionGuard::Domain(pred)) => {
                 extract_predicate(pred, correlation)

@@ -532,7 +532,7 @@ impl RecordTrie {
     /// Translate occupied dictionary slots before the ordinary interval sweep.
     /// Two deliveries may give the same number to completely different keys.
     fn reindex(&self, target: &[Field], clip: bool) -> Option<Option<Node>> {
-        if std::ptr::eq(target,self.fields.as_ref()) || target == self.fields.as_ref() {
+        if std::ptr::eq(target, self.fields.as_ref()) || target == self.fields.as_ref() {
             return Some(Some(self.root.clone()));
         }
         if target.len() != self.fields.len() {
@@ -620,7 +620,7 @@ impl RecordTrie {
         }
         let fields = Self::schema(arms)?;
         Some(match Self::encode_union(&fields, arms, false)? {
-            Some(root) => Self {fields,root}.finish(),
+            Some(root) => Self { fields, root }.finish(),
             None => Predicate::False,
         })
     }
@@ -628,11 +628,13 @@ impl RecordTrie {
     fn encode_union(fields: &[Field], arms: &[Predicate], clip: bool) -> Option<Option<Node>> {
         match arms {
             [] => Some(None),
-            [one] => Self::encode(fields,one,clip),
+            [one] => Self::encode(fields, one, clip),
             many => {
-                let (left,right) = many.split_at(many.len()/2);
-                Some(Op::Join.apply(Self::encode_union(fields,left,clip)?.as_ref(),
-                    Self::encode_union(fields,right,clip)?.as_ref()))
+                let (left, right) = many.split_at(many.len() / 2);
+                Some(Op::Join.apply(
+                    Self::encode_union(fields, left, clip)?.as_ref(),
+                    Self::encode_union(fields, right, clip)?.as_ref(),
+                ))
             }
         }
     }
@@ -851,8 +853,12 @@ impl RecordTrie {
         if let Predicate::Record(RecordPredicate::Indexed(other)) = pred {
             return other.reindex(schema, clip);
         }
-        if pred == &Predicate::False {return Some(None);}
-        if let Predicate::Or(arms) = pred {return Self::encode_union(schema, arms, clip);}
+        if pred == &Predicate::False {
+            return Some(None);
+        }
+        if let Predicate::Or(arms) = pred {
+            return Self::encode_union(schema, arms, clip);
+        }
         let record = match pred {
             Predicate::True => None,
             Predicate::Record(RecordPredicate::Factorized(fields))
@@ -943,8 +949,8 @@ impl RecordTrie {
             }
         }
         if let (Some(a), Some(b)) = (
-            Self::encode(&fields,left, matches!(op, Op::Meet)),
-            Self::encode(&fields,right, !matches!(op, Op::Join)),
+            Self::encode(&fields, left, matches!(op, Op::Meet)),
+            Self::encode(&fields, right, !matches!(op, Op::Join)),
         ) {
             return op
                 .apply(a.as_ref(), b.as_ref())

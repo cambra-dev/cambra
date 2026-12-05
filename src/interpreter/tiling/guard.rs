@@ -214,10 +214,13 @@ impl TileGuard {
     pub fn whole_keys(&self) -> Predicate {
         match TileGuard::flatten_or(vec![self.clone()]) {
             TileGuard::Function(FunctionGuard::Domain(pred)) => pred,
-            TileGuard::Or(arms) => arms.iter().fold(Predicate::False, |acc, arm| match arm {
-                TileGuard::Function(FunctionGuard::Domain(pred)) => acc.union(pred),
-                _ => acc,
-            }),
+            TileGuard::Or(arms) => arms
+                .iter()
+                .filter_map(|arm| match arm {
+                    TileGuard::Function(FunctionGuard::Domain(pred)) => Some(pred.clone()),
+                    _ => None,
+                })
+                .collect(),
             g if g.is_universal() => Predicate::True,
             _ => Predicate::False,
         }
@@ -239,9 +242,9 @@ impl TileGuard {
                 (Predicate::False, _) => Predicate::False,
                 (keys, 0) => keys.clone(),
                 (Predicate::Qualified { enclosing, .. }, depth) => outermost(enclosing, depth - 1),
-                (Predicate::Or(arms), depth) => arms.iter().fold(Predicate::False, |acc, arm| {
-                    acc.union(&outermost(arm, depth))
-                }),
+                (Predicate::Or(arms), depth) => {
+                    arms.iter().map(|arm| outermost(arm, depth)).collect()
+                }
                 _ => Predicate::True,
             }
         }
@@ -249,18 +252,12 @@ impl TileGuard {
             match guard {
                 TileGuard::Function(FunctionGuard::Domain(keys)) => outermost(keys, depth),
                 TileGuard::Function(FunctionGuard::Codomain(inner)) => touched(inner, depth + 1),
-                TileGuard::Or(arms) => arms
-                    .iter()
-                    .fold(Predicate::False, |acc, arm| acc.union(&touched(arm, depth))),
+                TileGuard::Or(arms) => arms.iter().map(|arm| touched(arm, depth)).collect(),
                 TileGuard::Record(fields) => {
-                    fields.values().fold(Predicate::False, |acc, field| {
-                        acc.union(&touched(field, depth))
-                    })
+                    fields.values().map(|field| touched(field, depth)).collect()
                 }
                 // A variant's arms stand over the rows of its level, as a record's fields do.
-                TileGuard::Union(arms) => arms
-                    .values()
-                    .fold(Predicate::False, |acc, arm| acc.union(&touched(arm, depth))),
+                TileGuard::Union(arms) => arms.values().map(|arm| touched(arm, depth)).collect(),
                 // A cell beneath a level is named by the paths of that level's rows.
                 TileGuard::Scalar(rows) | TileGuard::Aggregation(rows) => match depth {
                     0 => match rows.is_false() {
@@ -437,9 +434,7 @@ pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
         TileGuard::Union(arms) => arms
             .values()
             .fold(Predicate::True, |acc, arm| acc.intersect(&whole_rows(arm))),
-        TileGuard::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_rows(arm))),
+        TileGuard::Or(arms) => arms.iter().map(whole_rows).collect(),
     }
 }
 
@@ -448,9 +443,7 @@ pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
 /// some keys, since the keys still to come are not among them.
 fn whole_under(pred: &Predicate) -> Predicate {
     match pred {
-        Predicate::Or(arms) => arms
-            .iter()
-            .fold(Predicate::False, |acc, arm| acc.union(&whole_under(arm))),
+        Predicate::Or(arms) => arms.iter().map(whole_under).collect(),
         p if p.is_true() => Predicate::True,
         Predicate::Qualified { enclosing, here } if here.is_true() => (**enclosing).clone(),
         _ => Predicate::False,

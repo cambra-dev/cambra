@@ -281,6 +281,12 @@ pub enum Prefix {
     All,
 }
 
+impl FromIterator<Predicate> for Predicate {
+    fn from_iter<I: IntoIterator<Item = Predicate>>(values: I) -> Self {
+        Self::union_all(values.into_iter().collect())
+    }
+}
+
 impl Predicate {
     /// This region as a prefix of the domain `extent`, or `None` where it is not one: where a
     /// position it does not hold lies below one it holds.
@@ -385,10 +391,6 @@ impl Predicate {
         } else {
             Predicate::flatten_or(arms)
         }
-    }
-
-    fn map_union(arms: &[Self], transform: impl FnMut(&Self) -> Self) -> Self {
-        Self::union_all(arms.iter().map(transform).collect())
     }
 
     /// Builds a `Predicate` from a list of arms, flattening any nested `Or`
@@ -985,7 +987,10 @@ impl Predicate {
     pub(crate) fn qualified_by(&self, rows: &Predicate, depth: usize) -> Predicate {
         match self {
             Predicate::False => Predicate::False,
-            Predicate::Or(arms) => Self::map_union(arms, |arm| arm.qualified_by(rows, depth)),
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.qualified_by(rows, depth))
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 assert!(
                     depth > 0,
@@ -1017,9 +1022,10 @@ impl Predicate {
         restate: &dyn Fn(&Predicate) -> Predicate,
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => {
-                Self::map_union(arms, |arm| arm.with_component_restated(level, at, restate))
-            }
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.with_component_restated(level, at, restate))
+                .collect(),
             _ if at == level => {
                 let (enclosing, here) = self.split_qualification();
                 Predicate::qualified(enclosing.clone(), restate(here))
@@ -1041,7 +1047,10 @@ impl Predicate {
     /// against a path's last component alone — reads the same either way.
     pub(crate) fn with_level_inserted(&self, level: usize, at: usize) -> Predicate {
         match self {
-            Predicate::Or(arms) => Self::map_union(arms, |arm| arm.with_level_inserted(level, at)),
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.with_level_inserted(level, at))
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match at == level {
                     true => Predicate::qualified((**enclosing).clone(), Predicate::True),
@@ -1061,8 +1070,7 @@ impl Predicate {
             Predicate::Or(arms) => arms
                 .iter()
                 .map(|arm| arm.without_open_level(level, at))
-                .collect::<Option<Vec<_>>>()
-                .map(Self::union_all),
+                .collect(),
             Predicate::Qualified { enclosing, here } => {
                 let enclosing = match level - 1 == at {
                     true => match &**enclosing {
@@ -1092,9 +1100,10 @@ impl Predicate {
         fields: (&str, &str),
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => {
-                Self::map_union(arms, |arm| arm.with_levels_paired(level, at, fields))
-            }
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.with_levels_paired(level, at, fields))
+                .collect(),
             _ if at + 1 == level => {
                 // The last two components merge: this level's keys pair with the level
                 // above's, which is the enclosing statement's last component.
@@ -1130,9 +1139,10 @@ impl Predicate {
         fields: (&str, &str),
     ) -> Predicate {
         match self {
-            Predicate::Or(arms) => {
-                Self::map_union(arms, |arm| arm.with_levels_unpaired(level, at, fields))
-            }
+            Predicate::Or(arms) => arms
+                .iter()
+                .map(|arm| arm.with_levels_unpaired(level, at, fields))
+                .collect(),
             _ if at == level => {
                 // The last component is the pair: its outer half extends the enclosing path, and
                 // its inner half is the component that now comes last. A union of componentwise
@@ -1239,7 +1249,7 @@ impl Predicate {
             .iter()
             .enumerate()
             .map(|(level, whole)| whole.descend(depth - 1 - level))
-            .fold(Predicate::False, |all, region| all.union(&region))
+            .collect()
     }
 
     /// The predicate admitting exactly `set`, in canonical form.
