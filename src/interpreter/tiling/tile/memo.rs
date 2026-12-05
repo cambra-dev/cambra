@@ -55,7 +55,13 @@ impl Tile {
         let before = self.to_guard().union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
+        // The append paths that insert items in place merge nothing, so the cache states the rows
+        // they complete here, as `Tile::merge` does for the path that merges.
+        let touched = self.whole_row_candidates(&incoming);
         let delta = self.append_direct(incoming, projection, tiling, released);
+        if let Some(touched) = touched {
+            self.state_touched_rows_whole(&touched);
+        }
         #[cfg(test)]
         {
             drop(snapshots);
@@ -147,7 +153,7 @@ impl Tile {
         let arrived = incoming.to_guard();
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
-        self.merge(incoming);
+        self.merge_unlifted(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
         }
@@ -1249,6 +1255,95 @@ mod tests {
         )
     }
 
+    /// A record row whose collection completes through a later read of that field alone is
+    /// stated complete at the outermost level, as the row delivered whole is: whether that read
+    /// brings the last item, or only the statement that no item follows.
+    #[rstest::rstest]
+    fn a_record_row_completed_in_parts_is_stated_at_its_key(
+        #[values(false, true)] statement_only: bool,
+    ) {
+        let ty = keyed(Tiling::Record(
+            [("k".into(), integer()), ("items".into(), keyed(integer()))].into(),
+        ));
+        let row = |items: &[u64], items_stated: Predicate, row_stated: Predicate| {
+            let record = Tile::record(
+                [
+                    ("k".into(), Tile::Scalar(ColumnValue::Ints(vec![0]))),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(items.to_vec()),
+                            Box::new(Tile::Scalar(ColumnValue::Ints(
+                                items.iter().map(|&i| i as i64).collect(),
+                            ))),
+                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+            );
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(record),
+                row_stated,
+                BitSet::new(),
+            )
+        };
+        let key = Predicate::point(Value::UInt(0));
+        let whole_row = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+        let first = Predicate::from_column_value(&Tile::from_uints(vec![0, 1, 2, 3]));
+        let rest = Predicate::True.minus(&Predicate::below(Value::UInt(4)));
+        let items_from_four = Projection::within(
+            CurryLevel::OUTERMOST,
+            key.clone(),
+            Projection::of_field("items", Projection::admitting(rest.clone())),
+        );
+
+        let mut parts = ty.empty_tile();
+        let (held, late) = match statement_only {
+            false => {
+                let mut late = row(&[4], rest, Predicate::False);
+                late.restrict_to(&items_from_four, &ty);
+                (vec![0, 1, 2, 3], late)
+            }
+            // No row reaches the cache: the read finds the items held and states the rest.
+            true => {
+                let mut late = ty.empty_tile();
+                let Tile::Record { fields, .. } = late.deepest_values_mut() else {
+                    unreachable!("the values are records")
+                };
+                let Some(Tile::DataFunction {
+                    domain_predicate, ..
+                }) = fields.get_mut("items")
+                else {
+                    unreachable!("items is a collection")
+                };
+                *domain_predicate = Predicate::qualified(key.clone(), rest);
+                (vec![0, 1, 2, 3, 4], late)
+            }
+        };
+        parts.append_unreleased(row(&held, first, Predicate::False), &whole_row, &ty);
+        parts.append_unreleased(late, &items_from_four, &ty);
+        assert!(
+            parts
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains(&Value::UInt(0))
+        );
+
+        let mut whole = ty.empty_tile();
+        whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
+        // The parts keep the statements each delivered beneath the key, which the key's own
+        // statement covers, so the two agree in what they state and release, not in spelling.
+        assert_eq!(parts.level_statement(), whole.level_statement());
+        let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
+        assert!(
+            parts_guard.subsumes(&whole_guard) && whole_guard.subsumes(&parts_guard),
+            "the parts release what the whole row does: {parts_guard:?} and {whole_guard:?}"
+        );
+    }
+
     #[test]
     fn concatenating_disjoint_finished_nested_rows_matches_merging_them() {
         let ty = keyed(keyed(integer()));
@@ -1814,7 +1909,9 @@ mod tests {
         // in the opposite order. Row 8 has no delivery.
         let mut batch = customers(&[9, 7], &[0, 2], &[4, 2, 4], &[94, 92, 74]);
         let mut reference = cache.clone();
-        reference.merge(batch.clone());
+        // `insert_memo_items` places items as a merge does; stating the rows they complete is the
+        // append's step after it, which this test does not take.
+        reference.merge_unlifted(batch.clone());
         assert!(
             cache
                 .insert_memo_items(&mut batch, &histories(), &customers_tiling(integer()))
@@ -1843,7 +1940,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
-        reference.merge(close.clone());
+        reference.merge_unlifted(close.clone());
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))
