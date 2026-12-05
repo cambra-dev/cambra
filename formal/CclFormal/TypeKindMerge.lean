@@ -1,13 +1,12 @@
 import CclFormal.Merge
 
 /-!
-# What a Σ's witness ranges over when two contributions meet, and the lattice it merges in
+# Compact witness merge over the original kind grammar
 
-`compact.rs :: CompactTypeKind::merge` — the kind order's **⊔** at a positive position and
-its **⊓** at a negative one, which is the operation the polar merge performs on a binder's
-range. [`TypeKind`](CclFormal/TypeKind.lean) states the *order*; this states the operation
-and proves it commutative, idempotent and associative — the join by proof, the meet by an
-exhaustive check over a bounded universe.
+This module specifies the earlier four-constructor merge and proves its algebraic laws.
+The witness-kind oracle uses the membership semantics in `KeyRefinementKind.lean`.
+The current compiler retains unions and intersections when a single classifier outside
+the original grammar is needed.
 
 The polarity is the **enclosing function's**, not the domain's. A Σ is a property of the
 function, so the range widens as the function does, and the premise is drawn unswapped where
@@ -49,7 +48,7 @@ nothing below the universe is above both (`lub_subtypesOf_uintRanges`).
 
 namespace CclFormal
 
-/-- Mirror of `compact.rs :: CompactTypeKind`: the kind of a Σ's witness, over the compact
+/-- The original compact kind of a Σ's witness, over the compact
 form rather than over `Ty`, because a candidate and a bound's parameter are ordinary
 positions the solver resolves. -/
 inductive CompactTypeKind where
@@ -223,7 +222,7 @@ rows below reduce by rewriting instead of by case analysis. -/
 def rangeJoin (xs : List CompactTy) : CompactTypeKind :=
   if xs.all denotesAUIntRange then .uintRanges else .everyType
 
-/-- `compact.rs :: CompactTypeKind::merge`, arm for arm. `pol` is the enclosing function's
+/-- The original four-constructor merge. `pol` is the enclosing function's
 polarity: a join at a positive position, a meet at a negative one.
 
 **Two rows decide a membership**, one and its mirror: the meet of candidates with a bound is
@@ -287,7 +286,7 @@ def resolveBoundNamingNoShape : CompactTypeKind → CompactTypeKind
   | .subtypesOf k => if shapes k == 0 then .candidates [] else .subtypesOf k
   | namesAShape => namesAShape
 
-/-- `compact.rs :: CompactTypeKind::merge`: the rows, over operands a meet has read for the
+/-- The original four-constructor merge rows, over operands a meet has read for the
 types they name.
 
 Applied at the meet only, since no join row reads a parameter — they merge it or fold

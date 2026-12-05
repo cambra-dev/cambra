@@ -136,7 +136,7 @@ fn boxed_arm_dependent_filter_results_join() {
     "};
     assert_eq!(
         infer_program(code).to_string(),
-        "Σ (σ : SubtypesOf(0..3)). (σ ⤇ Int)"
+        "Σ (σ : RefinementsOf(0..3)). (σ ⤇ Int)"
     );
 }
 
@@ -1889,7 +1889,7 @@ fn test_a_map_widens_to_collection_interim() {
                     f(m)
                 g"#})
         .to_string(),
-        "(Σ (σ : SubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
+        "(Σ (σ : RefinementsOf(Int)). (σ ⤇ Int) ⇒ Int)"
     );
     // A positional collection widens by the same arm, so the edge is kind-blind rather
     // than keyed-specific.
@@ -2223,7 +2223,7 @@ fn a_set_annotation_is_a_unit_valued_map() {
         f"#})
     .to_string();
     assert!(
-        int_keyed.contains("SubtypesOf(Int)") && int_keyed.contains("⤇ Unit"),
+        int_keyed.contains("RefinementsOf(Int)") && int_keyed.contains("⤇ Unit"),
         "`Set(Int)` is a map over `Int` whose values are `unit`, got {int_keyed}"
     );
     let str_keyed = infer_program(indoc::indoc! {r#"
@@ -2232,7 +2232,7 @@ fn a_set_annotation_is_a_unit_valued_map() {
         f"#})
     .to_string();
     assert!(
-        str_keyed.contains("SubtypesOf(String)"),
+        str_keyed.contains("RefinementsOf(String)"),
         "`Set(String)` must carry its own key type, got {str_keyed}"
     );
     let elided = infer_program(indoc::indoc! {r#"
@@ -2283,7 +2283,7 @@ fn test_map_consumption_is_kind_blind_interim() {
                 sum(m)
             g"#})
         .to_string(),
-        "(Σ (σ : SubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
+        "(Σ (σ : RefinementsOf(Int)). (σ ⤇ Int) ⇒ Int)"
     );
 }
 
@@ -3036,9 +3036,9 @@ fn set_infers_deduped_keyed_unit_collection() {
 }
 
 /// `box(set(xs))` reaching the nominal `Set(K)` annotation. A `Set(K)` is
-/// `Σ (𝐷 : SubtypesOf(K)). 𝐷 ⤇ unit`, and entering a sum is a term — so the `box` is required
+/// `Σ (𝐷 : RefinementsOf(K)). 𝐷 ⤇ unit`, and entering a sum is a term — so the `box` is required
 /// and the annotation is then **kind containment**: this site's concrete key domain is
-/// one of the domains `SubtypesOf(K)` ranges over. That works only because the constructor
+/// one of the domains `RefinementsOf(K)` ranges over. That works only because the constructor
 /// stamps its own iteration binder with the present-key domain at lowering
 /// (`present_key_domain`): containment reads the domain's *shape*, and it runs at
 /// constraint-emission time, so a key domain that only became concrete at coalesce would
@@ -3047,7 +3047,7 @@ fn set_infers_deduped_keyed_unit_collection() {
 fn set_injects_into_nominal_set_annotation() {
     // The **bounded** form keeps the one-candidate sum the `box` built: this site's
     // concrete key domain is the sole candidate. An exact `x: Set(Int)` binds `x` at the
-    // annotation instead and gives back the abstract `SubtypesOf` sum, as
+    // annotation instead and gives back the abstract `RefinementsOf` sum, as
     // [`map_injects_into_nominal_map_annotation`] shows.
     assert_eq!(
         infer_program(indoc::indoc! {r#"
@@ -3099,7 +3099,7 @@ fn map_injects_into_nominal_map_annotation() {
             x: Map(Int, Int) = box(map([(1, 10), (2, 20)]))
             x"#})
         .to_string(),
-        "Σ (σ : SubtypesOf(Int)). (σ ⤇ Int)"
+        "Σ (σ : RefinementsOf(Int)). (σ ⤇ Int)"
     );
     assert!(
         !infer_program_err(indoc::indoc! {r#"

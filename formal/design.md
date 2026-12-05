@@ -24,8 +24,8 @@ equivalence, rather than comparing complete inference runs.
 | `constrain_subtype` | `Subtyping` / `subtypeCheck`; generated pairs in the modeled concrete fragment. | Reflexivity and transitivity for well-formed types; checker soundness and completeness. |
 | The Σ subtyping premise | `SigmaBelow` relates a candidate list, element types and a kind. No differential of the full Σ rule. | `sigma_below_iff_elementwise` and `swapped_premise_is_unsound` specify the kind-premise direction. Binder correspondence and sums nested in types are not modeled. |
 | `CompactType::merge` | `CompactTy.merge`, including the tuple width; each generated fold step is compared. | Commutativity, idempotence, associativity and congruence; leastness and uniqueness for the induced absorption order. |
-| `admits_resolved` | `admitsCheck`; generated concrete types and kinds. | `admitsCheck_iff_admits`: the check decides `Admits`. |
-| `CompactTypeKind::merge` | `mergeTypeKind`; encodable generated fold steps are compared. | Commutativity, idempotence and join associativity. Meet associativity is checked over a finite universe, not proved generally. |
+| `admits_resolved` | `WitnessKind.admitsBool`; generated concrete types and kinds. | `WitnessKind.admitsBool_iff` decides membership. |
+| `CompactTypeKind::merge` | Membership of the Rust result versus union or intersection membership on concrete probes at each materialized fold step. | `WitnessKind.union_is_least_upper_bound` and `WitnessKind.intersection_is_greatest_lower_bound` over semantic containment. |
 | `coalesce_compact` | `coalesce`; generated compact bounds are materialized and compared. | Total result computation, well-formedness of successful results, and the conditional bound/leastness results described under [Materialization](#materialization-the-merge-is-a-bound-and-the-least-one). |
 | Term typing | `Term` / `HasTy`; no Rust term-typing differential yet. | Progress, preservation and refinement soundness for the pure-core fragment below. |
 | Bound recording, sweeping, `extrude`, traits, `simplify_type` and schemes | Not modeled or differentially checked here. | None here. |
@@ -94,6 +94,11 @@ directions. A refined `UInt` or wider range below a range is decided by the solv
 (`smt_sub_at`), and the model, which has no solver, rejects it as a refinement deficit.
 `absorbUIntRanges` mirrors coalesce's `absorb_uint_ranges`: where `UInt` and ranges meet at a
 position, a join keeps the greatest and a meet the least.
+
+A membership in a subtype-bound kind invokes the Rust refinement solver. The membership
+generator removes literal true predicates from its subtype-bound cases, whose entailment
+requires no syntactic predicate in the supplied type. Enumerated membership retains them
+because it compares predicate identity.
 
 The relation differs from the Rust implementation in three recorded ways: it has no trivial-equality
 shortcut, compares closed function codomains without binder correspondence, and has no

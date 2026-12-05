@@ -411,9 +411,18 @@ fn reconstruct_type_kind(
                 .map(|c| simplify_reconstruct(c, var_subst))
                 .collect(),
         ),
+        CompactTypeKind::RefinementsOf(bound) => {
+            CompactTypeKind::RefinementsOf(Box::new(simplify_reconstruct(*bound, var_subst)))
+        }
         CompactTypeKind::SubtypesOf(bound) => {
             CompactTypeKind::SubtypesOf(Box::new(simplify_reconstruct(*bound, var_subst)))
         }
+        CompactTypeKind::Compound(connective, arms) => CompactTypeKind::Compound(
+            connective,
+            arms.into_iter()
+                .map(|arm| reconstruct_type_kind(arm, var_subst))
+                .collect(),
+        ),
         other @ (CompactTypeKind::UIntRanges | CompactTypeKind::Type) => other,
     }
 }

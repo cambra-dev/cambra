@@ -19,6 +19,9 @@ The proof families have distinct scopes:
   [the coverage table](design.md#what-is-pinned-today-and-what-is-not).
 - [`TypeKind.lean`](CclFormal/TypeKind.lean) defines membership, containment and the membership
   check. Containment transports membership; the check decides membership.
+- [`KeyRefinementKind.lean`](CclFormal/KeyRefinementKind.lean) defines refinement-preserving
+  membership. The `admits` oracle uses its membership check for `RefinementsOf`; the mixed
+  kind-merge model does not yet include this classifier.
 - [`TypeKindIsALattice.lean`](CclFormal/TypeKindIsALattice.lean) states kind bounds by cases.
   Cases that require a bound in the underlying type order assume that bound exists. Associativity
   follows from the corresponding leastness/greatestness premises, not from an unconditional
@@ -64,11 +67,11 @@ of equal width only. An open tuple is above every tuple listing at least its pos
 | --- | --- | --- |
 | `sub` | `constrain_subtype` versus `subtypeCheck` | `true` or `false` |
 | `merge` | `CompactType::merge` versus `CompactTy.merge` | `ok` or a mismatch with the model result |
-| `mergeKind` | `CompactTypeKind::merge` versus `mergeTypeKind` | `ok` or a mismatch with the model result |
-| `admits` | `admits_resolved` versus `admitsCheck` | `ok` or a mismatch with the model verdict |
+| `mergeKind` | The resulting witness kind versus membership in the operands' union or intersection | `ok` or a mismatch with a witness type |
+| `admits` | `admits_resolved` versus `WitnessKind.admitsBool` | `ok` or a mismatch with the model verdict |
 | `coalesce` | Materialization versus `CompactTy.coalesce` | `ok` or a mismatch with the model outcome |
 
-Merge comparisons use `equiv` or `equivTypeKind` rather than bytewise JSON equality.
+Type merge compares with `equiv`. Kind merge compares membership at concrete witness probes.
 Coalescing compares successful types, unresolved results and error kinds. The kind-merge oracle
 is separate because the compact-type wire has no Σ binder slot.
 

@@ -478,7 +478,7 @@ pub enum Builtin {
     /// inference stamps its own type ([`crate::ccl::ty::unbox_type`]), and the post-inference
     /// check holds every use to the rule (`check_unbox` in `src/ccl/infer/check.rs`).
     Unbox,
-    /// `empty_map : Σ (σ : SubtypesOf(𝐾)). σ ⤇ 𝑉` — the collection with no entries.
+    /// `empty_map : Σ (σ : RefinementsOf(𝐾)). σ ⤇ 𝑉` — the collection with no entries.
     /// **\[Interim\].**
     ///
     /// The one collection term that **is** a sum rather than entering one through
@@ -491,7 +491,7 @@ pub enum Builtin {
     /// unannotated `empty_map()` is an unresolved-variable error.
     ///
     /// TODO(witness-kind-var): what this term asserts is the witness *kind*,
-    /// `SubtypesOf` against [`TypeKind::UIntRanges`](crate::ccl::ty::TypeKind::UIntRanges),
+    /// `RefinementsOf` against [`TypeKind::UIntRanges`](crate::ccl::ty::TypeKind::UIntRanges),
     /// and it exists because [`TypeKind`](crate::ccl::ty::TypeKind) has no variable to
     /// leave that open. The absence is justified by the membership check at materialization
     /// (`constrain::admits_resolved`) on a premise the empty literal breaks: membership is
@@ -888,7 +888,7 @@ pub enum Builtin {
     /// binder's type (`Typing::keyed_value_at`).
     LookupChecked,
 
-    /// `insert : (Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉, 𝐾, 𝑉) ⇒ (Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉)` — the
+    /// `insert : (Σ (𝐷 : RefinementsOf(𝐾)). 𝐷 ⤇ 𝑉, 𝐾, 𝑉) ⇒ (Σ (𝐷 : RefinementsOf(𝐾)). 𝐷 ⤇ 𝑉)` — the
     /// collection with one key's value replaced, inserting the key where it was
     /// absent. Applied as a tupled argument, the convention [`Self::GetPrevTxn`]
     /// shares: `Apply(Tuple([collection, key, value]), Builtin(Insert))`.
@@ -899,7 +899,7 @@ pub enum Builtin {
     ///
     /// The result's key domain is the argument's with `𝐾`'s key adjoined — the same domain
     /// where the key was already present, which is the read-modify-write shape. Both are
-    /// members of the same [`TypeKind::SubtypesOf`](crate::ccl::TypeKind::SubtypesOf) kind, so the
+    /// members of the same [`TypeKind::RefinementsOf`](crate::ccl::TypeKind::RefinementsOf) kind, so the
     /// type above names neither: an abstract map ranges over every key domain over `𝐾`
     /// (`src/ccl/design/collections.md`).
     ///

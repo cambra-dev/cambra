@@ -292,6 +292,8 @@ pub struct Solver {
     revisions: Revisions,
     /// The memberships recorded on suspensions ([`crate::ccl::infer_var::SuspendedMembership`]).
     pub(crate) suspended_memberships: SuspendedMemberships,
+    /// Shape checks for refinement-preserving edges with an unresolved operand.
+    pub(crate) refinement_shape_checks: Vec<(Type, Type, Option<crate::ccl::infer_var::Origin>)>,
     /// The predicate each predicate the run derived was derived from
     /// ([`crate::ccl::ccl_utils::record_derivation`]).
     pub(crate) derivations: crate::ccl::ccl_utils::Derivations,
@@ -498,6 +500,7 @@ impl Solver {
             partly_reported: Default::default(),
             revisions: Revisions::default(),
             suspended_memberships: SuspendedMemberships::default(),
+            refinement_shape_checks: Vec::new(),
             derivations: Default::default(),
             pending_memberships: Vec::new(),
             reading_sums: Default::default(),

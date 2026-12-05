@@ -1432,3 +1432,104 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
         "Collection domains have no common answer",
     );
 }
+
+#[rstest]
+#[case::refined_record(indoc! {r#"
+    m: Map({x: Int, y: Int}, Int) = box(map([(x=1, y=2): 10]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 10]")]
+#[case::range(indoc! {r#"
+    m: Map(UInt, Int) = box([10, 20])
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 30]")]
+#[case::later_refinement(indoc! {r#"
+    m: Mut(Map(_, Int)) := box(map([(x=1): 10]))
+    m := box(map([(x=2): 20]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 20]")]
+#[case::abstract_list(indoc! {r#"
+    def as_map(xs: List(Int)):
+        m: Map(UInt, Int) = xs
+        sum(m)
+    out = test_sink()
+    out << as_map(box([10, 20]))
+"#}, "[(): 30]")]
+#[case::mixed_demands(indoc! {r#"
+    def total(xs):
+        a: List(Int) = xs
+        m: Map(UInt, Int) = xs
+        sum(a) + sum(m)
+    out = test_sink()
+    out << total(box([10, 20]))
+"#}, "[(): 60]")]
+#[case::generic_later_refinement(indoc! {r#"
+    def last(k1, k2):
+        m: Mut(Map(_, Int)) := box(map([k1: 10]))
+        m := box(map([k2: 20]))
+        sum(m)
+    out = test_sink()
+    out << last((x=1), (x=2))
+"#}, "[(): 20]")]
+fn map_key_witness_admits_refinements(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+#[rstest]
+#[case::extra_field(indoc! {r#"
+    m: Map({x: Int}, Int) = box(map([(x=1, y=2): 10]))
+    out = test_sink()
+    out << sum(m)
+"#})]
+#[case::nested_extra_field(indoc! {r#"
+    m: Map({x: {a: Int}}, Int) = box(map([(x=(a=1, b=2)): 10]))
+    out = test_sink()
+    out << sum(m)
+"#})]
+#[case::parameter(indoc! {r#"
+    def total(m: Map({x: Int}, Int)):
+        sum(m)
+    out = test_sink()
+    out << total(box(map([(x=1, y=2): 10])))
+"#})]
+#[case::inferred_key_with_later_write(indoc! {r#"
+    m: Mut(Map(_, Int)) := box(map([(x=1): 10]))
+    m := box(map([(x=1, y=2): 20]))
+    out = test_sink()
+    out << sum(m)
+"#})]
+#[case::generic_inferred_key_with_later_write(indoc! {r#"
+    def last(k1, k2):
+        m: Mut(Map(_, Int)) := box(map([k1: 10]))
+        m := box(map([k2: 20]))
+        sum(m)
+    out = test_sink()
+    out << last((x=1), (x=1, y=2))
+"#})]
+fn map_key_witness_rejects_width_subtyping(#[case] code: &str) {
+    use crate::it::differential::{Compiled, run_compiled};
+
+    let result = run_compiled(code);
+    assert!(
+        matches!(&result, Compiled::Rejected(errors) if errors.contains("Infer {") && errors.contains("Type mismatch for collection annotation")),
+        "expected rejection of the map key shape, got {result}"
+    );
+}
+
+#[test]
+fn map_key_witness_mixed_bounded_range_demands_admit_a_shorter_range() {
+    check_sink(
+        indoc! {r#"
+            limit = int_to_uint(3)
+            def total(xs):
+                a: List(Int) = xs
+                m: Map({UInt where _ < limit}, Int) = xs
+                sum(a) + sum(m)
+            out = test_sink()
+            out << total(box([10, 20]))
+        "#},
+        "[(): 60]",
+    );
+}

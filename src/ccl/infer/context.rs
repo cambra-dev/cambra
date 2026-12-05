@@ -1597,7 +1597,7 @@ impl InferCtx {
     }
 
     /// Require `Orderable` of the keys of each ordered loop whose source's positions are a
-    /// keyed collection's, `σ` of `Σ (σ : SubtypesOf(K))`, whose order is `K`'s
+    /// keyed collection's, `σ` of `Σ (σ : RefinementsOf(K))`, whose order is `K`'s
     /// (`docs/chl-spec.md`, "Ordered loops"). Emission requires it of `σ` itself, which no
     /// instance answers or refuses; the source's type is resolved only now.
     pub(super) fn order_keyed_loops(&mut self) -> Vec<LocatedInferError> {
@@ -1620,7 +1620,7 @@ impl InferCtx {
                 None => None,
             };
             let detail = match kind {
-                Some(TypeKind::SubtypesOf(key)) => {
+                Some(TypeKind::RefinementsOf(key)) => {
                     if self
                         .require_trait(
                             self.std_trait(StdTrait::Orderable),

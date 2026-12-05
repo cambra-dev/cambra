@@ -1,4 +1,5 @@
 import CclFormal.MaterializedMergeIsTheLeastBound
+import CclFormal.KeyRefinementKind
 import CclFormal.WellTypedTermsAreSafe
 import CclFormal.SigmaIsTheElementwiseReading
 import CclFormal.TypeKindIsALattice
@@ -61,6 +62,14 @@ than only in the build log.
 /-- info: 'CclFormal.admitsCheck_iff_admits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.admitsCheck_iff_admits
+
+/-- info: 'CclFormal.refinementMemberCheck_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.refinementMemberCheck_iff
+
+/-- info: 'CclFormal.refinementKind_containment' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.refinementKind_containment
 
 /-- info: 'CclFormal.ContainedIn.trans' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -144,3 +153,19 @@ no case analysis that reaches for it. -/
 /-- info: 'CclFormal.refinement_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms CclFormal.refinement_soundness
+
+/-- info: 'CclFormal.WitnessKind.union_is_least_upper_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.WitnessKind.union_is_least_upper_bound
+
+/-- info: 'CclFormal.WitnessKind.intersection_is_greatest_lower_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.WitnessKind.intersection_is_greatest_lower_bound
+
+/-- info: 'CclFormal.WitnessKind.merge_admitsBool' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.WitnessKind.merge_admitsBool
+
+/-- info: 'CclFormal.WitnessKind.bounded_ranges' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms CclFormal.WitnessKind.bounded_ranges

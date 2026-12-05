@@ -1557,10 +1557,20 @@ fn part_range(
             crate::ccl::ty::TypeKind::SubtypesOf(b) => {
                 crate::ccl::ty::TypeKind::SubtypesOf(Box::new(in_scope(&b)?))
             }
+            crate::ccl::ty::TypeKind::RefinementsOf(b) => {
+                crate::ccl::ty::TypeKind::RefinementsOf(Box::new(in_scope(&b)?))
+            }
+            mut compound @ crate::ccl::TypeKind::Compound(_) => {
+                for ty in compound.children_mut() {
+                    *ty = in_scope(ty)?;
+                }
+                compound
+            }
             other => other,
         };
         let bound = match &kind {
-            crate::ccl::ty::TypeKind::SubtypesOf(b) => Some((**b).clone()),
+            crate::ccl::ty::TypeKind::SubtypesOf(b)
+            | crate::ccl::ty::TypeKind::RefinementsOf(b) => Some((**b).clone()),
             _ => None,
         };
         return Ok((kind, bound));
@@ -1943,9 +1953,12 @@ fn params_renamed_apart(
             fresh.insert(q.param.id, Instance::Param(Rc::clone(&param)));
             crate::ccl::ty::PolyParam {
                 param,
-                kind: match bound {
-                    Some(b) => crate::ccl::ty::TypeKind::SubtypesOf(Box::new(b)),
-                    None => q.kind.clone(),
+                kind: match (bound, &q.kind) {
+                    (Some(b), crate::ccl::ty::TypeKind::RefinementsOf(_)) => {
+                        crate::ccl::ty::TypeKind::RefinementsOf(Box::new(b))
+                    }
+                    (Some(b), _) => crate::ccl::ty::TypeKind::SubtypesOf(Box::new(b)),
+                    (None, _) => q.kind.clone(),
                 },
                 bound_at: q.bound_at,
             }

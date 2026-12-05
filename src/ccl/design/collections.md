@@ -35,10 +35,14 @@ The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 |---|---|---|
 | `Array(n, T)` | `UIntRange(n) ⤇ T` | A statically written length. `n` must be a non-negative integer literal representable as `usize`. |
 | `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some unsigned index range; the annotation does not name its length. |
-| `Set(K)` | `Σ (D : SubtypesOf(K)). D ⤇ unit` | A subset of key type `K`, with unit values. |
-| `Map(K, V)` | `Σ (D : SubtypesOf(K)). D ⤇ V` | A subset of key type `K` with values of type `V`. |
+| `Set(K)` | `Σ (D : RefinementsOf(K)). D ⤇ unit` | A refinement of key type `K`, with unit values. |
+| `Map(K, V)` | `Σ (D : RefinementsOf(K)). D ⤇ V` | A refinement of key type `K` with values of type `V`. |
 | `FullMap(K, V)` | `K ⤇ V` | The domain is `K` itself, not a sum witness. |
 | `Collection(T)` | `Σ (D : Type). D ⤇ T` | An abstract domain without a narrower kind restriction. |
+
+A map's domain is below its key type and has the same comparison carrier. A comparison carrier
+erases refinement predicates recursively and reads a dense UInt range as UInt. Record field
+names and tuple widths are retained. A comparison of keys still requires an `Equatable` instance.
 
 `Array` and `FullMap` have explicit domains. The other four are sums. Introducing a sum
 requires a term such as `box`; a subtype constraint does not insert one. For example,
@@ -118,7 +122,7 @@ things carry its uses to the pin:
   ([A group-by's collection is bound once](#a-group-bys-collection-is-bound-once)), and every
   copy reads the one binding the pin decides.
 - **The annotation's key type.** A `Set(𝐾)` or `Map(𝐾, 𝑉)` annotation meets the boxed key domain as
-  a membership in `SubtypesOf(𝐾)`, recorded on the key variable without a bound. The type of a
+  a membership in `RefinementsOf(𝐾)`, recorded on the key variable without a bound. The type of a
   position reads that membership as a demand
   ([The type of a position](type-inference.md#the-type-of-a-position)), so the element takes `𝐾`.
   A mutable variable's annotation reaches it the same way.
@@ -137,7 +141,7 @@ component that no value reaches the same way. With no use, the element is unit, 
 ### `empty_map()` [Interim]
 
 `empty_map()` constructs a keyed sum without deriving a type from entries:
-`Σ (σ : SubtypesOf(𝐾)). σ ⤇ 𝑉`. A `Map(𝐾, 𝑉)` annotation fixes its parameters. A `Set(𝐾)`
+`Σ (σ : RefinementsOf(𝐾)). σ ⤇ 𝑉`. A `Map(𝐾, 𝑉)` annotation fixes its parameters. A `Set(𝐾)`
 annotation also works because `Set(𝐾)` is represented as `Map(𝐾, unit)`.
 
 ```python
@@ -145,7 +149,7 @@ cart: Mut(Map(String, Int), Txn) := empty_map()
 ```
 
 The builtin introduces the sum directly, without `box`. Boxing an empty list retains its
-`UIntRanges` candidate domain rather than introducing a keyed `SubtypesOf(𝐾)` domain; see
+`UIntRanges` candidate domain rather than introducing a keyed `RefinementsOf(𝐾)` domain; see
 [Only a term builds a sum](type-inference.md#only-a-term-builds-a-sum). Bare and let-bound
 unannotated `empty_map()` calls leave unresolved parameters and are rejected.
 Keyed writes check the key and value against the collection's existing types; they do not
@@ -204,7 +208,7 @@ because it iterates entries as `Map` does, which a structural `(𝑘: 𝐾) ⤇ 
 The three questions the decision answers:
 
 - **The nominal constructor remains around the sum.** `Map(𝐾, 𝑉)` wraps
-  `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, `Set(𝐾)` wraps `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ unit`, and
+  `Σ (𝐷 : RefinementsOf(𝐾)). 𝐷 ⤇ 𝑉`, `Set(𝐾)` wraps `Σ (𝐷 : RefinementsOf(𝐾)). 𝐷 ⤇ unit`, and
   `FullMap(𝐾, 𝑉)` wraps `(𝑘: 𝐾) ⤇ 𝑉`. Inference resolves the builtin's operations on the
   name, and the first implementation erases it once they are resolved. Erasure is
   [open in the spec](../../../docs/chl-spec.md#a-nominal-type-is-opaque).
@@ -456,7 +460,7 @@ Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin applic
 `emit_lookup_checked` rather than the ordinary collection-application rule:
 
 1. `keyed_access_types` obtains the domain, optional key binder and codomain. For a sum,
-   its first witness must have kind `SubtypesOf(K)`; the sum is instantiated at `K`.
+   its first witness must have kind `RefinementsOf(K)`; the sum is instantiated at `K`.
    A concrete function supplies its own domain.
 2. `Typing::keyed_value_at` substitutes the key term into a dependent codomain.
 3. `keyed_access_value` constrains the key below the domain's base, peeling refinements. The
@@ -639,7 +643,7 @@ carries its leg's tag.
 Every other sum is materialized: its `box` stays, and the value carries its keys. `box` is the
 identity at runtime, since a collection carries its own domain, so a sum over one candidate
 compiles to the operators its collection does. This supports `List(𝑇)` over `UIntRanges` and
-`Map(𝐾, 𝑉)` over `SubtypesOf(𝐾)`: `extent_of` supplies a key bound, not an enumeration.
+`Map(𝐾, 𝑉)` over `RefinementsOf(𝐾)`: `extent_of` supplies a key bound, not an enumeration.
 Iteration planning places an `iterate` beneath a standing `box`, and beneath `unbox(box(𝑥))`,
 since an applied function's argument is a stream of its own (`planning::iterate::under_box`).
 
@@ -751,7 +755,7 @@ predicates as well (`read_the_arm_instead` and `instantiate_witness_in_types` in
 `src/ccl/planning/conditionals.rs`).
 
 An arm typed `List(Int)` carries its domain in its value. A result over `UIntRanges` or
-`SubtypesOf(𝐾)` can use `unbox` and the arm's domain projection. The result type supplies the
+`RefinementsOf(𝐾)` can use `unbox` and the arm's domain projection. The result type supplies the
 extent bound, and [checking the legs](type-inference.md#a-realized-conditional-is-typed-as-its-sum)
 checks the projected domain for membership. For `Enumerated`, each candidate needs a leg with
 a known domain. A nested conditional without such a domain stays for operator conversion.

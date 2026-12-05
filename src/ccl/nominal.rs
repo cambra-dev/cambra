@@ -1489,6 +1489,31 @@ impl<'a, V> IntoIterator for &'a DeclMap<V> {
 /// covariant. A `SubtypesOf` kind is ordered by its bound covariantly
 /// (`constrain_type_kinds`), and a listed candidate is matched by equality, so it is
 /// invariant. A history is invariant in both children ([`Type::History`]).
+fn kind_occurrences(
+    vars: &mut dyn Vars,
+    kind: &TypeKind,
+    at: Variance,
+    f: &mut dyn FnMut(TypeParamId, Variance),
+) {
+    match kind {
+        TypeKind::SubtypesOf(bound) | TypeKind::RefinementsOf(bound) => {
+            occurrences(vars, bound, at, f)
+        }
+        TypeKind::Enumerated(candidates) => {
+            for candidate in candidates {
+                occurrences(vars, candidate, Variance::Invariant, f);
+            }
+        }
+        TypeKind::Compound(kind) => {
+            for arm in kind.operands() {
+                kind_occurrences(vars, &arm, at, f);
+            }
+        }
+        TypeKind::UIntRanges | TypeKind::Type => {}
+        TypeKind::Family { .. } => unreachable!("a witness cannot range over a family"),
+    }
+}
+
 fn occurrences(
     vars: &mut dyn Vars,
     ty: &Type,
@@ -1515,16 +1540,7 @@ fn occurrences(
         } => {
             if let FunKind::Data(Some(witnesses)) = fun_kind {
                 for w in witnesses.iter() {
-                    match &w.type_kind() {
-                        TypeKind::SubtypesOf(bound) => occurrences(vars, bound, at, f),
-                        TypeKind::Enumerated(candidates) => candidates
-                            .iter()
-                            .for_each(|c| occurrences(vars, c, Variance::Invariant, f)),
-                        TypeKind::UIntRanges | TypeKind::Type => {}
-                        TypeKind::Family { .. } => unreachable!(
-                            "a family's kind is a family parameter's, and no witness ranges over it"
-                        ),
-                    }
+                    kind_occurrences(vars, &w.type_kind(), at, f);
                 }
             }
             let domain_variance = if fun_kind.resolved_in(vars).is_data() {
