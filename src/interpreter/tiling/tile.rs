@@ -2183,30 +2183,157 @@ impl Tile {
     /// A statement beneath the keys can finish a held row without asserting that an
     /// enclosing key which has not arrived will never arrive.
     pub(crate) fn complete_keys(&self) -> Predicate {
-        let Tile::DataFunction { domain, .. } = self else {
+        let Tile::DataFunction { row_starts, .. } = self else {
             panic!("complete_keys reads a collection")
         };
-        self.level_statement()
-            .union(&Predicate::from_column_value(domain).intersect(&self.to_guard().whole_keys()))
+        debug_assert_eq!(
+            row_starts.len(),
+            1,
+            "complete_keys reads a root collection: one row, the whole value"
+        );
+        self.complete_paths_at(CurryLevel::OUTERMOST)
+    }
+
+    /// The paths at `level` whose subtrees are complete: the paths the levels down to `level`
+    /// state ([`Self::completion_at`]), and the held paths whose values are complete
+    /// ([`Self::held_values_complete_at`]). A held path's value can be complete although no
+    /// statement names the path, as when its parts arrived in separate deliveries
+    /// (`src/interpreter/design-operators.md`, "The completeness contract").
+    ///
+    /// # Panics
+    ///
+    /// When the tile has no collection at `level`.
+    pub(crate) fn complete_paths_at(&self, level: CurryLevel) -> Predicate {
+        let complete = self.held_values_complete_at(level);
+        self.completion_at(level)
+            .union(&self.paths_predicate_where(level, Some(&complete)))
+    }
+
+    /// One flag per key of `level`, deleted keys included: whether the key's value is complete
+    /// by [`Self::rows_complete`]. This is the part of [`Self::complete_paths_at`] that no
+    /// statement need name.
+    ///
+    /// # Panics
+    ///
+    /// When the tile has no collection at `level`.
+    pub(crate) fn held_values_complete_at(&self, level: CurryLevel) -> Vec<bool> {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = self.values_at(level)
+        else {
+            panic!("held_values_complete_at reads a collection at {level}: {self:?}");
+        };
+        // Only a statement of a level beneath reads a path.
+        let paths = match codomain.holds_a_level() {
+            true => self.paths_at(level),
+            false => vec![Vec::new(); domain.len()],
+        };
+        codomain.rows_complete(&paths)
+    }
+
+    /// Whether the value in each row of this tile is complete, where `paths` holds the path that
+    /// reaches each row. A scalar is complete once held, an accumulator once terminal, and a
+    /// store once its domain is closed. A record is complete once every field has arrived and is
+    /// complete, and a variant row once its arm's value is. A collection is complete once its
+    /// key membership is settled and every key it holds is complete: its level states every key
+    /// beneath the row's path, apart from held keys whose values are complete.
+    ///
+    /// A statement at a deeper level does not settle a collection's membership. The collection
+    /// can still gain a key whose group is empty, unless its keys follow the level beneath
+    /// ([`Self::level_statement`]).
+    fn rows_complete(&self, paths: &[Vec<Value>]) -> Vec<bool> {
+        let rows = paths.len();
+        match self {
+            Tile::Scalar(_) => vec![self.rows() == rows; rows],
+            Tile::Aggregation { terminal, .. } => match terminal.len() == rows {
+                true => terminal.clone(),
+                false => vec![false; rows],
+            },
+            Tile::Store { closures, .. } => match self.rows() == rows {
+                true => (0..rows).map(|row| closures.at(row).terminal).collect(),
+                false => vec![false; rows],
+            },
+            Tile::Record { fields, absent } => {
+                let mut complete = vec![true; rows];
+                for (name, field) in fields {
+                    // A field missing at some rows packs the rows it holds.
+                    let Some(missing) = absent.get(name).filter(|missing| !missing.is_empty())
+                    else {
+                        let ready = field.rows_complete(paths);
+                        complete.iter_mut().zip(ready).for_each(|(c, r)| *c &= r);
+                        continue;
+                    };
+                    let present: Vec<usize> = (0..rows).filter(|r| !missing.contains(*r)).collect();
+                    let ready = field.rows_complete(&paths_of(field, paths, &present));
+                    let mut held = vec![false; rows];
+                    for (&row, ready) in present.iter().zip(ready) {
+                        held[row] = ready;
+                    }
+                    complete.iter_mut().zip(held).for_each(|(c, h)| *c &= h);
+                }
+                complete
+            }
+            Tile::Union(arms) => {
+                let mut complete = vec![false; rows];
+                for arm in arms.values() {
+                    let ready = arm
+                        .tile
+                        .rows_complete(&paths_of(&arm.tile, paths, &arm.rows));
+                    for (&row, ready) in arm.rows.iter().zip(ready) {
+                        complete[row] = ready;
+                    }
+                }
+                complete
+            }
+            Tile::DataFunction {
+                domain, codomain, ..
+            } => {
+                let stated = self.level_statement();
+                if stated.is_true() {
+                    return vec![true; rows];
+                }
+                // Read only where some row's statement names part of its keys.
+                let mut keys_complete: Option<Vec<bool>> = None;
+                (0..rows)
+                    .map(|row| {
+                        let here = stated.within(&paths[row], 0);
+                        // With no key stated beneath the path, membership is open. Over a finite
+                        // domain whose every key is held complete, this is a false negative.
+                        if here.is_true() || here.is_false() {
+                            return here.is_true();
+                        }
+                        let keys_complete = keys_complete.get_or_insert_with(|| {
+                            let key_paths = match codomain.holds_a_level() {
+                                true => self.key_paths(paths),
+                                false => vec![Vec::new(); domain.len()],
+                            };
+                            codomain.rows_complete(&key_paths)
+                        });
+                        let (start, end) = self.row_run(row);
+                        let held: Vec<usize> = (start..end).filter(|&k| keys_complete[k]).collect();
+                        let held = Predicate::from_column_value(
+                            &domain.select_indices(held.iter().copied(), held.len()),
+                        );
+                        here.union(&held).is_true()
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// [`Self::complete_keys`] as a membership test over single keys. Building that predicate
     /// unions one point per held key and intersects two such unions, which is quadratic in the
     /// held keys for record keys, and worse; this answers each key with a hash lookup.
     pub(crate) fn complete_key_set(&self) -> CompleteKeys {
-        let Tile::DataFunction {
-            domain, codomain, ..
-        } = self
-        else {
+        let Tile::DataFunction { domain, .. } = self else {
             panic!("complete_key_set reads a collection")
         };
-        let whole =
-            (!codomain.whole_at_every_key(domain.len())).then(|| self.to_guard().whole_keys());
+        let complete = self.held_values_complete_at(CurryLevel::OUTERMOST);
         CompleteKeys {
             stated: self.level_statement(),
             held_whole: (0..domain.len())
+                .filter(|&row| complete[row])
                 .map(|row| domain.index_at(row))
-                .filter(|key| whole.as_ref().is_none_or(|whole| whole.contains(key)))
                 .collect(),
         }
     }
@@ -2705,6 +2832,12 @@ impl Tile {
     /// where the union of [`Predicate::exactly`] builds one per key. At the outermost level there
     /// is one row with the empty path, and the predicate is the one over the whole domain column.
     pub fn paths_predicate(&self, level: CurryLevel) -> Predicate {
+        self.paths_predicate_where(level, None)
+    }
+
+    /// [`Self::paths_predicate`] over the keys of `level` that `keep` selects, one flag per key,
+    /// or over every key where `keep` is `None`.
+    fn paths_predicate_where(&self, level: CurryLevel, keep: Option<&[bool]>) -> Predicate {
         let row_paths = self.row_paths_at(level.index());
         let node = self.values_at(level);
         let Tile::DataFunction { domain, .. } = node else {
@@ -2714,15 +2847,26 @@ impl Tile {
             row_paths
                 .iter()
                 .enumerate()
-                .map(|(row, path)| {
+                .filter_map(|(row, path)| {
                     let (start, end) = node.row_run(row);
-                    let keys = match (start, end) == (0, domain.len()) {
-                        true => Predicate::from_column_value(domain),
-                        false => Predicate::from_column_value(
+                    let keys = match keep {
+                        None if (start, end) == (0, domain.len()) => {
+                            Predicate::from_column_value(domain)
+                        }
+                        None => Predicate::from_column_value(
                             &domain.select_indices(start..end, end - start),
                         ),
+                        Some(keep) => {
+                            let kept: Vec<usize> = (start..end).filter(|&k| keep[k]).collect();
+                            if kept.is_empty() {
+                                return None;
+                            }
+                            Predicate::from_column_value(
+                                &domain.select_indices(kept.iter().copied(), kept.len()),
+                            )
+                        }
                     };
-                    Predicate::qualified(Predicate::exactly(path), keys)
+                    Some(Predicate::qualified(Predicate::exactly(path), keys))
                 })
                 .collect(),
         )
@@ -3863,6 +4007,15 @@ fn merged_follow(
     FollowEvidence::from_level(left, left_keys)
         .union(FollowEvidence::from_level(right, right_keys))
         .flag()
+}
+
+/// The paths of the rows `rows` selects, for a child `tile` read through
+/// [`Tile::rows_complete`]: empty paths where the child holds no level, which reads none.
+fn paths_of(tile: &Tile, paths: &[Vec<Value>], rows: &[usize]) -> Vec<Vec<Value>> {
+    match tile.holds_a_level() {
+        true => rows.iter().map(|&r| paths[r].clone()).collect(),
+        false => vec![Vec::new(); rows.len()],
+    }
 }
 
 /// `left` and `right` standing over the rows `order` names, each row taking its content
@@ -8408,6 +8561,348 @@ mod tests {
         assert!(
             is_complete(&tile, 1),
             "`none` holds no collection: {complete:?}"
+        );
+    }
+
+    // ── Tile::complete_paths_at ───────────────────────────────────────────────
+
+    /// `K ⤇ J ⤇ {a: Int, items: L ⤇ Int}` with one outer key 0, the inner keys `inner` beneath
+    /// it, each record holding the item 0, and `items` stating `stated(j)` beneath `[0, j]`.
+    fn records_beneath_a_key(inner: &[u64], stated: impl Fn(u64) -> Predicate) -> Tile {
+        let path = |j: u64| {
+            Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::point(Value::UInt(j)),
+            )
+        };
+        let items_stated = inner.iter().fold(Predicate::False, |all, &j| {
+            all.union(&Predicate::qualified(path(j), stated(j)))
+        });
+        let n = inner.len();
+        let records = Tile::record(
+            [
+                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![1; n]))),
+                (
+                    "items".into(),
+                    Tile::grouped(
+                        (0..n).collect(),
+                        Tile::from_uints(vec![0; n]),
+                        Box::new(Tile::Scalar(ColumnValue::Ints(vec![5; n]))),
+                        items_stated,
+                        BitSet::new(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(inner.to_vec()),
+                Box::new(records),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    #[test]
+    fn a_nested_record_path_waits_for_its_last_scalar_field() {
+        let level = CurryLevel::new(1);
+        for (b, ready) in [(vec![], false), (vec![20], true)] {
+            let item = Tile::record(
+                [
+                    ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![10]))),
+                    ("b".into(), Tile::Scalar(ColumnValue::Ints(b))),
+                ]
+                .into(),
+            );
+            let items = Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![5]),
+                Box::new(item),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let tile = Tile::data_function(
+                Tile::from_uints(vec![7]),
+                Box::new(items),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let path = [uint(7), uint(5)];
+            assert_eq!(tile.held_values_complete_at(level), [ready]);
+            let complete = tile.complete_paths_at(level);
+            assert_eq!(complete.contains_path(&path), ready);
+            assert!(!complete.contains_path(&[uint(7), uint(6)]));
+            assert!(!tile.complete_keys().contains(&uint(7)));
+        }
+    }
+
+    /// Beneath a key, a held record row whose collection is complete is a complete path though
+    /// no level states it; one whose collection is open is not.
+    #[test]
+    fn a_record_row_whole_in_parts_is_a_complete_path_beneath_a_key() {
+        let tile = records_beneath_a_key(&[0, 1], |j| match j {
+            0 => Predicate::True,
+            _ => Predicate::False,
+        });
+        let complete = tile.complete_paths_at(CurryLevel::new(1));
+        let at = |j| complete.contains_path(&[Value::UInt(0), Value::UInt(j)]);
+        assert!(at(0), "[0, 0]'s items are complete: {complete:?}");
+        assert!(!at(1), "[0, 1]'s items are open: {complete:?}");
+        assert!(
+            !tile.complete_keys().contains(&Value::UInt(0)),
+            "key 0 can still gain inner keys: {tile:?}"
+        );
+    }
+
+    /// A statement beneath every path finishes only the paths held: it does not say that a path
+    /// which has not arrived never will.
+    #[test]
+    fn a_statement_beneath_the_paths_completes_only_held_paths() {
+        let mut tile = records_beneath_a_key(&[0], |_| Predicate::True);
+        let Tile::Record { fields, .. } = tile.values_at_mut(CurryLevel::new(2)) else {
+            unreachable!("the values beneath two levels are records")
+        };
+        let Some(Tile::DataFunction {
+            domain_predicate, ..
+        }) = fields.get_mut("items")
+        else {
+            unreachable!("items is a collection")
+        };
+        *domain_predicate = Predicate::True;
+        let complete = tile.complete_paths_at(CurryLevel::new(1));
+        assert!(
+            complete.contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "{complete:?}"
+        );
+        assert!(
+            !complete.contains_path(&[Value::UInt(0), Value::UInt(2)]),
+            "[0, 2] has not arrived: {complete:?}"
+        );
+    }
+
+    /// Held scalars beneath a key are complete paths; a path the level states stays one.
+    #[test]
+    fn held_scalars_beneath_a_key_are_complete_paths() {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![3]),
+                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                Predicate::qualified(
+                    Predicate::point(Value::UInt(0)),
+                    Predicate::point(Value::UInt(9)),
+                ),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let complete = tile.complete_paths_at(CurryLevel::new(1));
+        assert!(
+            complete.contains_path(&[Value::UInt(0), Value::UInt(3)]),
+            "{complete:?}"
+        );
+        assert!(
+            complete.contains_path(&[Value::UInt(0), Value::UInt(9)]),
+            "{complete:?}"
+        );
+        assert!(
+            !complete.contains_path(&[Value::UInt(0), Value::UInt(4)]),
+            "{complete:?}"
+        );
+    }
+
+    /// `K ⤇ J ⤇ L ⤇ M ⤇ Int`, one key 0 at each level, with the deepest level stating
+    /// `deepest` and no other level stating anything.
+    fn a_chain_of_one_key(deepest: Predicate) -> Tile {
+        let level = |inner: Tile, stated: Predicate| {
+            Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(inner),
+                stated,
+                BitSet::new(),
+            )
+        };
+        let ints = Tile::Scalar(ColumnValue::Ints(vec![5]));
+        level(
+            level(
+                level(level(ints, deepest), Predicate::False),
+                Predicate::False,
+            ),
+            Predicate::False,
+        )
+    }
+
+    /// A statement at a deeper level completes the groups beneath it, and leaves every held
+    /// ancestor open: an ancestor can still gain a key whose group is empty.
+    #[test]
+    fn a_statement_at_a_deeper_level_leaves_a_held_ancestor_open() {
+        let tile = a_chain_of_one_key(Predicate::True);
+        let at = |level: usize, path: &[Value]| {
+            tile.complete_paths_at(CurryLevel::new(level))
+                .contains_path(path)
+        };
+        let zeros = |n: usize| vec![Value::UInt(0); n];
+        assert!(at(3, &zeros(4)), "the deepest key is stated: {tile:?}");
+        assert!(
+            at(2, &zeros(3)),
+            "[0, 0, 0]'s group is stated whole: {tile:?}"
+        );
+        assert!(
+            !at(1, &zeros(2)),
+            "[0, 0] can still gain a key whose group is empty: {tile:?}"
+        );
+        assert!(!is_complete(&tile, 0), "0 can still gain keys: {tile:?}");
+    }
+
+    /// A group is complete where its level states every key beneath its path apart from held
+    /// keys whose values are complete; a key neither stated nor held leaves it open.
+    #[test]
+    fn a_group_stated_apart_from_its_held_complete_keys_is_complete() {
+        let group = |held: u64| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![held]),
+                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                    Predicate::qualified(
+                        Predicate::point(Value::UInt(0)),
+                        Predicate::True.minus(&Predicate::point(Value::UInt(3))),
+                    ),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let held_three = group(3);
+        assert!(
+            is_complete(&held_three, 0),
+            "3 is held and final: {held_three:?}"
+        );
+        let held_four = group(4);
+        assert!(
+            !is_complete(&held_four, 0),
+            "3 can still arrive: {held_four:?}"
+        );
+    }
+
+    /// A variant row is complete where its arm's value is.
+    #[test]
+    fn a_variant_row_is_complete_where_its_arm_s_value_is() {
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Union(
+                [
+                    (
+                        crate::ccl::FieldKey::Name("running".into()),
+                        UnionArm {
+                            rows: vec![0],
+                            tile: Tile::Aggregation {
+                                kind: AggregateKind::Sum,
+                                accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                                terminal: vec![false],
+                            },
+                        },
+                    ),
+                    (
+                        crate::ccl::FieldKey::Name("plain".into()),
+                        UnionArm {
+                            rows: vec![1],
+                            tile: Tile::Scalar(ColumnValue::Ints(vec![2])),
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert!(
+            !is_complete(&tile, 0),
+            "0's arm holds a running sum: {tile:?}"
+        );
+        assert!(is_complete(&tile, 1), "1's arm holds a scalar: {tile:?}");
+    }
+
+    /// An accumulator is complete once terminal, at the outermost level and beneath a key.
+    #[test]
+    fn a_running_sum_is_not_complete() {
+        let sums = |terminal: Vec<bool>| Tile::Aggregation {
+            kind: AggregateKind::Sum,
+            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![1; terminal.len()]))),
+            terminal,
+        };
+        let outermost = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(sums(vec![false, true])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        assert!(
+            !is_complete(&outermost, 0),
+            "0's sum is running: {outermost:?}"
+        );
+        assert!(
+            is_complete(&outermost, 1),
+            "1's sum is final: {outermost:?}"
+        );
+
+        let beneath = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0, 1]),
+                Box::new(sums(vec![false, true])),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let complete = beneath.complete_paths_at(CurryLevel::new(1));
+        assert!(
+            !complete.contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "[0, 0]'s sum is running: {complete:?}"
+        );
+        assert!(
+            complete.contains_path(&[Value::UInt(0), Value::UInt(1)]),
+            "[0, 1]'s sum is final: {complete:?}"
+        );
+    }
+
+    /// Two levels beneath the outermost, a held path whose group the level beneath states
+    /// complete under it is a complete path.
+    #[test]
+    fn a_complete_group_two_levels_down_is_a_complete_path() {
+        let path = Predicate::qualified(
+            Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::point(Value::UInt(0)),
+            ),
+            Predicate::point(Value::UInt(0)),
+        );
+        let tile = a_chain_of_one_key(Predicate::qualified(path, Predicate::True));
+        let complete = tile.complete_paths_at(CurryLevel::new(2));
+        let at =
+            |last| complete.contains_path(&[Value::UInt(0), Value::UInt(0), Value::UInt(last)]);
+        assert!(at(0), "[0, 0, 0]'s group is complete: {complete:?}");
+        assert!(!at(1), "[0, 0, 1] has not arrived: {complete:?}");
+        assert!(
+            !tile
+                .complete_paths_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "[0, 0] can still gain keys: {tile:?}"
         );
     }
 

@@ -380,7 +380,13 @@ impl TileProducer for VariantWrapProducer {
                     }
                 }
                 Some(rows) => {
-                    let complete = tile.completion_at(rows);
+                    // A held payload whose parts are all complete is whole although the input
+                    // states no path for it: the operator keeps no state, so a row it waited on
+                    // a statement for would be lost where no statement ever comes.
+                    // Each held row is read on its own: `Tile::complete_paths_at` would build one
+                    // arm per enclosing row.
+                    let stated = tile.completion_at(rows);
+                    let held_whole = tile.held_values_complete_at(rows);
                     let paths = tile.paths_at(rows);
                     let whole = paths
                         .iter()
@@ -388,7 +394,7 @@ impl TileProducer for VariantWrapProducer {
                         .map(|(row, path)| {
                             row < payload_rows
                                 && held.as_ref().is_none_or(|mask| mask[row])
-                                && complete.contains_path(path)
+                                && (held_whole[row] || stated.contains_path(path))
                         })
                         .collect::<Vec<_>>();
                     tile.values_at_mut(rows).retain_keys(&whole);
@@ -1746,6 +1752,96 @@ mod tests {
         );
         reader.release(whole.clone());
         assert_eq!(reader.get(whole), reader.tiling().empty_tile());
+    }
+
+    /// A payload row whose fields have all arrived is whole once held, so the wrap delivers it
+    /// although the input's statement does not name its key yet. The operator keeps no state, so a
+    /// row it holds back until a statement names it is lost where no statement ever does, as for a
+    /// memo row whose parts arrived in separate deliveries.
+    #[test]
+    fn materialized_wrap_delivers_a_held_whole_payload_the_input_has_not_stated() {
+        let tag = FieldKey::Name("Sale".into());
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
+        let input_tiling =
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![8, 9]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![3, 4])),
+                ]
+                .into(),
+                absent: Default::default(),
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let op = Arc::new(VariantWrap::new_at(
+            Arc::new(FixedOp {
+                tile,
+                tiling: input_tiling,
+            }),
+            tag,
+            TagMap::from_arms(vec![(FieldKey::Name("Sale".into()), record)]),
+            CurryLevel::new(1),
+        ));
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let Tile::DataFunction { domain, .. } = reader.get(op.tiling().universal_guard()) else {
+            panic!("expected keyed variant rows")
+        };
+        assert_eq!(
+            *domain,
+            Tile::from_uints(vec![8, 9]),
+            "both rows hold every field, so both are whole"
+        );
+    }
+
+    /// A payload row missing a field is not whole, so the wrap holds it back while it delivers a
+    /// row whose fields have all arrived, neither stated by the input.
+    #[test]
+    fn materialized_wrap_holds_back_a_payload_missing_a_field() {
+        let tag = FieldKey::Name("Sale".into());
+        let int = Extent::Base(BaseType::Int);
+        let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
+        let input_tiling =
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![8, 9]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("sku".into(), Tile::from_ints(vec![15, 16])),
+                    ("qty".into(), Tile::from_ints(vec![4])),
+                ]
+                .into(),
+                absent: [("qty".into(), BitSet::from_iter([0]))].into(),
+            }),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let op = Arc::new(VariantWrap::new_at(
+            Arc::new(FixedOp {
+                tile,
+                tiling: input_tiling,
+            }),
+            tag,
+            TagMap::from_arms(vec![(FieldKey::Name("Sale".into()), record)]),
+            CurryLevel::new(1),
+        ));
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let Tile::DataFunction { domain, .. } = reader.get(op.tiling().universal_guard()) else {
+            panic!("expected keyed variant rows")
+        };
+        assert_eq!(*domain, Tile::from_uints(vec![9]), "row 8 lacks `qty`");
     }
 
     /// **A collection payload is wrapped as it arrives.** The arm holds it as a level, so the
