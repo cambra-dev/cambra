@@ -27,130 +27,192 @@ pub(crate) fn same_region(a: &Predicate, b: &Predicate) -> bool {
     a == b || (a.subsumes(b) && b.subsumes(a))
 }
 
-/// Product-region operations for record fields and `(enclosing, here)` qualifications.
-/// Record components use field-name order, matching [`Value`] comparison.
-/// See `src/interpreter/design-operators.md`, "Componentwise predicates and prefixes".
-enum Componentwise {
-    Record(Vec<SmolStr>),
-    Qualified,
+/// A borrowed view of the two operands of a product operation. Only the subtraction
+/// staircase needs the fields in value order. See “Componentwise predicates and prefixes”
+/// in `src/interpreter/design-operators.md`.
+enum Componentwise<'a> {
+    Record(
+        &'a HashMap<SmolStr, Predicate>,
+        &'a HashMap<SmolStr, Predicate>,
+    ),
+    Qualified([(&'a Predicate, &'a Predicate); 2]),
 }
 
-impl Componentwise {
-    /// `a` and `b` read as componentwise predicates of one shape, component by component, or `None`
-    /// where neither is componentwise.
-    fn of<'a>(
-        a: &'a Predicate,
-        b: &'a Predicate,
-    ) -> Option<(Componentwise, Vec<&'a Predicate>, Vec<&'a Predicate>)> {
+impl<'a> Componentwise<'a> {
+    fn of(a: &'a Predicate, b: &'a Predicate) -> Option<Self> {
         match (a, b) {
             (Predicate::Qualified { .. }, _) | (_, Predicate::Qualified { .. }) => {
-                let ((q1, k1), (q2, k2)) = (a.split_qualification(), b.split_qualification());
-                Some((Componentwise::Qualified, vec![q1, k1], vec![q2, k2]))
+                let (p, x) = a.split_qualification();
+                let (q, y) = b.split_qualification();
+                Some(Self::Qualified([(p, q), (x, y)]))
             }
-            (Predicate::Record(m1), Predicate::Record(m2)) => {
+            (Predicate::Record(left), Predicate::Record(right)) => {
                 assert!(
-                    m1.len() == m2.len() && m2.keys().all(|k| m1.contains_key(k)),
+                    left.len() == right.len() && left.keys().all(|k| right.contains_key(k)),
                     "records over one domain have one schema: {a:?} and {b:?}"
                 );
-                let names: Vec<SmolStr> = crate::interpreter::fields_in_order(m1.keys())
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                let first = names.iter().map(|n| &m1[n]).collect();
-                let second = names.iter().map(|n| &m2[n]).collect();
-                Some((Componentwise::Record(names), first, second))
+                Some(Self::Record(left, right))
             }
             _ => None,
         }
     }
 
-    /// The componentwise predicate with these components, in canonical form: a componentwise
-    /// predicate with an empty component admits nothing, and is [`Predicate::False`].
-    fn build(&self, components: Vec<Predicate>) -> Predicate {
-        if components.iter().any(Predicate::is_false) {
-            return Predicate::False;
+    fn pairs(&self) -> impl Iterator<Item = (&'a Predicate, &'a Predicate)> + '_ {
+        match self {
+            Self::Record(left, right) => {
+                itertools::Either::Left(left.iter().map(|(k, p)| (p, &right[k])))
+            }
+            Self::Qualified(pairs) => itertools::Either::Right(pairs.iter().copied()),
+        }
+    }
+
+    /// Build in the same component order as `pairs`, without sorting or copying the inputs.
+    fn map(&self, mut f: impl FnMut(usize, &Predicate, &Predicate) -> Predicate) -> Predicate {
+        match self {
+            Self::Record(left, right) => Predicate::record(
+                left.iter()
+                    .enumerate()
+                    .map(|(i, (k, p))| (k.clone(), f(i, p, &right[k])))
+                    .collect(),
+            ),
+            Self::Qualified([(p, q), (x, y)]) => Predicate::qualified(f(0, p, q), f(1, x, y)),
+        }
+    }
+
+    fn join(&self) -> Option<Predicate> {
+        let mut differences = self
+            .pairs()
+            .enumerate()
+            .filter(|(_, (p, q))| !same_region(p, q));
+        let differing = differences.next().map(|(i, _)| i);
+        if differences.next().is_some() {
+            return None;
+        }
+        Some(self.map(|i, p, q| {
+            if Some(i) == differing {
+                p.union(q)
+            } else {
+                p.clone()
+            }
+        }))
+    }
+
+    /// Step i agrees with both inputs before i, differs at i and keeps the left tail.
+    fn minus(&self) -> Predicate {
+        fn staircase(
+            pairs: &[(&Predicate, &Predicate)],
+            build: impl Fn(Vec<Predicate>) -> Predicate,
+        ) -> Predicate {
+            Predicate::union_all(
+                (0..pairs.len())
+                    .map(|i| {
+                        build(
+                            pairs
+                                .iter()
+                                .enumerate()
+                                .map(|(j, &(p, q))| match j.cmp(&i) {
+                                    Ordering::Less => p.intersect(q),
+                                    Ordering::Equal => p.minus(q),
+                                    Ordering::Greater => p.clone(),
+                                })
+                                .collect(),
+                        )
+                    })
+                    .filter(|p| !p.is_false())
+                    .collect(),
+            )
         }
         match self {
-            Componentwise::Record(names) => {
-                Predicate::Record(names.iter().cloned().zip(components).collect())
+            Self::Record(left, right) => {
+                let fields = crate::interpreter::fields_in_order(left.keys());
+                let pairs: Vec<_> = fields.iter().map(|&k| (&left[k], &right[k])).collect();
+                staircase(&pairs, |parts| {
+                    Predicate::record(fields.iter().map(|&k| k.clone()).zip(parts).collect())
+                })
             }
-            Componentwise::Qualified => {
-                let [enclosing, here]: [Predicate; 2] =
-                    components.try_into().unwrap_or_else(|_| {
-                        unreachable!("a qualified componentwise predicate has two components")
-                    });
+            Self::Qualified(pairs) => staircase(pairs, |parts| {
+                let [enclosing, here] = parts.try_into().expect("two qualification components");
                 Predicate::qualified(enclosing, here)
-            }
+            }),
         }
-    }
-
-    fn meet(&self, a: &[&Predicate], b: &[&Predicate]) -> Predicate {
-        self.build(a.iter().zip(b).map(|(p, q)| p.intersect(q)).collect())
-    }
-
-    /// The one componentwise predicate `a ∪ b` is, where there is one: the componentwise predicates
-    /// agree on every component but at most one, which takes the union of the two. Differing in two
-    /// components, their union has a corner neither componentwise predicate has, so no single
-    /// componentwise predicate is it.
-    fn join(&self, a: &[&Predicate], b: &[&Predicate]) -> Option<Predicate> {
-        let differing: Vec<usize> = (0..a.len()).filter(|&i| !same_region(a[i], b[i])).collect();
-        let mut components: Vec<Predicate> = a.iter().map(|p| (*p).clone()).collect();
-        match differing.as_slice() {
-            [] => {}
-            [i] => components[*i] = a[*i].union(b[*i]),
-            _ => return None,
-        }
-        Some(self.build(components))
-    }
-
-    /// `a ∖ b` as a staircase: the componentwise predicate at step `i` keeps what component `i`
-    /// alone leaves, over the components before it that `b` does hold and the components after it
-    /// untouched. The steps are disjoint and cover `a ∖ b` exactly. Subtracting component by
-    /// component into one componentwise predicate instead drops every key agreeing with `b` in any
-    /// component, so `(1, 0) ∖ ({1} × {1})` would come back empty.
-    fn minus(&self, a: &[&Predicate], b: &[&Predicate]) -> Predicate {
-        let steps: Vec<Predicate> = (0..a.len())
-            .map(|i| {
-                self.build(
-                    (0..a.len())
-                        .map(|j| match j.cmp(&i) {
-                            Ordering::Less => a[j].intersect(b[j]),
-                            Ordering::Equal => a[j].minus(b[j]),
-                            Ordering::Greater => a[j].clone(),
-                        })
-                        .collect(),
-                )
-            })
-            .filter(|step| !step.is_false())
-            .collect();
-        match steps.is_empty() {
-            true => Predicate::False,
-            false => Predicate::flatten_or(steps),
-        }
-    }
-
-    /// Whether componentwise predicate `a` contains componentwise predicate `b`, for a nonempty
-    /// `b`.
-    fn contains(a: &[&Predicate], b: &[&Predicate]) -> bool {
-        a.iter().zip(b).all(|(p, q)| p.subsumes(q))
     }
 }
 
-/// The one predicate two predicates' union is, where both are intervals of one ordered key, or
-/// both are componentwise predicates and one componentwise predicate is their union.
 fn join(a: &Predicate, b: &Predicate) -> Option<Predicate> {
     if let (Predicate::Intervals(a), Predicate::Intervals(b)) = (a, b) {
         return Some(Predicate::intervals(a.union(b)));
     }
-    let (shape, first, second) = Componentwise::of(a, b)?;
-    shape.join(&first, &second)
+    Componentwise::of(a, b)?.join()
 }
 
-/// The first of `arms` that `arm` joins with, and the componentwise predicate they join into.
-fn join_with_any(arm: &Predicate, arms: &[Predicate]) -> Option<(usize, Predicate)> {
-    arms.iter()
-        .enumerate()
-        .find_map(|(at, other)| join(arm, other).map(|joined| (at, joined)))
+/// A union being normalized in input order. Unchanged arms came from a single
+/// normalized union, so only a new or clipped arm can join or cover one of them.
+#[derive(Default)]
+struct NormalizingUnion {
+    // Merges occupy the earliest participating slot. Stable slots keep both scans
+    // in the same order as full normalization, including after a cascading merge.
+    arms: Vec<Option<Predicate>>,
+    changed: std::collections::BTreeSet<usize>,
+}
+
+impl NormalizingUnion {
+    fn insert(&mut self, mut arm: Predicate, mut changed: bool) {
+        let mut slot = self.arms.len();
+        loop {
+            let try_join = |i: usize| Some((i, join(&arm, self.arms[i].as_ref()?)?));
+            let hit = if changed {
+                (0..self.arms.len()).find_map(try_join)
+            } else {
+                self.changed.iter().copied().find_map(try_join)
+            };
+            let Some((i, merged)) = hit else { break };
+            self.arms[i] = None;
+            self.changed.remove(&i);
+            slot = slot.min(i);
+            arm = merged;
+            changed = true;
+        }
+        if slot == self.arms.len() {
+            self.arms.push(Some(arm));
+        } else {
+            self.arms[slot] = Some(arm);
+        }
+        if changed {
+            self.changed.insert(slot);
+        }
+    }
+
+    fn finish(mut self) -> Predicate {
+        // Test coverage in both directions. Equivalent arms keep their earlier slot.
+        // Mark before removing so every comparison sees the same set of candidates.
+        let mut covered = Vec::new();
+        for (i, arm) in self.arms.iter().enumerate() {
+            let Some(arm) = arm else { continue };
+            let covers = |j: usize| {
+                i != j
+                    && self.arms[j]
+                        .as_ref()
+                        .is_some_and(|p| p.subsumes(arm) && (j < i || !arm.subsumes(p)))
+            };
+            let remove = if self.changed.contains(&i) {
+                (0..self.arms.len()).any(covers)
+            } else {
+                self.changed.iter().copied().any(covers)
+            };
+            if remove {
+                covered.push(i);
+            }
+        }
+        for i in covered {
+            self.arms[i] = None;
+        }
+        let mut kept: Vec<_> = self.arms.into_iter().flatten().collect();
+        match kept.len() {
+            0 => Predicate::False,
+            1 => kept.pop().unwrap(),
+            _ => Predicate::Or(kept),
+        }
+    }
 }
 
 /// A region of values or paths used for completeness and release.
@@ -173,7 +235,8 @@ pub enum Predicate {
     /// The union of multiple predicates — admits any value accepted by any arm.
     ///
     /// A union of componentwise predicates as [`Predicate::flatten_or`] leaves it: no two arms join
-    /// into one componentwise predicate ([`Componentwise`]). Three or more arms can still cover one
+    /// into one componentwise predicate ([`Componentwise`]), and no arm contains another.
+    /// Three or more arms can still cover one
     /// componentwise predicate that no two of them make, so an `Or` is not proof the region is no
     /// single componentwise predicate. Invariant: arms never directly nest another `Or`.
     Or(Vec<Predicate>),
@@ -290,58 +353,31 @@ impl Predicate {
     /// variants.  Returns the single element directly when `arms` has length
     /// one to avoid gratuitous wrapping.
     pub fn flatten_or(arms: Vec<Predicate>) -> Predicate {
-        let mut flat = Vec::with_capacity(arms.len());
-        for arm in arms {
+        assert!(!arms.is_empty(), "flatten_or called with no arms");
+        Self::normalize_changes(arms.into_iter().map(|arm| (arm, true)))
+    }
+
+    fn normalize_changes(arms: impl Iterator<Item = (Predicate, bool)>) -> Predicate {
+        let mut union = NormalizingUnion::default();
+        for (arm, changed) in arms {
             match arm {
-                Predicate::Or(inner) => flat.extend(inner),
-                other => flat.push(other),
+                Predicate::Or(parts) => {
+                    for part in parts {
+                        union.insert(part, changed);
+                    }
+                }
+                other => union.insert(other, changed),
             }
         }
-        if flat.is_empty() {
-            unreachable!("flatten_or called with no arms");
-        }
-        // Componentwise predicates that agree on every component but one are one componentwise
-        // predicate ([`Componentwise`]). A column of records arrives as one point per row, and a
-        // drive states each enclosing row's progress as a componentwise predicate of its own, so
-        // without this a region is one arm per row however regular it is, and every later union
-        // compares all of them. A joined arm goes round again, since one join can enable the next,
-        // and takes the earliest place it came from.
-        let mut joined: Vec<Predicate> = Vec::with_capacity(flat.len());
-        for mut arm in flat {
-            let mut slot = joined.len();
-            while let Some((at, merged)) = join_with_any(&arm, &joined) {
-                joined.remove(at);
-                slot = slot.min(at);
-                arm = merged;
-            }
-            joined.insert(slot.min(joined.len()), arm);
-        }
-        let flat = joined;
-        // Drop any arm that is subsumed by another arm in the list.
-        // When two arms mutually subsume each other (i.e., are semantically
-        // equivalent) the one with the lower index is kept, avoiding both
-        // being removed.  The condition reads: remove arm[i] if there exists
-        // arm[j] (j ≠ i) that subsumes arm[i], unless arm[i] also subsumes
-        // arm[j] and i < j (in which case we prefer arm[i]).
-        let keep: Vec<bool> = flat
-            .iter()
-            .enumerate()
-            .map(|(i, arm)| {
-                !flat.iter().enumerate().any(|(j, other)| {
-                    j != i && other.subsumes(arm) && (j < i || !arm.subsumes(other))
-                })
-            })
-            .collect();
-        let reduced: Vec<Predicate> = flat
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(p, k)| k.then_some(p))
-            .collect();
-        match reduced.len() {
-            0 => unreachable!("flatten_or: all arms were removed by subsumption"),
-            1 => reduced.into_iter().next().unwrap(),
-            _ => Predicate::Or(reduced),
-        }
+        union.finish()
+    }
+
+    fn restrict_arms(arms: &[Predicate], restrict: impl Fn(&Predicate) -> Predicate) -> Predicate {
+        Self::normalize_changes(arms.iter().filter_map(|arm| {
+            let part = restrict(arm);
+            let changed = part != *arm;
+            (!part.is_false()).then_some((part, changed))
+        }))
     }
 
     /// This region of paths read `levels` levels further in: every path extending one it
@@ -356,13 +392,11 @@ impl Predicate {
     /// A [`Record`](Self::Record) componentwise predicate over `fields`, in canonical form: a field
     /// admitting nothing makes the componentwise predicate admit nothing ([`Componentwise`]).
     pub(crate) fn record(fields: HashMap<SmolStr, Predicate>) -> Predicate {
-        let names: Vec<SmolStr> = crate::interpreter::fields_in_order(fields.keys())
-            .into_iter()
-            .cloned()
-            .collect();
-        let mut fields = fields;
-        let components = names.iter().map(|n| fields.remove(n).unwrap()).collect();
-        Componentwise::Record(names).build(components)
+        if fields.values().any(Predicate::is_false) {
+            Predicate::False
+        } else {
+            Predicate::Record(fields)
+        }
     }
 
     /// [`Qualified`](Self::Qualified) in canonical form.
@@ -598,19 +632,15 @@ impl Predicate {
                 Predicate::intervals(a.intersection(b))
             }
             // Or distributes over intersect: (A | B) & C = (A & C) | (B & C).
-            (Predicate::Or(arms), _) => {
-                Predicate::flatten_or(arms.iter().map(|a| a.intersect(other)).collect())
-            }
-            (_, Predicate::Or(arms)) => {
-                Predicate::flatten_or(arms.iter().map(|a| self.intersect(a)).collect())
-            }
+            (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.intersect(other)),
+            (_, Predicate::Or(arms)) => Self::restrict_arms(arms, |a| self.intersect(a)),
             // Union: intersect tag by tag over every tag either names, and over the tags neither
             // names (`zip_tags`).
             (Predicate::Union { tags: ps, rest: pr }, Predicate::Union { tags: qs, rest: qr }) => {
                 Predicate::zip_tags((ps, *pr), (qs, *qr), Predicate::intersect)
             }
             (a, b) => match Componentwise::of(a, b) {
-                Some((shape, first, second)) => shape.meet(&first, &second),
+                Some(shape) => shape.map(|_, p, q| p.intersect(q)),
                 None => panic!("Cannot intersect incompatible predicates: {self:?} and {other:?}"),
             },
         }
@@ -633,9 +663,7 @@ impl Predicate {
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
             // Or ∖ p: distribute the subtraction over each arm.
-            (Predicate::Or(arms), _) => {
-                Predicate::flatten_or(arms.iter().map(|a| a.minus(other)).collect())
-            }
+            (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.minus(other)),
             (s, Predicate::Or(arms)) => {
                 let mut res = s.clone();
                 for arm in arms {
@@ -660,7 +688,7 @@ impl Predicate {
                 Predicate::Record(whole).minus(other)
             }
             (a, b) => match Componentwise::of(a, b) {
-                Some((shape, first, second)) => shape.minus(&first, &second),
+                Some(shape) => shape.minus(),
                 None => panic!("Cannot subtract incompatible predicates: {self:?} minus {other:?}"),
             },
         }
@@ -674,17 +702,25 @@ impl Predicate {
             // False is the empty predicate: identity under union.
             (Predicate::False, p) | (p, Predicate::False) => p.clone(),
             (Predicate::Intervals(a), Predicate::Intervals(b)) => Predicate::intervals(a.union(b)),
-            // Or: accumulate all arms, flattening nested Ors.
-            (Predicate::Or(arms), _) => {
-                let mut new_arms = arms.clone();
-                new_arms.push(other.clone());
-                Predicate::flatten_or(new_arms)
+            (Predicate::Or(left), Predicate::Or(right)) => {
+                let left_changed = left.len() < right.len();
+                Self::normalize_changes(
+                    left.iter()
+                        .cloned()
+                        .map(|p| (p, left_changed))
+                        .chain(right.iter().cloned().map(|p| (p, !left_changed))),
+                )
             }
-            (_, Predicate::Or(arms)) => {
-                let mut new_arms = vec![self.clone()];
-                new_arms.extend(arms.iter().cloned());
-                Predicate::flatten_or(new_arms)
-            }
+            (Predicate::Or(arms), p) => Self::normalize_changes(
+                arms.iter()
+                    .cloned()
+                    .map(|arm| (arm, false))
+                    .chain(std::iter::once((p.clone(), true))),
+            ),
+            (p, Predicate::Or(arms)) => Self::normalize_changes(
+                std::iter::once((p.clone(), true))
+                    .chain(arms.iter().cloned().map(|arm| (arm, false))),
+            ),
             // Union: union tag by tag over every tag either names, and over the tags neither
             // names (`zip_tags`).
             (Predicate::Union { tags: ps, rest: pr }, Predicate::Union { tags: qs, rest: qr }) => {
@@ -693,9 +729,15 @@ impl Predicate {
             // Two componentwise predicates join into one where they agree on every component but
             // one; otherwise the join is the two of them, which is what `Or` is for.
             (a, b) => match Componentwise::of(a, b) {
-                Some((shape, first, second)) => shape
-                    .join(&first, &second)
-                    .unwrap_or_else(|| Predicate::flatten_or(vec![a.clone(), b.clone()])),
+                Some(shape) => shape.join().unwrap_or_else(|| {
+                    if a.subsumes(b) {
+                        a.clone()
+                    } else if b.subsumes(a) {
+                        b.clone()
+                    } else {
+                        Predicate::Or(vec![a.clone(), b.clone()])
+                    }
+                }),
                 None => panic!("Cannot union incompatible predicates: {self:?} and {other:?}"),
             },
         }
@@ -790,7 +832,7 @@ impl Predicate {
             }
             (a, b) => match Componentwise::of(a, b) {
                 // `other` is nonempty, having passed the first arm.
-                Some((_, first, second)) => Componentwise::contains(&first, &second),
+                Some(shape) => shape.pairs().all(|(p, q)| p.subsumes(q)),
                 None => other.minus(self).is_false(),
             },
         }
@@ -2984,6 +3026,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_record_unions_match_full_normalization_in_both_input_orders() {
+        let row = |x, y| Predicate::point(pair(x, y));
+        let product =
+            |xs, ys| record_pred(&[("_0", uint_intervals(xs)), ("_1", uint_intervals(ys))]);
+        let changes = [
+            row(1, 1),
+            product(&[0, 1], &[0, 1]),
+            product(&[0, 1, 2], &[0, 1, 2]),
+        ];
+        for mask in 1..64 {
+            let arms = (0..6)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| row(i / 2, i % 2))
+                .collect();
+            let Predicate::Or(arms) = Predicate::union_all(arms) else {
+                continue;
+            };
+            let old = Predicate::Or(arms.clone());
+            for change in &changes {
+                let mut after = arms.clone();
+                after.push(change.clone());
+                assert_eq!(old.union(change), Predicate::flatten_or(after));
+                let mut before = vec![change.clone()];
+                before.extend(arms.clone());
+                assert_eq!(change.union(&old), Predicate::flatten_or(before));
+                let restrictions = |op: fn(&Predicate, &Predicate) -> Predicate| {
+                    Predicate::union_all(
+                        arms.iter()
+                            .map(|p| op(p, change))
+                            .filter(|p| !p.is_false())
+                            .collect(),
+                    )
+                };
+                assert_eq!(old.intersect(change), restrictions(Predicate::intersect));
+                assert_eq!(old.minus(change), restrictions(Predicate::minus));
+            }
+        }
+        let almost = product(&[0, 1], &[0]).union(&row(0, 1));
+        assert_eq!(almost.union(&row(1, 1)), product(&[0, 1], &[0, 1]));
+    }
+
+    #[test]
+    fn subtracting_record_rows_preserves_sparse_keys_and_joins_clipped_arms() {
+        let keys = |xs: &[u64], ys: &[u64]| Predicate::from_column_value(&pairs(xs, ys));
+        let customer = |x| {
+            Predicate::record(HashMap::from([
+                ("_0".into(), Predicate::point(Value::UInt(x))),
+                ("_1".into(), Predicate::True),
+            ]))
+        };
+        let sparse = keys(&[1, 2, 3], &[4, 5, 6]);
+        assert_eq!(sparse.minus(&customer(2)), keys(&[1, 3], &[4, 6]));
+        assert_eq!(sparse.minus(&customer(9)), sparse);
+        assert!(sparse.minus(&sparse).is_false());
+        let overlap = keys(&[1, 2], &[4, 4]).union(&keys(&[1], &[5]));
+        assert_eq!(arm_count(&overlap), 2);
+        // Trimming the (1 or 2, 4) arm now lets its remainder join (1, 5).
+        let remaining = overlap.minus(&keys(&[2], &[4]));
+        assert_eq!(remaining, keys(&[1, 1], &[4, 5]));
+        assert_eq!(arm_count(&remaining), 1);
     }
 
     fn arm_count(p: &Predicate) -> usize {
